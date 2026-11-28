@@ -168,7 +168,8 @@ impl Textures {
         }
         let b = d.binding(usage).map_err(|e| Error::Input(format!("T# {:08x?}: {e:?}", req.tsharp)))?;
         let k = b.image;
-        let ikey = (k.address, b.view.format, k.width, k.height, k.levels, k.layers);
+        // One image per guest surface: storage writes and later samples of it share it.
+        let ikey = (k.address, 0, k.width, k.height, k.levels, k.layers);
         let dyn_mip = if usage.dynamic_mip { Some(req.mip) } else { None };
         if let Some(&i) = self.image_by_key.get(&ikey) {
             return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));

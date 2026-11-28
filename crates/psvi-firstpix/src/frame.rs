@@ -40,6 +40,10 @@ pub struct RunConfig {
     pub resolve_prefix: bool,
     /// Tolerance preset name (psvi-verify), `None` = per format class.
     pub tolerance: Option<String>,
+    /// Execute every op from this earlier golden pass of the same frame on (each into its own
+    /// pass's targets), so inputs written by ops that leave no golden image (storage writes of
+    /// dispatches, copies) are produced by PSVI instead of taken from the window-start state.
+    pub from: Option<u32>,
 }
 
 /// What a run produced.
@@ -121,6 +125,15 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     let mut rep = RunReport::default();
     let pass = gold::pass(trace, cfg.pass).ok_or_else(|| Error::Input(format!("no golden pass {}", cfg.pass)))?.clone();
     let targets = gold::targets(&pass);
+    let first = cfg.from.unwrap_or(cfg.pass).min(cfg.pass);
+    let chain: Vec<psvi_trace::gold::GoldenPass> = trace
+        .gold()
+        .passes()
+        .iter()
+        .filter(|p| p.kind == psvi_trace::gold::PassKind::Pass && p.frame == pass.frame && p.pass >= first && p.pass <= cfg.pass)
+        .cloned()
+        .collect();
+    let chain_ops = chain.first().map_or(pass.ops(), |c| c.ops().start..pass.ops().end);
     rep.line(format!("pass {} (frame {}, frame pass {}): oracle ops {}..{} ({} ops), end {}", pass.pass, pass.frame, pass.frame_pass, pass.first_op, pass.last_op, pass.op_count(), pass.end.name()));
     if targets.is_empty() {
         return Err(Error::Input("pass has no readable targets".into()));
@@ -128,7 +141,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
     // ---- scan + resolve ----
     let t = Instant::now();
-    let driven = crate::drive::drive(cap, &oracle.ops, pass.ops(), programs, cfg.resolve_prefix)?;
+    if chain.len() > 1 {
+        rep.line(format!("chain: executing passes {}..={} ({} passes, oracle ops {}..{})", first, cfg.pass, chain.len(), chain_ops.start, chain_ops.end));
+    }
+    let driven = crate::drive::drive(cap, &oracle.ops, chain_ops.clone(), programs, cfg.resolve_prefix)?;
     rep.line(format!(
         "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
         t.elapsed().as_secs_f64(),
@@ -144,7 +160,25 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     // ---- start and expected images ----
     let mut starts = Vec::new();
     for t in &targets {
-        let (src, tex) = gold::start(trace, cfg.pass, t);
+        starts.push(gold::start(trace, cfg.pass, t).1);
+    }
+    // Every target of the chain; the first occurrence of an image gets its start contents.
+    let mut all_targets: Vec<(usize, psvi_trace::gold::GoldenTarget)> = Vec::new();
+    for (ci, c) in chain.iter().enumerate() {
+        for t in gold::targets(c) {
+            all_targets.push((ci, t));
+        }
+    }
+    let mut chain_starts = Vec::new();
+    let mut seen: Vec<(u64, u32, psvi_trace::gold::Aspect)> = Vec::new();
+    for (ci, t) in &all_targets {
+        let k = (t.guest_address, if t.role == Role::Color { t.format } else { t.view_format }, t.aspect);
+        if seen.contains(&k) {
+            chain_starts.push(None);
+            continue;
+        }
+        seen.push(k);
+        let (src, tex) = gold::start(trace, chain[*ci].pass, t);
         rep.line(format!(
             "  target {}{} {} fmt {} (view {}) {}x{} @ {:#x}: start {}",
             t.role.name(),
@@ -161,7 +195,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 StartSource::Undefined => "undefined (zero)".into(),
             }
         ));
-        starts.push(tex);
+        chain_starts.push(Some(tex));
     }
 
     // ---- CPU-side per-op preparation (no device yet): modules, descriptors, state, checks ----
@@ -181,15 +215,26 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         buffers: Vec<bind::BoundBuffer>,
         vertex: Vec<u64>,
         index: Option<psvi_record::input::IndexBuffer>,
+        /// Arena offset of indirect arguments.
+        indirect: Option<u64>,
         /// (view index, shader mask) of every image binding.
         views: Vec<(usize, u8)>,
         compute: bool,
+        /// Index of the op's pass in the chain.
+        chain: usize,
+    }
+    impl WrittenRanges for Prep {
+        fn writes(&self, address: u64, len: u64) -> bool {
+            self.buffers.iter().any(|b| b.written && address < b.guest + b.bytes && b.guest < address + len)
+        }
     }
     let mut textures = Textures::default();
     let mut preps: Vec<Prep> = Vec::new();
-    let has_depth = targets.iter().any(|t| t.role != Role::Color);
+    let chain_of = |ord: u64| chain.iter().position(|c| c.ops().contains(&ord)).unwrap_or(chain.len().saturating_sub(1));
     for po in &driven.ops {
         let orec = &oracle.ops[po.ordinal as usize];
+        let ci = chain_of(po.ordinal);
+        let has_depth = all_targets.iter().any(|(c, t)| *c == ci && t.role != Role::Color);
         let Some(r) = &po.resolved else {
             rep.line(format!("  op {}: zero-work (resolve skipped it)", po.ordinal));
             continue;
@@ -229,7 +274,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             let smask = if compute { shader::COMPUTE } else if sb.slot == 3 { shader::FRAGMENT } else { shader::PRE_RASTER };
             for ir in &sd.images {
-                let v = textures.image(ir, trace, cfg.pass, &mut arena, &mem).map_err(|e| Error::Stage(format!("op {} slot {}: {e}", po.ordinal, sb.slot)))?;
+                let v = textures.image(ir, trace, chain.get(ci).map_or(cfg.pass, |c| c.pass), &mut arena, &mem).map_err(|e| Error::Stage(format!("op {} slot {}: {e}", po.ordinal, sb.slot)))?;
                 let depth = textures.images[textures.views[v].image].aspect != aspect::COLOR;
                 sd.descs[ir.desc].kind = if ir.storage {
                     DescKind::StorageImage { view: TEX_VIEW0 + v as u32 }
@@ -259,6 +304,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let (req, is_draw, draw_args, dispatch, st);
         let mut vertex = Vec::new();
         let mut index = None;
+        let mut indirect: Option<u64> = None;
         match &po.op {
             Op::Draw(d) => {
                 is_draw = true;
@@ -299,6 +345,14 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
                         DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset: 0, first_instance: 0 }
                     }
+                    DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
+                        let a = base.wrapping_add(u64::from(data_offset));
+                        let (off, g) = indirect_args(&mut arena, &mem, &preps, po.ordinal, a, 16, cfg.real_gpu)?;
+                        indirect = Some(off);
+                        let rec = DrawArgs::Direct { vertex_count: g[0], instance_count: g[1], first_vertex: g[2], first_instance: g[3] };
+                        safety::check_draw(po.ordinal, &rec)?;
+                        DrawArgs::Indirect { res: ARENA, offset: off, count: 1, stride: 16, indexed: false }
+                    }
                     k => return Err(Error::Stage(format!("op {}: draw kind {k:?} not wired yet", po.ordinal))),
                 });
                 dispatch = None;
@@ -311,7 +365,17 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 st = None;
                 dispatch = Some(match d.kind {
                     DispatchKind::Direct { x, y, z } => [x, y, z],
-                    k => return Err(Error::Stage(format!("op {}: dispatch kind {k:?} not wired yet", po.ordinal))),
+                    DispatchKind::Indirect { base, offset } => {
+                        let a = base.wrapping_add(u64::from(offset));
+                        let (off, g) = indirect_args(&mut arena, &mem, &preps, po.ordinal, a, 12, cfg.real_gpu)?;
+                        indirect = Some(off);
+                        [g[0], g[1], g[2]]
+                    }
+                    DispatchKind::IndirectAddress { address } => {
+                        let (off, g) = indirect_args(&mut arena, &mem, &preps, po.ordinal, address, 12, cfg.real_gpu)?;
+                        indirect = Some(off);
+                        [g[0], g[1], g[2]]
+                    }
                 });
                 req = pipes::compute_request(stage_ids[0]);
             }
@@ -331,11 +395,13 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
             ));
         }
-        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute });
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect });
     }
     // GPU safety: CPU-side caps of every guest-derived count.
     for p in &preps {
-        if let Some(a) = &p.draw_args {
+        if let Some(a) = &p.draw_args
+            && p.indirect.is_none()
+        {
             safety::check_draw(p.ordinal, a)?;
         }
         if let Some(g) = &p.dispatch {
@@ -417,7 +483,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
         // Upload arena.
         let arena_size = (arena.bytes.len() as u64).max(256);
-        let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload })
+        let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload })
             .map_err(|e| Error::Stage(format!("arena: {e}")))?;
         if !arena.bytes.is_empty() {
             ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
@@ -427,8 +493,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
         // Targets: one image per (guest address, format); depth and stencil share one image.
         let mut timgs: Vec<(u64, u32, TargetImage)> = Vec::new();
-        let mut tset = TargetSet::default();
-        for t in &targets {
+        let mut tsets = vec![TargetSet::default(); chain.len().max(1)];
+        for (ci, t) in &all_targets {
+            let tset = &mut tsets[*ci];
             let key_addr = t.guest_address;
             let fmt_raw = if t.role == Role::Color { t.format } else { t.view_format };
             if !timgs.iter().any(|x| x.0 == key_addr && (x.1 == fmt_raw || t.role != Role::Color)) {
@@ -470,11 +537,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
         }
         // Start contents.
-        for (i, t) in targets.iter().enumerate() {
+        for (i, (_, t)) in all_targets.iter().enumerate() {
+            let Some(start) = &chain_starts[i] else { continue };
             let fmt_raw = if t.role == Role::Color { t.format } else { t.view_format };
             let ti = &timgs.iter().find(|x| x.0 == t.guest_address && (x.1 == fmt_raw || t.role != Role::Color)).expect("target").2;
             let range = ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
-            let data: Vec<u8> = match &starts[i] {
+            let data: Vec<u8> = match start {
                 Some(s) => s.bytes.to_vec(),
                 None => vec![0u8; t.layout.total_bytes() as usize],
             };
@@ -571,8 +639,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             res.set_sampler(si as u32, smp.raw());
             keep_smp.push(smp);
         }
-        let target_idx = pi.targets.len() as u32;
-        pi.targets.push(tset);
+        let target_base = pi.targets.len() as u32;
+        pi.targets.extend_from_slice(&tsets);
 
         // The pass's ops.
         for p in &preps {
@@ -594,6 +662,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             if acc.len() > 1 {
                 // A written range inside the arena: the arena is not CPU-only for this frame.
                 acc[0].flags = 0;
+            }
+            if let Some(o) = p.indirect {
+                acc.push(Access { res: ARENA, range: Range::Buffer { offset: o, len: 16 }, kind: AccessKind::Read, usage: Usage::Indirect, shader: 0, flags: 0 });
             }
             for &(v, smask) in &p.views {
                 let tv = &textures.views[v];
@@ -617,7 +688,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if !p.vertex.is_empty() {
                     acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Vertex, shader: 0, flags: acc[0].flags });
                 }
-                let depth = if tset.depth.is_some() { if s.depth_write { DepthUse::ReadWrite } else { DepthUse::ReadOnly } } else { DepthUse::None };
+                let target_idx = target_base + p.chain as u32;
+                let depth = if tsets[p.chain].depth.is_some() { if s.depth_write { DepthUse::ReadWrite } else { DepthUse::ReadOnly } } else { DepthUse::None };
                 push_op(
                     &mut pi,
                     &mut ri,
@@ -630,9 +702,19 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 push_op(
                     &mut pi,
                     &mut ri,
-                    OpKind::Dispatch { indirect: false },
+                    OpKind::Dispatch { indirect: p.indirect.is_some() },
                     &acc,
-                    RecOp::Dispatch(Dispatch { pipeline: slot, descs, push, push_offset: 0, args: DispatchArgs::Direct { x, y, z }, program: p.ordinal }),
+                    RecOp::Dispatch(Dispatch {
+                        pipeline: slot,
+                        descs,
+                        push,
+                        push_offset: 0,
+                        args: match p.indirect {
+                            Some(offset) => DispatchArgs::Indirect { res: ARENA, offset },
+                            None => DispatchArgs::Direct { x, y, z },
+                        },
+                        program: p.ordinal,
+                    }),
                 );
             }
         }
@@ -802,4 +884,34 @@ fn indices(
     } else {
         Ok((arena.put(&raw).0, elem as u8))
     }
+}
+
+/// Indirect arguments: copied from guest memory into the arena (sharing the bytes of a buffer an
+/// earlier op of the run binds, so a producing dispatch in the run writes them on the GPU) and
+/// validated on the CPU from the guest copy. Arguments that an earlier op of this run writes
+/// cannot be validated before submission: refused on the real GPU.
+fn indirect_args<P>(arena: &mut Arena, mem: &dyn GuestRead, earlier: &[P], op: u64, address: u64, len: usize, real_gpu: bool) -> Result<(u64, [u32; 4]), Error>
+where
+    P: WrittenRanges,
+{
+    let mut raw = vec![0u8; 16];
+    if !mem.read(address, &mut raw[..len]) {
+        return Err(Error::Input(format!("op {op}: indirect arguments at {address:#x} unreadable")));
+    }
+    let gpu_written = earlier.iter().any(|p| p.writes(address, len as u64));
+    if gpu_written && real_gpu {
+        return Err(Error::Input(format!("op {op}: indirect arguments at {address:#x} are written by an earlier op of this run: cannot be validated on the CPU, refused on the real GPU")));
+    }
+    let (off, _, _) = arena.put_guest(address, &raw[..len]);
+    let w = |i: usize| u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+    let g = [w(0), w(1), w(2), w(3)];
+    if len == 12 {
+        safety::check_dispatch(op, &[g[0], g[1], g[2]])?;
+    }
+    Ok((off, g))
+}
+
+/// Guest ranges an op writes.
+trait WrittenRanges {
+    fn writes(&self, address: u64, len: u64) -> bool;
 }

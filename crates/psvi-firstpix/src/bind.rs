@@ -30,11 +30,14 @@ pub const ARENA: u32 = 50;
 pub struct Arena {
     pub bytes: Vec<u8>,
     pub align: u64,
+    /// Guest ranges copied so far: (address, bytes, arena offset). A later op binding a range
+    /// inside one of them gets the same arena bytes, so GPU writes of one op reach later readers.
+    guest: Vec<(u64, u64, u64)>,
 }
 
 impl Arena {
     pub fn new(align: u64) -> Self {
-        Self { bytes: Vec::new(), align: align.max(16) }
+        Self { bytes: Vec::new(), align: align.max(16), guest: Vec::new() }
     }
     /// Appends `data` at an aligned offset (at least 16 bytes reserved); returns (offset, range).
     pub fn put(&mut self, data: &[u8]) -> (u64, u64) {
@@ -43,6 +46,22 @@ impl Arena {
         self.bytes.resize((off + range) as usize, 0);
         self.bytes[off as usize..off as usize + data.len()].copy_from_slice(data);
         (off, range)
+    }
+    /// Copies guest bytes once: a range inside an earlier copied range shares its bytes.
+    /// Returns (offset, bytes, shared).
+    pub fn put_guest(&mut self, address: u64, data: &[u8]) -> (u64, u64, bool) {
+        let n = data.len() as u64;
+        if let Some(&(a, _, o)) = self.guest.iter().find(|(a, l, _)| address >= *a && address + n <= a + l) {
+            let off = o + (address - a);
+            return (off, n.max(16).min((self.bytes.len() as u64) - off), true);
+        }
+        let (off, range) = self.put(data);
+        self.guest.push((address, n, off));
+        (off, range, false)
+    }
+    /// Arena offset of a guest range that is already in the arena.
+    pub fn find_guest(&self, address: u64, len: u64) -> Option<u64> {
+        self.guest.iter().find(|(a, l, _)| address >= *a && address + len <= a + l).map(|(a, _, o)| o + (address - a))
     }
     pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {
         let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -172,7 +191,7 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
         if !mem.read(bb.range.address, &mut data) {
             out.notes.push(format!("slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable", sb.slot, bb.range.address));
         }
-        let (off, range) = arena.put(&data);
+        let (off, range, _) = arena.put_guest(bb.range.address, &data);
         buf_desc[idx as usize] = Some((off, range));
         out.buffers.push(BoundBuffer { guest: bb.range.address, bytes: size, arena_offset: off, written: b.flags & psvi_shader::BUFFER_WRITTEN != 0 });
         if let Some(w) = shader_data.get_mut(mem_size + idx as usize) {
@@ -302,7 +321,7 @@ pub fn vertex_buffers(
                 if !mem.read(g, &mut data) {
                     return Err(Error::Input(format!("vertex binding {b}: guest range {g:#x}+{size:#x} unreadable")));
                 }
-                let (o, n) = arena.put(&data);
+                let (o, n, _) = arena.put_guest(g, &data);
                 (o, n, g)
             }
             _ => {

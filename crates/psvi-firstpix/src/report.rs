@@ -61,10 +61,10 @@ pub fn compare_target(cfg: &RunConfig, t: &GoldenTarget, got: &[u8], want: &Texe
     let mut png = None;
     if let Some(dir) = &cfg.out {
         let _ = std::fs::create_dir_all(dir);
-        let p = dir.join(format!("pass{:03}-{name}.png", cfg.pass));
+        let p = dir.join(format!("pass{:03}-{name}{}__left-reference_middle-PSVI_right-diff.png", cfg.pass, cfg.from.map_or(String::new(), |f| format!("-from{f:03}"))));
         let step = if t.layout.width > 2048 { 2 } else { 1 };
         write_side_by_side(&p, &gi, &oi, 0, tol, ToneMap { step, ..Default::default() }).map_err(e)?;
-        lines.push(format!("    picture (reference | PSVI | diff): {}", p.display()));
+        lines.push(format!("    picture (left reference | middle PSVI | right diff): {}", p.display()));
         png = Some(p);
     }
     Ok(TargetResult { name, result: r, unchanged_from_start: unchanged, png, lines })

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>]
-//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--list]`
+//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M] [--list]`
 //!
 //! Runs golden pass N of the trace through PSVI's own stages (scan, resolve, pipelines from the
 //! shader store, descriptors, plan, record) on the device and compares every target with the
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--list]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M] [--list]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -96,6 +96,7 @@ fn main() -> ExitCode {
         validation: !flag("--no-validation"),
         resolve_prefix: flag("--prefix"),
         tolerance: arg("--tolerance"),
+        from: arg("--from").and_then(|v| v.parse().ok()),
     };
     match run(&trace, &oracle, &cap, &programs, &cfg) {
         Ok(rep) => {
