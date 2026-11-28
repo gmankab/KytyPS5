@@ -58,6 +58,9 @@ pub struct RunConfig {
     pub stage_repeats: usize,
     /// Stage timing with resident memory: no walker guard, direct table reads.
     pub direct_stage_timing: bool,
+    /// Batched contract-path passes over the timing frame at these thread counts (outputs
+    /// compared byte for byte with the 1-thread pass).
+    pub scale_threads: Vec<usize>,
 }
 
 impl Default for RunConfig {
@@ -82,6 +85,7 @@ impl Default for RunConfig {
             alt: HashMap::new(),
             stage_repeats: 0,
             direct_stage_timing: true,
+            scale_threads: Vec::new(),
         }
     }
 }
@@ -722,6 +726,11 @@ pub fn run(
             acq as f64 / 1e6
         );
     }
+    if let Some(tf) = cfg.timing_frame
+        && !cfg.scale_threads.is_empty()
+    {
+        scale(&mut stage, &ops, &ud, tf, &map, cfg)?;
+    }
     rep.heap_time = Duration::from_nanos(heap_ns);
     rep.heap = stage.heap.lock().unwrap().counters;
     rep.counters = stage.counters;
@@ -800,6 +809,102 @@ fn key_diff(ours: &ProgramKey, theirs: Option<&ProgramKey>, code_hash: u64, udc:
         t.static_state.len(),
         words.join(" ")
     )
+}
+
+/// Contract-path passes over one frame (memory resident): wall time per frame at each thread
+/// count, the serial pre/post-pass shares, and byte equality with the 1-thread output.
+fn scale(
+    stage: &mut ResolveStage<'_>,
+    ops: &[ScanOp],
+    ud: &[u32],
+    tf: u32,
+    map: &GuestMap<'_>,
+    cfg: &RunConfig,
+) -> Result<()> {
+    stage.verify = false;
+    stage.direct_reads = cfg.direct_stage_timing;
+    let reader = MapReader(map);
+    let idx: Vec<usize> = (0..ops.len())
+        .filter(|&i| ops[i].frame.unwrap_or(0) == tf)
+        .collect();
+    let reps = cfg.timing_repeats.max(1);
+    let mut out = psvi_ir::resolved::ResolvedSegment::default();
+    // One pass: pre-pass (items), parallel phase + post-pass (resolve_items).
+    let pass = |stage: &mut ResolveStage<'_>,
+                out: &mut psvi_ir::resolved::ResolvedSegment|
+     -> (Duration, Duration) {
+        out.clear();
+        let t = Instant::now();
+        let items: Vec<crate::work::Item<'_>> = idx
+            .iter()
+            .filter_map(|&i| {
+                let op = &ops[i];
+                Some(crate::work::Item {
+                    id: psvi_ir::OpId::new(0, i as u32, op.queue, op.frame.unwrap_or(0)),
+                    index: i as u32,
+                    packet: op.packet(),
+                    op: &op.op,
+                    snapshot: op.snapshot,
+                    regs: stage.regs(op.snapshot)?,
+                    user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
+                    counts: op.ud.counts,
+                })
+            })
+            .collect();
+        let pre = t.elapsed();
+        let _ = stage.resolve_items(&reader, &items, out);
+        (t.elapsed(), pre)
+    };
+    // Warm until the state repeats (GPU-written set, heap state), then take the reference.
+    stage.threads = 1;
+    let mut reference = psvi_ir::resolved::ResolvedSegment::default();
+    pass(stage, &mut reference);
+    pass(stage, &mut reference);
+    pass(stage, &mut out);
+    println!(
+        "SCALING frame {tf}: {} ops ({} emitted); 1-thread passes repeat exactly: {}",
+        idx.len(),
+        out.ops.len(),
+        out == reference
+    );
+    for &n in &cfg.scale_threads {
+        stage.threads = n;
+        let c0 = stage.counters;
+        let ph0 = stage.phase_ns;
+        let mut best = Duration::MAX;
+        let mut best_pre = Duration::ZERO;
+        let mut same = true;
+        if n == 1 {
+            perf_ctl("enable");
+        }
+        for _ in 0..reps {
+            let (e, pre) = pass(stage, &mut out);
+            same &= out == reference;
+            if e < best {
+                best = e;
+                best_pre = pre;
+            }
+        }
+        if n == 1 {
+            perf_ctl("disable");
+        }
+        let c = stage.counters;
+        let ph = stage.phase_ns;
+        let k = (reps * idx.len()).max(1) as f64;
+        println!(
+            "  {n} thread(s): best wall {:.2} ms/frame = {:.2} us/op; pre-pass {:.3} us/op (best pass), parallel {:.2} us/op, post-pass {:.3} us/op (means); serial redos/op: calls {:.4} unknown {:.4} mismatch {:.4}; output identical to 1 thread: {same}",
+            best.as_secs_f64() * 1e3,
+            best.as_secs_f64() * 1e6 / idx.len().max(1) as f64,
+            best_pre.as_secs_f64() * 1e6 / idx.len().max(1) as f64,
+            (ph[0] - ph0[0]) as f64 / 1e3 / k,
+            (ph[1] - ph0[1]) as f64 / 1e3 / k,
+            (c.serial_calls - c0.serial_calls) as f64 / k,
+            (c.serial_unknown - c0.serial_unknown) as f64 / k,
+            (c.serial_mismatch - c0.serial_mismatch) as f64 / k,
+        );
+    }
+    stage.threads = 1;
+    Ok(())
 }
 
 /// Enables/disables an outside `perf stat --control fifo:CTL,ACK -D -1` around a measured section

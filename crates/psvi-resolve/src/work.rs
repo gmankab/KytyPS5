@@ -515,8 +515,11 @@ impl Shared<'_> {
             // Program lookup by our key; programs with GPU-selected calls are linked and
             // translated live (the old renderer never stores them): serial only.
             let mut function_code: Option<(u64, Vec<u32>)> = None;
-            let plan: Arc<Plan> = match self.programs.plan(key_hash) {
-                Some(p) => p.clone(),
+            // Borrowed from the programs (no shared refcount traffic per stage); owned only for
+            // a live call-program link.
+            let linked_plan: Arc<Plan>;
+            let plan: &Arc<Plan> = match self.programs.plan(key_hash) {
+                Some(p) => p,
                 None => {
                     let linked = if sd.compute.is_some() {
                         match calls.as_deref_mut() {
@@ -545,7 +548,8 @@ impl Shared<'_> {
                         Some((plan, link, code)) => {
                             function_code = Some((link, code));
                             op.counters.live_links += 1;
-                            plan
+                            linked_plan = plan;
+                            &linked_plan
                         }
                         None => {
                             op.counters.no_program += 1;
@@ -587,7 +591,7 @@ impl Shared<'_> {
                 heap_rows: Some(&rows),
             };
             let timed = self.detail.then(std::time::Instant::now);
-            let walk = w.scratch.walk(&plan, &input);
+            let walk = w.scratch.walk(plan, &input);
             let heap_start = w.heap_log.len();
             let acquired = heap.acquired() > 0;
             if let (Some(t), true) = (timed, acquired) {
@@ -622,7 +626,7 @@ impl Shared<'_> {
                             key_hash,
                             desc: sd,
                             walk: Some(Err(e.to_string())),
-                            plan: Some(plan),
+                            plan: Some(plan.clone()),
                             heap: answers,
                             live_call: function_code.is_some(),
                         });
@@ -825,7 +829,7 @@ impl Shared<'_> {
                 writes: Span32::since(&w.writes, writes_before),
             });
             if self.detail {
-                let mut r = stage_from_output(&out, &plan, self.oracle_bytes);
+                let mut r = stage_from_output(&out, plan, self.oracle_bytes);
                 r.module_id = module_id;
                 let answers = w.heap_log[heap_start..]
                     .iter()
@@ -836,7 +840,7 @@ impl Shared<'_> {
                     key_hash,
                     desc: sd,
                     walk: Some(Ok(r)),
-                    plan: Some(plan),
+                    plan: Some(plan.clone()),
                     heap: answers,
                     live_call: function_code.is_some(),
                 });

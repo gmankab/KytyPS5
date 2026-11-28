@@ -168,6 +168,8 @@ pub struct ResolveStage<'p> {
     /// Worker threads of the parallel phase (1 = the calling thread only).
     pub threads: usize,
     pub counters: StageCounters,
+    /// Nanoseconds in the parallel phase and in the post-pass (cumulative).
+    pub phase_ns: [u64; 2],
 }
 
 impl<'p> ResolveStage<'p> {
@@ -188,6 +190,7 @@ impl<'p> ResolveStage<'p> {
             direct_reads: false,
             threads: 1,
             counters: StageCounters::default(),
+            phase_ns: [0; 2],
         })
     }
 
@@ -340,6 +343,7 @@ impl<'p> ResolveStage<'p> {
         }
         let threads = threads.min(self.workers.len().saturating_sub(1)).max(1);
         let detail = self.verify || legacy.is_some();
+        let t_par = std::time::Instant::now();
         // ---- parallel phase (workers 0..threads; the last worker is kept for serial redos) ----
         let heap_answers = &self.heap_answers;
         let rows_guard = self.rows.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,6 +391,8 @@ impl<'p> ResolveStage<'p> {
             });
         }
         drop(rows_guard);
+        let t_post = std::time::Instant::now();
+        self.phase_ns[0] += (t_post - t_par).as_nanos() as u64;
         // ---- post-pass, in item order ----
         let mut at: Vec<(u16, u32)> = vec![(u16::MAX, 0); items.len()];
         for (wi, w) in self.workers[..threads].iter().enumerate() {
@@ -410,6 +416,7 @@ impl<'p> ResolveStage<'p> {
                 legacy.as_deref_mut(),
             ));
         }
+        self.phase_ns[1] += t_post.elapsed().as_nanos() as u64;
         results
     }
 

@@ -88,9 +88,18 @@ fn store_read_translate_emit_identical() {
         assert_eq!(stored.samplers().len() as u32, si.sampler_count);
         assert_eq!(stored.sampled_pairs().len() as u32, si.sampled_pair_count);
         assert_eq!(stored.address_bases().len() as u32, si.address_base_count);
-        assert_eq!(stored.user_address_bases().len() as u32, si.user_address_base_count);
-        assert_eq!(stored.user_data_registers().len() as u32, si.user_data_register_count);
-        assert_eq!(stored.rect_parameters().len() as u32, si.rect_parameter_count);
+        assert_eq!(
+            stored.user_address_bases().len() as u32,
+            si.user_address_base_count
+        );
+        assert_eq!(
+            stored.user_data_registers().len() as u32,
+            si.user_data_register_count
+        );
+        assert_eq!(
+            stored.rect_parameters().len() as u32,
+            si.rect_parameter_count
+        );
         assert_eq!(m.buffers(), stored.buffers());
         assert_eq!(m.images(), stored.images());
         assert_eq!(m.samplers(), stored.samplers());

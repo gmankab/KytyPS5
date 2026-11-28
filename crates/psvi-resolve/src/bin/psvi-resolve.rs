@@ -146,6 +146,9 @@ fn main() -> ExitCode {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
         direct_stage_timing: !flag("--guarded-stage-timing"),
+        scale_threads: arg("--scale")
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_default(),
         ..Default::default()
     };
     let rep = match run(&cap, oracle.as_ref(), &programs, &cfg) {
