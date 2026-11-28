@@ -42,10 +42,18 @@ unsafe extern "system" {
 pub fn alloc_watched(addr: u64, len: usize) -> Result<u64> {
     // SAFETY: plain allocation call.
     let p = unsafe {
-        VirtualAlloc(addr as *mut c_void, len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        VirtualAlloc(
+            addr as *mut c_void,
+            len,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        )
     };
     if p.is_null() {
-        return Err(Error::Os("VirtualAlloc(MEM_WRITE_WATCH)", std::io::Error::last_os_error()));
+        return Err(Error::Os(
+            "VirtualAlloc(MEM_WRITE_WATCH)",
+            std::io::Error::last_os_error(),
+        ));
     }
     Ok(p as u64)
 }
@@ -60,7 +68,10 @@ unsafe impl Send for WriteWatchTracker {}
 
 impl WriteWatchTracker {
     pub fn new() -> Self {
-        Self { set: RangeSet::new(), buf: vec![std::ptr::null_mut(); 65536] }
+        Self {
+            set: RangeSet::new(),
+            buf: vec![std::ptr::null_mut(); 65536],
+        }
     }
 }
 

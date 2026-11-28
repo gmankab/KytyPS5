@@ -16,7 +16,11 @@ fn read(addr: u64) -> u64 {
 }
 
 fn driver(m: &Mapping, mech: BMechanism) -> (FrameDriver, Vec<signal::HookId>) {
-    let d = FrameDriver::new(Config { window: m.base..m.base + m.len, b_mechanism: mech }).unwrap();
+    let d = FrameDriver::new(Config {
+        window: m.base..m.base + m.len,
+        b_mechanism: mech,
+    })
+    .unwrap();
     let mut ids = Vec::new();
     let hooks = d.fault_hooks();
     if !hooks.is_empty() {
@@ -245,8 +249,11 @@ fn gpu_owned_fetch_on_read() {
         assert!(g != libc::MAP_FAILED && a != libc::MAP_FAILED);
         (g as u64, a as u64)
     };
-    let mut d = FrameDriver::new(Config { window: guest..guest + len as u64, b_mechanism: BMechanism::UffdAsync })
-        .unwrap();
+    let mut d = FrameDriver::new(Config {
+        window: guest..guest + len as u64,
+        b_mechanism: BMechanism::UffdAsync,
+    })
+    .unwrap();
     let fetch_calls = Arc::new(AtomicU64::new(0));
     let fc = Arc::clone(&fetch_calls);
     d.enable_gpu_owned(
@@ -255,12 +262,18 @@ fn gpu_owned_fetch_on_read() {
             fc.fetch_add(1, Ordering::Relaxed);
             // "GPU data": word i = 0xE000 + i.
             for i in 0..(r.end - r.start) / 8 {
-                unsafe { (*((dst + i * 8) as *const AtomicU64)).store(0xE000 + i, Ordering::Relaxed) };
+                unsafe {
+                    (*((dst + i * 8) as *const AtomicU64)).store(0xE000 + i, Ordering::Relaxed)
+                };
             }
         }),
     );
     let router = signal::install().unwrap();
-    let ids: Vec<_> = d.fault_hooks().into_iter().map(|h| router.add(h).unwrap()).collect();
+    let ids: Vec<_> = d
+        .fault_hooks()
+        .into_iter()
+        .map(|h| router.add(h).unwrap())
+        .collect();
     let c = d.coherence();
     let r = guest + 4096..guest + 4096 + 16384;
     unsafe { d.declare(r.clone(), Class::E).unwrap() };

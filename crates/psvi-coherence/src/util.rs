@@ -53,7 +53,10 @@ pub unsafe fn hash_page(addr: u64) -> u64 {
 pub fn thread_cpu_ns() -> u64 {
     #[cfg(unix)]
     {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: valid out pointer; CLOCK_THREAD_CPUTIME_ID is always available on Linux.
         let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
         if r == 0 {

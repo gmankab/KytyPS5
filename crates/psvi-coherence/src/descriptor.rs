@@ -28,12 +28,16 @@ pub struct TableView {
 impl TableView {
     /// True if slot `slot` changed after `epoch` (out-of-range slots: true).
     pub fn slot_changed(&self, slot: u32, epoch: u64) -> bool {
-        self.slot_epoch.get(slot as usize).is_none_or(|e| e.load(Ordering::Acquire) > epoch)
+        self.slot_epoch
+            .get(slot as usize)
+            .is_none_or(|e| e.load(Ordering::Acquire) > epoch)
     }
 
     /// Epoch of the last detected change of `slot` (0: never since registration).
     pub fn slot_epoch(&self, slot: u32) -> u64 {
-        self.slot_epoch.get(slot as usize).map_or(u64::MAX, |e| e.load(Ordering::Acquire))
+        self.slot_epoch
+            .get(slot as usize)
+            .map_or(u64::MAX, |e| e.load(Ordering::Acquire))
     }
 }
 
@@ -57,7 +61,11 @@ impl DescriptorTable {
             count,
             slot_epoch: (0..count).map(|_| AtomicU64::new(0)).collect(),
         });
-        let mut t = Self { view, shadow: Vec::new(), words: Vec::new() };
+        let mut t = Self {
+            view,
+            shadow: Vec::new(),
+            words: Vec::new(),
+        };
         let len = t.len();
         t.shadow = vec![0; len as usize];
         let mut shadow = std::mem::take(&mut t.shadow);
@@ -120,7 +128,10 @@ impl DescriptorTable {
             for k in 0..(end - first) {
                 let o = (k * ss) as usize;
                 let so = ((first + k) * ss) as usize;
-                let (a, b) = (&buf[o..o + ss as usize], &mut self.shadow[so..so + ss as usize]);
+                let (a, b) = (
+                    &buf[o..o + ss as usize],
+                    &mut self.shadow[so..so + ss as usize],
+                );
                 if a != b {
                     b.copy_from_slice(a);
                     self.view.slot_epoch[(first + k) as usize].store(epoch, Ordering::Release);

@@ -183,7 +183,11 @@ impl UffdTracker {
             },
         };
         let try_api = |fd: &OwnedFd, features: u64| -> Option<u64> {
-            let mut api = UffdioApi { api: UFFD_API, features, ioctls: 0 };
+            let mut api = UffdioApi {
+                api: UFFD_API,
+                features,
+                ioctls: 0,
+            };
             // SAFETY: valid uffdio_api; UFFDIO_API is accepted once per fd, so a failed attempt
             // is retried on a fresh fd.
             let r = unsafe { libc::ioctl(fd.as_raw_fd(), UFFDIO_API, &mut api) };
@@ -202,7 +206,9 @@ impl UffdTracker {
             }
         };
         if granted & UFFD_FEATURE_WP_ASYNC == 0 {
-            return Err(Error::Unsupported("UFFD_FEATURE_WP_ASYNC not granted".into()));
+            return Err(Error::Unsupported(
+                "UFFD_FEATURE_WP_ASYNC not granted".into(),
+            ));
         }
         let pagemap = File::open("/proc/self/pagemap").map_err(|e| Error::Os("open pagemap", e))?;
         Ok(Self {
@@ -222,14 +228,68 @@ impl UffdTracker {
         self.info
     }
 
+    /// Experiment hook: registers `range` for write-protect without arming it and without
+    /// recording it in the tracked set.
+    ///
+    /// # Safety
+    /// As [`WriteTracker::register`].
+    pub unsafe fn register_vma_only(&mut self, range: Range<u64>) -> Result<()> {
+        let mut reg = UffdioRegister {
+            range: UffdioRange {
+                start: range.start,
+                len: range.end - range.start,
+            },
+            mode: UFFDIO_REGISTER_MODE_WP,
+            ioctls: 0,
+        };
+        // SAFETY: valid argument; caller owns the range.
+        if unsafe { libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_REGISTER, &mut reg) } != 0 {
+            return Err(Error::Os(
+                "UFFDIO_REGISTER",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Experiment hook: (un)write-protects `range` (must be registered).
+    pub fn set_writeprotect(&self, range: Range<u64>, on: bool) -> Result<()> {
+        self.writeprotect(&range, on)
+    }
+
+    /// Experiment hook: one scan of `range` for written pages (optionally re-protecting them).
+    /// Returns the number of ioctls.
+    pub fn scan_written(
+        &mut self,
+        range: Range<u64>,
+        wp_matching: bool,
+        out: &mut Vec<Range<u64>>,
+    ) -> Result<u64> {
+        pagemap_scan(
+            &self.pagemap,
+            range,
+            if wp_matching { PM_SCAN_WP_MATCHING } else { 0 },
+            PAGE_IS_WRITTEN | PAGE_IS_WPALLOWED,
+            PAGE_IS_WRITTEN,
+            &mut self.buf,
+            out,
+        )
+    }
+
     fn writeprotect(&self, r: &Range<u64>, on: bool) -> Result<()> {
         let mut wp = UffdioWriteprotect {
-            range: UffdioRange { start: r.start, len: r.end - r.start },
+            range: UffdioRange {
+                start: r.start,
+                len: r.end - r.start,
+            },
             mode: if on { UFFDIO_WRITEPROTECT_MODE_WP } else { 0 },
         };
         // SAFETY: valid argument; the range is registered with this uffd.
         if unsafe { libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_WRITEPROTECT, &mut wp) } != 0 {
-            return Err(Error::Os("UFFDIO_WRITEPROTECT", std::io::Error::last_os_error()));
+            return Err(Error::Os(
+                "UFFDIO_WRITEPROTECT",
+                std::io::Error::last_os_error(),
+            ));
         }
         Ok(())
     }
@@ -243,13 +303,19 @@ impl WriteTracker for UffdTracker {
     unsafe fn register(&mut self, range: Range<u64>) -> Result<()> {
         for part in self.set.missing(range.clone()) {
             let mut reg = UffdioRegister {
-                range: UffdioRange { start: part.start, len: part.end - part.start },
+                range: UffdioRange {
+                    start: part.start,
+                    len: part.end - part.start,
+                },
                 mode: UFFDIO_REGISTER_MODE_WP,
                 ioctls: 0,
             };
             // SAFETY: valid argument; the caller owns the range (trait contract).
             if unsafe { libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_REGISTER, &mut reg) } != 0 {
-                return Err(Error::Os("UFFDIO_REGISTER", std::io::Error::last_os_error()));
+                return Err(Error::Os(
+                    "UFFDIO_REGISTER",
+                    std::io::Error::last_os_error(),
+                ));
             }
             self.writeprotect(&part, true)?;
             self.set.insert(part);
@@ -260,10 +326,16 @@ impl WriteTracker for UffdTracker {
     fn unregister(&mut self, range: Range<u64>) -> Result<()> {
         for part in self.set.remove(range) {
             let _ = self.writeprotect(&part, false);
-            let mut r = UffdioRange { start: part.start, len: part.end - part.start };
+            let mut r = UffdioRange {
+                start: part.start,
+                len: part.end - part.start,
+            };
             // SAFETY: valid argument.
             if unsafe { libc::ioctl(self.uffd.as_raw_fd(), UFFDIO_UNREGISTER, &mut r) } != 0 {
-                return Err(Error::Os("UFFDIO_UNREGISTER", std::io::Error::last_os_error()));
+                return Err(Error::Os(
+                    "UFFDIO_UNREGISTER",
+                    std::io::Error::last_os_error(),
+                ));
             }
         }
         Ok(())

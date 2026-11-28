@@ -70,7 +70,10 @@ fn hash_anon() {
 fn softdirty_loses_writes_or_not() {
     // Documented defect: read-then-clear is not atomic. The test only records the outcome.
     let r = run(&cfg(Mech::SoftDirtyScan, Backing::Anon)).expect("run");
-    eprintln!("soft-dirty: writes {} missed {} fp {}", r.tracked_writes, r.missed, r.false_positive_pages);
+    eprintln!(
+        "soft-dirty: writes {} missed {} fp {}",
+        r.tracked_writes, r.missed, r.false_positive_pages
+    );
     assert!(r.frames > 5);
 }
 

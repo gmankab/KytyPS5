@@ -452,7 +452,10 @@ impl FrameDriver {
 
     unsafe fn apply(&mut self, range: Range<u64>, class: Class, stamp: u64) -> Result<u64> {
         let r = page_align(range);
-        let (Some(first), Some(_)) = (self.shared.idx(r.start), self.shared.idx(r.end.saturating_sub(1))) else {
+        let (Some(first), Some(_)) = (
+            self.shared.idx(r.start),
+            self.shared.idx(r.end.saturating_sub(1)),
+        ) else {
             return Err(Error::OutOfWindow(r));
         };
         let end = first + (r.end - r.start) / PAGE;
@@ -478,10 +481,17 @@ impl FrameDriver {
                 armed = r.end - r.start;
             }
             #[cfg(not(unix))]
-            Class::E => return Err(Error::Unsupported("class E needs a fault handler port".into())),
+            Class::E => {
+                return Err(Error::Unsupported(
+                    "class E needs a fault handler port".into(),
+                ));
+            }
             #[cfg(unix)]
             Class::E => {
-                let g = self.gpu.as_ref().ok_or_else(|| Error::Unsupported("class E not enabled".into()))?;
+                let g = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| Error::Unsupported("class E not enabled".into()))?;
                 // SAFETY: forwarded contract.
                 unsafe { g.mark(r.clone())? };
             }
@@ -497,7 +507,12 @@ impl FrameDriver {
     ///
     /// # Safety
     /// As [`Self::declare`] for class B.
-    pub unsafe fn register_table(&mut self, base: u64, slot_size: u32, count: u32) -> Result<(usize, Arc<TableView>)> {
+    pub unsafe fn register_table(
+        &mut self,
+        base: u64,
+        slot_size: u32,
+        count: u32,
+    ) -> Result<(usize, Arc<TableView>)> {
         let t = DescriptorTable::new(base, slot_size, count)?;
         let view = t.view();
         // SAFETY: forwarded contract.
@@ -511,7 +526,11 @@ impl FrameDriver {
     pub fn begin_frame(&mut self) -> Result<FrameReport> {
         let c0 = thread_cpu_ns();
         let new = self.shared.epoch() + 1;
-        let mut rep = FrameReport { epoch: new, tracker: Some(self.tracker.kind()), ..Default::default() };
+        let mut rep = FrameReport {
+            epoch: new,
+            tracker: Some(self.tracker.kind()),
+            ..Default::default()
+        };
         // Class E ranges the CPU fetched become class B (stamped: CPU may write them now).
         #[cfg(unix)]
         if let Some(g) = &self.gpu {
@@ -539,17 +558,21 @@ impl FrameDriver {
                 Msg::Track(r) => {
                     // First sightings: only still-requested pages become B.
                     let r = page_align(r);
-                    let Some(first) = self.shared.idx(r.start) else { continue };
+                    let Some(first) = self.shared.idx(r.start) else {
+                        continue;
+                    };
                     let n = (r.end - r.start) / PAGE;
                     let mut p = first;
                     while p < first + n {
-                        if self.shared.page[p as usize].load(Ordering::Acquire) >> 56 != S_REQUESTED {
+                        if self.shared.page[p as usize].load(Ordering::Acquire) >> 56 != S_REQUESTED
+                        {
                             p += 1;
                             continue;
                         }
                         let s = p;
                         while p < first + n
-                            && self.shared.page[p as usize].load(Ordering::Acquire) >> 56 == S_REQUESTED
+                            && self.shared.page[p as usize].load(Ordering::Acquire) >> 56
+                                == S_REQUESTED
                         {
                             p += 1;
                         }
@@ -591,7 +614,9 @@ impl FrameDriver {
         rep.collect = self.tracker.collect(&mut self.runs)?;
         rep.hashed = self.hot.collect(&mut self.runs)?;
         for r in &self.runs {
-            let Some(first) = self.shared.idx(r.start) else { continue };
+            let Some(first) = self.shared.idx(r.start) else {
+                continue;
+            };
             let end = (first + (r.end - r.start) / PAGE).min(self.shared.pages);
             rep.stamped_pages += self.shared.stamp(first, end, new);
         }

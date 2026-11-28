@@ -56,7 +56,10 @@ impl FaultHook for GpuOwnedTable {
             if st == FREE {
                 continue;
             }
-            let (a, b) = (s.start.load(Ordering::Acquire), s.end.load(Ordering::Acquire));
+            let (a, b) = (
+                s.start.load(Ordering::Acquire),
+                s.end.load(Ordering::Acquire),
+            );
             if addr < a || addr >= b {
                 continue;
             }
@@ -111,7 +114,11 @@ impl GpuOwned {
     /// `alias_offset`: alias address minus guest address of the backing alias.
     pub fn new(alias_offset: i64, fetch: Box<FetchFn>) -> Self {
         let slots = (0..CAPACITY)
-            .map(|_| Slot { start: AtomicU64::new(0), end: AtomicU64::new(0), state: AtomicU32::new(FREE) })
+            .map(|_| Slot {
+                start: AtomicU64::new(0),
+                end: AtomicU64::new(0),
+                state: AtomicU32::new(FREE),
+            })
             .collect();
         Self {
             table: Arc::new(GpuOwnedTable {
@@ -136,7 +143,9 @@ impl GpuOwned {
     /// no code may hold a lock that the fetch callback needs while touching it.
     pub unsafe fn mark(&self, range: Range<u64>) -> Result<()> {
         if range.start % PAGE != 0 || range.end % PAGE != 0 || range.is_empty() {
-            return Err(Error::Invalid(format!("unaligned GPU-owned range {range:#x?}")));
+            return Err(Error::Invalid(format!(
+                "unaligned GPU-owned range {range:#x?}"
+            )));
         }
         let s = self
             .table
@@ -150,11 +159,18 @@ impl GpuOwned {
         // SAFETY: caller contract; the slot is published before the protection change, so any
         // fault finds it.
         let rc = unsafe {
-            libc::mprotect(range.start as *mut libc::c_void, (range.end - range.start) as usize, libc::PROT_NONE)
+            libc::mprotect(
+                range.start as *mut libc::c_void,
+                (range.end - range.start) as usize,
+                libc::PROT_NONE,
+            )
         };
         if rc != 0 {
             s.state.store(FREE, Ordering::Release);
-            return Err(Error::Os("mprotect(PROT_NONE)", std::io::Error::last_os_error()));
+            return Err(Error::Os(
+                "mprotect(PROT_NONE)",
+                std::io::Error::last_os_error(),
+            ));
         }
         Ok(())
     }
@@ -165,7 +181,9 @@ impl GpuOwned {
             if s.state.load(Ordering::Acquire) == OWNED
                 && s.start.load(Ordering::Acquire) == range.start
                 && s.end.load(Ordering::Acquire) == range.end
-                && s.state.compare_exchange(OWNED, FETCHING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                && s.state
+                    .compare_exchange(OWNED, FETCHING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 // SAFETY: restoring access to memory the caller marked.
                 unsafe {
@@ -194,6 +212,9 @@ impl GpuOwned {
 
     /// (faults, fetches) so far.
     pub fn counters(&self) -> (u64, u64) {
-        (self.table.faults.load(Ordering::Relaxed), self.table.fetches.load(Ordering::Relaxed))
+        (
+            self.table.faults.load(Ordering::Relaxed),
+            self.table.fetches.load(Ordering::Relaxed),
+        )
     }
 }

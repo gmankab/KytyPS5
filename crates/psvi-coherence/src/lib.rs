@@ -20,10 +20,10 @@ pub mod util;
 #[cfg(target_os = "linux")]
 pub mod workload;
 
-#[cfg(unix)]
-pub mod gpu_owned;
 #[cfg(feature = "cache")]
 pub mod cache_adapter;
+#[cfg(unix)]
+pub mod gpu_owned;
 #[cfg(target_os = "linux")]
 pub mod mprotect;
 #[cfg(target_os = "linux")]

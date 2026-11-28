@@ -37,8 +37,16 @@ fn main() {
             "--writers" => cfg.writers = v.parse().expect("writers"),
             "--cold" => cfg.cold_pages_per_frame = v.parse().expect("cold"),
             "--hot" => cfg.hot_pages = v.parse().expect("hot"),
-            "--unreg-mib" => cfg.unregistered_bytes_per_frame = v.parse::<u64>().expect("mib") << 20,
-            "--hz" => cfg.hz = if v == "0" { None } else { Some(v.parse().expect("hz")) },
+            "--unreg-mib" => {
+                cfg.unregistered_bytes_per_frame = v.parse::<u64>().expect("mib") << 20
+            }
+            "--hz" => {
+                cfg.hz = if v == "0" {
+                    None
+                } else {
+                    Some(v.parse().expect("hz"))
+                }
+            }
             "--seconds" => cfg.duration = Duration::from_secs_f64(v.parse().expect("seconds")),
             "--no-verify" => {
                 cfg.verify = false;
@@ -76,7 +84,9 @@ tracked_writes={} missed={} fp_pages/frame={:.1}",
         cfg.mech.name(),
         cfg.backing,
         cfg.writers,
-        cfg.hz.map(|h| h.to_string()).unwrap_or_else(|| "max".into()),
+        cfg.hz
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "max".into()),
         r.frames,
         fps,
         reg_gib,
@@ -87,7 +97,11 @@ tracked_writes={} missed={} fp_pages/frame={:.1}",
         cc[2] as f64 / 1e3,
         cw[0] as f64 / 1e3,
         cw[2] as f64 / 1e3,
-        if reg_gib > 0.0 { cc[0] as f64 / 1e3 / reg_gib } else { 0.0 },
+        if reg_gib > 0.0 {
+            cc[0] as f64 / 1e3 / reg_gib
+        } else {
+            0.0
+        },
         r.collect_stats.dirty_pages as f64 / r.frames.max(1) as f64,
         r.collect_stats.syscalls as f64 / r.frames.max(1) as f64,
         wl[0],

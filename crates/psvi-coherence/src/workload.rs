@@ -185,7 +185,8 @@ impl Mapping {
                     0,
                 ),
                 Backing::Memfd => {
-                    let fd = libc::memfd_create(c"psvi-coherence-bench".as_ptr(), libc::MFD_CLOEXEC);
+                    let fd =
+                        libc::memfd_create(c"psvi-coherence-bench".as_ptr(), libc::MFD_CLOEXEC);
                     if fd < 0 {
                         return Err(Error::Os("memfd_create", std::io::Error::last_os_error()));
                     }
@@ -244,7 +245,8 @@ pub struct Layout {
 pub fn layout(cfg: &Config, base: u64) -> Layout {
     let mut rng = Rng(cfg.seed | 1);
     // Ranges fill on average 62.5% of their slot.
-    let area = ((cfg.registered_bytes as f64 / 0.625) as u64).min(cfg.total_bytes * 7 / 8) & !(PAGE - 1);
+    let area =
+        ((cfg.registered_bytes as f64 / 0.625) as u64).min(cfg.total_bytes * 7 / 8) & !(PAGE - 1);
     let n = cfg.ranges.max(1) as u64;
     let slot = (area / n) & !(PAGE - 1);
     let mut ranges = Vec::new();
@@ -270,12 +272,18 @@ pub fn layout(cfg: &Config, base: u64) -> Layout {
     hot.sort_unstable();
     hot.dedup();
     let heap = (n * slot)..cfg.total_bytes;
-    Layout { ranges, reg_pages, hot, heap }
+    Layout {
+        ranges,
+        reg_pages,
+        hot,
+        heap,
+    }
 }
 
 type Hook = Arc<dyn signal::FaultHook>;
+type Made = (Option<Box<dyn WriteTracker>>, Option<Hook>);
 
-fn make_tracker(cfg: &Config, map: &Mapping) -> Result<(Option<Box<dyn WriteTracker>>, Option<Hook>)> {
+fn make_tracker(cfg: &Config, map: &Mapping) -> Result<Made> {
     Ok(match cfg.mech {
         Mech::None => (None, None),
         Mech::Mprotect => {
@@ -284,8 +292,14 @@ fn make_tracker(cfg: &Config, map: &Mapping) -> Result<(Option<Box<dyn WriteTrac
             (Some(Box::new(t)), Some(h))
         }
         Mech::Uffd => (Some(Box::new(UffdTracker::new()?)), None),
-        Mech::SoftDirtyPagemap => (Some(Box::new(SoftDirtyTracker::new(SoftDirtyRead::Pagemap)?)), None),
-        Mech::SoftDirtyScan => (Some(Box::new(SoftDirtyTracker::new(SoftDirtyRead::Scan)?)), None),
+        Mech::SoftDirtyPagemap => (
+            Some(Box::new(SoftDirtyTracker::new(SoftDirtyRead::Pagemap)?)),
+            None,
+        ),
+        Mech::SoftDirtyScan => (
+            Some(Box::new(SoftDirtyTracker::new(SoftDirtyRead::Scan)?)),
+            None,
+        ),
         Mech::Hash => (Some(Box::new(HashTracker::new())), None),
     })
 }
@@ -312,13 +326,7 @@ const MAX_SAMPLES: usize = 2_000_000;
 const MAX_LOG: usize = 20_000_000;
 
 #[allow(clippy::too_many_arguments)]
-fn writer(
-    id: usize,
-    cfg: &Config,
-    base: u64,
-    lay: &Layout,
-    sh: &Shared,
-) -> WriterOut {
+fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> WriterOut {
     let mut out = WriterOut::default();
     let mut rng = Rng((cfg.seed ^ (0x9E37_79B9_7F4A_7C15u64.wrapping_mul(id as u64 + 1))) | 1);
     let w = cfg.writers.max(1);
@@ -364,8 +372,8 @@ fn writer(
         let mut ci = 0u64;
         for step in 0..total {
             // Interleave evenly: tracked write when its share of steps is due.
-            let do_tracked = ti < targets.len()
-                && (ci >= chunks || (ti as u64) * total <= step * n_t);
+            let do_tracked =
+                ti < targets.len() && (ci >= chunks || (ti as u64) * total <= step * n_t);
             if do_tracked {
                 let pg = targets[ti];
                 ti += 1;
@@ -413,10 +421,17 @@ fn writer(
 pub fn run(cfg: &Config) -> Result<Report> {
     let map = Mapping::new(cfg.total_bytes, cfg.backing)?;
     let lay = layout(cfg, map.base);
-    let mut rep = Report { ranges: lay.ranges.len(), ..Default::default() };
+    let mut rep = Report {
+        ranges: lay.ranges.len(),
+        ..Default::default()
+    };
     let (mut tracker, fault_hook) = make_tracker(cfg, &map)?;
     let mut hook = None;
-    let router = if fault_hook.is_some() { Some(signal::install()?) } else { None };
+    let router = if fault_hook.is_some() {
+        Some(signal::install()?)
+    } else {
+        None
+    };
     if let (Some(r), Some(h)) = (router, fault_hook) {
         hook = Some(r.add(h)?);
     }
@@ -516,7 +531,10 @@ pub fn run(cfg: &Config) -> Result<Report> {
         }
         rep.frames = frame - 1;
         sh.stop.store(true, Ordering::Release);
-        let outs = handles.into_iter().map(|h| h.join().unwrap_or_default()).collect();
+        let outs = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect();
         res.map(|_| outs)
     })?;
     if let Some(t) = tracker.as_ref() {
@@ -584,8 +602,10 @@ fn verify(outs: &[WriterOut], reports: &[Vec<u32>], rep: &mut Report) {
     for (k, e) in expected.iter_mut().enumerate() {
         e.sort_unstable();
         e.dedup();
-        rep.false_positive_pages +=
-            reports[k].iter().filter(|p| e.binary_search(p).is_err()).count() as u64;
+        rep.false_positive_pages += reports[k]
+            .iter()
+            .filter(|p| e.binary_search(p).is_err())
+            .count() as u64;
     }
 }
 

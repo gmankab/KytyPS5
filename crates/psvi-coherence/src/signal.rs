@@ -67,12 +67,17 @@ pub fn install() -> Result<FaultRouter> {
     let cur = ROUTER.load(Ordering::Acquire);
     if !cur.is_null() {
         // SAFETY: published routers are leaked and never freed.
-        return Ok(FaultRouter { r: unsafe { &*cur } });
+        return Ok(FaultRouter {
+            r: unsafe { &*cur },
+        });
     }
     // SAFETY: querying the current disposition into a zeroed sigaction.
     let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut old) } != 0 {
-        return Err(Error::Os("sigaction query", std::io::Error::last_os_error()));
+        return Err(Error::Os(
+            "sigaction query",
+            std::io::Error::last_os_error(),
+        ));
     }
     let r = Box::into_raw(Box::new(Router {
         hooks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
@@ -87,7 +92,10 @@ pub fn install() -> Result<FaultRouter> {
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER | libc::SA_ONSTACK;
             unsafe { libc::sigemptyset(&mut sa.sa_mask) };
             if unsafe { libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut()) } != 0 {
-                return Err(Error::Os("sigaction install", std::io::Error::last_os_error()));
+                return Err(Error::Os(
+                    "sigaction install",
+                    std::io::Error::last_os_error(),
+                ));
             }
             // SAFETY: just published, leaked for the process lifetime.
             Ok(FaultRouter { r: unsafe { &*r } })
@@ -95,14 +103,18 @@ pub fn install() -> Result<FaultRouter> {
         Err(existing) => {
             // SAFETY: `r` was never published; reclaim it.
             drop(unsafe { Box::from_raw(r) });
-            Ok(FaultRouter { r: unsafe { &*existing } })
+            Ok(FaultRouter {
+                r: unsafe { &*existing },
+            })
         }
     }
 }
 
 #[cfg(not(unix))]
 pub fn install() -> Result<FaultRouter> {
-    Err(Error::Unsupported("signal router (use the host's exception handler)".into()))
+    Err(Error::Unsupported(
+        "signal router (use the host's exception handler)".into(),
+    ))
 }
 
 impl FaultRouter {

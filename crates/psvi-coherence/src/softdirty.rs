@@ -57,7 +57,9 @@ impl SoftDirtyTracker {
     }
 
     fn clear(&mut self) -> Result<()> {
-        self.clear_refs.write_all(b"4").map_err(|e| Error::Os("clear_refs", e))
+        self.clear_refs
+            .write_all(b"4")
+            .map_err(|e| Error::Os("clear_refs", e))
     }
 }
 

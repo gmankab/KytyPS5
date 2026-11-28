@@ -75,7 +75,11 @@ impl FaultHook for FaultTable {
         // SAFETY: the page is registered guest memory; making it writable restores its normal
         // protection. mprotect is async-signal-safe.
         let r = unsafe {
-            libc::mprotect(page as *mut libc::c_void, PAGE as usize, libc::PROT_READ | libc::PROT_WRITE)
+            libc::mprotect(
+                page as *mut libc::c_void,
+                PAGE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
         };
         if r != 0 {
             return FaultAction::NotMine;
@@ -96,7 +100,10 @@ impl MprotectTracker {
     /// Tracks pages inside `window` only. Install [`Self::hook`] in the process fault handler
     /// (or [`crate::signal::install`]) before registering anything.
     pub fn new(window: Range<u64>) -> Self {
-        Self { table: Arc::new(FaultTable::new(window)), set: RangeSet::new() }
+        Self {
+            table: Arc::new(FaultTable::new(window)),
+            set: RangeSet::new(),
+        }
     }
 
     /// The fault hook to install.
@@ -107,7 +114,11 @@ impl MprotectTracker {
     fn protect(r: &Range<u64>, prot: libc::c_int) -> Result<()> {
         // SAFETY: caller of register guaranteed ownership of the registered ranges.
         let rc = unsafe {
-            libc::mprotect(r.start as *mut libc::c_void, (r.end - r.start) as usize, prot)
+            libc::mprotect(
+                r.start as *mut libc::c_void,
+                (r.end - r.start) as usize,
+                prot,
+            )
         };
         if rc != 0 {
             return Err(Error::Os("mprotect", std::io::Error::last_os_error()));
@@ -150,7 +161,10 @@ impl WriteTracker for MprotectTracker {
         let t = &self.table;
         let mut st = CollectStats::default();
         let mut run: Option<Range<u64>> = None;
-        let flush = |run: &mut Option<Range<u64>>, out: &mut Vec<Range<u64>>, st: &mut CollectStats| -> Result<()> {
+        let flush = |run: &mut Option<Range<u64>>,
+                     out: &mut Vec<Range<u64>>,
+                     st: &mut CollectStats|
+         -> Result<()> {
             if let Some(r) = run.take() {
                 Self::protect(&r, libc::PROT_READ)?;
                 st.syscalls += 1;

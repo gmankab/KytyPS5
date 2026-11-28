@@ -134,12 +134,12 @@ mod tests {
         assert_eq!(s.insert(10..20), vec![10..20]);
         assert_eq!(s.insert(30..40), vec![30..40]);
         assert_eq!(s.insert(15..35), vec![20..30]);
-        assert_eq!(s.ranges(), &[10..40]);
+        assert_eq!(s.ranges().to_vec(), vec![10..40]);
         assert_eq!(s.remove(20..25), vec![20..25]);
         assert_eq!(s.ranges(), &[10..20, 25..40]);
         assert!(s.contains(10) && !s.contains(20) && s.contains(39) && !s.contains(40));
         assert_eq!(s.insert(20..25), vec![20..25]);
-        assert_eq!(s.ranges(), &[10..40]);
+        assert_eq!(s.ranges().to_vec(), vec![10..40]);
         assert_eq!(s.remove(0..100), vec![10..40]);
         assert!(s.is_empty());
         assert_eq!(page_align(1..4097), 0..8192);
