@@ -18,7 +18,7 @@ fn flags_upward_and_sideways_edges() {
         pkg("psvi-scan", &[("psvi-pm4", None), ("psvi-ir", None), ("psvi-sync", None)]), // stage -> stage
         pkg("psvi-ir", &[]),
         pkg("psvi-sync", &[]),
-        pkg("psvi-vk", &[("psvi-sync", None), ("psvi-scan", Some("dev"))]), // platform -> stage; dev ignored
+        pkg("psvi-vk", &[("psvi-sync", None), ("psvi-scan", Some("dev"))]), // device -> stage; dev ignored
         pkg("psvi-backend", &[("psvi-vk", None), ("psvi-scan", None), ("serde", None)]),
         pkg("psvi-cli", &[("psvi-backend", Some("build"))]),
         pkg("psvi-newcrate", &[("psvi-pm4", None)]),
@@ -40,21 +40,25 @@ fn flags_upward_and_sideways_edges() {
     assert_eq!(r.unclassified, ["psvi-newcrate"]);
     assert!(
         r.render()
-            .contains("VIOLATION: psvi-vk (layer 3 platform) depends on psvi-sync")
+            .contains("VIOLATION (new): psvi-vk (layer 2 device) depends on psvi-sync")
     );
 }
 
 #[test]
-fn known_exceptions_are_reported_not_failed_and_stale_ones_listed() {
+fn tracked_violations_still_fail_the_check_and_stale_ones_are_listed() {
     let meta = json!({"packages": [
         pkg("psvi-resolve", &[("psvi-shader", None)]),
         pkg("psvi-shader", &[]),
         pkg("psvi-compile", &[]),
+        pkg("psvi-backend", &[("psvi-vk", None)]),
+        pkg("psvi-vk", &[]),
+        pkg("psvi-cache", &[("psvi-vk", None)]), // stage -> device: allowed now
     ]});
     let r = check_metadata(&meta).unwrap();
-    assert!(r.ok(), "{}", r.render());
+    assert!(!r.ok(), "{}", r.render());
+    assert!(r.no_new_violations(), "{}", r.render());
     assert_eq!(r.violations.len(), 1);
-    assert!(r.violations[0].known.is_some());
+    assert_eq!(r.violations[0].tracked.map(|t| t.0), Some("RESOLVE2"));
     // psvi-resolve no longer uses psvi-guestmap here, psvi-compile none of its exceptions.
     assert!(
         r.stale_exceptions
@@ -80,5 +84,7 @@ fn workspace_dependency_direction() {
         }
     };
     eprint!("{}", r.render());
-    assert!(r.ok(), "{}", r.render());
+    // Tracked violations fail `check-deps` (ARCHITECTURE allows none) but not this test; a
+    // violation not in OPEN_VIOLATIONS does.
+    assert!(r.no_new_violations(), "{}", r.render());
 }

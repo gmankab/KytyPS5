@@ -10,7 +10,7 @@
 
 pub mod layers;
 
-use layers::{KNOWN_EXCEPTIONS, LAYERS, SAME_LAYER_EDGES, allowed_layers, layer_of};
+use layers::{LAYERS, OPEN_VIOLATIONS, SAME_LAYER_EDGES, allowed_layers, layer_of};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -30,8 +30,8 @@ pub struct Violation {
     pub layer: u8,
     pub dep: String,
     pub dep_layer: u8,
-    /// Listed in [`KNOWN_EXCEPTIONS`] (reported, does not fail the check).
-    pub known: Option<&'static str>,
+    /// Listed in [`OPEN_VIOLATIONS`]: (owner, fix). Still a violation.
+    pub tracked: Option<(&'static str, &'static str)>,
 }
 
 impl std::fmt::Display for Violation {
@@ -46,8 +46,8 @@ impl std::fmt::Display for Violation {
             self.dep_layer,
             layers::LAYER_NAMES[self.dep_layer as usize]
         )?;
-        if let Some(why) = self.known {
-            write!(f, " [known exception: {why}]")?;
+        if let Some((owner, fix)) = self.tracked {
+            write!(f, " [owner {owner}: {fix}]")?;
         }
         Ok(())
     }
@@ -61,17 +61,23 @@ pub struct Report {
     pub violations: Vec<Violation>,
     /// Workspace crates not in the layer table.
     pub unclassified: Vec<String>,
-    /// Exceptions in the table that no longer occur (remove them).
+    /// Entries of [`OPEN_VIOLATIONS`] that no longer occur (remove them).
     pub stale_exceptions: Vec<(&'static str, &'static str)>,
 }
 
 impl Report {
-    /// Violations that fail the check (not listed as known exceptions).
+    /// Violations not tracked in [`OPEN_VIOLATIONS`] (new debt).
     pub fn failures(&self) -> impl Iterator<Item = &Violation> {
-        self.violations.iter().filter(|v| v.known.is_none())
+        self.violations.iter().filter(|v| v.tracked.is_none())
     }
 
+    /// No violation at all (what ARCHITECTURE requires; `check-deps` exit status).
     pub fn ok(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// No violation beyond the tracked ones (the workspace test's condition).
+    pub fn no_new_violations(&self) -> bool {
         self.failures().next().is_none()
     }
 
@@ -83,10 +89,10 @@ impl Report {
         for v in &self.violations {
             s += &format!(
                 "  {}: {v}\n",
-                if v.known.is_some() {
-                    "known"
+                if v.tracked.is_some() {
+                    "VIOLATION (tracked)"
                 } else {
-                    "VIOLATION"
+                    "VIOLATION (new)"
                 }
             );
         }
@@ -145,26 +151,26 @@ pub fn check_metadata(meta: &Value) -> Result<Report, Error> {
             if ok {
                 continue;
             }
-            let known = KNOWN_EXCEPTIONS
+            let tracked = OPEN_VIOLATIONS
                 .iter()
-                .find(|(a, b, _)| *a == name && *b == dep)
-                .map(|(a, b, why)| {
+                .find(|(a, b, _, _)| *a == name && *b == dep)
+                .map(|(a, b, owner, fix)| {
                     seen_exceptions.push((*a, *b));
-                    *why
+                    (*owner, *fix)
                 });
             rep.violations.push(Violation {
                 krate: name.to_string(),
                 layer,
                 dep: dep.to_string(),
                 dep_layer,
-                known,
+                tracked,
             });
         }
     }
-    rep.stale_exceptions = KNOWN_EXCEPTIONS
+    rep.stale_exceptions = OPEN_VIOLATIONS
         .iter()
-        .filter(|(a, b, _)| names.contains(a) && !seen_exceptions.contains(&(*a, *b)))
-        .map(|(a, b, _)| (*a, *b))
+        .filter(|(a, b, _, _)| names.contains(a) && !seen_exceptions.contains(&(*a, *b)))
+        .map(|(a, b, _, _)| (*a, *b))
         .collect();
     rep.unclassified.sort();
     debug_assert!(

@@ -1,59 +1,63 @@
-//! The layer table of ARCHITECTURE §4.4, in one place. Edit this file when a crate is added.
+//! The layer table of ARCHITECTURE §4.4 (revised after REVIEW-1), in one place. Edit this file
+//! when a crate is added.
 //!
 //! | Layer | May depend on |
 //! |---|---|
 //! | 0 formats | nothing of ours (except the format edges in [`SAME_LAYER_EDGES`]) |
 //! | 1 contracts | layer 0 (and `psvi-host` -> `psvi-ir`) |
-//! | 2 stages | layers 0-1; never each other |
-//! | 3 platform | layer 0 (and the wrapper edges below) |
-//! | 4 assembly | layers 0-3 (the table names 1-3; layer 0 is reachable through them anyway) |
-//! | 5 tools | everything |
+//! | 2 device | layers 0-1 (and the wrapper edges below) |
+//! | 3 stages | layers 0-2; never each other (only through `psvi-ir` / `psvi-host`) |
+//! | 4 assembly | layers 0-3 |
+//! | 5 hosts and tools | everything (the translator and guest mapping live here, in the
+//! long-lived host process) |
 
 pub const LAYER_NAMES: [&str; 6] = [
     "formats",
     "contracts",
+    "device",
     "stages",
-    "platform",
     "assembly",
-    "tools",
+    "hosts",
 ];
 
-/// Workspace crate -> layer.
+/// Workspace crate -> layer (ARCHITECTURE §4.4 table).
 pub const LAYERS: &[(&str, u8)] = &[
     // 0. Formats
     ("psvi-pm4", 0),
     ("psvi-capture", 0),
     ("psvi-trace", 0),
-    ("psvi-desc", 0),
-    ("psvi-detile", 0),
+    ("psvi-oracle", 0),
     // 1. Contracts
     ("psvi-ir", 1),
     ("psvi-host", 1),
     ("psvi-title", 1),
-    ("psvi-stats", 1),
-    // 2. Stages
-    ("psvi-scan", 2),
-    ("psvi-resolve", 2),
-    ("psvi-plan", 2),
-    ("psvi-record", 2),
-    ("psvi-sync", 2),
-    ("psvi-compile", 2),
-    ("psvi-cache", 2),
-    ("psvi-coherence", 2),
-    // 3. Platform
-    ("psvi-vk", 3),
-    ("psvi-shader-sys", 3),
-    ("psvi-shader", 3),
-    ("psvi-guestmap", 3),
-    ("psvi-pipeline", 3),
+    // 2. Device
+    ("psvi-vk", 2),
+    ("psvi-pipeline", 2),
+    ("psvi-desc", 2),
+    ("psvi-detile", 2),
+    // 3. Stages
+    ("psvi-scan", 3),
+    ("psvi-resolve", 3),
+    ("psvi-plan", 3),
+    ("psvi-record", 3),
+    ("psvi-sync", 3),
+    ("psvi-compile", 3),
+    ("psvi-cache", 3),
+    ("psvi-coherence", 3),
     ("psvi-present", 3),
     ("psvi-gputime", 3),
+    ("psvi-stats", 3),
     // 4. Assembly
     ("psvi-backend", 4),
-    ("psvi-ffi", 4),
-    // 5. Tools
+    // 5. Hosts and tools
+    ("psvi-ffi", 5),
     ("psvi-replayd", 5),
     ("psvi-cli", 5),
+    ("psvi-verify", 5),
+    ("psvi-shader-sys", 5),
+    ("psvi-shader", 5),
+    ("psvi-guestmap", 5),
     ("psvi-gpustat", 5),
     ("psvi-xtask", 5),
 ];
@@ -64,9 +68,9 @@ pub fn allowed_layers(layer: u8) -> &'static [u8] {
         0 => &[],
         1 => &[0],
         2 => &[0, 1],
-        3 => &[0],
+        3 => &[0, 1, 2],
         4 => &[0, 1, 2, 3],
-        _ => &[0, 1, 2, 3, 4],
+        _ => &[0, 1, 2, 3, 4, 5],
     }
 }
 
@@ -89,55 +93,81 @@ pub const SAME_LAYER_EDGES: &[(&str, &str, &str)] = &[
         "host traits carry the intake event defined in the contract crate",
     ),
     (
-        "psvi-shader",
-        "psvi-shader-sys",
-        "safe wrapper over the raw bindings",
-    ),
-    (
-        "psvi-gputime",
-        "psvi-vk",
-        "timing on top of the Vulkan wrapper",
-    ),
-    (
         "psvi-pipeline",
         "psvi-vk",
-        "translator output to Vulkan objects",
+        "pipelines and layouts on top of the Vulkan wrapper (one GPU-object lifetime model)",
     ),
     (
-        "psvi-pipeline",
-        "psvi-shader",
-        "translator output to Vulkan objects",
-    ),
-    (
-        "psvi-present",
-        "psvi-vk",
-        "swapchain on top of the Vulkan wrapper",
+        "psvi-desc",
+        "psvi-detile",
+        "descriptor decoding shares the tiling tables",
     ),
 ];
 
-/// Violations that exist and are reported but do not fail the check yet: (crate, dependency,
-/// note). Each entry is debt for the crate's owner; the check reports entries that no longer
-/// occur so they can be removed.
-pub const KNOWN_EXCEPTIONS: &[(&str, &str, &str)] = &[
+/// Violations that exist today. They are NOT allowed by ARCHITECTURE: each one fails
+/// `check-deps` and names the owner who must remove it: (crate, dependency, owner, fix). The
+/// workspace test fails only on violations missing from this list (new debt), and reports
+/// entries that no longer occur so they can be removed.
+pub const OPEN_VIOLATIONS: &[(&str, &str, &str, &str)] = &[
     (
-        "psvi-resolve",
+        "psvi-coherence",
+        "psvi-cache",
+        "COHERENCE",
+        "move the Coherence trait (cache coherence.rs) into psvi-host; coherence implements it, cache consumes it, psvi-backend wires them",
+    ),
+    (
+        "psvi-compile",
         "psvi-shader",
-        "stage uses the translator directly; §4.4 wants it behind psvi-host's ShaderTranslation",
+        "unowned (was COMPILE)",
+        "replace ModuleTranslator/LibraryTranslator by psvi_host::ShaderTranslator; the library implementation moves to the host (psvi-replayd / psvi-ffi)",
+    ),
+    (
+        "psvi-record",
+        "psvi-compile",
+        "RECORD",
+        "take pipelines as handles from the backend (pipeline slots behind a trait / psvi-ir type), not from the compile crate",
+    ),
+    (
+        "psvi-record",
+        "psvi-gputime",
+        "RECORD",
+        "timing categories / query pools handed in by psvi-backend",
+    ),
+    (
+        "psvi-record",
+        "psvi-plan",
+        "RECORD",
+        "use psvi_ir::plan::{input, output} (the plan types moved there)",
+    ),
+    (
+        "psvi-record",
+        "psvi-sync",
+        "RECORD",
+        "label scheduling belongs to submit/complete in psvi-backend (LabelTarget from PlanInput::label_of)",
     ),
     (
         "psvi-resolve",
         "psvi-guestmap",
-        "stage maps guest memory itself; §4.4 wants guest memory behind psvi-host",
+        "RESOLVE2",
+        "harness modules (run, chain, census, oracle, bin) to a host/tool crate; the stage reads guest memory through psvi_host::GuestMemory (GuestMapping::AtGuestAddress for the walker)",
     ),
     (
-        "psvi-compile",
+        "psvi-resolve",
+        "psvi-plan",
+        "RESOLVE2",
+        "drop plan_adapter (now psvi_backend::plan_adapter over psvi_ir::resolved)",
+    ),
+    (
+        "psvi-resolve",
+        "psvi-scan",
+        "RESOLVE2",
+        "harness-only: move with the harness to a tool crate",
+    ),
+    (
+        "psvi-resolve",
         "psvi-shader",
-        "compile service calls the translator directly (platform crate)",
-    ),
-    (
-        "psvi-compile",
-        "psvi-pipeline",
-        "compile service builds Vulkan pipelines (platform crate)",
+        "RESOLVE2",
+        "call the translator through psvi_host::ShaderTranslator (host-implemented)",
     ),
 ];
 
