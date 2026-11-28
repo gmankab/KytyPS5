@@ -3,8 +3,10 @@
 //! in execution order per queue; per boundary (REWIND passed, submission end), the hashes and
 //! optionally the full register arrays.
 //!
-//! [`verify_capture`] runs the scan over the same capture with per-op hashes on, compares op by
-//! op and boundary by boundary, and for the first mismatching op re-runs the scan to report a
+//! [`Verifier`] compares incrementally (any event source: the backend runs it in the loop over
+//! a trace); [`verify_events`] and [`verify_capture`] drive it. With per-op hashes on, it
+//! compares op by op and boundary by boundary, and for the first mismatching op a second scan
+//! pass ([`rerun_for_diff`]) gives a
 //! readable register diff: the registers the scan changed between the last matching op and the
 //! mismatching one (where the divergence must be), with the oracle's values when a full
 //! boundary dump lies in between.
@@ -14,8 +16,9 @@ use crate::regfile::RegFile;
 use crate::scan::{ScanConfig, ScanError, Scanner};
 use psvi_capture::Capture;
 use psvi_ir::{
-    DispatchKind, DrawKind, Op, RegHashes, SegmentEnd, SegmentOutput, SegmentStart,
+    DispatchKind, DrawKind, IntakeEvent, Op, RegHashes, SegmentEnd, SegmentOutput, SegmentStart,
 };
+use psvi_pm4::walk::CommandMemory;
 use psvi_pm4::regs::RegSpace;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -61,6 +64,7 @@ pub struct OracleSegment {
 }
 
 /// A loaded oracle dump directory.
+#[derive(Clone, Debug)]
 pub struct OracleDump {
     pub dir: PathBuf,
     pub ops: Vec<OracleOp>,
@@ -368,156 +372,183 @@ struct QueueCursor {
     next: usize,
 }
 
-/// Compares the scan of `cap` with an oracle dump. `cfg.hash_every_op` is forced on.
-pub fn verify_capture(
-    cap: &Capture,
-    oracle: &OracleDump,
-    cfg: &ScanConfig,
-) -> Result<VerifyReport, ScanError> {
-    let mut cfg = cfg.clone();
-    cfg.hash_every_op = true;
-    let events = intake_events(cap)?;
+/// Incremental comparison of scan output with an oracle dump. Feed it every segment the scan
+/// emits ([`Self::segment`]) and call [`Self::after_event`] after each intake event; then
+/// [`Self::report`]. Independent of where events and memory come from (a capture, a trace, a
+/// live host), so the backend runs it in the loop. The scan must run with
+/// `ScanConfig::hash_every_op` on.
+pub struct Verifier {
+    oracle: OracleDump,
+    /// Oracle op indexes per oracle queue, in order.
+    by_queue: HashMap<u32, Vec<usize>>,
+    /// Boundary record indexes keyed by (kind, address), in order.
+    boundaries: HashMap<(u32, u64), VecDeque<usize>>,
+    cursors: HashMap<u32, QueueCursor>,
+    nth: HashMap<u32, u64>,
+    /// Start address of each queue's current submission (SUBMISSION_END records carry it).
+    submission: HashMap<u32, u64>,
+    pending_seg_diff: Option<(u32, Option<RegFile>)>,
+    rep: VerifyReport,
+    op_diff_done: bool,
+}
 
-    // Oracle ops per oracle queue, in order.
-    let mut by_queue: HashMap<u32, Vec<&OracleOp>> = HashMap::new();
-    for op in &oracle.ops {
-        by_queue.entry(op.queue).or_default().push(op);
-    }
-    // Boundary records keyed by (queue-agnostic) kind and address, in order.
-    let mut boundaries: HashMap<(u32, u64), VecDeque<&OracleSegment>> = HashMap::new();
-    for s in &oracle.segments {
-        if s.kind == SEG_REWIND || s.kind == SEG_SUBMISSION_END {
-            boundaries.entry((s.kind, s.addr)).or_default().push_back(s);
+impl Verifier {
+    pub fn new(oracle: OracleDump) -> Self {
+        let mut by_queue: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, op) in oracle.ops.iter().enumerate() {
+            by_queue.entry(op.queue).or_default().push(i);
+        }
+        let mut boundaries: HashMap<(u32, u64), VecDeque<usize>> = HashMap::new();
+        for (i, s) in oracle.segments.iter().enumerate() {
+            if s.kind == SEG_REWIND || s.kind == SEG_SUBMISSION_END {
+                boundaries.entry((s.kind, s.addr)).or_default().push_back(i);
+            }
+        }
+        Self {
+            oracle,
+            by_queue,
+            boundaries,
+            cursors: HashMap::new(),
+            nth: HashMap::new(),
+            submission: HashMap::new(),
+            pending_seg_diff: None,
+            rep: VerifyReport::default(),
+            op_diff_done: false,
         }
     }
 
-    let mut rep = VerifyReport::default();
-    let mut cursors: HashMap<u32, QueueCursor> = HashMap::new();
-    let mut nth: HashMap<u32, u64> = HashMap::new();
-    let mut scanner = Scanner::new(cfg.clone());
-    let mut pending_seg_diff: Option<(u32, Option<RegFile>)> = None;
-    // Start address of each queue's current submission (SUBMISSION_END records carry it).
-    let mut submission: HashMap<u32, u64> = HashMap::new();
-    for ev in &events {
-        let mem = cap.memory_at(ev.origin);
-        let mut sink = |out: &SegmentOutput| {
-            let q = out.segment.queue;
-            if matches!(
-                out.segment.start,
-                Some(SegmentStart::Submit | SegmentStart::Queued)
-            ) && let Some(s) = out.segment.spans.first()
-            {
-                submission.insert(q, s.addr);
-            }
-            for h in &out.verify.op_hashes {
-                let op = &out.ops[h.op as usize];
-                let n = nth.entry(q).or_default();
-                let my_n = *n;
-                *n += 1;
-                let packet = op.packet();
-                if !cursors.contains_key(&q) {
-                    // Map the oracle queue whose first op is this packet.
-                    let taken: Vec<u32> = cursors.values().map(|c| c.oracle_queue).collect();
-                    let found = by_queue
-                        .iter()
-                        .filter(|(oq, ops)| {
-                            !taken.contains(oq) && ops.first().is_some_and(|o| o.packet == packet)
-                        })
-                        .map(|(oq, _)| *oq)
-                        .min();
-                    if let Some(oq) = found {
-                        cursors.insert(
-                            q,
-                            QueueCursor {
-                                oracle_queue: oq,
-                                next: 0,
-                            },
-                        );
-                        rep.queue_map.push((oq, q));
-                    }
+    pub fn oracle(&self) -> &OracleDump {
+        &self.oracle
+    }
+
+    /// Compares one segment's per-op hashes and its boundary hashes.
+    pub fn segment(&mut self, out: &SegmentOutput) {
+        let q = out.segment.queue;
+        if matches!(
+            out.segment.start,
+            Some(SegmentStart::Submit | SegmentStart::Queued)
+        ) && let Some(s) = out.segment.spans.first()
+        {
+            self.submission.insert(q, s.addr);
+        }
+        let ops = &self.oracle.ops;
+        let rep = &mut self.rep;
+        for h in &out.verify.op_hashes {
+            let op = &out.ops[h.op as usize];
+            let n = self.nth.entry(q).or_default();
+            let my_n = *n;
+            *n += 1;
+            let packet = op.packet();
+            if !self.cursors.contains_key(&q) {
+                // Map the oracle queue whose first op is this packet.
+                let taken: Vec<u32> = self.cursors.values().map(|c| c.oracle_queue).collect();
+                let found = self
+                    .by_queue
+                    .iter()
+                    .filter(|(oq, idx)| {
+                        !taken.contains(oq) && idx.first().is_some_and(|&i| ops[i].packet == packet)
+                    })
+                    .map(|(oq, _)| *oq)
+                    .min();
+                if let Some(oq) = found {
+                    self.cursors.insert(
+                        q,
+                        QueueCursor {
+                            oracle_queue: oq,
+                            next: 0,
+                        },
+                    );
+                    rep.queue_map.push((oq, q));
                 }
-                let Some(c) = cursors.get_mut(&q) else {
-                    rep.op_mismatches += 1;
-                    if rep.first_op.is_none() {
-                        rep.first_op = Some(OpMismatch {
+            }
+            let Some(c) = self.cursors.get_mut(&q) else {
+                rep.op_mismatches += 1;
+                if rep.first_op.is_none() {
+                    rep.first_op = Some(OpMismatch {
+                        queue: q,
+                        nth: my_n,
+                        oracle_ordinal: u64::MAX,
+                        frame: 0,
+                        scan_packet: Some(packet),
+                        oracle_packet: None,
+                        scan_opcode: opcode_of(op),
+                        oracle_opcode: None,
+                        spaces: Vec::new(),
+                        diff: Vec::new(),
+                    });
+                }
+                continue;
+            };
+            let o = self.by_queue[&c.oracle_queue]
+                .get(c.next)
+                .map(|&i| &ops[i]);
+            c.next += 1;
+            rep.ops_compared += 1;
+            let (same_stream, spaces) = match o {
+                Some(o) => (
+                    o.packet == packet && Some(o.opcode) == opcode_of(op),
+                    differing(&h.hashes, &o.hashes),
+                ),
+                None => (false, Vec::new()),
+            };
+            if !same_stream || !spaces.is_empty() {
+                rep.op_mismatches += 1;
+                if rep.first_op.is_none() {
+                    rep.first_op = Some(OpMismatch {
+                        queue: q,
+                        nth: my_n,
+                        oracle_ordinal: o.map_or(u64::MAX, |o| o.ordinal),
+                        frame: o.map_or(0, |o| o.frame),
+                        scan_packet: Some(packet),
+                        oracle_packet: o.map(|o| o.packet),
+                        scan_opcode: opcode_of(op),
+                        oracle_opcode: o.map(|o| o.opcode),
+                        spaces,
+                        diff: Vec::new(),
+                    });
+                }
+            }
+        }
+        // Boundary.
+        let key = match out.segment.end {
+            Some(SegmentEnd::Suspended { rewind }) => Some((SEG_REWIND, rewind)),
+            Some(SegmentEnd::Done) => self.submission.get(&q).map(|a| (SEG_SUBMISSION_END, *a)),
+            _ => None,
+        };
+        let rec = key
+            .and_then(|k| self.boundaries.get_mut(&k))
+            .and_then(|d| d.pop_front())
+            .map(|i| self.oracle.segments[i]);
+        match rec {
+            Some(r) => {
+                rep.segments_compared += 1;
+                let spaces = differing(&out.verify.reg_hashes_after, &r.hashes);
+                if !spaces.is_empty() {
+                    rep.segment_mismatches += 1;
+                    if rep.first_segment.is_none() {
+                        rep.first_segment = Some(SegmentMismatch {
+                            scan_segment: out.segment.seq,
                             queue: q,
-                            nth: my_n,
-                            oracle_ordinal: u64::MAX,
-                            frame: 0,
-                            scan_packet: Some(packet),
-                            oracle_packet: None,
-                            scan_opcode: opcode_of(op),
-                            oracle_opcode: None,
-                            spaces: Vec::new(),
-                            diff: Vec::new(),
-                        });
-                    }
-                    continue;
-                };
-                let ops = &by_queue[&c.oracle_queue];
-                let o = ops.get(c.next).copied();
-                c.next += 1;
-                rep.ops_compared += 1;
-                let (same_stream, spaces) = match o {
-                    Some(o) => (
-                        o.packet == packet && Some(o.opcode) == opcode_of(op),
-                        differing(&h.hashes, &o.hashes),
-                    ),
-                    None => (false, Vec::new()),
-                };
-                if !same_stream || !spaces.is_empty() {
-                    rep.op_mismatches += 1;
-                    if rep.first_op.is_none() {
-                        rep.first_op = Some(OpMismatch {
-                            queue: q,
-                            nth: my_n,
-                            oracle_ordinal: o.map_or(u64::MAX, |o| o.ordinal),
-                            frame: o.map_or(0, |o| o.frame),
-                            scan_packet: Some(packet),
-                            oracle_packet: o.map(|o| o.packet),
-                            scan_opcode: opcode_of(op),
-                            oracle_opcode: o.map(|o| o.opcode),
+                            end: out.segment.end.unwrap_or(SegmentEnd::Done),
+                            oracle_seq: Some(r.seq),
                             spaces,
                             diff: Vec::new(),
                         });
+                        self.pending_seg_diff =
+                            Some((q, self.oracle.full_registers(&r).ok().flatten()));
                     }
                 }
             }
-            // Boundary.
-            let key = match out.segment.end {
-                Some(SegmentEnd::Suspended { rewind }) => Some((SEG_REWIND, rewind)),
-                Some(SegmentEnd::Done) => submission.get(&q).map(|a| (SEG_SUBMISSION_END, *a)),
-                _ => None,
-            };
-            let rec = key
-                .and_then(|k| boundaries.get_mut(&k))
-                .and_then(|d| d.pop_front());
-            match rec {
-                Some(r) => {
-                    rep.segments_compared += 1;
-                    let spaces = differing(&out.verify.reg_hashes_after, &r.hashes);
-                    if !spaces.is_empty() {
-                        rep.segment_mismatches += 1;
-                        if rep.first_segment.is_none() {
-                            rep.first_segment = Some(SegmentMismatch {
-                                scan_segment: out.segment.seq,
-                                queue: q,
-                                end: out.segment.end.unwrap_or(SegmentEnd::Done),
-                                oracle_seq: Some(r.seq),
-                                spaces,
-                                diff: Vec::new(),
-                            });
-                            pending_seg_diff = Some((q, oracle.full_registers(r).ok().flatten()));
-                        }
-                    }
-                }
-                None => rep.segments_without_record += 1,
-            }
-        };
-        scanner.on_event(ev, &mem, &mut sink)?;
-        // The register file right after the first mismatching boundary (the event's last segment).
-        if let Some((q, orc)) = pending_seg_diff.take()
-            && let (Some(m), Some(mine)) = (rep.first_segment.as_mut(), scanner.register_file(q))
+            None => rep.segments_without_record += 1,
+        }
+    }
+
+    /// Call after each intake event: the register file right after the first mismatching
+    /// boundary (the event's last segment) gives that boundary's register diff.
+    pub fn after_event(&mut self, scanner: &Scanner) {
+        if let Some((q, orc)) = self.pending_seg_diff.take()
+            && let (Some(m), Some(mine)) =
+                (self.rep.first_segment.as_mut(), scanner.register_file(q))
         {
             let empty = RegFile::new();
             m.diff = match &orc {
@@ -529,64 +560,126 @@ pub fn verify_capture(
             };
         }
     }
-    rep.oracle_ops_unmatched = by_queue
-        .iter()
-        .map(|(oq, ops)| {
-            let used = cursors
-                .values()
-                .find(|c| c.oracle_queue == *oq)
-                .map_or(0, |c| c.next);
-            ops.len().saturating_sub(used) as u64
-        })
-        .sum();
 
-    // Readable diff for the first op mismatch: re-run and capture the scan's register file at
-    // the mismatching op and at the op before it on the same queue.
-    if let Some(m) = rep.first_op.as_mut()
-        && !m.spaces.is_empty()
-    {
-        let mut s = Scanner::new(cfg);
-        s.capture_at(m.queue, m.nth);
-        if m.nth > 0 {
-            s.capture_at(m.queue, m.nth - 1);
-        }
-        for ev in &events {
-            if !ev.exposes_commands() {
-                continue;
-            }
-            let mem = cap.memory_at(ev.origin);
-            s.on_event(ev, &mem, &mut |_: &SegmentOutput| {})?;
-            if s.captured(m.queue, m.nth).is_some() {
-                break;
-            }
-        }
-        let empty = RegFile::new();
-        let before = if m.nth > 0 {
-            s.captured(m.queue, m.nth - 1)
-        } else {
-            Some(&empty)
+    /// The op (scan queue, n-th draw / dispatch of that queue) whose register files a second
+    /// scan pass must capture for the readable diff of the first op mismatch, if one is
+    /// still needed. See [`Self::fill_op_diff`] and [`rerun_for_diff`].
+    pub fn diff_request(&self) -> Option<(u32, u64)> {
+        let m = self.rep.first_op.as_ref()?;
+        (!self.op_diff_done && !m.spaces.is_empty()).then_some((m.queue, m.nth))
+    }
+
+    /// Fills the first op mismatch's register diff from the scan's register files at the
+    /// mismatching op (`at`) and at the op before it on the same queue (`before`; `None`
+    /// for the queue's first op), with oracle values where a full boundary dump precedes it.
+    pub fn fill_op_diff(&mut self, before: Option<&RegFile>, at: &RegFile) {
+        self.op_diff_done = true;
+        let Some(m) = self.rep.first_op.as_mut() else {
+            return;
         };
-        // An oracle full boundary between the two ops gives oracle values.
-        let oq = rep
+        let oq = self
+            .rep
             .queue_map
             .iter()
             .find(|(_, sq)| *sq == m.queue)
             .map(|(oq, _)| *oq);
-        let boundary =
-            oracle.segments.iter().rev().find(|b| {
-                Some(b.queue) == oq && b.next_op <= m.oracle_ordinal && b.full_at.is_some()
-            });
-        let orc = boundary.and_then(|b| oracle.full_registers(b).ok().flatten());
-        if let (Some(before), Some(at)) = (before, s.captured(m.queue, m.nth)) {
-            m.diff = file_diff(before, at, None, &m.spaces);
-            if let Some(o) = &orc {
-                for d in &mut m.diff {
-                    d.oracle = o
-                        .is_written(d.space, d.offset)
-                        .then(|| o.get(d.space, d.offset));
-                }
+        let boundary = self.oracle.segments.iter().rev().find(|b| {
+            Some(b.queue) == oq && b.next_op <= m.oracle_ordinal && b.full_at.is_some()
+        });
+        let orc = boundary.and_then(|b| self.oracle.full_registers(b).ok().flatten());
+        let empty = RegFile::new();
+        m.diff = file_diff(before.unwrap_or(&empty), at, None, &m.spaces);
+        if let Some(o) = &orc {
+            for d in &mut m.diff {
+                d.oracle = o
+                    .is_written(d.space, d.offset)
+                    .then(|| o.get(d.space, d.offset));
             }
         }
     }
-    Ok(rep)
+
+    /// The report so far (oracle ops not reached yet count as unmatched).
+    pub fn report(&self) -> VerifyReport {
+        let mut rep = self.rep.clone();
+        rep.oracle_ops_unmatched = self
+            .by_queue
+            .iter()
+            .map(|(oq, ops)| {
+                let used = self
+                    .cursors
+                    .values()
+                    .find(|c| c.oracle_queue == *oq)
+                    .map_or(0, |c| c.next);
+                ops.len().saturating_sub(used) as u64
+            })
+            .sum();
+        rep
+    }
+}
+
+/// Re-runs the scan over `events` (memory per event from `mem_for`) until the `nth` draw /
+/// dispatch of `queue`, and returns the register files at the op before it (if `nth > 0`)
+/// and at it. Feeds [`Verifier::fill_op_diff`].
+pub fn rerun_for_diff<M: CommandMemory>(
+    cfg: &ScanConfig,
+    events: &[IntakeEvent],
+    mut mem_for: impl FnMut(&IntakeEvent) -> M,
+    queue: u32,
+    nth: u64,
+) -> Result<(Option<RegFile>, Option<RegFile>), ScanError> {
+    let mut s = Scanner::new(cfg.clone());
+    s.capture_at(queue, nth);
+    if nth > 0 {
+        s.capture_at(queue, nth - 1);
+    }
+    for ev in events.iter().filter(|e| e.exposes_commands()) {
+        let mem = mem_for(ev);
+        s.on_event(ev, &mem, &mut |_: &SegmentOutput| {})?;
+        if s.captured(queue, nth).is_some() {
+            break;
+        }
+    }
+    let before = if nth > 0 {
+        s.captured(queue, nth - 1).cloned()
+    } else {
+        None
+    };
+    Ok((before, s.captured(queue, nth).cloned()))
+}
+
+/// Runs the scan over `events` (guest memory per event from `mem_for`) and compares it with
+/// an oracle dump, including the readable diff of the first mismatch. `cfg.hash_every_op` is
+/// forced on.
+pub fn verify_events<M: CommandMemory>(
+    events: &[IntakeEvent],
+    mut mem_for: impl FnMut(&IntakeEvent) -> M,
+    oracle: OracleDump,
+    cfg: &ScanConfig,
+) -> Result<VerifyReport, ScanError> {
+    let mut cfg = cfg.clone();
+    cfg.hash_every_op = true;
+    let mut v = Verifier::new(oracle);
+    let mut scanner = Scanner::new(cfg.clone());
+    for ev in events {
+        let mem = mem_for(ev);
+        scanner.on_event(ev, &mem, &mut |out: &SegmentOutput| v.segment(out))?;
+        v.after_event(&scanner);
+    }
+    if let Some((q, n)) = v.diff_request() {
+        let (before, at) = rerun_for_diff(&cfg, events, &mut mem_for, q, n)?;
+        if let Some(at) = at {
+            v.fill_op_diff(before.as_ref(), &at);
+        }
+    }
+    Ok(v.report())
+}
+
+/// Compares the scan of `cap` with an oracle dump. `cfg.hash_every_op` is forced on.
+pub fn verify_capture(
+    cap: &Capture,
+    oracle: &OracleDump,
+    cfg: &ScanConfig,
+) -> Result<VerifyReport, ScanError> {
+    let events = intake_events(cap)?;
+    verify_events(&events, |ev| cap.memory_at(ev.origin), oracle.clone(), cfg)
 }
