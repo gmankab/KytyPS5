@@ -19,6 +19,9 @@
 //! memory backed by shmem/memfd is 4 KiB unless shmem THP is enabled; anonymous memory should
 //! be `madvise(MADV_NOHUGEPAGE)` where precise reports matter.
 
+// OS interface module: unsafe allowed for userfaultfd and PAGEMAP_SCAN ioctls; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::{Error, PAGE, Result, ranges::RangeSet};
 use std::fs::File;

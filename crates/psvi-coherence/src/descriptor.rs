@@ -11,6 +11,9 @@
 //! edit's page is reported dirty again by the next collect (the write lands after the re-arm),
 //! so the final bytes are compared next frame.
 
+// OS interface module: unsafe allowed for atomic word reads of the registered table; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::util::read_words;
 use crate::{Error, PAGE, Result};
 use std::ops::Range;

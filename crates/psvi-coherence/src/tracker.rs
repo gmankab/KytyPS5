@@ -1,5 +1,8 @@
 //! The write-detection interface every candidate mechanism implements.
 
+// OS interface module: unsafe allowed for declares the unsafe register contract (callers vouch for ownership of the range); each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::Result;
 use std::ops::Range;
 

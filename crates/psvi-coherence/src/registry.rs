@@ -1,7 +1,7 @@
 //! Ownership classes A-E (ARCHITECTURE §7) and the per-frame change epochs.
 //!
 //! Two halves:
-//! - [`Coherence`] (shared, `Sync`, lock-free): [`Coherence::changed`] answers "was any byte of
+//! - [`ChangeTable`] (shared, `Sync`, lock-free): [`ChangeTable::changed`] answers "was any byte of
 //!   this range written by the CPU after epoch E" for the caches, from a per-page table
 //!   (`state << 56 | epoch`) with a per-2-MiB summary so large clean textures are answered with a
 //!   few loads. Unknown pages answer "changed" and are queued for tracking (lazy registration),
@@ -30,6 +30,9 @@
 //! No path reachable from a game thread takes a lock: game threads never call into this module
 //! (only the tracker's fault hook, which is lock-free, and the in-kernel write-protect path).
 
+// OS interface module: unsafe allowed for forwards the register contract (declare, first sightings) and allocates zeroed atomic tables; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::descriptor::{DescriptorTable, TableView};
 #[cfg(unix)]
 use crate::gpu_owned::GpuOwned;
@@ -39,9 +42,9 @@ use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::util::{thread_cpu_ns, zeroed_u64};
 use crate::{Error, PAGE, Result};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 /// Ownership class of a guest range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,14 +108,15 @@ pub struct QueryCounters {
 }
 
 /// The shared, lock-free query side.
-pub struct Coherence {
+pub struct ChangeTable {
     base: u64,
     pages: u64,
     page: Box<[AtomicU64]>,
     block_epoch: Box<[AtomicU64]>,
     block_ok: Box<[AtomicU32]>,
     epoch: AtomicU64,
-    tx: Mutex<Sender<Msg>>,
+    /// `mpsc::Sender` is `Sync` and lock-free on send (no mutex on the query path).
+    tx: Sender<Msg>,
     queries: AtomicU64,
     changed_n: AtomicU64,
     pages_checked: AtomicU64,
@@ -121,7 +125,7 @@ pub struct Coherence {
     requests: AtomicU64,
 }
 
-impl Coherence {
+impl ChangeTable {
     /// The epoch of the current frame.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
@@ -217,26 +221,18 @@ impl Coherence {
     fn request(&self, first: u64, end: u64) {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let r = self.base + first * PAGE..self.base + end * PAGE;
-        // The sender lock is only contended by cache workers queuing first sightings (once per
-        // range), never by game threads.
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(Msg::Track(r));
-        }
+        let _ = self.tx.send(Msg::Track(r));
     }
 
     /// Queues a class declaration (applied at the next frame boundary). Callable from any
     /// non-game thread.
     pub fn declare(&self, range: Range<u64>, class: Class) {
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(Msg::Declare(range, class));
-        }
+        let _ = self.tx.send(Msg::Declare(range, class));
     }
 
     /// Queues "this range was unmapped or re-mapped": tracking state is dropped.
     pub fn forget(&self, range: Range<u64>) {
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(Msg::Forget(range));
-        }
+        let _ = self.tx.send(Msg::Forget(range));
     }
 
     /// Class of the page holding `addr` (None: unknown or not yet armed).
@@ -307,6 +303,12 @@ impl Coherence {
     }
 }
 
+impl crate::oracle::Coherence for ChangeTable {
+    fn changed(&self, range: Range<u64>, epoch: u64) -> bool {
+        ChangeTable::changed(self, range, epoch)
+    }
+}
+
 /// Which mechanism tracks class B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BMechanism {
@@ -355,7 +357,7 @@ pub struct FrameReport {
 
 /// The frame-boundary owner.
 pub struct FrameDriver {
-    shared: Arc<Coherence>,
+    shared: Arc<ChangeTable>,
     rx: Receiver<Msg>,
     /// Class B trackers in order of preference: a range goes to the first that accepts it
     /// (e.g. async write-protect refuses `VM_PFNMAP` mappings such as an exported dma-buf;
@@ -381,14 +383,14 @@ impl FrameDriver {
         }
         let blocks = pages.div_ceil(BLOCK_PAGES) as usize;
         let (tx, rx) = channel();
-        let shared = Arc::new(Coherence {
+        let shared = Arc::new(ChangeTable {
             base,
             pages,
             page: zeroed_u64(pages as usize),
             block_epoch: zeroed_u64(blocks),
             block_ok: (0..blocks).map(|_| AtomicU32::new(0)).collect(),
             epoch: AtomicU64::new(1),
-            tx: Mutex::new(tx),
+            tx,
             queries: AtomicU64::new(0),
             changed_n: AtomicU64::new(0),
             pages_checked: AtomicU64::new(0),
@@ -414,7 +416,7 @@ impl FrameDriver {
     }
 
     /// The shared query side.
-    pub fn coherence(&self) -> Arc<Coherence> {
+    pub fn coherence(&self) -> Arc<ChangeTable> {
         Arc::clone(&self.shared)
     }
 
@@ -441,7 +443,7 @@ impl FrameDriver {
         self.gpu = Some(GpuOwned::new(alias_offset, fetch));
     }
 
-    /// Declares a class now (frame thread). Equivalent to [`Coherence::declare`] + the next
+    /// Declares a class now (frame thread). Equivalent to [`ChangeTable::declare`] + the next
     /// frame boundary, but immediate.
     ///
     /// # Safety
@@ -546,7 +548,7 @@ impl FrameDriver {
             match m {
                 Msg::Declare(r, c) => {
                     // SAFETY: declarations come from the host, which owns guest memory; the
-                    // contract is the one of `Coherence::declare`.
+                    // contract is the one of `ChangeTable::declare`.
                     match unsafe { self.apply(r, c, new) } {
                         Ok(n) => rep.armed_bytes += n,
                         Err(_) => rep.arm_failures += 1,

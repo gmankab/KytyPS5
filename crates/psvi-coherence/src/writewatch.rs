@@ -13,6 +13,9 @@
 //! the aliasing the section provides), or the protection mechanism (vectored exception
 //! handler) stays. Open; measured only once a Windows host exists.
 
+// OS interface module: unsafe allowed for Windows VirtualAlloc / GetWriteWatch; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::{Error, PAGE, Result, ranges::RangeSet};
 use std::ffi::c_void;

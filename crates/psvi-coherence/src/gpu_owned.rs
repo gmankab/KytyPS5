@@ -17,6 +17,9 @@
 //! CPU readers (timer queries, a debug ring, one fog readback) make this a few events per frame
 //! at most. Measured by the `fetch_on_read` test (see the crate report).
 
+// OS interface module: unsafe allowed for mprotect(PROT_NONE / RW) and the fetch call in the fault hook; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::signal::{FaultAction, FaultHook};
 use crate::{Error, PAGE, Result};
 use std::ops::Range;

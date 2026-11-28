@@ -4,6 +4,9 @@
 //! only for small hot ranges. Reports content changes, not writes: a write that stores the same
 //! bytes is not reported (which is what a cache needs).
 
+// OS interface module: unsafe allowed for reads registered guest pages; implements the unsafe register contract; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::util::hash_page;
 use crate::{PAGE, Result};

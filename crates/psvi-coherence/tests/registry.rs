@@ -392,3 +392,39 @@ fn pfnmap_falls_back_to_faults() {
     drop(d);
     unsafe { libc::munmap(p as *mut _, len) };
 }
+
+/// The title's texture-descriptor pool size: 131,072 slots of 36 bytes (4.5 MiB), a few hundred
+/// streaming edits per frame. Prints the frame-boundary cost (informational).
+#[test]
+fn descriptor_pool_cost() {
+    let m = Mapping::new(8 << 20, Backing::Memfd).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::UffdAsync);
+    let base = m.base + 4096;
+    let (_, view) = unsafe { d.register_table(base, 36, 131_072).unwrap() };
+    d.begin_frame().unwrap();
+    let mut x = 0x9E37_79B9u64;
+    let mut cpu = Vec::new();
+    let mut reported = 0;
+    for f in 0..20u64 {
+        for _ in 0..300 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let slot = x % 131_072;
+            let a = (base + slot * 36) & !7;
+            write(a + 8, f << 32 | slot);
+        }
+        let r = d.begin_frame().unwrap();
+        cpu.push(r.cpu_ns);
+        reported += r.table_changes.iter().map(|(_, s)| s.len()).sum::<usize>();
+    }
+    cpu.sort();
+    eprintln!(
+        "descriptor pool 131072 x 36 B, 300 edits/frame: begin_frame cpu median {} us, {} slots reported/frame",
+        cpu[10] / 1000,
+        reported / 20
+    );
+    assert!(reported / 20 >= 250, "edits must be reported");
+    assert!(!view.slot_changed(0, u64::MAX - 1));
+    unhook(ids);
+}

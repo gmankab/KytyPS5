@@ -13,6 +13,9 @@
 //!   read-and-clear for soft-dirty. This tracker breaks the [`crate::tracker::WriteTracker`]
 //!   ordering contract; the ground-truth test counts the misses.
 
+// OS interface module: unsafe allowed for viewing the pagemap buffer as bytes; implements the unsafe register contract; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::uffd::{PAGE_IS_SOFT_DIRTY, PageRegion, pagemap_scan};
 use crate::{Error, PAGE, Result, ranges::RangeSet};

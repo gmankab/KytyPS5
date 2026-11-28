@@ -72,6 +72,9 @@ fn main() {
     let wl = quantiles(&r.write_lat_ns, &[0.5, 0.99, 0.999, 1.0]);
     let ch = quantiles(&r.chunk_lat_ns, &[0.5, 0.99, 0.999]);
     let wf = quantiles(&r.writer_frame_cpu_ns, &q);
+    let ci = quantiles(&r.collect_instr, &q);
+    let cy = quantiles(&r.collect_cycles, &q);
+    let wi = quantiles(&r.writer_frame_instr, &q);
     let reg_gib = r.registered_bytes as f64 / (1u64 << 30) as f64;
     let fps = r.frames as f64 / cfg.duration.as_secs_f64();
     println!(
@@ -80,7 +83,8 @@ collect_cpu_us med={:.0} p10={:.0} p90={:.0} wall_us med={:.0} p90={:.0} per_gib
 dirty_pages/frame={:.0} syscalls/frame={:.0} \
 write_ns p50={} p99={} p999={} max={} chunk64k_us p50={:.1} p99={:.1} p999={:.1} \
 writer_frame_cpu_ms med={:.2} p10={:.2} p90={:.2} minflt/writer-frame={:.0} sigfaults/frame={:.0} \
-tracked_writes={} missed={} fp_pages/frame={:.1}",
+tracked_writes={} missed={} fp_pages/frame={:.1} \
+collect_minstr med={:.2} p90={:.2} collect_mcycles med={:.2} writer_frame_minstr med={:.2} p90={:.2}",
         cfg.mech.name(),
         cfg.backing,
         cfg.writers,
@@ -119,6 +123,11 @@ tracked_writes={} missed={} fp_pages/frame={:.1}",
         r.tracked_writes,
         r.missed,
         r.false_positive_pages as f64 / r.frames.max(1) as f64,
+        ci[0] as f64 / 1e6,
+        ci[2] as f64 / 1e6,
+        cy[0] as f64 / 1e6,
+        wi[0] as f64 / 1e6,
+        wi[2] as f64 / 1e6,
     );
 }
 

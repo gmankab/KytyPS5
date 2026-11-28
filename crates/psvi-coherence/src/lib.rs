@@ -1,7 +1,7 @@
 //! Memory coherence (ARCHITECTURE §7): which guest bytes the CPU changed, per ownership class.
 //!
 //! - [`registry`]: ownership classes A-E, the per-frame epoch, the lock-free
-//!   [`registry::Coherence::changed`] query the caches use, and the [`registry::FrameDriver`]
+//!   [`registry::ChangeTable::changed`] query the caches use, and the [`registry::FrameDriver`]
 //!   that runs the trackers once per frame.
 //! - [`descriptor`]: slot-granular change reports for a descriptor table edited in place.
 //! - [`gpu_owned`]: class E, GPU-written ranges fetched on the first CPU access.
@@ -34,15 +34,19 @@
 //! PSVI's hooks ([`registry::FrameDriver::fault_hooks`]: class E and the fallback tracker)
 //! before its own. Writes the emulator makes through the fault-free backing alias bypass every
 //! mechanism (different page tables) and must be declared explicitly. Unmapping or re-mapping
-//! guest memory must be reported ([`registry::Coherence::forget`]).
+//! guest memory must be reported ([`registry::ChangeTable::forget`]).
 //!
-//! `unsafe` is allowed in this crate for the OS interfaces (page protection, userfaultfd,
+//! The crate denies `unsafe_code`; the OS-interface modules allow it, each with a stated
+//! reason at the top. `unsafe` is used (page protection, userfaultfd,
 //! pagemap, signal handlers, reading guest memory that other threads write); each block states
 //! its contract. Every Linux-only mechanism is behind `cfg(target_os = "linux")`; other targets
 //! get the portable hashing tracker and, on Windows, the write-watch sketch.
 
+#![deny(unsafe_code)]
+
 pub mod descriptor;
 pub mod hash;
+pub mod oracle;
 pub mod ranges;
 pub mod registry;
 pub mod signal;
@@ -81,5 +85,7 @@ pub enum Error {
     #[error("invalid argument: {0}")]
     Invalid(String),
 }
+
+pub use oracle::Coherence;
 
 pub type Result<T> = std::result::Result<T, Error>;

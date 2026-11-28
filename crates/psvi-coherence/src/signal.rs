@@ -16,6 +16,9 @@
 //! no hook claims are passed to the previously installed handler (the Rust runtime's stack
 //! overflow handler in tests), or re-raised with the default action.
 
+// OS interface module: unsafe allowed for sigaction and the signal handler itself; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::{Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};

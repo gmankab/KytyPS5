@@ -12,6 +12,9 @@
 //! be set by the hook that unprotected it; no write is missed (a racing re-arm costs one extra
 //! fault and at most one spurious report).
 
+// OS interface module: unsafe allowed for mprotect on registered guest pages (owner thread and fault hook); each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::signal::{FaultAction, FaultHook};
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::util::zeroed_u64;

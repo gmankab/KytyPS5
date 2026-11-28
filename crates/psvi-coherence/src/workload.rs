@@ -12,12 +12,15 @@
 //! write must appear in one of the reports `g ..= g2 + 1` (missed write otherwise); a reported
 //! page with no write whose window contains that report is a false positive.
 
+// OS interface module: unsafe allowed for benchmark mappings (mmap, memfd) and raw guest writes; each block states its contract.
+#![allow(unsafe_code)]
+
 use crate::mprotect::MprotectTracker;
 use crate::signal;
 use crate::softdirty::{SoftDirtyRead, SoftDirtyTracker};
 use crate::tracker::{CollectStats, WriteTracker};
 use crate::uffd::UffdTracker;
-use crate::util::{thread_cpu_ns, thread_minor_faults};
+use crate::util::{PerfCounter, thread_cpu_ns, thread_minor_faults};
 use crate::{Error, PAGE, Result, hash::HashTracker};
 use std::ops::Range;
 use std::sync::Arc;
@@ -134,6 +137,9 @@ pub struct Report {
     pub ranges: usize,
     /// Tracker CPU per collect (ns), one per frame.
     pub collect_cpu_ns: Vec<u64>,
+    /// Tracker instructions / cycles per collect (user + kernel; empty without perf access).
+    pub collect_instr: Vec<u64>,
+    pub collect_cycles: Vec<u64>,
     pub collect_wall_ns: Vec<u64>,
     pub collect_stats: CollectStats,
     /// Per tracked write latency (ns), all writers.
@@ -142,6 +148,8 @@ pub struct Report {
     pub chunk_lat_ns: Vec<u32>,
     /// Writer CPU per frame quota (ns), all writers.
     pub writer_frame_cpu_ns: Vec<u64>,
+    /// Writer instructions per frame quota (user + kernel).
+    pub writer_frame_instr: Vec<u64>,
     pub writer_minor_faults: u64,
     pub writer_frames: u64,
     pub signal_faults: u64,
@@ -318,6 +326,7 @@ struct WriterOut {
     write_lat: Vec<u32>,
     chunk_lat: Vec<u32>,
     frame_cpu: Vec<u64>,
+    frame_instr: Vec<u64>,
     minflt: u64,
     frames: u64,
 }
@@ -338,6 +347,7 @@ fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> Writ
     let mut counter = (id as u64) << 48;
     let mut last_frame = u64::MAX;
     let flt0 = thread_minor_faults();
+    let perf = PerfCounter::for_this_thread();
     sh.started.fetch_add(1, Ordering::SeqCst);
     // Tracked targets of one frame, shuffled into the chunk writes.
     let mut targets: Vec<u32> = Vec::with_capacity(cold + hot.len());
@@ -361,6 +371,7 @@ fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> Writ
         };
         last_frame = f;
         let cpu0 = thread_cpu_ns();
+        let in0 = perf.as_ref().map_or(0, |p| p.read().0);
         targets.clear();
         for _ in 0..cold {
             targets.push(lay.reg_pages[rng.below(lay.reg_pages.len() as u64) as usize]);
@@ -412,6 +423,9 @@ fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> Writ
             }
         }
         out.frame_cpu.push(thread_cpu_ns() - cpu0);
+        if let Some(p) = &perf {
+            out.frame_instr.push(p.read().0 - in0);
+        }
         out.frames += 1;
         sh.done.fetch_add(1, Ordering::AcqRel);
     }
@@ -466,6 +480,7 @@ pub fn run(cfg: &Config) -> Result<Report> {
         while sh.started.load(Ordering::SeqCst) < cfg.writers {
             std::thread::yield_now();
         }
+        let perf = PerfCounter::for_this_thread();
         let start = Instant::now();
         let period = cfg.hz.map(|h| Duration::from_secs_f64(1.0 / h));
         let mut frame = 0u64;
@@ -492,10 +507,16 @@ pub fn run(cfg: &Config) -> Result<Report> {
             if let Some(t) = tracker.as_mut() {
                 runs.clear();
                 let c0 = thread_cpu_ns();
+                let p0 = perf.as_ref().map(|p| p.read());
                 let w0 = Instant::now();
                 match t.collect(&mut runs) {
                     Ok(st) => {
                         rep.collect_cpu_ns.push(thread_cpu_ns() - c0);
+                        if let (Some(p), Some((i0, y0))) = (&perf, p0) {
+                            let (i1, y1) = p.read();
+                            rep.collect_instr.push(i1 - i0);
+                            rep.collect_cycles.push(y1 - y0);
+                        }
                         rep.collect_wall_ns.push(w0.elapsed().as_nanos() as u64);
                         rep.collect_stats += st;
                     }
@@ -569,6 +590,7 @@ pub fn run(cfg: &Config) -> Result<Report> {
         rep.write_lat_ns.extend_from_slice(&o.write_lat);
         rep.chunk_lat_ns.extend_from_slice(&o.chunk_lat);
         rep.writer_frame_cpu_ns.extend_from_slice(&o.frame_cpu);
+        rep.writer_frame_instr.extend_from_slice(&o.frame_instr);
         rep.writer_minor_faults += o.minflt;
         rep.writer_frames += o.frames;
         rep.tracked_writes += o.write_lat.len() as u64;

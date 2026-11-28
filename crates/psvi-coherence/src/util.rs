@@ -1,5 +1,8 @@
 //! Small shared helpers: zero-initialised atomic tables, racy-safe page reads, per-thread CPU time.
 
+// OS interface module: unsafe allowed for zero-initialised atomic tables, atomic reads of guest pages, clock/rusage/perf system calls; each block states its contract.
+#![allow(unsafe_code)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A table of `n` atomics, zero-initialised through `alloc_zeroed` (the OS hands out zero pages
@@ -86,5 +89,85 @@ pub fn thread_minor_faults() -> u64 {
     #[cfg(not(target_os = "linux"))]
     {
         0
+    }
+}
+
+/// Hardware instruction and cycle counter of the calling thread (user + kernel), through
+/// `perf_event_open`. Instructions are the load-independent cost measure: on a shared machine
+/// (and next to game threads on SMT siblings) CPU time per instruction varies 1.5-1.7x.
+pub struct PerfCounter {
+    #[cfg(target_os = "linux")]
+    fds: [i32; 2],
+}
+
+impl PerfCounter {
+    /// Opens counters for the calling thread; `None` if perf events are not permitted.
+    pub fn for_this_thread() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let open = |config: u64| -> i32 {
+                // perf_event_attr: type u32 @0 (0 = hardware), size u32 @4, config u64 @8,
+                // flags u64 @40 (bit 6 = exclude_hv). Zero elsewhere: counting, enabled.
+                let mut attr = [0u64; 16];
+                attr[0] = 128u64 << 32;
+                attr[1] = config;
+                attr[5] = 1 << 6;
+                // SAFETY: perf_event_open with a valid 128-byte attr; pid 0 = this thread,
+                // cpu -1 = any; the returned fd is owned and closed in Drop.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_perf_event_open,
+                        attr.as_ptr(),
+                        0,
+                        -1,
+                        -1,
+                        8u64, /* PERF_FLAG_FD_CLOEXEC */
+                    ) as i32
+                }
+            };
+            let i = open(1);
+            if i < 0 {
+                return None;
+            }
+            let c = open(0);
+            Some(Self { fds: [i, c] })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// (instructions, cycles) so far.
+    pub fn read(&self) -> (u64, u64) {
+        #[cfg(target_os = "linux")]
+        {
+            let rd = |fd: i32| -> u64 {
+                if fd < 0 {
+                    return 0;
+                }
+                let mut v = 0u64;
+                // SAFETY: reading 8 bytes into a u64 from an owned perf fd.
+                let n = unsafe { libc::read(fd, &mut v as *mut u64 as *mut libc::c_void, 8) };
+                if n == 8 { v } else { 0 }
+            };
+            (rd(self.fds[0]), rd(self.fds[1]))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (0, 0)
+        }
+    }
+}
+
+impl Drop for PerfCounter {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        for fd in self.fds {
+            if fd >= 0 {
+                // SAFETY: closing fds we own.
+                unsafe { libc::close(fd) };
+            }
+        }
     }
 }
