@@ -1,0 +1,18 @@
+[package]
+name = "psvi-resolve"
+description = "RESOLVE stage (M3): per draw/dispatch shader walks over guest memory, verified against the oracle; timing and memory census"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-capture.workspace = true
+psvi-pm4.workspace = true
+psvi-title.workspace = true
+psvi-shader = { path = "../psvi-shader" }
+psvi-guestmap = { path = "../psvi-guestmap" }
+thiserror.workspace = true
+serde.workspace = true
+xxhash-rust.workspace = true

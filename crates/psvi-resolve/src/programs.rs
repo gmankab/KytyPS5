@@ -1,0 +1,113 @@
+//! Program lookup: oracle program-key hash -> resource plan, from the warm shader store (plans
+//! are stored with a program's first module record) or, when the store lacks the program, by
+//! translating its recipe. Plans are loaded once and shared (`Plan` is `Sync`).
+
+use crate::{Error, Result};
+use psvi_shader::{HostProfile, Plan, ProgramKey, RecordKind, Recipes, Store, files};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Store(u32),
+    Recipe(u32),
+}
+
+/// Where plans come from, and what was loaded.
+pub struct Programs {
+    store: Store,
+    recipes: Option<Recipes>,
+    pub profile: HostProfile,
+    by_hash: HashMap<u64, (ProgramKey, Source)>,
+    plans: Mutex<HashMap<u64, Option<Arc<Plan>>>>,
+    push: Mutex<HashMap<u64, Option<u32>>>,
+}
+
+/// A program ready to walk.
+#[derive(Clone)]
+pub struct ProgramRef {
+    pub key: ProgramKey,
+    pub plan: Arc<Plan>,
+    pub from_recipe: bool,
+}
+
+impl Programs {
+    /// `dir`: a pipeline-cache directory (or a .shaders file next to the .recipes file).
+    pub fn open(dir: &Path) -> Result<Self> {
+        let sp = files::store_file(dir).ok_or_else(|| Error::Input(format!("no .shaders under {}", dir.display())))?;
+        let store = Store::open(&sp)?;
+        let info = store.info()?;
+        let mut by_hash = HashMap::new();
+        for i in 0..info.record_count {
+            let r = store.record(i)?;
+            if r.kind == RecordKind::Module && r.plan_size > 0 {
+                by_hash.entry(r.key.packed_hash()).or_insert((r.key, Source::Store(i)));
+            }
+        }
+        let recipes = files::recipes_file(dir).and_then(|p| Recipes::open(&p).ok());
+        if let Some(rc) = &recipes {
+            let ri = rc.info()?;
+            for i in 0..ri.variant_count {
+                let r = rc.get(i)?;
+                if r.code.is_empty() || !r.input_info_usable {
+                    continue;
+                }
+                by_hash.entry(r.key.packed_hash()).or_insert((r.key.clone(), Source::Recipe(i)));
+            }
+        }
+        Ok(Self {
+            store,
+            recipes,
+            profile: info.profile,
+            by_hash,
+            plans: Mutex::new(HashMap::new()),
+            push: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn known_programs(&self) -> usize {
+        self.by_hash.len()
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The program with this oracle program-key hash, or `None` when neither store nor recipes
+    /// know it (or loading failed).
+    pub fn get(&self, key_hash: u64) -> Option<ProgramRef> {
+        let (key, src) = self.by_hash.get(&key_hash)?;
+        if let Some(p) = self.plans.lock().unwrap().get(&key_hash) {
+            return p.clone().map(|plan| ProgramRef { key: key.clone(), plan, from_recipe: matches!(src, Source::Recipe(_)) });
+        }
+        let plan = match *src {
+            Source::Store(i) => self.store.load_plan(i).ok(),
+            Source::Recipe(i) => self
+                .recipes
+                .as_ref()
+                .and_then(|rc| rc.get(i).ok())
+                .and_then(|r| r.translate(self.profile).ok())
+                .and_then(|p| p.plan().ok()),
+        }
+        .map(Arc::new);
+        self.plans.lock().unwrap().insert(key_hash, plan.clone());
+        plan.map(|plan| ProgramRef { key: key.clone(), plan, from_recipe: matches!(src, Source::Recipe(_)) })
+    }
+
+    /// Push-data start of the stored module with this id (needed for module ids).
+    pub fn push_start(&self, module_id: u64) -> Option<u32> {
+        if let Some(v) = self.push.lock().unwrap().get(&module_id) {
+            return *v;
+        }
+        let v = self
+            .store
+            .find_module(module_id)
+            .ok()
+            .and_then(|i| self.store.load_module(i).ok())
+            .and_then(|m| m.info().ok())
+            .map(|i| i.push_data_start_dword);
+        self.push.lock().unwrap().insert(module_id, v);
+        v
+    }
+}

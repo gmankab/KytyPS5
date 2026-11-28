@@ -507,6 +507,15 @@ pub struct ImageHeapView<'a> {
     pub kinds: &'a [Descriptor],
 }
 
+/// The host side of GPU-reported buffer heap rows (IR::HeapRowSource). Called synchronously.
+pub trait HeapRowSource: Sync {
+    /// The rows the GPU reported for a root selecting among `count` rows, and the report bit of
+    /// row 0 (`first`); `None` when the root cannot report. The slice must borrow `self`.
+    fn acquire(&self, shader: u64, source: u32, count: u64) -> Option<(u32, &[u32])>;
+    /// A reported row that cannot be bound.
+    fn reject(&self, _shader: u64, _source: u32, _row: u32, _value: &Descriptor, _reason: &str) {}
+}
+
 /// Per-walk inputs.
 #[derive(Clone, Copy)]
 pub struct WalkInput<'a> {
@@ -517,6 +526,7 @@ pub struct WalkInput<'a> {
     pub workgroup_counts: Option<[u32; 3]>,
     pub indirect_args_address: u64,
     pub image_heap: Option<&'a dyn ImageHeapSource>,
+    pub heap_rows: Option<&'a dyn HeapRowSource>,
 }
 
 pub const WALK_DIRECT_TABLE_READS: u32 = sys::KYTY_SHADER_WALK_DIRECT_TABLE_READS;
@@ -565,6 +575,58 @@ unsafe extern "C" fn heap_tramp(
     }
 }
 
+unsafe extern "C" fn rows_tramp(
+    user: *mut c_void,
+    shader: u64,
+    source: u32,
+    count: u64,
+    first: *mut u32,
+    rows: *mut *const u32,
+    row_count: *mut u32,
+) -> c_int {
+    if user.is_null() || first.is_null() || rows.is_null() || row_count.is_null() {
+        return 0;
+    }
+    // SAFETY: `user` is a `&dyn HeapRowSource` on the walk's stack frame (outlives the call); the
+    // out pointers are writable per the header; the rows slice borrows the source, which outlives
+    // the walk call as required.
+    let src: &&dyn HeapRowSource = unsafe { &*(user as *const &dyn HeapRowSource) };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.acquire(shader, source, count))).ok().flatten() {
+        Some((f, r)) => {
+            unsafe {
+                *first = f;
+                *rows = ptr_or_null(r);
+                *row_count = r.len() as u32;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+unsafe extern "C" fn reject_tramp(
+    user: *mut c_void,
+    shader: u64,
+    source: u32,
+    row: u32,
+    value: *const sys::kyty_shader_descriptor,
+    reason: *const c_char,
+    reason_size: usize,
+) {
+    if user.is_null() || value.is_null() {
+        return;
+    }
+    // SAFETY: as rows_tramp; `reason` points to `reason_size` bytes (not NUL-terminated).
+    let src: &&dyn HeapRowSource = unsafe { &*(user as *const &dyn HeapRowSource) };
+    let text = if reason.is_null() {
+        String::new()
+    } else {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(reason as *const u8, reason_size) }).into_owned()
+    };
+    let v = unsafe { &*value };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.reject(shader, source, row, v, &text)));
+}
+
 /// Per-thread walk state. `Send` (may move between threads), not `Sync`.
 pub struct WalkScratch {
     raw: *mut sys::kyty_shader_walk_scratch,
@@ -592,6 +654,7 @@ impl WalkScratch {
     pub fn walk<'s>(&'s mut self, plan: &Plan, input: &WalkInput<'_>) -> Result<WalkOutput<'s>> {
         let mem_ref: Option<&dyn GuestReader> = input.memory;
         let heap_ref: Option<&dyn ImageHeapSource> = input.image_heap;
+        let rows_ref: Option<&dyn HeapRowSource> = input.heap_rows;
         let wg = input.workgroup_counts;
         let raw_in = sys::kyty_shader_walk_input {
             struct_size: std::mem::size_of::<sys::kyty_shader_walk_input>() as u32,
@@ -608,9 +671,9 @@ impl WalkScratch {
                 .as_ref()
                 .map_or(ptr::null_mut(), |r| r as *const &dyn ImageHeapSource as *mut c_void),
             image_heap: if heap_ref.is_some() { Some(heap_tramp) } else { None },
-            heap_rows_user: ptr::null_mut(),
-            heap_rows: None,
-            heap_row_reject: None,
+            heap_rows_user: rows_ref.as_ref().map_or(ptr::null_mut(), |r| r as *const &dyn HeapRowSource as *mut c_void),
+            heap_rows: if rows_ref.is_some() { Some(rows_tramp) } else { None },
+            heap_row_reject: if rows_ref.is_some() { Some(reject_tramp) } else { None },
         };
         // SAFETY: zeroed is a valid bit pattern for the output struct (null pointers, zeros).
         let mut out: sys::kyty_shader_walk_output = unsafe { std::mem::zeroed() };

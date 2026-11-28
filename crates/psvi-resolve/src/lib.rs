@@ -1,0 +1,34 @@
+//! The RESOLVE stage of ARCHITECTURE §4.1 for milestone M3, driven by the oracle's op list: for
+//! each executed draw/dispatch and stage, the program (store plan or recipe translation), the walk
+//! over guest memory as of that op ([`resolve::resolve_stage`]), and the resolved binding snapshot,
+//! specialization and module id; [`verify`] compares them with the oracle; [`census`] classifies
+//! the guest memory one frame reads.
+
+#![forbid(unsafe_code)]
+
+pub mod census;
+pub mod chain;
+pub mod heap;
+pub mod oracle;
+pub mod programs;
+pub mod resolve;
+pub mod run;
+pub mod verify;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}: {1}")]
+    Io(String, std::io::Error),
+    #[error("oracle: {0}")]
+    Oracle(String),
+    #[error("input: {0}")]
+    Input(String),
+    #[error(transparent)]
+    Shader(#[from] psvi_shader::Error),
+    #[error(transparent)]
+    GuestMap(#[from] psvi_guestmap::Error),
+    #[error("capture: {0}")]
+    Capture(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
