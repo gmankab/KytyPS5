@@ -4,6 +4,7 @@
 //! Without that variable the test skips and no Vulkan instance is created.
 
 #![cfg(feature = "gpu")]
+#![allow(deprecated)] // TODO(contract): move to psvi_host::GuestSync + LabelTable::run_completion_host
 
 use psvi_backend::gpu_sync::{TimelineCompletion, submit_with_labels};
 use psvi_sync::{GuestSyncSink, LabelTable, LabelTableConfig, LabelWrite};

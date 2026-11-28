@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+psvi-host = { workspace = true, default-features = false }
+psvi-ir.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(loom)'.dependencies]

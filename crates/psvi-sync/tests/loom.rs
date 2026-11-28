@@ -1,6 +1,7 @@
 //! Model tests. Run with:
 //! `RUSTFLAGS="--cfg loom" cargo test -p psvi-sync --test loom --release`
 #![cfg(loom)]
+#![allow(deprecated)]
 
 use loom::sync::{Arc, Condvar, Mutex};
 use loom::thread;

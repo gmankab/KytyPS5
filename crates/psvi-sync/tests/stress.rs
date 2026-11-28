@@ -1,5 +1,6 @@
 //! Ordinary multi-threaded stress tests (std primitives).
 #![cfg(not(loom))]
+#![allow(deprecated)] // exercises the deprecated sink trait on purpose
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -150,4 +151,32 @@ fn label_stress_with_wraparound_and_waiters() {
     let st = table.stats();
     assert_eq!(st.written + st.coalesced, N);
     assert_eq!(sink.count, st.written);
+}
+
+#[test]
+fn host_guest_sync_receives_labels_and_wakes() {
+    use psvi_host::{GuestSync, MemError};
+    #[derive(Default)]
+    struct Host(std::sync::Mutex<Vec<(char, u64, u64)>>);
+    impl GuestSync for Host {
+        fn write_label(&self, addr: u64, value: u64) -> Result<(), MemError> {
+            self.0.lock().unwrap().push(('w', addr, value));
+            Ok(())
+        }
+        fn wake(&self, addr: u64) {
+            self.0.lock().unwrap().push(('k', addr, 0));
+        }
+    }
+    let t = LabelTable::new(LabelTableConfig::default());
+    let l = psvi_ir::resolved::LabelTarget {
+        address: 0x40,
+        value: 0x1_0000_0007,
+        width: psvi_ir::resolved::Width::U32,
+        urgent: false,
+    };
+    t.schedule(1, LabelWrite::from(l)).unwrap();
+    let h = Host::default();
+    assert_eq!(t.apply_through_host(1, &h), 1);
+    assert_eq!(*h.0.lock().unwrap(), vec![('w', 0x40, 7), ('k', 0x40, 0)]);
+    assert_eq!(t.current_label(0x40), Some(7));
 }

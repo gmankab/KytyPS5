@@ -8,7 +8,7 @@
 //! | command intake | [`IntakeSource`] yielding [`IntakeEvent`]s |
 //! | guest sync | [`GuestSync`] (label writes, wake-ups) |
 //! | presentation | [`PresentationSink`] |
-//! | shader translation | [`ShaderTranslation`] (opaque request/response bytes for now) |
+//! | shader translation | [`ShaderTranslator`] (translate, plans, walk with per-thread scratch, emit, keys; implemented by the host process, never linked into the backend) |
 //! | oracle | [`Oracle`] (reference register state and frames) |
 //!
 //! Traits that the backend reaches across the reload boundary are object-safe; the C form of
@@ -20,6 +20,12 @@
 pub mod abi;
 #[cfg(feature = "trace")]
 mod trace_impl;
+pub mod translator;
+
+pub use translator::{
+    EmittedModule, NoTranslator, PlanHandle, ProgramHandle, ProgramKeyRef, ScratchHandle,
+    ShaderTranslator, TranslateRequest, WalkRequest, WalkResult,
+};
 
 /// Intake events are defined once, in the contract crate `psvi-ir` (ARCHITECTURE §4.4).
 pub use psvi_ir::intake::{EventKind, INTAKE_EVENT_BYTES, IntakeEvent, IntakeKind, event_flags};
@@ -67,6 +73,19 @@ pub enum MemoryClass {
     GpuToCpu,
 }
 
+/// How a host holds guest memory, beyond the copying ([`GuestMemory::read`]) and borrowing
+/// ([`GuestMemory::view`]) reads every host offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuestMapping {
+    /// Only `read` / `view` (a trace file, a copied snapshot).
+    Copied,
+    /// Guest memory is mapped at its guest addresses in this process and may be read directly
+    /// through raw pointers (the translator's walker does this, ARCHITECTURE §10): a read of a
+    /// mapped address never faults into a write-protection handler and never takes a lock.
+    /// `read` / `view` remain valid.
+    AtGuestAddress,
+}
+
 /// Guest memory as of "now" (for a live host: the current guest state; for a trace: the state
 /// at one intake event). Reads are bounds-checked and never panic on any address.
 pub trait GuestMemory: Send + Sync {
@@ -96,6 +115,17 @@ pub trait GuestMemory: Send + Sync {
 
     /// Declares the ownership class of a guest range (stub: ignored by default).
     fn declare_class(&self, _range: Range<u64>, _class: MemoryClass) {}
+
+    /// How this host holds guest memory ([`GuestMapping::Copied`] by default).
+    fn mapping(&self) -> GuestMapping {
+        GuestMapping::Copied
+    }
+
+    /// Whether `addr..addr+len` may be read directly at its guest address now (mapped,
+    /// readable, not write-protected). Always `false` for [`GuestMapping::Copied`] hosts.
+    fn directly_readable(&self, _addr: u64, _len: u64) -> bool {
+        false
+    }
 }
 
 impl<T: GuestMemory + ?Sized> GuestMemory for &T {
@@ -107,6 +137,12 @@ impl<T: GuestMemory + ?Sized> GuestMemory for &T {
     }
     fn declare_class(&self, range: Range<u64>, class: MemoryClass) {
         (**self).declare_class(range, class)
+    }
+    fn mapping(&self) -> GuestMapping {
+        (**self).mapping()
+    }
+    fn directly_readable(&self, addr: u64, len: u64) -> bool {
+        (**self).directly_readable(addr, len)
     }
 }
 
@@ -291,7 +327,8 @@ pub enum TranslateError {
     Failed(String),
 }
 
-/// The shader translator (opaque until the translator C interface exists, ARCHITECTURE §10).
+/// The old opaque translator placeholder.
+#[deprecated(note = "use psvi_host::ShaderTranslator (translator::ShaderTranslator)")]
 pub trait ShaderTranslation: Send + Sync {
     fn translate(&self, request: &[u8]) -> Result<Vec<u8>, TranslateError>;
 }
@@ -333,6 +370,7 @@ impl PresentationSink for NullHost {
     fn present(&self, _request: &PresentRequest) {}
 }
 
+#[allow(deprecated)]
 impl ShaderTranslation for NullHost {
     fn translate(&self, _request: &[u8]) -> Result<Vec<u8>, TranslateError> {
         Err(TranslateError::Unavailable)
@@ -394,7 +432,7 @@ mod tests {
             _: &dyn PresentationSink,
         ) {
         }
-        fn take2(_: &dyn ShaderTranslation, _: &dyn Oracle, _: &mut dyn IntakeSource) {}
+        fn take2(_: &dyn ShaderTranslator, _: &dyn Oracle, _: &mut dyn IntakeSource) {}
         let m = FlatGuestMemory::default();
         take(&m, &m, &NullHost, &NullHost);
         struct NoEvents;
@@ -403,7 +441,9 @@ mod tests {
                 None
             }
         }
-        take2(&NullHost, &NullHost, &mut NoEvents);
+        take2(&NoTranslator, &NullHost, &mut NoEvents);
+        assert_eq!(m.mapping(), GuestMapping::Copied);
+        assert!(!m.directly_readable(0, 4));
     }
 
     #[test]

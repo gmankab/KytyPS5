@@ -26,11 +26,55 @@ pub trait CompletionSource: Send + Sync {
 
 /// Receives the guest-visible effects of completion. Called only from the completion thread, with
 /// no lock of this crate held.
+///
+/// Deprecated duplicate of [`psvi_host::GuestSync`] (REVIEW-1 F13): use
+/// [`LabelTable::apply_through_host`] / [`LabelTable::run_completion_host`] with the host trait.
+/// Kept (and implemented by [`HostSync`]) while other crates' tests still implement it.
+#[deprecated(note = "implement psvi_host::GuestSync and use LabelTable::*_host")]
 pub trait GuestSyncSink {
     /// Writes a 64-bit label value to guest memory (full 64 bits, id byte included).
     fn write_label(&mut self, address: u64, value: u64);
     /// All host work up to `value` is complete (and all its label writes were issued).
     fn completion_reached(&mut self, _value: u64) {}
+}
+
+/// Adapts a [`psvi_host::GuestSync`] to the label table's sink: writes labels through the host
+/// and wakes guest threads waiting on each written address. Write failures are counted.
+pub struct HostSync<'a> {
+    pub host: &'a dyn psvi_host::GuestSync,
+    /// Label writes the host refused.
+    pub failed: u64,
+}
+
+impl<'a> HostSync<'a> {
+    pub fn new(host: &'a dyn psvi_host::GuestSync) -> Self {
+        Self { host, failed: 0 }
+    }
+}
+
+#[allow(deprecated)]
+impl GuestSyncSink for HostSync<'_> {
+    fn write_label(&mut self, address: u64, value: u64) {
+        match self.host.write_label(address, value) {
+            Ok(()) => self.host.wake(address),
+            Err(_) => self.failed += 1,
+        }
+    }
+}
+
+impl From<psvi_ir::resolved::LabelTarget> for LabelWrite {
+    /// The contract's label (address, value, width) as a table write. 32-bit labels are
+    /// zero-extended (the table always writes the full value it is given).
+    fn from(l: psvi_ir::resolved::LabelTarget) -> Self {
+        let value = match l.width {
+            psvi_ir::resolved::Width::U32 => l.value & 0xffff_ffff,
+            psvi_ir::resolved::Width::U64 => l.value,
+        };
+        LabelWrite {
+            address: l.address,
+            value,
+        }
+    }
 }
 
 /// One scheduled guest label write.
@@ -236,6 +280,28 @@ impl LabelTable {
         drop(g);
         self.completion_cv.notify_all();
         batch.len()
+    }
+
+    /// [`Self::apply_through`] with the host's guest-sync interface as the sink. Returns the
+    /// number of label writes issued.
+    pub fn apply_through_host(&self, reached: u64, host: &dyn psvi_host::GuestSync) -> usize {
+        let mut sink = HostSync::new(host);
+        #[allow(deprecated)]
+        self.apply_through(reached, &mut sink)
+    }
+
+    /// [`Self::run_completion`] with the host's guest-sync interface as the sink.
+    pub fn run_completion_host<S>(
+        &self,
+        source: &S,
+        host: &dyn psvi_host::GuestSync,
+    ) -> Result<(), SyncError>
+    where
+        S: CompletionSource + ?Sized,
+    {
+        let mut sink = HostSync::new(host);
+        #[allow(deprecated)]
+        self.run_completion(source, &mut sink)
     }
 
     /// The completion loop. Runs until shutdown is requested and everything scheduled is applied,

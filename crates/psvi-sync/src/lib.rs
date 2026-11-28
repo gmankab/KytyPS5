@@ -9,6 +9,8 @@
 //! Under `--cfg loom` the primitives are loom's, for the model tests in `tests/loom.rs`.
 
 #![forbid(unsafe_code)]
+// `GuestSyncSink` is deprecated for other crates; this crate still provides it.
+#![allow(deprecated)]
 
 mod error;
 pub mod label;
@@ -19,6 +21,6 @@ mod table;
 pub use error::SyncError;
 pub use label::label_reached;
 pub use reorder::ReorderBuffer;
-pub use table::{
-    CompletionSource, GuestSyncSink, LabelStats, LabelTable, LabelTableConfig, LabelWrite,
-};
+#[allow(deprecated)]
+pub use table::GuestSyncSink;
+pub use table::{CompletionSource, HostSync, LabelStats, LabelTable, LabelTableConfig, LabelWrite};
