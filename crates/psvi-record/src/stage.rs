@@ -73,6 +73,9 @@ pub struct FrameReport {
     pub pipeline_wait_ns: u64,
 }
 
+/// One node's GPU region: category, program hash, nanoseconds.
+pub type NodeTime = (psvi_gputime::Category, u64, f64);
+
 /// Per-node GPU times of a frame (resolved after its last batch completed).
 pub struct FrameTiming {
     pub pool: TimestampPool,
@@ -81,7 +84,7 @@ pub struct FrameTiming {
 
 impl FrameTiming {
     /// (category, hash, ns) per node; `None` entries were not written (not complete).
-    pub fn read(&self, period_ns: f64) -> Result<Vec<Option<(psvi_gputime::Category, u64, f64)>>, VkError> {
+    pub fn read(&self, period_ns: f64) -> Result<Vec<Option<NodeTime>>, VkError> {
         let n = self.nodes.len() as u32;
         let r = self.pool.results(0, 2 * n)?;
         Ok(self

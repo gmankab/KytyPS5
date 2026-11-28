@@ -5,7 +5,6 @@
 //! input in lockstep.
 #![allow(dead_code, unsafe_code)]
 
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -110,7 +109,7 @@ pub fn pipeline_device(ctx: &Context, heap_capacity: u32) -> Arc<PipelineDevice>
 // ------------------------------------------------------------------ shaders
 
 pub fn glsl(name: &str, stage: &str, src: &str) -> Vec<u32> {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("psvi-record-shaders");
+    let dir = std::env::temp_dir().join(format!("psvi-record-shaders-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let inp = dir.join(format!("{name}.{stage}"));
     let out = dir.join(format!("{name}.{stage}.spv"));
@@ -198,6 +197,9 @@ fn facts(id: u64, stage: Stage, kinds: &[(u32, u32)], heap: bool) -> ModuleFacts
 
 /// The modules of the harness.
 pub struct Modules {
+    pub bvs: Arc<pvk::ShaderModule>,
+    pub bfs: Arc<pvk::ShaderModule>,
+    pub bcs: Arc<pvk::ShaderModule>,
     pub vs: Arc<pvk::ShaderModule>,
     pub fs: Arc<pvk::ShaderModule>,
     pub fs_tex: Arc<pvk::ShaderModule>,
@@ -210,6 +212,9 @@ impl Modules {
     pub fn new(dev: &Arc<PipelineDevice>) -> Modules {
         let m = |id, st, kinds: &[(u32, u32)], heap, words: Vec<u32>| Arc::new(pvk::ShaderModule::new(dev, &words, facts(id, st, kinds, heap)).unwrap());
         Modules {
+            bvs: m(11, Stage::Vertex, &[(pl::KIND_BUFFERS, 4)], false, glsl("bench", "vert", &bench_vs())),
+            bfs: m(12, Stage::Pixel, &[(pl::KIND_BUFFERS, 4), (pl::KIND_SAMPLERS, 1)], true, glsl("bench", "frag", &bench_fs(HEAP))),
+            bcs: m(13, Stage::Compute, &[(pl::KIND_BUFFERS, 4)], false, glsl("bench", "comp", &bench_cs())),
             vs: m(1, Stage::Vertex, &[(pl::KIND_BUFFERS, 1)], false, glsl("rect", "vert", &vs_src())),
             fs: m(2, Stage::Pixel, &[(pl::KIND_BUFFERS, 1)], false, glsl("color", "frag", &fs_src())),
             fs_tex: m(3, Stage::Pixel, &[(pl::KIND_BUFFERS, 1), (pl::KIND_SAMPLERS, 1)], true, glsl("tex", "frag", &fs_tex_src(HEAP))),
@@ -244,6 +249,27 @@ pub enum Pipe {
     Rect { depth: bool },
     Tex { depth: bool },
     Compute,
+    /// Benchmark shaders: 4 buffers per stage, a sampler and the heap; `colors` targets.
+    Bench { colors: u8, depth: bool },
+    BenchCompute,
+}
+
+/// Benchmark vertex shader: 4 storage buffers (the translator's buffer array shape).
+pub fn bench_vs() -> String {
+    format!("#version 450\n{PUSH}\nlayout(set=0, binding=0, std430) readonly buffer R {{ vec4 v[]; }} rb[4];\n\
+void main() {{ gl_Position = rb[0].v[gl_VertexIndex] + rb[1].v[0] + rb[2].v[0] + rb[3].v[0]; }}\n")
+}
+
+pub fn bench_fs(heap: u32) -> String {
+    format!("#version 450\n{PUSH}\nlayout(set=0, binding=58, std430) readonly buffer C {{ vec4 v[]; }} cb[4];\n\
+layout(set=0, binding=109) uniform sampler smp;\nlayout(set=1, binding=0) uniform texture2D heap[{heap}];\n\
+layout(location=0) out vec4 o0; layout(location=1) out vec4 o1; layout(location=2) out vec4 o2; layout(location=3) out vec4 o3;\n\
+void main() {{ vec4 c = cb[0].v[pc.color] + cb[1].v[0] + cb[2].v[0] + cb[3].v[0] + texture(sampler2D(heap[pc.tex], smp), gl_FragCoord.xy); o0 = c; o1 = c; o2 = c; o3 = c; }}\n")
+}
+
+pub fn bench_cs() -> String {
+    "#version 450\nlayout(local_size_x = 64) in;\nlayout(set=0, binding=0, std430) buffer A { vec4 v[]; } b[4];\n\
+void main() { b[0].v[gl_GlobalInvocationID.x] = b[1].v[0] + b[2].v[0] + b[3].v[0]; }\n".to_string()
 }
 
 pub fn build(dev: &Arc<PipelineDevice>, m: &Modules, p: Pipe, optimize: bool) -> Result<Built, String> {
@@ -253,6 +279,28 @@ pub fn build(dev: &Arc<PipelineDevice>, m: &Modules, p: Pipe, optimize: bool) ->
             let desc = PipelineLayoutDesc::build(&[&m.cs.facts], &limits).map_err(|e| e.to_string())?;
             let l = Arc::new(pvk::Layout::new(dev, desc).map_err(|e| e.to_string())?);
             let (p, _) = pvk::create_compute(dev, &l, &m.cs, vk::PipelineCache::null(), optimize).map_err(|e| e.to_string())?;
+            Ok(Built { p })
+        }
+        Pipe::BenchCompute => {
+            let desc = PipelineLayoutDesc::build(&[&m.bcs.facts], &limits).map_err(|e| e.to_string())?;
+            let l = Arc::new(pvk::Layout::new(dev, desc).map_err(|e| e.to_string())?);
+            let (p, _) = pvk::create_compute(dev, &l, &m.bcs, vk::PipelineCache::null(), optimize).map_err(|e| e.to_string())?;
+            Ok(Built { p })
+        }
+        Pipe::Bench { colors, depth } => {
+            let desc = PipelineLayoutDesc::build(&[&m.bvs.facts, &m.bfs.facts], &limits).map_err(|e| e.to_string())?;
+            let l = Arc::new(pvk::Layout::new(dev, desc).map_err(|e| e.to_string())?);
+            let mut key = GraphicsPipelineKey { stage_ids: [m.bvs.facts.module_id, 0, 0, m.bfs.facts.module_id], ..Default::default() };
+            for c in 0..colors as usize {
+                key.rendering.color_formats[c] = vk::Format::R8G8B8A8_UNORM.as_raw();
+                key.static_params.color_mask[c] = 0xf;
+            }
+            key.rendering.color_count = u32::from(colors);
+            if depth {
+                key.rendering.depth_format = vk::Format::D32_SFLOAT.as_raw();
+            }
+            key.static_params.topology = vk::PrimitiveTopology::TRIANGLE_LIST.as_raw();
+            let (p, _) = pvk::create_graphics(dev, &l, &key, [Some(&m.bvs), None, None, Some(&m.bfs)], &[], vk::PipelineCache::null(), optimize).map_err(|e| e.to_string())?;
             Ok(Built { p })
         }
         Pipe::Rect { depth } | Pipe::Tex { depth } => {
@@ -407,7 +455,7 @@ impl Golden {
             for x in r.x0..r.x1.min(W) {
                 let i = (y * W + x) as usize;
                 if let Some(d) = depth {
-                    if !(d < self.depth[i]) {
+                    if d >= self.depth[i] {
                         continue;
                     }
                     self.depth[i] = d;
