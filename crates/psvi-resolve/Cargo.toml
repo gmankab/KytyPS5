@@ -23,5 +23,6 @@ psvi-plan = { path = "../psvi-plan", optional = true }
 psvi-shader = { path = "../psvi-shader" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 thiserror.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 xxhash-rust.workspace = true

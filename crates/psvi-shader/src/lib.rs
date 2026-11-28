@@ -34,8 +34,8 @@ mod guard;
 mod spec;
 
 mod resources;
-pub use resources::*;
 pub use guard::{GUARD_SLOTS, WalkerGuard, install_walker_fault_handler};
+pub use resources::*;
 pub use spec::{BufferSpec, ImageSpec, SamplerSpec, Specialization};
 pub use sys::{
     kyty_shader_descriptor as Descriptor, kyty_shader_host_profile as HostProfile,
@@ -280,14 +280,29 @@ impl ProgramKey {
     /// The oracle's / emulator's program key hash: XXH3_64 over the packed little-endian
     /// `{u32 stage, u64 hash, u32 user_data_count, u32 static_state[n]}`. Pure Rust.
     pub fn packed_hash(&self) -> u64 {
-        let mut b = Vec::with_capacity(16 + 4 * self.static_state.len());
-        b.extend_from_slice(&self.stage.to_le_bytes());
-        b.extend_from_slice(&self.hash.to_le_bytes());
-        b.extend_from_slice(&self.user_data_count.to_le_bytes());
-        for w in &self.static_state {
-            b.extend_from_slice(&w.to_le_bytes());
+        Self::packed_hash_of(
+            self.stage,
+            self.hash,
+            self.user_data_count,
+            &self.static_state,
+        )
+    }
+
+    /// [`ProgramKey::packed_hash`] of the parts, without building a key (no allocation).
+    pub fn packed_hash_of(
+        stage: u32,
+        hash: u64,
+        user_data_count: u32,
+        static_state: &[u32],
+    ) -> u64 {
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        h.update(&stage.to_le_bytes());
+        h.update(&hash.to_le_bytes());
+        h.update(&user_data_count.to_le_bytes());
+        for w in static_state {
+            h.update(&w.to_le_bytes());
         }
-        xxhash_rust::xxh3::xxh3_64(&b)
+        h.digest()
     }
 
     /// XXH3 of the store's IoKey bytes (the library's digest).

@@ -4,7 +4,7 @@
 use crate::heap::HeapRows;
 use psvi_guestmap::GuestMap;
 use psvi_shader::{
-    Descriptor, GuestReader, Plan, ProgramKey, Specialization, WalkInput, WalkScratch,
+    Descriptor, GuestReader, Plan, ProgramKey, Specialization, WalkInput, WalkOutput, WalkScratch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +127,16 @@ pub fn resolve_stage(
         heap_rows: rows.map(|h| h as &dyn psvi_shader::HeapRowSource),
     };
     let out = scratch.walk(plan, &input)?;
+    if let Some(rec) = record_loads {
+        rec.extend(out.walker_loads().chunks_exact(2).map(|c| c[0]));
+    }
+    let mut r = stage_from_output(&out, plan, oracle_bytes);
+    r.module_id = push_start.and_then(|p| key.module_id(p, &r.specialization).ok());
+    Ok(r)
+}
+
+/// The resolved stage of a walk's output (`oracle_bytes`: also the oracle-format sections).
+pub fn stage_from_output(out: &WalkOutput<'_>, plan: &Plan, oracle_bytes: bool) -> ResolvedStage {
     let (b, i, s, f) = (
         out.buffers(),
         out.images(),
@@ -179,9 +189,6 @@ pub fn resolve_stage(
     }
     let spec = out.specialization().to_vec();
     let loads = out.walker_loads();
-    if let Some(rec) = record_loads {
-        rec.extend(loads.chunks_exact(2).map(|c| c[0]));
-    }
     let decoded = Specialization::decode(&spec).ok();
     let specialization_oracle = if oracle_bytes {
         decoded
@@ -230,14 +237,13 @@ pub fn resolve_stage(
             }
         })
         .collect();
-    let module_id = push_start.and_then(|p| key.module_id(p, &spec).ok());
-    Ok(ResolvedStage {
+    ResolvedStage {
         specialization: spec,
         specialization_oracle,
         core,
         indirect_tables: it,
         misc,
-        module_id,
+        module_id: None,
         walker_loads: (loads.len() / 2) as u32,
         buffer_ranges,
         buffers: b
@@ -251,5 +257,5 @@ pub fn resolve_stage(
             .map(|d| [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]])
             .collect(),
         flat_srt: f.to_vec(),
-    })
+    }
 }

@@ -1,34 +1,47 @@
-//! The RESOLVE stage proper: per draw/dispatch from the scan's records to [`ResolvedOp`]s.
+//! The RESOLVE stage: a serial pre-pass, a parallel per-op phase ([`crate::work`]) and a serial
+//! post-pass, over batches of draws/dispatches.
 //!
-//! [`ResolveStage`] keeps the state that outlives one op: state snapshots and shader
-//! registrations seen so far, the image-heap model, heap rows, GPU-written ranges, live call
-//! programs and the walk scratch. Its interface mirrors `psvi-backend`'s `Stage` (plain-data
-//! input -> plain-data output, state between batches): [`ResolveStage::run`] takes a scan
-//! segment, [`ResolveStage::resolve_op`] one op (the parity harness drives that with paced
-//! memory). Guest memory must be readable at guest addresses in this process (the x86 walker
-//! dereferences them; see `psvi-guestmap` / the host's mapping).
+//! - **Pre-pass** (serial, [`ResolveStage::items`]): state snapshots -> register files (built
+//!   once per snapshot), op identity, user data. Shader registrations and segments are taken in
+//!   order through [`ResolveStage::register_shader`] / [`ResolveStage::add_segment`].
+//! - **Parallel phase** ([`crate::work::Shared::resolve`], `&self`, one [`Worker`] per thread):
+//!   derivation, program lookup, the walk and the binding output. Order-dependent answers come
+//!   from read-only state: the latest image-heap answer per request and the known heap-row roots.
+//! - **Post-pass** (serial, in op order): the zero-work decision of indirect dispatches (needs the
+//!   GPU-written set), image-heap bookkeeping (`begin_draw`, every acquisition replayed on the
+//!   real [`HeapState`]; an op whose answers differ is walked again serially), heap-row
+//!   allocation, code-hash cache inserts, live call-program links (serial walks), the GPU-written
+//!   set, counters, and the copy into the output segment in op order.
+//!
+//! Exactness: every walk input is either immutable during a batch (programs, registrations,
+//! memory, register files) or replayed and compared in the post-pass (heap answers, row bits,
+//! code hashes); an op whose replay differs is resolved again serially with the real state, so
+//! the output equals a serial run's byte for byte. Memory must not change during a batch.
+//!
+//! The legacy per-op interface ([`ResolveStage::resolve_op`], old `output` types) is a batch of
+//! one op on one thread.
 
-use crate::derive::{
-    self, DeriveError, GuestBytes, HostConfig, OpKind, ShaderLookup, ShaderMapping, StageDesc,
-};
+use crate::derive::{DeriveError, HostConfig, ShaderMapping, StageDesc};
 use crate::dirty::GpuDirty;
-use crate::heap::{HeapRows, HeapState, HeapWalk, TableReader};
-use crate::output::*;
+use crate::heap::{HeapAnswers, HeapSource, HeapState, RowSource, RowState, heap_key, same_answer};
+use crate::output::{self as old};
 use crate::programs::Programs;
-use crate::regs::SnapshotStore;
-use crate::resolve::{ResolvedStage, StageRequest, resolve_stage};
-use psvi_ir::{DispatchKind, DrawKind, Op, SegmentOutput, SnapshotId, UdStage, UserDataRef};
-use psvi_shader::{Descriptor, GuestReader, Plan, ProgramKey, WalkScratch};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::regs::{RegFile, SnapshotStore};
+use crate::work::{CallLinker, Item, Shared, StageDetail, StageMemory, Worker, ZeroCheck};
+use psvi_ir::resolved::{GuestAccess, IndirectArgs, ResolvedKind, ResolvedSegment, ShaderWork};
+use psvi_ir::{Op, OpId, SegmentOutput, SnapshotId, Span32, UserDataRef};
+use psvi_shader::{Plan, ProgramKey};
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
-/// Guest memory as the stage reads it (all three views of the same bytes).
-pub trait StageMemory: GuestReader + GuestBytes + TableReader + Sync {}
-impl<T: GuestReader + GuestBytes + TableReader + Sync> StageMemory for T {}
+pub use crate::work::StageMemory as Memory;
+pub use crate::work::indirect_offsets;
 
-/// One draw/dispatch as the scan emitted it.
+/// Per-stage detail (legacy name).
+pub type StageResult = StageDetail;
+
+/// One draw/dispatch as the scan emitted it (legacy per-op interface).
 #[derive(Clone, Copy, Debug)]
 pub struct OpInput<'a> {
     pub index: u32,
@@ -40,36 +53,10 @@ pub struct OpInput<'a> {
     pub counts: [u8; 4],
 }
 
-impl OpInput<'_> {
-    fn user(&self, s: UdStage) -> &[u32] {
-        let r = UserDataRef {
-            start: 0,
-            counts: self.counts,
-        }
-        .range(s);
-        self.user_data.get(r).unwrap_or(&[])
-    }
-}
-
-/// A recorded image-heap answer.
-pub type HeapAnswer = (u32, Arc<[Descriptor]>);
-
-/// Per-stage detail for verification and timing.
-pub struct StageResult {
-    pub desc: StageDesc,
-    pub key: ProgramKey,
-    pub key_hash: u64,
-    /// `None`: no program (neither stored nor a call program).
-    pub walk: Option<Result<ResolvedStage, String>>,
-    pub plan: Option<Arc<Plan>>,
-    pub heap: Vec<HeapAnswer>,
-    pub live_call: bool,
-}
-
 /// What [`ResolveStage::resolve_op`] produced.
 pub struct OpOutcome {
     /// `None`: zero-work op (the old renderer returns before the program lookup).
-    pub op: Option<ResolvedOp>,
+    pub op: Option<old::ResolvedOp>,
     pub stages: Vec<StageResult>,
     pub derive_error: Option<DeriveError>,
     /// Nanoseconds spent in walks that acquired an image heap.
@@ -85,71 +72,102 @@ pub struct StageCounters {
     pub no_program: u64,
     pub walk_failed: u64,
     pub live_links: u64,
+    /// Ops the post-pass walked again serially: call programs / heap or row answers that the
+    /// parallel walk could not have / answers that differed on replay.
+    pub serial_calls: u64,
+    pub serial_unknown: u64,
+    pub serial_mismatch: u64,
+}
+
+/// Per-op result of a batch beyond the output segment.
+#[derive(Default)]
+pub struct OpResult {
+    /// Index of the op in the output segment (`None`: zero work, not emitted).
+    pub out: Option<u32>,
+    pub derive_error: Option<DeriveError>,
+    pub details: Vec<StageDetail>,
+}
+
+/// Call programs linked live (serial).
+struct Calls<'a> {
+    calls: &'a mut FxHashMap<u64, Option<psvi_shader::CallProgram>>,
+    shaders: &'a FxHashMap<u64, ShaderMapping>,
+    profile: psvi_shader::HostProfile,
+}
+
+impl CallLinker for Calls<'_> {
+    fn link(
+        &mut self,
+        sd: &StageDesc,
+        key: &ProgramKey,
+        key_hash: u64,
+        mem: &dyn StageMemory,
+    ) -> Option<(Arc<Plan>, u64, Vec<u32>)> {
+        let cf = sd.compute?;
+        let cp = self.calls.entry(key_hash).or_insert_with(|| {
+            let map = self.shaders.get(&sd.code_addr)?;
+            let code = crate::derive::code_words(map, mem)?;
+            let fields = psvi_shader::ComputeInputFields {
+                threads_num: cf.threads_num,
+                lds_size_dwords: cf.lds_size_dwords,
+                scratch_size_dwords: cf.scratch_size_dwords,
+                host_subgroup_size: cf.host_subgroup_size,
+                wave_size: cf.wave_size,
+                workgroup_counts: cf.workgroup_counts,
+                indirect_args_address: cf.indirect_args_address,
+                thread_ids_num: cf.thread_ids_num as i32,
+                workgroup_register: cf.workgroup_register as i32,
+                float_mode: cf.float_mode as u8,
+                group_id: cf.group_id.map(|g| g as u8),
+                dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
+                lds_storage: u8::from(cf.lds_storage),
+                tg_size_en: u8::from(cf.tg_size_en),
+                ..Default::default()
+            };
+            let info = psvi_shader::compute_input_info(&fields).ok()?;
+            let input = psvi_shader::TranslateInput {
+                stage: sd.stage,
+                code: &code,
+                back_code: &[],
+                input_info: &info,
+                user_data: &sd.user_data,
+                user_data_count: sd.user_data.len() as u32,
+                user_data_base: 0,
+                wave_size: sd.wave_size,
+                shader_hash: sd.code_hash,
+                static_state: &key.static_state,
+            };
+            psvi_shader::CallProgram::new(&input, self.profile).ok()
+        });
+        let link = cp.as_mut()?.link(&sd.user_data, sd.code_addr, mem).ok()?;
+        Some((Arc::new(link.plan), link.link_id, link.function_code))
+    }
 }
 
 pub struct ResolveStage<'p> {
     programs: &'p Programs,
     pub host: HostConfig,
     snapshots: SnapshotStore,
-    shaders: HashMap<u64, ShaderMapping>,
-    hashes: RefCell<HashMap<u64, Option<u64>>>,
+    shaders: FxHashMap<u64, ShaderMapping>,
+    hashes: FxHashMap<u64, Option<u64>>,
+    /// The image-heap model (owned by the post-pass; a mutex only so serial walks can reach it
+    /// through the translator's callback).
     pub heap: Mutex<HeapState>,
-    rows: HeapRows,
+    heap_answers: HeapAnswers,
+    rows: Mutex<RowState>,
+    /// GPU-written ranges (only for the zero-work decision of indirect dispatches and the
+    /// legacy `host_only` flags; the contract output leaves `host_only` to the plan side).
     pub dirty: GpuDirty,
-    calls: HashMap<u64, Option<psvi_shader::CallProgram>>,
-    scratch: WalkScratch,
+    calls: FxHashMap<u64, Option<psvi_shader::CallProgram>>,
+    workers: Vec<Worker>,
     /// Produce the oracle-format bytes per stage (verification only).
     pub verify: bool,
     /// Guest memory is mapped, resident and unprotected: the materializer dereferences table
     /// addresses directly instead of calling the reader.
     pub direct_reads: bool,
+    /// Worker threads of the parallel phase (1 = the calling thread only).
+    pub threads: usize,
     pub counters: StageCounters,
-}
-
-struct Lookup<'a> {
-    maps: &'a HashMap<u64, ShaderMapping>,
-    hashes: &'a RefCell<HashMap<u64, Option<u64>>>,
-    mem: &'a dyn GuestBytes,
-}
-
-impl ShaderLookup for Lookup<'_> {
-    fn mapping(&self, address: u64) -> Option<ShaderMapping> {
-        self.maps.get(&address).copied()
-    }
-    fn code_hash(&self, address: u64) -> Option<u64> {
-        if let Some(h) = self.hashes.borrow().get(&address) {
-            return *h;
-        }
-        let h = self
-            .maps
-            .get(&address)
-            .and_then(|m| derive::compute_code_hash(m, self.mem));
-        self.hashes.borrow_mut().insert(address, h);
-        h
-    }
-}
-
-const SH_NOP: u16 = 0x280;
-const SH_USER_DATA_GS_0: u16 = 0x8C;
-
-/// `IndirectDrawOffsets`: the GS user-data slots an indirect draw patches, or `None` when the
-/// draw needs the CPU path (index offset patched, or a slot out of range).
-pub fn indirect_offsets(vertex: u16, instance: u16, index: Option<u16>) -> Option<(u8, u8)> {
-    if index.is_some_and(|i| i != SH_NOP) {
-        return None;
-    }
-    let mut out = (0xffu8, 0xffu8);
-    for (loc, slot) in [(vertex, &mut out.0), (instance, &mut out.1)] {
-        if loc == SH_NOP {
-            continue;
-        }
-        let i = loc.wrapping_sub(SH_USER_DATA_GS_0);
-        if i >= 32 {
-            return None;
-        }
-        *slot = i as u8;
-    }
-    Some(out)
 }
 
 impl<'p> ResolveStage<'p> {
@@ -158,15 +176,17 @@ impl<'p> ResolveStage<'p> {
             programs,
             host,
             snapshots: SnapshotStore::default(),
-            shaders: HashMap::new(),
-            hashes: RefCell::new(HashMap::new()),
+            shaders: FxHashMap::default(),
+            hashes: FxHashMap::default(),
             heap: Mutex::new(HeapState::new()),
-            rows: HeapRows::default(),
+            heap_answers: HeapAnswers::default(),
+            rows: Mutex::new(RowState::default()),
             dirty: GpuDirty::default(),
-            calls: HashMap::new(),
-            scratch: WalkScratch::new()?,
+            calls: FxHashMap::default(),
+            workers: vec![Worker::new()?],
             verify: false,
             direct_reads: false,
+            threads: 1,
             counters: StageCounters::default(),
         })
     }
@@ -178,7 +198,7 @@ impl<'p> ResolveStage<'p> {
     /// A shader registration (intake event / capture record).
     pub fn register_shader(&mut self, m: ShaderMapping) {
         self.shaders.insert(m.address, m);
-        self.hashes.borrow_mut().remove(&m.address);
+        self.hashes.remove(&m.address);
     }
 
     pub fn shader_count(&self) -> usize {
@@ -192,58 +212,422 @@ impl<'p> ResolveStage<'p> {
 
     /// A suspend point the GPU thread processed (frame boundary).
     pub fn suspend_point(&mut self) {
-        self.heap.lock().unwrap().suspend_point();
+        self.heap_state().suspend_point();
+    }
+
+    fn heap_state(&mut self) -> &mut HeapState {
+        self.heap.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Guest pages (4 KiB addresses) the CPU wrote since the last call.
     pub fn cpu_wrote(&mut self, pages: &[u64]) {
-        self.heap.lock().unwrap().note_written(pages);
+        self.heap_state().note_written(pages);
         self.dirty.cpu_wrote_pages(pages);
     }
 
     /// A range the command processor wrote (CP writes are not GPU-shader writes).
     pub fn cp_wrote(&mut self, address: u64, bytes: u64) {
-        self.heap.lock().unwrap().note_range(address, bytes);
+        self.heap_state().note_range(address, bytes);
     }
 
-    /// The stage on a whole scan segment with memory as of now.
+    /// The register file of a snapshot (pre-pass; built once per snapshot).
+    pub fn regs(&mut self, id: SnapshotId) -> Option<Arc<RegFile>> {
+        self.snapshots.file(id)
+    }
+
+    /// Pre-pass: the items of a segment's draws/dispatches (`None` for other ops).
+    pub fn items<'a>(&mut self, seg: &'a SegmentOutput, first_index: u32) -> Vec<Option<Item<'a>>> {
+        let mut index = first_index;
+        seg.ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                let (snapshot, r) = match op {
+                    Op::Draw(d) => (d.snapshot, d.user_data),
+                    Op::Dispatch(d) => (d.snapshot, d.user_data),
+                    _ => return None,
+                };
+                let s = r.start as usize;
+                let ud = seg.user_data.get(s..s + r.total() as usize).unwrap_or(&[]);
+                let it = self.item(seg.op_id(i), index, op, snapshot, ud, r);
+                index += 1;
+                it
+            })
+            .collect()
+    }
+
+    fn item<'a>(
+        &mut self,
+        id: OpId,
+        index: u32,
+        op: &'a Op,
+        snapshot: SnapshotId,
+        user_data: &'a [u32],
+        r: UserDataRef,
+    ) -> Option<Item<'a>> {
+        Some(Item {
+            id,
+            index,
+            packet: op.packet(),
+            op,
+            snapshot,
+            regs: self.snapshots.file(snapshot)?,
+            user_data,
+            counts: r.counts,
+        })
+    }
+
+    /// The stage on a whole scan segment with memory as of now: every op of the segment in
+    /// `out` (draws/dispatches resolved, the others converted).
     pub fn run(
         &mut self,
         mem: &dyn StageMemory,
         seg: &SegmentOutput,
         first_index: u32,
-    ) -> Vec<ResolvedOp> {
+        out: &mut ResolvedSegment,
+    ) -> Vec<OpResult> {
         self.add_segment(seg);
-        let mut out = Vec::new();
-        let mut index = first_index;
-        for op in &seg.ops {
-            let (snapshot, r) = match op {
-                Op::Draw(d) => (d.snapshot, d.user_data),
-                Op::Dispatch(d) => (d.snapshot, d.user_data),
-                _ => continue,
-            };
-            let s = r.start as usize;
-            let ud = seg.user_data.get(s..s + r.total() as usize).unwrap_or(&[]);
-            let o = self.resolve_op(
-                mem,
-                &OpInput {
-                    index,
-                    queue: seg.segment.queue,
-                    op,
-                    snapshot,
-                    user_data: ud,
-                    counts: r.counts,
-                },
-            );
-            index += 1;
-            if let Some(r) = o.op {
-                out.push(r);
+        let items = self.items(seg, first_index);
+        let work: Vec<Item<'_>> = items.iter().flatten().cloned().collect();
+        out.begin(seg);
+        let mut results = Vec::with_capacity(work.len());
+        let mut wi = 0;
+        // Draws/dispatches are batched; the other ops are converted in place, in order.
+        let mut batch_out = ResolvedSegment::default();
+        let batch = self.resolve_items(mem, &work, &mut batch_out);
+        for (i, it) in items.iter().enumerate() {
+            match it {
+                None => {
+                    out.push_scan_op(seg, i);
+                }
+                Some(_) => {
+                    let r = &batch[wi];
+                    if let Some(k) = r.out {
+                        crate::merge::append_op(out, &batch_out, &batch_out.ops[k as usize]);
+                    }
+                    wi += 1;
+                }
             }
         }
-        out
+        results.extend(batch);
+        results
     }
 
-    /// Resolves one draw/dispatch.
+    /// Resolves a batch of items (memory must not change during the call). Ops are appended to
+    /// `out` in item order (zero-work ops are not emitted; see [`OpResult::out`]).
+    pub fn resolve_items(
+        &mut self,
+        mem: &dyn StageMemory,
+        items: &[Item<'_>],
+        out: &mut ResolvedSegment,
+    ) -> Vec<OpResult> {
+        self.resolve_items_with(mem, items, out, None)
+    }
+
+    fn resolve_items_with(
+        &mut self,
+        mem: &dyn StageMemory,
+        items: &[Item<'_>],
+        out: &mut ResolvedSegment,
+        mut legacy: Option<&mut Vec<old::GuestAccess>>,
+    ) -> Vec<OpResult> {
+        let threads = self.threads.clamp(1, 64).min(items.len().max(1));
+        while self.workers.len() < threads + 1 {
+            match Worker::new() {
+                Ok(w) => self.workers.push(w),
+                Err(_) => break,
+            }
+        }
+        let threads = threads.min(self.workers.len().saturating_sub(1)).max(1);
+        let detail = self.verify || legacy.is_some();
+        // ---- parallel phase (workers 0..threads; the last worker is kept for serial redos) ----
+        let heap_answers = &self.heap_answers;
+        let rows_guard = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Shared {
+            programs: self.programs,
+            host: self.host,
+            shaders: &self.shaders,
+            hashes: &self.hashes,
+            heap: HeapSource::Frozen(heap_answers),
+            rows: RowSource::Frozen(&rows_guard),
+            detail,
+            oracle_bytes: self.verify,
+            direct_reads: self.direct_reads,
+        };
+        for w in self.workers.iter_mut() {
+            w.heap_ns = 0;
+        }
+        let (par, _serial) = self.workers.split_at_mut(threads);
+        for w in par.iter_mut() {
+            w.clear();
+        }
+        if threads == 1 {
+            let w = &mut par[0];
+            for (k, it) in items.iter().enumerate() {
+                shared.resolve(w, mem, it, k as u32, None);
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            const CHUNK: usize = 8;
+            std::thread::scope(|sc| {
+                for w in par.iter_mut() {
+                    let (shared, next) = (&shared, &next);
+                    sc.spawn(move || {
+                        loop {
+                            let s = next.fetch_add(CHUNK, Ordering::Relaxed);
+                            if s >= items.len() {
+                                break;
+                            }
+                            for (k, it) in items.iter().enumerate().skip(s).take(CHUNK) {
+                                shared.resolve(w, mem, it, k as u32, None);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        drop(rows_guard);
+        // ---- post-pass, in item order ----
+        let mut at: Vec<(u16, u32)> = vec![(u16::MAX, 0); items.len()];
+        for (wi, w) in self.workers[..threads].iter().enumerate() {
+            for (oi, o) in w.ops.iter().enumerate() {
+                if let Some(slot) = at.get_mut(o.item as usize) {
+                    *slot = (wi as u16, oi as u32);
+                }
+            }
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for (k, it) in items.iter().enumerate() {
+            let (wi, oi) = at[k];
+            results.push(self.commit(
+                mem,
+                it,
+                k as u32,
+                wi as usize,
+                oi as usize,
+                threads,
+                out,
+                legacy.as_deref_mut(),
+            ));
+        }
+        results
+    }
+
+    /// Post-pass of one op: decisions in op order, replay of order-dependent answers, output.
+    #[allow(clippy::too_many_arguments)]
+    fn commit(
+        &mut self,
+        mem: &dyn StageMemory,
+        it: &Item<'_>,
+        k: u32,
+        mut wi: usize,
+        mut oi: usize,
+        threads: usize,
+        out: &mut ResolvedSegment,
+        legacy: Option<&mut Vec<old::GuestAccess>>,
+    ) -> OpResult {
+        let mut res = OpResult::default();
+        let serial_w = threads; // the worker kept for serial redos
+        if wi >= threads {
+            // Not produced (cannot happen unless a worker failed): resolve serially.
+            self.redo(mem, it, k, serial_w);
+            wi = serial_w;
+            oi = self.workers[wi].ops.len() - 1;
+        } else if self.workers[wi].ops[oi].serial {
+            // The zero-work facts do not depend on the walk; a serial redo must not walk an op
+            // the post-pass then skips, so decide first.
+            if self.zero_work(self.workers[wi].ops[oi].zero) {
+                self.counters.zero_work += 1;
+                return res;
+            }
+            self.counters.serial_calls += u64::from(self.workers[wi].ops[oi].stages.is_empty());
+            self.counters.serial_unknown += u64::from(!self.workers[wi].ops[oi].stages.is_empty());
+            self.heap_state().begin_draw();
+            self.counters.ops += 1;
+            self.redo(mem, it, k, serial_w);
+            return self.finish(
+                mem,
+                it,
+                serial_w,
+                self.workers[serial_w].ops.len() - 1,
+                out,
+                legacy,
+                false,
+                res,
+            );
+        }
+        if self.zero_work(self.workers[wi].ops[oi].zero) {
+            self.counters.zero_work += 1;
+            return res;
+        }
+        self.heap_state().begin_draw();
+        self.counters.ops += 1;
+        // Replay the heap and row acquisitions on the real state.
+        let mut same = true;
+        {
+            let w = &self.workers[wi];
+            let o = &w.ops[oi];
+            let heap = self.heap.get_mut().unwrap_or_else(|e| e.into_inner());
+            for e in o.heap.get(&w.heap_log) {
+                let real = heap.acquire(&e.request, mem);
+                if let Some(a) = &real {
+                    self.heap_answers.insert(heap_key(&e.request), a.clone());
+                }
+                if !same_answer(real.as_ref(), e.answer.as_ref()) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                let rows = self.rows.get_mut().unwrap_or_else(|e| e.into_inner());
+                for e in o.rows.get(&w.row_log) {
+                    if Some(rows.acquire(e.shader, e.source, e.count)) != e.first {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !same {
+            self.counters.serial_mismatch += 1;
+            self.redo(mem, it, k, serial_w);
+            wi = serial_w;
+            oi = self.workers[wi].ops.len() - 1;
+        }
+        res = self.finish(mem, it, wi, oi, out, legacy, true, res);
+        res
+    }
+
+    /// Resolves `it` serially on worker `w` with the real heap/row state and the call linker.
+    fn redo(&mut self, mem: &dyn StageMemory, it: &Item<'_>, k: u32, w: usize) {
+        let detail = true;
+        let mut calls = Calls {
+            calls: &mut self.calls,
+            shaders: &self.shaders,
+            profile: self.programs.profile,
+        };
+        let shared = Shared {
+            programs: self.programs,
+            host: self.host,
+            shaders: &self.shaders,
+            hashes: &self.hashes,
+            heap: HeapSource::Live(&self.heap, mem),
+            rows: RowSource::Live(&self.rows),
+            detail,
+            oracle_bytes: self.verify,
+            direct_reads: self.direct_reads,
+        };
+        let worker = &mut self.workers[w];
+        if worker.ops.len() > 4096 {
+            worker.clear();
+        }
+        shared.resolve(worker, mem, it, k, Some(&mut calls));
+        // Answers the serial walk got are the latest ones.
+        let o = worker.ops.last().cloned().unwrap_or_default();
+        for e in o.heap.get(&worker.heap_log) {
+            if let Some(a) = &e.answer {
+                self.heap_answers.insert(heap_key(&e.request), a.clone());
+            }
+        }
+    }
+
+    fn zero_work(&self, z: ZeroCheck) -> bool {
+        match z {
+            ZeroCheck::Works => false,
+            ZeroCheck::Always => true,
+            ZeroCheck::Args { address, ok, zero } => {
+                ok && zero && !self.dirty.overlaps(address, 12)
+            }
+        }
+    }
+
+    /// Output of one op (code hashes, GPU-written set, counters, copy into `out`).
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        _mem: &dyn StageMemory,
+        it: &Item<'_>,
+        wi: usize,
+        oi: usize,
+        out: &mut ResolvedSegment,
+        legacy: Option<&mut Vec<old::GuestAccess>>,
+        _parallel: bool,
+        mut res: OpResult,
+    ) -> OpResult {
+        let w = &mut self.workers[wi];
+        let o = w.ops[oi].clone();
+        for &(a, h) in o.hashes.get(&w.hashes) {
+            self.hashes.entry(a).or_insert(h);
+        }
+        self.counters.stages += u64::from(o.counters.stages);
+        self.counters.no_program += u64::from(o.counters.no_program);
+        self.counters.walk_failed += u64::from(o.counters.walk_failed);
+        self.counters.live_links += u64::from(o.counters.live_links);
+        res.derive_error = o.derive_error.clone();
+        if !o.details.is_empty() {
+            let s = o.details.start as usize;
+            res.details = w.details.drain(s..s + o.details.len as usize).collect();
+            // Later ops' detail spans shift; detail is only used with batches the caller reads
+            // op by op (legacy, verify), so fix the spans of the remaining ops.
+            for later in w.ops.iter_mut().skip(oi + 1) {
+                if later.details.start as usize >= s + o.details.len as usize {
+                    later.details.start -= o.details.len;
+                }
+            }
+        }
+        let a = &w.arena;
+        // Contract op: stages, accesses (host_only left to the plan side), reasons.
+        let stages_before = out.stages.len();
+        for sb in o.stages.get(&a.stages) {
+            crate::merge::append_stage(out, a, sb);
+        }
+        let acc_before = out.accesses.len();
+        let mut legacy = legacy;
+        for (si, m) in o.marks.get(&w.marks).iter().enumerate() {
+            let accs = m.accesses.get(&a.accesses);
+            out.accesses.extend_from_slice(accs);
+            if let Some(l) = legacy.as_deref_mut() {
+                let slot = o.stages.get(&a.stages).get(si).map_or(0, |s| s.slot);
+                for g in accs {
+                    l.push(legacy_access(g, slot, &self.dirty));
+                }
+            }
+            for r in m.writes.get(&w.writes) {
+                self.dirty.add(r.address, r.bytes);
+            }
+        }
+        if let Some(ai) = o.args_access {
+            let g = a.accesses[ai as usize];
+            out.accesses.push(g);
+            if let Some(l) = legacy {
+                l.push(legacy_access(&g, 0xff, &self.dirty));
+            }
+        }
+        let reasons = o.reasons.get(&a.reasons);
+        let work = ShaderWork {
+            snapshot: it.snapshot,
+            stages: Span32::since(&out.stages, stages_before),
+            accesses: Span32::since(&out.accesses, acc_before),
+            uploads: Span32::new(out.uploads.len() as u32, 0),
+            indirect: (o.indirect_args != 0).then_some(IndirectArgs {
+                address: o.indirect_args,
+                bytes: 12,
+            }),
+            targets: None,
+            state: None,
+        };
+        let kind = if o.dispatch {
+            ResolvedKind::Dispatch(work)
+        } else {
+            ResolvedKind::Draw(work)
+        };
+        res.out = Some(out.ops.len() as u32);
+        let reasons: Vec<psvi_ir::SafeReason> = reasons.to_vec();
+        out.push_op(it.id, it.packet, kind, &reasons);
+        res
+    }
+
+    /// Resolves one draw/dispatch (legacy interface: a batch of one, old output types).
     pub fn resolve_op(&mut self, mem: &dyn StageMemory, inp: &OpInput<'_>) -> OpOutcome {
         let mut outcome = OpOutcome {
             op: None,
@@ -251,414 +635,119 @@ impl<'p> ResolveStage<'p> {
             derive_error: None,
             heap_ns: 0,
         };
-        let Some(regs) = self.snapshots.file(inp.snapshot) else {
+        let r = UserDataRef {
+            start: 0,
+            counts: inp.counts,
+        };
+        let Some(item) = self.item(
+            OpId::new(0, inp.index, inp.queue, 0),
+            inp.index,
+            inp.op,
+            inp.snapshot,
+            inp.user_data,
+            r,
+        ) else {
             outcome.derive_error = Some(DeriveError::Unsupported("unknown snapshot"));
             return outcome;
         };
-        let (kind, class) = match *inp.op {
-            Op::Dispatch(d) => {
-                let (groups, args) = match d.kind {
-                    DispatchKind::Direct { x, y, z } => ([x, y, z], 0u64),
-                    DispatchKind::Indirect { base, offset } => {
-                        ([0; 3], base.wrapping_add(u64::from(offset)))
-                    }
-                    DispatchKind::IndirectAddress { address } => ([0; 3], address),
-                };
-                let mut g = groups;
-                let mut indirect_args = args;
-                if args != 0 {
-                    let mut a = [0u32; 3];
-                    let ok = TableReader::read_dwords(mem, args, &mut a);
-                    if self.host.cpu_reads_thread_dimension_args && d.initiator & (1 << 5) != 0 {
-                        g = a; // the old renderer's CP reads the args and dispatches directly (parity only)
-                        indirect_args = 0;
-                    } else if ok && !self.dirty.overlaps(args, 12) && a.contains(&0) {
-                        g = [0; 3]; // arguments the CPU wrote: zero work
-                        indirect_args = 0;
-                    }
-                }
-                if g.contains(&0) && indirect_args == 0 {
-                    self.counters.zero_work += 1;
-                    return outcome;
-                }
-                (
-                    OpKind::Dispatch {
-                        initiator: d.initiator,
-                        groups: g,
-                        indirect_args,
-                    },
-                    OpClass::Dispatch {
-                        indirect: indirect_args != 0,
-                    },
-                )
-            }
-            Op::Draw(d) => {
-                let (indirect, offsets) = match d.kind {
-                    DrawKind::Indirect {
-                        vertex_offset_reg,
-                        instance_offset_reg,
-                        ..
-                    } => indirect_offsets(vertex_offset_reg, instance_offset_reg, None)
-                        .map_or((false, (0xff, 0xff)), |o| (true, o)),
-                    DrawKind::IndexIndirect {
-                        vertex_offset_reg,
-                        instance_offset_reg,
-                        index_offset_reg,
-                        ..
-                    } => indirect_offsets(vertex_offset_reg, instance_offset_reg, index_offset_reg)
-                        .map_or((false, (0xff, 0xff)), |o| (true, o)),
-                    _ => (false, (0xff, 0xff)),
-                };
-                (
-                    OpKind::Draw { indirect, offsets },
-                    OpClass::Draw {
-                        indirect: matches!(
-                            d.kind,
-                            DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
-                        ),
-                    },
-                )
-            }
-            _ => return outcome,
-        };
-        self.heap.lock().unwrap().begin_draw();
-        self.counters.ops += 1;
-        let mut rop = ResolvedOp {
-            index: inp.index,
-            queue: inp.queue,
-            packet: inp.op.packet(),
-            class,
-            stages: Vec::new(),
-            accesses: Vec::new(),
-            uploads: Vec::new(),
-            unresolved: Vec::new(),
-        };
-        let lookup = Lookup {
-            maps: &self.shaders,
-            hashes: &self.hashes,
+        let threads = std::mem::replace(&mut self.threads, 1);
+        let mut seg = ResolvedSegment::default();
+        let mut accesses = Vec::new();
+        let mut res = self.resolve_items_with(
             mem,
+            std::slice::from_ref(&item),
+            &mut seg,
+            Some(&mut accesses),
+        );
+        self.threads = threads;
+        outcome.heap_ns = self.workers.iter().map(|w| w.heap_ns).sum();
+        let Some(r) = res.pop() else {
+            return outcome;
         };
-        let stages = match kind {
-            OpKind::Dispatch { .. } => {
-                derive::derive_compute(&regs, inp.user(UdStage::Cs), kind, &self.host, &lookup)
-                    .map(|s| vec![s])
-            }
-            OpKind::Draw { .. } => derive::derive_graphics(
-                &regs,
-                inp.user(UdStage::Gs),
-                inp.user(UdStage::Ps),
-                kind,
-                &self.host,
-                &lookup,
-                mem,
-            )
-            .map(|g| g.stages),
+        outcome.derive_error = r.derive_error;
+        outcome.stages = r.details;
+        let Some(k) = r.out else {
+            return outcome;
         };
-        let mut stages = match stages {
-            Ok(s) => s,
-            Err(e) => {
-                rop.unresolved.push(Unresolved::Derive(format!("{e:?}")));
-                outcome.derive_error = Some(e);
-                outcome.op = Some(rop);
-                return outcome;
-            }
-        };
-        // The old renderer binds the pixel stage first; the vertex stage gets the push-data
-        // window the pixel module leaves.
-        stages.sort_by_key(|s| std::cmp::Reverse(s.slot));
-        let mut window_end: Option<u32> = None;
-        for mut sd in stages {
-            self.counters.stages += 1;
-            if sd.slot != 3
-                && let Some(e) = window_end
-            {
-                sd.push_window.1 = e;
-            }
-            let key = ProgramKey {
-                stage: sd.stage,
-                user_data_count: sd.user_data.len() as u32,
-                hash: sd.code_hash,
-                static_state: sd.static_state.clone(),
+        let op = &seg.ops[k as usize];
+        let mut rop = crate::merge::legacy_op(&seg, op, inp.index, inp.queue);
+        if let (Op::Draw(d), None) = (inp.op, &outcome.derive_error) {
+            legacy_targets(&item.regs, &mut accesses);
+            rop.class = old::OpClass::Draw {
+                indirect: matches!(
+                    d.kind,
+                    psvi_ir::DrawKind::Indirect { .. } | psvi_ir::DrawKind::IndexIndirect { .. }
+                ),
             };
-            let key_hash = key.packed_hash();
-            let mut res = StageResult {
-                desc: sd,
-                key,
-                key_hash,
-                walk: None,
-                plan: None,
-                heap: Vec::new(),
-                live_call: false,
-            };
-            let sd = &res.desc;
-            // Program lookup by our key; programs with GPU-selected calls are linked and
-            // translated live (the old renderer never stores them).
-            let mut function_code: Option<(u64, Vec<u32>)> = None;
-            let plan: Arc<Plan> = match self.programs.get(key_hash) {
-                Some(p) => p.plan,
-                None => match call_plan(
-                    &mut self.calls,
-                    &self.shaders,
-                    mem,
-                    sd,
-                    &res.key,
-                    key_hash,
-                    self.programs.profile,
-                ) {
-                    Some((plan, link, code)) => {
-                        function_code = Some((link, code));
-                        res.live_call = true;
-                        self.counters.live_links += 1;
-                        plan
-                    }
-                    None => {
-                        self.counters.no_program += 1;
-                        rop.unresolved.push(Unresolved::NoProgram {
-                            stage: sd.stage,
-                            code_hash: sd.code_hash,
-                        });
-                        outcome.stages.push(res);
-                        continue;
-                    }
-                },
-            };
-            let req = StageRequest {
-                user_data: &sd.user_data,
-                shader_base: sd.code_addr,
-                workgroup_counts: sd.workgroup_counts,
-                indirect_args_address: sd.indirect_args,
-            };
-            let reader: &dyn TableReader = mem;
-            let hw = HeapWalk::new(&self.heap, mem);
-            let th = Instant::now();
-            let mut walk = resolve_stage(
-                &mut self.scratch,
-                &plan,
-                &res.key,
-                None,
-                if self.direct_reads {
-                    None
-                } else {
-                    Some(mem as &dyn GuestReader)
-                },
-                if self.direct_reads {
-                    psvi_shader::WALK_DIRECT_TABLE_READS
-                } else {
-                    0
-                },
-                Some(&hw),
-                Some(&self.rows),
-                &req,
-                None,
-                self.verify,
-            );
-            let _ = reader;
-            if hw.acquired.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                outcome.heap_ns += th.elapsed().as_nanos() as u64;
-            }
-            res.heap = hw.answers();
-            let mut facts = None;
-            if let Ok(r) = &mut walk {
-                // FindModule over the compiled modules (known from the recipes); a call program's
-                // module is compiled live: its id includes the linked function code.
-                r.module_id = match &function_code {
-                    Some((_, code)) => res
-                        .key
-                        .module_id_with_code(sd.push_window.0, &r.specialization, code)
-                        .ok(),
-                    None => self.programs.module_for(
-                        key_hash,
-                        sd.stage,
-                        sd.push_window,
-                        &r.specialization,
-                    ),
-                };
-                facts = r.module_id.and_then(|m| self.programs.facts(m));
-                if sd.slot == 3 {
-                    window_end = facts.map(|f| f.push_start).filter(|&p| p != u32::MAX);
-                }
-            }
-            match &walk {
-                Ok(r) => {
-                    let page_table = match (function_code.is_some(), facts) {
-                        (true, _) | (false, None) => PageTableUse::Unknown,
-                        (false, Some(f)) if !f.device_address => PageTableUse::None,
-                        (false, Some(f)) if f.address_writes => PageTableUse::ReadWrite,
-                        _ => PageTableUse::ReadOnly,
-                    };
-                    let b = binding(
-                        sd,
-                        key_hash,
-                        r,
-                        &res.heap,
-                        page_table,
-                        function_code.as_ref().map_or(0, |c| c.0),
-                    );
-                    accesses(&b, &self.dirty, &mut rop.accesses);
-                    for br in &r.buffer_ranges {
-                        if (br.access.written || br.access.atomic)
-                            && br.address != 0
-                            && br.bytes <= 1 << 32
-                        {
-                            self.dirty.add(br.address, br.bytes);
-                        }
-                    }
-                    rop.stages.push(b);
-                }
-                Err(e) => {
-                    self.counters.walk_failed += 1;
-                    rop.unresolved.push(Unresolved::WalkFailed {
-                        slot: sd.slot,
-                        reason: e.to_string(),
-                    });
-                }
-            }
-            res.plan = Some(plan);
-            res.walk = Some(walk.map_err(|e| e.to_string()));
-            outcome.stages.push(res);
         }
-        if let OpKind::Dispatch { indirect_args, .. } = kind
-            && indirect_args != 0
-        {
-            rop.accesses.push(GuestAccess {
-                range: GuestRange {
-                    address: indirect_args,
-                    bytes: 12,
-                },
-                read: true,
-                write: false,
-                usage: Usage::IndirectArgs,
-                slot: 0xff,
-                host_only: !self.dirty.overlaps(indirect_args, 12),
-                image: None,
-            });
+        for st in &outcome.stages {
+            if let Some(b) = rop.stages.iter_mut().find(|b| b.slot == st.desc.slot) {
+                b.workgroup_counts = st.desc.workgroup_counts;
+                b.indirect_args = st.desc.indirect_args;
+            }
         }
-        if let Op::Draw(_) = inp.op {
-            targets(&regs, &mut rop.accesses);
-        }
-        rop.uploads = rop
-            .accesses
+        rop.uploads = accesses
             .iter()
             .filter(|a| a.host_only)
             .map(|a| a.range)
             .collect();
         rop.uploads.sort_by_key(|r| r.address);
         rop.uploads.dedup();
+        rop.accesses = accesses;
+        if let Some(e) = &outcome.derive_error {
+            rop.unresolved
+                .push(old::Unresolved::Derive(format!("{e:?}")));
+        }
+        for st in &outcome.stages {
+            match &st.walk {
+                None => rop.unresolved.push(old::Unresolved::NoProgram {
+                    stage: st.desc.stage,
+                    code_hash: st.desc.code_hash,
+                }),
+                Some(Err(e)) => rop.unresolved.push(old::Unresolved::WalkFailed {
+                    slot: st.desc.slot,
+                    reason: e.clone(),
+                }),
+                Some(Ok(_)) => {}
+            }
+        }
         outcome.op = Some(rop);
         outcome
     }
 }
 
-fn binding(
-    sd: &StageDesc,
-    key_hash: u64,
-    r: &ResolvedStage,
-    heap: &[HeapAnswer],
-    page_table: PageTableUse,
-    call_link: u64,
-) -> StageBinding {
-    StageBinding {
-        slot: sd.slot,
-        stage: sd.stage,
-        code_addr: sd.code_addr,
-        program_key_hash: key_hash,
-        module_id: r.module_id,
-        specialization: r.specialization.clone(),
-        user_data: sd.user_data.clone(),
-        push_window: sd.push_window,
-        buffers: r
-            .buffer_ranges
-            .iter()
-            .zip(&r.buffers)
-            .map(|(br, v)| BufferBinding {
-                vsharp: *v,
-                range: GuestRange {
-                    address: br.address,
-                    bytes: br.bytes,
-                },
-                access: br.access,
-            })
-            .collect(),
-        images: r
-            .images
-            .iter()
-            .zip(&r.image_access)
-            .map(|((t, n), a)| ImageBinding {
-                tsharp: *t,
-                dword_count: *n,
-                address: image_extent(t, *n).0,
-                access: *a,
-            })
-            .collect(),
-        samplers: r.samplers.clone(),
-        flat_srt: r.flat_srt.clone(),
-        heap: heap
-            .iter()
-            .map(|(n, k)| HeapUse {
-                table: GuestRange::default(),
-                slot_count: *n,
-                kinds: k.iter().map(|d| d.dwords).collect(),
-            })
-            .collect(),
-        vertex_resources: sd.vertex_resources.clone(),
-        workgroup_counts: sd.workgroup_counts,
-        indirect_args: sd.indirect_args,
-        page_table,
-        call_link,
+fn legacy_access(g: &GuestAccess, slot: u8, dirty: &GpuDirty) -> old::GuestAccess {
+    use psvi_ir::resolved::AccessUsage as U;
+    let usage = match g.usage {
+        U::UniformBuffer | U::StorageBuffer => old::Usage::Buffer,
+        U::Sampled | U::StorageImage | U::ImageHeap => old::Usage::Image,
+        U::Vertex => old::Usage::Vertex,
+        U::Index => old::Usage::Index,
+        U::IndirectArgs | U::PageTable => old::Usage::IndirectArgs,
+    };
+    old::GuestAccess {
+        range: old::GuestRange {
+            address: g.range.address,
+            bytes: g.range.bytes,
+        },
+        read: g.read,
+        write: g.write,
+        usage,
+        slot,
+        host_only: !g.write && !dirty.overlaps(g.range.address, g.range.bytes),
+        image: g.image.map(|(_, w)| {
+            [
+                u16::from(w.mip_base),
+                u16::from(w.mip_count),
+                w.layer_base,
+                w.layer_count,
+            ]
+        }),
     }
 }
 
-fn accesses(b: &StageBinding, dirty: &GpuDirty, out: &mut Vec<GuestAccess>) {
-    for buf in &b.buffers {
-        if buf.range.address == 0 || buf.range.bytes == 0 {
-            continue;
-        }
-        let write = buf.access.written || buf.access.atomic;
-        let read = buf.access.read || buf.access.atomic || !write;
-        out.push(GuestAccess {
-            range: buf.range,
-            read,
-            write,
-            usage: Usage::Buffer,
-            slot: b.slot,
-            host_only: !write && !dirty.overlaps(buf.range.address, buf.range.bytes),
-            image: None,
-        });
-    }
-    for img in &b.images {
-        if img.tsharp.iter().all(|&w| w == 0) {
-            continue;
-        }
-        let (address, bytes, m) = image_extent(&img.tsharp, img.dword_count);
-        let write = img.access.written || img.access.atomic;
-        out.push(GuestAccess {
-            range: GuestRange { address, bytes },
-            read: !write || img.access.read,
-            write,
-            usage: Usage::Image,
-            slot: b.slot,
-            host_only: !write && !dirty.overlaps(address, bytes),
-            image: Some(m),
-        });
-    }
-    for v in &b.vertex_resources {
-        let (address, bytes) = crate::resolve::vsharp_range(&[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
-        if address != 0 && bytes != 0 {
-            out.push(GuestAccess {
-                range: GuestRange { address, bytes },
-                read: true,
-                write: false,
-                usage: Usage::Vertex,
-                slot: b.slot,
-                host_only: !dirty.overlaps(address, bytes),
-                image: None,
-            });
-        }
-    }
-}
-
-fn targets(f: &crate::regs::RegFile, out: &mut Vec<GuestAccess>) {
-    let mask = f.cx(derive::reg::CB_TARGET_MASK);
+fn legacy_targets(f: &RegFile, out: &mut Vec<old::GuestAccess>) {
+    let mask = f.cx(crate::derive::reg::CB_TARGET_MASK);
     for slot in 0..8usize {
         if (mask >> (slot * 4)) & 0xf == 0 {
             continue;
@@ -674,14 +763,14 @@ fn targets(f: &crate::regs::RegFile, out: &mut Vec<GuestAccess>) {
             .and_then(|(_, g)| g.info())
             .map_or(4, |i| u64::from(i.element_bytes));
         let bytes = u64::from(t.width) * u64::from(t.height) * bpe * u64::from(t.depth.max(1));
-        out.push(GuestAccess {
-            range: GuestRange {
+        out.push(old::GuestAccess {
+            range: old::GuestRange {
                 address: t.base,
                 bytes,
             },
             read: false,
             write: true,
-            usage: Usage::ColorTarget,
+            usage: old::Usage::ColorTarget,
             slot: 0xff,
             host_only: false,
             image: Some([
@@ -696,67 +785,17 @@ fn targets(f: &crate::regs::RegFile, out: &mut Vec<GuestAccess>) {
     if !d.is_disabled() {
         let bpe = if d.z_format == 1 { 2 } else { 4 };
         let bytes = u64::from(d.width) * u64::from(d.height) * bpe;
-        out.push(GuestAccess {
-            range: GuestRange {
+        out.push(old::GuestAccess {
+            range: old::GuestRange {
                 address: if d.z_write != 0 { d.z_write } else { d.z_read },
                 bytes,
             },
             read: true,
             write: !d.z_read_only,
-            usage: Usage::DepthTarget,
+            usage: old::Usage::DepthTarget,
             slot: 0xff,
             host_only: false,
             image: Some([0, 1, 0, 1]),
         });
     }
-}
-
-/// A call program's plan for this stage's inputs (created and translated on first use).
-fn call_plan(
-    calls: &mut HashMap<u64, Option<psvi_shader::CallProgram>>,
-    shaders: &HashMap<u64, ShaderMapping>,
-    mem: &dyn StageMemory,
-    sd: &StageDesc,
-    key: &ProgramKey,
-    key_hash: u64,
-    profile: psvi_shader::HostProfile,
-) -> Option<(Arc<Plan>, u64, Vec<u32>)> {
-    let cf = sd.compute?;
-    let cp = calls.entry(key_hash).or_insert_with(|| {
-        let map = shaders.get(&sd.code_addr)?;
-        let code = derive::code_words(map, mem)?;
-        let fields = psvi_shader::ComputeInputFields {
-            threads_num: cf.threads_num,
-            lds_size_dwords: cf.lds_size_dwords,
-            scratch_size_dwords: cf.scratch_size_dwords,
-            host_subgroup_size: cf.host_subgroup_size,
-            wave_size: cf.wave_size,
-            workgroup_counts: cf.workgroup_counts,
-            indirect_args_address: cf.indirect_args_address,
-            thread_ids_num: cf.thread_ids_num as i32,
-            workgroup_register: cf.workgroup_register as i32,
-            float_mode: cf.float_mode as u8,
-            group_id: cf.group_id.map(|g| g as u8),
-            dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
-            lds_storage: u8::from(cf.lds_storage),
-            tg_size_en: u8::from(cf.tg_size_en),
-            ..Default::default()
-        };
-        let info = psvi_shader::compute_input_info(&fields).ok()?;
-        let input = psvi_shader::TranslateInput {
-            stage: sd.stage,
-            code: &code,
-            back_code: &[],
-            input_info: &info,
-            user_data: &sd.user_data,
-            user_data_count: sd.user_data.len() as u32,
-            user_data_base: 0,
-            wave_size: sd.wave_size,
-            shader_hash: sd.code_hash,
-            static_state: &key.static_state,
-        };
-        psvi_shader::CallProgram::new(&input, profile).ok()
-    });
-    let link = cp.as_mut()?.link(&sd.user_data, sd.code_addr, mem).ok()?;
-    Some((Arc::new(link.plan), link.link_id, link.function_code))
 }

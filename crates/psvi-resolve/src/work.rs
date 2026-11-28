@@ -1,0 +1,868 @@
+//! The parallel part of the stage: one draw/dispatch from its pre-pass item to its output in a
+//! worker's arena.
+//!
+//! [`Shared::resolve`] is `&self` over read-only state ([`Shared`] is `Sync`): shader
+//! registrations, code hashes known so far, programs, the latest image-heap answers and heap-row
+//! roots. Everything order-dependent is left to the stage's serial post-pass, which gets from each
+//! op: the image-heap and heap-row acquisitions in order (with the answers the walk used), the
+//! code hashes it computed, the GPU writes per stage, the dispatch-argument zero-work facts, and
+//! whether the op must be redone serially (a call program to link, an unknown heap root).
+//!
+//! Per-worker state ([`Worker`]): the translator's walk scratch and the output arena (a
+//! `psvi_ir::resolved::ResolvedSegment` used as flat tables plus side tables), reused across
+//! batches: no allocation per op in steady state except what the derivation and the translator
+//! do internally.
+
+use crate::derive::{
+    self, DeriveError, GuestBytes, HostConfig, OpKind, ShaderLookup, ShaderMapping, StageDesc,
+};
+use crate::heap::{
+    HeapAnswer, HeapEntry, HeapSource, RecordingHeap, RecordingRows, RowEntry, RowSource,
+    TableReader,
+};
+use crate::programs::Programs;
+use crate::regs::RegFile;
+use crate::resolve::{ResolvedStage, stage_from_output, vsharp_range};
+use psvi_ir::plan::input::{aspect, shader as shader_bits};
+use psvi_ir::resolved::{
+    AccessUsage, BindAccess, BufferBinding, GuestAccess, GuestRange, HeapUse, ImageBinding,
+    ImageKey, ImageWindow, ModuleRef, PageTableUse, ResolvedSegment, StageBinding,
+};
+use psvi_ir::{
+    DispatchKind, DrawKind, Op, OpId, SafeReason, SnapshotId, Span32, UdStage, UserDataRef,
+};
+use psvi_shader::{GuestReader, Plan, ProgramKey, Specialization, WalkInput, WalkScratch};
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+/// Guest memory as the stage reads it (all three views of the same bytes).
+pub trait StageMemory: GuestReader + GuestBytes + TableReader + Sync {}
+impl<T: GuestReader + GuestBytes + TableReader + Sync> StageMemory for T {}
+
+/// One draw/dispatch with every order-dependent input resolved by the pre-pass.
+#[derive(Clone, Debug)]
+pub struct Item<'a> {
+    pub id: OpId,
+    /// Index of the op in the caller's numbering (harness: publish order over all queues).
+    pub index: u32,
+    pub packet: u64,
+    pub op: &'a Op,
+    pub snapshot: SnapshotId,
+    pub regs: Arc<RegFile>,
+    /// The op's user-data words (all stages, `UdStage::ALL` order) and counts.
+    pub user_data: &'a [u32],
+    pub counts: [u8; 4],
+}
+
+impl Item<'_> {
+    fn user(&self, s: UdStage) -> &[u32] {
+        let r = UserDataRef {
+            start: 0,
+            counts: self.counts,
+        }
+        .range(s);
+        self.user_data.get(r).unwrap_or(&[])
+    }
+}
+
+/// Read-only inputs of a batch's parallel phase.
+#[derive(Clone, Copy)]
+pub struct Shared<'a> {
+    pub programs: &'a Programs,
+    pub host: HostConfig,
+    pub shaders: &'a FxHashMap<u64, ShaderMapping>,
+    pub hashes: &'a FxHashMap<u64, Option<u64>>,
+    pub heap: HeapSource<'a>,
+    pub rows: RowSource<'a>,
+    /// Produce per-stage detail ([`StageDetail`]).
+    pub detail: bool,
+    /// Detail includes the oracle-format bytes (verification).
+    pub oracle_bytes: bool,
+    /// Memory is mapped, resident and unprotected: table reads dereference guest addresses.
+    pub direct_reads: bool,
+}
+
+/// Detail of one stage (verification, timing jobs).
+pub struct StageDetail {
+    pub desc: StageDesc,
+    pub key: ProgramKey,
+    pub key_hash: u64,
+    /// `None`: no program (neither stored nor a call program).
+    pub walk: Option<Result<ResolvedStage, String>>,
+    pub plan: Option<Arc<Plan>>,
+    pub heap: Vec<HeapAnswer>,
+    pub live_call: bool,
+}
+
+/// The dispatch facts the zero-work decision needs (it depends on the GPU-written set, which
+/// the post-pass owns).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZeroCheck {
+    /// Not a candidate: the op does work.
+    #[default]
+    Works,
+    /// Zero work regardless of memory ownership.
+    Always,
+    /// Arguments at an address the CPU read (`ok`) and found a zero count in (`zero`): zero work
+    /// unless the GPU wrote them.
+    Args { address: u64, ok: bool, zero: bool },
+}
+
+/// What the post-pass needs per resolved stage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageMark {
+    /// The stage's accesses (arena `accesses`).
+    pub accesses: Span32,
+    /// Ranges the stage writes (worker `writes`).
+    pub writes: Span32,
+}
+
+/// Per-op counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpCounters {
+    pub stages: u32,
+    pub no_program: u32,
+    pub walk_failed: u32,
+    pub live_links: u32,
+}
+
+/// One op in a worker's arena.
+#[derive(Clone, Debug, Default)]
+pub struct WorkOp {
+    /// Position of the item in the batch.
+    pub item: u32,
+    pub dispatch: bool,
+    pub indirect: bool,
+    pub zero: ZeroCheck,
+    pub derive_error: Option<DeriveError>,
+    /// Arena `stages`; `marks` has one entry per stage, same order.
+    pub stages: Span32,
+    pub marks: Span32,
+    /// The indirect dispatch-argument access (arena `accesses`), if any.
+    pub args_access: Option<u32>,
+    pub indirect_args: u64,
+    pub reasons: Span32,
+    pub heap: Span32,
+    pub rows: Span32,
+    pub hashes: Span32,
+    pub details: Span32,
+    /// Must be redone serially (call program, unknown heap root, too many acquisitions).
+    pub serial: bool,
+    pub counters: OpCounters,
+}
+
+/// A live call-program link (serial only).
+pub trait CallLinker {
+    /// The plan, link id and linked function code for this stage, or `None`.
+    fn link(
+        &mut self,
+        sd: &StageDesc,
+        key: &ProgramKey,
+        key_hash: u64,
+        mem: &dyn StageMemory,
+    ) -> Option<(Arc<Plan>, u64, Vec<u32>)>;
+}
+
+/// Per-worker state.
+pub struct Worker {
+    scratch: WalkScratch,
+    pub(crate) arena: ResolvedSegment,
+    pub(crate) ops: Vec<WorkOp>,
+    pub(crate) marks: Vec<StageMark>,
+    pub(crate) writes: Vec<GuestRange>,
+    pub(crate) heap_log: Vec<HeapEntry>,
+    pub(crate) row_log: Vec<RowEntry>,
+    pub(crate) hashes: Vec<(u64, Option<u64>)>,
+    pub(crate) details: Vec<StageDetail>,
+    /// Image-heap walks timed (ns), for the harness.
+    pub heap_ns: u64,
+}
+
+impl Worker {
+    pub fn new() -> crate::Result<Self> {
+        Ok(Self {
+            scratch: WalkScratch::new()?,
+            arena: ResolvedSegment::default(),
+            ops: Vec::new(),
+            marks: Vec::new(),
+            writes: Vec::new(),
+            heap_log: Vec::new(),
+            row_log: Vec::new(),
+            hashes: Vec::new(),
+            details: Vec::new(),
+            heap_ns: 0,
+        })
+    }
+
+    /// Forgets the previous batch (keeps capacity).
+    pub fn clear(&mut self) {
+        self.arena.clear();
+        self.ops.clear();
+        self.marks.clear();
+        self.writes.clear();
+        self.heap_log.clear();
+        self.row_log.clear();
+        self.hashes.clear();
+        self.details.clear();
+    }
+}
+
+struct Lookup<'a> {
+    maps: &'a FxHashMap<u64, ShaderMapping>,
+    hashes: &'a FxHashMap<u64, Option<u64>>,
+    new: &'a mut Vec<(u64, Option<u64>)>,
+    mem: &'a dyn GuestBytes,
+}
+
+impl ShaderLookup for Lookup<'_> {
+    fn mapping(&self, address: u64) -> Option<ShaderMapping> {
+        self.maps.get(&address).copied()
+    }
+    fn code_hash(&mut self, address: u64) -> Option<u64> {
+        if let Some(h) = self.hashes.get(&address) {
+            return *h;
+        }
+        if let Some((_, h)) = self.new.iter().find(|(a, _)| *a == address) {
+            return *h;
+        }
+        let h = self
+            .maps
+            .get(&address)
+            .and_then(|m| derive::compute_code_hash(m, self.mem));
+        self.new.push((address, h));
+        h
+    }
+}
+
+const SH_NOP: u16 = 0x280;
+const SH_USER_DATA_GS_0: u16 = 0x8C;
+
+/// `IndirectDrawOffsets`: the GS user-data slots an indirect draw patches, or `None` when the
+/// draw needs the CPU path (index offset patched, or a slot out of range).
+pub fn indirect_offsets(vertex: u16, instance: u16, index: Option<u16>) -> Option<(u8, u8)> {
+    if index.is_some_and(|i| i != SH_NOP) {
+        return None;
+    }
+    let mut out = (0xffu8, 0xffu8);
+    for (loc, slot) in [(vertex, &mut out.0), (instance, &mut out.1)] {
+        if loc == SH_NOP {
+            continue;
+        }
+        let i = loc.wrapping_sub(SH_USER_DATA_GS_0);
+        if i >= 32 {
+            return None;
+        }
+        *slot = i as u8;
+    }
+    Some(out)
+}
+
+fn bind_access(a: psvi_shader::Access) -> BindAccess {
+    BindAccess {
+        read: a.read,
+        written: a.written,
+        atomic: a.atomic,
+    }
+}
+
+/// Identity, window and conservative byte range of a T#.
+pub fn image_key(t: &[u32; 8], dword_count: u32) -> (ImageKey, ImageWindow, GuestRange) {
+    let d = psvi_desc::texture::TextureDescriptor::decode(t, dword_count);
+    let bpe = d
+        .format
+        .info()
+        .map_or(4, |i| u64::from(i.element_bytes.max(1)));
+    let (w, h) = (u64::from(d.width.max(1)), u64::from(d.height.max(1)));
+    let layers = u64::from(d.depth) + 1;
+    let msaa = matches!(
+        d.image_type,
+        psvi_desc::texture::ImageType::COLOR_2D_MSAA
+            | psvi_desc::texture::ImageType::COLOR_2D_MSAA_ARRAY
+    );
+    let mut bytes = 0u64;
+    for m in 0..=u32::from(d.last_level).min(15) {
+        bytes += (w >> m).max(1) * (h >> m).max(1) * bpe;
+    }
+    let key = ImageKey {
+        address: d.base,
+        format: u32::from(d.format.0),
+        width: d.width,
+        height: d.height,
+        layers: layers as u32,
+        mips: if msaa { 1 } else { d.max_mip.saturating_add(1) },
+        samples: if msaa { 1u8 << d.last_level.min(4) } else { 1 },
+        tile_mode: d.tile_mode.0,
+    };
+    let window = ImageWindow {
+        mip_base: if msaa { 0 } else { d.base_level },
+        mip_count: if msaa {
+            1
+        } else {
+            d.last_level.saturating_sub(d.base_level) + 1
+        },
+        layer_base: d.base_array,
+        layer_count: d.depth.saturating_sub(d.base_array) + 1,
+        aspects: aspect::COLOR,
+    };
+    (
+        key,
+        window,
+        GuestRange {
+            address: d.base,
+            bytes: bytes.saturating_mul(layers).min(1 << 34),
+        },
+    )
+}
+
+/// Arena state at the start of an op (for rollback when the op must be redone serially).
+struct Mark {
+    sizes: [usize; 15],
+}
+
+fn mark(w: &Worker) -> Mark {
+    let a = &w.arena;
+    Mark {
+        sizes: [
+            a.stages.len(),
+            a.accesses.len(),
+            a.buffers.len(),
+            a.images.len(),
+            a.samplers.len(),
+            a.vertex_resources.len(),
+            a.heap.len(),
+            a.heap_kinds.len(),
+            a.words.len(),
+            a.bytes.len(),
+            a.reasons.len(),
+            w.marks.len(),
+            w.writes.len(),
+            w.heap_log.len(),
+            w.row_log.len(),
+        ],
+    }
+}
+
+fn rollback(w: &mut Worker, m: &Mark) {
+    let s = m.sizes;
+    let a = &mut w.arena;
+    a.stages.truncate(s[0]);
+    a.accesses.truncate(s[1]);
+    a.buffers.truncate(s[2]);
+    a.images.truncate(s[3]);
+    a.samplers.truncate(s[4]);
+    a.vertex_resources.truncate(s[5]);
+    a.heap.truncate(s[6]);
+    a.heap_kinds.truncate(s[7]);
+    a.words.truncate(s[8]);
+    a.bytes.truncate(s[9]);
+    a.reasons.truncate(s[10]);
+    w.marks.truncate(s[11]);
+    w.writes.truncate(s[12]);
+    w.heap_log.truncate(s[13]);
+    w.row_log.truncate(s[14]);
+}
+
+impl Shared<'_> {
+    /// Resolves one draw/dispatch into `w` (appends one [`WorkOp`]). `calls`: the serial call
+    /// linker; without it an op that needs a live call program is flagged `serial`.
+    pub fn resolve(
+        &self,
+        w: &mut Worker,
+        mem: &dyn StageMemory,
+        it: &Item<'_>,
+        item: u32,
+        mut calls: Option<&mut dyn CallLinker>,
+    ) {
+        let start = mark(w);
+        let mut op = WorkOp {
+            item,
+            hashes: Span32::new(w.hashes.len() as u32, 0),
+            details: Span32::new(w.details.len() as u32, 0),
+            heap: Span32::new(w.heap_log.len() as u32, 0),
+            rows: Span32::new(w.row_log.len() as u32, 0),
+            stages: Span32::new(w.arena.stages.len() as u32, 0),
+            marks: Span32::new(w.marks.len() as u32, 0),
+            reasons: Span32::new(w.arena.reasons.len() as u32, 0),
+            ..Default::default()
+        };
+        let regs = &*it.regs;
+        let kind = match *it.op {
+            Op::Dispatch(d) => {
+                op.dispatch = true;
+                let (groups, args) = match d.kind {
+                    DispatchKind::Direct { x, y, z } => ([x, y, z], 0u64),
+                    DispatchKind::Indirect { base, offset } => {
+                        ([0; 3], base.wrapping_add(u64::from(offset)))
+                    }
+                    DispatchKind::IndirectAddress { address } => ([0; 3], address),
+                };
+                let mut g = groups;
+                let mut indirect_args = args;
+                if args != 0 {
+                    let mut a = [0u32; 3];
+                    let ok = TableReader::read_dwords(mem, args, &mut a);
+                    if self.host.cpu_reads_thread_dimension_args && d.initiator & (1 << 5) != 0 {
+                        g = a; // the old renderer's CP reads the args and dispatches directly (parity only)
+                        indirect_args = 0;
+                    } else {
+                        op.zero = ZeroCheck::Args {
+                            address: args,
+                            ok,
+                            zero: a.contains(&0),
+                        };
+                    }
+                }
+                if g.contains(&0) && indirect_args == 0 {
+                    op.zero = ZeroCheck::Always;
+                    w.ops.push(op);
+                    return;
+                }
+                op.indirect = indirect_args != 0;
+                op.indirect_args = indirect_args;
+                OpKind::Dispatch {
+                    initiator: d.initiator,
+                    groups: g,
+                    indirect_args,
+                }
+            }
+            Op::Draw(d) => {
+                let (indirect, offsets) = match d.kind {
+                    DrawKind::Indirect {
+                        vertex_offset_reg,
+                        instance_offset_reg,
+                        ..
+                    } => indirect_offsets(vertex_offset_reg, instance_offset_reg, None)
+                        .map_or((false, (0xff, 0xff)), |o| (true, o)),
+                    DrawKind::IndexIndirect {
+                        vertex_offset_reg,
+                        instance_offset_reg,
+                        index_offset_reg,
+                        ..
+                    } => indirect_offsets(vertex_offset_reg, instance_offset_reg, index_offset_reg)
+                        .map_or((false, (0xff, 0xff)), |o| (true, o)),
+                    _ => (false, (0xff, 0xff)),
+                };
+                op.indirect = matches!(
+                    d.kind,
+                    DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
+                );
+                OpKind::Draw { indirect, offsets }
+            }
+            _ => {
+                op.derive_error = Some(DeriveError::Unsupported("not a draw or dispatch"));
+                w.ops.push(op);
+                return;
+            }
+        };
+        let hashes_before = w.hashes.len();
+        let mut lookup = Lookup {
+            maps: self.shaders,
+            hashes: self.hashes,
+            new: &mut w.hashes,
+            mem,
+        };
+        let stages = match kind {
+            OpKind::Dispatch { .. } => {
+                derive::derive_compute(regs, it.user(UdStage::Cs), kind, &self.host, &mut lookup)
+                    .map(|s| vec![s])
+            }
+            OpKind::Draw { .. } => derive::derive_graphics(
+                regs,
+                it.user(UdStage::Gs),
+                it.user(UdStage::Ps),
+                kind,
+                &self.host,
+                &mut lookup,
+                mem,
+            )
+            .map(|g| g.stages),
+        };
+        op.hashes = Span32::since(&w.hashes, hashes_before);
+        let mut stages = match stages {
+            Ok(s) => s,
+            Err(e) => {
+                w.arena.reasons.push(SafeReason::DeriveFailed);
+                op.reasons = Span32::since(&w.arena.reasons, op.reasons.start as usize);
+                op.derive_error = Some(e);
+                w.ops.push(op);
+                return;
+            }
+        };
+        // The old renderer binds the pixel stage first; the vertex stage gets the push-data
+        // window the pixel module leaves.
+        stages.sort_by_key(|s| std::cmp::Reverse(s.slot));
+        let mut window_end: Option<u32> = None;
+        let compute = op.dispatch;
+        for mut sd in stages {
+            op.counters.stages += 1;
+            if sd.slot != 3
+                && let Some(e) = window_end
+            {
+                sd.push_window.1 = e;
+            }
+            let key_hash = ProgramKey::packed_hash_of(
+                sd.stage,
+                sd.code_hash,
+                sd.user_data.len() as u32,
+                &sd.static_state,
+            );
+            let key = || ProgramKey {
+                stage: sd.stage,
+                user_data_count: sd.user_data.len() as u32,
+                hash: sd.code_hash,
+                static_state: sd.static_state.clone(),
+            };
+            // Program lookup by our key; programs with GPU-selected calls are linked and
+            // translated live (the old renderer never stores them): serial only.
+            let mut function_code: Option<(u64, Vec<u32>)> = None;
+            let plan: Arc<Plan> = match self.programs.plan(key_hash) {
+                Some(p) => p.clone(),
+                None => {
+                    let linked = if sd.compute.is_some() {
+                        match calls.as_deref_mut() {
+                            Some(c) => c.link(&sd, &key(), key_hash, mem),
+                            None => {
+                                // A call program needs the serial linker.
+                                rollback(w, &start);
+                                w.details.truncate(op.details.start as usize);
+                                w.hashes.truncate(hashes_before);
+                                let mut o = WorkOp {
+                                    item,
+                                    serial: true,
+                                    zero: op.zero,
+                                    dispatch: op.dispatch,
+                                    ..Default::default()
+                                };
+                                o.hashes = Span32::new(hashes_before as u32, 0);
+                                w.ops.push(o);
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match linked {
+                        Some((plan, link, code)) => {
+                            function_code = Some((link, code));
+                            op.counters.live_links += 1;
+                            plan
+                        }
+                        None => {
+                            op.counters.no_program += 1;
+                            w.arena.reasons.push(SafeReason::NoProgram);
+                            if self.detail {
+                                w.details.push(StageDetail {
+                                    key: key(),
+                                    key_hash,
+                                    desc: sd,
+                                    walk: None,
+                                    plan: None,
+                                    heap: Vec::new(),
+                                    live_call: false,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            let mut heap = RecordingHeap::new(self.heap);
+            let rows = RecordingRows::new(self.rows);
+            let input = WalkInput {
+                flags: if self.direct_reads {
+                    psvi_shader::WALK_DIRECT_TABLE_READS
+                } else {
+                    0
+                },
+                user_data: &sd.user_data,
+                shader_base: sd.code_addr,
+                memory: if self.direct_reads {
+                    None
+                } else {
+                    Some(mem as &dyn GuestReader)
+                },
+                workgroup_counts: sd.workgroup_counts,
+                indirect_args_address: sd.indirect_args,
+                image_heap: Some(&heap),
+                heap_rows: Some(&rows),
+            };
+            let timed = self.detail.then(std::time::Instant::now);
+            let walk = w.scratch.walk(&plan, &input);
+            let heap_start = w.heap_log.len();
+            let acquired = heap.acquired() > 0;
+            if let (Some(t), true) = (timed, acquired) {
+                w.heap_ns += t.elapsed().as_nanos() as u64;
+            }
+            let mut rows = rows;
+            let ok_heap = heap.drain(&mut w.heap_log);
+            let ok_rows = rows.drain(&mut w.row_log);
+            let frozen_miss = matches!(self.heap, HeapSource::Frozen(_))
+                && w.heap_log[heap_start..].iter().any(|e| e.answer.is_none())
+                || matches!(self.rows, RowSource::Frozen(_))
+                    && w.row_log[op.rows.start as usize..]
+                        .iter()
+                        .any(|e| e.first.is_none());
+            if !ok_heap || !ok_rows || (frozen_miss && calls.is_none()) {
+                // Answers the frozen state cannot give: the post-pass redoes the op serially
+                // (its acquisitions are kept for nothing; the serial walk makes them again).
+                op.serial = true;
+            }
+            let out = match walk {
+                Ok(o) => o,
+                Err(e) => {
+                    op.counters.walk_failed += 1;
+                    w.arena.reasons.push(SafeReason::WalkFailed);
+                    if self.detail {
+                        let answers = w.heap_log[heap_start..]
+                            .iter()
+                            .filter_map(|e| e.answer.clone())
+                            .collect();
+                        w.details.push(StageDetail {
+                            key: key(),
+                            key_hash,
+                            desc: sd,
+                            walk: Some(Err(e.to_string())),
+                            plan: Some(plan),
+                            heap: answers,
+                            live_call: function_code.is_some(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            // FindModule over the compiled modules (known from the recipes); a call program's
+            // module is compiled live: its id includes the linked function code.
+            let spec = out.specialization();
+            let spec_hash = out.specialization_hash();
+            let module_id = match &function_code {
+                Some((_, code)) => key().module_id_with_code(sd.push_window.0, spec, code).ok(),
+                None => self
+                    .programs
+                    .module_for(key_hash, sd.stage, sd.push_window, spec_hash),
+            };
+            let facts = module_id.and_then(|m| self.programs.facts(m));
+            if sd.slot == 3 {
+                window_end = facts.map(|f| f.push_start).filter(|&p| p != u32::MAX);
+            }
+            let page_table = match (function_code.is_some(), facts) {
+                (true, _) | (false, None) => PageTableUse::Unknown,
+                (false, Some(f)) if !f.device_address => PageTableUse::None,
+                (false, Some(f)) if f.address_writes => PageTableUse::ReadWrite,
+                _ => PageTableUse::ReadOnly,
+            };
+            let stage_bits = if compute {
+                shader_bits::COMPUTE
+            } else if sd.slot == 3 {
+                shader_bits::FRAGMENT
+            } else {
+                shader_bits::PRE_RASTER
+            };
+            let a = &mut w.arena;
+            let acc_before = a.accesses.len();
+            let writes_before = w.writes.len();
+            // Binding snapshot.
+            let words_before = a.words.len();
+            a.words.extend_from_slice(&sd.user_data);
+            let user_data = Span32::since(&a.words, words_before);
+            let bytes_before = a.bytes.len();
+            a.bytes.extend_from_slice(spec);
+            let specialization = Span32::since(&a.bytes, bytes_before);
+            let words_before = a.words.len();
+            a.words.extend_from_slice(out.flattened_srt());
+            let flat_srt = Span32::since(&a.words, words_before);
+            // Access of walk-appended resources is their indirect root's (decoded only then).
+            let (bufs, imgs, smps) = (out.buffers(), out.images(), out.samplers());
+            let bacc = plan.buffer_access();
+            let iacc = plan.image_access();
+            let decoded = if bufs.len() > bacc.len() || imgs.len() > iacc.len() {
+                Specialization::decode(spec).ok()
+            } else {
+                None
+            };
+            let buf_before = a.buffers.len();
+            for (i, d) in bufs.iter().enumerate() {
+                let root = if i < bacc.len() {
+                    i
+                } else {
+                    decoded
+                        .as_ref()
+                        .and_then(|s| s.buffers.get(i))
+                        .map_or(usize::MAX, |s| s.indirect_root as usize)
+                };
+                let access = bacc.get(root).copied().unwrap_or_default();
+                let (address, bytes) = vsharp_range(&d.dwords);
+                let range = GuestRange { address, bytes };
+                a.buffers.push(BufferBinding {
+                    vsharp: [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]],
+                    range,
+                    access: bind_access(access),
+                });
+                let write = access.written || access.atomic;
+                if address != 0 && bytes != 0 {
+                    a.accesses.push(GuestAccess {
+                        range,
+                        read: access.read || access.atomic || !write,
+                        write,
+                        usage: if write {
+                            AccessUsage::StorageBuffer
+                        } else {
+                            AccessUsage::UniformBuffer
+                        },
+                        stages: stage_bits,
+                        host_only: false,
+                        image: None,
+                    });
+                }
+                if write && address != 0 && bytes <= 1 << 32 {
+                    w.writes.push(range);
+                }
+            }
+            let buffers = Span32::since(&a.buffers, buf_before);
+            let img_before = a.images.len();
+            for (k, d) in imgs.iter().enumerate() {
+                let root = if k < iacc.len() {
+                    k
+                } else {
+                    decoded
+                        .as_ref()
+                        .and_then(|s| s.images.get(k))
+                        .map_or(usize::MAX, |s| s.indirect_root as usize)
+                };
+                let access = iacc.get(root).copied().unwrap_or(psvi_shader::Access {
+                    read: true,
+                    written: false,
+                    atomic: false,
+                });
+                let (ikey, window, range) = image_key(&d.dwords, d.dword_count);
+                a.images.push(ImageBinding {
+                    tsharp: d.dwords,
+                    dword_count: d.dword_count,
+                    key: ikey,
+                    window,
+                    access: bind_access(access),
+                });
+                if d.dwords.iter().all(|&x| x == 0) {
+                    continue;
+                }
+                let write = access.written || access.atomic;
+                a.accesses.push(GuestAccess {
+                    range,
+                    read: !write || access.read,
+                    write,
+                    usage: if write {
+                        AccessUsage::StorageImage
+                    } else {
+                        AccessUsage::Sampled
+                    },
+                    stages: stage_bits,
+                    host_only: false,
+                    image: Some((ikey, window)),
+                });
+            }
+            let images = Span32::since(&a.images, img_before);
+            let smp_before = a.samplers.len();
+            a.samplers.extend(
+                smps.iter()
+                    .map(|d| [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]]),
+            );
+            let samplers = Span32::since(&a.samplers, smp_before);
+            let vr_before = a.vertex_resources.len();
+            a.vertex_resources.extend_from_slice(&sd.vertex_resources);
+            for v in &sd.vertex_resources {
+                let (address, bytes) = vsharp_range(&[v[0], v[1], v[2], v[3], 0, 0, 0, 0]);
+                if address != 0 && bytes != 0 {
+                    a.accesses.push(GuestAccess {
+                        range: GuestRange { address, bytes },
+                        read: true,
+                        write: false,
+                        usage: AccessUsage::Vertex,
+                        stages: stage_bits,
+                        host_only: false,
+                        image: None,
+                    });
+                }
+            }
+            let vertex_resources = Span32::since(&a.vertex_resources, vr_before);
+            let heap_before = a.heap.len();
+            for e in &w.heap_log[heap_start..] {
+                if let Some((n, kinds)) = &e.answer {
+                    let kb = a.heap_kinds.len();
+                    a.heap_kinds.extend(kinds.iter().map(|d| d.dwords));
+                    a.heap.push(HeapUse {
+                        table: GuestRange {
+                            address: e.request.base,
+                            bytes: e.request.size & !3,
+                        },
+                        slot_count: *n,
+                        kinds: Span32::since(&a.heap_kinds, kb),
+                    });
+                }
+            }
+            let heap = Span32::since(&a.heap, heap_before);
+            a.stages.push(StageBinding {
+                slot: sd.slot,
+                stage: sd.stage,
+                code_addr: sd.code_addr,
+                module: ModuleRef {
+                    module_id,
+                    program_key_hash: key_hash,
+                    specialization,
+                    specialization_hash: spec_hash,
+                },
+                user_data,
+                push_window: sd.push_window,
+                buffers,
+                images,
+                samplers,
+                flat_srt,
+                heap,
+                vertex_resources,
+                page_table,
+                call_link: function_code.as_ref().map_or(0, |c| c.0),
+            });
+            w.marks.push(StageMark {
+                accesses: Span32::since(&a.accesses, acc_before),
+                writes: Span32::since(&w.writes, writes_before),
+            });
+            if self.detail {
+                let mut r = stage_from_output(&out, &plan, self.oracle_bytes);
+                r.module_id = module_id;
+                let answers = w.heap_log[heap_start..]
+                    .iter()
+                    .filter_map(|e| e.answer.clone())
+                    .collect();
+                w.details.push(StageDetail {
+                    key: key(),
+                    key_hash,
+                    desc: sd,
+                    walk: Some(Ok(r)),
+                    plan: Some(plan),
+                    heap: answers,
+                    live_call: function_code.is_some(),
+                });
+            }
+        }
+        if op.indirect_args != 0 {
+            op.args_access = Some(w.arena.accesses.len() as u32);
+            w.arena.accesses.push(GuestAccess {
+                range: GuestRange {
+                    address: op.indirect_args,
+                    bytes: 12,
+                },
+                read: true,
+                write: false,
+                usage: AccessUsage::IndirectArgs,
+                stages: 0,
+                host_only: false,
+                image: None,
+            });
+        }
+        op.stages = Span32::since(&w.arena.stages, op.stages.start as usize);
+        op.marks = Span32::since(&w.marks, op.marks.start as usize);
+        op.heap = Span32::since(&w.heap_log, op.heap.start as usize);
+        op.rows = Span32::since(&w.row_log, op.rows.start as usize);
+        op.reasons = Span32::since(&w.arena.reasons, op.reasons.start as usize);
+        op.details = Span32::since(&w.details, op.details.start as usize);
+        w.ops.push(op);
+    }
+}

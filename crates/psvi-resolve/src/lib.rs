@@ -11,6 +11,7 @@ pub mod chain;
 pub mod derive;
 pub mod dirty;
 pub mod heap;
+pub mod merge;
 pub mod oracle;
 pub mod output;
 pub mod programs;
@@ -19,6 +20,7 @@ pub mod resolve;
 pub mod run;
 pub mod stage;
 pub mod verify;
+pub mod work;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

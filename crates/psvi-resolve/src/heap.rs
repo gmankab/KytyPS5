@@ -26,8 +26,9 @@
 //! the rows the GPU reported come back on later walks. A CPU-only run reports none.
 
 use psvi_shader::{Descriptor, HeapRowSource, ImageHeapRequest, ImageHeapSource, ImageHeapView};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Fake device address of the slot words (host specific; masked when comparing).
@@ -199,31 +200,6 @@ impl HeapState {
             }
         }
         r
-    }
-
-    /// The guest byte ranges `acquire(request)` would read now (to read them before taking the
-    /// state lock: no lock is held across guest-memory reads).
-    pub fn reads_for(&self, request: &ImageHeapRequest) -> Vec<(u64, u64)> {
-        let size = request.size & !3;
-        let m = self.memories.iter().find(|m| m.base == request.base);
-        match m {
-            Some(m) if m.size == size && m.draw == self.draw => Vec::new(),
-            Some(m) if m.size == size => {
-                let origin = m.base & !(PAGE - 1);
-                Self::page_runs(m, self.full_refresh)
-                    .into_iter()
-                    .map(|(b, e)| {
-                        (
-                            m.base.max(origin + b * PAGE),
-                            (m.base + m.size).min(origin + e * PAGE),
-                        )
-                    })
-                    .filter(|(a, e)| e > a)
-                    .collect()
-            }
-            _ if size > 0 => vec![(request.base, request.base + size)],
-            _ => Vec::new(),
-        }
     }
 
     fn refresh(
@@ -423,122 +399,219 @@ impl HeapState {
     }
 }
 
-/// Table bytes read before the state lock was taken.
-struct Prefetched {
-    mapped: bool,
-    runs: Vec<(u64, Vec<u32>)>,
+/// Every field of a request (the key of the latest-answer map).
+pub type HeapKey = (u64, u64, u64, u64, u64, u32, u32);
+
+pub fn heap_key(r: &ImageHeapRequest) -> HeapKey {
+    (
+        r.base,
+        r.size,
+        r.step,
+        r.first,
+        r.count,
+        r.root_image,
+        r.root_key,
+    )
 }
 
-impl TableReader for Prefetched {
-    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
-        let end = address + out.len() as u64 * 4;
-        for (a, buf) in &self.runs {
-            let e = a + buf.len() as u64 * 4;
-            if address >= *a && end <= e {
-                let o = ((address - a) / 4) as usize;
-                out.copy_from_slice(&buf[o..o + out.len()]);
-                return true;
-            }
-        }
-        false
-    }
-    fn mapped(&self, _address: u64, _bytes: u64) -> bool {
-        self.mapped
+/// A recorded image-heap answer: (slot count, kinds).
+pub type HeapAnswer = (u32, Arc<[Descriptor]>);
+
+/// The latest answer per request, as the serial post-pass last confirmed it. Parallel walks read
+/// it instead of the order-dependent [`HeapState`]; the post-pass replays every acquisition on
+/// the real state in op order and re-walks an op serially when an answer differs.
+pub type HeapAnswers = FxHashMap<HeapKey, HeapAnswer>;
+
+/// Two answers are the same for the walk (same slot count, same kind descriptors in order).
+pub fn same_answer(a: Option<&HeapAnswer>, b: Option<&HeapAnswer>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.0 == y.0 && (Arc::ptr_eq(&x.1, &y.1) || x.1[..] == y.1[..]),
+        _ => false,
     }
 }
 
-/// Image-heap source for one walk over a shared [`HeapState`] (serial use).
-pub struct HeapWalk<'a> {
-    state: &'a Mutex<HeapState>,
-    reader: &'a (dyn TableReader + Sync),
-    slots: [OnceLock<(u32, Arc<[Descriptor]>)>; 8],
+/// One acquisition a walk made and what it got.
+#[derive(Clone, Debug)]
+pub struct HeapEntry {
+    pub request: ImageHeapRequest,
+    pub answer: Option<HeapAnswer>,
+}
+
+/// Where a walk's image-heap answers come from.
+#[derive(Clone, Copy)]
+pub enum HeapSource<'a> {
+    /// Read-only latest answers (parallel walks).
+    Frozen(&'a HeapAnswers),
+    /// The real state (serial walks, in op order).
+    Live(&'a Mutex<HeapState>, &'a (dyn TableReader + Sync)),
+}
+
+/// Most acquisitions one walk records (more: the op is redone serially).
+pub const MAX_WALK_ACQUIRES: usize = 8;
+
+/// Image-heap source for one walk that records every acquisition in order.
+pub struct RecordingHeap<'a> {
+    src: HeapSource<'a>,
+    slots: [OnceLock<HeapEntry>; MAX_WALK_ACQUIRES],
     next: AtomicUsize,
-    /// Acquire calls made by this walk.
-    pub acquired: AtomicU32,
+    overflow: AtomicBool,
 }
 
-impl<'a> HeapWalk<'a> {
-    pub fn new(state: &'a Mutex<HeapState>, reader: &'a (dyn TableReader + Sync)) -> Self {
+impl<'a> RecordingHeap<'a> {
+    pub fn new(src: HeapSource<'a>) -> Self {
         Self {
-            state,
-            reader,
+            src,
             slots: Default::default(),
             next: AtomicUsize::new(0),
-            acquired: AtomicU32::new(0),
+            overflow: AtomicBool::new(false),
         }
     }
-}
 
-impl HeapWalk<'_> {
-    /// The answers this walk got, in acquisition order.
-    pub fn answers(&self) -> Vec<(u32, Arc<[Descriptor]>)> {
-        let n = self.next.load(Ordering::Relaxed).min(self.slots.len());
-        self.slots[..n]
-            .iter()
-            .filter_map(|c| c.get().cloned())
-            .collect()
+    /// The acquisitions in order; `false` when more were made than could be recorded.
+    pub fn drain(&mut self, out: &mut Vec<HeapEntry>) -> bool {
+        let n = (*self.next.get_mut()).min(MAX_WALK_ACQUIRES);
+        out.extend(self.slots[..n].iter_mut().filter_map(|c| c.take()));
+        !*self.overflow.get_mut()
+    }
+
+    pub fn acquired(&self) -> usize {
+        self.next.load(Ordering::Relaxed)
     }
 }
 
-impl ImageHeapSource for HeapWalk<'_> {
+impl ImageHeapSource for RecordingHeap<'_> {
     fn acquire(&self, request: &ImageHeapRequest) -> Option<ImageHeapView<'_>> {
-        self.acquired.fetch_add(1, Ordering::Relaxed);
-        // Read what the refresh needs before taking the lock (no lock across guest reads).
-        let ranges = self.state.lock().ok()?.reads_for(request);
-        let mut pre = Prefetched {
-            mapped: self.reader.mapped(request.base, request.size & !3),
-            runs: Vec::with_capacity(ranges.len()),
+        let answer = match self.src {
+            HeapSource::Frozen(m) => m.get(&heap_key(request)).cloned(),
+            HeapSource::Live(state, reader) => state.lock().ok()?.acquire(request, reader),
         };
-        for (a, e) in ranges {
-            let mut buf = vec![0u32; ((e - a) / 4) as usize];
-            if !self.reader.read_dwords(a, &mut buf) {
-                return None;
-            }
-            pre.runs.push((a, buf));
-        }
-        let (slot_count, kinds) = self.state.lock().ok()?.acquire(request, &pre)?;
         let i = self.next.fetch_add(1, Ordering::Relaxed);
-        let cell = self.slots.get(i)?;
-        let _ = cell.set((slot_count, kinds));
-        let k = cell.get()?;
+        let Some(cell) = self.slots.get(i) else {
+            self.overflow.store(true, Ordering::Relaxed);
+            return None;
+        };
+        let _ = cell.set(HeapEntry {
+            request: *request,
+            answer,
+        });
+        let (n, kinds) = cell.get()?.answer.as_ref()?;
         Some(ImageHeapView {
             slots: FAKE_SLOTS,
-            slot_count: k.0,
-            kinds: &k.1,
+            slot_count: *n,
+            kinds,
         })
     }
 }
 
-/// Next free bit, and the first bit per (shader, source, count) root.
-type RowState = (u32, HashMap<(u64, u32, u64), u32>);
-
 /// Heap-row report bits, allocated in first-acquisition order (no GPU reports).
-#[derive(Default)]
-pub struct HeapRows {
-    inner: Mutex<RowState>,
+#[derive(Clone, Debug, Default)]
+pub struct RowState {
+    next: u32,
+    roots: FxHashMap<(u64, u32, u64), u32>,
 }
 
 pub const HEAP_ROW_BITS: u64 = 1 << 24;
 
-impl HeapRowSource for HeapRows {
-    fn acquire(&self, shader: u64, source: u32, count: u64) -> Option<(u32, &[u32])> {
-        let mut g = self.inner.lock().ok()?;
-        let (next, roots) = &mut *g;
-        let first = match roots.get(&(shader, source, count)) {
-            Some(f) => *f,
-            None => {
-                let f = if count <= HEAP_ROW_BITS - u64::from(*next) {
+impl RowState {
+    /// `HeapRows::Acquire`: the first bit of the root (`u32::MAX`: no room).
+    pub fn acquire(&mut self, shader: u64, source: u32, count: u64) -> u32 {
+        let next = &mut self.next;
+        *self
+            .roots
+            .entry((shader, source, count))
+            .or_insert_with(|| {
+                if count <= HEAP_ROW_BITS - u64::from(*next) {
                     let f = *next;
                     *next += count as u32;
                     f
                 } else {
                     u32::MAX
-                };
-                roots.insert((shader, source, count), f);
-                f
-            }
+                }
+            })
+    }
+
+    /// The first bit of a known root, `None` when the root is new.
+    pub fn peek(&self, shader: u64, source: u32, count: u64) -> Option<u32> {
+        self.roots.get(&(shader, source, count)).copied()
+    }
+}
+
+/// One heap-row acquisition of a walk: the root and the first bit it got (`u32::MAX`: none;
+/// `None`: the root was not known to the frozen state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowEntry {
+    pub shader: u64,
+    pub source: u32,
+    pub count: u64,
+    pub first: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RowSource<'a> {
+    Frozen(&'a RowState),
+    Live(&'a Mutex<RowState>),
+}
+
+/// Heap-row source for one walk that records every acquisition.
+pub struct RecordingRows<'a> {
+    src: RowSource<'a>,
+    slots: [OnceLock<RowEntry>; MAX_WALK_ACQUIRES],
+    next: AtomicUsize,
+    overflow: AtomicBool,
+}
+
+impl<'a> RecordingRows<'a> {
+    pub fn new(src: RowSource<'a>) -> Self {
+        Self {
+            src,
+            slots: Default::default(),
+            next: AtomicUsize::new(0),
+            overflow: AtomicBool::new(false),
+        }
+    }
+
+    pub fn drain(&mut self, out: &mut Vec<RowEntry>) -> bool {
+        let n = (*self.next.get_mut()).min(MAX_WALK_ACQUIRES);
+        out.extend(self.slots[..n].iter_mut().filter_map(|c| c.take()));
+        !*self.overflow.get_mut()
+    }
+}
+
+impl HeapRowSource for RecordingRows<'_> {
+    fn acquire(&self, shader: u64, source: u32, count: u64) -> Option<(u32, &[u32])> {
+        let first = match self.src {
+            RowSource::Frozen(s) => s.peek(shader, source, count),
+            RowSource::Live(s) => Some(s.lock().ok()?.acquire(shader, source, count)),
         };
-        (first != u32::MAX).then_some((first, &[][..]))
+        let i = self.next.fetch_add(1, Ordering::Relaxed);
+        let Some(cell) = self.slots.get(i) else {
+            self.overflow.store(true, Ordering::Relaxed);
+            return None;
+        };
+        let _ = cell.set(RowEntry {
+            shader,
+            source,
+            count,
+            first,
+        });
+        match first {
+            Some(f) if f != u32::MAX => Some((f, &[][..])),
+            _ => None,
+        }
+    }
+}
+
+/// Heap rows for walks outside the stage (timing replays): allocation through a lock.
+#[derive(Default)]
+pub struct HeapRows {
+    inner: Mutex<RowState>,
+}
+
+impl HeapRowSource for HeapRows {
+    fn acquire(&self, shader: u64, source: u32, count: u64) -> Option<(u32, &[u32])> {
+        let f = self.inner.lock().ok()?.acquire(shader, source, count);
+        (f != u32::MAX).then_some((f, &[][..]))
     }
 }
 

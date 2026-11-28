@@ -145,7 +145,7 @@ pub trait GuestBytes {
 pub trait ShaderLookup {
     fn mapping(&self, address: u64) -> Option<ShaderMapping>;
     /// XXH3 of the code the hash covers (`ShaderCodeHash`), `None` when unreadable.
-    fn code_hash(&self, address: u64) -> Option<u64>;
+    fn code_hash(&mut self, address: u64) -> Option<u64>;
 }
 
 /// `ShaderProgramSize`: code + literal buffer as sized by the 0x30-byte footer, else `size`.
@@ -329,7 +329,7 @@ pub fn derive_compute(
     user_data: &[u32],
     kind: OpKind,
     host: &HostConfig,
-    shaders: &dyn ShaderLookup,
+    shaders: &mut dyn ShaderLookup,
 ) -> Result<StageDesc, DeriveError> {
     let OpKind::Dispatch {
         initiator,
@@ -519,7 +519,7 @@ pub fn derive_graphics(
     ps_user: &[u32],
     kind: OpKind,
     host: &HostConfig,
-    shaders: &dyn ShaderLookup,
+    shaders: &mut dyn ShaderLookup,
     mem: &dyn GuestBytes,
 ) -> Result<GraphicsStages, DeriveError> {
     let OpKind::Draw { indirect, offsets } = kind else {

@@ -192,7 +192,7 @@ impl ShaderLookup for RegistryView<'_> {
     fn mapping(&self, address: u64) -> Option<ShaderMapping> {
         self.reg.maps.get(&address).copied()
     }
-    fn code_hash(&self, address: u64) -> Option<u64> {
+    fn code_hash(&mut self, address: u64) -> Option<u64> {
         if let Some(h) = self.reg.hashes.borrow().get(&address) {
             return *h;
         }
@@ -699,6 +699,7 @@ pub fn run(
                 stage.heap.lock().unwrap().counters.acquire_ns - a,
             )
         };
+        perf_ctl("enable");
         for _ in 0..cfg.stage_repeats {
             let (e, ac) = if cfg.direct_stage_timing {
                 pass(&mut stage)
@@ -710,6 +711,7 @@ pub fn run(
                 acq = ac;
             }
         }
+        perf_ctl("disable");
         let _ = a0;
         println!(
             "STAGE TIMING frame {tf}: {} ops, best of {}: {:.2} ms = {:.2} us/op single thread (image-heap acquire {:.2} ms of it)",
@@ -800,6 +802,25 @@ fn key_diff(ours: &ProgramKey, theirs: Option<&ProgramKey>, code_hash: u64, udc:
     )
 }
 
+/// Enables/disables an outside `perf stat --control fifo:CTL,ACK -D -1` around a measured section
+/// (paths from PSVI_PERF_CTL / PSVI_PERF_ACK; no-op when unset).
+pub fn perf_ctl(cmd: &str) {
+    use std::io::{Read, Write};
+    let (Some(c), Some(a)) = (
+        std::env::var_os("PSVI_PERF_CTL"),
+        std::env::var_os("PSVI_PERF_ACK"),
+    ) else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(c) {
+        let _ = writeln!(f, "{cmd}");
+    }
+    if let Ok(mut f) = std::fs::File::open(a) {
+        let mut b = [0u8; 5];
+        let _ = f.read(&mut b);
+    }
+}
+
 /// Replays recorded image-heap answers in order (timing without the table work).
 struct RecordedHeap<'a> {
     answers: &'a [HeapAnswer],
@@ -871,6 +892,85 @@ fn timing(jobs: &[Job], ops: usize, map: &GuestMap<'_>, cfg: &RunConfig) -> Resu
         "  -- resident, unguarded, direct table reads; image-heap answers replayed (mirror steady state) --"
     );
     let reps = cfg.timing_repeats.max(1);
+    if let Ok(cls) = std::env::var("PSVI_PROFILE_JOBS") {
+        // Profiling aid: loop over one class of walks only (heap / nonheap).
+        let heap = cls == "heap";
+        if std::env::var_os("PSVI_PROFILE_STATS").is_some() {
+            let mut seen = HashSet::new();
+            for j in jobs.iter().filter(|j| j.heap.is_empty() != heap) {
+                if !seen.insert(Arc::as_ptr(&j.plan) as usize) {
+                    continue;
+                }
+                let i = j.plan.info().unwrap_or_default();
+                let reader = MapReader(map);
+                let hs = RecordedHeap {
+                    answers: &j.heap,
+                    next: Default::default(),
+                };
+                let input = psvi_shader::WalkInput {
+                    flags: psvi_shader::WALK_DIRECT_TABLE_READS,
+                    user_data: &j.user_data,
+                    shader_base: j.shader_base,
+                    memory: None,
+                    workgroup_counts: j.workgroup_counts,
+                    indirect_args_address: j.indirect_args_address,
+                    image_heap: Some(&hs),
+                    heap_rows: Some(rows),
+                };
+                let _ = &reader;
+                let t = Instant::now();
+                let r = s.walk(&j.plan, &input);
+                if let Err(e) = &r {
+                    println!(
+                        "plan {:016x} st{} srt_reads {} b/i/s {}/{}/{} sources {} | ERR {e}",
+                        i.shader_hash,
+                        i.stage,
+                        i.srt_read_count,
+                        i.buffer_count,
+                        i.image_count,
+                        i.sampler_count,
+                        i.descriptor_source_count
+                    );
+                }
+                if let Ok(o) = r {
+                    println!(
+                        "plan {:016x} st{} srt_reads {} b/i/s {}/{}/{} sources {} | flat {} loads {} out b/i/s {}/{}/{} spec {} tables {} heapans {} | {:.1} us",
+                        i.shader_hash,
+                        i.stage,
+                        i.srt_read_count,
+                        i.buffer_count,
+                        i.image_count,
+                        i.sampler_count,
+                        i.descriptor_source_count,
+                        o.flattened_srt().len(),
+                        o.walker_loads().len() / 2,
+                        o.buffers().len(),
+                        o.images().len(),
+                        o.samplers().len(),
+                        o.specialization().len(),
+                        o.indirect_tables().len(),
+                        j.heap.len(),
+                        t.elapsed().as_secs_f64() * 1e6
+                    );
+                }
+            }
+        }
+        perf_ctl("enable");
+        let t = Instant::now();
+        let mut n = 0u64;
+        for _ in 0..reps {
+            for j in jobs.iter().filter(|j| j.heap.is_empty() != heap) {
+                walk_job(&mut s, j, map, rows, true);
+                n += 1;
+            }
+        }
+        perf_ctl("disable");
+        println!(
+            "PROFILE {cls}: {n} walks, {:.2} us/walk",
+            t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64
+        );
+        return Ok(());
+    }
     let mut best: Vec<u64> = vec![u64::MAX; jobs.len()];
     let mut fails = 0;
     for _ in 0..reps {
