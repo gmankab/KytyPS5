@@ -5,6 +5,72 @@ emulator. GPL-2.0-only; see NOTICE for the KytyPS5 knowledge it builds on.
 
 Build with `cargo build --release`; test with `cargo test` (no real data needed).
 
+## How to run
+
+Paths below are placeholders; captures, traces and oracle dumps never live in the repository
+and are only passed as arguments or environment variables.
+
+**Build** (release; the backend is a `cdylib` the server loads and hot-reloads):
+
+```
+cargo build --release -p psvi-trace -p psvi-backend -p psvi-replayd
+```
+
+**Convert a capture** (KytyPS5 frame capture -> PSVI trace; `walked` keeps only the pages the
+command walk touches, which is enough for the scan):
+
+```
+target/release/psvi-trace convert --capture <capture dir> --out <trace dir> --pages walked
+target/release/psvi-trace info <trace dir>
+```
+
+**Start the server** (keeps traces mapped and the backend loaded; reloads the library when its
+file changes, at every request):
+
+```
+target/release/psvi-replayd --socket tcp:127.0.0.1:<port> \
+    --backend target/release/libpsvi_backend.so --trace <trace dir>
+```
+
+(`--socket unix:<short path>` works too; without `--socket` a per-user default is used.)
+
+**Replay** (intake + scan over frames A..B, N times with a fresh backend context each time;
+wall time, CPU time, instruction counts, per-frame and per-stage figures, counters, digest):
+
+```
+target/release/psvi-replay --socket tcp:127.0.0.1:<port> run <trace dir> --repeat 10
+target/release/psvi-replay --socket tcp:127.0.0.1:<port> run <trace dir> --frames 0..2 --segments --json
+target/release/psvi-replay ... run <trace dir> --config '{"scan":{"hash_segments":false,"self_containment":false}}'
+```
+
+Edit-to-result loop: change backend code, `cargo build --release -p psvi-backend`, run the
+same `psvi-replay run` again; the server picks up the new library.
+
+**Verify** against a KytyPS5 oracle dump (PSVIORACLE format v1): register-file hashes at every
+draw / dispatch and at every boundary, first mismatch as a register diff; exit status 1 on any
+difference.
+
+```
+target/release/psvi-replay --socket tcp:127.0.0.1:<port> verify <trace dir> --oracle <oracle dir>
+target/release/psvi-replay ... run <trace dir> --verify-oracle <oracle dir>     # same, as a run option
+PSVI_ORACLE_TRACES=<trace dir>:<oracle dir> cargo test --release -p psvi-backend --test oracle_regression
+```
+
+**A/B** two backend builds on one trace (ABBA order, medians, ratio with confidence interval,
+and whether their deterministic outputs are identical). Keep a copy of build A before
+rebuilding B:
+
+```
+cp target/release/libpsvi_backend.so <copy of build A>.so
+# edit, cargo build --release -p psvi-backend
+target/release/psvi-replay --socket tcp:127.0.0.1:<port> ab <trace dir> \
+    --a <copy of build A>.so --b target/release/libpsvi_backend.so --rounds 10
+```
+
+**Checks**: `cargo run -p psvi-xtask -- check-deps` (dependency direction against the layer
+table of ARCHITECTURE §4.4, which lives in `crates/psvi-xtask/src/layers.rs`). GPU tests run
+on lavapipe only: `VK_DRIVER_FILES=<lavapipe ICD json> cargo test -p psvi-vk`.
+
 ## crates/psvi-capture
 
 Reader for KytyPS5 frame captures (`KYTY_FRAME_CAPTURE=<dir>`: `header.json`, `ranges.bin`,
