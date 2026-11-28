@@ -1,0 +1,730 @@
+//! Resolved ops -> plan input (REVIEW-1 B1, S1-S5): the one adapter between the resolve
+//! contract (`psvi_ir::resolved`) and the plan contract (`psvi_ir::plan::input`). It lives in
+//! the assembly layer so neither stage depends on the other.
+//!
+//! Every resolved op becomes a plan op with [`OpMeta`] (op identity, packet, host action),
+//! except state resets (already applied to the snapshots by scan; nothing to order):
+//!
+//! | Resolved | Plan op | Host action |
+//! |---|---|---|
+//! | Draw | `Draw { target, depth }` + accesses; target set from `RenderTargets` (depth read-only honoured) | - |
+//! | Dispatch | `Dispatch { indirect }` + accesses | - |
+//! | Label | `Sync(Label { value, urgent })` | `Label` (address, value, width) |
+//! | Drain | `Sync(Drain { value })` | `Label` |
+//! | Wait | `Sync(Wait { id: plan op index })` | - |
+//! | Event, EventOnly | `Sync(PartialFlush { event })` | - |
+//! | CacheAction | `Sync(CacheAction { base, size, flags: coher_cntl })` | - |
+//! | PfpSync, WaitFlipDone | `Sync(PfpSync)` (an ordering point; flip-buffer availability is the presentation side's) | - |
+//! | MemWrite | `Sync(Label { value: 0, urgent: false })`: a batch-completion host action like a label | `MemWrite` |
+//! | Flip | `Present` | `Present` |
+//! | Unsupported | `Copy` in the safe lane (full barriers around it) | `RawRange` |
+//!
+//! # Resource identity
+//! Guest memory is one buffer resource ([`GUEST_MEMORY`]) addressed by guest byte offset.
+//! Images are interned by [`ImageKey`] (address, format, extent, samples, tile mode): two views
+//! of one image (other mip / layer windows) share the id, and the window is the access range.
+//! The first sighting of an image emits `Define { layout: General, init: true }` before the op;
+//! a different key at an address that already has a live image emits `Retire` of the old id
+//! first (address reuse). Ids are never reused. Overlap between an image and buffer accesses
+//! to the same bytes is not modelled yet (needs `psvi-cache` resource identity).
+
+use psvi_ir::plan::input::{
+    self as pi, Access, AccessKind, Attachment, DepthUse, HostAction, ImageRange, Layout, OpKind,
+    OpMeta, PlanInput, Range, ResourceId, SyncKind, TargetSet, Usage,
+};
+use psvi_ir::resolved::{
+    AccessUsage, ImageKey, ImageWindow, ResolvedKind, ResolvedOp, ResolvedSegment, ShaderWork,
+};
+use psvi_ir::{OpId, SafeReason};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+/// The buffer resource standing for all guest memory (ranges are guest addresses).
+pub const GUEST_MEMORY: ResourceId = 0;
+
+/// Counters of the adapter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterStats {
+    pub ops_in: u64,
+    pub ops_out: u64,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub labels: u64,
+    pub mem_writes: u64,
+    pub presents: u64,
+    pub syncs: u64,
+    pub unsupported: u64,
+    pub state_resets_dropped: u64,
+    pub defines: u64,
+    pub retires: u64,
+    pub target_sets: u64,
+}
+
+/// The adapter (keep one per stream: it carries image identities across frames).
+#[derive(Default)]
+pub struct PlanAdapter {
+    images: FxHashMap<ImageKey, ResourceId>,
+    by_addr: FxHashMap<u64, ImageKey>,
+    next: ResourceId,
+    acc: Vec<Access>,
+    pending: Vec<(OpKind, OpId)>,
+    pub stats: AdapterStats,
+}
+
+fn kind_of(read: bool, write: bool) -> AccessKind {
+    match (read, write) {
+        (true, true) => AccessKind::ReadWrite,
+        (false, true) => AccessKind::Write,
+        _ => AccessKind::Read,
+    }
+}
+
+fn image_range(w: &ImageWindow, default_aspects: u8) -> ImageRange {
+    ImageRange {
+        aspects: if w.aspects == 0 {
+            default_aspects
+        } else {
+            w.aspects
+        },
+        mip_base: w.mip_base.min(pi::MAX_MIPS - 1),
+        mip_count: w
+            .mip_count
+            .clamp(1, pi::MAX_MIPS - w.mip_base.min(pi::MAX_MIPS - 1)),
+        layer_base: w.layer_base,
+        layer_count: w.layer_count.max(1),
+    }
+}
+
+impl PlanAdapter {
+    pub fn new() -> Self {
+        Self {
+            next: GUEST_MEMORY + 1,
+            ..Default::default()
+        }
+    }
+
+    /// Live image resources.
+    pub fn live_images(&self) -> usize {
+        self.images.len()
+    }
+
+    /// The id of an image, queueing Define / Retire ops (emitted before the op).
+    fn image(&mut self, key: ImageKey, id: OpId) -> ResourceId {
+        if let Some(&r) = self.images.get(&key) {
+            return r;
+        }
+        if let Some(old) = self.by_addr.insert(key.address, key)
+            && let Some(old_res) = self.images.remove(&old)
+        {
+            self.pending.push((OpKind::Retire { res: old_res }, id));
+            self.stats.retires += 1;
+        }
+        if self.next == GUEST_MEMORY {
+            self.next += 1;
+        }
+        let r = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.images.insert(key, r);
+        self.pending.push((
+            OpKind::Define {
+                res: r,
+                layout: Layout::General,
+                init: true,
+            },
+            id,
+        ));
+        self.stats.defines += 1;
+        r
+    }
+
+    fn flush_pending(&mut self, out: &mut PlanInput) {
+        for (kind, id) in self.pending.drain(..) {
+            out.push_meta(
+                kind,
+                0,
+                None,
+                &[],
+                OpMeta {
+                    id,
+                    packet: 0,
+                    host: HostAction::None,
+                },
+            );
+            self.stats.ops_out += 1;
+        }
+    }
+
+    fn accesses(&mut self, seg: &ResolvedSegment, w: &ShaderWork, id: OpId) {
+        self.acc.clear();
+        for a in seg.op_accesses(w) {
+            let kind = kind_of(a.read, a.write);
+            let flags = if a.host_only {
+                pi::access_flags::CPU_ONLY
+            } else {
+                0
+            };
+            let buffer = |usage| Access {
+                res: GUEST_MEMORY,
+                range: Range::Buffer {
+                    offset: a.range.address,
+                    len: a.range.bytes.max(1),
+                },
+                kind,
+                usage,
+                shader: a.stages,
+                flags,
+            };
+            let acc = match a.usage {
+                AccessUsage::UniformBuffer => buffer(Usage::Uniform),
+                AccessUsage::StorageBuffer => buffer(Usage::Storage),
+                AccessUsage::Vertex => buffer(Usage::Vertex),
+                AccessUsage::Index => buffer(Usage::Index),
+                AccessUsage::IndirectArgs => buffer(Usage::Indirect),
+                AccessUsage::PageTable => Access {
+                    res: GUEST_MEMORY,
+                    range: Range::Memory,
+                    kind,
+                    usage: Usage::Storage,
+                    shader: a.stages,
+                    flags: 0,
+                },
+                AccessUsage::ImageHeap => Access {
+                    res: GUEST_MEMORY,
+                    range: Range::ImageHeap,
+                    kind: AccessKind::Read,
+                    usage: Usage::Sampled,
+                    shader: a.stages,
+                    flags: 0,
+                },
+                AccessUsage::Sampled | AccessUsage::StorageImage => {
+                    let usage = if a.usage == AccessUsage::Sampled {
+                        Usage::Sampled
+                    } else {
+                        Usage::Storage
+                    };
+                    match a.image {
+                        Some((key, win)) => Access {
+                            res: self.image(key, id),
+                            range: Range::Image(image_range(&win, pi::aspect::COLOR)),
+                            kind: if usage == Usage::Sampled {
+                                AccessKind::Read
+                            } else {
+                                kind
+                            },
+                            usage,
+                            shader: a.stages,
+                            flags,
+                        },
+                        // An image access without identity: as guest memory.
+                        None => buffer(Usage::Storage),
+                    }
+                }
+            };
+            self.acc.push(acc);
+        }
+    }
+
+    fn targets(&mut self, w: &ShaderWork, id: OpId, out: &mut PlanInput) -> (u32, DepthUse) {
+        let mut t = TargetSet::default();
+        let mut depth = DepthUse::None;
+        if let Some(rt) = &w.targets {
+            for c in rt.color.iter().flatten() {
+                let slot = usize::from(c.slot.min(7));
+                let res = self.image(c.image, id);
+                let resolve = c
+                    .resolve
+                    .map(|(k, win)| (self.image(k, id), single_mip(&win, pi::aspect::COLOR)));
+                t.color[slot] = Some(Attachment {
+                    res,
+                    range: single_mip(&c.window, pi::aspect::COLOR),
+                    resolve,
+                });
+            }
+            if let Some(d) = &rt.depth
+                && (d.has_depth || d.has_stencil)
+            {
+                let mut aspects = 0;
+                if d.has_depth {
+                    aspects |= pi::aspect::DEPTH;
+                }
+                if d.has_stencil {
+                    aspects |= pi::aspect::STENCIL;
+                }
+                let res = self.image(d.image, id);
+                let mut range = single_mip(&d.window, aspects);
+                range.aspects = aspects;
+                t.depth = Some(Attachment {
+                    res,
+                    range,
+                    resolve: None,
+                });
+                let ro =
+                    (!d.has_depth || d.depth_read_only) && (!d.has_stencil || d.stencil_read_only);
+                depth = if ro {
+                    DepthUse::ReadOnly
+                } else {
+                    DepthUse::ReadWrite
+                };
+            }
+        }
+        if out.targets.last() != Some(&t) {
+            out.targets.push(t);
+            self.stats.target_sets += 1;
+        }
+        (out.targets.len() as u32 - 1, depth)
+    }
+
+    /// Appends `ops` (a range of `seg.ops`) to `out`.
+    pub fn append_ops(&mut self, seg: &ResolvedSegment, ops: &[ResolvedOp], out: &mut PlanInput) {
+        for op in ops {
+            self.stats.ops_in += 1;
+            let mut host = HostAction::None;
+            let mut safe = op.safe;
+            let kind = match op.kind {
+                ResolvedKind::Draw(w) => {
+                    self.stats.draws += 1;
+                    self.accesses(seg, &w, op.id);
+                    let (target, depth) = self.targets(&w, op.id, out);
+                    OpKind::Draw { target, depth }
+                }
+                ResolvedKind::Dispatch(w) => {
+                    self.stats.dispatches += 1;
+                    self.accesses(seg, &w, op.id);
+                    OpKind::Dispatch {
+                        indirect: w.indirect.is_some(),
+                    }
+                }
+                ResolvedKind::Label(l) => {
+                    self.stats.labels += 1;
+                    host = HostAction::Label(l);
+                    OpKind::Sync(SyncKind::Label {
+                        value: l.value,
+                        urgent: l.urgent,
+                    })
+                }
+                ResolvedKind::Drain(l) => {
+                    self.stats.labels += 1;
+                    host = HostAction::Label(l);
+                    OpKind::Sync(SyncKind::Drain { value: l.value })
+                }
+                ResolvedKind::Wait(_) => {
+                    self.stats.syncs += 1;
+                    OpKind::Sync(SyncKind::Wait {
+                        id: out.ops.len() as u32,
+                    })
+                }
+                ResolvedKind::Event { event_type, .. } | ResolvedKind::EventOnly { event_type } => {
+                    self.stats.syncs += 1;
+                    OpKind::Sync(SyncKind::PartialFlush { event: event_type })
+                }
+                ResolvedKind::CacheAction {
+                    coher_cntl,
+                    base,
+                    size,
+                    ..
+                } => {
+                    self.stats.syncs += 1;
+                    OpKind::Sync(SyncKind::CacheAction {
+                        base,
+                        size,
+                        flags: coher_cntl,
+                    })
+                }
+                ResolvedKind::PfpSync | ResolvedKind::WaitFlipDone { .. } => {
+                    self.stats.syncs += 1;
+                    OpKind::Sync(SyncKind::PfpSync)
+                }
+                ResolvedKind::MemWrite(m) => {
+                    self.stats.mem_writes += 1;
+                    host = HostAction::MemWrite(m);
+                    OpKind::Sync(SyncKind::Label {
+                        value: 0,
+                        urgent: false,
+                    })
+                }
+                ResolvedKind::Flip(f) => {
+                    self.stats.presents += 1;
+                    host = HostAction::Present(f);
+                    OpKind::Present
+                }
+                ResolvedKind::StateReset(_) => {
+                    self.stats.state_resets_dropped += 1;
+                    continue;
+                }
+                ResolvedKind::Unsupported { dwords, reason } => {
+                    self.stats.unsupported += 1;
+                    host = HostAction::RawRange { dwords };
+                    safe = Some(safe.unwrap_or(reason));
+                    OpKind::Copy
+                }
+            };
+            if !kind_is_shader(&kind) {
+                self.acc.clear();
+            }
+            self.flush_pending(out);
+            if matches!(kind, OpKind::Copy) && safe.is_none() {
+                safe = Some(SafeReason::UnsupportedRange);
+            }
+            let acc = std::mem::take(&mut self.acc);
+            out.push_meta(
+                kind,
+                0,
+                safe,
+                &acc,
+                OpMeta {
+                    id: op.id,
+                    packet: op.packet,
+                    host,
+                },
+            );
+            self.acc = acc;
+            self.stats.ops_out += 1;
+        }
+    }
+
+    /// Appends every op of a resolved segment.
+    pub fn append(&mut self, seg: &ResolvedSegment, out: &mut PlanInput) {
+        self.append_ops(seg, &seg.ops, out);
+    }
+}
+
+fn kind_is_shader(k: &OpKind) -> bool {
+    matches!(k, OpKind::Draw { .. } | OpKind::Dispatch { .. })
+}
+
+fn single_mip(w: &ImageWindow, default_aspects: u8) -> ImageRange {
+    let mut r = image_range(w, default_aspects);
+    r.mip_count = 1;
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_ir::resolved::*;
+    use psvi_ir::{SnapshotId, Span32};
+
+    fn key(addr: u64, w: u32) -> ImageKey {
+        ImageKey {
+            address: addr,
+            format: 10,
+            width: w,
+            height: w,
+            layers: 1,
+            mips: 4,
+            samples: 1,
+            tile_mode: 0,
+        }
+    }
+
+    fn win(mip_base: u8, mip_count: u8) -> ImageWindow {
+        ImageWindow {
+            mip_base,
+            mip_count,
+            layer_base: 0,
+            layer_count: 1,
+            aspects: 0,
+        }
+    }
+
+    fn work(
+        seg: &mut ResolvedSegment,
+        acc: &[GuestAccess],
+        targets: Option<RenderTargets>,
+    ) -> ShaderWork {
+        let before = seg.accesses.len();
+        seg.accesses.extend_from_slice(acc);
+        ShaderWork {
+            snapshot: SnapshotId(1),
+            stages: Span32::EMPTY,
+            accesses: Span32::since(&seg.accesses, before),
+            uploads: Span32::EMPTY,
+            indirect: None,
+            targets,
+            state: None,
+        }
+    }
+
+    fn sampled(k: ImageKey, w: ImageWindow) -> GuestAccess {
+        GuestAccess {
+            range: GuestRange {
+                address: k.address,
+                bytes: 4096,
+            },
+            read: true,
+            write: false,
+            usage: AccessUsage::Sampled,
+            stages: pi::shader::FRAGMENT,
+            host_only: false,
+            image: Some((k, w)),
+        }
+    }
+
+    fn storage_buf(addr: u64, write: bool) -> GuestAccess {
+        GuestAccess {
+            range: GuestRange {
+                address: addr,
+                bytes: 256,
+            },
+            read: true,
+            write,
+            usage: if write {
+                AccessUsage::StorageBuffer
+            } else {
+                AccessUsage::UniformBuffer
+            },
+            stages: pi::shader::COMPUTE,
+            host_only: false,
+            image: None,
+        }
+    }
+
+    /// A synthetic frame: dispatch writing a buffer, draw into a colour target + read-only
+    /// depth sampling two views of one texture, a label with its address, a drain, a memory
+    /// write, a raw unsupported range, a draw into a re-used address (Retire / Define), a flip.
+    fn frame() -> ResolvedSegment {
+        let mut s = ResolvedSegment {
+            segment: 5,
+            queue: 0,
+            frame: 2,
+            ..Default::default()
+        };
+        let id = |i| OpId::new(5, i, 0, 2);
+        let d = work(&mut s, &[storage_buf(0x1000, true)], None);
+        s.push_op(id(0), 0xa0, ResolvedKind::Dispatch(d), &[]);
+        let tex = key(0x10_0000, 256);
+        let rt = RenderTargets {
+            color: [
+                Some(ColorAttachment {
+                    slot: 0,
+                    image: key(0x20_0000, 1920),
+                    window: win(0, 1),
+                    view_format: 37,
+                    resolve: None,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            depth: Some(DepthAttachment {
+                image: key(0x30_0000, 1920),
+                window: win(0, 1),
+                stencil_address: 0,
+                view_format: 126,
+                has_depth: true,
+                has_stencil: false,
+                depth_read_only: true,
+                stencil_read_only: false,
+            }),
+            extent: [1920, 1080],
+        };
+        let w = work(
+            &mut s,
+            &[
+                sampled(tex, win(0, 4)),
+                sampled(tex, win(2, 1)),
+                storage_buf(0x1000, false),
+            ],
+            Some(rt),
+        );
+        s.push_op(id(1), 0xb0, ResolvedKind::Draw(w), &[]);
+        let label = LabelTarget {
+            address: 0xE3B_F118,
+            value: 77,
+            width: Width::U64,
+            urgent: true,
+        };
+        s.push_op(id(2), 0xc0, ResolvedKind::Label(label), &[]);
+        s.push_op(
+            id(3),
+            0xd0,
+            ResolvedKind::Drain(LabelTarget {
+                value: 78,
+                urgent: false,
+                ..label
+            }),
+            &[],
+        );
+        s.words.extend([1, 2]);
+        s.push_op(
+            id(4),
+            0xe0,
+            ResolvedKind::MemWrite(MemWrite {
+                dst: 0x5000,
+                bytes: 8,
+                source: MemWriteSource::Data(Span32::new(0, 2)),
+                dst_sel: 5,
+                src_sel: 0,
+            }),
+            &[],
+        );
+        s.push_op(
+            id(5),
+            0xf0,
+            ResolvedKind::Unsupported {
+                dwords: 6,
+                reason: SafeReason::CopyData,
+            },
+            &[SafeReason::CopyData],
+        );
+        s.push_op(
+            id(6),
+            0xf8,
+            ResolvedKind::StateReset(StateReset::Context { op: 0 }),
+            &[],
+        );
+        // The texture's address now holds a different image: Retire + Define.
+        let w = work(&mut s, &[sampled(key(0x10_0000, 128), win(0, 1))], Some(rt));
+        s.push_op(id(7), 0x100, ResolvedKind::Draw(w), &[]);
+        s.push_op(
+            id(8),
+            0x110,
+            ResolvedKind::Flip(FlipRequest {
+                handle: 1,
+                buffer_index: 0,
+                flip_mode: 0,
+                flip_arg: 0,
+                label: 0,
+            }),
+            &[],
+        );
+        s.validate().unwrap();
+        s
+    }
+
+    #[test]
+    fn synthetic_frame_with_non_draw_ops_plans_and_checks() {
+        let seg = frame();
+        let mut ad = PlanAdapter::new();
+        let mut input = PlanInput::default();
+        ad.append(&seg, &mut input);
+        input.validate().unwrap();
+        assert_eq!(input.meta.len(), input.ops.len());
+        let kinds: Vec<String> = input
+            .ops
+            .iter()
+            .map(|o| match o.kind {
+                OpKind::Define { .. } => "define".into(),
+                OpKind::Retire { .. } => "retire".into(),
+                OpKind::Draw { depth, .. } => format!("draw-{depth:?}"),
+                OpKind::Dispatch { .. } => "dispatch".into(),
+                OpKind::Sync(s) => format!("{s:?}")
+                    .split([' ', '{'])
+                    .next()
+                    .unwrap()
+                    .to_string(),
+                OpKind::Present => "present".into(),
+                OpKind::Copy => "copy".into(),
+                OpKind::Clear { .. } => "clear".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "dispatch",
+                "define", // texture
+                "define", // colour target
+                "define", // depth
+                "draw-ReadOnly",
+                "Label",
+                "Drain",
+                "Label", // memory write as a batch-completion host action
+                "copy",
+                "retire",
+                "define",
+                "draw-ReadOnly",
+                "present"
+            ]
+        );
+        // Identity and host actions survive.
+        let draw = input
+            .ops
+            .iter()
+            .position(|o| matches!(o.kind, OpKind::Draw { .. }))
+            .unwrap();
+        assert_eq!(input.meta[draw].id, OpId::new(5, 1, 0, 2));
+        assert_eq!(input.meta[draw].packet, 0xb0);
+        let l = input.label_of(5).unwrap();
+        assert_eq!((l.address, l.value, l.width), (0xE3B_F118, 77, Width::U64));
+        assert!(matches!(input.meta[7].host, HostAction::MemWrite(_)));
+        assert!(matches!(
+            input.meta[8].host,
+            HostAction::RawRange { dwords: 6 }
+        ));
+        assert_eq!(input.ops[8].safe, Some(SafeReason::CopyData));
+        assert!(matches!(input.meta[12].host, HostAction::Present(_)));
+        // Two views of one texture: one resource, two ranges.
+        let acc = input.op_accesses(&input.ops[draw]);
+        assert_eq!(acc[0].res, acc[1].res);
+        assert_ne!(acc[0].range, acc[1].range);
+        assert_eq!(ad.stats.state_resets_dropped, 1);
+        assert_eq!((ad.stats.defines, ad.stats.retires), (4, 1));
+        assert_eq!(ad.stats.target_sets, 1, "identical target sets are shared");
+        // The planner accepts it, and the checker proves the plan safe.
+        let mut planner = psvi_plan::Planner::new(psvi_plan::Config::default());
+        let mut plan = psvi_plan::Plan::default();
+        planner.plan(&input, &mut plan).unwrap();
+        let mut checker = psvi_plan::Checker::new(psvi_plan::WildcardOrdering::TitleSyncPoints);
+        checker.check(&input, &plan).unwrap();
+        assert_eq!(plan.stats.draws, 2);
+        assert_eq!(plan.stats.safe_lane, 1);
+        // Every label op of every batch resolves to its guest address.
+        let labels = crate::labels::batch_label_writes(&input, &plan);
+        let all: Vec<_> = labels.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+        assert_eq!(
+            all.iter().map(|w| (w.address, w.value)).collect::<Vec<_>>(),
+            [(0xE3B_F118, 77), (0xE3B_F118, 78)]
+        );
+    }
+
+    #[test]
+    fn depth_read_write_and_reused_ids_across_frames() {
+        let seg = frame();
+        let mut ad = PlanAdapter::new();
+        let mut a = PlanInput::default();
+        ad.append(&seg, &mut a);
+        let mut b = PlanInput::default();
+        ad.append(&seg, &mut b);
+        // Second frame: the images seen last are still live, the first texture key was retired
+        // and comes back (retire the newer one, define again).
+        assert!(
+            b.ops
+                .iter()
+                .filter(|o| matches!(o.kind, OpKind::Define { .. }))
+                .count()
+                >= 1
+        );
+        let rt = RenderTargets {
+            depth: Some(DepthAttachment {
+                image: key(0x30_0000, 1920),
+                window: win(0, 1),
+                stencil_address: 0x40_0000,
+                view_format: 130,
+                has_depth: true,
+                has_stencil: true,
+                depth_read_only: true,
+                stencil_read_only: false,
+            }),
+            ..Default::default()
+        };
+        let mut s = ResolvedSegment::default();
+        let w = work(&mut s, &[], Some(rt));
+        s.push_op(OpId::new(9, 0, 0, 3), 0x200, ResolvedKind::Draw(w), &[]);
+        let mut c = PlanInput::default();
+        ad.append(&s, &mut c);
+        let draw = c.ops.last().unwrap();
+        assert!(matches!(
+            draw.kind,
+            OpKind::Draw {
+                depth: DepthUse::ReadWrite,
+                ..
+            }
+        ));
+        let t = c.targets.last().unwrap().depth.unwrap();
+        assert_eq!(t.range.aspects, pi::aspect::DEPTH | pi::aspect::STENCIL);
+    }
+}

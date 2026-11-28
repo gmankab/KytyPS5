@@ -12,14 +12,16 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 # GPU assembly glue: psvi-sync's label table driven by psvi-vk's queue timeline.
-gpu = ["dep:psvi-vk", "dep:psvi-sync"]
+gpu = ["dep:psvi-vk"]
 
 [dependencies]
 psvi-host = { workspace = true, default-features = false }
 psvi-ir.workspace = true
 psvi-pm4.workspace = true
 psvi-scan.workspace = true
-psvi-sync = { workspace = true, optional = true }
+psvi-sync.workspace = true
+psvi-plan = { path = "../psvi-plan" }
+rustc-hash.workspace = true
 psvi-vk = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

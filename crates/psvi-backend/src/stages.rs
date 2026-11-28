@@ -192,6 +192,22 @@ impl ScanStage {
         }
     }
 
+    /// Scans one event (no verification bookkeeping), handing every segment to `sink`.
+    pub fn scan_event(
+        &mut self,
+        cx: &StageCx<'_>,
+        ev: &IntakeEvent,
+        sink: &mut dyn FnMut(&SegmentOutput),
+    ) -> Result<(), Error> {
+        let mem = Mem::new(cx, ev.seq);
+        self.scanner
+            .on_event(ev, &mem, &mut |o: &SegmentOutput| sink(o))
+            .map_err(|e| Error::Stage {
+                stage: "scan",
+                msg: e.to_string(),
+            })
+    }
+
     pub fn scanner(&self) -> &Scanner {
         &self.scanner
     }

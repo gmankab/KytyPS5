@@ -10,16 +10,25 @@
 //! counts events) -> SCAN ([`stages::ScanStage`]: `psvi_scan::Scanner` over the host's guest
 //! memory as of each event). Results carry the scan counters, per-segment register hashes, the
 //! self-containment report and, with `verify_oracle` in the config, the comparison with a
-//! KytyPS5 oracle dump (ARCHITECTURE §12). Resolve and later stages follow the scan.
+//! KytyPS5 oracle dump (ARCHITECTURE §12).
+//!
+//! The full chain (resolve -> plan -> record -> submit -> complete) is [`chain::Chain`], with
+//! resolve / record / submit as trait-object slots supplied by the host; [`plan_adapter`] turns
+//! resolved ops (`psvi_ir::resolved`) into plan input (`psvi_ir::plan`); [`labels`] hands plan
+//! labels to `psvi-sync`'s label table; [`lane::safe_lane`] is the one safe-lane boundary.
 //!
 //! `unsafe` appears only in [`ffi`], at the C boundary.
 
 #![deny(unsafe_code)]
 
+pub mod chain;
 pub mod ffi;
 #[cfg(feature = "gpu")]
 pub mod gpu_sync;
+pub mod labels;
+pub mod lane;
 mod pipeline;
+pub mod plan_adapter;
 pub mod stage;
 pub mod stages;
 
