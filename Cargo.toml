@@ -35,6 +35,8 @@ bytemuck = "1"
 psvi-desc = { path = "crates/psvi-desc" }
 psvi-detile = { path = "crates/psvi-detile" }
 arc-swap = "1"
+psvi-cache = { path = "crates/psvi-cache" }
+psvi-coherence = { path = "crates/psvi-coherence" }
 
 [profile.release]
 debug = 1

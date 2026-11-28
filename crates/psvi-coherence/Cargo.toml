@@ -1,0 +1,21 @@
+[package]
+name = "psvi-coherence"
+description = "Memory coherence: ownership classes A-E, CPU write detection for long-lived guest memory (async write-protect scan, faults, soft-dirty, hashing, write-watch), per-frame epochs, descriptor-slot change reports, GPU-owned ranges with fetch on CPU read"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Adapter implementing psvi-cache's `Coherence` trait (pulls in the Vulkan stack).
+cache = ["dep:psvi-cache"]
+
+[dependencies]
+thiserror.workspace = true
+xxhash-rust.workspace = true
+psvi-cache = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
