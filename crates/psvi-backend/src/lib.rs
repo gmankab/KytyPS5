@@ -17,6 +17,8 @@
 #![deny(unsafe_code)]
 
 pub mod ffi;
+#[cfg(feature = "gpu")]
+pub mod gpu_sync;
 mod pipeline;
 pub mod stage;
 pub mod stages;

@@ -11,6 +11,10 @@
 //! - [`TimestampPool`], [`Breadcrumbs`], debug-utils names and labels.
 //! - [`indirect`]: CPU guards for indirect records and calls (§3.4).
 //!
+//! A platform crate (layer 3): it depends on no PSVI crate. The glue that lets the label table
+//! of `psvi-sync` run on a [`Timeline`] lives in the assembly crate (`psvi-backend`, feature
+//! `gpu`), so neither depends on the other.
+//!
 //! No globals: everything hangs off a [`Context`]. All `unsafe` is confined to this crate and each
 //! block states its contract. Resource lifetime across GPU use is the caller's responsibility:
 //! keep resources alive until their last use completes, or hand them to

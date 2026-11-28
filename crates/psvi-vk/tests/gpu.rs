@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use psvi_sync::{GuestSyncSink, LabelTable, LabelTableConfig, LabelWrite, ReorderBuffer};
 use psvi_vk::indirect::{self, DrawIndirect, IndirectLimits, IndirectViolation};
 use psvi_vk::{
     Batch, Breadcrumbs, Buffer, BufferDesc, CommandPool, ComputePipeline, Context, GraphicsDesc,
@@ -129,13 +128,16 @@ fn secondaries_on_four_threads_in_sequence_order() {
             .unwrap();
     }
     let target = OffscreenTarget::new(&ctx, "rt", FMT, EXTENT).unwrap();
-    let rb: ReorderBuffer<psvi_vk::CommandList> = ReorderBuffer::new(0, 8);
+    // Lists land in their sequence slot from any worker; the submit thread takes them in order.
+    let slots: Mutex<Vec<Option<psvi_vk::CommandList>>> =
+        Mutex::new((0..N).map(|_| None).collect());
+    let filled = std::sync::Condvar::new();
     let next = AtomicUsize::new(0);
     let inh = RenderingInheritance::color(FMT);
     std::thread::scope(|s| {
         for w in 0..4 {
-            let (ctx, rb, next, inh, pipe, mirror, colors) =
-                (&ctx, &rb, &next, &inh, &pipe, &mirror, &colors);
+            let (ctx, slots, filled, next, inh, pipe, mirror, colors) =
+                (&ctx, &slots, &filled, &next, &inh, &pipe, &mirror, &colors);
             s.spawn(move || {
                 let mut pool = CommandPool::new(ctx, &format!("worker{w}")).unwrap();
                 loop {
@@ -153,9 +155,8 @@ fn secondaries_on_four_threads_in_sequence_order() {
                         .unwrap();
                     r.draw(3, 1, 0, 0);
                     let list = r.finish().unwrap();
-                    if rb.insert(i as u64, list).is_err() {
-                        panic!("insert {i}");
-                    }
+                    slots.lock().unwrap()[i] = Some(list);
+                    filled.notify_all();
                 }
                 // The pool is dropped here, before the GPU ran its buffers: destruction is
                 // deferred on the timeline (release token).
@@ -163,8 +164,15 @@ fn secondaries_on_four_threads_in_sequence_order() {
         }
         // Submit thread: take strictly in sequence order.
         let mut lists = Vec::new();
-        for _ in 0..N {
-            lists.push(rb.take().unwrap());
+        for i in 0..N {
+            let mut g = slots.lock().unwrap();
+            loop {
+                if let Some(l) = g[i].take() {
+                    lists.push(l);
+                    break;
+                }
+                g = filled.wait(g).unwrap();
+            }
         }
         let mut pool = CommandPool::new(&ctx, "submit").unwrap();
         let mut r = pool.begin_primary().unwrap();
@@ -386,81 +394,8 @@ fn compute_writes_indirect_args_consumed_by_draw() {
     assert_clean(&ctx);
 }
 
-struct RecordingSink(Arc<Mutex<Vec<(u64, u64)>>>);
-impl GuestSyncSink for RecordingSink {
-    fn write_label(&mut self, a: u64, v: u64) {
-        self.0.lock().unwrap().push((a, v));
-    }
-}
-
-#[test]
-fn timeline_driven_label_writes_wake_parked_waiters() {
-    let Some(ctx) = gpu_context("labels") else {
-        return;
-    };
-    const LABEL: u64 = 0x1000;
-    let table = Arc::new(LabelTable::new(LabelTableConfig::default()));
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let work = Buffer::new(
-        &ctx,
-        &BufferDesc {
-            name: "work",
-            size: 1 << 16,
-            usage: vk::BufferUsageFlags::TRANSFER_DST,
-            class: MemoryClass::GpuOnly,
-        },
-    )
-    .unwrap();
-    std::thread::scope(|s| {
-        let timeline = Arc::clone(ctx.queue().timeline());
-        let (t2, w2) = (Arc::clone(&table), Arc::clone(&writes));
-        let completer = s.spawn(move || t2.run_completion(&*timeline, &mut RecordingSink(w2)));
-        let waiters: Vec<_> = [1u64, 10, 50, 99, 100]
-            .into_iter()
-            .map(|target| {
-                let t = Arc::clone(&table);
-                s.spawn(move || (target, t.wait_label(LABEL, target)))
-            })
-            .collect();
-        let mut pool = CommandPool::new(&ctx, "labels").unwrap();
-        for i in 1..=100u64 {
-            let mut r = pool.begin_primary().unwrap();
-            r.memory_barrier(COPY_AFTER_COPY);
-            r.fill_buffer(&work, 0, 1 << 16, i as u32).unwrap();
-            let list = r.finish().unwrap();
-            ctx.queue()
-                .submit_with_labels(
-                    Batch::new().with(list),
-                    &[LabelWrite {
-                        address: LABEL,
-                        value: i,
-                    }],
-                    &table,
-                )
-                .unwrap();
-        }
-        for w in waiters {
-            let (target, got) = w.join().unwrap();
-            let got = got.unwrap();
-            assert!(psvi_sync::label_reached(got, target), "{got} < {target}");
-        }
-        table.shutdown();
-        completer.join().unwrap().unwrap();
-        let pool_stats = pool.stats();
-        eprintln!("pool: {pool_stats:?}");
-    });
-    let w = writes.lock().unwrap();
-    assert!(
-        w.windows(2).all(|p| p[0].1 < p[1].1),
-        "label writes must be strictly increasing"
-    );
-    assert_eq!(w.last(), Some(&(LABEL, 100)));
-    let st = table.stats();
-    eprintln!("labels: {st:?}");
-    assert_eq!(st.scheduled, 100);
-    assert_eq!(st.written + st.coalesced, 100);
-    assert_clean(&ctx);
-}
+// The timeline-driven label-table test lives in psvi-backend (feature `gpu`): the glue between
+// psvi-vk and psvi-sync is assembly-layer code.
 
 #[test]
 fn timestamps_and_breadcrumbs() {
