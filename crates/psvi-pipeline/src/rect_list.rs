@@ -29,7 +29,10 @@ pub struct RectListShaders {
 
 /// `BuildRectListShaders`: keeps parameters the vertex stage exports, one per output location.
 #[must_use]
-pub fn build_rect_list_shaders(parameters: &[RectListParameter], param_export_mask: u32) -> RectListShaders {
+pub fn build_rect_list_shaders(
+    parameters: &[RectListParameter],
+    param_export_mask: u32,
+) -> RectListShaders {
     let mut exported = Vec::new();
     let mut taken = [false; 32];
     for p in parameters {
@@ -129,7 +132,9 @@ fn string_words(s: &str) -> Vec<u32> {
     while b.len() % 4 != 0 {
         b.push(0);
     }
-    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 impl<'a> Emitter<'a> {
@@ -171,7 +176,11 @@ impl<'a> Emitter<'a> {
         e.t_fn = e.ty(op::TYPE_FUNCTION, &[e.t_void]);
         e.t_per_vertex = e.id();
         inst(&mut e.globals, op::TYPE_STRUCT, &[e.t_per_vertex, e.t_vec4]);
-        inst(&mut e.annotations, op::MEMBER_DECORATE, &[e.t_per_vertex, 0, 11, 0]); // BuiltIn Position
+        inst(
+            &mut e.annotations,
+            op::MEMBER_DECORATE,
+            &[e.t_per_vertex, 0, 11, 0],
+        ); // BuiltIn Position
         inst(&mut e.annotations, op::DECORATE, &[e.t_per_vertex, 2]); // Block
         e.p_in_vec4 = e.ty(op::TYPE_POINTER, &[INPUT, e.t_vec4]);
         e.p_out_vec4 = e.ty(op::TYPE_POINTER, &[OUTPUT, e.t_vec4]);
@@ -303,7 +312,11 @@ impl<'a> Emitter<'a> {
         let mut inputs = Vec::new();
         let mut by_loc: HashMap<u32, u32> = HashMap::new();
         for p in self.params {
-            let loc = if self.control { p.input_location } else { p.output_location };
+            let loc = if self.control {
+                p.input_location
+            } else {
+                p.output_location
+            };
             if self.control
                 && let Some(&v) = by_loc.get(&loc)
             {
@@ -333,7 +346,11 @@ impl<'a> Emitter<'a> {
         };
         let mut outputs = Vec::new();
         for p in self.params {
-            let t = if self.control { self.array(self.t_vec4, 4) } else { self.t_vec4 };
+            let t = if self.control {
+                self.array(self.t_vec4, 4)
+            } else {
+                self.t_vec4
+            };
             let v = self.var(OUTPUT, t);
             self.decorate(v, &[30, p.output_location]);
             outputs.push(v);
@@ -343,10 +360,23 @@ impl<'a> Emitter<'a> {
         ep.extend_from_slice(&self.interfaces);
         let mut entry = Vec::new();
         inst(&mut entry, op::ENTRY_POINT, &ep);
-        inst(&mut self.body, op::FUNCTION, &[self.t_void, main, 0, self.t_fn]);
+        inst(
+            &mut self.body,
+            op::FUNCTION,
+            &[self.t_void, main, 0, self.t_fn],
+        );
         let label = self.id();
         inst(&mut self.body, op::LABEL, &[label]);
-        Defs { entry, builtin_in, gl_in, gl_out, inner, outer, inputs, outputs }
+        Defs {
+            entry,
+            builtin_in,
+            gl_in,
+            gl_out,
+            inner,
+            outer,
+            inputs,
+            outputs,
+        }
     }
 
     fn finish(mut self, entry: Vec<u32>) -> Vec<u32> {
@@ -509,7 +539,9 @@ pub fn interface_locations(spirv: &[u32]) -> InterfaceLocations {
                 11 => builtin.push(ops[0]),
                 _ => {}
             },
-            op::VARIABLE if ops.len() >= 3 && (ops[2] == INPUT || ops[2] == OUTPUT) => vars.push((ops[1], ops[2])),
+            op::VARIABLE if ops.len() >= 3 && (ops[2] == INPUT || ops[2] == OUTPUT) => {
+                vars.push((ops[1], ops[2]))
+            }
             op::FUNCTION => break,
             _ => {}
         }
@@ -539,9 +571,21 @@ mod tests {
     #[test]
     fn emits_well_formed_modules() {
         let params = [
-            RectListParameter { input_location: 0, output_location: 0, flat: false },
-            RectListParameter { input_location: 1, output_location: 1, flat: true },
-            RectListParameter { input_location: 5, output_location: 2, flat: false }, // not exported
+            RectListParameter {
+                input_location: 0,
+                output_location: 0,
+                flat: false,
+            },
+            RectListParameter {
+                input_location: 1,
+                output_location: 1,
+                flat: true,
+            },
+            RectListParameter {
+                input_location: 5,
+                output_location: 2,
+                flat: false,
+            }, // not exported
         ];
         let s = build_rect_list_shaders(&params, 0b11);
         for m in [&s.control, &s.evaluation] {

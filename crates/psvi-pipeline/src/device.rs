@@ -69,7 +69,10 @@ impl ValidationLog {
     }
     /// Takes the stored messages (counters are kept).
     pub fn drain(&self) -> Vec<String> {
-        self.messages.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+        self.messages
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
     fn record(&self, error: bool, text: String) {
         if error {
@@ -104,7 +107,9 @@ unsafe extern "system" fn debug_callback(
         String::new()
     } else {
         // SAFETY: NUL-terminated string from the loader.
-        unsafe { CStr::from_ptr(data.p_message) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(data.p_message) }
+            .to_string_lossy()
+            .into_owned()
     };
     let error = severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
         && ty.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION);
@@ -183,12 +188,17 @@ pub struct CompileDeviceConfig {
 
 impl Default for CompileDeviceConfig {
     fn default() -> Self {
-        Self { real_gpu: false, validation: true, print_validation: false }
+        Self {
+            real_gpu: false,
+            validation: true,
+            print_validation: false,
+        }
     }
 }
 
 fn has_ext(list: &[vk::ExtensionProperties], name: &CStr) -> bool {
-    list.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
+    list.iter()
+        .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
 }
 
 /// `VkPhysicalDeviceMaintenance8FeaturesKHR` (not in this ash version).
@@ -207,20 +217,29 @@ impl PipelineDevice {
     pub fn create_compile_device(config: &CompileDeviceConfig) -> Result<Arc<Self>, Error> {
         let allow = std::env::var(ALLOW_REAL_GPU_ENV).is_ok_and(|v| v == "1");
         if config.real_gpu && !allow {
-            return Err(Error::Device(format!("a real GPU needs {ALLOW_REAL_GPU_ENV}=1")));
+            return Err(Error::Device(format!(
+                "a real GPU needs {ALLOW_REAL_GPU_ENV}=1"
+            )));
         }
         // SAFETY: loads the system Vulkan loader.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Device(e.to_string()))?;
-        let log = Arc::new(ValidationLog { print: config.print_validation, ..Default::default() });
+        let log = Arc::new(ValidationLog {
+            print: config.print_validation,
+            ..Default::default()
+        });
         // SAFETY: enumeration has no preconditions.
-        let layers = unsafe { entry.enumerate_instance_layer_properties() }.map_err(vkerr("layers"))?;
+        let layers =
+            unsafe { entry.enumerate_instance_layer_properties() }.map_err(vkerr("layers"))?;
         // SAFETY: as above.
-        let iexts =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.map_err(vkerr("instance extensions"))?;
+        let iexts = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map_err(vkerr("instance extensions"))?;
         let vlayer = c"VK_LAYER_KHRONOS_validation";
         let mut layer_ptrs = Vec::new();
         if config.validation {
-            if !layers.iter().any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == vlayer)) {
+            if !layers
+                .iter()
+                .any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == vlayer))
+            {
                 return Err(Error::Device("validation layer not installed".into()));
             }
             layer_ptrs.push(vlayer.as_ptr());
@@ -236,10 +255,12 @@ impl PipelineDevice {
             .api_version(vk::API_VERSION_1_3);
         let mut messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_severity(
-                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
             )
             .message_type(
-                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
             )
             .pfn_user_callback(Some(debug_callback))
             .user_data(Arc::as_ptr(&log) as *mut c_void);
@@ -251,16 +272,22 @@ impl PipelineDevice {
             ici = ici.push_next(&mut messenger_info);
         }
         // SAFETY: all pointers reference locals alive for the call.
-        let instance = unsafe { entry.create_instance(&ici, None) }.map_err(vkerr("vkCreateInstance"))?;
+        let instance =
+            unsafe { entry.create_instance(&ici, None) }.map_err(vkerr("vkCreateInstance"))?;
         let debug = if debug_utils {
             let di = ash::ext::debug_utils::Instance::new(&entry, &instance);
             // SAFETY: valid instance; user data outlives the messenger.
-            let m = unsafe { di.create_debug_utils_messenger(&messenger_info, None) }.unwrap_or_default();
+            let m = unsafe { di.create_debug_utils_messenger(&messenger_info, None) }
+                .unwrap_or_default();
             Some((di, m))
         } else {
             None
         };
-        let owned = Owned { _entry: entry, instance: instance.clone(), debug };
+        let owned = Owned {
+            _entry: entry,
+            instance: instance.clone(),
+            debug,
+        };
         match Self::finish_compile_device(config, &instance, allow) {
             Ok((raw, info, pd_ok)) => Ok(Arc::new(Self {
                 raw,
@@ -290,7 +317,8 @@ impl PipelineDevice {
         allow: bool,
     ) -> Result<(ash::Device, DeviceInfo, bool), Error> {
         // SAFETY: valid instance.
-        let pds = unsafe { instance.enumerate_physical_devices() }.map_err(vkerr("enumerate devices"))?;
+        let pds =
+            unsafe { instance.enumerate_physical_devices() }.map_err(vkerr("enumerate devices"))?;
         let mut chosen = None;
         for pd in pds {
             // SAFETY: pd from this instance.
@@ -314,8 +342,8 @@ impl PipelineDevice {
             return Err(Error::Device("refusing a non-CPU device".into()));
         }
         // SAFETY: pd from this instance.
-        let dexts =
-            unsafe { instance.enumerate_device_extension_properties(pd) }.map_err(vkerr("device extensions"))?;
+        let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }
+            .map_err(vkerr("device extensions"))?;
 
         // Supported features.
         let mut s11 = vk::PhysicalDeviceVulkan11Features::default();
@@ -357,7 +385,8 @@ impl PipelineDevice {
         let x_fb = e(ash::ext::attachment_feedback_loop_layout::NAME)
             && e(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
         let x_m5 = e(ash::khr::maintenance5::NAME);
-        let x_gpl = e(ash::ext::graphics_pipeline_library::NAME) && e(ash::khr::pipeline_library::NAME);
+        let x_gpl =
+            e(ash::ext::graphics_pipeline_library::NAME) && e(ash::khr::pipeline_library::NAME);
         let x_m8 = e(KHR_MAINTENANCE8);
         let x_push = e(ash::khr::push_descriptor::NAME);
         if !x_push {
@@ -418,7 +447,7 @@ impl PipelineDevice {
             // SAFETY: the chain consists of valid, writable feature structs alive for the call.
             unsafe { instance.get_physical_device_features2(pd, &mut f2) };
             let sf = f2.features;
-            return Self::create_device(
+            Self::create_device(
                 instance,
                 pd,
                 &props,
@@ -445,7 +474,7 @@ impl PipelineDevice {
                     gpl: x_gpl && s_gpl.graphics_pipeline_library != 0,
                     m8: x_m8 && s_m8.maintenance8 != 0,
                 },
-            );
+            )
         }
     }
 
@@ -513,7 +542,9 @@ impl PipelineDevice {
         };
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
             .storage_buffer16_bit_access(b(s.s11.storage_buffer16_bit_access))
-            .uniform_and_storage_buffer16_bit_access(b(s.s11.uniform_and_storage_buffer16_bit_access))
+            .uniform_and_storage_buffer16_bit_access(b(s
+                .s11
+                .uniform_and_storage_buffer16_bit_access))
             .shader_draw_parameters(b(s.s11.shader_draw_parameters));
         let s12 = &s.s12;
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -524,13 +555,21 @@ impl PipelineDevice {
             .shader_shared_int64_atomics(b(s12.shader_shared_int64_atomics))
             .shader_float16(b(s12.shader_float16))
             .shader_int8(b(s12.shader_int8))
-            .shader_sampled_image_array_non_uniform_indexing(b(s12.shader_sampled_image_array_non_uniform_indexing))
-            .shader_storage_buffer_array_non_uniform_indexing(b(s12.shader_storage_buffer_array_non_uniform_indexing))
-            .shader_storage_image_array_non_uniform_indexing(b(s12.shader_storage_image_array_non_uniform_indexing))
-            .descriptor_binding_sampled_image_update_after_bind(b(
-                s12.descriptor_binding_sampled_image_update_after_bind,
+            .shader_sampled_image_array_non_uniform_indexing(b(
+                s12.shader_sampled_image_array_non_uniform_indexing
             ))
-            .descriptor_binding_update_unused_while_pending(b(s12.descriptor_binding_update_unused_while_pending))
+            .shader_storage_buffer_array_non_uniform_indexing(b(
+                s12.shader_storage_buffer_array_non_uniform_indexing
+            ))
+            .shader_storage_image_array_non_uniform_indexing(b(
+                s12.shader_storage_image_array_non_uniform_indexing
+            ))
+            .descriptor_binding_sampled_image_update_after_bind(b(
+                s12.descriptor_binding_sampled_image_update_after_bind
+            ))
+            .descriptor_binding_update_unused_while_pending(b(
+                s12.descriptor_binding_update_unused_while_pending
+            ))
             .descriptor_binding_partially_bound(b(s12.descriptor_binding_partially_bound))
             .runtime_descriptor_array(b(s12.runtime_descriptor_array))
             .descriptor_indexing(b(s12.descriptor_indexing))
@@ -563,9 +602,12 @@ impl PipelineDevice {
         }
 
         let mut exts: Vec<*const i8> = vec![ash::khr::push_descriptor::NAME.as_ptr()];
-        let mut clip_ctl = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
-        let mut clip_en = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
-        let mut prov = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(true);
+        let mut clip_ctl =
+            vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
+        let mut clip_en =
+            vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+        let mut prov =
+            vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(true);
         let mut rob2 = s.rob2.map(|r| {
             vk::PhysicalDeviceRobustness2FeaturesEXT::default()
                 .robust_buffer_access2(b(r.robust_buffer_access2))
@@ -573,15 +615,20 @@ impl PipelineDevice {
                 .null_descriptor(b(r.null_descriptor))
         });
         let mut minlod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
-        let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default().shader_image_int64_atomics(true);
+        let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+            .shader_image_int64_atomics(true);
         let mut wg = s.wg.map(|w| {
             vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
                 .workgroup_memory_explicit_layout(b(w.workgroup_memory_explicit_layout))
                 .workgroup_memory_explicit_layout_scalar_block_layout(b(
-                    w.workgroup_memory_explicit_layout_scalar_block_layout,
+                    w.workgroup_memory_explicit_layout_scalar_block_layout
                 ))
-                .workgroup_memory_explicit_layout8_bit_access(b(w.workgroup_memory_explicit_layout8_bit_access))
-                .workgroup_memory_explicit_layout16_bit_access(b(w.workgroup_memory_explicit_layout16_bit_access))
+                .workgroup_memory_explicit_layout8_bit_access(b(
+                    w.workgroup_memory_explicit_layout8_bit_access
+                ))
+                .workgroup_memory_explicit_layout16_bit_access(b(
+                    w.workgroup_memory_explicit_layout16_bit_access
+                ))
         });
         let mut deriv = s.deriv.map(|(d, _)| {
             vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default()
@@ -593,14 +640,18 @@ impl PipelineDevice {
                 .shader_subgroup_clock(b(c.shader_subgroup_clock))
                 .shader_device_clock(b(c.shader_device_clock))
         });
-        let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(true);
-        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
+        let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+            .mesh_shader(true)
+            .task_shader(true);
         let mut fbl = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default()
             .attachment_feedback_loop_layout(true);
         let mut fbd = vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default()
             .attachment_feedback_loop_dynamic_state(true);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
-        let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
+        let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
+            .graphics_pipeline_library(true);
         let mut m8 = Maintenance8Features {
             s_type: vk::StructureType::from_raw(STRUCTURE_TYPE_MAINTENANCE8_FEATURES),
             p_next: std::ptr::null_mut(),
@@ -613,7 +664,9 @@ impl PipelineDevice {
             let fams = unsafe { instance.get_physical_device_queue_family_properties(pd) };
             fams.iter().position(|q| q.queue_count > 0).unwrap_or(0) as u32
         };
-        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];
+        let qci = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(qfam)
+            .queue_priorities(&prio)];
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(f);
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
@@ -691,23 +744,37 @@ impl PipelineDevice {
         dci = dci.enabled_extension_names(&exts);
         // SAFETY: pd from this instance; every chained struct is a local alive for the call and
         // only features the device reported are enabled.
-        let raw = unsafe { instance.create_device(pd, &dci, None) }.map_err(vkerr("vkCreateDevice"))?;
+        let raw =
+            unsafe { instance.create_device(pd, &dci, None) }.map_err(vkerr("vkCreateDevice"))?;
 
         let l = &props.limits;
         let heap_limit = p12
             .max_descriptor_set_update_after_bind_sampled_images
             .min(p12.max_per_stage_descriptor_update_after_bind_sampled_images)
             .min(p12.max_per_stage_update_after_bind_resources);
-        let image_heap_capacity =
-            if heap_limit == 0 { 0 } else { crate::layout::IMAGE_HEAP_CAPACITY.min(1 << heap_limit.ilog2()) };
-        let stages = if subgroup_size_control { p13.required_subgroup_size_stages.as_raw() } else { 0 };
+        let image_heap_capacity = if heap_limit == 0 {
+            0
+        } else {
+            crate::layout::IMAGE_HEAP_CAPACITY.min(1 << heap_limit.ilog2())
+        };
+        let stages = if subgroup_size_control {
+            p13.required_subgroup_size_stages.as_raw()
+        } else {
+            0
+        };
         let compute_ssc = subgroup_size_control
             && stages & vk::ShaderStageFlags::COMPUTE.as_raw() != 0
             && p13.min_subgroup_size <= 64
             && p13.max_subgroup_size >= 64;
         let info = DeviceInfo {
-            device_name: props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default(),
-            driver_name: pdrv.driver_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default(),
+            device_name: props
+                .device_name_as_c_str()
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            driver_name: pdrv
+                .driver_name_as_c_str()
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             is_cpu: props.device_type == vk::PhysicalDeviceType::CPU,
             vendor_id: props.vendor_id,
             device_id: props.device_id,
@@ -727,7 +794,8 @@ impl PipelineDevice {
             max_subgroup_size: p13.max_subgroup_size,
             required_subgroup_size_stages: stages,
             compute_subgroup_size_control: compute_ssc,
-            fragment_subgroup_size_control: compute_ssc && stages & vk::ShaderStageFlags::FRAGMENT.as_raw() != 0,
+            fragment_subgroup_size_control: compute_ssc
+                && stages & vk::ShaderStageFlags::FRAGMENT.as_raw() != 0,
             provoking_vertex_last: s.prov_last,
             attachment_feedback_loop: s.fb,
             depth_clip_control: s.clip_ctl,
@@ -803,7 +871,10 @@ struct Supported<'a> {
     minlod: bool,
     ia64: bool,
     wg: Option<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'a>>,
-    deriv: Option<(vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV<'a>, bool)>,
+    deriv: Option<(
+        vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV<'a>,
+        bool,
+    )>,
     clock: Option<vk::PhysicalDeviceShaderClockFeaturesKHR<'a>>,
     bary: bool,
     mesh: bool,
@@ -814,7 +885,10 @@ struct Supported<'a> {
 }
 
 pub(crate) fn vkerr(what: &'static str) -> impl Fn(vk::Result) -> Error {
-    move |r| Error::Vulkan { what, result: r.as_raw() }
+    move |r| Error::Vulkan {
+        what,
+        result: r.as_raw(),
+    }
 }
 
 #[cfg(test)]

@@ -56,8 +56,15 @@ const EMPTY_COMPUTE: &[u32] = &[
 fn layouts_compute_and_cache() {
     let Some(dev) = device() else { return };
     let info = dev.info().clone();
-    eprintln!("{} / {} push={} heap={} sg={}..{}", info.device_name, info.driver_name,
-        info.limits.max_push_descriptors, info.limits.image_heap_capacity, info.min_subgroup_size, info.max_subgroup_size);
+    eprintln!(
+        "{} / {} push={} heap={} sg={}..{}",
+        info.device_name,
+        info.driver_name,
+        info.limits.max_push_descriptors,
+        info.limits.image_heap_capacity,
+        info.min_subgroup_size,
+        info.max_subgroup_size
+    );
     // Every binding kind once, in a graphics layout and a compute layout.
     let all: Vec<(u32, u32)> = (0..BINDING_KIND_COUNT as u32).map(|k| (k, 2)).collect();
     let vs = facts(Stage::Vertex, &all, info_bits::USES_IMAGE_HEAP);

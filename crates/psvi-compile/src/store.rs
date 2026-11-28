@@ -35,7 +35,10 @@ pub enum PipelineRequest {
     /// A compute pipeline (the renderer keys these by the CS module id).
     Compute { module_id: u64 },
     /// A graphics pipeline; `rect` are the pixel module's rect-list parameters (rect lists only).
-    Graphics { key: GraphicsPipelineKey, rect: Vec<RectListParameter> },
+    Graphics {
+        key: Box<GraphicsPipelineKey>,
+        rect: Vec<RectListParameter>,
+    },
 }
 
 /// A built pipeline with what binding needs.
@@ -77,7 +80,11 @@ pub struct StoreCompiler {
 
 impl StoreCompiler {
     /// Indexes the store's module records and opens the driver cache.
-    pub fn new(dev: Arc<PipelineDevice>, store: Store, cache_config: DriverCacheConfig) -> Result<Self, String> {
+    pub fn new(
+        dev: Arc<PipelineDevice>,
+        store: Store,
+        cache_config: DriverCacheConfig,
+    ) -> Result<Self, String> {
         let si = store.info().map_err(|e| e.to_string())?;
         let mut index = HashMap::new();
         for i in 0..si.record_count {
@@ -89,8 +96,12 @@ impl StoreCompiler {
         let mut limits = dev.info().limits;
         // The stored SPIR-V declares the store profile's heap length.
         limits.image_heap_capacity = si.profile.image_heap_capacity;
-        let cache = DriverCache::open(&dev, cache_config.path.as_deref(), cache_config.budget_bytes)
-            .map_err(|e| e.to_string())?;
+        let cache = DriverCache::open(
+            &dev,
+            cache_config.path.as_deref(),
+            cache_config.budget_bytes,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             dev,
             store,
@@ -126,7 +137,9 @@ impl StoreCompiler {
 
     /// Saves the driver cache to `path` within the configured budget.
     pub fn save_driver_cache_to(&self, path: &Path) -> Result<u64, String> {
-        self.cache.save(path, self.cache_config.budget_bytes).map_err(|e| e.to_string())
+        self.cache
+            .save(path, self.cache_config.budget_bytes)
+            .map_err(|e| e.to_string())
     }
 
     /// Whether a module id is in the store.
@@ -139,16 +152,29 @@ impl StoreCompiler {
         if let Some(m) = lock(&self.modules).get(&id) {
             return Ok(Arc::clone(m));
         }
-        let &idx = self.index.get(&id).ok_or_else(|| SafeLaneReason::MissingModule(format!("{id:016x}")))?;
-        let m = self.store.load_module(idx).map_err(|e| SafeLaneReason::Translator(e.to_string()))?;
-        let info = m.info().map_err(|e| SafeLaneReason::Translator(e.to_string()))?;
-        let facts = module_facts(&info).ok_or_else(|| SafeLaneReason::Unsupported("unknown stage".into()))?;
+        let &idx = self
+            .index
+            .get(&id)
+            .ok_or_else(|| SafeLaneReason::MissingModule(format!("{id:016x}")))?;
+        let m = self
+            .store
+            .load_module(idx)
+            .map_err(|e| SafeLaneReason::Translator(e.to_string()))?;
+        let info = m
+            .info()
+            .map_err(|e| SafeLaneReason::Translator(e.to_string()))?;
+        let facts = module_facts(&info)
+            .ok_or_else(|| SafeLaneReason::Unsupported("unknown stage".into()))?;
         let sm = Arc::new(ShaderModule::new(&self.dev, m.spirv(), facts).map_err(map_err)?);
         Ok(Arc::clone(lock(&self.modules).entry(id).or_insert(sm)))
     }
 
-    fn layout(&self, stages: &[&psvi_pipeline::layout::ModuleFacts]) -> Result<Arc<Layout>, SafeLaneReason> {
-        let d = PipelineLayoutDesc::build(stages, &self.limits).map_err(|e| SafeLaneReason::Layout(e.to_string()))?;
+    fn layout(
+        &self,
+        stages: &[&psvi_pipeline::layout::ModuleFacts],
+    ) -> Result<Arc<Layout>, SafeLaneReason> {
+        let d = PipelineLayoutDesc::build(stages, &self.limits)
+            .map_err(|e| SafeLaneReason::Layout(e.to_string()))?;
         if let Some(l) = lock(&self.layouts).get(&d) {
             return Ok(Arc::clone(l));
         }
@@ -176,7 +202,11 @@ impl Compiler for StoreCompiler {
     type Request = PipelineRequest;
     type Output = BuiltPipeline;
 
-    fn compile(&self, req: &PipelineRequest, mode: BuildMode) -> Result<BuiltPipeline, SafeLaneReason> {
+    fn compile(
+        &self,
+        req: &PipelineRequest,
+        mode: BuildMode,
+    ) -> Result<BuiltPipeline, SafeLaneReason> {
         let optimize = mode == BuildMode::Optimized;
         match req {
             PipelineRequest::Compute { module_id } => {
@@ -185,8 +215,13 @@ impl Compiler for StoreCompiler {
                     return Err(SafeLaneReason::Unsupported("not a compute module".into()));
                 }
                 let l = self.layout(&[&m.facts])?;
-                let (p, t) = create_compute(&self.dev, &l, &m, self.cache.raw(), optimize).map_err(map_err)?;
-                Ok(BuiltPipeline { pipeline: p, modules: vec![m], driver_ns: t.driver_ns })
+                let (p, t) = create_compute(&self.dev, &l, &m, self.cache.raw(), optimize)
+                    .map_err(map_err)?;
+                Ok(BuiltPipeline {
+                    pipeline: p,
+                    modules: vec![m],
+                    driver_ns: t.driver_ns,
+                })
             }
             PipelineRequest::Graphics { key, rect } => {
                 let mut mods: [Option<Arc<ShaderModule>>; 4] = Default::default();
@@ -197,20 +232,33 @@ impl Compiler for StoreCompiler {
                 }
                 let facts: Vec<_> = mods.iter().flatten().map(|m| &m.facts).collect();
                 let l = self.layout(&facts)?;
-                let st = [mods[0].as_deref(), mods[1].as_deref(), mods[2].as_deref(), mods[3].as_deref()];
+                let st = [
+                    mods[0].as_deref(),
+                    mods[1].as_deref(),
+                    mods[2].as_deref(),
+                    mods[3].as_deref(),
+                ];
                 let (p, t) = if self.gpl_available() && !optimize {
                     let libs = Arc::new(
-                        create_graphics_libraries(&self.dev, &l, key, st, rect, self.cache.raw()).map_err(map_err)?,
+                        create_graphics_libraries(&self.dev, &l, key, st, rect, self.cache.raw())
+                            .map_err(map_err)?,
                     );
                     let r = libs.link(self.cache.raw(), false).map_err(map_err)?;
-                    lock(&self.gpl).insert(*key, libs);
+                    lock(&self.gpl).insert(**key, libs);
                     r
-                } else if let Some(libs) = optimize.then(|| lock(&self.gpl).remove(key)).flatten() {
+                } else if let Some(libs) =
+                    optimize.then(|| lock(&self.gpl).remove(&**key)).flatten()
+                {
                     libs.link(self.cache.raw(), true).map_err(map_err)?
                 } else {
-                    create_graphics(&self.dev, &l, key, st, rect, self.cache.raw(), optimize).map_err(map_err)?
+                    create_graphics(&self.dev, &l, key, st, rect, self.cache.raw(), optimize)
+                        .map_err(map_err)?
                 };
-                Ok(BuiltPipeline { pipeline: p, modules: mods.into_iter().flatten().collect(), driver_ns: t.driver_ns })
+                Ok(BuiltPipeline {
+                    pipeline: p,
+                    modules: mods.into_iter().flatten().collect(),
+                    driver_ns: t.driver_ns,
+                })
             }
         }
     }

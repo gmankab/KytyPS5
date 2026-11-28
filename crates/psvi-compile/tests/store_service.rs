@@ -29,7 +29,10 @@ fn setup() -> Option<(Arc<PipelineDevice>, PathBuf)> {
         }
     };
     psvi_shader::init(false, true).unwrap();
-    Some((dev, psvi_shader::files::store_file(&dir).expect("no .shaders")))
+    Some((
+        dev,
+        psvi_shader::files::store_file(&dir).expect("no .shaders"),
+    ))
 }
 
 /// A few compute module ids and non-rect graphics keys whose stages are vertex+pixel without
@@ -41,7 +44,9 @@ fn pick(store: &Store, n: usize) -> (Vec<u64>, Vec<GraphicsPipelineKey>) {
     for i in 0..info.record_count {
         let r = store.record(i).unwrap();
         match r.kind {
-            RecordKind::Module if r.key.stage == 3 && cs.len() < n && r.spirv_words < 20_000 => cs.push(r.module_id),
+            RecordKind::Module if r.key.stage == 3 && cs.len() < n && r.spirv_words < 20_000 => {
+                cs.push(r.module_id)
+            }
             RecordKind::GraphicsPipeline if gk.len() < 4 * n => {
                 let k = GraphicsPipelineKey::from_bytes(&r.pipeline_key).unwrap();
                 if !k.is_rect_list() && k.rendering.depth_format != 129 {
@@ -60,16 +65,31 @@ fn service_over_store() {
     let store = Store::open(&path).unwrap();
     let (cs, gk) = pick(&store, 6);
     let tmp = std::env::temp_dir().join(format!("psvi-compile-cache-{}.bin", std::process::id()));
-    let cc = DriverCacheConfig { path: Some(tmp.clone()), budget_bytes: 1 << 30 };
+    let cc = DriverCacheConfig {
+        path: Some(tmp.clone()),
+        budget_bytes: 1 << 30,
+    };
     let compiler = StoreCompiler::new(Arc::clone(&dev), store, cc.clone()).unwrap();
-    for policy in [FirstSeenPolicy::Wait, FirstSeenPolicy::FastLink, FirstSeenPolicy::Skip] {
+    for policy in [
+        FirstSeenPolicy::Wait,
+        FirstSeenPolicy::FastLink,
+        FirstSeenPolicy::Skip,
+    ] {
         let svc = Service::new(
-            StoreCompiler::new(Arc::clone(&dev), Store::open(&path).unwrap(), DriverCacheConfig::default()).unwrap(),
+            StoreCompiler::new(
+                Arc::clone(&dev),
+                Store::open(&path).unwrap(),
+                DriverCacheConfig::default(),
+            )
+            .unwrap(),
             ServiceConfig { workers: 3, policy },
         );
         // Background requests first (as from registration / recipes), then the frame path.
         for &id in &cs {
-            let _ = svc.request(PipelineRequest::Compute { module_id: id }, Priority::Registered);
+            let _ = svc.request(
+                PipelineRequest::Compute { module_id: id },
+                Priority::Registered,
+            );
         }
         let mut used = 0;
         let mut safe = 0;
@@ -87,18 +107,27 @@ fn service_over_store() {
             }
         }
         for k in gk.iter().take(6) {
-            let req = PipelineRequest::Graphics { key: *k, rect: vec![] };
+            let req = PipelineRequest::Graphics {
+                key: Box::new(*k),
+                rect: vec![],
+            };
             let h = svc.request(req.clone(), Priority::NeededNow);
             match h.wait_final() {
                 psvi_compile::service::Outcome::Ready(p) => {
-                    assert_eq!(p.modules.len(), k.stage_ids.iter().filter(|&&i| i != 0).count());
+                    assert_eq!(
+                        p.modules.len(),
+                        k.stage_ids.iter().filter(|&&i| i != 0).count()
+                    );
                 }
                 psvi_compile::service::Outcome::SafeLane(r) => eprintln!("graphics safe lane: {r}"),
             }
             assert!(h.same(&svc.request(req, Priority::Predicted)));
         }
         let st = svc.stats();
-        eprintln!("{policy:?}: used {used} safe {safe} {}", serde_json::to_string(&st).unwrap());
+        eprintln!(
+            "{policy:?}: used {used} safe {safe} {}",
+            serde_json::to_string(&st).unwrap()
+        );
         assert!(st.dedup_hits >= cs.len() as u64);
         if policy != FirstSeenPolicy::Skip {
             assert_eq!(used + safe, cs.len());
@@ -106,7 +135,12 @@ fn service_over_store() {
     }
     // Driver cache persistence through the compiler.
     use psvi_compile::service::{BuildMode, Compiler};
-    let _ = compiler.compile(&PipelineRequest::Compute { module_id: cs[0] }, BuildMode::Optimized).unwrap();
+    let _ = compiler
+        .compile(
+            &PipelineRequest::Compute { module_id: cs[0] },
+            BuildMode::Optimized,
+        )
+        .unwrap();
     let n = compiler.save_driver_cache().unwrap();
     assert!(n > 0);
     let again = StoreCompiler::new(Arc::clone(&dev), Store::open(&path).unwrap(), cc).unwrap();
@@ -116,7 +150,11 @@ fn service_over_store() {
     // Validation errors on lavapipe come only from its device gaps (see the sweep report).
     for m in v.messages().iter().filter(|m| m.starts_with("E: ")) {
         assert!(
-            m.contains("06343") || m.contains("08740") || m.contains("08742") || m.contains("06585") || m.contains("06586"),
+            m.contains("06343")
+                || m.contains("08740")
+                || m.contains("08742")
+                || m.contains("06585")
+                || m.contains("06586"),
             "unexpected validation error: {m}"
         );
     }

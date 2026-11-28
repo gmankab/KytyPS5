@@ -20,7 +20,9 @@ use psvi_pipeline::device::{CompileDeviceConfig, PipelineDevice};
 use psvi_pipeline::key::GraphicsPipelineKey;
 use psvi_pipeline::layout::{PipelineLayoutDesc, Stage};
 use psvi_pipeline::rect_list::{RectListParameter, interface_locations};
-use psvi_pipeline::vk::{DriverCache, Layout, ShaderModule, create_compute, create_graphics, create_graphics_libraries};
+use psvi_pipeline::vk::{
+    DriverCache, Layout, ShaderModule, create_compute, create_graphics, create_graphics_libraries,
+};
 use psvi_shader::{RecordKind, Store};
 use serde::Serialize;
 
@@ -71,13 +73,19 @@ fn args() -> Args {
         }
     }
     if a.store.as_os_str().is_empty() {
-        a.store = std::env::var_os("PSVI_SHADER_STORE").map(PathBuf::from).expect("--store or PSVI_SHADER_STORE");
+        a.store = std::env::var_os("PSVI_SHADER_STORE")
+            .map(PathBuf::from)
+            .expect("--store or PSVI_SHADER_STORE");
     }
     a
 }
 
 fn parse_n(s: &str) -> usize {
-    if s == "all" { usize::MAX } else { s.parse().unwrap() }
+    if s == "all" {
+        usize::MAX
+    } else {
+        s.parse().unwrap()
+    }
 }
 
 /// Deterministic sample of `n` of `v` (Fisher-Yates prefix with xorshift).
@@ -152,7 +160,10 @@ fn classify(e: &psvi_pipeline::Error) -> String {
     match e {
         E::Vulkan { what, result } => format!("vulkan {what} {result}"),
         E::Unsupported(s) => format!("unsupported: {}", s.split(':').next().unwrap_or(s)),
-        E::Layout(l) => format!("layout: {}", format!("{l:?}").split(['{', '(']).next().unwrap_or("")),
+        E::Layout(l) => format!(
+            "layout: {}",
+            format!("{l:?}").split(['{', '(']).next().unwrap_or("")
+        ),
         other => format!("{other}"),
     }
 }
@@ -171,10 +182,14 @@ fn vuid(msg: &str) -> String {
 
 fn take_validation(dev: &PipelineDevice, part: &mut Part) {
     for m in dev.validation().drain() {
-        let Some(m) = m.strip_prefix("E: ") else { continue };
-        let v = vuid(&m);
+        let Some(m) = m.strip_prefix("E: ") else {
+            continue;
+        };
+        let v = vuid(m);
         *part.validation_by_vuid.entry(v.clone()).or_default() += 1;
-        part.validation_examples.entry(v).or_insert_with(|| m.chars().take(600).collect());
+        part.validation_examples
+            .entry(v)
+            .or_insert_with(|| m.chars().take(600).collect());
     }
 }
 
@@ -216,12 +231,15 @@ fn u64at(b: &[u8], o: usize) -> u64 {
 }
 
 fn oracle_parity(
-    dir: &PathBuf,
+    dir: &std::path::Path,
     keys: &HashMap<u64, GraphicsPipelineKey>,
     modules: &HashMap<u64, u32>,
 ) -> OracleParity {
     let ops = std::fs::read(dir.join("ops.bin")).expect("ops.bin");
-    let mut p = OracleParity { dir: dir.file_name().unwrap().to_string_lossy().into(), ..Default::default() };
+    let mut p = OracleParity {
+        dir: dir.file_name().unwrap().to_string_lossy().into(),
+        ..Default::default()
+    };
     let mut gk = HashSet::new();
     let mut ck = HashSet::new();
     let mut mids = HashSet::new();
@@ -244,7 +262,10 @@ fn oracle_parity(
             gk.insert(khash);
             let Some(k) = keys.get(&khash) else { continue };
             p.graphics_ops_key_in_store += 1;
-            let want: Vec<u64> = slot_ids.iter().map(|&m| if m == NONE64 { 0 } else { m }).collect();
+            let want: Vec<u64> = slot_ids
+                .iter()
+                .map(|&m| if m == NONE64 { 0 } else { m })
+                .collect();
             if want == k.stage_ids {
                 p.stage_ids_match += 1;
             } else {
@@ -307,7 +328,10 @@ fn main() {
     let store_path = psvi_shader::files::store_file(&a.store).expect("no .shaders file");
     let store = Store::open(&store_path).expect("open store");
     let si = store.info().unwrap();
-    eprintln!("store: {} records, {} modules, {} pipelines", si.record_count, si.module_count, si.pipeline_count);
+    eprintln!(
+        "store: {} records, {} modules, {} pipelines",
+        si.record_count, si.module_count, si.pipeline_count
+    );
 
     // Index records.
     let mut modules: HashMap<u64, u32> = HashMap::new();
@@ -355,7 +379,10 @@ fn main() {
     let mut info = dev.info().clone();
     // The SPIR-V declares the store profile's heap length.
     info.limits.image_heap_capacity = si.profile.image_heap_capacity;
-    eprintln!("device: {} ({}), heap {}", info.device_name, info.driver_name, info.limits.image_heap_capacity);
+    eprintln!(
+        "device: {} ({}), heap {}",
+        info.device_name, info.driver_name, info.limits.image_heap_capacity
+    );
     let cache = DriverCache::open(&dev, None, u64::MAX).unwrap();
     let layouts: Mutex<HashMap<PipelineLayoutDesc, Arc<Layout>>> = Mutex::new(HashMap::new());
     let get_layout = |d: PipelineLayoutDesc| -> Result<Arc<Layout>, psvi_pipeline::Error> {
@@ -368,7 +395,11 @@ fn main() {
         Ok(l)
     };
     let spirv_of = |id: u64| -> Vec<u32> {
-        modules.get(&id).and_then(|&i| store.load_module(i).ok()).map(|m| m.spirv().to_vec()).unwrap_or_default()
+        modules
+            .get(&id)
+            .and_then(|&i| store.load_module(i).ok())
+            .map(|m| m.spirv().to_vec())
+            .unwrap_or_default()
     };
     let load = |id: u64| -> Result<ShaderModule, String> {
         let idx = *modules.get(&id).ok_or("module not in store")?;
@@ -391,7 +422,10 @@ fn main() {
         let m = match load(*id) {
             Ok(m) => m,
             Err(e) => {
-                cp.fail(e.split(':').next().unwrap_or(&e).to_string(), format!("{id:016x}: {e}"));
+                cp.fail(
+                    e.split(':').next().unwrap_or(&e).to_string(),
+                    format!("{id:016x}: {e}"),
+                );
                 continue;
             }
         };
@@ -419,7 +453,13 @@ fn main() {
         }
         take_validation(&dev, &mut cp);
         if (n + 1) % 50 == 0 {
-            eprintln!("  compute {}/{} ok {} ({:.0} s)", n + 1, ids.len(), cp.ok, t0.elapsed().as_secs_f64());
+            eprintln!(
+                "  compute {}/{} ok {} ({:.0} s)",
+                n + 1,
+                ids.len(),
+                cp.ok,
+                t0.elapsed().as_secs_f64()
+            );
         }
     }
     cp.validation_errors = cp.validation_by_vuid.values().map(|&v| v as u64).sum();
@@ -430,7 +470,8 @@ fn main() {
 
     // Graphics sweep over stored keys.
     let mut gp = Part::default();
-    let mut key_list: Vec<(u64, GraphicsPipelineKey)> = keys.iter().map(|(h, k)| (*h, *k)).collect();
+    let mut key_list: Vec<(u64, GraphicsPipelineKey)> =
+        keys.iter().map(|(h, k)| (*h, *k)).collect();
     key_list.sort_by_key(|(h, _)| *h);
     let ks = sample(&key_list, a.graphics, a.seed);
     let (mut gpl_parts, mut gpl_fast, mut gpl_opt) = (vec![], vec![], vec![]);
@@ -451,7 +492,10 @@ fn main() {
             }
             match load(id) {
                 Ok(m) => {
-                    w += store.record(modules[&id]).map(|r| r.spirv_words).unwrap_or(0);
+                    w += store
+                        .record(modules[&id])
+                        .map(|r| r.spirv_words)
+                        .unwrap_or(0);
                     mods.push(Some(m));
                 }
                 Err(e) => {
@@ -461,7 +505,10 @@ fn main() {
             }
         }
         if let Some(e) = err {
-            gp.fail(e.split(':').next().unwrap_or(&e).to_string(), format!("{h:016x}: {e}"));
+            gp.fail(
+                e.split(':').next().unwrap_or(&e).to_string(),
+                format!("{h:016x}: {e}"),
+            );
             continue;
         }
         words.push(w);
@@ -472,21 +519,35 @@ fn main() {
             .collect::<Vec<_>>()
             .join("+");
         *gp.by_stage.entry(stage_name).or_default() += 1;
-        let refs: Vec<&psvi_pipeline::layout::ModuleFacts> = mods.iter().flatten().map(|m| &m.facts).collect();
-        let st = [mods[0].as_ref(), mods[1].as_ref(), mods[2].as_ref(), mods[3].as_ref()];
+        let refs: Vec<&psvi_pipeline::layout::ModuleFacts> =
+            mods.iter().flatten().map(|m| &m.facts).collect();
+        let st = [
+            mods[0].as_ref(),
+            mods[1].as_ref(),
+            mods[2].as_ref(),
+            mods[3].as_ref(),
+        ];
         // Rect lists: parameters from the stage interfaces (the stored rect parameters are not
         // exposed by psvi-shader yet): each pixel input at its own location, fed by the vertex
         // export at the same location when exported, else by the k-th export.
         let rect: Vec<RectListParameter> = if k.is_rect_list() {
             let vs = interface_locations(&spirv_of(k.stage_ids[0]));
-            let ps = if k.stage_ids[3] != 0 { interface_locations(&spirv_of(k.stage_ids[3])) } else { Default::default() };
+            let ps = if k.stage_ids[3] != 0 {
+                interface_locations(&spirv_of(k.stage_ids[3]))
+            } else {
+                Default::default()
+            };
             let exports = &vs.outputs;
             ps.inputs
                 .iter()
                 .enumerate()
                 .filter(|_| !exports.is_empty())
                 .map(|(i, &(loc, flat))| RectListParameter {
-                    input_location: if exports.contains(&loc) { loc } else { exports[i % exports.len()] },
+                    input_location: if exports.contains(&loc) {
+                        loc
+                    } else {
+                        exports[i % exports.len()]
+                    },
                     output_location: loc,
                     flat,
                 })
@@ -500,7 +561,9 @@ fn main() {
         let r = PipelineLayoutDesc::build(&refs, &info.limits)
             .map_err(psvi_pipeline::Error::from)
             .and_then(get_layout)
-            .and_then(|l| create_graphics(&dev, &l, k, st, &rect, cache.raw(), true).map(|p| (l, p)));
+            .and_then(|l| {
+                create_graphics(&dev, &l, k, st, &rect, cache.raw(), true).map(|p| (l, p))
+            });
         match r {
             Ok((l, (_p, t))) => {
                 cold.push(t.driver_ns);
@@ -518,7 +581,9 @@ fn main() {
                     }
                 }
                 if a.twice {
-                    if let Ok((_p2, t2)) = create_graphics(&dev, &l, k, st, &rect, cache.raw(), true) {
+                    if let Ok((_p2, t2)) =
+                        create_graphics(&dev, &l, k, st, &rect, cache.raw(), true)
+                    {
                         warm.push(t2.driver_ns);
                     }
                 }
@@ -532,7 +597,13 @@ fn main() {
         }
         take_validation(&dev, &mut gp);
         if (n + 1) % 50 == 0 {
-            eprintln!("  graphics {}/{} ok {} ({:.0} s)", n + 1, ks.len(), gp.ok, t0.elapsed().as_secs_f64());
+            eprintln!(
+                "  graphics {}/{} ok {} ({:.0} s)",
+                n + 1,
+                ks.len(),
+                gp.ok,
+                t0.elapsed().as_secs_f64()
+            );
         }
     }
     gp.validation_errors = gp.validation_by_vuid.values().map(|&v| v as u64).sum();

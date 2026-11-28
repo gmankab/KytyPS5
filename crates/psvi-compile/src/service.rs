@@ -73,7 +73,8 @@ pub enum BuildMode {
 pub trait Compiler: Send + Sync + 'static {
     type Request: Clone + Eq + Hash + Send + Sync + std::fmt::Debug + 'static;
     type Output: Send + Sync + 'static;
-    fn compile(&self, req: &Self::Request, mode: BuildMode) -> Result<Self::Output, SafeLaneReason>;
+    fn compile(&self, req: &Self::Request, mode: BuildMode)
+    -> Result<Self::Output, SafeLaneReason>;
     /// Whether [`BuildMode::Fast`] is meaningfully faster than the optimised build.
     fn has_fast_mode(&self) -> bool {
         false
@@ -147,7 +148,10 @@ impl<O> Handle<O> {
     /// The best result so far, without blocking (optimised over fast).
     #[must_use]
     pub fn try_get(&self) -> Option<Outcome<O>> {
-        self.0.optimized.try_get().or_else(|| self.0.first.try_get())
+        self.0
+            .optimized
+            .try_get()
+            .or_else(|| self.0.first.try_get())
     }
     /// Blocks until the first result.
     #[must_use]
@@ -159,7 +163,11 @@ impl<O> Handle<O> {
     #[must_use]
     pub fn wait_final(&self) -> Outcome<O> {
         let first = self.0.first.wait();
-        if self.0.fast.load(Ordering::Acquire) { self.0.optimized.wait() } else { first }
+        if self.0.fast.load(Ordering::Acquire) {
+            self.0.optimized.wait()
+        } else {
+            first
+        }
     }
     /// Whether two handles are the same request.
     #[must_use]
@@ -225,7 +233,10 @@ pub struct ServiceConfig {
 
 impl Default for ServiceConfig {
     fn default() -> Self {
-        Self { workers: 4, policy: FirstSeenPolicy::Wait }
+        Self {
+            workers: 4,
+            policy: FirstSeenPolicy::Wait,
+        }
     }
 }
 
@@ -251,7 +262,11 @@ impl<C: Compiler> Service<C> {
         let shared = Arc::new(Shared {
             compiler,
             policy: config.policy,
-            queue: Mutex::new(Queue { heap: BinaryHeap::new(), seq: 0, stop: false }),
+            queue: Mutex::new(Queue {
+                heap: BinaryHeap::new(),
+                seq: 0,
+                stop: false,
+            }),
             cv: Condvar::new(),
             registry: Mutex::new(HashMap::new()),
             stats: Stats::default(),
@@ -298,7 +313,13 @@ impl<C: Compiler> Service<C> {
             fast: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
         }));
-        reg.insert(req.clone(), Entry { handle: h.clone(), priority });
+        reg.insert(
+            req.clone(),
+            Entry {
+                handle: h.clone(),
+                priority,
+            },
+        );
         drop(reg);
         self.push(req, h.clone(), priority, self.first_mode(priority), false);
         h
@@ -306,14 +327,24 @@ impl<C: Compiler> Service<C> {
 
     fn first_mode(&self, priority: Priority) -> BuildMode {
         let s = &self.shared;
-        if s.policy == FirstSeenPolicy::FastLink && priority == Priority::NeededNow && s.compiler.has_fast_mode() {
+        if s.policy == FirstSeenPolicy::FastLink
+            && priority == Priority::NeededNow
+            && s.compiler.has_fast_mode()
+        {
             BuildMode::Fast
         } else {
             BuildMode::Optimized
         }
     }
 
-    fn push(&self, req: C::Request, handle: Handle<C::Output>, priority: Priority, mode: BuildMode, upgrade: bool) {
+    fn push(
+        &self,
+        req: C::Request,
+        handle: Handle<C::Output>,
+        priority: Priority,
+        mode: BuildMode,
+        upgrade: bool,
+    ) {
         push(&self.shared, req, handle, priority, mode, upgrade);
     }
 
@@ -332,7 +363,9 @@ impl<C: Compiler> Service<C> {
         let t = Instant::now();
         let o = h.wait();
         s.stats.hitches.fetch_add(1, Ordering::Relaxed);
-        s.stats.hitch_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        s.stats
+            .hitch_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         decision(o)
     }
 
@@ -375,13 +408,24 @@ fn push<C: Compiler>(
     let mut q = lock(&s.queue);
     if q.stop {
         drop(q);
-        let cell = if upgrade { &handle.0.optimized } else { &handle.0.first };
+        let cell = if upgrade {
+            &handle.0.optimized
+        } else {
+            &handle.0.first
+        };
         let _ = cell.set(Outcome::SafeLane(SafeLaneReason::Shutdown));
         return;
     }
     q.seq += 1;
     let seq = q.seq;
-    q.heap.push(Job { priority, seq, req, handle, mode, upgrade });
+    q.heap.push(Job {
+        priority,
+        seq,
+        req,
+        handle,
+        mode,
+        upgrade,
+    });
     drop(q);
     s.cv.notify_one();
 }
@@ -407,7 +451,9 @@ fn worker<C: Compiler>(s: &Shared<C>) {
             continue; // a duplicate heap entry of a job another worker took
         }
         let t = Instant::now();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.compiler.compile(&job.req, job.mode)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.compiler.compile(&job.req, job.mode)
+        }));
         let ns = t.elapsed().as_nanos() as u64;
         let outcome = match r {
             Ok(Ok(o)) => {
@@ -441,7 +487,14 @@ fn worker<C: Compiler>(s: &Shared<C>) {
         }
         let _ = job.handle.0.first.set(outcome);
         if fast_ok {
-            push(s, job.req, job.handle, Priority::Predicted, BuildMode::Optimized, true);
+            push(
+                s,
+                job.req,
+                job.handle,
+                Priority::Predicted,
+                BuildMode::Optimized,
+                true,
+            );
         }
     }
 }
@@ -458,15 +511,27 @@ impl<C: Compiler> Drop for Service<C> {
             let _ = w.join();
         }
         for j in pending {
-            let cell = if j.upgrade { &j.handle.0.optimized } else { &j.handle.0.first };
+            let cell = if j.upgrade {
+                &j.handle.0.optimized
+            } else {
+                &j.handle.0.first
+            };
             let _ = cell.set(Outcome::SafeLane(SafeLaneReason::Shutdown));
         }
         // Requests whose job was a stale duplicate are all set by now; any handle still not
         // ready (none expected) is released here so no waiter hangs.
         for e in lock(&self.shared.registry).values() {
-            let _ = e.handle.0.first.set(Outcome::SafeLane(SafeLaneReason::Shutdown));
+            let _ = e
+                .handle
+                .0
+                .first
+                .set(Outcome::SafeLane(SafeLaneReason::Shutdown));
             if e.handle.0.fast.load(Ordering::Acquire) {
-                let _ = e.handle.0.optimized.set(Outcome::SafeLane(SafeLaneReason::Shutdown));
+                let _ = e
+                    .handle
+                    .0
+                    .optimized
+                    .set(Outcome::SafeLane(SafeLaneReason::Shutdown));
             }
         }
     }
@@ -499,7 +564,9 @@ mod tests {
                     g = self.gate_cv.wait(g).unwrap();
                 }
             }
-            *lock(&self.calls).entry((*r, mode == BuildMode::Fast)).or_default() += 1;
+            *lock(&self.calls)
+                .entry((*r, mode == BuildMode::Fast))
+                .or_default() += 1;
             lock(&self.order).push(*r);
             self.total.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.delay_ms > 0 {
@@ -523,15 +590,28 @@ mod tests {
 
     #[test]
     fn dedup_under_contention() {
-        let f = Arc::new(Fake { delay_ms: 1, ..Default::default() });
-        let svc = Arc::new(Service::new(Arc::clone(&f), ServiceConfig { workers: 4, ..Default::default() }));
+        let f = Arc::new(Fake {
+            delay_ms: 1,
+            ..Default::default()
+        });
+        let svc = Arc::new(Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 4,
+                ..Default::default()
+            },
+        ));
         let threads: Vec<_> = (0..8)
             .map(|t| {
                 let svc = Arc::clone(&svc);
                 std::thread::spawn(move || {
                     let mut hs = Vec::new();
                     for i in 0..200u32 {
-                        let p = if (i + t) % 3 == 0 { Priority::NeededNow } else { Priority::Predicted };
+                        let p = if (i + t) % 3 == 0 {
+                            Priority::NeededNow
+                        } else {
+                            Priority::Predicted
+                        };
                         hs.push((i % 50, svc.request(i % 50, p)));
                     }
                     hs
@@ -539,7 +619,10 @@ mod tests {
             })
             .collect();
         open(&f);
-        let all: Vec<_> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        let all: Vec<_> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
         for (r, h) in &all {
             match h.wait() {
                 Outcome::Ready(o) => assert_eq!(o.0, *r),
@@ -550,7 +633,11 @@ mod tests {
         for (r, h) in &all {
             assert!(h.same(&svc.request(*r, Priority::Predicted)));
         }
-        assert_eq!(f.total.load(std::sync::atomic::Ordering::SeqCst), 50, "each request compiled once");
+        assert_eq!(
+            f.total.load(std::sync::atomic::Ordering::SeqCst),
+            50,
+            "each request compiled once"
+        );
         let st = svc.stats();
         assert_eq!(st.compiled, 50);
         assert_eq!(svc.len(), 50);
@@ -560,7 +647,13 @@ mod tests {
     #[test]
     fn priorities_order_and_bump() {
         let f = Arc::new(Fake::default());
-        let svc = Service::new(Arc::clone(&f), ServiceConfig { workers: 1, ..Default::default() });
+        let svc = Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 1,
+                ..Default::default()
+            },
+        );
         // Worker blocks on the gate with the first job; queue the rest behind it.
         let first = svc.request(1, Priority::Predicted);
         std::thread::sleep(Duration::from_millis(20));
@@ -576,19 +669,32 @@ mod tests {
         let order = lock(&f.order).clone();
         assert_eq!(order, vec![1, 4, 5, 3, 2]);
         assert_eq!(svc.stats().priority_bumps, 1);
-        assert_eq!(*lock(&f.calls).get(&(5, false)).unwrap(), 1, "bumped job compiled once");
+        assert_eq!(
+            *lock(&f.calls).get(&(5, false)).unwrap(),
+            1,
+            "bumped job compiled once"
+        );
     }
 
     #[test]
     fn safe_lane_panics_and_poll() {
-        let f = Arc::new(Fake { delay_ms: 30, ..Default::default() });
+        let f = Arc::new(Fake {
+            delay_ms: 30,
+            ..Default::default()
+        });
         let svc = Service::new(Arc::clone(&f), ServiceConfig::default());
         let h = svc.request(7, Priority::Registered);
         assert!(h.try_get().is_none(), "poll does not block");
         assert!(!h.is_ready());
         open(&f);
-        assert!(matches!(svc.for_draw(666), DrawDecision::SafeLane(SafeLaneReason::Translator(_))));
-        assert!(matches!(svc.for_draw(667), DrawDecision::SafeLane(SafeLaneReason::Panicked)));
+        assert!(matches!(
+            svc.for_draw(666),
+            DrawDecision::SafeLane(SafeLaneReason::Translator(_))
+        ));
+        assert!(matches!(
+            svc.for_draw(667),
+            DrawDecision::SafeLane(SafeLaneReason::Panicked)
+        ));
         assert!(h.wait().ready().is_some());
         assert!(h.try_get().is_some());
         let st = svc.stats();
@@ -605,7 +711,13 @@ mod tests {
     fn policies() {
         // Skip: not ready -> skip, later use.
         let f = Arc::new(Fake::default());
-        let svc = Service::new(Arc::clone(&f), ServiceConfig { workers: 2, policy: FirstSeenPolicy::Skip });
+        let svc = Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 2,
+                policy: FirstSeenPolicy::Skip,
+            },
+        );
         assert!(matches!(svc.for_draw(9), DrawDecision::Skip));
         open(&f);
         let _ = svc.request(9, Priority::NeededNow).wait();
@@ -613,15 +725,28 @@ mod tests {
         assert_eq!(svc.stats().skipped_draws, 1);
 
         // FastLink: fast first, optimised swapped in.
-        let f = Arc::new(Fake { fast: true, ..Default::default() });
+        let f = Arc::new(Fake {
+            fast: true,
+            ..Default::default()
+        });
         open(&f);
-        let svc = Service::new(Arc::clone(&f), ServiceConfig { workers: 2, policy: FirstSeenPolicy::FastLink });
+        let svc = Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 2,
+                policy: FirstSeenPolicy::FastLink,
+            },
+        );
         // The draw gets the fast build (or the optimised one if it already finished).
-        let DrawDecision::Use(_) = svc.for_draw(11) else { panic!() };
+        let DrawDecision::Use(_) = svc.for_draw(11) else {
+            panic!()
+        };
         let h = svc.request(11, Priority::Predicted);
         let fin = h.wait_final();
         assert_eq!(fin.ready().unwrap().1, BuildMode::Optimized);
-        let DrawDecision::Use(p) = svc.for_draw(11) else { panic!() };
+        let DrawDecision::Use(p) = svc.for_draw(11) else {
+            panic!()
+        };
         assert_eq!(p.1, BuildMode::Optimized);
         let st = svc.stats();
         assert_eq!((st.fast_compiled, st.compiled, st.upgrades), (1, 1, 1));
@@ -632,16 +757,32 @@ mod tests {
         // FastLink without a fast mode behaves like Wait.
         let f = Arc::new(Fake::default());
         open(&f);
-        let svc = Service::new(Arc::clone(&f), ServiceConfig { workers: 1, policy: FirstSeenPolicy::FastLink });
-        let DrawDecision::Use(p) = svc.for_draw(13) else { panic!() };
+        let svc = Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 1,
+                policy: FirstSeenPolicy::FastLink,
+            },
+        );
+        let DrawDecision::Use(p) = svc.for_draw(13) else {
+            panic!()
+        };
         assert_eq!(p.1, BuildMode::Optimized);
     }
 
     #[test]
     fn shutdown_releases_waiters() {
         let f = Arc::new(Fake::default());
-        let svc = Service::new(Arc::clone(&f), ServiceConfig { workers: 1, ..Default::default() });
-        let hs: Vec<_> = (0..10).map(|i| svc.request(i, Priority::Registered)).collect();
+        let svc = Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 1,
+                ..Default::default()
+            },
+        );
+        let hs: Vec<_> = (0..10)
+            .map(|i| svc.request(i, Priority::Registered))
+            .collect();
         let waiter = {
             let h = hs[9].clone();
             std::thread::spawn(move || h.wait())
@@ -655,7 +796,10 @@ mod tests {
         });
         drop(svc);
         opener.join().unwrap();
-        assert!(matches!(waiter.join().unwrap(), Outcome::SafeLane(SafeLaneReason::Shutdown) | Outcome::Ready(_)));
+        assert!(matches!(
+            waiter.join().unwrap(),
+            Outcome::SafeLane(SafeLaneReason::Shutdown) | Outcome::Ready(_)
+        ));
         for h in hs {
             assert!(h.is_ready());
         }

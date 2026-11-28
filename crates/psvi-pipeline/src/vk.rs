@@ -83,7 +83,9 @@ impl Layout {
         } else {
             vk::DescriptorSetLayoutCreateFlags::empty()
         };
-        let ci = vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings);
+        let ci = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(flags)
+            .bindings(&bindings);
         // SAFETY: valid device; locals alive for the call.
         let set0 = unsafe { dev.raw.create_descriptor_set_layout(&ci, None) }
             .map_err(vkerr("vkCreateDescriptorSetLayout"))?;
@@ -104,7 +106,9 @@ impl Layout {
             .stage_flags(vk::ShaderStageFlags::from_raw(desc.push_stages))
             .offset(0)
             .size(crate::layout::PUSH_CONSTANT_SIZE)];
-        let pci = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&push);
+        let pci = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&sets)
+            .push_constant_ranges(&push);
         // SAFETY: valid device and set layouts.
         let raw = match unsafe { dev.raw.create_pipeline_layout(&pci, None) } {
             Ok(r) => r,
@@ -114,7 +118,12 @@ impl Layout {
                 return Err(vkerr("vkCreatePipelineLayout")(e));
             }
         };
-        Ok(Self { dev: Arc::clone(dev), desc, set0, raw })
+        Ok(Self {
+            dev: Arc::clone(dev),
+            desc,
+            set0,
+            raw,
+        })
     }
 
     #[must_use]
@@ -145,15 +154,24 @@ pub struct ShaderModule {
 }
 
 impl ShaderModule {
-    pub fn new(dev: &Arc<PipelineDevice>, spirv: &[u32], facts: ModuleFacts) -> Result<Self, Error> {
+    pub fn new(
+        dev: &Arc<PipelineDevice>,
+        spirv: &[u32],
+        facts: ModuleFacts,
+    ) -> Result<Self, Error> {
         if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
             return Err(Error::BadSpirv);
         }
         let ci = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: valid device; SPIR-V has the right magic and size; content is checked by the
         // driver / validation layer.
-        let raw = unsafe { dev.raw.create_shader_module(&ci, None) }.map_err(vkerr("vkCreateShaderModule"))?;
-        Ok(Self { dev: Arc::clone(dev), raw, facts })
+        let raw = unsafe { dev.raw.create_shader_module(&ci, None) }
+            .map_err(vkerr("vkCreateShaderModule"))?;
+        Ok(Self {
+            dev: Arc::clone(dev),
+            raw,
+            facts,
+        })
     }
     #[must_use]
     pub fn raw(&self) -> vk::ShaderModule {
@@ -178,8 +196,12 @@ impl RawModule {
     fn new(dev: &Arc<PipelineDevice>, spirv: &[u32]) -> Result<Self, Error> {
         let ci = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: valid device; generated SPIR-V.
-        let raw = unsafe { dev.raw.create_shader_module(&ci, None) }.map_err(vkerr("vkCreateShaderModule(rect)"))?;
-        Ok(Self { dev: Arc::clone(dev), raw })
+        let raw = unsafe { dev.raw.create_shader_module(&ci, None) }
+            .map_err(vkerr("vkCreateShaderModule(rect)"))?;
+        Ok(Self {
+            dev: Arc::clone(dev),
+            raw,
+        })
     }
 }
 
@@ -218,11 +240,19 @@ impl Drop for Pipeline {
 /// off): compute gets the guest wave (32 when wave64 is emulated on 32 lanes), fragment gets
 /// the guest wave when the device allows it, other stages none.
 #[must_use]
-pub fn required_subgroup_size(info: &crate::device::DeviceInfo, stage: Stage, wave: u32) -> Option<u32> {
+pub fn required_subgroup_size(
+    info: &crate::device::DeviceInfo,
+    stage: Stage,
+    wave: u32,
+) -> Option<u32> {
     let in_range = wave >= info.min_subgroup_size && wave <= info.max_subgroup_size;
     match stage {
         Stage::Compute if info.compute_subgroup_size_control && in_range => {
-            Some(if wave == 64 && !info.supports_compute_wave64() { 32 } else { wave })
+            Some(if wave == 64 && !info.supports_compute_wave64() {
+                32
+            } else {
+                wave
+            })
         }
         Stage::Pixel if info.fragment_subgroup_size_control && in_range => Some(wave),
         _ => None,
@@ -245,11 +275,16 @@ pub fn create_compute(
 ) -> Result<(Pipeline, CreateTiming), Error> {
     let f = &module.facts;
     if f.stage != Stage::Compute {
-        return Err(Error::Unsupported(format!("compute pipeline from a {:?} module", f.stage)));
+        return Err(Error::Unsupported(format!(
+            "compute pipeline from a {:?} module",
+            f.stage
+        )));
     }
     let mut ss = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
-    let mut stage =
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module.raw).name(c"main");
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module.raw)
+        .name(c"main");
     if let Some(n) = required_subgroup_size(&dev.info, Stage::Compute, f.wave_size) {
         ss = ss.required_subgroup_size(n);
         stage = stage.push_next(&mut ss);
@@ -261,12 +296,18 @@ pub fn create_compute(
     if !optimize {
         flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
     }
-    let ci = vk::ComputePipelineCreateInfo::default().flags(flags).stage(stage).layout(layout.raw);
+    let ci = vk::ComputePipelineCreateInfo::default()
+        .flags(flags)
+        .stage(stage)
+        .layout(layout.raw);
     let t = std::time::Instant::now();
     // SAFETY: valid device, module, layout and cache; locals alive for the call.
     let r = unsafe { dev.raw.create_compute_pipelines(cache, &[ci], None) };
     let driver_ns = t.elapsed().as_nanos() as u64;
-    let raw = r.map_err(|(_, e)| vkerr("vkCreateComputePipelines")(e))?.pop().ok_or(Error::NoPipeline)?;
+    let raw = r
+        .map_err(|(_, e)| vkerr("vkCreateComputePipelines")(e))?
+        .pop()
+        .ok_or(Error::NoPipeline)?;
     Ok((
         Pipeline {
             dev: Arc::clone(dev),
@@ -283,7 +324,10 @@ pub fn create_compute(
 /// table restricted to non-block formats).
 #[must_use]
 pub fn guest_vertex_format(raw: u8) -> vk::Format {
-    VERTEX_FORMATS.iter().find(|(g, _)| *g == raw).map_or(vk::Format::UNDEFINED, |(_, f)| *f)
+    VERTEX_FORMATS
+        .iter()
+        .find(|(g, _)| *g == raw)
+        .map_or(vk::Format::UNDEFINED, |(_, f)| *f)
 }
 
 /// `InputFormat`: special cases, then `NarrowInputFormat` by the components the shader reads.
@@ -421,11 +465,16 @@ fn graphics_state<R>(
     f: impl FnOnce(&GState<'_>) -> Result<R, Error>,
 ) -> Result<R, Error> {
     let info = &dev.info;
-    let vertex = stages[0].ok_or(Error::Unsupported("graphics pipeline without a vertex stage".into()))?;
+    let vertex = stages[0].ok_or(Error::Unsupported(
+        "graphics pipeline without a vertex stage".into(),
+    ))?;
     for (i, s) in stages.iter().enumerate() {
         let id = s.map_or(0, |m| m.facts.module_id);
         if id != key.stage_ids[i] {
-            return Err(Error::Mismatch(format!("stage {i}: module {id:#x} != key {:#x}", key.stage_ids[i])));
+            return Err(Error::Mismatch(format!(
+                "stage {i}: module {id:#x} != key {:#x}",
+                key.stage_ids[i]
+            )));
         }
     }
     let mesh = vertex.facts.stage == Stage::Mesh;
@@ -433,7 +482,9 @@ fn graphics_state<R>(
         return Err(Error::Unsupported("mesh shader not enabled".into()));
     }
     if vertex.facts.mesh_task {
-        return Err(Error::Unsupported("mesh task stage (indirect mesh draws) needs the renderer's task SPIR-V".into()));
+        return Err(Error::Unsupported(
+            "mesh task stage (indirect mesh draws) needs the renderer's task SPIR-V".into(),
+        ));
     }
     let rect = if key.is_rect_list() {
         let sh = build_rect_list_shaders(rect_parameters, vertex.facts.param_export_mask);
@@ -468,8 +519,16 @@ fn graphics_state<R>(
         cis.push(ci);
     }
     if let Some((tc, te)) = &rect {
-        for (bit, m) in [(vk::ShaderStageFlags::TESSELLATION_CONTROL, tc), (vk::ShaderStageFlags::TESSELLATION_EVALUATION, te)] {
-            cis.push(vk::PipelineShaderStageCreateInfo::default().stage(bit).module(m.raw).name(c"main"));
+        for (bit, m) in [
+            (vk::ShaderStageFlags::TESSELLATION_CONTROL, tc),
+            (vk::ShaderStageFlags::TESSELLATION_EVALUATION, te),
+        ] {
+            cis.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(bit)
+                    .module(m.raw)
+                    .name(c"main"),
+            );
         }
     }
 
@@ -491,7 +550,14 @@ fn graphics_state<R>(
     let mut attrs = Vec::with_capacity(na);
     for a in 0..na {
         let at = &vi.attributes[a];
-        let used = u32::from(vertex.facts.vertex_fetch_components.get(a).copied().unwrap_or(0));
+        let used = u32::from(
+            vertex
+                .facts
+                .vertex_fetch_components
+                .get(a)
+                .copied()
+                .unwrap_or(0),
+        );
         let fmt = input_format(at.format, used);
         if fmt == vk::Format::UNDEFINED {
             return Err(Error::Unsupported(format!("vertex format {}", at.format)));
@@ -510,21 +576,24 @@ fn graphics_state<R>(
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::from_raw(s.topology))
         .primitive_restart_enable(s.primitive_restart_enable);
-    let mut clip_ctl = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(s.negative_one_to_one);
+    let mut clip_ctl = vk::PipelineViewportDepthClipControlCreateInfoEXT::default()
+        .negative_one_to_one(s.negative_one_to_one);
     let mut vp = vk::PipelineViewportStateCreateInfo::default();
     if info.depth_clip_control {
         vp = vp.push_next(&mut clip_ctl);
     } else if s.negative_one_to_one {
-        return Err(Error::Unsupported("negative_one_to_one without VK_EXT_depth_clip_control".into()));
+        return Err(Error::Unsupported(
+            "negative_one_to_one without VK_EXT_depth_clip_control".into(),
+        ));
     }
-    let mut clip_en = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(s.depth_clip_enable);
-    let mut prov = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default().provoking_vertex_mode(
-        if s.provoking_vtx_last {
+    let mut clip_en = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
+        .depth_clip_enable(s.depth_clip_enable);
+    let mut prov = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+        .provoking_vertex_mode(if s.provoking_vtx_last {
             vk::ProvokingVertexModeEXT::LAST_VERTEX
         } else {
             vk::ProvokingVertexModeEXT::FIRST_VERTEX
-        },
-    );
+        });
     if s.provoking_vtx_last && !info.provoking_vertex_last {
         return Err(Error::Unsupported("provoking vertex last".into()));
     }
@@ -546,7 +615,10 @@ fn graphics_state<R>(
     let mut atts = Vec::with_capacity(color_count);
     for i in 0..color_count {
         if s.color_mask[i] & !0xf != 0 {
-            return Err(Error::Unsupported(format!("colour mask {:#x}", s.color_mask[i])));
+            return Err(Error::Unsupported(format!(
+                "colour mask {:#x}",
+                s.color_mask[i]
+            )));
         }
         let src = blend_factor(s.color_srcblend[i])?;
         let dst = blend_factor(s.color_destblend[i])?;
@@ -559,21 +631,37 @@ fn graphics_state<R>(
                 .src_color_blend_factor(src)
                 .dst_color_blend_factor(dst)
                 .color_blend_op(op)
-                .src_alpha_blend_factor(if sep { blend_factor(s.alpha_srcblend[i])? } else { src })
-                .dst_alpha_blend_factor(if sep { blend_factor(s.alpha_destblend[i])? } else { dst })
-                .alpha_blend_op(if sep { blend_op(s.alpha_comb_fcn[i])? } else { op }),
+                .src_alpha_blend_factor(if sep {
+                    blend_factor(s.alpha_srcblend[i])?
+                } else {
+                    src
+                })
+                .dst_alpha_blend_factor(if sep {
+                    blend_factor(s.alpha_destblend[i])?
+                } else {
+                    dst
+                })
+                .alpha_blend_op(if sep {
+                    blend_op(s.alpha_comb_fcn[i])?
+                } else {
+                    op
+                }),
         );
     }
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
     let dss = vk::PipelineDepthStencilStateCreateInfo::default();
     let dyn_states = graphics_dynamic_states(info);
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-    let formats: Vec<vk::Format> = r.color_formats[..color_count].iter().map(|&f| vk::Format::from_raw(f)).collect();
+    let formats: Vec<vk::Format> = r.color_formats[..color_count]
+        .iter()
+        .map(|&f| vk::Format::from_raw(f))
+        .collect();
     let rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&formats)
         .depth_attachment_format(vk::Format::from_raw(r.depth_format))
         .stencil_attachment_format(vk::Format::from_raw(r.stencil_format));
-    let tess = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(s.patch_control_points);
+    let tess = vk::PipelineTessellationStateCreateInfo::default()
+        .patch_control_points(s.patch_control_points);
     let g = GState {
         cis: &cis,
         vis,
@@ -654,9 +742,15 @@ fn create_one(
     let t = std::time::Instant::now();
     // SAFETY: valid device and cache; every struct `ci` references is alive for the call
     // (locals of `graphics_state` or of the caller).
-    let res = unsafe { dev.raw.create_graphics_pipelines(cache, std::slice::from_ref(ci), None) };
+    let res = unsafe {
+        dev.raw
+            .create_graphics_pipelines(cache, std::slice::from_ref(ci), None)
+    };
     let driver_ns = t.elapsed().as_nanos() as u64;
-    let raw = res.map_err(|(_, e)| vkerr(what)(e))?.pop().ok_or(Error::NoPipeline)?;
+    let raw = res
+        .map_err(|(_, e)| vkerr(what)(e))?
+        .pop()
+        .ok_or(Error::NoPipeline)?;
     Ok((raw, driver_ns))
 }
 
@@ -681,15 +775,23 @@ impl Drop for GplLibraries {
 
 impl GplLibraries {
     /// Links the parts: fast (no link-time optimisation) or optimised.
-    pub fn link(&self, cache: vk::PipelineCache, optimize: bool) -> Result<(Pipeline, CreateTiming), Error> {
+    pub fn link(
+        &self,
+        cache: vk::PipelineCache,
+        optimize: bool,
+    ) -> Result<(Pipeline, CreateTiming), Error> {
         let mut li = vk::PipelineLibraryCreateInfoKHR::default().libraries(&self.parts);
         let flags = if optimize {
             vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT
         } else {
             vk::PipelineCreateFlags::empty()
         };
-        let ci = vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(self.layout.raw).push_next(&mut li);
-        let (raw, driver_ns) = create_one(&self.dev, cache, &ci, "vkCreateGraphicsPipelines(link)")?;
+        let ci = vk::GraphicsPipelineCreateInfo::default()
+            .flags(flags)
+            .layout(self.layout.raw)
+            .push_next(&mut li);
+        let (raw, driver_ns) =
+            create_one(&self.dev, cache, &ci, "vkCreateGraphicsPipelines(link)")?;
         Ok((
             Pipeline {
                 dev: Arc::clone(&self.dev),
@@ -715,19 +817,46 @@ pub fn create_graphics_libraries(
     cache: vk::PipelineCache,
 ) -> Result<GplLibraries, Error> {
     if !dev.info.graphics_pipeline_library {
-        return Err(Error::Unsupported("graphics pipeline library not enabled".into()));
+        return Err(Error::Unsupported(
+            "graphics pipeline library not enabled".into(),
+        ));
     }
     graphics_state(dev, layout, key, stages, rect_parameters, |g| {
         use vk::GraphicsPipelineLibraryFlagsEXT as L;
-        let mut libs = GplLibraries { dev: Arc::clone(dev), parts: Vec::new(), layout: Arc::clone(layout), parts_ns: 0 };
-        let pre: Vec<_> = g.cis.iter().copied().filter(|c| c.stage != vk::ShaderStageFlags::FRAGMENT).collect();
-        let frag: Vec<_> = g.cis.iter().copied().filter(|c| c.stage == vk::ShaderStageFlags::FRAGMENT).collect();
-        let flags = vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
+        let mut libs = GplLibraries {
+            dev: Arc::clone(dev),
+            parts: Vec::new(),
+            layout: Arc::clone(layout),
+            parts_ns: 0,
+        };
+        let pre: Vec<_> = g
+            .cis
+            .iter()
+            .copied()
+            .filter(|c| c.stage != vk::ShaderStageFlags::FRAGMENT)
+            .collect();
+        let frag: Vec<_> = g
+            .cis
+            .iter()
+            .copied()
+            .filter(|c| c.stage == vk::ShaderStageFlags::FRAGMENT)
+            .collect();
+        let flags = vk::PipelineCreateFlags::LIBRARY_KHR
+            | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
         let dss_default = g.dss.unwrap_or_default();
         let parts: &[L] = if g.mesh {
-            &[L::PRE_RASTERIZATION_SHADERS, L::FRAGMENT_SHADER, L::FRAGMENT_OUTPUT_INTERFACE]
+            &[
+                L::PRE_RASTERIZATION_SHADERS,
+                L::FRAGMENT_SHADER,
+                L::FRAGMENT_OUTPUT_INTERFACE,
+            ]
         } else {
-            &[L::VERTEX_INPUT_INTERFACE, L::PRE_RASTERIZATION_SHADERS, L::FRAGMENT_SHADER, L::FRAGMENT_OUTPUT_INTERFACE]
+            &[
+                L::VERTEX_INPUT_INTERFACE,
+                L::PRE_RASTERIZATION_SHADERS,
+                L::FRAGMENT_SHADER,
+                L::FRAGMENT_OUTPUT_INTERFACE,
+            ]
         };
         for &part in parts {
             let mut gl = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
@@ -740,14 +869,22 @@ pub fn create_graphics_libraries(
             if part == L::VERTEX_INPUT_INTERFACE {
                 ci = ci.vertex_input_state(&g.vis).input_assembly_state(&g.ia);
             } else if part == L::PRE_RASTERIZATION_SHADERS {
-                ci = ci.stages(&pre).viewport_state(&g.vp).rasterization_state(&g.rs).layout(g.layout);
+                ci = ci
+                    .stages(&pre)
+                    .viewport_state(&g.vp)
+                    .rasterization_state(&g.rs)
+                    .layout(g.layout);
                 if let Some(t) = &g.tess {
                     ci = ci.tessellation_state(t);
                 }
             } else if part == L::FRAGMENT_SHADER {
                 // With dynamic rendering the fragment shader part always needs depth/stencil
                 // state (the default struct when there is no depth attachment).
-                ci = ci.stages(&frag).multisample_state(&g.ms).layout(g.layout).depth_stencil_state(&dss_default);
+                ci = ci
+                    .stages(&frag)
+                    .multisample_state(&g.ms)
+                    .layout(g.layout)
+                    .depth_stencil_state(&dss_default);
             } else {
                 ci = ci.color_blend_state(&g.cb).multisample_state(&g.ms);
             }
@@ -788,18 +925,30 @@ pub fn parse_cache_header(b: &[u8]) -> Option<CacheHeader> {
     let u = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&b[16..32]);
-    Some(CacheHeader { header_size: u(0), version: u(4), vendor_id: u(8), device_id: u(12), uuid })
+    Some(CacheHeader {
+        header_size: u(0),
+        version: u(4),
+        vendor_id: u(8),
+        device_id: u(12),
+        uuid,
+    })
 }
 
 impl DriverCache {
     /// Creates the cache, seeded from `path` when it exists, is within `budget` bytes and its
     /// header matches this device (otherwise starts empty and records why).
-    pub fn open(dev: &Arc<PipelineDevice>, path: Option<&Path>, budget: u64) -> Result<Self, Error> {
+    pub fn open(
+        dev: &Arc<PipelineDevice>,
+        path: Option<&Path>,
+        budget: u64,
+    ) -> Result<Self, Error> {
         let mut data = Vec::new();
         let mut rejected = None;
         if let Some(p) = path {
             match std::fs::metadata(p) {
-                Ok(m) if m.len() > budget => rejected = Some(format!("file {} bytes > budget {budget}", m.len())),
+                Ok(m) if m.len() > budget => {
+                    rejected = Some(format!("file {} bytes > budget {budget}", m.len()))
+                }
                 Ok(_) => match std::fs::read(p) {
                     Ok(d) => match parse_cache_header(&d) {
                         Some(h)
@@ -819,8 +968,14 @@ impl DriverCache {
         }
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(&data);
         // SAFETY: valid device; data checked to belong to this device (the driver validates too).
-        let raw = unsafe { dev.raw.create_pipeline_cache(&ci, None) }.map_err(vkerr("vkCreatePipelineCache"))?;
-        Ok(Self { dev: Arc::clone(dev), raw, loaded_bytes: data.len(), rejected })
+        let raw = unsafe { dev.raw.create_pipeline_cache(&ci, None) }
+            .map_err(vkerr("vkCreatePipelineCache"))?;
+        Ok(Self {
+            dev: Arc::clone(dev),
+            raw,
+            loaded_bytes: data.len(),
+            rejected,
+        })
     }
 
     #[must_use]
@@ -831,14 +986,17 @@ impl DriverCache {
     /// Current blob size.
     pub fn size(&self) -> Result<usize, Error> {
         // SAFETY: valid cache.
-        Ok(unsafe { self.dev.raw.get_pipeline_cache_data(self.raw) }.map_err(vkerr("vkGetPipelineCacheData"))?.len())
+        Ok(unsafe { self.dev.raw.get_pipeline_cache_data(self.raw) }
+            .map_err(vkerr("vkGetPipelineCacheData"))?
+            .len())
     }
 
     /// Writes the blob to `path` (temp file + rename) if it fits `budget`; returns the bytes
     /// written, or 0 when over budget (the file is left as it was).
     pub fn save(&self, path: &Path, budget: u64) -> Result<u64, Error> {
         // SAFETY: valid cache.
-        let d = unsafe { self.dev.raw.get_pipeline_cache_data(self.raw) }.map_err(vkerr("vkGetPipelineCacheData"))?;
+        let d = unsafe { self.dev.raw.get_pipeline_cache_data(self.raw) }
+            .map_err(vkerr("vkGetPipelineCacheData"))?;
         if d.len() as u64 > budget {
             return Ok(0);
         }
@@ -858,70 +1016,70 @@ impl Drop for DriverCache {
 
 /// Guest buffer format number -> Vulkan format (non-block entries of the renderer's table).
 const VERTEX_FORMATS: &[(u8, vk::Format)] = &[
-    (1, vk::Format::R8_UNORM), // k8UNorm
-    (2, vk::Format::R8_SNORM), // k8SNorm
-    (3, vk::Format::R8_USCALED), // k8UScaled
-    (4, vk::Format::R8_SSCALED), // k8SScaled
-    (5, vk::Format::R8_UINT), // k8UInt
-    (6, vk::Format::R8_SINT), // k8SInt
-    (7, vk::Format::R16_UNORM), // k16UNorm
-    (8, vk::Format::R16_SNORM), // k16SNorm
-    (9, vk::Format::R16_USCALED), // k16UScaled
-    (10, vk::Format::R16_SSCALED), // k16SScaled
-    (11, vk::Format::R16_UINT), // k16UInt
-    (12, vk::Format::R16_SINT), // k16SInt
-    (13, vk::Format::R16_SFLOAT), // k16Float
-    (14, vk::Format::R8G8_UNORM), // k8_8UNorm
-    (15, vk::Format::R8G8_SNORM), // k8_8SNorm
-    (16, vk::Format::R8G8_USCALED), // k8_8UScaled
-    (17, vk::Format::R8G8_SSCALED), // k8_8SScaled
-    (18, vk::Format::R8G8_UINT), // k8_8UInt
-    (19, vk::Format::R8G8_SINT), // k8_8SInt
-    (20, vk::Format::R32_UINT), // k32UInt
-    (21, vk::Format::R32_SINT), // k32SInt
-    (22, vk::Format::R32_SFLOAT), // k32Float
-    (23, vk::Format::R16G16_UNORM), // k16_16UNorm
-    (24, vk::Format::R16G16_SNORM), // k16_16SNorm
-    (25, vk::Format::R16G16_USCALED), // k16_16UScaled
-    (26, vk::Format::R16G16_SSCALED), // k16_16SScaled
-    (27, vk::Format::R16G16_UINT), // k16_16UInt
-    (28, vk::Format::R16G16_SINT), // k16_16SInt
-    (29, vk::Format::R16G16_SFLOAT), // k16_16Float
-    (36, vk::Format::B10G11R11_UFLOAT_PACK32), // k11_11_10Float
-    (50, vk::Format::A2B10G10R10_UNORM_PACK32), // k10_10_10_2UNorm
-    (51, vk::Format::A2B10G10R10_SNORM_PACK32), // k10_10_10_2SNorm
+    (1, vk::Format::R8_UNORM),                    // k8UNorm
+    (2, vk::Format::R8_SNORM),                    // k8SNorm
+    (3, vk::Format::R8_USCALED),                  // k8UScaled
+    (4, vk::Format::R8_SSCALED),                  // k8SScaled
+    (5, vk::Format::R8_UINT),                     // k8UInt
+    (6, vk::Format::R8_SINT),                     // k8SInt
+    (7, vk::Format::R16_UNORM),                   // k16UNorm
+    (8, vk::Format::R16_SNORM),                   // k16SNorm
+    (9, vk::Format::R16_USCALED),                 // k16UScaled
+    (10, vk::Format::R16_SSCALED),                // k16SScaled
+    (11, vk::Format::R16_UINT),                   // k16UInt
+    (12, vk::Format::R16_SINT),                   // k16SInt
+    (13, vk::Format::R16_SFLOAT),                 // k16Float
+    (14, vk::Format::R8G8_UNORM),                 // k8_8UNorm
+    (15, vk::Format::R8G8_SNORM),                 // k8_8SNorm
+    (16, vk::Format::R8G8_USCALED),               // k8_8UScaled
+    (17, vk::Format::R8G8_SSCALED),               // k8_8SScaled
+    (18, vk::Format::R8G8_UINT),                  // k8_8UInt
+    (19, vk::Format::R8G8_SINT),                  // k8_8SInt
+    (20, vk::Format::R32_UINT),                   // k32UInt
+    (21, vk::Format::R32_SINT),                   // k32SInt
+    (22, vk::Format::R32_SFLOAT),                 // k32Float
+    (23, vk::Format::R16G16_UNORM),               // k16_16UNorm
+    (24, vk::Format::R16G16_SNORM),               // k16_16SNorm
+    (25, vk::Format::R16G16_USCALED),             // k16_16UScaled
+    (26, vk::Format::R16G16_SSCALED),             // k16_16SScaled
+    (27, vk::Format::R16G16_UINT),                // k16_16UInt
+    (28, vk::Format::R16G16_SINT),                // k16_16SInt
+    (29, vk::Format::R16G16_SFLOAT),              // k16_16Float
+    (36, vk::Format::B10G11R11_UFLOAT_PACK32),    // k11_11_10Float
+    (50, vk::Format::A2B10G10R10_UNORM_PACK32),   // k10_10_10_2UNorm
+    (51, vk::Format::A2B10G10R10_SNORM_PACK32),   // k10_10_10_2SNorm
     (52, vk::Format::A2B10G10R10_USCALED_PACK32), // k10_10_10_2UScaled
-    (54, vk::Format::A2B10G10R10_UINT_PACK32), // k10_10_10_2UInt
-    (56, vk::Format::R8G8B8A8_UNORM), // k8_8_8_8UNorm
-    (57, vk::Format::R8G8B8A8_SNORM), // k8_8_8_8SNorm
-    (58, vk::Format::R8G8B8A8_USCALED), // k8_8_8_8UScaled
-    (59, vk::Format::R8G8B8A8_SSCALED), // k8_8_8_8SScaled
-    (60, vk::Format::R8G8B8A8_UINT), // k8_8_8_8UInt
-    (61, vk::Format::R8G8B8A8_SINT), // k8_8_8_8SInt
-    (62, vk::Format::R32G32_UINT), // k32_32UInt
-    (63, vk::Format::R32G32_SINT), // k32_32SInt
-    (64, vk::Format::R32G32_SFLOAT), // k32_32Float
-    (65, vk::Format::R16G16B16A16_UNORM), // k16_16_16_16UNorm
-    (66, vk::Format::R16G16B16A16_SNORM), // k16_16_16_16SNorm
-    (67, vk::Format::R16G16B16A16_USCALED), // k16_16_16_16UScaled
-    (68, vk::Format::R16G16B16A16_SSCALED), // k16_16_16_16SScaled
-    (69, vk::Format::R16G16B16A16_UINT), // k16_16_16_16UInt
-    (70, vk::Format::R16G16B16A16_SINT), // k16_16_16_16SInt
-    (71, vk::Format::R16G16B16A16_SFLOAT), // k16_16_16_16Float
-    (72, vk::Format::R32G32B32_UINT), // k32_32_32UInt
-    (73, vk::Format::R32G32B32_SINT), // k32_32_32SInt
-    (74, vk::Format::R32G32B32_SFLOAT), // k32_32_32Float
-    (75, vk::Format::R32G32B32A32_UINT), // k32_32_32_32UInt
-    (76, vk::Format::R32G32B32A32_SINT), // k32_32_32_32SInt
-    (77, vk::Format::R32G32B32A32_SFLOAT), // k32_32_32_32Float
-    (128, vk::Format::R8_UNORM), // k8Srgb
-    (129, vk::Format::R8G8_UNORM), // k8_8Srgb
-    (130, vk::Format::R8G8B8A8_SRGB), // k8_8_8_8Srgb
-    (132, vk::Format::E5B9G9R9_UFLOAT_PACK32), // k9_9_9_5Float
-    (133, vk::Format::B5G6R5_UNORM_PACK16), // k5_6_5UNorm
-    (134, vk::Format::A1R5G5B5_UNORM_PACK16), // k5_5_5_1UNorm
-    (135, vk::Format::R5G5B5A1_UNORM_PACK16), // k1_5_5_5UNorm
-    (136, vk::Format::R4G4B4A4_UNORM_PACK16), // k4_4_4_4UNorm
+    (54, vk::Format::A2B10G10R10_UINT_PACK32),    // k10_10_10_2UInt
+    (56, vk::Format::R8G8B8A8_UNORM),             // k8_8_8_8UNorm
+    (57, vk::Format::R8G8B8A8_SNORM),             // k8_8_8_8SNorm
+    (58, vk::Format::R8G8B8A8_USCALED),           // k8_8_8_8UScaled
+    (59, vk::Format::R8G8B8A8_SSCALED),           // k8_8_8_8SScaled
+    (60, vk::Format::R8G8B8A8_UINT),              // k8_8_8_8UInt
+    (61, vk::Format::R8G8B8A8_SINT),              // k8_8_8_8SInt
+    (62, vk::Format::R32G32_UINT),                // k32_32UInt
+    (63, vk::Format::R32G32_SINT),                // k32_32SInt
+    (64, vk::Format::R32G32_SFLOAT),              // k32_32Float
+    (65, vk::Format::R16G16B16A16_UNORM),         // k16_16_16_16UNorm
+    (66, vk::Format::R16G16B16A16_SNORM),         // k16_16_16_16SNorm
+    (67, vk::Format::R16G16B16A16_USCALED),       // k16_16_16_16UScaled
+    (68, vk::Format::R16G16B16A16_SSCALED),       // k16_16_16_16SScaled
+    (69, vk::Format::R16G16B16A16_UINT),          // k16_16_16_16UInt
+    (70, vk::Format::R16G16B16A16_SINT),          // k16_16_16_16SInt
+    (71, vk::Format::R16G16B16A16_SFLOAT),        // k16_16_16_16Float
+    (72, vk::Format::R32G32B32_UINT),             // k32_32_32UInt
+    (73, vk::Format::R32G32B32_SINT),             // k32_32_32SInt
+    (74, vk::Format::R32G32B32_SFLOAT),           // k32_32_32Float
+    (75, vk::Format::R32G32B32A32_UINT),          // k32_32_32_32UInt
+    (76, vk::Format::R32G32B32A32_SINT),          // k32_32_32_32SInt
+    (77, vk::Format::R32G32B32A32_SFLOAT),        // k32_32_32_32Float
+    (128, vk::Format::R8_UNORM),                  // k8Srgb
+    (129, vk::Format::R8G8_UNORM),                // k8_8Srgb
+    (130, vk::Format::R8G8B8A8_SRGB),             // k8_8_8_8Srgb
+    (132, vk::Format::E5B9G9R9_UFLOAT_PACK32),    // k9_9_9_5Float
+    (133, vk::Format::B5G6R5_UNORM_PACK16),       // k5_6_5UNorm
+    (134, vk::Format::A1R5G5B5_UNORM_PACK16),     // k5_5_5_1UNorm
+    (135, vk::Format::R5G5B5A1_UNORM_PACK16),     // k1_5_5_5UNorm
+    (136, vk::Format::R4G4B4A4_UNORM_PACK16),     // k4_4_4_4UNorm
 ];
 
 #[cfg(test)]
@@ -933,7 +1091,10 @@ mod tests {
         assert_eq!(input_format(121, 0), vk::Format::R16G16_SFLOAT);
         assert_eq!(input_format(113, 2), vk::Format::R32G32_SFLOAT);
         assert_eq!(input_format(200, 0), vk::Format::UNDEFINED);
-        assert_eq!(blend_factor(0x14).unwrap(), vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA);
+        assert_eq!(
+            blend_factor(0x14).unwrap(),
+            vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA
+        );
         assert!(blend_factor(0x0b).is_err());
         assert!(blend_op(5).is_err());
         assert!(sample_count(3).is_err());

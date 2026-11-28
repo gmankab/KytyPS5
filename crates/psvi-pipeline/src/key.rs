@@ -437,7 +437,10 @@ pub enum KeyBuildError {
 impl GraphicsKeyInputs {
     /// Builds the key exactly as `GetGraphicsPipeline` fills it.
     pub fn build(&self) -> Result<GraphicsPipelineKey, KeyBuildError> {
-        let mut key = GraphicsPipelineKey { stage_ids: self.stage_ids, ..Default::default() };
+        let mut key = GraphicsPipelineKey {
+            stage_ids: self.stage_ids,
+            ..Default::default()
+        };
         let s = &mut key.static_params;
         let r = &mut key.rendering;
         let mut samples = 0u32;
@@ -473,7 +476,11 @@ impl GraphicsKeyInputs {
         if let Some(d) = &self.depth {
             if d.view_format != vkconst::FORMAT_UNDEFINED {
                 r.depth_format = if d.has_depth_aspect { d.view_format } else { 0 };
-                r.stencil_format = if d.has_stencil_aspect { d.view_format } else { 0 };
+                r.stencil_format = if d.has_stencil_aspect {
+                    d.view_format
+                } else {
+                    0
+                };
                 if samples == 0 {
                     samples = d.samples;
                 } else if samples != d.samples {
@@ -506,20 +513,27 @@ impl GraphicsKeyInputs {
             let nb = self.vertex_buffers.len();
             let nr = self.vertex_resources.len();
             if nb > VERTEX_RES_MAX || nr > VERTEX_RES_MAX {
-                return Err(KeyBuildError::VertexInput("more than 32 buffers or resources"));
+                return Err(KeyBuildError::VertexInput(
+                    "more than 32 buffers or resources",
+                ));
             }
             let v = &mut key.vertex_input;
             v.binding_count = nb as u8;
             v.attribute_count = nr as u8;
             for (i, b) in self.vertex_buffers.iter().enumerate() {
-                v.bindings[i] = VertexBinding { stride: b.stride, instance: b.instance };
+                v.bindings[i] = VertexBinding {
+                    stride: b.stride,
+                    instance: b.instance,
+                };
             }
             for (i, a) in self.vertex_resources.iter().enumerate() {
                 let bi = a.buffer_index as usize;
                 let buf = self
                     .vertex_buffers
                     .get(bi)
-                    .ok_or(KeyBuildError::VertexInput("resource names a missing buffer"))?;
+                    .ok_or(KeyBuildError::VertexInput(
+                        "resource names a missing buffer",
+                    ))?;
                 v.attributes[i] = VertexAttribute {
                     // The renderer truncates the 48-bit difference to u32.
                     offset: a.address.wrapping_sub(buf.address) as u32,
@@ -537,12 +551,22 @@ mod tests {
     use super::*;
 
     fn sample_key() -> GraphicsPipelineKey {
-        let mut k = GraphicsPipelineKey { stage_ids: [0x1111, 0, 0, 0x4444], ..Default::default() };
+        let mut k = GraphicsPipelineKey {
+            stage_ids: [0x1111, 0, 0, 0x4444],
+            ..Default::default()
+        };
         k.rendering.color_formats[0] = 97; // R16G16B16A16_SFLOAT
         k.rendering.color_count = 1;
         k.rendering.depth_format = 130;
-        k.vertex_input.bindings[0] = VertexBinding { stride: 16, instance: true };
-        k.vertex_input.attributes[0] = VertexAttribute { offset: 8, binding: 0, format: 77 };
+        k.vertex_input.bindings[0] = VertexBinding {
+            stride: 16,
+            instance: true,
+        };
+        k.vertex_input.attributes[0] = VertexAttribute {
+            offset: 8,
+            binding: 0,
+            format: 77,
+        };
         k.vertex_input.binding_count = 1;
         k.vertex_input.attribute_count = 1;
         k.static_params.topology = 3;
@@ -582,10 +606,19 @@ mod tests {
         let k = sample_key();
         let b = k.to_bytes();
         assert_eq!(GraphicsPipelineKey::from_bytes(&b).unwrap(), k);
-        assert_eq!(GraphicsPipelineKey::from_bytes(&b[..10]), Err(KeyError::Size(10)));
+        assert_eq!(
+            GraphicsPipelineKey::from_bytes(&b[..10]),
+            Err(KeyError::Size(10))
+        );
         let mut bad = b;
         bad[540] = 2;
-        assert_eq!(GraphicsPipelineKey::from_bytes(&bad), Err(KeyError::Bool { offset: 540, value: 2 }));
+        assert_eq!(
+            GraphicsPipelineKey::from_bytes(&bad),
+            Err(KeyError::Bool {
+                offset: 540,
+                value: 2
+            })
+        );
         let js = serde_json::to_string(&k).unwrap();
         let back: GraphicsPipelineKey = serde_json::from_str(&js).unwrap();
         assert_eq!(back, k);
@@ -648,14 +681,25 @@ mod tests {
             topology: vkconst::TOPOLOGY_PATCH_LIST,
             ps_active: true,
             ps_sample_shading: true,
-            vertex_buffers: vec![VertexBufferInput { address: 0x1000, stride: 24, instance: false }],
-            vertex_resources: vec![VertexResourceInput { address: 0x100c, buffer_index: 0, format: 3 }],
+            vertex_buffers: vec![VertexBufferInput {
+                address: 0x1000,
+                stride: 24,
+                instance: false,
+            }],
+            vertex_resources: vec![VertexResourceInput {
+                address: 0x100c,
+                buffer_index: 0,
+                format: 3,
+            }],
             ..Default::default()
         };
         let k = inputs.build().unwrap();
         assert_eq!(k.rendering.color_count, 3);
         assert_eq!(k.rendering.color_formats[2], 44);
-        assert_eq!(k.static_params.alpha_srcblend[2], 0, "non-separate alpha stays zero");
+        assert_eq!(
+            k.static_params.alpha_srcblend[2], 0,
+            "non-separate alpha stays zero"
+        );
         assert_eq!(k.static_params.patch_control_points, 3, "rect list");
         assert!(k.is_rect_list());
         assert!(!k.static_params.sample_shading_enable, "1 sample");

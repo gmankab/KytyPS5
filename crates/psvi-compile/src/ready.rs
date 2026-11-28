@@ -19,7 +19,11 @@ impl<T> Default for ReadyCell<T> {
 impl<T> ReadyCell<T> {
     #[must_use]
     pub fn new() -> Self {
-        Self { ready: AtomicBool::new(false), value: Mutex::new(None), cv: Condvar::new() }
+        Self {
+            ready: AtomicBool::new(false),
+            value: Mutex::new(None),
+            cv: Condvar::new(),
+        }
     }
 
     /// Whether the value is set (never goes back to false).

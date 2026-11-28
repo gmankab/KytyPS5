@@ -15,9 +15,9 @@
 
 mod sync;
 
-pub mod ready;
 #[cfg(not(loom))]
 pub mod facts;
+pub mod ready;
 #[cfg(not(loom))]
 pub mod service;
 #[cfg(not(loom))]

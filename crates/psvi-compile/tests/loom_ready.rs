@@ -50,7 +50,11 @@ fn duplicate_jobs_compile_once() {
         let cell = Arc::new(ReadyCell::<usize>::new());
         let mut ts = Vec::new();
         for _ in 0..2 {
-            let (claimed, compiles, cell) = (Arc::clone(&claimed), Arc::clone(&compiles), Arc::clone(&cell));
+            let (claimed, compiles, cell) = (
+                Arc::clone(&claimed),
+                Arc::clone(&compiles),
+                Arc::clone(&cell),
+            );
             ts.push(loom::thread::spawn(move || {
                 if !claimed.swap(true, Ordering::AcqRel) {
                     let n = compiles.fetch_add(1, Ordering::Relaxed) + 1;

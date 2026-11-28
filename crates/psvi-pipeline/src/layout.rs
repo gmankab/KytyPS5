@@ -173,9 +173,14 @@ pub fn kind_name(kind: u32) -> String {
             format!("sampled_{class}_{}", dim_name(k % 7, true))
         }
         KIND_FIRST_COMPARISON_IMAGE..KIND_FIRST_STORAGE_IMAGE => {
-            format!("compare_{}", dim_name(kind - KIND_FIRST_COMPARISON_IMAGE, true))
+            format!(
+                "compare_{}",
+                dim_name(kind - KIND_FIRST_COMPARISON_IMAGE, true)
+            )
         }
-        KIND_FIRST_STORAGE_IMAGE..41 => format!("storage_float_{}", kind - KIND_FIRST_STORAGE_IMAGE),
+        KIND_FIRST_STORAGE_IMAGE..41 => {
+            format!("storage_float_{}", kind - KIND_FIRST_STORAGE_IMAGE)
+        }
         41..KIND_SAMPLERS => format!("storage_uint_or_atomic_{}", kind - 41),
         KIND_SAMPLERS => "samplers".into(),
         KIND_GDS => "gds".into(),
@@ -311,9 +316,18 @@ pub enum LayoutError {
     #[error("binding {binding} is declared by two stages")]
     DuplicateBinding { binding: u32 },
     #[error("stage bit {stage:#x} exceeds per-stage {what}: {have} > {limit}")]
-    StageLimit { stage: u32, what: &'static str, have: u64, limit: u32 },
+    StageLimit {
+        stage: u32,
+        what: &'static str,
+        have: u64,
+        limit: u32,
+    },
     #[error("set exceeds {what}: {have} > {limit}")]
-    SetLimit { what: &'static str, have: u64, limit: u32 },
+    SetLimit {
+        what: &'static str,
+        have: u64,
+        limit: u32,
+    },
     #[error("no stages")]
     NoStages,
 }
@@ -522,7 +536,11 @@ fn check_limits(bindings: &[LayoutBinding], l: &LayoutLimits) -> Result<u64, Lay
         });
     }
     if samplers > u64::from(l.max_set_samplers) {
-        return Err(LayoutError::SetLimit { what: "samplers", have: samplers, limit: l.max_set_samplers });
+        return Err(LayoutError::SetLimit {
+            what: "samplers",
+            have: samplers,
+            limit: l.max_set_samplers,
+        });
     }
     Ok(total)
 }
@@ -540,7 +558,11 @@ impl PushWindow {
     pub fn graphics(mesh: bool, object_id: bool, user_clip_planes: u32) -> Self {
         let mut w = Self {
             begin: if mesh { PUSH_MESH_DRAW_DWORDS } else { 0 },
-            end: if object_id { PUSH_OBJECT_ID_DWORD } else { PUSH_DWORDS },
+            end: if object_id {
+                PUSH_OBJECT_ID_DWORD
+            } else {
+                PUSH_DWORDS
+            },
         };
         if user_clip_planes != 0 {
             w.begin = PUSH_MESH_DRAW_DWORDS + 4 * (32 - user_clip_planes.leading_zeros());
@@ -551,7 +573,10 @@ impl PushWindow {
     /// The whole block (compute).
     #[must_use]
     pub fn full() -> Self {
-        Self { begin: 0, end: PUSH_DWORDS }
+        Self {
+            begin: 0,
+            end: PUSH_DWORDS,
+        }
     }
 
     /// `Window::StartFor(size, stage)`.
@@ -560,7 +585,11 @@ impl PushWindow {
         if size == 0 || size > self.end.saturating_sub(self.begin) {
             return PUSH_NO_START;
         }
-        if stage == Stage::Pixel { self.end - size } else { self.begin }
+        if stage == Stage::Pixel {
+            self.end - size
+        } else {
+            self.begin
+        }
     }
 
     /// `Bindings::AdvancePushData`: after a stage took `[start, start + shader_data_dwords)`.
@@ -619,7 +648,10 @@ mod tests {
         assert_eq!(native_binding(Stage::Compute, 53), 53);
         assert_eq!(native_binding(Stage::Pixel, 0), 58);
         assert_eq!(native_binding(Stage::TessellationControl, 1), 117);
-        assert_eq!(native_binding(Stage::TessellationEvaluation, 57), 3 * 58 + 57);
+        assert_eq!(
+            native_binding(Stage::TessellationEvaluation, 57),
+            3 * 58 + 57
+        );
         for v in 1..=7 {
             assert_eq!(Stage::from_raw(v).unwrap().raw(), v);
         }
@@ -629,7 +661,11 @@ mod tests {
     #[test]
     fn graphics_layout() {
         let vs = facts(Stage::Vertex, &[(0, 4), (53, 1), (56, 1)], 0);
-        let ps = facts(Stage::Pixel, &[(0, 2), (3, 5), (51, 3)], info_bits::USES_IMAGE_HEAP);
+        let ps = facts(
+            Stage::Pixel,
+            &[(0, 2), (3, 5), (51, 3)],
+            info_bits::USES_IMAGE_HEAP,
+        );
         let d = PipelineLayoutDesc::build(&[&vs, &ps], &LayoutLimits::unlimited(32)).unwrap();
         assert_eq!(d.bindings.len(), 6);
         assert_eq!(d.bindings[3].binding, 58);
@@ -661,7 +697,10 @@ mod tests {
         let mut l = LayoutLimits::unlimited(32);
         l.max_per_stage_storage_buffers = 3;
         let cs = facts(Stage::Compute, &[(0, 4)], 0);
-        assert!(matches!(PipelineLayoutDesc::build(&[&cs], &l), Err(LayoutError::StageLimit { .. })));
+        assert!(matches!(
+            PipelineLayoutDesc::build(&[&cs], &l),
+            Err(LayoutError::StageLimit { .. })
+        ));
         let mut bad = facts(Stage::Compute, &[], 0);
         bad.descriptor_mask = 1 << 60;
         assert_eq!(
