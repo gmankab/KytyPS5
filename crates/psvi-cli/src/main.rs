@@ -1,5 +1,7 @@
 //! `psvi`: tools over KytyPS5 frame captures.
 
+#![forbid(unsafe_code)]
+
 mod drive;
 mod dump;
 mod stats;

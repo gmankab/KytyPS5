@@ -163,7 +163,9 @@ pub struct GuestMemory<'a> {
 
 impl fmt::Debug for GuestMemory<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GuestMemory").field("upto", &self.upto).finish()
+        f.debug_struct("GuestMemory")
+            .field("upto", &self.upto)
+            .finish()
     }
 }
 
@@ -281,7 +283,8 @@ impl<'a> GuestMemory<'a> {
             }
             return Ok(());
         }
-        self.cap.read_snapshot(page + lo as u64, &mut dst[lo - base..hi - base])
+        self.cap
+            .read_snapshot(page + lo as u64, &mut dst[lo - base..hi - base])
     }
 }
 

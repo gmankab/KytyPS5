@@ -65,16 +65,25 @@ pub(crate) fn scan_snapshot(snapshot: &[u8]) -> Result<Vec<ChunkEntry>, Error> {
     let mut at = 0usize;
     while at < snapshot.len() {
         if at + CHUNK_HEADER_SIZE > snapshot.len() {
-            return Err(Error::Format(format!("snapshot.bin: truncated chunk header at {at}")));
+            return Err(Error::Format(format!(
+                "snapshot.bin: truncated chunk header at {at}"
+            )));
         }
         let addr = u64_at(snapshot, at);
         let raw = u32_at(snapshot, at + 8);
         let packed = u32_at(snapshot, at + 12);
         let data_offset = at + CHUNK_HEADER_SIZE;
         if data_offset + packed as usize > snapshot.len() {
-            return Err(Error::Format(format!("snapshot.bin: truncated chunk data at {at}")));
+            return Err(Error::Format(format!(
+                "snapshot.bin: truncated chunk data at {at}"
+            )));
         }
-        chunks.push(ChunkEntry { addr, raw, packed, data_offset: data_offset as u64 });
+        chunks.push(ChunkEntry {
+            addr,
+            raw,
+            packed,
+            data_offset: data_offset as u64,
+        });
         at = data_offset + packed as usize;
     }
     chunks.sort_by_key(|c| c.addr);
@@ -99,9 +108,14 @@ pub(crate) fn scan_calls(calls: &[u8]) -> Result<Vec<CallEntry>, Error> {
             .record_size()
             .ok_or_else(|| Error::Format(format!("calls.bin: record size overflow at {at}")))?;
         if at as u64 + size > calls.len() as u64 {
-            return Err(Error::Format(format!("calls.bin: truncated record at {at}")));
+            return Err(Error::Format(format!(
+                "calls.bin: truncated record at {at}"
+            )));
         }
-        out.push(CallEntry { offset: at as u64, kind: header.kind.raw() });
+        out.push(CallEntry {
+            offset: at as u64,
+            kind: header.kind.raw(),
+        });
         at += size as usize;
     }
     if out.len() > u32::MAX as usize {
@@ -112,40 +126,65 @@ pub(crate) fn scan_calls(calls: &[u8]) -> Result<Vec<CallEntry>, Error> {
 
 /// The packed blob of the record at `offset`, with its raw size.
 pub(crate) fn record_blob(calls: &[u8], offset: u64) -> Result<(&[u8], u64), Error> {
-    let at = offset as usize;
-    let header = CallHeader::parse(&calls[at..])?;
+    let bad = || Error::Format(format!("call record at {offset:#x}: blob out of bounds"));
+    let at = usize::try_from(offset).map_err(|_| bad())?;
+    let header = CallHeader::parse(calls.get(at..).ok_or_else(bad)?)?;
     if header.blob_raw == 0 {
         return Ok((&[], 0));
     }
-    let start = at
-        + CALL_HEADER_SIZE
-        + header.arg_count as usize * 8
-        + header.wait_count as usize * format::WAIT_SIZE;
-    Ok((&calls[start..start + header.blob_packed as usize], header.blob_raw))
+    let start = (header.arg_count as usize)
+        .checked_mul(8)
+        .and_then(|a| a.checked_add((header.wait_count as usize).checked_mul(format::WAIT_SIZE)?))
+        .and_then(|a| a.checked_add(at + CALL_HEADER_SIZE))
+        .ok_or_else(bad)?;
+    let end = usize::try_from(header.blob_packed)
+        .ok()
+        .and_then(|n| start.checked_add(n))
+        .ok_or_else(bad)?;
+    Ok((calls.get(start..end).ok_or_else(bad)?, header.blob_raw))
 }
 
-pub(crate) fn decompress(packed: &[u8], raw: usize) -> Result<Vec<u8>, Error> {
-    thread_local! {
-        static DCTX: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-            const { std::cell::RefCell::new(None) };
+/// Largest decompressed size accepted from a file header (an allocation bound: capture files
+/// are untrusted input).
+pub const MAX_BLOB_RAW: usize = 2 << 30;
+/// Largest size accepted when the zstd frame does not declare its content size.
+pub const MAX_UNDECLARED_RAW: usize = 256 << 20;
+
+/// Checks a header-supplied decompressed size against the frame before allocating for it.
+pub(crate) fn check_raw_size(packed: &[u8], raw: usize) -> Result<(), Error> {
+    if raw > MAX_BLOB_RAW {
+        return Err(Error::Zstd(format!(
+            "blob claims {raw} bytes, above the {MAX_BLOB_RAW}-byte bound"
+        )));
     }
-    DCTX.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
-                zstd::bulk::Decompressor::new().map_err(|e| Error::Zstd(e.to_string()))?,
-            );
-        }
-        let out = slot
-            .as_mut()
-            .unwrap()
-            .decompress(packed, raw)
-            .map_err(|e| Error::Zstd(e.to_string()))?;
-        if out.len() != raw {
-            return Err(Error::Zstd(format!("decompressed {} bytes, expected {raw}", out.len())));
-        }
-        Ok(out)
-    })
+    match zstd::zstd_safe::get_frame_content_size(packed) {
+        Ok(Some(n)) if n as usize == raw => Ok(()),
+        // Several frames, or a frame without a declared size: bounded more tightly.
+        Ok(_) if raw <= MAX_UNDECLARED_RAW => Ok(()),
+        Ok(Some(n)) => Err(Error::Zstd(format!(
+            "blob claims {raw} bytes, its frame declares {n}"
+        ))),
+        Ok(None) => Err(Error::Zstd(format!(
+            "blob claims {raw} bytes without a declared frame size"
+        ))),
+        Err(_) => Err(Error::Zstd("corrupt zstd frame header".into())),
+    }
+}
+
+/// Decompresses one blob of `raw` bytes. A context per call (no thread-local cache: no state
+/// outside explicit values); the context costs microseconds against chunk-sized work.
+pub(crate) fn decompress(packed: &[u8], raw: usize) -> Result<Vec<u8>, Error> {
+    check_raw_size(packed, raw)?;
+    let out = zstd::bulk::Decompressor::new()
+        .and_then(|mut d| d.decompress(packed, raw))
+        .map_err(|e| Error::Zstd(e.to_string()))?;
+    if out.len() != raw {
+        return Err(Error::Zstd(format!(
+            "decompressed {} bytes, expected {raw}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Builds the delta page index: decompresses every memory record (in parallel) and splits its
@@ -236,7 +275,9 @@ pub(crate) fn build_deltas(
 pub(crate) fn fingerprint(dir: &Path) -> Result<u64, Error> {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     h.update(&INDEX_VERSION.to_le_bytes());
-    let canonical = dir.canonicalize().map_err(|e| Error::Io(dir.to_path_buf(), e))?;
+    let canonical = dir
+        .canonicalize()
+        .map_err(|e| Error::Io(dir.to_path_buf(), e))?;
     h.update(canonical.to_string_lossy().as_bytes());
     for name in ["ranges.bin", "snapshot.bin", "calls.bin"] {
         let path = dir.join(name);
@@ -345,9 +386,10 @@ impl Index {
         let ndeltas = r.u64()? as usize;
         let delta_bytes = r.u64()?;
         let aliased_delta_pages = r.u64()?;
-        let need = nchunks.checked_mul(24)?.checked_add(ncalls.checked_mul(12)?)?.checked_add(
-            ndeltas.checked_mul(20)?,
-        )?;
+        let need = nchunks
+            .checked_mul(24)?
+            .checked_add(ncalls.checked_mul(12)?)?
+            .checked_add(ndeltas.checked_mul(20)?)?;
         if body.len() - r.at != need {
             return None;
         }
@@ -367,7 +409,10 @@ impl Index {
             });
         }
         for _ in 0..ncalls {
-            idx.calls.push(CallEntry { offset: r.u64()?, kind: r.u32()? });
+            idx.calls.push(CallEntry {
+                offset: r.u64()?,
+                kind: r.u32()?,
+            });
         }
         for _ in 0..ndeltas {
             idx.deltas.push(DeltaPage {
@@ -394,4 +439,22 @@ pub(crate) fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all().ok();
     }
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod size_bound_tests {
+    use super::*;
+
+    #[test]
+    fn header_sizes_are_bounded_before_allocation() {
+        let raw = vec![7u8; 10_000];
+        let packed = zstd::bulk::compress(&raw, 1).unwrap();
+        assert_eq!(decompress(&packed, raw.len()).unwrap(), raw);
+        // A lying header: refused without allocating.
+        assert!(decompress(&packed, usize::MAX / 2).is_err());
+        assert!(decompress(&packed, 300 << 20).is_err());
+        assert!(decompress(&packed, raw.len() + 1).is_err());
+        assert!(decompress(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 10).is_err());
+        assert!(record_blob(&[0u8; 8], 1 << 40).is_err());
+    }
 }

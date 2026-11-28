@@ -169,7 +169,8 @@ pub fn parse_ranges(b: &[u8]) -> Result<(Vec<RangeInfo>, Vec<PhysicalBlock>), Er
 
 /// Serialises `ranges.bin` (used by the synthetic capture writer).
 pub fn write_ranges(ranges: &[RangeInfo], physical: &[PhysicalBlock]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + ranges.len() * RANGE_SIZE + physical.len() * PHYSICAL_SIZE);
+    let mut out =
+        Vec::with_capacity(8 + ranges.len() * RANGE_SIZE + physical.len() * PHYSICAL_SIZE);
     out.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
     for r in ranges {
         out.extend_from_slice(&r.start.to_le_bytes());
@@ -220,10 +221,17 @@ impl Header {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|e| Error::Format(format!("header.json: {e}")))?;
         let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
-        let req = |k: &str| num(k).ok_or_else(|| Error::Format(format!("header.json: missing {k}")));
-        let magic = v.get("magic").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+        let req =
+            |k: &str| num(k).ok_or_else(|| Error::Format(format!("header.json: missing {k}")));
+        let magic = v
+            .get("magic")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string();
         if magic != "kyty-frame-capture" {
-            return Err(Error::Format(format!("header.json: unexpected magic {magic:?}")));
+            return Err(Error::Format(format!(
+                "header.json: unexpected magic {magic:?}"
+            )));
         }
         Ok(Self {
             magic,
@@ -404,7 +412,9 @@ impl CallHeader {
         }
         let magic = u32_at(b, 0);
         if magic != CALL_MAGIC {
-            return Err(Error::Format(format!("calls.bin: bad record magic {magic:#x}")));
+            return Err(Error::Format(format!(
+                "calls.bin: bad record magic {magic:#x}"
+            )));
         }
         Ok(Self {
             kind: CallKind::from_raw(u32_at(b, 4)),
@@ -419,7 +429,11 @@ impl CallHeader {
 
     /// Bytes of the whole record (header, args, waits, packed blob).
     pub fn record_size(&self) -> Option<u64> {
-        let blob = if self.blob_raw != 0 { self.blob_packed } else { 0 };
+        let blob = if self.blob_raw != 0 {
+            self.blob_packed
+        } else {
+            0
+        };
         (CALL_HEADER_SIZE as u64)
             .checked_add(u64::from(self.arg_count).checked_mul(8)?)?
             .checked_add(u64::from(self.wait_count).checked_mul(WAIT_SIZE as u64)?)?
@@ -456,14 +470,18 @@ pub fn iter_pages(blob: &[u8]) -> impl Iterator<Item = Result<PageRef<'_>, Error
         }
         if at + PAGE_HEADER_SIZE > blob.len() {
             failed = true;
-            return Some(Err(Error::Format("memory record: truncated page header".into())));
+            return Some(Err(Error::Format(
+                "memory record: truncated page header".into(),
+            )));
         }
         let address = u64_at(blob, at);
         let bytes = u32_at(blob, at + 8) as usize;
         at += PAGE_HEADER_SIZE;
         if at + bytes > blob.len() {
             failed = true;
-            return Some(Err(Error::Format("memory record: truncated page data".into())));
+            return Some(Err(Error::Format(
+                "memory record: truncated page data".into(),
+            )));
         }
         let data = &blob[at..at + bytes];
         at += bytes;

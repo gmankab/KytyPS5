@@ -8,16 +8,22 @@
 //! decompressed as a whole.
 //!
 //! The format is KytyPS5's (GPL-2.0); see NOTICE.
+//!
+//! `unsafe` is used only to memory-map the capture files (`map_file`).
 
-pub mod format;
+#![deny(unsafe_code)]
+
 mod calls;
+pub mod format;
 mod index;
 mod lru;
 mod memory;
 pub mod synth;
 
 pub use calls::{Args, Call, CallRecord, ShaderMapping};
-pub use format::{CallKind, Header, PhysicalBlock, RangeInfo, RangeType, VideoOutKind, Wait, WaitKind};
+pub use format::{
+    CallKind, Header, PhysicalBlock, RangeInfo, RangeType, VideoOutKind, Wait, WaitKind,
+};
 pub use memory::{AliasIndex, GuestMemory, MemError, PHYS_TAG};
 
 use index::Index;
@@ -80,7 +86,9 @@ impl Default for OpenOptions {
             rebuild_index: false,
             chunk_cache_bytes: 512 << 20,
             blob_cache_bytes: 768 << 20,
-            threads: std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
+            threads: std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(8),
         }
     }
 }
@@ -150,6 +158,7 @@ pub struct Capture {
     report: OpenReport,
 }
 
+#[allow(unsafe_code)]
 fn map_file(path: &Path) -> Result<Mmap, Error> {
     let file = File::open(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
     // SAFETY: the capture files are treated as immutable inputs; nothing in this process writes
@@ -181,14 +190,19 @@ impl Capture {
 
         let index_started = Instant::now();
         let fingerprint = index::fingerprint(&dir)?;
-        let index_path = options.cache_dir.as_ref().map(|d| index::cache_path(d, fingerprint));
+        let index_path = options
+            .cache_dir
+            .as_ref()
+            .map(|d| index::cache_path(d, fingerprint));
         let cached = match (&index_path, options.rebuild_index) {
             (Some(p), false) => std::fs::read(p)
                 .ok()
                 .and_then(|b| Index::deserialize(&b, fingerprint))
                 .filter(|i| {
                     // Cheap consistency checks against the mapped files.
-                    i.calls.last().is_none_or(|c| (c.offset as usize) < calls_map.len())
+                    i.calls
+                        .last()
+                        .is_none_or(|c| (c.offset as usize) < calls_map.len())
                         && i.chunks.last().is_none_or(|c| {
                             c.data_offset as usize + c.packed as usize <= snapshot.len()
                         })
@@ -229,7 +243,11 @@ impl Capture {
         };
         let index_time = index_started.elapsed();
 
-        let kinds: Vec<CallKind> = index.calls.iter().map(|c| CallKind::from_raw(c.kind)).collect();
+        let kinds: Vec<CallKind> = index
+            .calls
+            .iter()
+            .map(|c| CallKind::from_raw(c.kind))
+            .collect();
         let (frames, boundary) = compute_frames(&kinds);
         let report = OpenReport {
             source,
@@ -316,7 +334,11 @@ impl Capture {
     /// Delta pieces (one per guest page per memory record), bytes they write, and distinct
     /// physical pages written that more than one guest range maps.
     pub fn delta_stats(&self) -> (usize, u64, u64) {
-        (self.index.deltas.len(), self.index.delta_bytes, self.index.aliased_delta_pages)
+        (
+            self.index.deltas.len(),
+            self.index.delta_bytes,
+            self.index.aliased_delta_pages,
+        )
     }
 
     pub fn num_calls(&self) -> u32 {
@@ -325,7 +347,10 @@ impl Capture {
 
     /// The kind of call `index` without parsing the record.
     pub fn call_kind(&self, index: u32) -> Option<CallKind> {
-        self.index.calls.get(index as usize).map(|c| CallKind::from_raw(c.kind))
+        self.index
+            .calls
+            .get(index as usize)
+            .map(|c| CallKind::from_raw(c.kind))
     }
 
     pub fn call(&self, index: u32) -> Result<CallRecord<'_>, Error> {
@@ -352,12 +377,18 @@ impl Capture {
 
     /// Guest memory as of call `index` (all memory records with index <= `index` applied).
     pub fn memory_at(&self, index: u32) -> GuestMemory<'_> {
-        GuestMemory { cap: self, upto: Some(index) }
+        GuestMemory {
+            cap: self,
+            upto: Some(index),
+        }
     }
 
     /// Guest memory at the capture start (snapshot only).
     pub fn snapshot_memory(&self) -> GuestMemory<'_> {
-        GuestMemory { cap: self, upto: None }
+        GuestMemory {
+            cap: self,
+            upto: None,
+        }
     }
 
     pub fn cache_stats(&self) -> CacheStats {
@@ -435,17 +466,28 @@ fn compute_frames(kinds: &[CallKind]) -> (Vec<Frame>, FrameBoundary) {
         return (frames, FrameBoundary::SuspendPoint);
     }
     // No suspend points: frames end at flips, starting after the Start record.
-    let start = kinds.iter().position(|k| *k == CallKind::Start).map_or(0, |i| i as u32 + 1);
+    let start = kinds
+        .iter()
+        .position(|k| *k == CallKind::Start)
+        .map_or(0, |i| i as u32 + 1);
     let mut frames = Vec::new();
     let mut first = start;
     for (i, k) in kinds.iter().enumerate() {
         if *k == CallKind::FrameEnd && i as u32 >= start {
-            frames.push(Frame { index: frames.len() as u32, first_call: first, end_call: i as u32 + 1 });
+            frames.push(Frame {
+                index: frames.len() as u32,
+                first_call: first,
+                end_call: i as u32 + 1,
+            });
             first = i as u32 + 1;
         }
     }
     if first < end {
-        frames.push(Frame { index: frames.len() as u32, first_call: first, end_call: end });
+        frames.push(Frame {
+            index: frames.len() as u32,
+            first_call: first,
+            end_call: end,
+        });
     }
     (frames, FrameBoundary::FrameEnd)
 }
@@ -464,19 +506,51 @@ mod tests {
     #[test]
     fn frames_by_suspend_points_and_flips() {
         use CallKind::*;
-        let k = [Shader, Start, Memory, SuspendPoint, Submit, Memory, SuspendPoint, FrameEnd, End];
+        let k = [
+            Shader,
+            Start,
+            Memory,
+            SuspendPoint,
+            Submit,
+            Memory,
+            SuspendPoint,
+            FrameEnd,
+            End,
+        ];
         let (f, b) = compute_frames(&k);
         assert_eq!(b, FrameBoundary::SuspendPoint);
-        assert_eq!(f, vec![
-            Frame { index: 0, first_call: 3, end_call: 6 },
-            Frame { index: 1, first_call: 6, end_call: 8 },
-        ]);
+        assert_eq!(
+            f,
+            vec![
+                Frame {
+                    index: 0,
+                    first_call: 3,
+                    end_call: 6
+                },
+                Frame {
+                    index: 1,
+                    first_call: 6,
+                    end_call: 8
+                },
+            ]
+        );
         let k = [Start, Submit, FrameEnd, Submit, End];
         let (f, b) = compute_frames(&k);
         assert_eq!(b, FrameBoundary::FrameEnd);
-        assert_eq!(f, vec![
-            Frame { index: 0, first_call: 1, end_call: 3 },
-            Frame { index: 1, first_call: 3, end_call: 4 },
-        ]);
+        assert_eq!(
+            f,
+            vec![
+                Frame {
+                    index: 0,
+                    first_call: 1,
+                    end_call: 3
+                },
+                Frame {
+                    index: 1,
+                    first_call: 3,
+                    end_call: 4
+                },
+            ]
+        );
     }
 }

@@ -26,7 +26,11 @@ pub(crate) struct Lru {
 impl Lru {
     pub fn new(budget: usize) -> Self {
         Self {
-            inner: Mutex::new(Inner { map: HashMap::new(), bytes: 0, tick: 0 }),
+            inner: Mutex::new(Inner {
+                map: HashMap::new(),
+                bytes: 0,
+                tick: 0,
+            }),
             budget,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -61,7 +65,13 @@ impl Lru {
             return Ok(e.data.clone());
         }
         inner.bytes += data.len();
-        inner.map.insert(key, Entry { data: data.clone(), tick });
+        inner.map.insert(
+            key,
+            Entry {
+                data: data.clone(),
+                tick,
+            },
+        );
         while inner.bytes > self.budget && inner.map.len() > 1 {
             let oldest = inner
                 .map

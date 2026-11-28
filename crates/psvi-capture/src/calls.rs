@@ -25,7 +25,9 @@ impl<'a> Args<'a> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = i64> + 'a {
-        self.0.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        self.0
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
     }
 }
 
@@ -47,23 +49,41 @@ pub struct ShaderMapping {
 #[derive(Clone, Copy, Debug)]
 pub enum Call<'a> {
     /// Guest pages the CPU changed since the previous call (applied before the next call).
-    Memory { raw_bytes: u64 },
+    Memory {
+        raw_bytes: u64,
+    },
     /// A command buffer submission. `queue`: 0 graphics, 0x20.. compute.
-    Submit { queue: u32, address: u64, dwords: u32 },
+    Submit {
+        queue: u32,
+        address: u64,
+        dwords: u32,
+    },
     /// The guest released the REWIND packet at `rewind` (sceAgcRewindPatchSetRewindState):
     /// the GPU continues with the INDIRECT_BUFFER after it.
-    ReleaseRewind { rewind: u64 },
+    ReleaseRewind {
+        rewind: u64,
+    },
     /// sceAgcSuspendPoint: the guest's frame boundary.
     SuspendPoint,
-    VideoOut { kind: VideoOutKind, args: Args<'a> },
+    VideoOut {
+        kind: VideoOutKind,
+        args: Args<'a>,
+    },
     /// A flip happened (flip count since the game started).
-    FrameEnd { flip: u64 },
+    FrameEnd {
+        flip: u64,
+    },
     /// The capture started (flip count).
-    Start { flip: u64 },
+    Start {
+        flip: u64,
+    },
     End,
     Shader(ShaderMapping),
     /// A record of a known kind with too few arguments, or an unknown kind.
-    Other { kind: CallKind, args: Args<'a> },
+    Other {
+        kind: CallKind,
+        args: Args<'a>,
+    },
 }
 
 /// One record of `calls.bin`, borrowed from the mapped file.
@@ -82,10 +102,16 @@ impl<'a> CallRecord<'a> {
         let header = CallHeader::parse(bytes)?;
         let args_len = header.arg_count as usize * 8;
         let waits_len = header.wait_count as usize * WAIT_SIZE;
-        let blob_len = if header.blob_raw != 0 { header.blob_packed as usize } else { 0 };
+        let blob_len = if header.blob_raw != 0 {
+            header.blob_packed as usize
+        } else {
+            0
+        };
         let need = CALL_HEADER_SIZE + args_len + waits_len + blob_len;
         if bytes.len() < need {
-            return Err(Error::Format(format!("calls.bin: record {index} truncated")));
+            return Err(Error::Format(format!(
+                "calls.bin: record {index} truncated"
+            )));
         }
         let a = CALL_HEADER_SIZE;
         let w = a + args_len;
@@ -140,13 +166,20 @@ impl<'a> CallRecord<'a> {
     pub fn call(&self) -> Call<'a> {
         let args = self.args();
         let a = |i| args.get(i);
-        let other = Call::Other { kind: self.header.kind, args };
+        let other = Call::Other {
+            kind: self.header.kind,
+            args,
+        };
         match self.header.kind {
-            CallKind::Memory => Call::Memory { raw_bytes: self.header.blob_raw },
+            CallKind::Memory => Call::Memory {
+                raw_bytes: self.header.blob_raw,
+            },
             CallKind::Submit => match (a(0), a(1), a(2)) {
-                (Some(q), Some(addr), Some(dw)) => {
-                    Call::Submit { queue: q as u32, address: addr as u64, dwords: dw as u32 }
-                }
+                (Some(q), Some(addr), Some(dw)) => Call::Submit {
+                    queue: q as u32,
+                    address: addr as u64,
+                    dwords: dw as u32,
+                },
                 _ => other,
             },
             CallKind::ReleaseRewind => match a(0) {
@@ -161,8 +194,12 @@ impl<'a> CallRecord<'a> {
                 },
                 None => other,
             },
-            CallKind::FrameEnd => Call::FrameEnd { flip: a(0).unwrap_or(0) as u64 },
-            CallKind::Start => Call::Start { flip: a(0).unwrap_or(0) as u64 },
+            CallKind::FrameEnd => Call::FrameEnd {
+                flip: a(0).unwrap_or(0) as u64,
+            },
+            CallKind::Start => Call::Start {
+                flip: a(0).unwrap_or(0) as u64,
+            },
             CallKind::End => Call::End,
             CallKind::Shader => {
                 if args.len() < 7 {

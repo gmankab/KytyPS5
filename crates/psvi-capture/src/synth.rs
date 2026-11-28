@@ -11,14 +11,22 @@ use std::path::Path;
 pub enum SynthCall {
     /// Pages (address, bytes) the CPU wrote.
     Memory(Vec<(u64, Vec<u8>)>),
-    Submit { queue: u32, address: u64, dwords: u32 },
+    Submit {
+        queue: u32,
+        address: u64,
+        dwords: u32,
+    },
     ReleaseRewind(u64),
     SuspendPoint,
     FrameEnd(u64),
     Start(u64),
     End,
     Shader([i64; 7]),
-    VideoOut { kind: i64, args: Vec<i64>, blob: Vec<u8> },
+    VideoOut {
+        kind: i64,
+        args: Vec<i64>,
+        blob: Vec<u8>,
+    },
 }
 
 /// A synthetic capture: ranges with initial contents and a call list.
@@ -46,7 +54,14 @@ impl Default for SynthCapture {
 
 /// A CPU-writable direct range.
 pub fn direct_range(start: u64, size: u64, offset: u64) -> RangeInfo {
-    RangeInfo { start, size, offset, protection: 0x33, memory_type: 0, kind: RangeType::Direct }
+    RangeInfo {
+        start,
+        size,
+        offset,
+        protection: 0x33,
+        memory_type: 0,
+        kind: RangeType::Direct,
+    }
 }
 
 impl SynthCapture {
@@ -70,7 +85,10 @@ impl SynthCapture {
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let infos: Vec<RangeInfo> = self.ranges.iter().map(|(r, _)| *r).collect();
-        std::fs::write(dir.join("ranges.bin"), format::write_ranges(&infos, &self.physical))?;
+        std::fs::write(
+            dir.join("ranges.bin"),
+            format::write_ranges(&infos, &self.physical),
+        )?;
 
         let mut snapshot = Vec::new();
         for (r, data) in &self.ranges {
@@ -78,8 +96,11 @@ impl SynthCapture {
             while off < r.size {
                 let n = self.chunk_bytes.min(r.size - off) as usize;
                 let raw = &data[off as usize..off as usize + n];
-                let packed =
-                    if raw.iter().all(|b| *b == 0) { Vec::new() } else { zstd::bulk::compress(raw, 1)? };
+                let packed = if raw.iter().all(|b| *b == 0) {
+                    Vec::new()
+                } else {
+                    zstd::bulk::compress(raw, 1)?
+                };
                 snapshot.extend_from_slice(&(r.start + off).to_le_bytes());
                 snapshot.extend_from_slice(&(n as u32).to_le_bytes());
                 snapshot.extend_from_slice(&(packed.len() as u32).to_le_bytes());
@@ -106,13 +127,19 @@ impl SynthCapture {
                     wait[8..16].copy_from_slice(&(i as u64).to_le_bytes());
                     (CallKind::Memory, vec![], vec![wait], blob)
                 }
-                SynthCall::Submit { queue, address, dwords } => (
+                SynthCall::Submit {
+                    queue,
+                    address,
+                    dwords,
+                } => (
                     CallKind::Submit,
                     vec![i64::from(*queue), *address as i64, i64::from(*dwords)],
                     vec![[0u8; 16]],
                     vec![],
                 ),
-                SynthCall::ReleaseRewind(p) => (CallKind::ReleaseRewind, vec![*p as i64], vec![], vec![]),
+                SynthCall::ReleaseRewind(p) => {
+                    (CallKind::ReleaseRewind, vec![*p as i64], vec![], vec![])
+                }
                 SynthCall::SuspendPoint => (CallKind::SuspendPoint, vec![], vec![], vec![]),
                 SynthCall::FrameEnd(f) => (CallKind::FrameEnd, vec![*f as i64], vec![], vec![]),
                 SynthCall::Start(f) => (CallKind::Start, vec![*f as i64], vec![], vec![]),
@@ -124,7 +151,11 @@ impl SynthCapture {
                     (CallKind::VideoOut, a, vec![], blob.clone())
                 }
             };
-            let packed = if blob.is_empty() { Vec::new() } else { zstd::bulk::compress(&blob, 1)? };
+            let packed = if blob.is_empty() {
+                Vec::new()
+            } else {
+                zstd::bulk::compress(&blob, 1)?
+            };
             CallHeader {
                 kind,
                 ordinal: i as u64 + 1,

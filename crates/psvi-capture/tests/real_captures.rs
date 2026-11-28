@@ -28,15 +28,18 @@ fn real_capture_structure() {
         assert_eq!(u64::from(cap.num_calls()), h.calls, "{}", dir.display());
         assert_eq!(cap.ranges().len() as u64, h.ranges);
         assert_eq!(cap.snapshot_file_bytes(), h.snapshot_bytes);
-        assert_eq!(cap.calls_file_bytes(), h.call_bytes + {
-            // call_bytes counts headers and packed blobs, not args and waits.
-            cap.calls()
-                .map(|c| {
-                    let c = c.unwrap();
-                    u64::from(c.header.arg_count) * 8 + u64::from(c.header.wait_count) * 16
-                })
-                .sum::<u64>()
-        });
+        assert_eq!(
+            cap.calls_file_bytes(),
+            h.call_bytes + {
+                // call_bytes counts headers and packed blobs, not args and waits.
+                cap.calls()
+                    .map(|c| {
+                        let c = c.unwrap();
+                        u64::from(c.header.arg_count) * 8 + u64::from(c.header.wait_count) * 16
+                    })
+                    .sum::<u64>()
+            }
+        );
         assert_eq!(cap.snapshot_guest_bytes(), h.guest_bytes);
         assert_eq!(cap.frames().len() as u64, h.frames);
         let mut kinds: BTreeMap<CallKind, u32> = BTreeMap::new();
@@ -84,10 +87,17 @@ fn real_capture_memory_records_read_back() {
         });
         // Submitted command buffers are readable at their call.
         for i in 0..cap.num_calls() {
-            if let Call::Submit { address, dwords, .. } = cap.call(i).unwrap().call() {
+            if let Call::Submit {
+                address, dwords, ..
+            } = cap.call(i).unwrap().call()
+            {
                 let mut buf = vec![0u32; dwords.min(4096) as usize];
                 cap.memory_at(i).read_dwords(address, &mut buf).unwrap();
-                assert_eq!(buf[0] >> 30, 3, "submit at call {i} does not start with a type-3 packet");
+                assert_eq!(
+                    buf[0] >> 30,
+                    3,
+                    "submit at call {i} does not start with a type-3 packet"
+                );
             }
         }
     }
