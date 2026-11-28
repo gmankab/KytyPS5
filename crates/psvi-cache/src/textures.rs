@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 use psvi_desc::texture::ImageDim;
 use psvi_desc::vkmap::{ColorTransform, Conversion, texture_host_format};
-use psvi_desc::{DepthKey, ImageKey, TargetKey, TextureBinding, ViewDesc, ViewType};
+use psvi_desc::{DepthKey, ImageKey, TargetKey, TextureBinding, TextureDescriptor, TextureUsage, ViewDesc, ViewType};
 use psvi_detile::{CpuDetiler, Detiler, Mode, SurfaceDesc, SurfaceLayout, surface_layout};
 use psvi_host::GuestMemory;
 use psvi_vk::{Buffer, BufferDesc, Context, MemoryClass, Recorder};
@@ -44,6 +44,13 @@ pub struct CachedImage {
     pub element_bytes: u32,
     pub width: u32,
     pub height: u32,
+}
+
+/// A cached view and the image it shows (touched together on hits).
+pub struct ViewEntry {
+    pub view: ViewObj,
+    pub image_key: ImageKey,
+    pub image: Arc<Entry<CachedImage>>,
 }
 
 /// A recorded-later upload.
@@ -75,12 +82,14 @@ pub struct TextureCache<'c> {
     gpu: Gpu,
     ctx: &'c Context,
     images: RcuMap<ImageKey, CachedImage>,
-    views: RcuMap<(ImageKey, ViewDesc), ViewObj>,
+    views: RcuMap<(ImageKey, ViewDesc), ViewEntry>,
     targets: RcuMap<TargetKey, CachedImage>,
     depths: RcuMap<DepthKey, CachedImage>,
     by_addr: RcuMap<u64, TargetRef>,
+    /// Raw T# words + usage -> view (decode-free repeat hits).
+    raw: RcuMap<([u32; 8], u32, TextureUsage), Arc<Entry<ViewEntry>>>,
     pending: Mutex<Vec<PendingUpload>>,
-    in_flight: Mutex<Vec<Buffer>>,
+    in_flight: Mutex<Vec<(Buffer, Arc<Entry<CachedImage>>)>>,
     detiler: Box<dyn Detiler + Send + Sync + 'c>,
     coherence: Arc<dyn Coherence>,
     counters: Counters,
@@ -176,6 +185,7 @@ impl<'c> TextureCache<'c> {
             targets: RcuMap::new(),
             depths: RcuMap::new(),
             by_addr: RcuMap::new(),
+            raw: RcuMap::new(),
             pending: Mutex::new(Vec::new()),
             in_flight: Mutex::new(Vec::new()),
             detiler,
@@ -219,23 +229,71 @@ impl<'c> TextureCache<'c> {
     ) -> Result<vk::ImageView, Error> {
         local.lookups += 1;
         let key = (b.image, b.view);
-        if let Some(v) = self.views.peek(&key, |e| {
+        if let Some((v, fresh)) = self.views.peek(&key, |e| {
             e.touch(frame);
-            e.value.raw
+            e.value.image.touch(frame);
+            (e.value.view.raw, e.value.image.value.checked.load(Ordering::Relaxed) >= frame)
         }) {
             local.hits += 1;
-            self.revalidate(&b.image, frame);
+            if !fresh {
+                self.revalidate(&b.image, frame);
+            }
             return Ok(v);
         }
         let image = self.image(&b.image, mem, frame)?;
         let view = self.make_view(&image, &b.image, &b.view).map_err(|e| self.fail(e))?;
-        let (e, _) = self.views.insert(key, view, 0, frame);
-        Ok(e.value.raw)
+        let (e, _) = self.views.insert(key, ViewEntry { view, image_key: b.image, image }, 0, frame);
+        Ok(e.value.view.raw)
+    }
+
+    /// The view for raw T# words: one hash of the words on a hit (no decoding); a miss decodes,
+    /// derives the binding and goes through [`Self::view`].
+    pub fn view_by_words(
+        &self,
+        words: &[u32; 8],
+        dword_count: u32,
+        usage: TextureUsage,
+        mem: &dyn GuestMemory,
+        frame: u64,
+        local: &mut LocalCounters,
+    ) -> Result<vk::ImageView, Error> {
+        let rk = (*words, dword_count, usage);
+        if let Some((v, fresh, key)) = self.raw.peek(&rk, |e| {
+            let ve = &e.value.value;
+            e.value.touch(frame);
+            ve.image.touch(frame);
+            (ve.view.raw, ve.image.value.checked.load(Ordering::Relaxed) >= frame, ve.image_key)
+        }) {
+            local.lookups += 1;
+            local.hits += 1;
+            if !fresh {
+                self.revalidate(&key, frame);
+            }
+            return Ok(v);
+        }
+        let b = TextureDescriptor::decode(words, dword_count).binding(usage).map_err(|e| Error::Unsupported(e.to_string()))?;
+        let v = self.view(&b, mem, frame, local)?;
+        if let Some(e) = self.views.get(&(b.image, b.view)) {
+            self.raw.insert(rk, e, 0, frame);
+        }
+        Ok(v)
+    }
+
+    fn drop_raw_for(&self, gone: &std::collections::HashSet<ImageKey>) {
+        for (k, e) in self.raw.entries() {
+            if gone.contains(&e.value.value.image_key) {
+                self.raw.remove(&k);
+            }
+        }
     }
 
     /// Once per frame per image: asks coherence whether the guest range changed; if so, drops
     /// the image and its views so the next lookup rebuilds them.
     fn revalidate(&self, key: &ImageKey, frame: u64) {
+        // Fast path: already checked this frame (no `Arc` clone, no shared write).
+        if self.images.peek(key, |e| e.value.checked.load(Ordering::Relaxed) >= frame).unwrap_or(true) {
+            return;
+        }
         let Some(img) = self.images.get(key) else { return };
         let v = &img.value;
         let prev = v.checked.load(Ordering::Relaxed);
@@ -244,6 +302,7 @@ impl<'c> TextureCache<'c> {
         }
         if !v.range.is_empty() && self.coherence.changed(v.range.clone(), v.epoch) {
             if let Some(old) = self.images.remove(key) {
+                self.drop_raw_for(&std::iter::once(*key).collect());
                 for (k, _) in self.views.entries() {
                     if k.0 == *key {
                         if let Some(view) = self.views.remove(&k) {
@@ -550,7 +609,7 @@ impl<'c> TextureCache<'c> {
         // SAFETY: as above.
         unsafe { dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&post)) };
         if let Ok(mut f) = self.in_flight.lock() {
-            f.extend(batch.into_iter().map(|u| u.staging));
+            f.extend(batch.into_iter().map(|u| (u.staging, u.keep)));
         }
         Ok(bytes)
     }
@@ -569,6 +628,7 @@ impl<'c> TextureCache<'c> {
         self.counters.evicted(ev.len() as u64, bytes);
         if !ev.is_empty() {
             let gone: std::collections::HashSet<ImageKey> = ev.iter().map(|(k, _)| *k).collect();
+            self.drop_raw_for(&gone);
             for (k, _) in self.views.entries() {
                 if gone.contains(&k.0) {
                     if let Some(v) = self.views.remove(&k) {

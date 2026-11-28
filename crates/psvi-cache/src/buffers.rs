@@ -298,6 +298,8 @@ struct PendingCopy {
     staging: Buffer,
     dst: vk::Buffer,
     size: u64,
+    /// Keeps the destination alive until the copy's submission completed.
+    keep: Option<Arc<crate::map::Entry<GuestBuffer>>>,
 }
 
 /// Range-keyed guest buffers (class B).
@@ -306,16 +308,20 @@ pub struct GuestBufferCache<'c> {
     gpu: Gpu,
     /// Exact-range hits (aligned range -> entry).
     entries: RcuMap<(u64, u64), GuestBuffer>,
+    /// Requested aligned ranges that resolved to a larger entry (lock-free repeat hits).
+    aliases: RcuMap<(u64, u64), Arc<crate::map::Entry<GuestBuffer>>>,
     /// Interval index for containment lookups (start -> end).
     index: RwLock<BTreeMap<u64, u64>>,
     pending: Mutex<Vec<PendingCopy>>,
-    in_flight: Mutex<Vec<Buffer>>,
+    in_flight: Mutex<Vec<(Buffer, Option<Arc<crate::map::Entry<GuestBuffer>>>)>>,
     pages: Option<Arc<PageTable>>,
     coherence: Arc<dyn Coherence>,
     counters: Counters,
     /// Alignment of entry ranges (the page-table page size).
     pub granule: u64,
     pub budget: u64,
+    /// Buffers created whose range the page table does not cover (bound by descriptor only).
+    pub outside_page_table: AtomicU64,
     /// Largest single buffer (device limit).
     pub max_size: u64,
 }
@@ -327,6 +333,7 @@ impl<'c> GuestBufferCache<'c> {
             ctx,
             gpu,
             entries: RcuMap::new(),
+            aliases: RcuMap::new(),
             index: RwLock::new(BTreeMap::new()),
             pending: Mutex::new(Vec::new()),
             in_flight: Mutex::new(Vec::new()),
@@ -335,6 +342,7 @@ impl<'c> GuestBufferCache<'c> {
             counters: Counters::default(),
             granule: 1 << 14,
             budget,
+            outside_page_table: AtomicU64::new(0),
             max_size,
         }
     }
@@ -366,12 +374,21 @@ impl<'c> GuestBufferCache<'c> {
             self.revalidate(&(s, e), mem, frame)?;
             return Ok(b);
         }
+        if let Some((b, k)) = self.aliases.peek(&(s, e), |en| {
+            en.value.touch(frame);
+            let g = &en.value.value;
+            (bind(g), (g.range.start, g.range.end))
+        }) {
+            local.hits += 1;
+            self.revalidate(&k, mem, frame)?;
+            return Ok(b);
+        }
         let container = self.index.read().ok().and_then(|ix| ix.range(..=s).next_back().filter(|(_, end)| **end >= e).map(|(a, b)| (*a, *b)));
         if let Some(k) = container {
-            if let Some(b) = self.entries.peek(&k, |en| {
+            if let Some(en) = self.entries.get(&k) {
                 en.touch(frame);
-                bind(&en.value)
-            }) {
+                let b = bind(&en.value);
+                self.aliases.insert((s, e), en, 0, frame);
                 local.hits += 1;
                 self.revalidate(&k, mem, frame)?;
                 return Ok(b);
@@ -382,6 +399,10 @@ impl<'c> GuestBufferCache<'c> {
     }
 
     fn revalidate(&self, k: &(u64, u64), mem: &dyn GuestMemory, frame: u64) -> Result<(), Error> {
+        // Fast path: already checked this frame (no `Arc` clone, no shared write).
+        if self.entries.peek(k, |e| e.value.checked.load(Ordering::Relaxed) >= frame).unwrap_or(true) {
+            return Ok(());
+        }
         let Some(en) = self.entries.get(k) else { return Ok(()) };
         let g = &en.value;
         let prev = g.checked.load(Ordering::Relaxed);
@@ -389,13 +410,13 @@ impl<'c> GuestBufferCache<'c> {
             return Ok(());
         }
         if self.coherence.changed(g.range.clone(), g.epoch.load(Ordering::Relaxed)) {
-            self.queue_upload(mem, g)?;
+            self.queue_upload(mem, g, Some(Arc::clone(&en)))?;
             g.epoch.store(frame, Ordering::Relaxed);
         }
         Ok(())
     }
 
-    fn queue_upload(&self, mem: &dyn GuestMemory, g: &GuestBuffer) -> Result<(), Error> {
+    fn queue_upload(&self, mem: &dyn GuestMemory, g: &GuestBuffer, keep: Option<Arc<crate::map::Entry<GuestBuffer>>>) -> Result<(), Error> {
         let size = g.range.end - g.range.start;
         let mut staging = Buffer::new(self.ctx, &BufferDesc { name: "guest-buffer.staging", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload })
             .map_err(vk_e)?;
@@ -403,7 +424,7 @@ impl<'c> GuestBufferCache<'c> {
         mem.read(g.range.start, &mut data).map_err(|e| Error::Memory(e.to_string()))?;
         staging.write(0, &data).map_err(vk_e)?;
         self.counters.uploaded(size);
-        self.pending.lock().map_err(|_| Error::Poisoned)?.push(PendingCopy { staging, dst: g.buffer.raw(), size });
+        self.pending.lock().map_err(|_| Error::Poisoned)?.push(PendingCopy { staging, dst: g.buffer.raw(), size, keep });
         Ok(())
     }
 
@@ -443,12 +464,14 @@ impl<'c> GuestBufferCache<'c> {
         })?;
         let device_address = buffer.device_address().unwrap_or(0);
         let g = GuestBuffer { buffer, range: s..e, device_address, epoch: AtomicU64::new(frame), checked: AtomicU64::new(frame) };
-        self.queue_upload(mem, &g)?;
         let (en, fresh) = self.entries.insert((s, e), g, size, frame);
         if fresh {
+            self.queue_upload(mem, &en.value, Some(Arc::clone(&en)))?;
             self.counters.created();
             if let Some(p) = &self.pages {
-                p.map(s, size, device_address)?;
+                if p.map(s, size, device_address).is_err() {
+                    self.outside_page_table.fetch_add(1, Ordering::Relaxed);
+                }
             }
             let mut ix = self.index.write().map_err(|_| Error::Poisoned)?;
             for k in &overlapped {
@@ -456,6 +479,9 @@ impl<'c> GuestBufferCache<'c> {
             }
             ix.insert(s, e);
             drop(ix);
+            if !overlapped.is_empty() {
+                self.drop_aliases(&overlapped);
+            }
             for k in overlapped {
                 if let Some(old) = self.entries.remove(&k) {
                     self.gpu.retire(old);
@@ -463,6 +489,16 @@ impl<'c> GuestBufferCache<'c> {
             }
         }
         Ok(en)
+    }
+
+    /// Removes aliases that resolve to any of `keys` (entries being retired).
+    fn drop_aliases(&self, keys: &[(u64, u64)]) {
+        for (k, en) in self.aliases.entries() {
+            let r = (en.value.value.range.start, en.value.value.range.end);
+            if keys.contains(&r) {
+                self.aliases.remove(&k);
+            }
+        }
     }
 
     /// Records the queued uploads (copies plus one barrier to all later reads).
@@ -489,7 +525,7 @@ impl<'c> GuestBufferCache<'c> {
             dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
             dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
         });
-        self.in_flight.lock().map_err(|_| Error::Poisoned)?.extend(batch.into_iter().map(|c| c.staging));
+        self.in_flight.lock().map_err(|_| Error::Poisoned)?.extend(batch.into_iter().map(|c| (c.staging, c.keep)));
         Ok(bytes)
     }
 
@@ -501,11 +537,15 @@ impl<'c> GuestBufferCache<'c> {
         let ev = self.entries.evict_to(self.budget, keep_from_frame);
         let bytes: u64 = ev.iter().map(|(_, e)| e.bytes).sum();
         self.counters.evicted(ev.len() as u64, bytes);
+        if !ev.is_empty() {
+            let keys: Vec<(u64, u64)> = ev.iter().map(|(k, _)| *k).collect();
+            self.drop_aliases(&keys);
+        }
         let mut ix = self.index.write().map_err(|_| Error::Poisoned)?;
         for (k, en) in ev {
             ix.remove(&k.0);
             if let Some(p) = &self.pages {
-                p.unmap(k.0, k.1 - k.0)?;
+                let _ = p.unmap(k.0, k.1 - k.0);
             }
             self.gpu.retire(en);
         }

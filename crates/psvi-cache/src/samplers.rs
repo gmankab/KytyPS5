@@ -14,6 +14,8 @@ use crate::Error;
 pub struct SamplerCache {
     gpu: Gpu,
     map: RcuMap<[u32; 8], SamplerObj>,
+    /// Raw S# words + usage -> sampler, so hits skip the state derivation.
+    raw: RcuMap<([u32; 4], SamplerUsage), std::sync::Arc<crate::map::Entry<SamplerObj>>>,
     counters: Counters,
     /// Maximum number of samplers kept (drivers limit live samplers; 4000 is the Vulkan minimum
     /// of `maxSamplerAllocationCount`).
@@ -22,7 +24,7 @@ pub struct SamplerCache {
 
 impl SamplerCache {
     pub fn new(gpu: Gpu, budget: u64) -> Self {
-        Self { gpu, map: RcuMap::new(), counters: Counters::default(), budget }
+        Self { gpu, map: RcuMap::new(), raw: RcuMap::new(), counters: Counters::default(), budget }
     }
 
     /// Adapts state to the device's enabled features (recorded as approximations).
@@ -52,15 +54,24 @@ impl SamplerCache {
         frame: u64,
         local: &mut LocalCounters,
     ) -> Result<vk::Sampler, Error> {
+        local.lookups += 1;
+        if let Some(h) = self.raw.peek(&(s.words, usage), |e| {
+            e.value.touch(frame);
+            e.value.value.raw
+        }) {
+            local.hits += 1;
+            return Ok(h);
+        }
+        local.lookups -= 1;
         let bias = if self.gpu.features.max_sampler_lod_bias > 0.0 { self.gpu.features.max_sampler_lod_bias } else { 15.0 };
         let p = self.adapt(s.params(usage, bias));
         let key = p.key();
         local.lookups += 1;
-        if let Some(h) = self.map.peek(&key, |e| {
+        if let Some(e) = self.map.get(&key) {
             e.touch(frame);
-            e.value.raw
-        }) {
             local.hits += 1;
+            let h = e.value.raw;
+            self.raw.insert((s.words, usage), e, 0, frame);
             return Ok(h);
         }
         let mut red = vk::SamplerReductionModeCreateInfo::default();
@@ -80,7 +91,9 @@ impl SamplerCache {
         if fresh {
             self.counters.created();
         }
-        Ok(e.value.raw)
+        let h = e.value.raw;
+        self.raw.insert((s.words, usage), e, 0, frame);
+        Ok(h)
     }
 
     pub fn flush(&self, local: &mut LocalCounters) {
@@ -90,6 +103,12 @@ impl SamplerCache {
     /// Evicts samplers above the budget that were not used since `keep_from_frame`.
     pub fn end_frame(&self, keep_from_frame: u64) {
         let ev = self.map.evict_to(self.budget, keep_from_frame);
+        if !ev.is_empty() {
+            // Raw aliases may name evicted samplers: drop them all (evictions are rare).
+            for (k, _) in self.raw.entries() {
+                self.raw.remove(&k);
+            }
+        }
         self.counters.evicted(ev.len() as u64, ev.len() as u64);
         for (_, e) in ev {
             self.gpu.retire(e);
