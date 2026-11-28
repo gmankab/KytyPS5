@@ -100,6 +100,9 @@ pub struct ResolveStage<'p> {
     scratch: WalkScratch,
     /// Produce the oracle-format bytes per stage (verification only).
     pub verify: bool,
+    /// Guest memory is mapped, resident and unprotected: the materializer dereferences table
+    /// addresses directly instead of calling the reader.
+    pub direct_reads: bool,
     pub counters: StageCounters,
 }
 
@@ -163,6 +166,7 @@ impl<'p> ResolveStage<'p> {
             calls: HashMap::new(),
             scratch: WalkScratch::new()?,
             verify: false,
+            direct_reads: false,
             counters: StageCounters::default(),
         })
     }
@@ -265,8 +269,8 @@ impl<'p> ResolveStage<'p> {
                 if args != 0 {
                     let mut a = [0u32; 3];
                     let ok = TableReader::read_dwords(mem, args, &mut a);
-                    if d.initiator & (1 << 5) != 0 {
-                        g = a; // the command processor reads the args and dispatches directly
+                    if self.host.cpu_reads_thread_dimension_args && d.initiator & (1 << 5) != 0 {
+                        g = a; // the old renderer's CP reads the args and dispatches directly (parity only)
                         indirect_args = 0;
                     } else if ok && !self.dirty.overlaps(args, 12) && a.contains(&0) {
                         g = [0; 3]; // arguments the CPU wrote: zero work
@@ -432,8 +436,16 @@ impl<'p> ResolveStage<'p> {
                 &plan,
                 &res.key,
                 None,
-                Some(mem as &dyn GuestReader),
-                0,
+                if self.direct_reads {
+                    None
+                } else {
+                    Some(mem as &dyn GuestReader)
+                },
+                if self.direct_reads {
+                    psvi_shader::WALK_DIRECT_TABLE_READS
+                } else {
+                    0
+                },
                 Some(&hw),
                 Some(&self.rows),
                 &req,

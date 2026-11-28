@@ -54,6 +54,10 @@ pub struct RunConfig {
     /// specialization hash). A stage that differs from the main oracle but equals this run is
     /// classified as an oracle instability.
     pub alt: HashMap<u64, [(u64, u64); 4]>,
+    /// Whole-stage timing passes over the timing frame (0 = none).
+    pub stage_repeats: usize,
+    /// Stage timing with resident memory: no walker guard, direct table reads.
+    pub direct_stage_timing: bool,
 }
 
 impl Default for RunConfig {
@@ -70,9 +74,14 @@ impl Default for RunConfig {
             late_memory: true,
             late_slack: 0,
             cp_writes: true,
-            host: HostConfig::default(),
+            host: HostConfig {
+                cpu_reads_thread_dimension_args: true,
+                ..HostConfig::default()
+            },
             full_heap_refresh: false,
             alt: HashMap::new(),
+            stage_repeats: 0,
+            direct_stage_timing: true,
         }
     }
 }
@@ -475,7 +484,7 @@ pub fn run(
         let fstats = rep.frames.entry(fs_frame).or_default();
         fstats.scan_ops += 1;
         let reader = MapReader(&map);
-        let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
+        let load = |a| map.guard_load(a);
         let inp = OpInput {
             index: i as u32,
             queue: op.queue,
@@ -484,8 +493,10 @@ pub fn run(
             user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
             counts: op.ud.counts,
         };
-        let out = stage.resolve_op(&reader, &inp);
-        drop(g);
+        let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
+            stage.resolve_op(&reader, &inp)
+        })?;
+
         heap_ns += out.heap_ns;
         let Some(rop) = &out.op else {
             fstats.skipped_zero_work += 1;
@@ -653,6 +664,62 @@ pub fn run(
         }
     }
     rep.resolve_time = t.elapsed();
+    // Whole-stage timing: the timing frame's ops again, memory resident (populated by the
+    // parity pass), no verification bytes, single thread.
+    if let Some(tf) = cfg.timing_frame
+        && cfg.stage_repeats > 0
+    {
+        stage.verify = false;
+        stage.direct_reads = cfg.direct_stage_timing;
+        let idx: Vec<usize> = (0..ops.len())
+            .filter(|&i| ops[i].frame.unwrap_or(0) == tf)
+            .collect();
+        let reader = MapReader(&map);
+        let mut best = Duration::MAX;
+        let a0 = stage.heap.lock().unwrap().counters.acquire_ns;
+        let mut acq = 0u64;
+        let load = |a| map.guard_load(a);
+        let pass = |stage: &mut ResolveStage<'_>| -> (Duration, u64) {
+            let a = stage.heap.lock().unwrap().counters.acquire_ns;
+            let t = Instant::now();
+            for &i in &idx {
+                let op = &ops[i];
+                let inp = OpInput {
+                    index: i as u32,
+                    queue: op.queue,
+                    op: &op.op,
+                    snapshot: op.snapshot,
+                    user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
+                    counts: op.ud.counts,
+                };
+                let _ = stage.resolve_op(&reader, &inp);
+            }
+            (
+                t.elapsed(),
+                stage.heap.lock().unwrap().counters.acquire_ns - a,
+            )
+        };
+        for _ in 0..cfg.stage_repeats {
+            let (e, ac) = if cfg.direct_stage_timing {
+                pass(&mut stage)
+            } else {
+                WalkerGuard::scoped(map.guard_counts(), &load, || pass(&mut stage))?
+            };
+            if e < best {
+                best = e;
+                acq = ac;
+            }
+        }
+        let _ = a0;
+        println!(
+            "STAGE TIMING frame {tf}: {} ops, best of {}: {:.2} ms = {:.2} us/op single thread (image-heap acquire {:.2} ms of it)",
+            idx.len(),
+            cfg.stage_repeats,
+            best.as_secs_f64() * 1e3,
+            best.as_secs_f64() * 1e6 / idx.len().max(1) as f64,
+            acq as f64 / 1e6
+        );
+    }
     rep.heap_time = Duration::from_nanos(heap_ns);
     rep.heap = stage.heap.lock().unwrap().counters;
     rep.counters = stage.counters;
@@ -786,19 +853,20 @@ fn walk_job(
 
 fn timing(jobs: &[Job], ops: usize, map: &GuestMap<'_>, cfg: &RunConfig) -> Result<()> {
     let rows = &HeapRows::default();
-    let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
-    let warm = Instant::now();
+    let load = |a| map.guard_load(a);
     let mut s = WalkScratch::new()?;
-    for j in jobs {
-        walk_job(&mut s, j, map, rows, false);
-    }
+    let warm = Instant::now();
+    WalkerGuard::scoped(map.guard_counts(), &load, || {
+        for j in jobs {
+            walk_job(&mut s, j, map, rows, false);
+        }
+    })?;
     let warm = warm.elapsed();
     println!(
         "TIMING ({} stage walks over {ops} ops; memory resident after a warm pass of {:.1} ms)",
         jobs.len(),
         warm.as_secs_f64() * 1e3
     );
-    drop(g);
     println!(
         "  -- resident, unguarded, direct table reads; image-heap answers replayed (mirror steady state) --"
     );

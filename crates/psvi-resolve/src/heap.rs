@@ -89,6 +89,8 @@ struct Memory {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapCounters {
     pub acquires: u64,
+    /// Time inside `acquire` (table refresh, probe classification, view lookup).
+    pub acquire_ns: u64,
     pub refreshes: u64,
     pub refresh_dwords_read: u64,
     pub probes_updated: u64,
@@ -182,6 +184,48 @@ impl HeapState {
         }
     }
 
+    /// Page runs (indices from the table's first page) a refresh reads.
+    fn page_runs(m: &Memory, full: bool) -> Vec<(u64, u64)> {
+        let origin = m.base & !(PAGE - 1);
+        let pages_total = (m.base + m.size).div_ceil(PAGE) - origin / PAGE;
+        if m.all_dirty || full {
+            return vec![(0, pages_total)];
+        }
+        let mut r: Vec<(u64, u64)> = Vec::new();
+        for &p in &m.dirty {
+            match r.last_mut() {
+                Some(l) if l.1 == p => l.1 = p + 1,
+                _ => r.push((p, p + 1)),
+            }
+        }
+        r
+    }
+
+    /// The guest byte ranges `acquire(request)` would read now (to read them before taking the
+    /// state lock: no lock is held across guest-memory reads).
+    pub fn reads_for(&self, request: &ImageHeapRequest) -> Vec<(u64, u64)> {
+        let size = request.size & !3;
+        let m = self.memories.iter().find(|m| m.base == request.base);
+        match m {
+            Some(m) if m.size == size && m.draw == self.draw => Vec::new(),
+            Some(m) if m.size == size => {
+                let origin = m.base & !(PAGE - 1);
+                Self::page_runs(m, self.full_refresh)
+                    .into_iter()
+                    .map(|(b, e)| {
+                        (
+                            m.base.max(origin + b * PAGE),
+                            (m.base + m.size).min(origin + e * PAGE),
+                        )
+                    })
+                    .filter(|(a, e)| e > a)
+                    .collect()
+            }
+            _ if size > 0 => vec![(request.base, request.base + size)],
+            _ => Vec::new(),
+        }
+    }
+
     fn refresh(
         m: &mut Memory,
         reader: &dyn TableReader,
@@ -191,19 +235,7 @@ impl HeapState {
     ) -> bool {
         counters.refreshes += 1;
         let origin = m.base & !(PAGE - 1);
-        let pages_total = (m.base + m.size).div_ceil(PAGE) - origin / PAGE;
-        let runs: Vec<(u64, u64)> = if m.all_dirty || full {
-            vec![(0, pages_total)]
-        } else {
-            let mut r: Vec<(u64, u64)> = Vec::new();
-            for &p in &m.dirty {
-                match r.last_mut() {
-                    Some(l) if l.1 == p => l.1 = p + 1,
-                    _ => r.push((p, p + 1)),
-                }
-            }
-            r
-        };
+        let runs = Self::page_runs(m, full);
         m.all_dirty = false;
         m.dirty.clear();
         for (b, e) in runs {
@@ -279,6 +311,17 @@ impl HeapState {
 
     /// `ImageHeap::Acquire`: `(slot_count, kinds)` or `None` when the table is not resident.
     pub fn acquire(
+        &mut self,
+        request: &ImageHeapRequest,
+        reader: &dyn TableReader,
+    ) -> Option<(u32, Arc<[Descriptor]>)> {
+        let t = std::time::Instant::now();
+        let r = self.acquire_inner(request, reader);
+        self.counters.acquire_ns += t.elapsed().as_nanos() as u64;
+        r
+    }
+
+    fn acquire_inner(
         &mut self,
         request: &ImageHeapRequest,
         reader: &dyn TableReader,
@@ -380,6 +423,30 @@ impl HeapState {
     }
 }
 
+/// Table bytes read before the state lock was taken.
+struct Prefetched {
+    mapped: bool,
+    runs: Vec<(u64, Vec<u32>)>,
+}
+
+impl TableReader for Prefetched {
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        let end = address + out.len() as u64 * 4;
+        for (a, buf) in &self.runs {
+            let e = a + buf.len() as u64 * 4;
+            if address >= *a && end <= e {
+                let o = ((address - a) / 4) as usize;
+                out.copy_from_slice(&buf[o..o + out.len()]);
+                return true;
+            }
+        }
+        false
+    }
+    fn mapped(&self, _address: u64, _bytes: u64) -> bool {
+        self.mapped
+    }
+}
+
 /// Image-heap source for one walk over a shared [`HeapState`] (serial use).
 pub struct HeapWalk<'a> {
     state: &'a Mutex<HeapState>,
@@ -416,7 +483,20 @@ impl HeapWalk<'_> {
 impl ImageHeapSource for HeapWalk<'_> {
     fn acquire(&self, request: &ImageHeapRequest) -> Option<ImageHeapView<'_>> {
         self.acquired.fetch_add(1, Ordering::Relaxed);
-        let (slot_count, kinds) = self.state.lock().ok()?.acquire(request, self.reader)?;
+        // Read what the refresh needs before taking the lock (no lock across guest reads).
+        let ranges = self.state.lock().ok()?.reads_for(request);
+        let mut pre = Prefetched {
+            mapped: self.reader.mapped(request.base, request.size & !3),
+            runs: Vec::with_capacity(ranges.len()),
+        };
+        for (a, e) in ranges {
+            let mut buf = vec![0u32; ((e - a) / 4) as usize];
+            if !self.reader.read_dwords(a, &mut buf) {
+                return None;
+            }
+            pre.runs.push((a, buf));
+        }
+        let (slot_count, kinds) = self.state.lock().ok()?.acquire(request, &pre)?;
         let i = self.next.fetch_add(1, Ordering::Relaxed);
         let cell = self.slots.get(i)?;
         let _ = cell.set((slot_count, kinds));

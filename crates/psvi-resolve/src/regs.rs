@@ -3,13 +3,16 @@
 //! register it needs from here: shader addresses, resource registers, render-target and
 //! pipeline-state registers. User data is not in the groups; it comes with each op record.
 
-use psvi_ir::state::{CX_NUM, GROUP_COUNT, Group, GroupId, RegSpace, SH_NUM, SnapshotId, UC_NUM};
+use psvi_ir::state::{CX_NUM, GROUP_COUNT, Group, GroupId, RegSpace, SH_NUM, SnapshotId};
 use psvi_ir::{GroupVersion, SegmentOutput};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Full context, SH and user-config files (user-config outside the groups' window and SH user
-/// data read 0).
+/// User-config registers kept per snapshot (the state groups' window is 0x200..0x400).
+pub const UC_KEPT: u32 = 0x400;
+
+/// Full context and SH files, and the user-config registers below `UC_KEPT` (the groups' window
+/// lies inside); SH user data and other user-config registers read 0.
 #[derive(Clone, Debug)]
 pub struct RegFile {
     pub cx: Vec<u32>,
@@ -22,7 +25,7 @@ impl Default for RegFile {
         Self {
             cx: vec![0; CX_NUM as usize],
             sh: vec![0; SH_NUM as usize],
-            uc: vec![0; UC_NUM as usize],
+            uc: vec![0; UC_KEPT as usize],
         }
     }
 }

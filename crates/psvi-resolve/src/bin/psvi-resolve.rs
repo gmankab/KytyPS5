@@ -142,6 +142,10 @@ fn main() -> ExitCode {
         cp_writes: !flag("--no-cp-writes"),
         full_heap_refresh: flag("--full-heap-refresh"),
         alt: alt_map,
+        stage_repeats: arg("--stage-repeats")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        direct_stage_timing: !flag("--guarded-stage-timing"),
         ..Default::default()
     };
     let rep = match run(&cap, oracle.as_ref(), &programs, &cfg) {
@@ -165,8 +169,9 @@ fn main() -> ExitCode {
     }
     let h = rep.heap;
     println!(
-        "  image heap: {:.1} ms in walks that acquired; {} acquires, {} refreshes reading {} dwords, {} probes classified, {} views, {} tables ({} moved, {} dropped)",
+        "  image heap: {:.1} ms in walks that acquired ({:.1} ms inside acquire); {} acquires, {} refreshes reading {} dwords, {} probes classified, {} views, {} tables ({} moved, {} dropped)",
         rep.heap_time.as_secs_f64() * 1e3,
+        h.acquire_ns as f64 / 1e6,
         h.acquires,
         h.refreshes,
         h.refresh_dwords_read,

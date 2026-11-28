@@ -9,7 +9,7 @@ use crate::{Error, Result, check, need_lib};
 use psvi_shader_sys as sys;
 use std::ffi::c_int;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicUsize, Ordering};
 
 /// Number of guard slots the library requires (one per 4 KiB page, `(addr >> 12) & (N - 1)`).
 pub const GUARD_SLOTS: usize = 1 << 20;
@@ -23,9 +23,19 @@ struct GuardState {
 
 /// SANCTIONED GLOBAL (see module docs): the installed guard's state, or null.
 static ACTIVE: AtomicPtr<GuardState> = AtomicPtr::new(std::ptr::null_mut());
+/// Trampoline calls in flight (uninstall waits for them before freeing the state).
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn guard_tramp(address: u64, value: *mut u32) -> c_int {
-    let p = ACTIVE.load(Ordering::Acquire);
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: the in-flight count keeps the state alive until we return (see `uninstall`).
+    let r = unsafe { guard_call(address, value) };
+    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    r
+}
+
+unsafe fn guard_call(address: u64, value: *mut u32) -> c_int {
+    let p = ACTIVE.load(Ordering::SeqCst);
     if p.is_null() || value.is_null() {
         return 0;
     }
@@ -55,10 +65,27 @@ pub struct WalkerGuard<'a> {
 unsafe impl Send for WalkerGuard<'_> {}
 unsafe impl Sync for WalkerGuard<'_> {}
 
+impl WalkerGuard<'_> {
+    /// Runs `f` with the guard installed and uninstalls it when `f` returns or unwinds. The handle
+    /// never escapes, so it cannot be forgotten; uninstall waits for trampoline calls still in
+    /// flight on other threads before the closure's borrows end. Walks that need the guard must
+    /// run inside `f` (spawn worker threads with `std::thread::scope` inside it).
+    pub fn scoped<R>(
+        counts: Arc<[AtomicU16]>,
+        load: &(dyn Fn(u64) -> Option<u32> + Send + Sync),
+        f: impl FnOnce() -> R,
+    ) -> Result<R> {
+        let g = WalkerGuard::install(counts, Box::new(load))?;
+        let r = f();
+        drop(g);
+        Ok(r)
+    }
+}
+
 impl<'a> WalkerGuard<'a> {
     /// Installs the guard. `load` may borrow data for `'a`: the guard is disabled and the closure
     /// freed when the returned handle drops, so it never outlives that data.
-    pub fn install(counts: Arc<[AtomicU16]>, load: Box<LoadFn<'a>>) -> Result<WalkerGuard<'a>> {
+    fn install(counts: Arc<[AtomicU16]>, load: Box<LoadFn<'a>>) -> Result<WalkerGuard<'a>> {
         need_lib()?;
         if counts.len() != GUARD_SLOTS {
             return Err(Error::Argument(format!(
@@ -108,7 +135,12 @@ impl Drop for WalkerGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: disable first (no new trampoline calls), then free; no walks run (contract).
         unsafe { sys::kyty_shader_set_walker_guard(std::ptr::null(), 0, None, 0) };
-        ACTIVE.store(std::ptr::null_mut(), Ordering::Release);
+        ACTIVE.store(std::ptr::null_mut(), Ordering::SeqCst);
+        // A trampoline that loaded ACTIVE before the store still runs: wait for it.
+        while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        // SAFETY: no trampoline can reach the state any more (ACTIVE null, none in flight).
         drop(unsafe { Box::from_raw(self.state) });
     }
 }

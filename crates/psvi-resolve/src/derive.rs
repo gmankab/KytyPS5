@@ -101,6 +101,12 @@ pub struct HostConfig {
     pub task_shader_usable: bool,
     /// KYTY_MESH_INDIRECT_GPU (on unless 0).
     pub mesh_indirect_gpu: bool,
+    /// Behave like the old renderer for indirect dispatches with DISPATCH_INITIATOR bit 5
+    /// (USE_THREAD_DIMENSIONS, `S_00B800_USE_THREAD_DIMENSIONS` in Mesa's public
+    /// `src/amd/common/sid.h`): read the arguments on the CPU and dispatch directly
+    /// (`CommandProcessor::DispatchIndirect`). Only for parity with the oracle: the arguments are
+    /// GPU-written (memory class C), so production keeps such dispatches indirect (default).
+    pub cpu_reads_thread_dimension_args: bool,
 }
 
 impl Default for HostConfig {
@@ -112,6 +118,7 @@ impl Default for HostConfig {
             max_viewport_dimensions: [16384, 16384],
             task_shader_usable: false,
             mesh_indirect_gpu: true,
+            cpu_reads_thread_dimension_args: false,
         }
     }
 }

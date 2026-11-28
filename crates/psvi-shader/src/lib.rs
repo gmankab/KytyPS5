@@ -488,7 +488,7 @@ impl CallProgram {
             unsafe { std::slice::from_raw_parts(code, n as usize) }.to_vec()
         };
         Ok(CallLink {
-            plan: Plan(plan),
+            plan: Plan(plan, PlanAccess::default()),
             link_id: link,
             function_code,
         })
@@ -546,7 +546,7 @@ impl Program {
             unsafe { sys::kyty_shader_program_get_plan(self.0, &mut out) },
             None,
         )?;
-        Ok(Plan(out))
+        Ok(Plan(out, PlanAccess::default()))
     }
 
     /// Emits SPIR-V for one specialization (a later emit re-translates first; see header).
@@ -583,7 +583,14 @@ impl Drop for Program {
 }
 
 /// A resource plan (the walker).
-pub struct Plan(*mut sys::kyty_shader_plan);
+pub struct Plan(*mut sys::kyty_shader_plan, PlanAccess);
+
+/// Per-plan cache of the resource access views (built on first use).
+#[derive(Default)]
+struct PlanAccess {
+    buffers: std::sync::OnceLock<Vec<Access>>,
+    images: std::sync::OnceLock<Vec<Access>>,
+}
 // SAFETY: header: plans are immutable; concurrent walks of one plan are safe with distinct scratches.
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
@@ -599,7 +606,16 @@ pub struct Access {
 impl Plan {
     /// Access of each buffer root as translated, in walk index order (library ABI 1.1; empty in
     /// stub builds). Walk-appended buffers take their `indirect_root`'s access.
-    pub fn buffer_access(&self) -> Vec<Access> {
+    pub fn buffer_access(&self) -> &[Access] {
+        self.1.buffers.get_or_init(|| self.compute_buffer_access())
+    }
+
+    /// Access of each image root as translated (see [`Plan::buffer_access`]).
+    pub fn image_access(&self) -> &[Access] {
+        self.1.images.get_or_init(|| self.compute_image_access())
+    }
+
+    fn compute_buffer_access(&self) -> Vec<Access> {
         let mut n = 0u32;
         // SAFETY: plan live; the returned array lives as long as the plan and `n` entries are
         // readable per the header (null when empty).
@@ -618,8 +634,7 @@ impl Plan {
             .collect()
     }
 
-    /// Access of each image root as translated (see [`Plan::buffer_access`]).
-    pub fn image_access(&self) -> Vec<Access> {
+    fn compute_image_access(&self) -> Vec<Access> {
         let mut n = 0u32;
         // SAFETY: as buffer_access.
         let p = unsafe { sys::kyty_shader_plan_images(self.0, &mut n) };
@@ -673,7 +688,7 @@ impl Plan {
             },
             Some(&err),
         )?;
-        Ok(Plan(out))
+        Ok(Plan(out, PlanAccess::default()))
     }
 }
 impl Drop for Plan {
@@ -1265,7 +1280,7 @@ impl Store {
             unsafe { sys::kyty_shader_store_load_plan(self.0, index, &mut out, &mut err) },
             Some(&err),
         )?;
-        Ok(Plan(out))
+        Ok(Plan(out, PlanAccess::default()))
     }
 }
 impl Drop for Store {
