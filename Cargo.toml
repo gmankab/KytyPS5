@@ -34,6 +34,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 bytemuck = "1"
 psvi-desc = { path = "crates/psvi-desc" }
 psvi-detile = { path = "crates/psvi-detile" }
+arc-swap = "1"
 
 [profile.release]
 debug = 1

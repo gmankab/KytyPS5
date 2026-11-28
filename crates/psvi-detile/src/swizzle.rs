@@ -91,11 +91,14 @@ impl Block {
         Some(Self { family, bpe, size: family.block_size(), width: 1 << w, height: 1 << h, depth: 1 << d })
     }
 
-    /// Byte offset of element (x, y, z) inside a block; `z` is the full slice index for the
-    /// families that XOR it in (only bits 0-3 matter there), the in-block depth for thick ones.
-    /// Coordinates are reduced to the block (bits above it never contribute).
+    /// Byte offset of element (x, y, z) inside its block. `x`, `y` are surface coordinates
+    /// (plus mip-tail origin): for the standard and PRT families only the in-block bits
+    /// contribute, but the render-target and depth families also XOR higher coordinate bits
+    /// into the offset (the reference's block XOR, `TileGetBlockXor` / the shaders' use of the
+    /// unreduced position). `z` is the full slice index for those two families (bits 0-3 are
+    /// XORed in), the depth coordinate for thick ones.
     pub fn offset(&self, x: u32, y: u32, z: u32) -> u32 {
-        let (x, y) = (x & (self.width - 1), y & (self.height - 1));
+        let (x, y) = if self.family.slice_xor() { (x, y) } else { (x & (self.width - 1), y & (self.height - 1)) };
         let bpe = self.bpe;
         let mut o = match self.family {
             Family::Standard256B => standard_4kb(x, y, bpe) & 0xFF,
@@ -396,6 +399,17 @@ mod tests {
         assert_eq!(depth_x(2, 4), 0x0010);
         assert_eq!(depth_y(1, 4), 0x0008);
         assert_eq!(depth_x(3, 4) ^ depth_y(5, 4), 0x009c);
+    }
+
+    /// Render-target and depth blocks XOR coordinate bits above the block into the offset (the
+    /// reference shaders use the unreduced position); found by the GPU parity test.
+    #[test]
+    fn rt_block_xor() {
+        let b = Block::new(Family::RenderTarget64KB, 8).unwrap();
+        assert_eq!((b.width, b.height), (128, 64));
+        assert_eq!(b.offset(0, 64, 0), 0x800);
+        let s = Block::new(Family::Standard64KB, 8).unwrap();
+        assert_eq!(s.offset(0, s.height, 0), 0);
     }
 
     /// Every family/element size maps the block's elements one-to-one onto aligned offsets

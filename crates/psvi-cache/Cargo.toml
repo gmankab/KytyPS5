@@ -1,11 +1,21 @@
 [package]
 name = "psvi-cache"
-description = "Concurrent resource caches: class-A mirror, guest buffers, address page table, textures, samplers, with budgets and deferred destruction"
+description = "Concurrent resource caches: class-A mirror, guest buffers, address page table, textures, samplers, with budgets and deferred destruction; GPU detiling with the reference shaders"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [dependencies]
+arc-swap.workspace = true
+ash.workspace = true
+psvi-desc.workspace = true
+psvi-detile.workspace = true
+psvi-host = { workspace = true, default-features = false }
+psvi-vk.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+psvi-capture.workspace = true
