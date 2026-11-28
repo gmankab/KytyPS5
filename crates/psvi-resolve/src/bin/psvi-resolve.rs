@@ -80,9 +80,17 @@ fn main() -> ExitCode {
         }
     };
     let mut unstable = HashSet::new();
+    let mut alt_map = std::collections::HashMap::new();
     if let (Some(o), Some(alt)) = (&oracle, env_path("PSVI_ORACLE_ALT"))
         && let Ok(o2) = Oracle::open(&alt)
     {
+        for b in &o2.ops {
+            let mut v = [(0u64, 0u64); 4];
+            for (k, sl) in b.slots.iter().enumerate() {
+                v[k] = (sl.snapshot_hash, sl.specialization_hash);
+            }
+            alt_map.insert(b.ordinal, v);
+        }
         for (a, b) in o.ops.iter().zip(&o2.ops) {
             let differs = a.status != b.status
                 || a.pipeline_key_hash != b.pipeline_key_hash
@@ -113,6 +121,7 @@ fn main() -> ExitCode {
         late_slack: arg("--late-slack").and_then(|v| v.parse().ok()).unwrap_or(0),
         cp_writes: !flag("--no-cp-writes"),
         full_heap_refresh: flag("--full-heap-refresh"),
+        alt: alt_map,
         ..Default::default()
     };
     let rep = match run(&cap, oracle.as_ref(), &programs, &cfg) {

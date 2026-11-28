@@ -176,6 +176,28 @@ pub fn compute_code_hash(m: &ShaderMapping, mem: &dyn GuestBytes) -> Option<u64>
     Some(xxhash_rust::xxh3::xxh3_64(&code))
 }
 
+/// The code words of a registered shader as the translator gets them (`ShaderParams::code`).
+pub fn code_words(m: &ShaderMapping, mem: &dyn GuestBytes) -> Option<Vec<u32>> {
+    let size = m.code_size_bytes;
+    if size == 0 || size % 4 != 0 || size > 64 << 20 {
+        return None;
+    }
+    let mut tail = [0u8; 0x30];
+    let n = if size >= 0x30 {
+        if !mem.read(m.address + u64::from(size) - 0x30, &mut tail) {
+            return None;
+        }
+        program_size(&tail, size)
+    } else {
+        size
+    };
+    let mut code = vec![0u8; n as usize];
+    if !mem.read(m.address, &mut code) {
+        return None;
+    }
+    Some(code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
 /// Why a stage could not be derived (the old renderer would fail or skip it too, or we lack data).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeriveError {
@@ -218,6 +240,28 @@ pub struct StageDesc {
     /// stage takes its part: graphics `GraphicsWindow(mesh, object id, clip planes)`, compute
     /// the whole block).
     pub push_window: (u32, u32),
+    /// The compute input info fields (for live translations).
+    pub compute: Option<ComputeFields>,
+}
+
+/// `ShaderComputeInputInfo` fields of a dispatch (translation input of programs that are not
+/// stored, e.g. programs with GPU-selected calls).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputeFields {
+    pub threads_num: [u32; 3],
+    pub lds_size_dwords: u32,
+    pub scratch_size_dwords: u32,
+    pub host_subgroup_size: u32,
+    pub wave_size: u32,
+    pub workgroup_counts: [u32; 3],
+    pub indirect_args_address: u64,
+    pub thread_ids_num: u32,
+    pub workgroup_register: u32,
+    pub float_mode: u32,
+    pub group_id: [u32; 3],
+    pub dispatch_thread_dimensions: bool,
+    pub lds_storage: bool,
+    pub tg_size_en: bool,
 }
 
 /// `PushData::GraphicsWindow`.
@@ -304,6 +348,22 @@ pub fn derive_compute(f: &RegFile, user_data: &[u32], kind: OpKind, host: &HostC
         indirect_args,
         vertex_resources: Vec::new(),
         push_window: (0, 32),
+        compute: Some(ComputeFields {
+            threads_num: threads,
+            lds_size_dwords: lds_dwords,
+            scratch_size_dwords: map.scratch_size_dwords,
+            host_subgroup_size: host.compute_subgroup_size,
+            wave_size: wave,
+            workgroup_counts: counts,
+            indirect_args_address: indirect_args,
+            thread_ids_num: tidig + 1,
+            workgroup_register: user_sgpr,
+            float_mode,
+            group_id: tgid,
+            dispatch_thread_dimensions: dims,
+            lds_storage,
+            tg_size_en: tg_size_en != 0,
+        }),
     })
 }
 
@@ -561,6 +621,7 @@ pub fn derive_graphics(
         indirect_args: 0,
         vertex_resources: v.resources.iter().map(|r| r.2).collect(),
         push_window: graphics_window(v.logical_mesh, object_primitive_id, v.user_clip_planes),
+        compute: None,
     }];
     let _ = db_z_order;
 
@@ -737,6 +798,7 @@ pub fn derive_graphics(
             indirect_args: 0,
             vertex_resources: Vec::new(),
             push_window: graphics_window(v.logical_mesh, object_primitive_id, v.user_clip_planes),
+            compute: None,
         });
     }
     Ok(GraphicsStages { stages: out, pixel_active })

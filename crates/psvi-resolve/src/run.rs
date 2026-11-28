@@ -50,6 +50,10 @@ pub struct RunConfig {
     /// Image heap: re-read whole tables per draw (the old renderer's refresh) instead of the
     /// written-page mirror.
     pub full_heap_refresh: bool,
+    /// A second oracle run of the same capture: per op ordinal and slot, (snapshot hash,
+    /// specialization hash). A stage that differs from the main oracle but equals this run is
+    /// classified as an oracle instability.
+    pub alt: HashMap<u64, [(u64, u64); 4]>,
 }
 
 impl Default for RunConfig {
@@ -68,6 +72,7 @@ impl Default for RunConfig {
             cp_writes: true,
             host: HostConfig::default(),
             full_heap_refresh: false,
+            alt: HashMap::new(),
         }
     }
 }
@@ -205,6 +210,8 @@ pub struct FrameStats {
     pub heap_exact: usize,
     pub keys_exact: usize,
     pub user_data_exact: usize,
+    /// Stages resolved through a live call-program link.
+    pub live_call_links: usize,
     pub classes: Classes,
 }
 
@@ -371,6 +378,7 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
     let mut dirty = crate::dirty::GpuDirty::default();
     heap.lock().unwrap().full_refresh = cfg.full_heap_refresh;
     let rows = HeapRows::default();
+    let mut calls: HashMap<u64, Option<psvi_shader::CallProgram>> = HashMap::new();
     let mut next_cp = 0usize;
     let mut cur_frame: Option<u32> = ops.first().and_then(|o| o.frame);
     let mut done = 0usize;
@@ -543,22 +551,39 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
                     }
                 }
             }
-            // Program lookup by our key.
-            let Some(prog) = programs.get(key_hash) else {
-                if oslot.is_some_and(|(s, _)| s.present()) {
-                    diffs.push(Diff { class: "no_program", detail: format!("stage {} code {:016x} key {key_hash:016x}", sd.stage, sd.code_hash) });
-                }
-                finish_stage(fstats, &diffs, unstable, false, ex, orec.map_or(0, |r| r.ordinal), sd);
-                op_exact &= diffs.is_empty() || oslot.is_none();
-                continue;
+            // Program lookup by our key; programs with GPU-selected calls are linked and
+            // translated live (the old renderer never stores them).
+            let mut function_code: Option<Vec<u32>> = None;
+            let prog_plan: Arc<Plan> = match programs.get(key_hash) {
+                Some(p) => p.plan,
+                None => match call_plan(&mut calls, &registry, &reader, sd, &key, key_hash, programs.profile) {
+                    Some((plan, code)) => {
+                        function_code = Some(code);
+                        fstats.live_call_links += 1;
+                        plan
+                    }
+                    None => {
+                        if oslot.is_some_and(|(s, _)| s.present()) {
+                            diffs.push(Diff { class: "no_program", detail: format!("stage {} code {:016x} key {key_hash:016x}", sd.stage, sd.code_hash) });
+                        }
+                        finish_stage(fstats, &diffs, unstable, false, ex, orec.map_or(0, |r| r.ordinal), sd);
+                        op_exact &= diffs.is_empty() || oslot.is_none();
+                        continue;
+                    }
+                },
             };
             let req = StageRequest { user_data: &sd.user_data, shader_base: sd.code_addr, workgroup_counts: sd.workgroup_counts, indirect_args_address: sd.indirect_args };
             let hw = HeapWalk::new(&heap, &reader);
             let th = Instant::now();
-            let mut result = resolve_stage(&mut scratch, &prog.plan, &prog.key, None, Some(&reader), 0, Some(&hw), Some(&rows), &req, None);
+            let mut result = resolve_stage(&mut scratch, &prog_plan, &key, None, Some(&reader), 0, Some(&hw), Some(&rows), &req, None);
             if let Ok(r) = &mut result {
-                // FindModule over the compiled modules (known from the recipes).
-                r.module_id = programs.module_for(key_hash, sd.stage, sd.push_window, &r.specialization);
+                // FindModule over the compiled modules (known from the recipes); a call program's
+                // module is compiled live: its id includes the linked function code (push data
+                // at the window's start, as compute modules with buffers take it).
+                r.module_id = match &function_code {
+                    Some(code) => key.module_id_with_code(sd.push_window.0, &r.specialization, code).ok(),
+                    None => programs.module_for(key_hash, sd.stage, sd.push_window, &r.specialization),
+                };
                 if sd.slot == 3 {
                     window_end = r.module_id.and_then(|m| programs.layout(m)).map(|l| l.0).filter(|&p| p != u32::MAX);
                 }
@@ -592,10 +617,19 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
                     Err(e) => diffs.push(Diff { class: "walk_failed", detail: e.to_string() }),
                 }
             }
+            if !diffs.is_empty()
+                && let (Ok(r), Some(alt)) = (&result, orec.and_then(|o| cfg.alt.get(&o.ordinal)))
+            {
+                let (snap_hash, spec_hash) = alt[usize::from(sd.slot)];
+                if xxhash_rust::xxh3::xxh3_64(&r.core) == snap_hash && xxhash_rust::xxh3::xxh3_64(&r.specialization_oracle) == spec_hash {
+                    let classes: Vec<&str> = diffs.iter().map(|d| d.class).collect();
+                    diffs = vec![Diff { class: "oracle_unstable_matches_other_run", detail: format!("main oracle differs in {classes:?}") }];
+                }
+            }
             if keep_job {
                 rep.jobs.push(Job {
                     op: i,
-                    plan: prog.plan.clone(),
+                    plan: prog_plan.clone(),
                     user_data: sd.user_data.clone(),
                     shader_base: sd.code_addr,
                     workgroup_counts: sd.workgroup_counts,
@@ -627,6 +661,56 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
         timing(&rep.jobs, rep.timing_ops, &map, &rows, cfg)?;
     }
     Ok(rep)
+}
+
+/// A call program's plan for this stage's inputs (created and translated on first use).
+fn call_plan(
+    calls: &mut HashMap<u64, Option<psvi_shader::CallProgram>>,
+    registry: &Registry,
+    reader: &MapReader<'_, '_>,
+    sd: &StageDesc,
+    key: &ProgramKey,
+    key_hash: u64,
+    profile: psvi_shader::HostProfile,
+) -> Option<(Arc<Plan>, Vec<u32>)> {
+    let cf = sd.compute?;
+    let cp = calls.entry(key_hash).or_insert_with(|| {
+        let map = registry.with(reader).mapping(sd.code_addr)?;
+        let code = derive::code_words(&map, reader)?;
+        let fields = psvi_shader::ComputeInputFields {
+            threads_num: cf.threads_num,
+            lds_size_dwords: cf.lds_size_dwords,
+            scratch_size_dwords: cf.scratch_size_dwords,
+            host_subgroup_size: cf.host_subgroup_size,
+            wave_size: cf.wave_size,
+            workgroup_counts: cf.workgroup_counts,
+            indirect_args_address: cf.indirect_args_address,
+            thread_ids_num: cf.thread_ids_num as i32,
+            workgroup_register: cf.workgroup_register as i32,
+            float_mode: cf.float_mode as u8,
+            group_id: cf.group_id.map(|g| g as u8),
+            dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
+            lds_storage: u8::from(cf.lds_storage),
+            tg_size_en: u8::from(cf.tg_size_en),
+            ..Default::default()
+        };
+        let info = psvi_shader::compute_input_info(&fields).ok()?;
+        let input = psvi_shader::TranslateInput {
+            stage: sd.stage,
+            code: &code,
+            back_code: &[],
+            input_info: &info,
+            user_data: &sd.user_data,
+            user_data_count: sd.user_data.len() as u32,
+            user_data_base: 0,
+            wave_size: sd.wave_size,
+            shader_hash: sd.code_hash,
+            static_state: &key.static_state,
+        };
+        psvi_shader::CallProgram::new(&input, profile).ok()
+    });
+    let link = cp.as_mut()?.link(&sd.user_data, sd.code_addr, reader).ok()?;
+    Some((Arc::new(link.plan), link.function_code))
 }
 
 fn finish_stage(fs: &mut FrameStats, diffs: &[Diff], unstable: bool, heap: bool, ex: usize, ord: u64, sd: &StageDesc) {

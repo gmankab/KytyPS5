@@ -323,7 +323,12 @@ fn ptr_or_null<T>(s: &[T]) -> *const T {
 /// Translates guest code to a program + resource plan. Thread-safe; reads only the given buffers.
 pub fn translate(input: &TranslateInput<'_>, profile: HostProfile) -> Result<Program> {
     need_lib()?;
-    let raw = sys::kyty_shader_translate_input {
+    let raw = raw_translate_input(input);
+    translate_raw(&raw, profile)
+}
+
+fn raw_translate_input(input: &TranslateInput<'_>) -> sys::kyty_shader_translate_input {
+    sys::kyty_shader_translate_input {
         struct_size: std::mem::size_of::<sys::kyty_shader_translate_input>() as u32,
         stage: input.stage,
         code: ptr_or_null(input.code),
@@ -340,8 +345,7 @@ pub fn translate(input: &TranslateInput<'_>, profile: HostProfile) -> Result<Pro
         static_state: ptr_or_null(input.static_state),
         static_state_count: input.static_state.len() as u32,
         reserved: 0,
-    };
-    translate_raw(&raw, profile)
+    }
 }
 
 fn translate_raw(raw: &sys::kyty_shader_translate_input, profile: HostProfile) -> Result<Program> {
@@ -351,6 +355,107 @@ fn translate_raw(raw: &sys::kyty_shader_translate_input, profile: HostProfile) -
     let st = unsafe { sys::kyty_shader_translate(raw, profile, &mut out, &mut err) };
     check(st, Some(&err))?;
     Ok(Program(out))
+}
+
+/// The fields of `ShaderComputeInputInfo` (library ABI 1.1).
+pub use sys::kyty_shader_compute_input_fields as ComputeInputFields;
+
+/// This build's `ShaderComputeInputInfo` bytes (a translation's `input_info`) from its fields.
+pub fn compute_input_info(fields: &ComputeInputFields) -> Result<Vec<u8>> {
+    let v = version()?;
+    let mut f = *fields;
+    f.struct_size = std::mem::size_of::<ComputeInputFields>() as u32;
+    let mut out = vec![0u8; v.compute_input_info_size as usize];
+    // SAFETY: `f` valid; `out` holds `out.len()` writable bytes as declared.
+    check(unsafe { sys::kyty_shader_compute_input_info(&f, out.as_mut_ptr() as *mut c_void, out.len() as u32) }, None)?;
+    Ok(out)
+}
+
+/// A program with GPU-selected call targets (library ABI 1.1): translated per callee set.
+pub struct CallProgram(*mut sys::kyty_shader_call_program);
+// SAFETY: the handle owns its state; `link` takes &mut self (not thread-safe per program, as the
+// header says); release from any thread.
+unsafe impl Send for CallProgram {}
+
+/// One callee set of a [`CallProgram`].
+pub struct CallLink {
+    pub plan: Plan,
+    pub link_id: u64,
+    /// The linked function code (module ids take it).
+    pub function_code: Vec<u32>,
+}
+
+impl CallProgram {
+    /// `Err(Status::Unsupported)` when the code has no (supported) GPU-selected call.
+    pub fn new(input: &TranslateInput<'_>, profile: HostProfile) -> Result<Self> {
+        need_lib()?;
+        let raw = raw_translate_input(input);
+        let mut out = ptr::null_mut();
+        let mut err = sys::kyty_shader_error::default();
+        // SAFETY: `raw` points to buffers that outlive the call (copied by the library).
+        check(unsafe { sys::kyty_shader_call_program_create(&raw, profile, &mut out, &mut err) }, Some(&err))?;
+        Ok(Self(out))
+    }
+
+    /// Resolves the callees for these inputs and returns that link's plan.
+    ///
+    /// GUEST MEMORY: as [`WalkScratch::walk`] (the x86 walker reads the SRT at guest addresses).
+    pub fn link(&mut self, user_data: &[u32], shader_base: u64, memory: &dyn GuestReader) -> Result<CallLink> {
+        let mem_ref: &dyn GuestReader = memory;
+        // SAFETY: zeroed is a valid bit pattern (null pointers, zeros).
+        let mut raw: sys::kyty_shader_walk_input = unsafe { std::mem::zeroed() };
+        raw.struct_size = std::mem::size_of::<sys::kyty_shader_walk_input>() as u32;
+        raw.user_data = ptr_or_null(user_data);
+        raw.user_data_count = user_data.len() as u32;
+        raw.shader_base = shader_base;
+        raw.memory_user = &mem_ref as *const &dyn GuestReader as *mut c_void;
+        raw.read_memory = Some(read_tramp);
+        let mut plan = ptr::null_mut();
+        let mut link = 0u64;
+        let mut code: *const u32 = ptr::null();
+        let mut n = 0u32;
+        let mut err = sys::kyty_shader_error::default();
+        // SAFETY: handle live and exclusively borrowed; `raw` and the reader reference on this
+        // stack frame outlive the synchronous call; out pointers are writable.
+        let st = unsafe { sys::kyty_shader_call_program_link(self.0, &raw, &mut plan, &mut link, &mut code, &mut n, &mut err) };
+        check(st, Some(&err))?;
+        let function_code = if code.is_null() { Vec::new() } else {
+            // SAFETY: `n` dwords valid until the next link call (we copy now).
+            unsafe { std::slice::from_raw_parts(code, n as usize) }.to_vec()
+        };
+        Ok(CallLink { plan: Plan(plan), link_id: link, function_code })
+    }
+}
+
+impl Drop for CallProgram {
+    fn drop(&mut self) {
+        // SAFETY: owned handle released once.
+        unsafe { sys::kyty_shader_call_program_release(self.0) }
+    }
+}
+
+impl ProgramKey {
+    /// Module id with the linked function code of a call program.
+    pub fn module_id_with_code(&self, push_data_start_dword: u32, specialization: &[u8], function_code: &[u32]) -> Result<u64> {
+        let k = self.raw();
+        let mut id = 0u64;
+        let mut err = sys::kyty_shader_error::default();
+        // SAFETY: all pointers valid for the call.
+        let st = unsafe {
+            sys::kyty_shader_module_id(
+                &k,
+                push_data_start_dword,
+                specialization.as_ptr(),
+                specialization.len(),
+                ptr_or_null(function_code),
+                function_code.len(),
+                &mut id,
+                &mut err,
+            )
+        };
+        check(st, Some(&err))?;
+        Ok(id)
+    }
 }
 
 /// A translated program with its resource plan.

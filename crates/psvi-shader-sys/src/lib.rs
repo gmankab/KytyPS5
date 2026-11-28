@@ -603,6 +603,35 @@ pub struct kyty_shader_recipes_info {
     pub valid_bytes: u64,
 }
 
+/// ABI 1.1: ShaderComputeInputInfo fields (`kyty_shader_compute_input_info`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct kyty_shader_compute_input_fields {
+    pub struct_size: u32,
+    pub threads_num: [u32; 3],
+    pub lds_size_dwords: u32,
+    pub scratch_size_dwords: u32,
+    pub host_subgroup_size: u32,
+    pub wave_size: u32,
+    pub workgroup_counts: [u32; 3],
+    pub reserved0: u32,
+    pub indirect_args_address: u64,
+    pub thread_ids_num: i32,
+    pub workgroup_register: i32,
+    pub async_compute: u8,
+    pub float_mode: u8,
+    pub group_id: [u8; 3],
+    pub dispatch_thread_dimensions: u8,
+    pub lds_storage: u8,
+    pub tg_size_en: u8,
+}
+
+/// ABI 1.1: a program with GPU-selected call targets.
+#[repr(C)]
+pub struct kyty_shader_call_program {
+    _private: [u8; 0],
+}
+
 /// Neutral return value of a stub function.
 #[cfg(kyty_shader_stub)]
 trait StubDefault {
@@ -717,6 +746,23 @@ ffi! {
     pub fn kyty_shader_walker_fault_load_length(rip: u64) -> u32;
     pub fn kyty_shader_image_heap_kind(root_key: u32, value: *mut kyty_shader_descriptor) -> u32;
     pub fn kyty_shader_vertex_fetch_format(raw_format: u32) -> u32;
+    pub fn kyty_shader_compute_input_info(fields: *const kyty_shader_compute_input_fields, out: *mut c_void, out_size: u32) -> kyty_shader_status;
+    pub fn kyty_shader_call_program_create(
+        input: *const kyty_shader_translate_input,
+        profile: kyty_shader_host_profile,
+        out: *mut *mut kyty_shader_call_program,
+        error: *mut kyty_shader_error,
+    ) -> kyty_shader_status;
+    pub fn kyty_shader_call_program_link(
+        program: *mut kyty_shader_call_program,
+        input: *const kyty_shader_walk_input,
+        plan_out: *mut *mut kyty_shader_plan,
+        link_id: *mut u64,
+        function_code: *mut *const u32,
+        function_code_dwords: *mut u32,
+        error: *mut kyty_shader_error,
+    ) -> kyty_shader_status;
+    pub fn kyty_shader_call_program_release(program: *mut kyty_shader_call_program);
     pub fn kyty_shader_install_walker_fault_handler() -> kyty_shader_status;
 
     pub fn kyty_shader_emit(
@@ -789,6 +835,7 @@ mod tests {
         assert_eq!(size_of::<kyty_shader_recipe>(), 120);
         assert_eq!(size_of::<kyty_shader_module_info>(), 408);
         assert_eq!(size_of::<kyty_shader_buffer_resource>(), 56);
+        assert_eq!(size_of::<kyty_shader_compute_input_fields>(), 72);
         assert_eq!(size_of::<kyty_shader_image_resource>(), 80);
         assert_eq!(size_of::<kyty_shader_sampler_resource>(), 40);
         assert_eq!(size_of::<kyty_shader_rect_parameter>(), 12);
