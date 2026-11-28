@@ -112,6 +112,15 @@ fn synthetic_round_trip() {
     assert_eq!(g.passes()[3].op_count(), 0);
     assert_eq!(g.pass_of_op(5).unwrap().pass, 1);
     assert!(g.pass_of_op(99).is_none());
+    // GPU-written buffer ranges.
+    assert_eq!(
+        g.gpu_buffer_ranges(),
+        &[(0x800_0000, 0x800_2000), (0x900_0000, 0x900_1000)]
+    );
+    assert!(g.overlaps_gpu_buffer(0x800_1ff0, 0x100));
+    assert!(g.overlaps_gpu_buffer(0x7ff_ff00, 0x101));
+    assert!(!g.overlaps_gpu_buffer(0x7ff_ff00, 0x100));
+    assert!(!g.overlaps_gpu_buffer(0x800_2000, 0x100));
     // Everything hashes.
     t.verify_data().unwrap();
 }

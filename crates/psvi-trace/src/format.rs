@@ -91,6 +91,9 @@ pub mod section_kind {
     pub const GOLDEN_PASS: u32 = 5;
     /// `golden`: which pass target is the presented frame; `a` = pass number.
     pub const GOLDEN_FINAL: u32 = 6;
+    /// `gpu-state`: guest buffer ranges the GPU had written at the start boundary (their
+    /// contents are in the pages); payload: version, count, then (address, bytes) u64 pairs.
+    pub const GPU_BUFFER_RANGES: u32 = 7;
 }
 
 pub const IMAGE_FORMAT_RGBA8: u32 = 1;

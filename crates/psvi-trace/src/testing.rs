@@ -415,6 +415,7 @@ pub fn write_synth_gold(dir: &Path) -> std::io::Result<SynthGold> {
     sg.images.push((4, 0x1000_4000, vec![]));
     std::fs::write(dir.join("gpu-state/images.jsonl"), lines.join("\n") + "\n")?;
     std::fs::write(dir.join("gpu-state/data.bin"), &sb.data)?;
+    std::fs::write(dir.join("flushed.txt"), "0x8000000 0x2000\n0x9000000 0x1000\n")?;
     std::fs::write(
         dir.join("gpu-state/summary.json"),
         "{\"format\":\"kyty-psvi-gold-state\",\"format_version\":1}",

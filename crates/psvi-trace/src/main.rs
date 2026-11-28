@@ -151,10 +151,11 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
     );
     if let Some(g) = &rep.gold {
         println!(
-            "gpu-state: {} images, {} subresources ({} without data), {:.1} MiB referenced, {:.1} MiB stored in {} blobs, {:.2} s",
+            "gpu-state: {} images, {} subresources ({} without data), {} GPU-written buffer ranges, {:.1} MiB referenced, {:.1} MiB stored in {} blobs, {:.2} s",
             g.gpu_images,
             g.gpu_subresources,
             g.gpu_subresources_without_data,
+            g.gpu_buffer_ranges,
             mib(g.gpu.referenced_bytes),
             mib(g.gpu.file_bytes),
             g.gpu.unique_blobs,

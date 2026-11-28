@@ -775,6 +775,25 @@ pub fn encode_golden_final(pass: u32, target: u32) -> Vec<u8> {
     e.0
 }
 
+/// GPU_BUFFER_RANGES payload: version, count, (address, bytes) pairs.
+pub fn encode_buffer_ranges(ranges: &[(u64, u64)]) -> Vec<u8> {
+    let mut e = Enc::default();
+    e.u32(GOLD_RECORD_VERSION);
+    e.u32(ranges.len() as u32);
+    for &(a, n) in ranges {
+        e.u64(a);
+        e.u64(n);
+    }
+    e.0
+}
+
+fn decode_buffer_ranges(b: &[u8]) -> Result<Vec<(u64, u64)>> {
+    let mut d = Dec::new(b, "gpu buffer ranges");
+    d.version()?;
+    let n = d.count(16)?;
+    (0..n).map(|_| Ok((d.u64()?, d.u64()?))).collect()
+}
+
 fn decode_golden_final(b: &[u8]) -> Result<(u32, u32)> {
     let mut d = Dec::new(b, "golden final");
     d.version()?;
@@ -842,6 +861,8 @@ pub struct GoldIndex {
     max_end: Vec<u64>,
     passes: Vec<GoldenPass>,
     final_target: Option<(usize, usize)>,
+    /// GPU-written buffer ranges at the start boundary, sorted, as (start, end).
+    buffer_ranges: Vec<(u64, u64)>,
 }
 
 impl GoldIndex {
@@ -874,8 +895,15 @@ impl GoldIndex {
                     check(&s.data, gpu_data_len, "gpu-state")?;
                 }
                 gi.gpu_images.push(img);
+            } else if kind == section_kind::GPU_BUFFER_RANGES {
+                gi.buffer_ranges.extend(
+                    decode_buffer_ranges(p)?
+                        .into_iter()
+                        .map(|(a, n)| (a, a.saturating_add(n))),
+                );
             }
         }
+        gi.buffer_ranges.sort_unstable();
         let mut final_pass = None;
         for (kind, p) in golden {
             match kind {
@@ -923,6 +951,23 @@ impl GoldIndex {
 
     pub fn passes(&self) -> &[GoldenPass] {
         &self.passes
+    }
+
+    /// Guest buffer ranges `(start, end)` the GPU had written at the start boundary.
+    pub fn gpu_buffer_ranges(&self) -> &[(u64, u64)] {
+        &self.buffer_ranges
+    }
+
+    /// Whether `[addr, addr + len)` overlaps a GPU-written buffer range.
+    pub fn overlaps_gpu_buffer(&self, addr: u64, len: u64) -> bool {
+        let end = addr.saturating_add(len.max(1));
+        let i = self.buffer_ranges.partition_point(|r| r.0 < end);
+        // Ranges are disjoint in practice; check the few that start before `end`.
+        self.buffer_ranges[..i]
+            .iter()
+            .rev()
+            .take(64)
+            .any(|r| r.1 > addr)
     }
 
     /// The presented frame: (pass index, target index).

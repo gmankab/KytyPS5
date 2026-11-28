@@ -50,6 +50,8 @@ pub struct GoldReport {
     pub gpu_images: u64,
     pub gpu_subresources: u64,
     pub gpu_subresources_without_data: u64,
+    /// GPU-written buffer ranges at capture start (`flushed.txt`).
+    pub gpu_buffer_ranges: u64,
     pub gpu: BlobStats,
     pub passes: u64,
     pub flips: u64,
@@ -64,6 +66,7 @@ pub struct GoldReport {
 /// Whether a capture directory holds golden data.
 pub fn has_gold(capture_dir: &Path) -> bool {
     capture_dir.join("gpu-state/images.jsonl").is_file()
+        || capture_dir.join("flushed.txt").is_file()
         || capture_dir.join("golden/passes.jsonl").is_file()
 }
 
@@ -367,6 +370,27 @@ pub fn add_gold(capture_dir: &Path, w: &mut TraceWriter, opts: &GoldOptions) -> 
                 payload: encode_gpu_image(&img),
             });
         }
+    }
+    let flushed = capture_dir.join("flushed.txt");
+    if flushed.is_file() {
+        let text = std::fs::read_to_string(&flushed).map_err(|e| Error::io(&flushed, e))?;
+        let mut ranges = Vec::new();
+        for line in text.lines() {
+            let mut f = line.split_whitespace();
+            if let (Some(a), Some(n)) = (f.next(), f.next())
+                && let (Some(a), Some(n)) = (parse_u64(a), parse_u64(n))
+            {
+                ranges.push((a, n));
+            }
+        }
+        rep.gpu_buffer_ranges = ranges.len() as u64;
+        w.add_gpu_state(SectionInput {
+            kind: section_kind::GPU_BUFFER_RANGES,
+            flags: 0,
+            frame: 0,
+            a: 0,
+            payload: crate::gold::encode_buffer_ranges(&ranges),
+        });
     }
     rep.gpu = w.blob_stats().0;
     rep.t_gpu_state = t.elapsed();
