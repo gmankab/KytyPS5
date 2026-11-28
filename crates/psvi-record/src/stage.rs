@@ -247,16 +247,17 @@ impl<'c> RecordStage<'c> {
         });
         report.pipeline_wait_ns = pipelines.wait_ns();
         report.wall_ns = t0.elapsed().as_nanos() as u64;
-        result?;
-        // Keep the pipelines alive until the frame's last batch completed.
-        if submit {
-            if let Some(&last) = report.batch_values.last() {
-                let keep = pipelines.keepalive();
-                if !keep.is_empty() {
-                    queue.timeline().defer_until(last, keep);
-                }
+        // Pin every pipeline the recorded buffers reference until the GPU passed the last value
+        // submitted so far (also when the frame failed half-way: earlier batches may be in
+        // flight). Held by the table from record time until here.
+        let keep = pipelines.keepalive();
+        if !keep.is_empty() {
+            let last = queue.timeline().last_submitted();
+            if last > 0 {
+                queue.timeline().defer_until(last, keep);
             }
         }
+        result?;
         Ok(report)
     }
 
