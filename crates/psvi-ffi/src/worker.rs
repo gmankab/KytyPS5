@@ -824,7 +824,7 @@ impl Worker {
         let on = u8::from(self.intake.enabled.load(Relaxed));
         let opsf = ops.max(1) as f64;
         let line = format!(
-            "PSVI t={now_s:.1} dt={:.1} on={on} eng={} view={} verify={} rec={} frames={frames} ev={} rel/f={:.1} seg/f={:.1} draws/f={:.0} disp/f={:.0} \
+            "PSVI t={now_s:.1} dt={:.1} on={on} eng={} view={} verify={} wake={} rec={} frames={frames} ev={} rel/f={:.1} seg/f={:.1} draws/f={:.0} disp/f={:.0} \
              lbl/f={:.1} eop/f={:.1} drains/f={:.1} waits/f={:.1} unsup={} faults={} unk_op={} absent={} csub={} \
              rel_unmatched={} rel_walked={} seg_err={} tail_mism={} resync={} resets={} drop={} \
              qmax={} lag_us_p50={} p99={} max_interval={} scan_cpu_ms={:.1} scan_cpu_ms/f={:.3} busy_ms/f={:.3} busy_ns/op={:.0} cpu_ns/op={:.0} \
@@ -834,6 +834,7 @@ impl Worker {
             r.engine,
             u8::from(self.mem.view_on.load(Relaxed)),
             u8::from(r.verify),
+            self.intake.wake_min_pending.load(Relaxed),
             u8::from(self.mem.recording()),
             s.processed - l.processed,
             per(c.get(C::EvRelease), frames),
