@@ -5,7 +5,7 @@
 
 use psvi_ir::state::{CX_NUM, GROUP_COUNT, Group, GroupId, RegSpace, SH_NUM, SnapshotId};
 use psvi_ir::{GroupVersion, SegmentOutput};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
 
 /// User-config registers kept per snapshot (the state groups' window is 0x200..0x400).

@@ -19,6 +19,7 @@ pub mod regs;
 pub mod resolve;
 pub mod run;
 pub mod stage;
+pub mod targets;
 pub mod verify;
 pub mod work;
 

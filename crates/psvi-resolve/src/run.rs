@@ -867,6 +867,34 @@ fn scale(
         out.ops.len(),
         out == reference
     );
+    {
+        // Render-target set changes between consecutive draws (pass-boundary candidates).
+        let (mut changes, mut draws, mut with_depth, mut ro_depth) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut prev = None;
+        for o in &reference.ops {
+            if let psvi_ir::resolved::ResolvedKind::Draw(w) = &o.kind {
+                draws += 1;
+                let key = w.targets.map(|t| {
+                    (
+                        t.color.map(|c| c.map(|c| (c.image, c.window))),
+                        t.depth.map(|d| (d.image, d.window)),
+                    )
+                });
+                if let Some(t) = &w.targets {
+                    with_depth += usize::from(t.depth.is_some());
+                    ro_depth += usize::from(t.depth.is_some_and(|d| d.depth_read_only));
+                }
+                if prev != Some(key) {
+                    changes += 1;
+                    prev = Some(key);
+                }
+            }
+        }
+        println!(
+            "  render targets: {draws} draws, {changes} target-set changes (image identity + window), {with_depth} with depth ({ro_depth} read-only)"
+        );
+    }
     for &n in &cfg.scale_threads {
         stage.threads = n;
         let c0 = stage.counters;
@@ -874,19 +902,19 @@ fn scale(
         let mut best = Duration::MAX;
         let mut best_pre = Duration::ZERO;
         let mut same = true;
-        if n == 1 {
-            perf_ctl("enable");
-        }
         for _ in 0..reps {
+            if n == 1 {
+                perf_ctl("enable");
+            }
             let (e, pre) = pass(stage, &mut out);
+            if n == 1 {
+                perf_ctl("disable");
+            }
             same &= out == reference;
             if e < best {
                 best = e;
                 best_pre = pre;
             }
-        }
-        if n == 1 {
-            perf_ctl("disable");
         }
         let c = stage.counters;
         let ph = stage.phase_ns;

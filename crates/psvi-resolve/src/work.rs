@@ -148,6 +148,8 @@ pub struct WorkOp {
     pub details: Span32,
     /// Must be redone serially (call program, unknown heap root, too many acquisitions).
     pub serial: bool,
+    /// Draws: the render-target set.
+    pub targets: Option<psvi_ir::resolved::RenderTargets>,
     pub counters: OpCounters,
 }
 
@@ -446,6 +448,7 @@ impl Shared<'_> {
                     d.kind,
                     DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
                 );
+                op.targets = crate::targets::render_targets(regs);
                 OpKind::Draw { indirect, offsets }
             }
             _ => {

@@ -295,14 +295,23 @@ impl ProgramKey {
         user_data_count: u32,
         static_state: &[u32],
     ) -> u64 {
-        let mut h = xxhash_rust::xxh3::Xxh3::new();
-        h.update(&stage.to_le_bytes());
-        h.update(&hash.to_le_bytes());
-        h.update(&user_data_count.to_le_bytes());
-        for w in static_state {
-            h.update(&w.to_le_bytes());
+        // One-shot hash over a stack buffer (the streaming hasher costs more for short keys).
+        let mut buf = [0u8; 16 + 4 * 64];
+        let n = 16 + 4 * static_state.len();
+        let mut heap;
+        let b: &mut [u8] = if n <= buf.len() {
+            &mut buf[..n]
+        } else {
+            heap = vec![0u8; n];
+            &mut heap
+        };
+        b[0..4].copy_from_slice(&stage.to_le_bytes());
+        b[4..12].copy_from_slice(&hash.to_le_bytes());
+        b[12..16].copy_from_slice(&user_data_count.to_le_bytes());
+        for (c, w) in b[16..].chunks_exact_mut(4).zip(static_state) {
+            c.copy_from_slice(&w.to_le_bytes());
         }
-        h.digest()
+        xxhash_rust::xxh3::xxh3_64(b)
     }
 
     /// XXH3 of the store's IoKey bytes (the library's digest).

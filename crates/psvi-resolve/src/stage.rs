@@ -620,7 +620,7 @@ impl<'p> ResolveStage<'p> {
                 address: o.indirect_args,
                 bytes: 12,
             }),
-            targets: None,
+            targets: o.targets,
             state: None,
         };
         let kind = if o.dispatch {
