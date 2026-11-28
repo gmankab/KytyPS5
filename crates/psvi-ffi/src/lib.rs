@@ -1,21 +1,27 @@
-//! The C interface the emulator links or loads (ARCHITECTURE §4.4 layer 4, milestone M6 step 1).
+//! The C interface the emulator links or loads (ARCHITECTURE §4.4 layer 4, milestone M6).
 //!
 //! PSVI runs as an **observer**: the emulator keeps doing everything it does (in practice with
 //! its null GPU), and forwards the intake events to PSVI at the points E1 identifies: submit,
-//! rewind release, compute submit, flip, suspend point, shader registration. PSVI scans the live
-//! command stream and reports counters; it writes nothing to guest memory, so it cannot stall
-//! the game.
+//! rewind release, compute submit, flip, suspend point, shader registration. PSVI runs the
+//! backend pipeline (`psvi-backend`, the same code the replay server runs) on the live stream
+//! and reports counters; it writes nothing to guest memory, so it cannot stall the game.
+//!
+//! One pipeline, two hosts: the emulator hands over the backend's own host table
+//! (`psvi_host::abi::HostVTable`: read, zero-copy view, log), and the pipeline reads guest
+//! memory through `psvi_backend::ffi::VtTimeline`, exactly as under `psvi-replayd`. The same
+//! [`Runtime`] also runs offline over a trace ([`trace_host`], the `psvi-ffi-replay` tool), so
+//! live and replay numbers come from identical code.
 //!
 //! Threads:
 //! - **game threads** call the hooks ([`intake::Intake`]): build a 48-byte event, `try_send` it
-//!   into a bounded queue, done. No guest reads, no locks, no wake-ups (the scan thread polls);
-//!   a full queue drops the event and counts it.
-//! - **the scan thread** ([`worker::Worker`]) drains the queue in order, reads guest memory only
-//!   through the host's fault-free read callback ([`host::HostMemory`]), runs the scan stage
-//!   ([`engine::Engine`]) and logs one `PSVI ...` line per interval plus `PSVI-JSON` snapshots.
+//!   into a bounded queue, wake the scan thread only if it is parked. No guest reads, no locks.
+//! - **the scan thread** (`worker`) blocks on the queue, feeds the pipeline in batches, logs a
+//!   `PSVI ...` line per interval plus `PSVI-JSON` snapshots, records traces on request
+//!   ([`record`]).
 //!
 //! All state hangs off the [`Runtime`] the C side holds; no statics. `unsafe` only at the FFI
-//! edge (`ffi`, `host`, `cputime`), each block documented.
+//! edge (`ffi`, `host`, `cputime`, `perf`, `trace_host`, one cast in `memory`), each block
+//! documented.
 
 #![deny(unsafe_code)]
 
@@ -26,11 +32,18 @@ mod ffi;
 pub mod hist;
 pub mod host;
 pub mod intake;
+pub mod memory;
+pub mod perf;
+pub mod record;
+pub mod trace_host;
 mod worker;
 
+pub use worker::{FrameStat, ORIGIN_RESYNC, hash_segment, reg_writes};
+
 use abi::PsviFfiCounters;
-use host::{HostLog, HostMemory};
+use host::HostLog;
 use intake::{Intake, Msg};
+use memory::LiveMemory;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -52,30 +65,69 @@ pub enum Error {
 pub struct Config {
     /// Queue slots between the hooks and the scan thread (events beyond are dropped).
     pub queue_capacity: usize,
-    /// Sleep of the scan thread when the queue is empty, µs.
-    pub poll_us: u64,
     /// Seconds between `PSVI` report lines.
     pub report_seconds: f64,
     /// A `PSVI-JSON` snapshot every this many reports (and at shutdown).
     pub json_every: u64,
     /// Every 2^n-th hook call is timed.
     pub hook_sample_shift: u32,
-    /// Register-file hashes after every segment (verify output; costs scan time).
+    /// Verification outputs (option `verify`): register-file hashes after every segment and the
+    /// self-containment check, each further gated by its own switch below.
+    pub verify: bool,
     pub hash_segments: bool,
+    pub self_containment: bool,
+    /// Zero-copy reads through the host's view callback (option `view`).
+    pub view: bool,
+    /// 0 = backend pipeline, 1 = legacy engine (scanner driven directly, copy per read).
+    pub engine: u8,
+    /// Events per pipeline step at most (a step never spans a frame boundary).
+    pub batch_max: usize,
+    /// Wake a parked scan thread only when this many events wait (suspend points always do).
+    pub wake_min_pending: u64,
+    /// Synthesise a submit at a release no parked walk waits for (live: on; replaying a
+    /// recorded trace: off, the trace holds the synthesised submits).
+    pub resync: bool,
+    /// Hardware counters of the scan thread (Linux perf_event).
+    pub perf: bool,
     /// Start with the observer on (else it waits for `psvi_ffi_set_enabled(1)`).
     pub start_enabled: bool,
+    /// Directory for live recordings (option `record`); nothing is recorded without it.
+    pub record_dir: Option<String>,
+    /// Name prefix of recording directories.
+    pub record_prefix: String,
+    /// Frames per recording.
+    pub record_frames: usize,
+    /// Frames logged before and after a recording (normal path) for the calibration.
+    pub record_context_frames: usize,
+    /// Start recording this many frames at the first frame (tests, offline tools).
+    pub record_frames_at_start: usize,
+    /// Log every frame's statistics as a `PSVI-FRAME {json}` line (offline tools).
+    pub log_frames: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             queue_capacity: 1 << 16,
-            poll_us: 100,
             report_seconds: 5.0,
             json_every: 6,
             hook_sample_shift: 4,
-            hash_segments: false,
+            verify: true,
+            hash_segments: true,
+            self_containment: true,
+            view: true,
+            engine: 0,
+            batch_max: 1024,
+            wake_min_pending: 1,
+            resync: true,
+            perf: true,
             start_enabled: true,
+            record_dir: None,
+            record_prefix: "live".into(),
+            record_frames: 8,
+            record_context_frames: 24,
+            record_frames_at_start: 0,
+            log_frames: false,
         }
     }
 }
@@ -87,13 +139,6 @@ impl Config {
         }
         serde_json::from_slice(b).map_err(|e| Error::Config(e.to_string()))
     }
-
-    pub fn scan_config(&self) -> psvi_scan::ScanConfig {
-        psvi_scan::ScanConfig {
-            hash_segments: self.hash_segments,
-            ..Default::default()
-        }
-    }
 }
 
 /// One PSVI observer: the queue, the scan thread and what it publishes.
@@ -104,17 +149,18 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Starts the scan thread.
-    pub fn start(cfg: Config, mem: HostMemory, log: HostLog) -> Result<Self, Error> {
+    /// Starts the scan thread over `mem`.
+    pub fn start(cfg: Config, mem: LiveMemory, log: HostLog) -> Result<Self, Error> {
         let (tx, rx) = std::sync::mpsc::sync_channel(cfg.queue_capacity.clamp(16, 1 << 24));
-        let intake = Arc::new(Intake::new(tx, cfg.hook_sample_shift));
+        let intake = Arc::new(Intake::new(tx, cfg.hook_sample_shift, cfg.wake_min_pending));
         intake.enabled.store(cfg.start_enabled, Relaxed);
+        mem.view_on.store(cfg.view, Relaxed);
         let published = Arc::new(Mutex::new(Published::default()));
         let w = Worker {
             cfg,
             rx,
             intake: intake.clone(),
-            mem,
+            mem: Arc::new(mem),
             log,
             published: published.clone(),
         };
@@ -134,6 +180,21 @@ impl Runtime {
         &self.intake
     }
 
+    /// Changes an option (applied by the scan thread between events, in queue order).
+    /// Known: `view`, `engine`, `verify`, `record`, `wake_min`, `batch`, `reset`.
+    pub fn set_option(&self, name: &str, value: i64) -> bool {
+        if !matches!(
+            name,
+            "view" | "engine" | "verify" | "record" | "wake_min" | "batch" | "reset"
+        ) {
+            return false;
+        }
+        self.intake.send_control_nowait(Msg::Option {
+            name: name.to_string(),
+            value,
+        })
+    }
+
     /// Counters as of the last report, with the live hook figures.
     pub fn counters(&self) -> PsviFfiCounters {
         let mut c = self
@@ -150,6 +211,7 @@ impl Runtime {
         c.hook_samples = i.hook_samples.load(Relaxed);
         c.hook_ns_total = i.hook_ns_total.load(Relaxed);
         c.hook_ns_max = i.hook_ns_max.load(Relaxed);
+        c.wakes = i.wakes.load(Relaxed);
         c
     }
 

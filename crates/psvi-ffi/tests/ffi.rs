@@ -1,7 +1,7 @@
 //! The C interface end to end, driven like the emulator drives it: a host with a guest memory
 //! behind a read callback, hooks from the test thread, counters and the log afterwards.
 
-use psvi_ffi::abi::{FFI_ABI_VERSION, PsviFfiCounters, PsviFfiHost};
+use psvi_ffi::abi::{FFI_ABI_VERSION, HostVTable, PsviFfiCounters};
 use psvi_pm4::Packet;
 use psvi_pm4::encode::Builder;
 use std::ffi::c_void;
@@ -9,13 +9,14 @@ use std::sync::Mutex;
 
 unsafe extern "C" {
     fn psvi_ffi_abi_version() -> u32;
-    fn psvi_ffi_create(host: *const PsviFfiHost, config: *const u8, len: usize) -> *mut c_void;
+    fn psvi_ffi_create(host: *const HostVTable, config: *const u8, len: usize) -> *mut c_void;
     fn psvi_ffi_submit(ctx: *const c_void, queue: u32, addr: u64, dwords: u32);
     fn psvi_ffi_release(ctx: *const c_void, rewind: u64, exposed: u32);
     fn psvi_ffi_flip(ctx: *const c_void, flip: u64);
     fn psvi_ffi_suspend_point(ctx: *const c_void);
     fn psvi_ffi_shader(ctx: *const c_void, addr: u64, ty: u32, bytes: u32);
     fn psvi_ffi_set_enabled(ctx: *const c_void, on: i32);
+    fn psvi_ffi_set_option(ctx: *const c_void, name: *const u8, len: usize, value: i64) -> i32;
     fn psvi_ffi_counters(ctx: *const c_void, out: *mut PsviFfiCounters) -> i32;
     fn psvi_ffi_report(ctx: *const c_void, out: *mut u8, cap: usize, needed: *mut usize) -> i32;
     fn psvi_ffi_shutdown(ctx: *const c_void);
@@ -48,7 +49,23 @@ impl Guest {
     }
 }
 
-unsafe extern "C" fn read(ctx: *const c_void, addr: u64, out: *mut u8, len: usize) -> i32 {
+unsafe extern "C" fn read(
+    ctx: *const c_void,
+    _seq: u64,
+    addr: u64,
+    out: *mut u8,
+    len: usize,
+    fault: *mut u64,
+) -> i32 {
+    let r = read_now(ctx, addr, out, len);
+    if r != 0 && !fault.is_null() {
+        // SAFETY: valid slot (ABI).
+        unsafe { *fault = addr };
+    }
+    r
+}
+
+fn read_now(ctx: *const c_void, addr: u64, out: *mut u8, len: usize) -> i32 {
     // SAFETY: ctx is the test's Guest; out is valid for len bytes (interface contract).
     let g = unsafe { &*(ctx as *const Guest) };
     let dw = g.dw.lock().unwrap();
@@ -73,12 +90,13 @@ unsafe extern "C" fn log(ctx: *const c_void, msg: *const u8, len: usize) {
     g.log.lock().unwrap().push(s.to_string());
 }
 
-fn host(g: &Guest) -> PsviFfiHost {
-    PsviFfiHost {
-        size: size_of::<PsviFfiHost>() as u32,
-        abi_version: FFI_ABI_VERSION,
+fn host(g: &Guest) -> HostVTable {
+    HostVTable {
+        size: size_of::<HostVTable>() as u32,
+        abi_version: psvi_host::abi::ABI_VERSION,
         ctx: g as *const Guest as *const c_void,
-        read: Some(read),
+        read,
+        view: None,
         log: Some(log),
     }
 }
@@ -166,6 +184,10 @@ fn version_and_bad_arguments() {
     // SAFETY: no preconditions / null pointers are documented no-ops.
     unsafe {
         assert_eq!(psvi_ffi_abi_version(), FFI_ABI_VERSION);
+        assert_eq!(
+            psvi_ffi_set_option(std::ptr::null(), b"view".as_ptr(), 4, 1),
+            -1
+        );
         assert!(psvi_ffi_create(std::ptr::null(), std::ptr::null(), 0).is_null());
         psvi_ffi_submit(std::ptr::null(), 0, 0, 0);
         psvi_ffi_shutdown(std::ptr::null());
@@ -187,7 +209,7 @@ fn version_and_bad_arguments() {
 #[test]
 fn live_chain_is_scanned_on_the_scan_thread() {
     let g = Guest::new();
-    let ctx = create(&g, r#"{"report_seconds": 60, "poll_us": 50}"#);
+    let ctx = create(&g, r#"{"report_seconds": 60}"#);
     assert!(!ctx.is_null());
     let (n0, r0) = buffer(&g, 0, 1);
     let (n1, r1) = buffer(&g, 0x400, 2);
@@ -250,7 +272,7 @@ fn full_queue_drops_instead_of_blocking() {
     let g = Guest::new();
     let ctx = create(
         &g,
-        r#"{"queue_capacity": 16, "poll_us": 100000, "report_seconds": 60}"#,
+        r#"{"queue_capacity": 16, "wake_min_pending": 1000000, "report_seconds": 60}"#,
     );
     assert!(!ctx.is_null());
     // SAFETY: live ctx.

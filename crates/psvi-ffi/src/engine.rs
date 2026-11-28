@@ -1,9 +1,7 @@
-//! The consumer side: the scan stage driven by queued intake events, plus the statistics the
-//! live validation needs (self-containment set, release-to-scan lag, stage time).
-//!
-//! Until the backend pipeline exposes the scan stage through its own interface, the engine
-//! drives `psvi_scan::Scanner` directly with the one intake event type (`psvi_ir::IntakeEvent`,
-//! re-exported by `psvi-host`; its 48-byte form is the backend's C interface encoding).
+//! The LEGACY engine (option `engine = 1`): the observer's first version, which drove
+//! `psvi_scan::Scanner` directly instead of the backend pipeline, with every guest read copied
+//! through the host callback. Kept only as a measured factor in the live/replay comparison;
+//! the default path is the backend pipeline (`worker`).
 
 use crate::hist::Hist;
 use psvi_ir::{IntakeEvent, IntakeKind, RegRef, SegmentOutput};
@@ -148,6 +146,11 @@ impl Engine {
     /// Events taken so far (cheap; no counter copy).
     pub fn processed(&self) -> u64 {
         self.stats.processed
+    }
+
+    /// Takes the self-containment counts gathered since the last call.
+    pub fn take_read_before_write(&mut self) -> Vec<(RegRef, u64)> {
+        std::mem::take(&mut self.rbw).into_iter().collect()
     }
 
     pub fn read_before_write_len(&self) -> usize {

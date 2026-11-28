@@ -10,7 +10,14 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[[bin]]
+name = "psvi-ffi-replay"
+path = "src/bin/psvi-ffi-replay.rs"
+
 [dependencies]
+psvi-backend = { path = "../psvi-backend" }
+psvi-trace = { workspace = true, default-features = false }
+xxhash-rust.workspace = true
 psvi-host = { workspace = true, default-features = false }
 psvi-ir.workspace = true
 psvi-scan.workspace = true

@@ -1,13 +1,18 @@
 //! The C layouts of the interface (mirrored by hand in `include/psvi_ffi.h`; the layout tests in
 //! this module and the header's static asserts keep both in step).
 //!
-//! The emulator hands PSVI a [`PsviFfiHost`]: one fault-free guest read callback and an optional
-//! log sink. Everything else crosses as plain integers.
+//! The emulator hands PSVI the backend's own host description, `psvi_host::abi::HostVTable`:
+//! a guest read callback, an optional zero-copy view callback and an optional log sink. The
+//! same table is what the replay server gives the backend, so the live path and the replay
+//! path drive the pipeline through the same memory adapter (`psvi_backend::ffi::VtTimeline`).
+//! Everything else crosses as plain integers.
 
-use std::ffi::c_void;
+pub use psvi_host::abi::HostVTable;
 
 /// Bumped on any change of this module's layouts or of the exported functions.
-pub const FFI_ABI_VERSION: u32 = 1;
+/// 2: `psvi_ffi_create` takes `psvi_host::abi::HostVTable` (read with event seq and fault
+/// address, optional view); `psvi_ffi_set_option`; counters grew (wakes, parks, perf).
+pub const FFI_ABI_VERSION: u32 = 2;
 
 /// Status codes of the `i32` results.
 pub mod status {
@@ -17,6 +22,8 @@ pub mod status {
     pub const TOO_SMALL: i32 = -2;
     /// A Rust panic was caught at the boundary.
     pub const PANIC: i32 = -3;
+    /// `psvi_ffi_set_option`: the name is not an option.
+    pub const UNKNOWN_OPTION: i32 = -5;
 }
 
 /// Event kinds as they appear in the queue (the values of `psvi_host::EventKind::raw`).
@@ -27,30 +34,6 @@ pub mod kind {
     pub const FLIP: u16 = 4;
     pub const SUSPEND_POINT: u16 = 5;
     pub const SHADER: u16 = 6;
-}
-
-/// Reads `len` bytes of guest memory at `addr` into `out`. Returns 0 on success, non-zero when
-/// the range is not readable. MUST NOT fault and MUST NOT block on the emulator's GPU thread:
-/// in KytyPS5 this is `LibKernel::Memory::TryReadBacking`, a lock-free copy through the backing
-/// alias that the GPU page tracker never protects (E1 §5.3, §6.1). Called only on PSVI's own
-/// thread, never on a game thread.
-pub type ReadFn =
-    unsafe extern "C" fn(ctx: *const c_void, addr: u64, out: *mut u8, len: usize) -> i32;
-
-/// Writes one UTF-8 line (no trailing newline) to the emulator's log.
-pub type LogFn = unsafe extern "C" fn(ctx: *const c_void, msg: *const u8, len: usize);
-
-/// What the emulator offers.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PsviFfiHost {
-    /// `sizeof(PsviFfiHost)` as the host saw it.
-    pub size: u32,
-    /// [`FFI_ABI_VERSION`] as the host saw it.
-    pub abi_version: u32,
-    pub ctx: *const c_void,
-    pub read: Option<ReadFn>,
-    pub log: Option<LogFn>,
 }
 
 /// A snapshot of the counters (cumulative since create).
@@ -83,10 +66,16 @@ pub struct PsviFfiCounters {
     pub hook_ns_max: u64,
     /// CPU time of the scan thread (0 where the platform cannot tell).
     pub scan_thread_cpu_ns: u64,
-    /// Wall time inside the scan stage.
+    /// Wall time inside the pipeline.
     pub scan_busy_ns: u64,
     /// Release-to-scan-done lag, maximum.
     pub lag_us_max: u64,
+    /// Hooks that woke the parked scan thread (each one system call on a game thread).
+    pub wakes: u64,
+    /// Times the scan thread parked on an empty queue.
+    pub parks: u64,
+    /// User-space instructions retired by the scan thread (0 without a PMU counter).
+    pub scan_instructions: u64,
 }
 
 #[cfg(test)]
@@ -96,9 +85,9 @@ mod tests {
     #[test]
     fn layouts_match_the_header() {
         // Keep in step with include/psvi_ffi.h.
-        assert_eq!(std::mem::size_of::<PsviFfiHost>(), 32);
-        assert_eq!(std::mem::align_of::<PsviFfiHost>(), 8);
-        assert_eq!(std::mem::size_of::<PsviFfiCounters>(), 21 * 8);
+        assert_eq!(std::mem::size_of::<HostVTable>(), 40);
+        assert_eq!(std::mem::align_of::<HostVTable>(), 8);
+        assert_eq!(std::mem::size_of::<PsviFfiCounters>(), 24 * 8);
         assert_eq!(kind::RELEASE, psvi_host::EventKind::Release.raw());
         assert_eq!(kind::SHADER, psvi_host::EventKind::ShaderRegistration.raw());
         assert_eq!(

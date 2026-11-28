@@ -8,8 +8,9 @@
 
 #![allow(unsafe_code)]
 
-use crate::abi::{FFI_ABI_VERSION, PsviFfiCounters, PsviFfiHost, status};
-use crate::host::{HostLog, HostMemory};
+use crate::abi::{FFI_ABI_VERSION, HostVTable, PsviFfiCounters, status};
+use crate::host::HostLog;
+use crate::memory::LiveMemory;
 use crate::{Config, Runtime};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -38,25 +39,27 @@ pub unsafe extern "C" fn psvi_ffi_abi_version() -> u32 {
 }
 
 /// Creates the observer and starts its scan thread. Returns null on a version or size
-/// mismatch, a missing read callback, a config that does not parse, or a failed thread start.
+/// mismatch, a config that does not parse, or a failed thread start.
 ///
 /// # Safety
-/// `host` must point at a valid [`PsviFfiHost`] whose callbacks and `ctx` stay valid (and are
-/// callable from any thread) until `psvi_ffi_destroy` returns; `config` must point at
-/// `config_len` readable bytes or be null with length 0.
+/// `host` must point at a valid [`HostVTable`] (the backend's host table, `psvi_host::abi`)
+/// whose callbacks and `ctx` stay valid (and are callable from any thread) until
+/// `psvi_ffi_destroy` returns, and whose `view` keeps every pointer it returns valid that long;
+/// `config` must point at `config_len` readable bytes or be null with length 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psvi_ffi_create(
-    host: *const PsviFfiHost,
+    host: *const HostVTable,
     config: *const u8,
     config_len: usize,
 ) -> *mut PsviFfi {
     let r = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller contract (null checked).
-        let h = unsafe { host.as_ref() }?;
-        if h.abi_version != FFI_ABI_VERSION || h.size as usize != size_of::<PsviFfiHost>() {
+        let h = *unsafe { host.as_ref() }?;
+        if h.abi_version != psvi_host::abi::ABI_VERSION
+            || h.size as usize != size_of::<HostVTable>()
+        {
             return None;
         }
-        let read = h.read?;
         let cfg_bytes: &[u8] = if config.is_null() || config_len == 0 {
             &[]
         } else {
@@ -75,7 +78,9 @@ pub unsafe extern "C" fn psvi_ffi_create(
             "PSVI: observer starting, config {}",
             serde_json::to_string(&cfg).unwrap_or_default()
         ));
-        let rt = Runtime::start(cfg, HostMemory::new(read, h.ctx), log).ok()?;
+        // SAFETY: the caller's contract above is exactly VtTimeline's.
+        let timeline = unsafe { psvi_backend::ffi::VtTimeline::new(h) };
+        let rt = Runtime::start(cfg.clone(), LiveMemory::new(timeline, cfg.view), log).ok()?;
         Some(Box::into_raw(Box::new(PsviFfi { rt })))
     }));
     r.ok().flatten().unwrap_or(std::ptr::null_mut())
@@ -157,6 +162,44 @@ pub unsafe extern "C" fn psvi_ffi_set_enabled(ctx: *const PsviFfi, on: i32) {
     // SAFETY: caller contract.
     if let Some(c) = unsafe { ctx_ref(ctx) } {
         guarded(|| c.rt.intake().set_enabled(on != 0));
+    }
+}
+
+/// Changes an option at run time (applied by the scan thread between events): `view` (0/1),
+/// `engine` (0 backend, 1 legacy), `verify` (0/1), `record` (>0: record the configured number
+/// of frames from the next frame), `wake_min` (n), `batch` (n), `reset`. Returns
+/// `PSVI_FFI_UNKNOWN_OPTION` for other names, `PSVI_FFI_BAD_ARG` if the message was lost.
+///
+/// # Safety
+/// `ctx` null or live; `name` valid for `len` bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_set_option(
+    ctx: *const PsviFfi,
+    name: *const u8,
+    len: usize,
+    value: i64,
+) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(c), false) = (unsafe { ctx_ref(ctx) }, name.is_null()) else {
+        return status::BAD_ARG;
+    };
+    // SAFETY: caller contract.
+    let bytes = unsafe { std::slice::from_raw_parts(name, len) };
+    let Ok(n) = std::str::from_utf8(bytes) else {
+        return status::BAD_ARG;
+    };
+    match catch_unwind(AssertUnwindSafe(|| c.rt.set_option(n, value))) {
+        Ok(true) => status::OK,
+        Ok(false)
+            if !matches!(
+                n,
+                "view" | "engine" | "verify" | "record" | "wake_min" | "batch" | "reset"
+            ) =>
+        {
+            status::UNKNOWN_OPTION
+        }
+        Ok(false) => status::BAD_ARG,
+        Err(_) => status::PANIC,
     }
 }
 

@@ -387,6 +387,11 @@ impl<'h> Backend<'h> {
         }
     }
 
+    /// The scan stage's counters (cheap: no copy; for hosts that react per event).
+    pub fn scan_counters(&self) -> &psvi_scan::Counters {
+        self.pipeline.scan.scanner().counters()
+    }
+
     /// Takes the per-segment records collected so far (with `segments` in the config), so a
     /// long-running host can consume them incrementally instead of letting them accumulate.
     pub fn take_segments(&mut self) -> Vec<SegmentSummary> {

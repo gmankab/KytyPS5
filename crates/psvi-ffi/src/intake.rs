@@ -1,13 +1,21 @@
 //! The producer side: what runs on the game's threads. Each hook builds one plain event and
 //! hands it to a bounded queue with `try_send`. No guest memory is read, no lock is held, and a
 //! full queue drops the event (counted) instead of blocking the game: PSVI is an observer.
-//! The scan thread polls the queue, so a hook never has to wake a sleeping thread.
+//!
+//! Waking: the scan thread blocks when the queue is empty (no polling, ARCHITECTURE §6). It
+//! announces that in `parked` before it re-checks the queue and parks; a hook reads the flag
+//! after its send (Dekker pattern, both sides SeqCst) and only then pays for a wake-up, a
+//! system call. While the scan thread is busy, which is when events arrive in bursts, a hook
+//! costs no system call. With `wake_min_pending > 1` a hook leaves a parked scan thread asleep
+//! until that many events wait (suspend points always wake), trading lag for fewer calls.
 
 use crate::abi::kind;
 use crate::hist::bucket;
 use psvi_host::IntakeEvent;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed, fence};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::thread::Thread;
 use std::time::Instant;
 
 /// A queue message.
@@ -18,6 +26,11 @@ pub enum Msg {
     },
     /// Start over with a fresh scan state (sent when the observer is switched back on).
     Reset,
+    /// An option change, applied by the scan thread between events.
+    Option {
+        name: String,
+        value: i64,
+    },
     /// Finish what is queued, then stop.
     Stop,
 }
@@ -32,6 +45,13 @@ pub struct Intake {
     pub processed: AtomicU64,
     pub enabled: AtomicBool,
     pub closed: AtomicBool,
+    /// The scan thread is parked or about to park (see the module comment).
+    pub parked: AtomicBool,
+    /// The scan thread, for wake-ups (set once it runs).
+    pub consumer: OnceLock<Thread>,
+    pub wakes: AtomicU64,
+    /// Wake a parked scan thread only when this many events wait (suspend points always wake).
+    pub wake_min_pending: AtomicU64,
     /// Every 2^shift-th hook call is timed.
     sample_mask: u64,
     pub hook_samples: AtomicU64,
@@ -41,7 +61,7 @@ pub struct Intake {
 }
 
 impl Intake {
-    pub fn new(tx: SyncSender<Msg>, sample_shift: u32) -> Self {
+    pub fn new(tx: SyncSender<Msg>, sample_shift: u32, wake_min_pending: u64) -> Self {
         Self {
             tx,
             seq: AtomicU64::new(0),
@@ -49,11 +69,43 @@ impl Intake {
             processed: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
             closed: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            consumer: OnceLock::new(),
+            wakes: AtomicU64::new(0),
+            wake_min_pending: AtomicU64::new(wake_min_pending.max(1)),
             sample_mask: (1u64 << sample_shift.min(20)) - 1,
             hook_samples: AtomicU64::new(0),
             hook_ns_total: AtomicU64::new(0),
             hook_ns_max: AtomicU64::new(0),
             hook_hist: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// Events offered and not yet finished by the scan thread.
+    pub fn pending(&self) -> u64 {
+        self.seq
+            .load(Relaxed)
+            .saturating_sub(self.dropped.load(Relaxed))
+            .saturating_sub(self.processed.load(Relaxed))
+    }
+
+    /// Wakes the scan thread if it is parked (and the policy wants it now).
+    #[inline]
+    fn maybe_wake(&self, urgent: bool) {
+        // Pairs with the scan thread's SeqCst store of `parked` + fence before its last
+        // queue check: either it sees our event, or we see `parked`.
+        fence(Ordering::SeqCst);
+        if !self.parked.load(Relaxed) {
+            return;
+        }
+        if !urgent && self.pending() < self.wake_min_pending.load(Relaxed) {
+            return;
+        }
+        if self.parked.swap(false, Ordering::AcqRel)
+            && let Some(t) = self.consumer.get()
+        {
+            self.wakes.fetch_add(1, Relaxed);
+            t.unpark();
         }
     }
 
@@ -76,10 +128,11 @@ impl Intake {
             dwords,
             aux,
         };
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-            self.tx.try_send(Msg::Event { ev, at })
-        {
-            self.dropped.fetch_add(1, Relaxed);
+        match self.tx.try_send(Msg::Event { ev, at }) {
+            Ok(()) => self.maybe_wake(kind == kind::SUSPEND_POINT),
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Relaxed);
+            }
         }
         if seq & self.sample_mask == 0 {
             let ns = at.elapsed().as_nanos() as u64;
@@ -87,6 +140,36 @@ impl Intake {
             self.hook_ns_total.fetch_add(ns, Relaxed);
             self.hook_ns_max.fetch_max(ns, Relaxed);
             self.hook_hist[bucket(ns)].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Offline hosts: an event with its flags, frame and origin as recorded (seq assigned
+    /// here, as for the hooks).
+    pub fn push_event(&self, mut ev: IntakeEvent) {
+        if !self.enabled.load(Relaxed) || self.closed.load(Relaxed) {
+            return;
+        }
+        let at = Instant::now();
+        ev.seq = self.seq.fetch_add(1, Relaxed);
+        let urgent = ev.kind == kind::SUSPEND_POINT;
+        // Offline: block instead of dropping (the replay must see every event).
+        let mut m = Msg::Event { ev, at };
+        loop {
+            match self.tx.try_send(m) {
+                Ok(()) => {
+                    self.maybe_wake(urgent);
+                    return;
+                }
+                Err(TrySendError::Full(back)) => {
+                    m = back;
+                    self.maybe_wake(true);
+                    std::thread::yield_now();
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.dropped.fetch_add(1, Relaxed);
+                    return;
+                }
+            }
         }
     }
 
@@ -125,14 +208,28 @@ impl Intake {
     /// missed, so the parked walks no longer describe the guest's chain.
     pub fn set_enabled(&self, on: bool) {
         let was = self.enabled.load(Relaxed);
-        if on && !was && self.tx.try_send(Msg::Reset).is_err() {
-            self.dropped.fetch_add(1, Relaxed);
+        if on && !was {
+            self.send_control_nowait(Msg::Reset);
         }
         self.enabled.store(on, Relaxed);
     }
 
+    /// Non-blocking send of a control message (lost when the queue is full: returns false);
+    /// wakes the scan thread.
+    pub fn send_control_nowait(&self, m: Msg) -> bool {
+        let ok = self.tx.try_send(m).is_ok();
+        if ok {
+            self.maybe_wake(true);
+        }
+        ok
+    }
+
     /// Blocking send of a control message (not used on game threads).
     pub fn send_control(&self, m: Msg) -> bool {
-        self.tx.send(m).is_ok()
+        // Wake first: a full queue only drains if the scan thread runs.
+        self.maybe_wake(true);
+        let ok = self.tx.send(m).is_ok();
+        self.maybe_wake(true);
+        ok
     }
 }
