@@ -29,7 +29,7 @@ fn main() -> ExitCode {
         eprintln!("psvi-shader built against the stub: set KYTY_SHADER_LIB_DIR at build time");
         return ExitCode::from(2);
     }
-    let _ = psvi_shader::init(false, true);
+    let _ = psvi_shader::init(false, std::env::var_os("PSVI_RESOLVE_VERBOSE").is_none());
     let t = Instant::now();
     let cap = match psvi_capture::Capture::open(&cap_dir) {
         Ok(c) => c,

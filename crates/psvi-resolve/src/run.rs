@@ -245,24 +245,7 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
                     ));
                 }
             }
-            let info = prog.plan.info()?;
-            let kinds: Vec<Descriptor> = if true {
-                crate::oracle::Core::decode(&snap.core)
-                    .map(|c| {
-                        c.images
-                            .iter()
-                            .skip(info.image_count as usize)
-                            .map(|w| {
-                                let mut dw = [0u32; 8];
-                                dw.copy_from_slice(&w[1..9]);
-                                Descriptor { dwords: dw, dword_count: w[0] }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let _ = prog.plan.info()?;
             let wg = if op.is_dispatch() {
                 if op.opcode == 0x15 {
                     let mut c = [op.params[0], op.params[1], op.params[2]];
@@ -281,18 +264,42 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
             };
             let ind = if op.is_dispatch() && op.opcode == 0x16 && op.indirect_args_addr != u64::MAX { op.indirect_args_addr } else { 0 };
             let req = StageRequest { user_data: &snap.user_data, shader_base: slot.code_addr, workgroup_counts: wg, indirect_args_address: ind };
-            let hs = ImageHeap::new(&kinds);
             let push = programs.push_start(slot.module_id);
             rep.stages_compared += 1;
-            let diffs: Vec<Diff> =
-                match resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, Some(&hs), Some(&rows), &req, None) {
-                    Ok(r) => compare(&r, snap, slot.module_id),
-                    Err(e) => {
-                        rep.stages_walk_failed += 1;
-                        vec![Diff { class: "walk_failed", detail: e.to_string() }]
-                    }
-                };
-            let heap = !hs.requests.lock().unwrap().is_empty();
+            // Pass 1 without heap kinds; if the stage acquired an image heap, the oracle's images
+            // past our own become the kinds (see heap.rs) and the stage is walked again.
+            let hs0 = ImageHeap::new(&[]);
+            let r0 = resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, Some(&hs0), Some(&rows), &req, None);
+            let heap = !hs0.requests.lock().unwrap().is_empty();
+            let mut kinds: Vec<Descriptor> = Vec::new();
+            let result = match r0 {
+                Ok(r) if heap => {
+                    let m0 = crate::oracle::Core::decode(&r.core).map_or(0, |c| c.images.len());
+                    kinds = crate::oracle::Core::decode(&snap.core)
+                        .map(|c| {
+                            c.images
+                                .iter()
+                                .skip(m0)
+                                .map(|w| {
+                                    let mut dw = [0u32; 8];
+                                    dw.copy_from_slice(&w[1..9]);
+                                    Descriptor { dwords: dw, dword_count: w[0] }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let hs = ImageHeap::new(&kinds);
+                    resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, Some(&hs), Some(&rows), &req, None)
+                }
+                other => other,
+            };
+            let diffs: Vec<Diff> = match result {
+                Ok(r) => compare(&r, snap, slot.module_id),
+                Err(e) => {
+                    rep.stages_walk_failed += 1;
+                    vec![Diff { class: "walk_failed", detail: e.to_string() }]
+                }
+            };
             if heap {
                 rep.stages_heap += 1;
             }
