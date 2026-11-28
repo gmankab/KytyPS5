@@ -11,6 +11,7 @@
 //! - [`record`]: one node / pass chunk -> command buffer, with state deduplication.
 //! - [`stage`]: the frame driver (jobs, workers, reorder buffer, batches, labels, timing).
 //! - [`check`]: CPU validation of ranges and indirect arguments.
+//! - [`device`]: psvi-pipeline's device wrapper on the recording context (scoped adoption).
 //! - [`vkmap`]: plan stage/access/layout vocabulary -> synchronization2.
 //! - [`golden`]: golden pass data of a capture (first-pixels harness), image metrics.
 //! - [`resolve_boundary`]: what is taken from psvi-resolve's output (one module).
@@ -23,6 +24,8 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod check;
+#[allow(unsafe_code)]
+pub mod device;
 pub mod golden;
 pub mod input;
 pub mod pipelines;

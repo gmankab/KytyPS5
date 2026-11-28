@@ -1,0 +1,32 @@
+[package]
+name = "psvi-firstpix"
+description = "First-pictures harness (M4): one golden pass of a trace through PSVI's own scan, resolve, pipelines, descriptors, plan and record on the device, compared with the golden pass image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+psvi-capture.workspace = true
+psvi-trace.workspace = true
+psvi-oracle.workspace = true
+psvi-scan.workspace = true
+psvi-ir.workspace = true
+psvi-desc.workspace = true
+psvi-pm4.workspace = true
+psvi-vk.workspace = true
+psvi-verify.workspace = true
+psvi-cache.workspace = true
+psvi-resolve = { path = "../psvi-resolve" }
+psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-shader = { path = "../psvi-shader" }
+psvi-compile = { path = "../psvi-compile" }
+psvi-pipeline = { path = "../psvi-pipeline" }
+psvi-plan = { path = "../psvi-plan" }
+psvi-record = { path = "../psvi-record" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+xxhash-rust.workspace = true
