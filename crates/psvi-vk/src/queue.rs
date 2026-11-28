@@ -55,6 +55,14 @@ impl Timeline {
 
     pub(crate) fn note_submitted(&self, v: u64) {
         self.last_submitted.fetch_max(v, Ordering::AcqRel);
+        self.shared.note_submitted(v);
+    }
+
+    fn has_deferred(&self) -> bool {
+        match self.graveyard.lock() {
+            Ok(g) => !g.is_empty(),
+            Err(e) => !e.into_inner().is_empty(),
+        }
     }
 
     /// The value the GPU has completed (non-blocking query).
@@ -93,15 +101,23 @@ impl Timeline {
 
     /// Drops deferred objects whose value is reached. Returns how many were dropped.
     pub fn collect(&self) -> Result<usize, VkError> {
+        if !self.has_deferred() {
+            return Ok(0);
+        }
+        let done = self.completed()?;
+        Ok(self.collect_at(done))
+    }
+
+    /// As [`Timeline::collect`] with a completed value the caller already queried.
+    pub(crate) fn collect_at(&self, done: u64) -> usize {
         let ready: Vec<Box<dyn Send>> = {
             let mut g = match self.graveyard.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
             if g.is_empty() {
-                return Ok(0);
+                return 0;
             }
-            let done = self.completed()?;
             let mut keep = VecDeque::with_capacity(g.len());
             let mut ready = Vec::new();
             for (v, o) in g.drain(..) {
@@ -115,7 +131,7 @@ impl Timeline {
             ready
         };
         // Destructors run outside the lock.
-        Ok(ready.len())
+        ready.len()
     }
 }
 
@@ -246,7 +262,18 @@ impl SubmitQueue {
         for l in batch.lists {
             l.retire(tag);
         }
-        self.timeline.collect()?;
+        // At most one counter query per submit, and only when something waits for it.
+        let deferred = self.timeline.has_deferred();
+        let garbage = self.shared.has_garbage();
+        if deferred || garbage {
+            let done = self.timeline.completed()?;
+            if deferred {
+                self.timeline.collect_at(done);
+            }
+            if garbage {
+                self.shared.collect_garbage(done);
+            }
+        }
         result
     }
 

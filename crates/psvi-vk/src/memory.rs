@@ -6,9 +6,10 @@ use ash::vk;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 
-use crate::context::{Context, DeviceShared};
+use crate::context::{Context, DeviceContext, DeviceShared};
 use crate::error::{VkError, VkResultExt};
 use crate::indirect::check_buffer_range;
+use crate::lifetime::Garbage;
 
 /// Where a buffer lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +31,8 @@ pub struct BufferDesc<'a> {
     pub class: MemoryClass,
 }
 
-/// A buffer with its memory. Destroyed on drop: keep it alive (or hand it to
-/// [`crate::Timeline::defer_until`]) until the GPU no longer uses it.
+/// A buffer with its memory. Destruction is deferred until no recorded or in-flight work can
+/// use it ([`crate::lifetime`]).
 pub struct Buffer {
     shared: Arc<DeviceShared>,
     raw: vk::Buffer,
@@ -43,8 +44,8 @@ pub struct Buffer {
 
 impl Buffer {
     /// Creates a buffer. `SHADER_DEVICE_ADDRESS` usage gets its device address queried.
-    pub fn new(ctx: &Context, desc: &BufferDesc<'_>) -> Result<Self, VkError> {
-        Self::create(&ctx.shared, desc)
+    pub fn new(ctx: &impl DeviceContext, desc: &BufferDesc<'_>) -> Result<Self, VkError> {
+        Self::create(ctx.shared(), desc)
     }
 
     pub(crate) fn create(
@@ -112,10 +113,12 @@ impl Buffer {
         Ok(buf)
     }
 
+    #[inline]
     #[must_use]
     pub fn raw(&self) -> vk::Buffer {
         self.raw
     }
+    #[inline]
     #[must_use]
     pub fn size(&self) -> u64 {
         self.size
@@ -164,6 +167,54 @@ impl Buffer {
         Ok(slice[o..o + len as usize].to_vec())
     }
 
+    /// Mutable mapped bytes `[offset, offset + len)` (bounds-checked). Writes through the
+    /// slice must be followed by [`Buffer::flush_range`] on non-coherent memory.
+    pub fn mapped_mut(&mut self, offset: u64, len: u64) -> Result<&mut [u8], VkError> {
+        check_buffer_range("buffer mapping", offset, len, self.size)?;
+        let slice = self
+            .alloc
+            .as_mut()
+            .and_then(Allocation::mapped_slice_mut)
+            .ok_or(VkError::Misuse("buffer is not host-mapped"))?;
+        let o = offset as usize;
+        slice
+            .get_mut(o..o + len as usize)
+            .ok_or(VkError::Misuse("mapping shorter than the buffer"))
+    }
+
+    /// Mapped bytes for reading (invalidated first on non-coherent memory).
+    pub fn mapped(&self, offset: u64, len: u64) -> Result<&[u8], VkError> {
+        check_buffer_range("buffer mapping", offset, len, self.size)?;
+        if !self.coherent {
+            self.invalidate(offset, len)?;
+        }
+        let slice = self
+            .alloc
+            .as_ref()
+            .and_then(Allocation::mapped_slice)
+            .ok_or(VkError::Misuse("buffer is not host-mapped"))?;
+        let o = offset as usize;
+        slice
+            .get(o..o + len as usize)
+            .ok_or(VkError::Misuse("mapping shorter than the buffer"))
+    }
+
+    /// Makes CPU writes to `[offset, offset + len)` visible to the device (no-op on coherent
+    /// memory).
+    pub fn flush_range(&self, offset: u64, len: u64) -> Result<(), VkError> {
+        check_buffer_range("buffer flush", offset, len, self.size)?;
+        if self.coherent {
+            return Ok(());
+        }
+        self.flush(offset, len)
+    }
+
+    /// Whether the mapping is host-coherent (no flushes needed).
+    #[must_use]
+    pub fn is_coherent(&self) -> bool {
+        self.coherent
+    }
+
     fn atom_range(&self, offset: u64, len: u64) -> Option<vk::MappedMemoryRange<'static>> {
         let a = self.alloc.as_ref()?;
         let atom = self.shared.caps.limits.non_coherent_atom_size.max(1);
@@ -200,11 +251,8 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: the caller guarantees the GPU is done with the buffer (documented contract).
-        unsafe { self.shared.device.destroy_buffer(self.raw, None) };
-        if let Some(a) = self.alloc.take() {
-            let _ = self.shared.lock_allocator().free(a);
-        }
+        self.shared
+            .retire(Garbage::Buffer(self.raw, self.alloc.take()));
     }
 }
 
@@ -278,6 +326,42 @@ impl MirrorBuffer {
         self.buf.write(off, bytes)?;
         self.bytes_written += bytes.len() as u64;
         Ok(())
+    }
+
+    /// Publishes `len` bytes at `guest_addr` by letting `fill` write straight into the mapping
+    /// (no scratch copy). The range is bounds-checked before `fill` runs and flushed after it
+    /// on non-coherent memory. `fill`'s result is returned.
+    pub fn write_with<R>(
+        &mut self,
+        guest_addr: u64,
+        len: u64,
+        fill: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, VkError> {
+        let off = self.offset_of(guest_addr, len)?;
+        let r = fill(self.buf.mapped_mut(off, len)?);
+        self.buf.flush_range(off, len)?;
+        self.bytes_written += len;
+        Ok(r)
+    }
+
+    /// The mapped bytes of a guest range for direct writes (bounds-checked). On non-coherent
+    /// memory call [`MirrorBuffer::flush`] afterwards; prefer [`MirrorBuffer::write_with`].
+    pub fn mapped_mut(&mut self, guest_addr: u64, len: u64) -> Result<&mut [u8], VkError> {
+        let off = self.offset_of(guest_addr, len)?;
+        self.bytes_written += len;
+        self.buf.mapped_mut(off, len)
+    }
+
+    /// Flushes a guest range written through [`MirrorBuffer::mapped_mut`].
+    pub fn flush(&self, guest_addr: u64, len: u64) -> Result<(), VkError> {
+        let off = self.offset_of(guest_addr, len)?;
+        self.buf.flush_range(off, len)
+    }
+
+    /// The mapped bytes of a guest range for reading (bounds-checked, invalidated).
+    pub fn mapped(&self, guest_addr: u64, len: u64) -> Result<&[u8], VkError> {
+        let off = self.offset_of(guest_addr, len)?;
+        self.buf.mapped(off, len)
     }
 
     /// Reads back bytes at a guest address (diagnostics, round-trip tests).

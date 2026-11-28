@@ -10,8 +10,13 @@ use ash::vk;
 use serde::{Deserialize, Serialize};
 
 /// Device features (and feature-like extensions) the backend uses.
+///
+/// Device creation enables every available core feature except the robustness and
+/// capture-replay ones (translated SPIR-V needs a wide core set); this struct reports the subset
+/// the wrapper and its callers decide on.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Features {
     pub timeline_semaphore: bool,
     pub synchronization2: bool,
@@ -40,6 +45,32 @@ pub struct Features {
     pub calibrated_timestamps: bool,
     pub buffer_marker_amd: bool,
     pub device_fault: bool,
+    pub texture_compression_bc: bool,
+    pub sampler_anisotropy: bool,
+    pub sampler_mirror_clamp_to_edge: bool,
+    pub sampler_filter_minmax: bool,
+    pub image_cube_array: bool,
+    pub independent_blend: bool,
+    pub dual_src_blend: bool,
+    pub fragment_stores_and_atomics: bool,
+    pub vertex_pipeline_stores_and_atomics: bool,
+    pub storage_image_write_without_format: bool,
+    pub storage_image_read_without_format: bool,
+    pub descriptor_binding_update_unused_while_pending: bool,
+    pub uniform_buffer_update_after_bind: bool,
+    pub storage_buffer_update_after_bind: bool,
+    pub variable_descriptor_count: bool,
+    /// `VK_EXT_robustness2` robustBufferAccess2 offered (enabled only on request: it needs
+    /// robustBufferAccess, which costs on every access; see [`Limits::robust_storage_buffer_access_size_alignment`]).
+    pub robust_buffer_access2: bool,
+    pub robust_image_access2: bool,
+    /// `VK_EXT_robustness2` null descriptors (enabled whenever offered).
+    pub null_descriptor: bool,
+    /// Core robustBufferAccess (enabled only together with robust_buffer_access2 on request).
+    pub robust_buffer_access: bool,
+    pub pipeline_executable_properties: bool,
+    /// `VK_KHR_swapchain` (enabled when the context was created with surface support).
+    pub swapchain: bool,
 }
 
 /// One entry of the feature table.
@@ -179,10 +210,32 @@ pub const FEATURES: &[FeatureSpec] = &[
         false,
         "fault address report after a device loss"
     ),
+    spec!(texture_compression_bc, false, "BC textures sampled directly (else CPU/GPU decode)"),
+    spec!(sampler_anisotropy, false, "guest anisotropic filtering (else clamped to 1)"),
+    spec!(sampler_mirror_clamp_to_edge, false, "guest mirror-once wrap mode"),
+    spec!(sampler_filter_minmax, false, "guest min/max reduction filters"),
+    spec!(image_cube_array, false, "cube-array views of guest textures"),
+    spec!(independent_blend, false, "per-target blend state"),
+    spec!(dual_src_blend, false, "dual-source blending"),
+    spec!(fragment_stores_and_atomics, false, "pixel shaders writing memory"),
+    spec!(vertex_pipeline_stores_and_atomics, false, "vertex-stage memory writes"),
+    spec!(storage_image_write_without_format, false, "typeless storage image writes"),
+    spec!(storage_image_read_without_format, false, "typeless storage image reads"),
+    spec!(descriptor_binding_update_unused_while_pending, false, "heap slots rewritten while frames are in flight"),
+    spec!(uniform_buffer_update_after_bind, false, "update-after-bind uniform buffers"),
+    spec!(storage_buffer_update_after_bind, false, "update-after-bind storage buffers"),
+    spec!(variable_descriptor_count, false, "heap set sized at allocation"),
+    spec!(robust_buffer_access2, false, "hardware bounds checks instead of explicit ones (ARCH 11); enabled on request only"),
+    spec!(robust_image_access2, false, "out-of-bounds image access returns zero; enabled on request only"),
+    spec!(null_descriptor, false, "empty heap slots as null descriptors"),
+    spec!(robust_buffer_access, false, "prerequisite of robust_buffer_access2; enabled with it only"),
+    spec!(pipeline_executable_properties, false, "compiler statistics of pipelines (compile-only study)"),
+    spec!(swapchain, false, "presentation (with surface support)"),
 ];
 
 /// Limits the wrapper and its guards use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Limits {
     pub max_push_constants_size: u32,
     pub max_draw_indirect_count: u32,
@@ -195,6 +248,50 @@ pub struct Limits {
     pub timestamp_period_ns: f32,
     pub timestamp_compute_and_graphics: bool,
     pub max_buffer_size: u64,
+    pub max_sampler_lod_bias: f32,
+    pub max_sampler_anisotropy: f32,
+    /// robustness2: storage-buffer range granularity of hardware bounds checks (0 = extension
+    /// absent). Accesses are only checked to this alignment: with 4, a 1-byte-past-the-end
+    /// access inside the last dword is not caught.
+    pub robust_storage_buffer_access_size_alignment: u64,
+    /// robustness2: the same for uniform buffers.
+    pub robust_uniform_buffer_access_size_alignment: u64,
+    pub min_storage_buffer_offset_alignment: u64,
+    pub min_uniform_buffer_offset_alignment: u64,
+    pub min_texel_buffer_offset_alignment: u64,
+    pub optimal_buffer_copy_offset_alignment: u64,
+    pub optimal_buffer_copy_row_pitch_alignment: u64,
+    pub buffer_image_granularity: u64,
+    pub max_image_dimension_1d: u32,
+    pub max_image_dimension_2d: u32,
+    pub max_image_dimension_3d: u32,
+    pub max_image_dimension_cube: u32,
+    pub max_image_array_layers: u32,
+    pub max_color_attachments: u32,
+    pub max_viewports: u32,
+    pub framebuffer_color_sample_counts: u32,
+    pub framebuffer_depth_sample_counts: u32,
+    pub sampled_image_color_sample_counts: u32,
+    pub storage_image_sample_counts: u32,
+    pub max_per_set_update_after_bind_sampled_images: u32,
+    pub max_update_after_bind_descriptors_in_all_pools: u32,
+    pub max_memory_allocation_count: u32,
+    pub max_memory_allocation_size: u64,
+    pub subgroup_size: u32,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    /// Graphics pipeline library: fast linking without link-time optimisation is fast.
+    pub gpl_fast_linking: bool,
+    pub gpl_independent_interpolation_decoration: bool,
+}
+
+/// One memory heap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeapInfo {
+    pub size: u64,
+    pub device_local: bool,
+    /// Some memory type of the heap is both device-local and host-visible (resizable BAR / UMA).
+    pub host_visible: bool,
 }
 
 /// What the chosen device offers, and what was enabled.
@@ -215,6 +312,9 @@ pub struct Capabilities {
     /// Features enabled on the logical device (required plus available optional).
     pub enabled: Features,
     pub limits: Limits,
+    /// Memory heaps (sizes; live budgets come from [`crate::Context::memory_budget`]).
+    #[serde(default)]
+    pub heaps: Vec<HeapInfo>,
 }
 
 /// One line of the capability report.
@@ -262,10 +362,22 @@ pub fn missing_required(f: &Features) -> Vec<&'static str> {
         .collect()
 }
 
-/// Features to enable: required ones plus every available optional one.
+/// Features to enable with default options: required ones plus every available optional one,
+/// except the robustness features and the swapchain (both on request only).
 #[must_use]
 pub fn to_enable(available: &Features) -> Features {
-    *available
+    to_enable_with(available, &crate::context::DeviceOptions::default())
+}
+
+/// Features to enable under `opts`.
+#[must_use]
+pub fn to_enable_with(available: &Features, opts: &crate::context::DeviceOptions) -> Features {
+    let mut e = *available;
+    e.robust_buffer_access2 &= opts.robust_buffer_access2;
+    e.robust_buffer_access = e.robust_buffer_access2;
+    e.robust_image_access2 &= opts.robust_image_access2;
+    e.swapchain &= opts.surfaces != crate::context::SurfaceSupport::None;
+    e
 }
 
 pub(crate) const EXT_PUSH_DESCRIPTOR: &CStr = c"VK_KHR_push_descriptor";
@@ -275,6 +387,9 @@ pub(crate) const EXT_MEMORY_BUDGET: &CStr = c"VK_EXT_memory_budget";
 pub(crate) const EXT_CALIBRATED: &CStr = c"VK_EXT_calibrated_timestamps";
 pub(crate) const EXT_BUFFER_MARKER: &CStr = c"VK_AMD_buffer_marker";
 pub(crate) const EXT_DEVICE_FAULT: &CStr = c"VK_EXT_device_fault";
+pub(crate) const EXT_ROBUSTNESS2: &CStr = c"VK_EXT_robustness2";
+pub(crate) const EXT_PIPELINE_EXEC: &CStr = c"VK_KHR_pipeline_executable_properties";
+pub(crate) const EXT_SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
 
 /// Raw probe result of one physical device.
 pub(crate) struct Probe {
@@ -317,12 +432,22 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
         let mut p_push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
         let mut p11 = vk::PhysicalDeviceMaintenance4Properties::default();
+        let mut pv11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut p_rob2 = vk::PhysicalDeviceRobustness2PropertiesEXT::default();
+        let mut p_gpl = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut p12)
             .push_next(&mut p13)
-            .push_next(&mut p11);
+            .push_next(&mut p11)
+            .push_next(&mut pv11);
         if has(EXT_PUSH_DESCRIPTOR) {
             p2 = p2.push_next(&mut p_push);
+        }
+        if has(EXT_ROBUSTNESS2) {
+            p2 = p2.push_next(&mut p_rob2);
+        }
+        if has(EXT_GPL) {
+            p2 = p2.push_next(&mut p_gpl);
         }
         instance.get_physical_device_properties2(pd, &mut p2);
         let props = p2.properties;
@@ -332,12 +457,20 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut fgpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+        let mut frob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut fexec = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
         if has(EXT_GPL) {
             f2 = f2.push_next(&mut fgpl);
+        }
+        if has(EXT_ROBUSTNESS2) {
+            f2 = f2.push_next(&mut frob2);
+        }
+        if has(EXT_PIPELINE_EXEC) {
+            f2 = f2.push_next(&mut fexec);
         }
         instance.get_physical_device_features2(pd, &mut f2);
         let f10 = f2.features;
@@ -389,7 +522,54 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
             calibrated_timestamps: has(EXT_CALIBRATED),
             buffer_marker_amd: has(EXT_BUFFER_MARKER),
             device_fault: has(EXT_DEVICE_FAULT),
+            texture_compression_bc: b(f10.texture_compression_bc),
+            sampler_anisotropy: b(f10.sampler_anisotropy),
+            sampler_mirror_clamp_to_edge: b(f12.sampler_mirror_clamp_to_edge),
+            sampler_filter_minmax: b(f12.sampler_filter_minmax),
+            image_cube_array: b(f10.image_cube_array),
+            independent_blend: b(f10.independent_blend),
+            dual_src_blend: b(f10.dual_src_blend),
+            fragment_stores_and_atomics: b(f10.fragment_stores_and_atomics),
+            vertex_pipeline_stores_and_atomics: b(f10.vertex_pipeline_stores_and_atomics),
+            storage_image_write_without_format: b(f10.shader_storage_image_write_without_format),
+            storage_image_read_without_format: b(f10.shader_storage_image_read_without_format),
+            descriptor_binding_update_unused_while_pending: b(
+                f12.descriptor_binding_update_unused_while_pending
+            ),
+            uniform_buffer_update_after_bind: b(
+                f12.descriptor_binding_uniform_buffer_update_after_bind
+            ),
+            storage_buffer_update_after_bind: b(
+                f12.descriptor_binding_storage_buffer_update_after_bind
+            ),
+            variable_descriptor_count: b(f12.descriptor_binding_variable_descriptor_count),
+            robust_buffer_access2: has(EXT_ROBUSTNESS2)
+                && b(frob2.robust_buffer_access2)
+                && b(f10.robust_buffer_access),
+            robust_image_access2: has(EXT_ROBUSTNESS2) && b(frob2.robust_image_access2),
+            null_descriptor: has(EXT_ROBUSTNESS2) && b(frob2.null_descriptor),
+            robust_buffer_access: b(f10.robust_buffer_access),
+            pipeline_executable_properties: has(EXT_PIPELINE_EXEC)
+                && b(fexec.pipeline_executable_info),
+            swapchain: has(EXT_SWAPCHAIN),
         };
+        let mem = instance.get_physical_device_memory_properties(pd);
+        let heaps: Vec<HeapInfo> = mem
+            .memory_heaps_as_slice()
+            .iter()
+            .enumerate()
+            .map(|(i, h)| HeapInfo {
+                size: h.size,
+                device_local: h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+                host_visible: mem.memory_types_as_slice().iter().any(|t| {
+                    t.heap_index as usize == i
+                        && t.property_flags.contains(
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                                | vk::MemoryPropertyFlags::HOST_VISIBLE,
+                        )
+                }),
+            })
+            .collect();
         let api = props.api_version;
         let caps = Capabilities {
             device_name: cstr_field(props.device_name_as_c_str()),
@@ -421,7 +601,45 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
                 timestamp_period_ns: lim.timestamp_period,
                 timestamp_compute_and_graphics: lim.timestamp_compute_and_graphics == vk::TRUE,
                 max_buffer_size: p11.max_buffer_size,
+                max_sampler_lod_bias: lim.max_sampler_lod_bias,
+                max_sampler_anisotropy: lim.max_sampler_anisotropy,
+                robust_storage_buffer_access_size_alignment: p_rob2
+                    .robust_storage_buffer_access_size_alignment,
+                robust_uniform_buffer_access_size_alignment: p_rob2
+                    .robust_uniform_buffer_access_size_alignment,
+                min_storage_buffer_offset_alignment: lim.min_storage_buffer_offset_alignment,
+                min_uniform_buffer_offset_alignment: lim.min_uniform_buffer_offset_alignment,
+                min_texel_buffer_offset_alignment: lim.min_texel_buffer_offset_alignment,
+                optimal_buffer_copy_offset_alignment: lim.optimal_buffer_copy_offset_alignment,
+                optimal_buffer_copy_row_pitch_alignment: lim
+                    .optimal_buffer_copy_row_pitch_alignment,
+                buffer_image_granularity: lim.buffer_image_granularity,
+                max_image_dimension_1d: lim.max_image_dimension1_d,
+                max_image_dimension_2d: lim.max_image_dimension2_d,
+                max_image_dimension_3d: lim.max_image_dimension3_d,
+                max_image_dimension_cube: lim.max_image_dimension_cube,
+                max_image_array_layers: lim.max_image_array_layers,
+                max_color_attachments: lim.max_color_attachments,
+                max_viewports: lim.max_viewports,
+                framebuffer_color_sample_counts: lim.framebuffer_color_sample_counts.as_raw(),
+                framebuffer_depth_sample_counts: lim.framebuffer_depth_sample_counts.as_raw(),
+                sampled_image_color_sample_counts: lim.sampled_image_color_sample_counts.as_raw(),
+                storage_image_sample_counts: lim.storage_image_sample_counts.as_raw(),
+                max_per_set_update_after_bind_sampled_images: p12
+                    .max_descriptor_set_update_after_bind_sampled_images,
+                max_update_after_bind_descriptors_in_all_pools: p12
+                    .max_update_after_bind_descriptors_in_all_pools,
+                max_memory_allocation_count: lim.max_memory_allocation_count,
+                max_memory_allocation_size: pv11.max_memory_allocation_size,
+                subgroup_size: pv11.subgroup_size,
+                min_subgroup_size: p13.min_subgroup_size,
+                max_subgroup_size: p13.max_subgroup_size,
+                gpl_fast_linking: p_gpl.graphics_pipeline_library_fast_linking == vk::TRUE,
+                gpl_independent_interpolation_decoration: p_gpl
+                    .graphics_pipeline_library_independent_interpolation_decoration
+                    == vk::TRUE,
             },
+            heaps,
         };
         Probe { caps, extensions }
     }

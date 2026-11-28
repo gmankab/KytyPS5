@@ -28,27 +28,49 @@ mod commands;
 pub mod compare;
 mod context;
 mod debug;
+mod descriptor;
 mod error;
+pub mod format;
 mod image;
 pub mod indirect;
+mod lifetime;
 mod memory;
 mod pipeline;
 mod query;
 mod queue;
+mod record;
+mod sampler;
 
 pub use ash::vk;
-pub use caps::{Capabilities, FeatureStatus, Features, Limits};
+pub use caps::{Capabilities, FeatureStatus, Features, HeapInfo, Limits};
 pub use commands::{
     ColorAttachment, CommandList, CommandPool, ImageTransition, Level, LoadOp, MemoryDependency,
     PoolStats, Recorder, RenderingInheritance,
 };
 pub use context::{
-    ALLOW_REAL_GPU_ENV, Context, ContextConfig, DevicePolicy, ValidationLog, device_acceptable,
+    ALLOW_REAL_GPU_ENV, Context, ContextConfig, DeviceContext, DeviceOptions, DevicePolicy,
+    HeapBudget, MemoryBudget, SurfaceSupport, ValidationLog, device_acceptable,
 };
 pub use debug::{BreadcrumbState, Breadcrumbs};
 pub use error::VkError;
-pub use image::OffscreenTarget;
+pub use descriptor::{
+    BindingDesc, Descriptor, DescriptorPool, DescriptorResource, DescriptorSet,
+    DescriptorSetLayout, SetLayoutKind,
+};
+pub use format::{FormatSupport, ImageFormatLimits};
+pub use image::{
+    Image, ImageDesc, ImageKind, ImageView, OffscreenTarget, ViewDesc, full_mip_count, mip_extent,
+};
 pub use memory::{Buffer, BufferDesc, MemoryClass, MirrorBuffer};
-pub use pipeline::{ComputePipeline, GraphicsDesc, GraphicsPipeline, Layout};
+pub use pipeline::{
+    BlendAttachment, ComputePipeline, DepthState, ExecutableStats, GraphicsDesc,
+    GraphicsPipeline, GraphicsPipelineDesc, Layout, MultisampleState, PipelineFlags,
+    RasterState, ShaderModule, ShaderStage, SpecConstants, StatValue, Statistic,
+};
+pub use record::{
+    AttachmentLoad, BufferBarrier, ImageBarrier, MAX_BIND_SETS, MAX_PUSH_SLICE,
+    MAX_VERTEX_BUFFERS, RenderingAttachment, RenderingDesc,
+};
+pub use sampler::{Sampler, SamplerDesc, SamplerFallbacks};
 pub use query::{RegionTime, TimestampPool};
 pub use queue::{Batch, SubmitQueue, Timeline};

@@ -48,6 +48,7 @@ impl Drop for RawPool {
 }
 
 pub(crate) struct PoolShared {
+    shared: Arc<DeviceShared>,
     raw: Option<RawPool>,
     timeline: Arc<Timeline>,
     returns: Mutex<Vec<(vk::CommandBuffer, Level, u64)>>,
@@ -73,6 +74,7 @@ pub struct CommandList {
     children: Vec<CommandList>,
     retired: bool,
     commands: u32,
+    seq: u64,
 }
 
 impl CommandList {
@@ -106,11 +108,14 @@ impl CommandList {
         }
         self.retired = true;
         self.pool.last_submit.fetch_max(value, Ordering::AcqRel);
-        let mut g = match self.pool.returns.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        g.push((self.raw, self.level, value));
+        {
+            let mut g = match self.pool.returns.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            g.push((self.raw, self.level, value));
+        }
+        self.pool.shared.end_recording(self.seq);
     }
 }
 
@@ -126,6 +131,7 @@ impl Drop for CommandList {
 pub struct RenderingInheritance {
     pub color_formats: Vec<vk::Format>,
     pub depth_format: vk::Format,
+    pub stencil_format: vk::Format,
     pub samples: vk::SampleCountFlags,
 }
 
@@ -136,6 +142,7 @@ impl RenderingInheritance {
         Self {
             color_formats: vec![format],
             depth_format: vk::Format::UNDEFINED,
+            stencil_format: vk::Format::UNDEFINED,
             samples: vk::SampleCountFlags::TYPE_1,
         }
     }
@@ -176,6 +183,7 @@ impl CommandPool {
             unsafe { shared.device.create_command_pool(&ci, None) }.ctx("vkCreateCommandPool")?;
         shared.name(raw, name);
         let inner = Arc::new(PoolShared {
+            shared: Arc::clone(&shared),
             raw: Some(RawPool {
                 shared: Arc::clone(&shared),
                 raw,
@@ -290,6 +298,7 @@ impl CommandPool {
             return Err(crate::error::vk_err("vkBeginCommandBuffer", e));
         }
         self.stats.begun += 1;
+        let seq = self.shared.begin_recording();
         Ok(Recorder {
             pool: self,
             raw: cb,
@@ -298,6 +307,8 @@ impl CommandPool {
             finished: false,
             commands: 0,
             in_rendering: false,
+            seq,
+            index_capacity: None,
         })
     }
 
@@ -311,6 +322,7 @@ impl CommandPool {
         let mut rend = vk::CommandBufferInheritanceRenderingInfo::default()
             .color_attachment_formats(&inheritance.color_formats)
             .depth_attachment_format(inheritance.depth_format)
+            .stencil_attachment_format(inheritance.stencil_format)
             .rasterization_samples(inheritance.samples);
         let inh = vk::CommandBufferInheritanceInfo::default().push_next(&mut rend);
         let bi = vk::CommandBufferBeginInfo::default()
@@ -325,6 +337,7 @@ impl CommandPool {
             return Err(crate::error::vk_err("vkBeginCommandBuffer", e));
         }
         self.stats.begun += 1;
+        let seq = self.shared.begin_recording();
         Ok(Recorder {
             pool: self,
             raw: cb,
@@ -333,6 +346,8 @@ impl CommandPool {
             finished: false,
             commands: 0,
             in_rendering: true,
+            seq,
+            index_capacity: None,
         })
     }
 }
@@ -374,16 +389,20 @@ pub struct ImageTransition {
 /// Records into one command buffer. Finish with [`Recorder::finish`].
 pub struct Recorder<'a> {
     pool: &'a mut CommandPool,
-    raw: vk::CommandBuffer,
-    level: Level,
+    pub(crate) raw: vk::CommandBuffer,
+    pub(crate) level: Level,
     children: Vec<CommandList>,
     finished: bool,
-    commands: u32,
-    in_rendering: bool,
+    pub(crate) commands: u32,
+    pub(crate) in_rendering: bool,
+    seq: u64,
+    /// Indices addressable from the bound index buffer offset (`None` = none bound).
+    pub(crate) index_capacity: Option<u64>,
 }
 
 impl Recorder<'_> {
-    fn outside_rendering(&self, what: &'static str) -> Result<(), VkError> {
+    #[inline]
+    pub(crate) fn outside_rendering(&self, what: &'static str) -> Result<(), VkError> {
         if self.in_rendering {
             Err(VkError::Misuse(what))
         } else {
@@ -392,12 +411,37 @@ impl Recorder<'_> {
     }
 
     #[inline]
-    fn d(&self) -> &ash::Device {
+    pub(crate) fn inside_rendering(&self, what: &'static str) -> Result<(), VkError> {
+        if self.in_rendering {
+            Ok(())
+        } else {
+            Err(VkError::Misuse(what))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn d(&self) -> &ash::Device {
         &self.pool.shared.device
     }
     #[inline]
-    fn caps(&self) -> &crate::caps::Capabilities {
+    pub(crate) fn caps(&self) -> &crate::caps::Capabilities {
         &self.pool.shared.caps
+    }
+    #[inline]
+    pub(crate) fn shared(&self) -> &DeviceShared {
+        &self.pool.shared
+    }
+
+    /// Whether the recorder is inside a dynamic-rendering instance (always for secondaries).
+    #[must_use]
+    pub fn in_rendering(&self) -> bool {
+        self.in_rendering
+    }
+
+    /// Primary or secondary.
+    #[must_use]
+    pub fn level(&self) -> Level {
+        self.level
     }
 
     /// The raw command buffer, for calls the wrapper does not cover.
@@ -418,6 +462,7 @@ impl Recorder<'_> {
             children: std::mem::take(&mut self.children),
             retired: false,
             commands: self.commands,
+            seq: self.seq,
         })
     }
 
@@ -500,6 +545,7 @@ impl Recorder<'_> {
     }
 
     /// Sets viewport and scissor to the full extent (dynamic state of wrapper pipelines).
+    #[inline]
     pub fn set_viewport_scissor(&mut self, extent: vk::Extent2D) {
         let vp = [vk::Viewport {
             x: 0.0,
@@ -522,6 +568,7 @@ impl Recorder<'_> {
     }
 
     /// Binds a graphics pipeline.
+    #[inline]
     pub fn bind_graphics(&mut self, p: &crate::pipeline::GraphicsPipeline) {
         // SAFETY: pipeline of this device; the caller keeps it alive until the list completes.
         unsafe {
@@ -532,6 +579,7 @@ impl Recorder<'_> {
     }
 
     /// Binds a compute pipeline.
+    #[inline]
     pub fn bind_compute(&mut self, p: &crate::pipeline::ComputePipeline) {
         // SAFETY: as bind_graphics.
         unsafe {
@@ -542,6 +590,7 @@ impl Recorder<'_> {
     }
 
     /// Pushes constants for the layout. Checked against the layout's push range.
+    #[inline]
     pub fn push_constants(
         &mut self,
         layout: &crate::pipeline::Layout,
@@ -550,10 +599,7 @@ impl Recorder<'_> {
     ) -> Result<(), VkError> {
         let len =
             u32::try_from(bytes.len()).map_err(|_| VkError::Misuse("push constants too large"))?;
-        if offset % 4 != 0
-            || len % 4 != 0
-            || offset.checked_add(len).is_none_or(|e| e > layout.push_size)
-        {
+        if !layout.push_ok(layout.push_stages, offset, len) {
             return Err(VkError::OutOfBounds {
                 what: "push constant range",
                 offset: u64::from(offset),
@@ -561,7 +607,7 @@ impl Recorder<'_> {
                 size: u64::from(layout.push_size),
             });
         }
-        // SAFETY: range checked against the layout's declared push range.
+        // SAFETY: range and stages checked against the layout's push ranges.
         unsafe {
             self.d()
                 .cmd_push_constants(self.raw, layout.raw, layout.push_stages, offset, bytes)
@@ -571,6 +617,7 @@ impl Recorder<'_> {
     }
 
     /// A direct draw.
+    #[inline]
     pub fn draw(
         &mut self,
         vertex_count: u32,
@@ -595,6 +642,7 @@ impl Recorder<'_> {
     /// limit) is checked on the CPU; the record contents are the producer's responsibility (check
     /// them with [`crate::indirect`] when CPU-written, clamp them in the producing shader when
     /// GPU-written).
+    #[inline]
     pub fn draw_indirect(
         &mut self,
         buf: &crate::memory::Buffer,
@@ -625,11 +673,16 @@ impl Recorder<'_> {
     }
 
     /// A compute dispatch, checked against the device's work-group count limits.
+    #[inline]
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), VkError> {
-        indirect::validate_dispatch(
-            &indirect::DispatchIndirect { x, y, z },
-            &indirect::IndirectLimits::from_caps(self.caps()),
-        )?;
+        self.outside_rendering("dispatch inside rendering")?;
+        let m = self.caps().limits.max_compute_work_group_count;
+        if x > m[0] || y > m[1] || z > m[2] {
+            indirect::validate_dispatch(
+                &indirect::DispatchIndirect { x, y, z },
+                &indirect::IndirectLimits::from_caps(self.caps()),
+            )?;
+        }
         // SAFETY: recording state; counts within limits.
         unsafe { self.d().cmd_dispatch(self.raw, x, y, z) };
         self.commands += 1;
@@ -869,5 +922,6 @@ impl Drop for Recorder<'_> {
         let _ = unsafe { self.pool.shared.device.end_command_buffer(self.raw) };
         let idx = self.level.idx();
         self.pool.free[idx].push(self.raw);
+        self.pool.shared.end_recording(self.seq);
     }
 }

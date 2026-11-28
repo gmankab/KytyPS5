@@ -137,7 +137,7 @@ impl TimestampPool {
 
 impl Drop for TimestampPool {
     fn drop(&mut self) {
-        // SAFETY: caller contract: not in use by pending command buffers.
-        unsafe { self.shared.device.destroy_query_pool(self.raw, None) };
+        self.shared
+            .retire(crate::lifetime::Garbage::QueryPool(self.raw));
     }
 }
