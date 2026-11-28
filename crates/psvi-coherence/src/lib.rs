@@ -1,9 +1,40 @@
 //! Memory coherence (ARCHITECTURE §7): which guest bytes the CPU changed, per ownership class.
 //!
+//! - [`registry`]: ownership classes A-E, the per-frame epoch, the lock-free
+//!   [`registry::Coherence::changed`] query the caches use, and the [`registry::FrameDriver`]
+//!   that runs the trackers once per frame.
+//! - [`descriptor`]: slot-granular change reports for a descriptor table edited in place.
+//! - [`gpu_owned`]: class E, GPU-written ranges fetched on the first CPU access.
 //! - [`tracker`]: the [`tracker::WriteTracker`] interface and the candidate mechanisms
-//!   ([`mprotect`], [`uffd`], [`softdirty`], [`hash`], Windows [`writewatch`]).
+//!   ([`uffd`] chosen for class B on Linux, [`mprotect`] as fallback for mappings userfaultfd
+//!   refuses, [`hash`] for small hot ranges, [`softdirty`] measured and rejected, Windows
+//!   `writewatch` sketched).
 //! - [`signal`]: SIGSEGV routing for the protection-based paths (stand-alone hosts and tests;
-//!   inside the emulator the host's handler calls the hooks).
+//!   inside the emulator the host's handler calls [`signal::FaultHook::on_fault`]).
+//! - `workload` + the `psvi-coherence-bench` binary: the measurement that chose the mechanism.
+//!
+//! ## Mechanism per data class (from the benchmark, see the crate report)
+//!
+//! | Data | Class | Mechanism |
+//! |---|---|---|
+//! | Command-chunk pool | A | none; copied per released segment |
+//! | Small per-frame ranges read by walks | (not cached) | none: walks read guest memory directly; derived caches key by content hash |
+//! | Streamed textures, vertex/index data | B | asynchronous write-protect + `PAGEMAP_SCAN` (no signal on game threads) |
+//! | Texture-descriptor pool (4.5 MiB) | B + [`descriptor`] | write-protect scan, then slot compare against a shadow on dirty pages |
+//! | Small ranges written every frame and cached | B hot | content hash at the frame boundary |
+//! | dma-buf (VM_PFNMAP) backed guest ranges | B | protection faults (userfaultfd refuses them) |
+//! | GPU-written, CPU-read (timer queries, debug ring, fog readback) | E | inaccessible + fetch on fault |
+//!
+//! ## Integration into the emulator process
+//!
+//! The old emulator owns SIGSEGV (its handler dispatches to its page tracker). Asynchronous
+//! write-protect needs no handler, and it coexists with that tracker: a page protected by both
+//! faults to the old handler first (VMA permission), which unprotects it; the retried write is
+//! then resolved by the kernel's write-protect path, so both see it. The old handler must call
+//! PSVI's hooks ([`registry::FrameDriver::fault_hooks`]: class E and the fallback tracker)
+//! before its own. Writes the emulator makes through the fault-free backing alias bypass every
+//! mechanism (different page tables) and must be declared explicitly. Unmapping or re-mapping
+//! guest memory must be reported ([`registry::Coherence::forget`]).
 //!
 //! `unsafe` is allowed in this crate for the OS interfaces (page protection, userfaultfd,
 //! pagemap, signal handlers, reading guest memory that other threads write); each block states
