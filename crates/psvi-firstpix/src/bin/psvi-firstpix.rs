@@ -112,6 +112,7 @@ fn main() -> ExitCode {
             } else {
                 "DIFFERS"
             };
+            println!("scissor cross-check: {} draws whose register-decoded scissor differs from the oracle record", rep.scissor_mismatches);
             println!("VERDICT pass {pass}: {verdict} ({} ops executed, {} rejected, {} validation errors)", rep.executed_ops, rep.rejected_ops, rep.validation_errors);
             if verdict == "DIFFERS" || rep.validation_errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }

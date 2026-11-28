@@ -58,6 +58,8 @@ pub struct RunReport {
     pub validation_errors: u64,
     pub executed_ops: usize,
     pub rejected_ops: u32,
+    /// Draws whose register-decoded scissor differs from the oracle record (cross-check).
+    pub scissor_mismatches: u32,
 }
 
 impl RunReport {
@@ -240,7 +242,6 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     for po in &driven.ops {
         let orec = &oracle.ops[po.ordinal as usize];
         let ci = chain_of(po.ordinal);
-        let has_depth = all_targets.iter().any(|(c, t)| *c == ci && t.role != Role::Color);
         let Some(r) = &po.resolved else {
             rep.line(format!("  op {}: zero-work (resolve skipped it)", po.ordinal));
             continue;
@@ -343,8 +344,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     buffers.push(b);
                 }
                 let regs = po.regs.as_ref().ok_or_else(|| Error::Stage(format!("op {}: no register snapshot", po.ordinal)))?;
-                let dec = state::decode(regs, orec, has_depth, key.is_rect_list());
-                rep.assist("scissor taken from the oracle record (calc_final_scissor not ported)");
+                let dt = depth_target(&all_targets, ci);
+                let extent = all_targets.iter().filter(|(c, _)| *c == ci).map(|(_, t)| (t.layout.width, t.layout.height)).fold((u32::MAX, u32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+                let dec = state::decode(regs, Some(orec), dt, extent, key.is_rect_list());
+                if dec.scissor_mismatch {
+                    rep.scissor_mismatches += 1;
+                }
                 for n in &dec.notes {
                     rep.line(format!("  op {} state: {n}", po.ordinal));
                 }
@@ -886,6 +891,25 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         rep.line("kernel log clean");
     }
     Ok(rep)
+}
+
+/// The depth/stencil attachment of chain pass `ci`.
+fn depth_target(all: &[(usize, psvi_trace::gold::GoldenTarget)], ci: usize) -> state::DepthTarget {
+    let mut d = state::DepthTarget::default();
+    for (c, t) in all {
+        if *c != ci {
+            continue;
+        }
+        match t.aspect {
+            Aspect::Depth => {
+                d.has_depth = true;
+                d.format = vk::Format::from_raw(t.view_format as i32);
+            }
+            Aspect::Stencil => d.has_stencil = true,
+            _ => {}
+        }
+    }
+    d
 }
 
 fn programs_dir() -> Result<PathBuf, Error> {
