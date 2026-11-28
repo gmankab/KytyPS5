@@ -1,0 +1,23 @@
+[package]
+name = "psvi-vk"
+description = "Explicit-context Vulkan wrapper: device policy, timeline submission, per-thread command pools, mirror buffers, readback, timestamps, guards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["sync"]
+# Implements psvi-sync's CompletionSource for the queue timeline and adds label-scheduling submit.
+sync = ["dep:psvi-sync"]
+
+[dependencies]
+ash.workspace = true
+gpu-allocator.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+psvi-sync = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

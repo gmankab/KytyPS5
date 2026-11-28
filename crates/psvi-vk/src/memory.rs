@@ -1,0 +1,323 @@
+//! Buffers on `gpu-allocator`, and the mirror buffer for class-A uploads (ARCHITECTURE §7).
+
+use std::sync::Arc;
+
+use ash::vk;
+use gpu_allocator::MemoryLocation;
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+
+use crate::context::{Context, DeviceShared};
+use crate::error::{VkError, VkResultExt};
+use crate::indirect::check_buffer_range;
+
+/// Where a buffer lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryClass {
+    /// Device-local, not mapped.
+    GpuOnly,
+    /// Host-visible, persistently mapped, written by the CPU (device-local if the heap allows).
+    Upload,
+    /// Host-visible, persistently mapped, read by the CPU (cached if available).
+    Readback,
+}
+
+/// How to create a buffer.
+#[derive(Debug, Clone)]
+pub struct BufferDesc<'a> {
+    pub name: &'a str,
+    pub size: u64,
+    pub usage: vk::BufferUsageFlags,
+    pub class: MemoryClass,
+}
+
+/// A buffer with its memory. Destroyed on drop: keep it alive (or hand it to
+/// [`crate::Timeline::defer_until`]) until the GPU no longer uses it.
+pub struct Buffer {
+    shared: Arc<DeviceShared>,
+    raw: vk::Buffer,
+    alloc: Option<Allocation>,
+    size: u64,
+    address: Option<u64>,
+    coherent: bool,
+}
+
+impl Buffer {
+    /// Creates a buffer. `SHADER_DEVICE_ADDRESS` usage gets its device address queried.
+    pub fn new(ctx: &Context, desc: &BufferDesc<'_>) -> Result<Self, VkError> {
+        Self::create(&ctx.shared, desc)
+    }
+
+    pub(crate) fn create(
+        shared: &Arc<DeviceShared>,
+        desc: &BufferDesc<'_>,
+    ) -> Result<Self, VkError> {
+        if desc.size == 0 {
+            return Err(VkError::Misuse("zero-sized buffer"));
+        }
+        let ci = vk::BufferCreateInfo::default()
+            .size(desc.size)
+            .usage(desc.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid device; create info is a local.
+        let raw = unsafe { shared.device.create_buffer(&ci, None) }.ctx("vkCreateBuffer")?;
+        // SAFETY: raw was just created on this device.
+        let req = unsafe { shared.device.get_buffer_memory_requirements(raw) };
+        let location = match desc.class {
+            MemoryClass::GpuOnly => MemoryLocation::GpuOnly,
+            MemoryClass::Upload => MemoryLocation::CpuToGpu,
+            MemoryClass::Readback => MemoryLocation::GpuToCpu,
+        };
+        let alloc = shared.lock_allocator().allocate(&AllocationCreateDesc {
+            name: desc.name,
+            requirements: req,
+            location,
+            linear: true,
+            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+        });
+        let alloc = match alloc {
+            Ok(a) => a,
+            Err(e) => {
+                // SAFETY: unused buffer.
+                unsafe { shared.device.destroy_buffer(raw, None) };
+                return Err(VkError::Allocation(e.to_string()));
+            }
+        };
+        // SAFETY: allocation satisfies `req`; memory and offset come from the allocator.
+        let bound = unsafe {
+            shared
+                .device
+                .bind_buffer_memory(raw, alloc.memory(), alloc.offset())
+        };
+        let coherent = alloc
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let mut buf = Self {
+            shared: Arc::clone(shared),
+            raw,
+            alloc: Some(alloc),
+            size: desc.size,
+            address: None,
+            coherent,
+        };
+        bound.ctx("vkBindBufferMemory")?;
+        if desc
+            .usage
+            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        {
+            let info = vk::BufferDeviceAddressInfo::default().buffer(raw);
+            // SAFETY: buffer bound to memory and created with SHADER_DEVICE_ADDRESS usage.
+            buf.address = Some(unsafe { shared.device.get_buffer_device_address(&info) });
+        }
+        shared.name(raw, desc.name);
+        Ok(buf)
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> vk::Buffer {
+        self.raw
+    }
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    /// Device address (only for buffers created with `SHADER_DEVICE_ADDRESS`).
+    #[must_use]
+    pub fn device_address(&self) -> Option<u64> {
+        self.address
+    }
+    /// Whether the buffer is host-mapped.
+    #[must_use]
+    pub fn is_mapped(&self) -> bool {
+        self.alloc
+            .as_ref()
+            .is_some_and(|a| a.mapped_slice().is_some())
+    }
+
+    /// Writes bytes at `offset` through the persistent mapping (flushes non-coherent memory).
+    pub fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<(), VkError> {
+        check_buffer_range("buffer write", offset, bytes.len() as u64, self.size)?;
+        let slice = self
+            .alloc
+            .as_mut()
+            .and_then(Allocation::mapped_slice_mut)
+            .ok_or(VkError::Misuse("buffer is not host-mapped"))?;
+        let o = offset as usize;
+        slice[o..o + bytes.len()].copy_from_slice(bytes);
+        if !self.coherent {
+            self.flush(offset, bytes.len() as u64)?;
+        }
+        Ok(())
+    }
+
+    /// Reads bytes at `offset` through the persistent mapping (invalidates non-coherent memory).
+    pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, VkError> {
+        check_buffer_range("buffer read", offset, len, self.size)?;
+        if !self.coherent {
+            self.invalidate(offset, len)?;
+        }
+        let slice = self
+            .alloc
+            .as_ref()
+            .and_then(Allocation::mapped_slice)
+            .ok_or(VkError::Misuse("buffer is not host-mapped"))?;
+        let o = offset as usize;
+        Ok(slice[o..o + len as usize].to_vec())
+    }
+
+    fn atom_range(&self, offset: u64, len: u64) -> Option<vk::MappedMemoryRange<'static>> {
+        let a = self.alloc.as_ref()?;
+        let atom = self.shared.caps.limits.non_coherent_atom_size.max(1);
+        let start = (a.offset() + offset) / atom * atom;
+        let end = (a.offset() + offset + len).div_ceil(atom) * atom;
+        // SAFETY: memory() only reads the handle.
+        let mem = unsafe { a.memory() };
+        Some(
+            vk::MappedMemoryRange::default()
+                .memory(mem)
+                .offset(start)
+                .size(end - start),
+        )
+    }
+
+    fn flush(&self, offset: u64, len: u64) -> Result<(), VkError> {
+        let Some(r) = self.atom_range(offset, len) else {
+            return Ok(());
+        };
+        // SAFETY: range lies within the mapped allocation, aligned to the atom size.
+        unsafe { self.shared.device.flush_mapped_memory_ranges(&[r]) }
+            .ctx("vkFlushMappedMemoryRanges")
+    }
+
+    fn invalidate(&self, offset: u64, len: u64) -> Result<(), VkError> {
+        let Some(r) = self.atom_range(offset, len) else {
+            return Ok(());
+        };
+        // SAFETY: as flush.
+        unsafe { self.shared.device.invalidate_mapped_memory_ranges(&[r]) }
+            .ctx("vkInvalidateMappedMemoryRanges")
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: the caller guarantees the GPU is done with the buffer (documented contract).
+        unsafe { self.shared.device.destroy_buffer(self.raw, None) };
+        if let Some(a) = self.alloc.take() {
+            let _ = self.shared.lock_allocator().free(a);
+        }
+    }
+}
+
+/// A fixed-size, persistently mapped buffer that mirrors a guest address range 1:1 by offset:
+/// guest address `base + o` is buffer offset `o` and device address `device_base + o`.
+/// One mapped write per released segment (ARCHITECTURE §7 class A); no staging copies.
+pub struct MirrorBuffer {
+    buf: Buffer,
+    guest_base: u64,
+    device_base: u64,
+    bytes_written: u64,
+}
+
+impl MirrorBuffer {
+    /// Usage of mirror buffers: storage, device address, indirect, vertex/index, transfer.
+    pub const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+        vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw()
+            | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw()
+            | vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
+            | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
+            | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
+            | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+            | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+    );
+
+    /// Mirrors guest range `[guest_base, guest_base + size)`.
+    pub fn new(ctx: &Context, name: &str, guest_base: u64, size: u64) -> Result<Self, VkError> {
+        if guest_base.checked_add(size).is_none() {
+            return Err(VkError::Misuse("mirror range overflows the address space"));
+        }
+        let buf = Buffer::new(
+            ctx,
+            &BufferDesc {
+                name,
+                size,
+                usage: Self::USAGE,
+                class: MemoryClass::Upload,
+            },
+        )?;
+        let device_base = buf
+            .device_address()
+            .ok_or(VkError::Unsupported("buffer device address".into()))?;
+        if !buf.is_mapped() {
+            return Err(VkError::Unsupported("host-mapped upload memory".into()));
+        }
+        Ok(Self {
+            buf,
+            guest_base,
+            device_base,
+            bytes_written: 0,
+        })
+    }
+
+    fn offset_of(&self, guest_addr: u64, len: u64) -> Result<u64, VkError> {
+        let off = guest_addr
+            .checked_sub(self.guest_base)
+            .ok_or(VkError::OutOfBounds {
+                what: "mirror",
+                offset: guest_addr,
+                len,
+                size: self.buf.size(),
+            })?;
+        check_buffer_range("mirror", off, len, self.buf.size())?;
+        Ok(off)
+    }
+
+    /// Copies `bytes` to guest address `guest_addr` (bounds-checked).
+    pub fn write(&mut self, guest_addr: u64, bytes: &[u8]) -> Result<(), VkError> {
+        let off = self.offset_of(guest_addr, bytes.len() as u64)?;
+        self.buf.write(off, bytes)?;
+        self.bytes_written += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Reads back bytes at a guest address (diagnostics, round-trip tests).
+    pub fn read(&self, guest_addr: u64, len: u64) -> Result<Vec<u8>, VkError> {
+        let off = self.offset_of(guest_addr, len)?;
+        self.buf.read(off, len)
+    }
+
+    /// Device address of a guest address inside the mirror; `len` bytes must fit.
+    pub fn device_address_of(&self, guest_addr: u64, len: u64) -> Result<u64, VkError> {
+        Ok(self.device_base + self.offset_of(guest_addr, len)?)
+    }
+
+    /// Device address of the first byte.
+    #[must_use]
+    pub fn device_base(&self) -> u64 {
+        self.device_base
+    }
+    /// First mirrored guest address.
+    #[must_use]
+    pub fn guest_base(&self) -> u64 {
+        self.guest_base
+    }
+    /// Mirrored length.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.buf.size()
+    }
+    /// Total bytes written so far (upload counter).
+    #[must_use]
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+    /// Buffer offset of a guest address (for indirect draws and copies).
+    pub fn buffer_offset_of(&self, guest_addr: u64, len: u64) -> Result<u64, VkError> {
+        self.offset_of(guest_addr, len)
+    }
+    /// The underlying buffer.
+    #[must_use]
+    pub fn buffer(&self) -> &Buffer {
+        &self.buf
+    }
+}
