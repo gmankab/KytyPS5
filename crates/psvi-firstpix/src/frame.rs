@@ -232,6 +232,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         resolve_ns: u64,
         /// Mesh draw push data (dwords 0..5), the index address resolved at device time.
         mesh: Option<MeshPush>,
+        /// Indirect-buffer mesh modules: arena offset of the 6-dword parameter block whose
+        /// device address goes into push dwords 0..1 (instead of `mesh`).
+        mesh_params: Option<u64>,
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
@@ -346,6 +349,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         }
         let (req, is_draw, draw_args, dispatch, st);
         let mut mesh_push: Option<MeshPush> = None;
+        let mut indirect_params: Option<u64> = None;
+        let mut mesh_launch: Option<(u32, u32)> = None;
         let mut vertex = Vec::new();
         let mut index = None;
         let mut indirect: Option<u64> = None;
@@ -388,8 +393,49 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             let e = index_elem(d.index_type);
                             (index_count, Some(d.index_base.wrapping_add(u64::from(index_offset) * u64::from(e))), e)
                         }
-                        k => return Err(Error::Stage(format!("op {}: mesh draw kind {k:?} not wired yet (indirect mesh records)", po.ordinal))),
+                        DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
+                            let rec = mesh_indirect_record(&mut arena, &mem, &preps, po.ordinal, base.wrapping_add(u64::from(data_offset)), false, cfg.real_gpu)?;
+                            let params = MeshParams::from_record(&ml, &rec, false, 0, 0);
+                            let (groups, inst) = params.launch;
+                            mesh_push = Some(MeshPush { count: params.vertices, vertex_offset: params.base, elem: 0, index: None });
+                            push_mesh_params(&mut arena, &ml, &params, &mut mesh_push, &mut indirect_params);
+                            mesh_launch = Some((groups, inst));
+                            mesh_indirect_note(&mut rep, po.ordinal, &rec, groups, inst);
+                            (u32::MAX, None, 0)
+                        }
+                        DrawKind::IndexIndirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280, index_offset_reg: None } => {
+                            let e = index_elem(d.index_type);
+                            let rec = mesh_indirect_record(&mut arena, &mem, &preps, po.ordinal, base.wrapping_add(u64::from(data_offset)), true, cfg.real_gpu)?;
+                            let limit = d.index_buffer_size;
+                            let params = MeshParams::from_record(&ml, &rec, true, e, limit);
+                            let (groups, inst) = params.launch;
+                            // The indices the record reads: [first, first + vertices) of the index buffer.
+                            let first = u64::from(rec[2].min(limit));
+                            let a = d.index_base.wrapping_add(first * u64::from(e));
+                            let begin = a & !3;
+                            let end = (a + u64::from(params.vertices) * u64::from(e) + 3) & !3;
+                            let mut raw = vec![0u8; (end - begin).max(4) as usize];
+                            if !mem.read(begin, &mut raw) {
+                                return Err(Error::Input(format!("op {}: mesh index buffer {a:#x}+{:#x} unreadable", po.ordinal, raw.len())));
+                            }
+                            let (off, _, _) = arena.put_guest(begin, &raw);
+                            mesh_push = Some(MeshPush { count: params.vertices, vertex_offset: params.base, elem: e, index: Some(off + (a & 3)) });
+                            push_mesh_params(&mut arena, &ml, &params, &mut mesh_push, &mut indirect_params);
+                            mesh_launch = Some((groups, inst));
+                            mesh_indirect_note(&mut rep, po.ordinal, &rec, groups, inst);
+                            (u32::MAX, None, 0)
+                        }
+                        k => return Err(Error::Stage(format!("op {}: mesh draw kind {k:?} not wired yet", po.ordinal))),
                     };
+                    if let Some((groups, inst)) = mesh_launch {
+                        // Indirect: launch and push data set above.
+                        draw_args = Some(DrawArgs::Mesh { x: groups, y: inst, z: 1 });
+                        dispatch = None;
+                        req = pipes::graphics_request(key, &rect);
+                        st = Some(dec);
+                        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, mesh_params: indirect_params });
+                        continue;
+                    }
                     if ml.fast_launch && index_addr.is_some() {
                         return Err(Error::Stage(format!("op {}: fast-launch mesh draw with indices (reference: not implemented)", po.ordinal)));
                     }
@@ -414,7 +460,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     req = pipes::graphics_request(key, &rect);
                     st = Some(dec);
                     let _ = object_id;
-                    preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push });
+                    preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, mesh_params: indirect_params });
                     continue;
                 }
                 draw_args = Some(match d.kind {
@@ -483,7 +529,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
             ));
         }
-        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push });
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, mesh_params: indirect_params });
     }
     // GPU safety: CPU-side caps of every guest-derived count.
     for p in &preps {
@@ -575,6 +621,14 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, class: MemoryClass::Upload })
             .map_err(|e| Error::Stage(format!("arena: {e}")))?;
         let arena_address = ab.device_address().ok_or_else(|| Error::Stage("arena has no device address".into()))?;
+        // Indirect mesh parameter blocks hold the index address: patch it now that it is known.
+        for p in &preps {
+            if let Some(po) = p.mesh_params {
+                let a = p.mesh.and_then(|m| m.index).map_or(0, |o| arena_address + o);
+                let at = po as usize + 12;
+                arena.bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
+            }
+        }
         if !arena.bytes.is_empty() {
             ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
         }
@@ -740,7 +794,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let descs = Span { start: dstart, len: p.descs.len() as u32 };
             let pstart = ri.push.len() as u32;
             let mut pw = p.push.clone();
-            if let Some(m) = &p.mesh {
+            if let Some(po) = p.mesh_params {
+                let pa = arena_address + po;
+                pw[..5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, 0, 0, 0]);
+            } else if let Some(m) = &p.mesh {
                 let a = m.index.map_or(0, |o| arena_address + o);
                 pw[..5].copy_from_slice(&[m.count, m.vertex_offset, m.elem, a as u32, (a >> 32) as u32]);
             }
@@ -982,6 +1039,73 @@ struct MeshPush {
     vertex_offset: u32,
     elem: u32,
     index: Option<u64>,
+}
+
+/// One indirect mesh record's launch and draw parameters, with the clamps of the reference's
+/// gpu_mesh_indirect_prepass.comp (and the CPU path's SanitizeIndirectRecord it mirrors).
+struct MeshParams {
+    vertices: u32,
+    base: u32,
+    first_instance: u32,
+    /// (groups, instances).
+    launch: (u32, u32),
+}
+
+impl MeshParams {
+    fn from_record(ml: &crate::drive::MeshLaunch, rec: &[u32; 5], indexed: bool, index_size: u32, index_limit: u32) -> Self {
+        let mut vertices = rec[0];
+        let mut instances = rec[1];
+        let mut base = 2;
+        if indexed {
+            let first = rec[2];
+            vertices = vertices.min(index_limit - first.min(index_limit));
+            base = 3;
+        }
+        let _ = index_size;
+        if rec[2] >= 1 << 28 {
+            vertices = 0;
+        }
+        vertices = vertices.min(1 << 24);
+        if vertices != 0 && u64::from(vertices) * u64::from(instances) > 1 << 26 {
+            instances = (1 << 26) / vertices;
+        }
+        let mut groups = ml.groups(vertices);
+        if groups > crate::safety::MAX_GROUPS || instances > crate::safety::MAX_GROUPS || u64::from(groups) * u64::from(instances) > crate::safety::MAX_TOTAL_GROUPS {
+            groups = 0;
+        }
+        MeshParams { vertices, base: rec[base], first_instance: rec[base + 1], launch: (groups, if groups == 0 { 0 } else { instances }) }
+    }
+}
+
+/// Reads an indirect mesh record (CPU-record path: the record must be CPU-checkable).
+fn mesh_indirect_record<P: WrittenRanges>(arena: &mut Arena, mem: &dyn GuestRead, earlier: &[P], op: u64, address: u64, indexed: bool, real_gpu: bool) -> Result<[u32; 5], Error> {
+    let len = if indexed { 20 } else { 16 };
+    let mut raw = [0u8; 20];
+    if !mem.read(address, &mut raw[..len]) {
+        return Err(Error::Input(format!("op {op}: indirect mesh record at {address:#x} unreadable")));
+    }
+    if real_gpu && earlier.iter().any(|p| p.writes(address, len as u64)) {
+        return Err(Error::Input(format!("op {op}: indirect mesh record at {address:#x} is written by an earlier op of this run (GPU guard path not wired): refused on the real GPU")));
+    }
+    let _ = arena;
+    let w = |i: usize| u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+    Ok([w(0), w(1), w(2), w(3), w(4)])
+}
+
+/// Indirect-buffer mesh modules read their draw parameters by device address (push dwords
+/// 0..1): the 6-dword block [vertices, base, index size, index address lo/hi, first instance]
+/// goes into the arena (the index address is patched at device time).
+fn push_mesh_params(arena: &mut Arena, ml: &crate::drive::MeshLaunch, p: &MeshParams, push: &mut Option<MeshPush>, params: &mut Option<u64>) {
+    if !ml.indirect_buffer {
+        return;
+    }
+    let elem = push.map_or(0, |m| m.elem);
+    let (off, _) = arena.put_words(&[p.vertices, p.base, elem, 0, 0, p.first_instance]);
+    *params = Some(off);
+}
+
+fn mesh_indirect_note(rep: &mut RunReport, op: u64, rec: &[u32; 5], groups: u32, inst: u32) {
+    rep.line(format!("  op {op}: indirect mesh record {rec:?} (CPU-checked) -> {groups}x{inst} mesh groups"));
 }
 
 fn index_elem(index_type: u32) -> u32 {
