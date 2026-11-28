@@ -14,11 +14,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
 /// Number of guard slots the library requires (one per 4 KiB page, `(addr >> 12) & (N - 1)`).
 pub const GUARD_SLOTS: usize = 1 << 20;
 
-type LoadFn = dyn Fn(u64) -> Option<u32> + Send + Sync;
+type LoadFn<'a> = dyn Fn(u64) -> Option<u32> + Send + Sync + 'a;
 
 struct GuardState {
     counts: Arc<[AtomicU16]>,
-    load: Box<LoadFn>,
+    load: Box<LoadFn<'static>>,
 }
 
 /// SANCTIONED GLOBAL (see module docs): the installed guard's state, or null.
@@ -47,19 +47,26 @@ unsafe extern "C" fn guard_tramp(address: u64, value: *mut u32) -> c_int {
 /// value is used when it returns `Some` (else the walker does the plain load, which may fault).
 /// The counts may be changed atomically at any time; install and drop must not overlap with
 /// running walks (library contract).
-pub struct WalkerGuard {
+pub struct WalkerGuard<'a> {
     state: *mut GuardState,
+    _load: std::marker::PhantomData<Box<LoadFn<'a>>>,
 }
 // SAFETY: the state is Send + Sync (Arc of atomics, Send + Sync closure); the handle only frees it.
-unsafe impl Send for WalkerGuard {}
-unsafe impl Sync for WalkerGuard {}
+unsafe impl Send for WalkerGuard<'_> {}
+unsafe impl Sync for WalkerGuard<'_> {}
 
-impl WalkerGuard {
-    pub fn install(counts: Arc<[AtomicU16]>, load: Box<LoadFn>) -> Result<WalkerGuard> {
+impl<'a> WalkerGuard<'a> {
+    /// Installs the guard. `load` may borrow data for `'a`: the guard is disabled and the closure
+    /// freed when the returned handle drops, so it never outlives that data.
+    pub fn install(counts: Arc<[AtomicU16]>, load: Box<LoadFn<'a>>) -> Result<WalkerGuard<'a>> {
         need_lib()?;
         if counts.len() != GUARD_SLOTS {
             return Err(Error::Argument(format!("guard table needs {GUARD_SLOTS} slots, got {}", counts.len())));
         }
+        // SAFETY (lifetime erasure): the closure is only called through ACTIVE while this handle
+        // lives; Drop disables the guard and clears ACTIVE before freeing it, so 'a outlives every
+        // call. The transmute changes only the trait object's lifetime bound.
+        let load: Box<LoadFn<'static>> = unsafe { std::mem::transmute::<Box<LoadFn<'a>>, Box<LoadFn<'static>>>(load) };
         let state = Box::into_raw(Box::new(GuardState { counts, load }));
         if ACTIVE.compare_exchange(std::ptr::null_mut(), state, Ordering::AcqRel, Ordering::Acquire).is_err() {
             // SAFETY: we just created `state` and nobody else saw it.
@@ -76,11 +83,11 @@ impl WalkerGuard {
             drop(unsafe { Box::from_raw(state) });
             return Err(e);
         }
-        Ok(WalkerGuard { state })
+        Ok(WalkerGuard { state, _load: std::marker::PhantomData })
     }
 }
 
-impl Drop for WalkerGuard {
+impl Drop for WalkerGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: disable first (no new trampoline calls), then free; no walks run (contract).
         unsafe { sys::kyty_shader_set_walker_guard(std::ptr::null(), 0, None, 0) };

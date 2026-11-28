@@ -1,0 +1,587 @@
+//! Guest memory readable at its guest virtual addresses inside this process.
+//!
+//! The shader translator's JIT walker dereferences guest addresses as host pointers, so the guest
+//! ranges must exist at those addresses here. [`GuestMap`] reserves every committed guest range of
+//! a capture (coalesced) as anonymous, `MAP_NORESERVE`, read-write memory at its guest address
+//! (`MAP_FIXED_NOREPLACE`: an address already used by this process fails cleanly with
+//! [`Error::Collision`]), and fills pages **lazily**, on first use, from the capture as of a call
+//! ordinal. Nothing is decompressed up front; untouched pages cost no RAM.
+//!
+//! ## How a first read is caught: the walker guard, not faults
+//!
+//! The mapping is readable from the start (zero pages), so a first read must be intercepted
+//! before it sees zeros. Choices considered:
+//! - **SIGSEGV handler / the library's fault handler over `PROT_NONE` pages**: one signal per
+//!   first touch, plus `mprotect` per 4 KiB page, which splits the mapping into one VMA per page
+//!   (tens of thousands; `vm.max_map_count` and `mmap_lock` contention, the 79%-kernel-time
+//!   problem measured before). Handlers also run in signal context, where decompressing capture
+//!   data is not async-signal-safe.
+//! - **userfaultfd**: needs a handler thread (or `UFFD_FEATURE_SIGBUS`), privileges on many
+//!   systems (`vm.unprivileged_userfaultfd`), and is Linux-only; every first touch is still a
+//!   kernel round trip.
+//! - **The library's walker guard** (chosen): the walker checks a u16 per page slot before each
+//!   load and calls a callback when it is nonzero. [`GuestMap`] keeps, per slot, the number of
+//!   unpopulated reserved pages hashing to it ([`GuestMap::guard_counts`]); the callback
+//!   ([`GuestMap::guard_load`]) populates the page and returns the value. No signal, no
+//!   `mprotect`, and once a page is populated (count 0) walker loads are plain memory loads.
+//!   Table reads of the materializer go through [`GuestMap::read`] (the walk's `read_memory`).
+//!   Wild pointers outside every reserved range are not covered by the guard: install the
+//!   library's fault handler as a backstop (it completes them through `read_memory`, which
+//!   returns "unreadable" for them).
+//!
+//! Thread safety: population takes one of 256 striped locks, re-checks the page state, fills
+//! the page, publishes the state (release) and only then decrements the guard count, so a reader
+//! that sees a zero count also sees the data. [`GuestMap::advance`] takes `&mut self`.
+//!
+//! Advancing ([`GuestMap::advance`]) walks the capture's memory records between the two
+//! ordinals and marks every populated page they touch (and every alias of a physical page)
+//! unpopulated again; it is refilled lazily at the new ordinal.
+//!
+//! Non-Linux targets build a stub whose constructor returns [`Error::Unsupported`]. (Windows
+//! would use placeholder mappings; not written yet.)
+
+use psvi_capture::{Call, Capture, format::iter_pages};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
+
+pub const PAGE: u64 = 4096;
+/// Guard slots (the translator library's fixed table size).
+pub const GUARD_SLOTS: usize = 1 << 20;
+const LOCK_STRIPES: usize = 256;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("guest mapping is not supported on this platform")]
+    Unsupported,
+    #[error("guest range {start:#x}..{end:#x} collides with an existing mapping of this process")]
+    Collision { start: u64, end: u64 },
+    #[error("mmap of guest range {start:#x}..{end:#x} failed: {err}")]
+    Map { start: u64, end: u64, err: std::io::Error },
+    #[error("too many reserved pages hash to one guard slot")]
+    GuardOverflow,
+    #[error("capture: {0}")]
+    Capture(String),
+    #[error("cannot advance backwards ({from} -> {to})")]
+    Backwards { from: u32, to: u32 },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+const ST_POPULATED: u8 = 1;
+
+/// One coalesced reservation.
+#[derive(Debug)]
+struct Region {
+    start: u64,
+    len: u64,
+    /// Index of the region's first page in `GuestMap::state`.
+    first_page: usize,
+}
+
+/// Counters.
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub populated: AtomicU64,
+    pub populate_failures: AtomicU64,
+    pub guard_calls: AtomicU64,
+    pub wild_guard_loads: AtomicU64,
+    pub read_calls: AtomicU64,
+    pub invalidated: AtomicU64,
+}
+
+/// Physical-alias lookup for direct/pooled ranges.
+#[derive(Debug, Default)]
+struct Aliases {
+    /// (phys offset, size, guest start) sorted by offset.
+    by_phys: Vec<(u64, u64, u64)>,
+    max_size: u64,
+}
+
+impl Aliases {
+    fn new(cap: &Capture) -> Self {
+        let mut by_phys: Vec<(u64, u64, u64)> = cap
+            .ranges()
+            .iter()
+            .filter(|r| r.kind.is_physical() && r.size > 0)
+            .map(|r| (r.offset, r.size, r.start))
+            .collect();
+        by_phys.sort_unstable();
+        let max_size = by_phys.iter().map(|r| r.1).max().unwrap_or(0);
+        Self { by_phys, max_size }
+    }
+
+    /// Every guest page address showing the same memory as `page` (including itself).
+    fn of(&self, cap: &Capture, page: u64, out: &mut Vec<u64>) {
+        out.clear();
+        out.push(page);
+        let Some(r) = cap.range_of(page) else { return };
+        if !r.kind.is_physical() {
+            return;
+        }
+        let phys = r.offset.wrapping_add(page - r.start);
+        let hi = self.by_phys.partition_point(|e| e.0 <= phys);
+        for &(off, size, start) in self.by_phys[..hi].iter().rev() {
+            if off.saturating_add(self.max_size) <= phys {
+                break;
+            }
+            if phys < off + size {
+                let a = start + (phys - off);
+                if a != page {
+                    out.push(a);
+                }
+            }
+        }
+    }
+}
+
+/// Guest memory of a capture mapped at its guest addresses, filled on demand.
+pub struct GuestMap<'c> {
+    cap: &'c Capture,
+    ordinal: u32,
+    regions: Vec<Region>,
+    state: Vec<AtomicU8>,
+    guard: Arc<[AtomicU16]>,
+    locks: Vec<Mutex<()>>,
+    aliases: Aliases,
+    pub stats: Stats,
+}
+
+impl std::fmt::Debug for GuestMap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestMap").field("ordinal", &self.ordinal).field("regions", &self.regions.len()).finish()
+    }
+}
+
+fn slot(addr: u64) -> usize {
+    ((addr >> 12) as usize) & (GUARD_SLOTS - 1)
+}
+
+/// Coalesces sorted, page-rounded ranges.
+fn coalesce(cap: &Capture) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = cap
+        .ranges()
+        .iter()
+        .filter(|r| r.size > 0)
+        .map(|r| (r.start & !(PAGE - 1), (r.end() + PAGE - 1) & !(PAGE - 1)))
+        .collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in v {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+impl<'c> GuestMap<'c> {
+    /// Reserves every committed guest range of `cap` at its guest address, with memory as of
+    /// call `ordinal` (all memory records with index <= ordinal applied).
+    pub fn new(cap: &'c Capture, ordinal: u32) -> Result<Self> {
+        let spans = coalesce(cap);
+        let mut regions = Vec::with_capacity(spans.len());
+        let mut pages = 0usize;
+        for &(s, e) in &spans {
+            regions.push(Region { start: s, len: e - s, first_page: pages });
+            pages += ((e - s) / PAGE) as usize;
+        }
+        let guard: Arc<[AtomicU16]> = (0..GUARD_SLOTS).map(|_| AtomicU16::new(0)).collect();
+        for r in &regions {
+            let mut a = r.start;
+            while a < r.start + r.len {
+                let c = &guard[slot(a)];
+                let v = c.load(Ordering::Relaxed);
+                if v == u16::MAX {
+                    return Err(Error::GuardOverflow);
+                }
+                c.store(v + 1, Ordering::Relaxed);
+                a += PAGE;
+            }
+        }
+        let mut map = Self {
+            cap,
+            ordinal,
+            regions: Vec::new(),
+            state: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+            guard,
+            locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+            aliases: Aliases::new(cap),
+            stats: Stats::default(),
+        };
+        // Map one by one so Drop unmaps exactly what was mapped.
+        for r in regions {
+            os::reserve(r.start, r.len)?;
+            map.regions.push(r);
+        }
+        Ok(map)
+    }
+
+    pub fn capture(&self) -> &'c Capture {
+        self.cap
+    }
+
+    pub fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+
+    /// Reserved spans (start, length).
+    pub fn regions(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.regions.iter().map(|r| (r.start, r.len))
+    }
+
+    /// The guard table to hand to the walker guard (`psvi_shader::WalkerGuard`).
+    pub fn guard_counts(&self) -> Arc<[AtomicU16]> {
+        self.guard.clone()
+    }
+
+    fn page_index(&self, addr: u64) -> Option<usize> {
+        let i = self.regions.partition_point(|r| r.start <= addr).checked_sub(1)?;
+        let r = &self.regions[i];
+        (addr < r.start + r.len).then(|| r.first_page + ((addr - r.start) / PAGE) as usize)
+    }
+
+    /// True if `addr` lies in a reserved range.
+    pub fn contains(&self, addr: u64) -> bool {
+        self.page_index(addr).is_some()
+    }
+
+    /// Makes the page holding `addr` hold the capture's bytes. Returns false outside the map.
+    pub fn ensure(&self, addr: u64) -> bool {
+        let Some(idx) = self.page_index(addr) else { return false };
+        if self.state[idx].load(Ordering::Acquire) & ST_POPULATED != 0 {
+            return true;
+        }
+        let page = addr & !(PAGE - 1);
+        let _g = self.locks[idx % LOCK_STRIPES].lock().unwrap_or_else(|e| e.into_inner());
+        if self.state[idx].load(Ordering::Acquire) & ST_POPULATED != 0 {
+            return true;
+        }
+        let mut buf = [0u8; PAGE as usize];
+        if self.cap.memory_at(self.ordinal).read(page, &mut buf).is_err() {
+            self.stats.populate_failures.fetch_add(1, Ordering::Relaxed);
+            buf.fill(0);
+        }
+        os::write_page(page, &buf);
+        self.state[idx].fetch_or(ST_POPULATED, Ordering::Release);
+        self.guard[slot(page)].fetch_sub(1, Ordering::Release);
+        self.stats.populated.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The walker guard's load callback: populates the page and returns the dword at `addr`.
+    /// Addresses outside the map read as 0 (so the walker never faults on them through the guard).
+    pub fn guard_load(&self, addr: u64) -> Option<u32> {
+        self.stats.guard_calls.fetch_add(1, Ordering::Relaxed);
+        let a = addr & !3;
+        if !self.ensure(a) {
+            self.stats.wild_guard_loads.fetch_add(1, Ordering::Relaxed);
+            return Some(0);
+        }
+        let mut b = [0u8; 4];
+        os::read_mapped(a, &mut b);
+        Some(u32::from_le_bytes(b))
+    }
+
+    /// Reads guest bytes through the mapping (populating pages as needed). False if any byte
+    /// lies outside the map.
+    pub fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+        self.stats.read_calls.fetch_add(1, Ordering::Relaxed);
+        let mut done = 0usize;
+        while done < out.len() {
+            let Some(a) = addr.checked_add(done as u64) else { return false };
+            let n = ((PAGE - (a & (PAGE - 1))) as usize).min(out.len() - done);
+            if !self.ensure(a) {
+                return false;
+            }
+            os::read_mapped(a, &mut out[done..done + n]);
+            done += n;
+        }
+        true
+    }
+
+    /// Reads little-endian dwords (see [`GuestMap::read`]).
+    pub fn read_dwords(&self, addr: u64, out: &mut [u32]) -> bool {
+        let mut buf = [0u8; 1024];
+        let mut done = 0usize;
+        while done < out.len() {
+            let n = (out.len() - done).min(buf.len() / 4);
+            if !self.read(addr + 4 * done as u64, &mut buf[..n * 4]) {
+                return false;
+            }
+            for (i, d) in out[done..done + n].iter_mut().enumerate() {
+                *d = u32::from_le_bytes(buf[4 * i..4 * i + 4].try_into().unwrap());
+            }
+            done += n;
+        }
+        true
+    }
+
+    fn invalidate_page(&mut self, page: u64) -> bool {
+        let Some(idx) = self.page_index(page) else { return false };
+        if self.state[idx].load(Ordering::Relaxed) & ST_POPULATED == 0 {
+            return false;
+        }
+        self.state[idx].store(0, Ordering::Relaxed);
+        self.guard[slot(page)].fetch_add(1, Ordering::Release);
+        self.stats.invalidated.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Moves to call ordinal `to` (>= current): every populated page a memory record in
+    /// (current, to] wrote, and its physical aliases, is refilled lazily. Returns the distinct
+    /// guest pages those records wrote (without aliases), sorted.
+    pub fn advance(&mut self, to: u32) -> Result<Vec<u64>> {
+        if to < self.ordinal {
+            return Err(Error::Backwards { from: self.ordinal, to });
+        }
+        let cap = self.cap;
+        let mut written: Vec<u64> = Vec::new();
+        let end = to.min(cap.num_calls().saturating_sub(1));
+        for i in self.ordinal.saturating_add(1)..=end {
+            if cap.call_kind(i) != Some(psvi_capture::CallKind::Memory) {
+                continue;
+            }
+            let rec = cap.call(i).map_err(|e| Error::Capture(e.to_string()))?;
+            if !matches!(rec.call(), Call::Memory { .. }) {
+                continue;
+            }
+            let blob = rec.blob().map_err(|e| Error::Capture(e.to_string()))?;
+            for p in iter_pages(&blob) {
+                let p = p.map_err(|e| Error::Capture(e.to_string()))?;
+                if p.data.is_empty() {
+                    continue;
+                }
+                let first = p.address & !(PAGE - 1);
+                let last = (p.address + p.data.len() as u64 - 1) & !(PAGE - 1);
+                let mut a = first;
+                while a <= last {
+                    written.push(a);
+                    a += PAGE;
+                }
+            }
+        }
+        written.sort_unstable();
+        written.dedup();
+        let mut al = Vec::new();
+        for &p in &written {
+            self.aliases.of(cap, p, &mut al);
+            for &a in &al {
+                self.invalidate_page(a);
+            }
+        }
+        self.ordinal = to;
+        Ok(written)
+    }
+
+    /// Marks every page unpopulated and releases its memory (for a fresh read census).
+    pub fn invalidate_all(&mut self) {
+        for i in 0..self.regions.len() {
+            let (start, len, first) = (self.regions[i].start, self.regions[i].len, self.regions[i].first_page);
+            for k in 0..(len / PAGE) as usize {
+                if self.state[first + k].load(Ordering::Relaxed) & ST_POPULATED != 0 {
+                    self.state[first + k].store(0, Ordering::Relaxed);
+                    self.guard[slot(start + k as u64 * PAGE)].fetch_add(1, Ordering::Release);
+                }
+            }
+            os::release(start, len);
+        }
+    }
+
+    /// Guest addresses of all populated pages, sorted (= pages read since creation or the last
+    /// [`GuestMap::invalidate_all`], minus pages invalidated by [`GuestMap::advance`]).
+    pub fn populated_pages(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for r in &self.regions {
+            for k in 0..(r.len / PAGE) as usize {
+                if self.state[r.first_page + k].load(Ordering::Relaxed) & ST_POPULATED != 0 {
+                    v.push(r.start + k as u64 * PAGE);
+                }
+            }
+        }
+        v
+    }
+
+    /// Bytes currently populated.
+    pub fn populated_bytes(&self) -> u64 {
+        self.state.iter().filter(|s| s.load(Ordering::Relaxed) & ST_POPULATED != 0).count() as u64 * PAGE
+    }
+}
+
+impl Drop for GuestMap<'_> {
+    fn drop(&mut self) {
+        for r in &self.regions {
+            os::unmap(r.start, r.len);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use super::{Error, Result};
+
+    /// Maps `len` bytes of anonymous read-write memory exactly at `start`.
+    pub fn reserve(start: u64, len: u64) -> Result<()> {
+        // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping: it fails with EEXIST
+        // instead, so no memory of this process is clobbered. Anonymous, private, no file.
+        let p = unsafe {
+            libc::mmap(
+                start as *mut libc::c_void,
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                return Err(Error::Collision { start, end: start + len });
+            }
+            return Err(Error::Map { start, end: start + len, err });
+        }
+        if p as u64 != start {
+            // Old kernels ignore the flag and treat the address as a hint.
+            // SAFETY: p/len is the mapping just created.
+            unsafe { libc::munmap(p, len as usize) };
+            return Err(Error::Collision { start, end: start + len });
+        }
+        Ok(())
+    }
+
+    /// Copies a full page into the mapping at `page`.
+    pub fn write_page(page: u64, data: &[u8; 4096]) {
+        // SAFETY: `page` is page-aligned inside a reservation this map owns (checked by the
+        // caller via page_index), mapped read-write; writers of one page are serialized by the
+        // stripe lock and no reader looks at the page before it is published.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), page as *mut u8, 4096) }
+    }
+
+    /// Copies bytes out of the mapping.
+    pub fn read_mapped(addr: u64, out: &mut [u8]) {
+        // SAFETY: the caller checked that [addr, addr+len) lies in one populated page of a live
+        // reservation; nothing writes populated pages except under &mut self.
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) }
+    }
+
+    /// Drops the pages' contents (they read as zero again; RSS freed).
+    pub fn release(start: u64, len: u64) {
+        // SAFETY: the range is our reservation; MADV_DONTNEED on private anonymous memory only
+        // discards contents.
+        unsafe { libc::madvise(start as *mut libc::c_void, len as usize, libc::MADV_DONTNEED) };
+    }
+
+    pub fn unmap(start: u64, len: u64) {
+        // SAFETY: the range is a reservation created by `reserve` and owned by the map.
+        unsafe { libc::munmap(start as *mut libc::c_void, len as usize) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod os {
+    use super::{Error, Result};
+    pub fn reserve(_start: u64, _len: u64) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    pub fn write_page(_page: u64, _data: &[u8; 4096]) {}
+    pub fn read_mapped(_addr: u64, out: &mut [u8]) {
+        out.fill(0)
+    }
+    pub fn release(_start: u64, _len: u64) {}
+    pub fn unmap(_start: u64, _len: u64) {}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use psvi_capture::synth::{SynthCall, SynthCapture, direct_range};
+
+    fn tmpdir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("psvi-guestmap-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open(dir: &std::path::Path) -> Capture {
+        let o = psvi_capture::OpenOptions { cache_dir: None, ..Default::default() };
+        Capture::open_with(dir, &o).unwrap()
+    }
+
+    // Distinct per test so parallel tests do not collide on the fixed addresses.
+    #[test]
+    fn lazy_fill_advance_and_aliases() {
+        let base = 0x31_0000_0000u64;
+        let dir = tmpdir("lazy");
+        let mut s = SynthCapture::new();
+        let mut a = vec![0u8; 3 * 4096];
+        a[0..4].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        a[4096..4100].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+        s.add_range(direct_range(base, 3 * 4096, 0), a);
+        // An alias of the same physical memory.
+        s.add_range(direct_range(base + 0x100_0000, 3 * 4096, 0), vec![0u8; 0]);
+        s.push(SynthCall::Memory(vec![(base + 4096, 0x3333_3333u32.to_le_bytes().to_vec())]));
+        s.push(SynthCall::SuspendPoint);
+        s.write(&dir).unwrap();
+        let cap = open(&dir);
+        let mut m = GuestMap::new(&cap, 0).unwrap();
+        assert_eq!(m.guard_counts()[slot(base)].load(Ordering::Relaxed), 1);
+        assert_eq!(m.guard_load(base), Some(0x1111_1111));
+        assert_eq!(m.guard_counts()[slot(base)].load(Ordering::Relaxed), 0);
+        // Memory record 0 is applied at ordinal 0.
+        let mut d = [0u32; 1];
+        assert!(m.read_dwords(base + 4096, &mut d));
+        assert_eq!(d[0], 0x3333_3333);
+        assert!(m.read_dwords(base + 0x100_0000 + 4096, &mut d));
+        assert_eq!(d[0], 0x3333_3333);
+        assert_eq!(m.guard_load(0x10), Some(0)); // outside: 0, no fault
+        assert!(!m.read(0x10, &mut [0u8; 4]));
+        assert_eq!(m.populated_pages().len(), 3);
+        m.invalidate_all();
+        assert!(m.populated_pages().is_empty());
+        assert_eq!(m.guard_load(base + 4096), Some(0x3333_3333));
+        drop(m);
+        // Remap works after teardown.
+        let m2 = GuestMap::new(&cap, 0).unwrap();
+        // Collision: a second map over the same addresses fails cleanly.
+        assert!(matches!(GuestMap::new(&cap, 0), Err(Error::Collision { .. })));
+        drop(m2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advance_refills_written_pages() {
+        let base = 0x32_0000_0000u64;
+        let dir = tmpdir("adv");
+        let mut s = SynthCapture::new();
+        s.add_range(direct_range(base, 2 * 4096, 0x10_0000), vec![7u8; 2 * 4096]);
+        s.push(SynthCall::SuspendPoint);
+        s.push(SynthCall::Memory(vec![(base + 8, 0xdead_beefu32.to_le_bytes().to_vec())]));
+        s.push(SynthCall::SuspendPoint);
+        s.write(&dir).unwrap();
+        let cap = open(&dir);
+        let mut m = GuestMap::new(&cap, 0).unwrap();
+        assert_eq!(m.guard_load(base + 8), Some(0x0707_0707));
+        let w = m.advance(cap.num_calls() - 1).unwrap();
+        assert_eq!(w, vec![base]);
+        assert_eq!(m.guard_counts()[slot(base)].load(Ordering::Relaxed), 1);
+        assert_eq!(m.guard_load(base + 8), Some(0xdead_beef));
+        assert!(m.advance(0).is_err());
+        // Concurrent population of the same pages from many threads.
+        m.invalidate_all();
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    for k in 0..2u64 {
+                        let v = m.guard_load(base + k * 4096 + 64).unwrap();
+                        assert_eq!(v, 0x0707_0707);
+                    }
+                });
+            }
+        });
+        assert_eq!(m.stats.populated.load(Ordering::Relaxed), 1 + 1 + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

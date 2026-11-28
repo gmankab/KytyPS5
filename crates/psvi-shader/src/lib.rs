@@ -33,7 +33,7 @@ pub mod files;
 mod guard;
 mod spec;
 
-pub use guard::{WalkerGuard, install_walker_fault_handler};
+pub use guard::{GUARD_SLOTS, WalkerGuard, install_walker_fault_handler};
 pub use spec::{BufferSpec, ImageSpec, SamplerSpec, Specialization};
 pub use sys::{
     kyty_shader_descriptor as Descriptor, kyty_shader_host_profile as HostProfile,

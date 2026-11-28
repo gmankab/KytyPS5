@@ -1,0 +1,13 @@
+[package]
+name = "psvi-guestmap"
+description = "Guest memory mapped at its guest virtual addresses in this process, populated lazily from a capture, advanced by memory deltas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-capture.workspace = true
+thiserror.workspace = true
+libc.workspace = true
