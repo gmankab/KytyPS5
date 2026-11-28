@@ -6,12 +6,13 @@
 //! TCP on loopback (`tcp:127.0.0.1:<port>`), which is the portable fallback and the default
 //! on non-Unix systems (a named-pipe transport for Windows can replace it later).
 //!
-//! `unsafe` is confined to [`backend_lib`] (dynamic loading, the C boundary) and [`perf`]
-//! (thread CPU clock, perf_event).
+//! `unsafe` is confined to [`backend_lib`] (dynamic loading, the C boundary), [`perf`]
+//! (thread CPU clock, perf_event) and [`load`] (CPU affinity for `--load`).
 
 #![deny(unsafe_code)]
 
 pub mod backend_lib;
+pub mod load;
 pub mod perf;
 pub mod server;
 pub mod stats;

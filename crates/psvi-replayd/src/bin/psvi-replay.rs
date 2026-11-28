@@ -11,8 +11,9 @@ use std::time::Instant;
 const USAGE: &str = "usage: psvi-replay [--socket <endpoint>] [--json] <command>
   load <trace>
   run <trace> [--frames A..B] [--repeat N] [--segments] [--backend <lib>] [--misses-out <file>]
-      [--verify-oracle <oracle dir>] [--config <backend config JSON>]
-  verify <trace> --oracle <oracle dir> [--frames A..B] [--repeat N] [--backend <lib>] [--config <JSON>]
+      [--verify-oracle <oracle dir>] [--config <backend config JSON>] [--load N]
+  verify <trace> --oracle <oracle dir> [--frames A..B] [--repeat N] [--backend <lib>] [--config <JSON>] [--load N]
+--load N: N busy threads pinned to the SMT sibling(s) of the replay thread (live-like cycles per instruction)
   ab <trace> --a <lib> --b <lib> [--rounds N] [--frames A..B]
 exit status 1 when a verification finds a difference
   status
@@ -103,9 +104,27 @@ fn print_run(r: &Value) {
         f(&r["scan_ns_per_op"])
     );
     if let (Some(i), true) = (r["instructions"]["median"].as_f64(), ops > 0) {
+        let cyc = r["cycles"]["median"].as_f64();
         println!(
-            "  instructions per op (whole run, median): {:.0}",
-            i / ops as f64
+            "  per op (whole run, median): {:.0} instructions, {} cycles{}",
+            i / ops as f64,
+            cyc.map_or("-".into(), |c| format!("{:.0}", c / ops as f64)),
+            cyc.map_or(String::new(), |c| format!(" (IPC {:.2})", i / c))
+        );
+    }
+    let l = &r["load"];
+    if l["threads"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "  load: {} busy threads on SMT sibling cpus {} of replay cpu {} (pinned {}, {} work units){}",
+            l["threads"],
+            l["sibling_cpus"],
+            l["replay_cpu"],
+            l["pinned"],
+            l["work_units"],
+            l["note"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map_or(String::new(), |n| format!("; {n}"))
         );
     }
     let sc = &r["self_containment"];
@@ -218,13 +237,16 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let segments = flag(&mut args, "--segments");
+            let load = opt(&mut args, "--load")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             let Some(t) = args.get(1) else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
             json!({"cmd": "run", "trace": abs(t), "frames": fr.as_deref().and_then(frames), "repeat": repeat,
                    "backend": backend, "segments": segments, "misses_out": misses,
-                   "verify_oracle": oracle, "config": config})
+                   "verify_oracle": oracle, "config": config, "load": load})
         }
         Some("verify") => {
             let fr = opt(&mut args, "--frames");
@@ -236,12 +258,15 @@ fn main() -> ExitCode {
                 eprintln!("psvi-replay: --config is not a JSON object\n{USAGE}");
                 return ExitCode::from(2);
             };
+            let load = opt(&mut args, "--load")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             let (Some(o), Some(t)) = (opt(&mut args, "--oracle"), args.get(1).cloned()) else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
             json!({"cmd": "verify", "trace": abs(&t), "oracle": abs(&o), "frames": fr.as_deref().and_then(frames),
-                   "repeat": repeat, "backend": backend, "config": config})
+                   "repeat": repeat, "backend": backend, "config": config, "load": load})
         }
         Some("ab") => {
             let fr = opt(&mut args, "--frames");

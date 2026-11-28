@@ -25,10 +25,14 @@ pub fn thread_cpu_time() -> Option<Duration> {
     }
 }
 
-/// Counts retired user-space instructions of the calling thread (perf_event, Linux only).
+/// Counts retired user-space instructions and (when available) user-space core cycles of the
+/// calling thread (perf_event, Linux only).
 pub struct InstructionCounter {
     #[cfg(target_os = "linux")]
     fd: i32,
+    /// Cycle counter fd, -1 if unavailable.
+    #[cfg(target_os = "linux")]
+    cycles_fd: i32,
 }
 
 #[cfg(target_os = "linux")]
@@ -52,6 +56,7 @@ mod sys {
         pub rest: [u64; 6],
     }
     pub const PERF_TYPE_HARDWARE: u32 = 0;
+    pub const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
     pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
     pub const PERF_ATTR_SIZE_VER5: u32 = 112;
     pub const IOC_ENABLE: u64 = 0x2400;
@@ -64,10 +69,23 @@ impl InstructionCounter {
     pub fn new() -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
+            let fd = Self::open(sys::PERF_COUNT_HW_INSTRUCTIONS)?;
+            let cycles_fd = Self::open(sys::PERF_COUNT_HW_CPU_CYCLES).unwrap_or(-1);
+            Some(Self { fd, cycles_fd })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(config: u64) -> Option<i32> {
+        {
             let mut attr: sys::PerfEventAttr = sys::PerfEventAttr {
                 type_: sys::PERF_TYPE_HARDWARE,
                 size: sys::PERF_ATTR_SIZE_VER5,
-                config: sys::PERF_COUNT_HW_INSTRUCTIONS,
+                config,
                 sample_period: 0,
                 sample_type: 0,
                 read_format: 0,
@@ -93,35 +111,42 @@ impl InstructionCounter {
             if fd < 0 {
                 return None;
             }
-            Some(Self { fd: fd as i32 })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
+            Some(fd as i32)
         }
     }
 
-    /// Instructions retired while `f` ran on this thread.
-    pub fn measure<T>(&mut self, f: impl FnOnce() -> T) -> (T, Option<u64>) {
+    /// Instructions and cycles retired while `f` ran on this thread.
+    pub fn measure<T>(&mut self, f: impl FnOnce() -> T) -> (T, Option<u64>, Option<u64>) {
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: `fd` is our perf event fd; these ioctls take no argument.
-            unsafe {
-                libc::ioctl(self.fd, sys::IOC_RESET as _, 0);
-                libc::ioctl(self.fd, sys::IOC_ENABLE as _, 0);
+            let fds = [self.fd, self.cycles_fd];
+            for fd in fds.iter().filter(|&&fd| fd >= 0) {
+                // SAFETY: `fd` is our perf event fd; these ioctls take no argument.
+                unsafe {
+                    libc::ioctl(*fd, sys::IOC_RESET as _, 0);
+                    libc::ioctl(*fd, sys::IOC_ENABLE as _, 0);
+                }
             }
             let v = f();
-            let mut count = 0u64;
-            // SAFETY: as above; `read` writes 8 bytes into `count`.
-            let n = unsafe {
-                libc::ioctl(self.fd, sys::IOC_DISABLE as _, 0);
-                libc::read(self.fd, (&mut count as *mut u64).cast(), 8)
+            let read = |fd: i32| -> Option<u64> {
+                if fd < 0 {
+                    return None;
+                }
+                let mut count = 0u64;
+                // SAFETY: as above; `read` writes 8 bytes into `count`.
+                let n = unsafe {
+                    libc::ioctl(fd, sys::IOC_DISABLE as _, 0);
+                    libc::read(fd, (&mut count as *mut u64).cast(), 8)
+                };
+                (n == 8).then_some(count)
             };
-            (v, (n == 8).then_some(count))
+            let i = read(self.fd);
+            let c = read(self.cycles_fd);
+            (v, i, c)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            (f(), None)
+            (f(), None, None)
         }
     }
 }
@@ -132,6 +157,9 @@ impl Drop for InstructionCounter {
         // SAFETY: closing our own fd once.
         unsafe {
             libc::close(self.fd);
+            if self.cycles_fd >= 0 {
+                libc::close(self.cycles_fd);
+            }
         }
     }
 }
@@ -142,15 +170,17 @@ pub struct Sample {
     pub wall_ns: u64,
     pub cpu_ns: Option<u64>,
     pub instructions: Option<u64>,
+    #[serde(default)]
+    pub cycles: Option<u64>,
 }
 
 /// Measures `f` on the calling thread.
 pub fn measure<T>(counter: Option<&mut InstructionCounter>, f: impl FnOnce() -> T) -> (T, Sample) {
     let c0 = thread_cpu_time();
     let t0 = Instant::now();
-    let (v, instructions) = match counter {
+    let (v, instructions, cycles) = match counter {
         Some(c) => c.measure(f),
-        None => (f(), None),
+        None => (f(), None, None),
     };
     let wall_ns = t0.elapsed().as_nanos() as u64;
     let cpu_ns = match (c0, thread_cpu_time()) {
@@ -163,6 +193,7 @@ pub fn measure<T>(counter: Option<&mut InstructionCounter>, f: impl FnOnce() -> 
             wall_ns,
             cpu_ns,
             instructions,
+            cycles,
         },
     )
 }

@@ -87,6 +87,7 @@ fn run(server: &mut Server, trace: &Path, repeat: u32) -> serde_json::Value {
             misses_out: None,
             verify_oracle: None,
             config: None,
+            load: 0,
         })
         .unwrap()
 }
@@ -300,8 +301,11 @@ fn real_backend_library_is_deterministic() {
             repeat: 1,
             backend: None,
             config: Some(json!({"scan": {"self_containment": false}})),
+            load: 1,
         })
         .unwrap();
+    assert_eq!(r["load"]["threads"], 1, "{r}");
+    assert!(r["load"]["work_units"].as_u64().is_some());
     assert_eq!(r["verify"]["ok"], false);
     assert_eq!(r["verify"]["oracle_ops"], 0);
     assert_eq!(r["verify"]["op_mismatches"], 4, "{r}");
@@ -313,6 +317,7 @@ fn real_backend_library_is_deterministic() {
         repeat: 1,
         backend: None,
         config: None,
+        load: 0,
     });
     assert!(e.is_err());
 }

@@ -43,6 +43,9 @@ pub enum Request {
         /// Extra backend configuration (merged into the backend's JSON config).
         #[serde(default)]
         config: Option<Value>,
+        /// Busy threads pinned to the SMT siblings of the replay thread (live-like CPI).
+        #[serde(default)]
+        load: u32,
     },
     /// `run` with `verify_oracle` (one pass over the whole trace unless `frames` is given).
     Verify {
@@ -56,6 +59,8 @@ pub enum Request {
         backend: Option<PathBuf>,
         #[serde(default)]
         config: Option<Value>,
+        #[serde(default)]
+        load: u32,
     },
     /// A/B of two backend builds on one trace, in ABBA order.
     Ab {
@@ -210,6 +215,7 @@ impl Server {
             wall_ns: 0,
             cpu_ns: Some(0),
             instructions: Some(0),
+            cycles: Some(0),
         };
         let mut prev_stages: BTreeMap<String, u64> = BTreeMap::new();
         let mut results = Value::Null;
@@ -228,6 +234,7 @@ impl Server {
             total.wall_ns += s.wall_ns;
             total.cpu_ns = total.cpu_ns.zip(s.cpu_ns).map(|(a, b)| a + b);
             total.instructions = total.instructions.zip(s.instructions).map(|(a, b)| a + b);
+            total.cycles = total.cycles.zip(s.cycles).map(|(a, b)| a + b);
             rows.push(FrameRow {
                 frame: *f,
                 events: *n,
@@ -272,6 +279,7 @@ impl Server {
                 repeat,
                 backend,
                 config,
+                load,
             } => self.handle(Request::Run {
                 trace,
                 frames,
@@ -281,6 +289,7 @@ impl Server {
                 misses_out: None,
                 verify_oracle: Some(oracle),
                 config,
+                load,
             }),
             Request::Run {
                 trace,
@@ -291,6 +300,7 @@ impl Server {
                 misses_out,
                 verify_oracle,
                 config: extra,
+                load,
             } => {
                 let t_req = Instant::now();
                 let bpath = self.backend_path(backend.as_ref())?;
@@ -315,9 +325,13 @@ impl Server {
                 }
                 let config = serde_json::to_vec(&cfg).unwrap_or_default();
                 let mut runs = Vec::new();
+                let background = crate::load::Load::start(load);
                 for _ in 0..repeat.max(1) {
                     runs.push(Self::run_once(lib, tr, &enc, &config, &mut self.counter)?);
                 }
+                let load_info = background.info.clone();
+                let load_work = background.work();
+                drop(background);
                 let digests: Vec<&str> = runs
                     .iter()
                     .map(|r| r.results["digest"].as_str().unwrap_or(""))
@@ -336,6 +350,20 @@ impl Server {
                     .iter()
                     .filter_map(|r| r.total.instructions.map(|i| i as f64))
                     .collect();
+                let cycles: Vec<f64> = runs
+                    .iter()
+                    .filter_map(|r| r.total.cycles.map(|i| i as f64))
+                    .collect();
+                let c = &last.results["counters"];
+                let ops =
+                    c["ops.draw"].as_u64().unwrap_or(0) + c["ops.dispatch"].as_u64().unwrap_or(0);
+                let per_op = |v: &[f64]| {
+                    if ops == 0 || v.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(stats::median(v) / ops as f64)
+                    }
+                };
                 let per_frame: Vec<Value> = (0..enc.len())
                     .map(|i| {
                         let w: Vec<f64> = runs.iter().map(|r| r.frames[i].wall_ms).collect();
@@ -361,6 +389,13 @@ impl Server {
                     "wall_ms": stats::summary(&walls),
                     "cpu_ms": stats::summary(&cpus),
                     "instructions": stats::summary(&instr),
+                    "cycles": stats::summary(&cycles),
+                    "ops": ops,
+                    "instructions_per_op": per_op(&instr),
+                    "cycles_per_op": per_op(&cycles),
+                    "load": { "threads": load_info.threads, "replay_cpu": load_info.replay_cpu,
+                              "sibling_cpus": load_info.sibling_cpus, "pinned": load_info.pinned,
+                              "note": load_info.note, "work_units": load_work },
                     "per_frame": per_frame,
                     "counters": last.results["counters"],
                     "digest": last.results["digest"],
