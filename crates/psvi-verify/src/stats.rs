@@ -518,12 +518,21 @@ impl GoldStats {
                 p.targets
             ));
         }
-        let mut depth: BTreeMap<u32, u64> = BTreeMap::new();
+        let bucket = |d: u32| match d {
+            0 => "0",
+            1 => "1",
+            2..=4 => "2-4",
+            5..=9 => "5-9",
+            10..=49 => "10-49",
+            _ => "50+",
+        };
+        let mut depth: BTreeMap<&str, u64> = BTreeMap::new();
         for p in &self.passes {
-            *depth.entry(p.depth).or_default() += 1;
+            *depth.entry(bucket(p.depth)).or_default() += 1;
         }
+        let max = self.passes.iter().map(|p| p.depth).max().unwrap_or(0);
         s.push_str(&format!(
-            "dependency depth histogram (depth: passes): {depth:?}\n"
+            "dependency depth (longest chain of in-window producers; loads of a target written earlier count): {depth:?}, max {max}\n"
         ));
         s
     }

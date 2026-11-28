@@ -15,3 +15,5 @@ path = "src/main.rs"
 psvi-capture.workspace = true
 psvi-pm4.workspace = true
 psvi-trace.workspace = true
+psvi-verify.workspace = true
+serde_json.workspace = true

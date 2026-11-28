@@ -5,6 +5,7 @@
 mod drive;
 mod dump;
 mod stats;
+mod verify;
 
 use psvi_capture::{Call, CallKind, Capture, IndexSource, OpenOptions};
 use std::collections::BTreeMap;
@@ -21,7 +22,8 @@ options:
   --rebuild-index   ignore the cached index and rebuild it
   --no-cache        do not read or write the index cache
   --cache-dir DIR   index cache directory (default: $PSVI_CACHE_DIR or target/psvi-cache)
-The capture directory may also come from $PSVI_CAPTURE when <dir> is omitted.";
+The capture directory may also come from $PSVI_CAPTURE when <dir> is omitted.
+verify (traces with gold sections; see psvi-verify):";
 
 struct Args {
     cmd: String,
@@ -257,6 +259,21 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("verify") {
+        return match verify::run(&argv[1..]) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if argv.is_empty() || argv[0] == "--help" {
+        eprintln!("{USAGE}\n{}", verify::USAGE);
+        return ExitCode::from(2);
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

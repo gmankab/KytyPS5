@@ -56,6 +56,24 @@ target/release/psvi-replay ... run <trace dir> --verify-oracle <oracle dir>     
 PSVI_ORACLE_TRACES=<trace dir>:<oracle dir> cargo test --release -p psvi-backend --test oracle_regression
 ```
 
+**Golden data and verification** (a capture with `gpu-state/`, `golden/` and `oracle/`
+converts into a trace with filled `gpu-state` / `golden` sections; see `psvi_trace::gold`):
+
+```
+target/release/psvi-trace convert --capture <golden capture dir> --out <trace dir> --pages walked
+target/release/psvi-trace gold <trace dir> [--passes] [--images] [--lookup <guest addr> --width N ...]
+target/release/psvi verify registers <trace dir> --oracle <oracle dir>
+target/release/psvi verify gold-stats <trace dir> --oracle <oracle dir> --out <table.tsv> [--top 15]
+target/release/psvi verify golden <trace dir> --pass K [--target I] --png <out.png> [--step 4]
+target/release/psvi verify pass <trace dir> --rendered <dir of pass-NNNNN.json/.bin> [--png-dir <dir>]
+target/release/psvi verify frame <trace dir> [--rendered <dir>] [--oracle <dir>] [--json <out>] \
+    [--ratchet <expectations.json> [--update | --tighten]]
+target/release/psvi-replay ... verify <trace dir> --oracle <oracle dir> --load 1   # SMT-sibling load, cycles per op
+```
+
+Env-gated tests: `PSVI_GOLD_CAPTURE`, `PSVI_GOLD_DUMP` (the reference reader script),
+`PSVI_GOLD_TRACE`, `PSVI_GOLD_ORACLE`, `PSVI_ORACLE_DIR`.
+
 **A/B** two backend builds on one trace (ABBA order, medians, ratio with confidence interval,
 and whether their deterministic outputs are identical). Keep a copy of build A before
 rebuilding B:
