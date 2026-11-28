@@ -183,7 +183,19 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                 self.stats.reject(Reject::MissingResource);
                 continue;
             };
-            imgs[n] = vkmap::image_barrier(ib, img.raw, img.aspects, self.f.caps);
+            let b = vkmap::image_barrier(ib, img.raw, img.aspects, self.f.caps);
+            // Depth and stencil planes are separate in the plan but transition together here
+            // (combined layouts): merge the second plane's barrier into the first.
+            if let Some(prev) = imgs[..n].iter_mut().find(|p| {
+                p.image == b.image && p.old_layout == b.old_layout && p.new_layout == b.new_layout && same_range(&p.subresource_range, &b.subresource_range)
+            }) {
+                prev.src_stage_mask |= b.src_stage_mask;
+                prev.src_access_mask |= b.src_access_mask;
+                prev.dst_stage_mask |= b.dst_stage_mask;
+                prev.dst_access_mask |= b.dst_access_mask;
+                continue;
+            }
+            imgs[n] = b;
             n += 1;
             if n == imgs.len() {
                 self.cmd.barrier(if mem_slice.is_empty() { &[] } else { mem_slice }, &imgs[..n]);
@@ -841,6 +853,10 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         self.cmd.clear_attachments(&[a], &[rect]);
         self.stats.clears += 1;
     }
+}
+
+fn same_range(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> bool {
+    (a.aspect_mask, a.base_mip_level, a.level_count, a.base_array_layer, a.layer_count) == (b.aspect_mask, b.base_mip_level, b.level_count, b.base_array_layer, b.layer_count)
 }
 
 fn clear_value(v: &ClearValue) -> vk::ClearValue {

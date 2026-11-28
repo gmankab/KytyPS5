@@ -16,7 +16,9 @@ psvi-compile = { path = "../psvi-compile" }
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-gputime = { path = "../psvi-gputime" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 psvi-cache = { path = "../psvi-cache" }
