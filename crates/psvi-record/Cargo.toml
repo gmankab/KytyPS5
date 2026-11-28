@@ -1,6 +1,6 @@
 [package]
 name = "psvi-record"
-description = "RECORD stage and SUBMIT glue: planned render passes, compute groups and transfers -> Vulkan secondary command buffers recorded in parallel, executed in plan order into timeline-signalled submit batches"
+description = "RECORD stage and SUBMIT glue: planned render passes, compute groups and transfers -> Vulkan command buffers recorded in parallel, executed in plan order into timeline-signalled submit batches"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,3 +8,16 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ash.workspace = true
+psvi-vk.workspace = true
+psvi-sync.workspace = true
+psvi-plan = { path = "../psvi-plan" }
+psvi-compile = { path = "../psvi-compile" }
+psvi-pipeline = { path = "../psvi-pipeline" }
+psvi-gputime = { path = "../psvi-gputime" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+psvi-cache = { path = "../psvi-cache" }
+psvi-host = { workspace = true, default-features = false }
