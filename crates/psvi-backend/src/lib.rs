@@ -1,0 +1,40 @@
+//! The reloadable PSVI backend (ARCHITECTURE §3.2, §4.4 layer 4).
+//!
+//! Built as a `cdylib` (loaded and hot-reloaded by `psvi-replayd`, later by KytyPS5) and as an
+//! `rlib` (tests, in-process use). The C interface ([`ffi`], layouts in `psvi_host::abi`) is
+//! narrow: version handshake, create/destroy a context, feed intake events, run or step,
+//! fetch results as JSON bytes. All state lives in the context ([`Backend`]); there are no
+//! statics, so dropping the context and unloading the library leaves nothing behind.
+//!
+//! Work is a [`Pipeline`] of [`Stage`]s with serialisable inputs and outputs. M1 has two: an
+//! intake stage (events -> walk jobs) and a trivial scan-level stage that walks each released
+//! range with psvi-pm4, counts packets / draws / dispatches and hashes the register shadow per
+//! segment. Real stages (scan, resolve, ...) replace or follow it.
+//!
+//! `unsafe` appears only in [`ffi`], at the C boundary.
+
+#![deny(unsafe_code)]
+
+pub mod ffi;
+mod pipeline;
+pub mod stage;
+pub mod stages;
+
+pub use pipeline::{Backend, Config, Counters, Results, StageTime};
+pub use stage::{DynStage, Stage, StageCx};
+
+/// Identifies this build in results (edit to tell builds apart in A/B runs).
+pub const BACKEND_NAME: &str = "psvi-backend/m1-walkstats-edit1";
+
+/// Errors of the backend.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("bad config: {0}")]
+    Config(String),
+    #[error("bad intake events: {0}")]
+    Events(String),
+    #[error("stage {stage}: {msg}")]
+    Stage { stage: &'static str, msg: String },
+    #[error("serialisation: {0}")]
+    Serde(String),
+}

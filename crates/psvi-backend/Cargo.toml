@@ -1,0 +1,19 @@
+[package]
+name = "psvi-backend"
+description = "The reloadable PSVI backend: stage pipeline behind a narrow C interface (cdylib + rlib)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+psvi-host = { workspace = true, default-features = false }
+psvi-pm4.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+xxhash-rust.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "psvi-trace"
+description = "PSVI trace format: memory-mappable segments/pages/deltas/sections, reader, writer, KytyPS5 capture converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["convert"]
+# The KytyPS5 capture -> trace converter and the psvi-trace tool.
+convert = ["dep:psvi-capture", "dep:psvi-pm4"]
+
+[[bin]]
+name = "psvi-trace"
+path = "src/main.rs"
+required-features = ["convert"]
+
+[dependencies]
+memmap2.workspace = true
+xxhash-rust.workspace = true
+thiserror.workspace = true
+psvi-capture = { workspace = true, optional = true }
+psvi-pm4 = { workspace = true, optional = true }

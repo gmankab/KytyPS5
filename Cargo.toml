@@ -27,6 +27,10 @@ gpu-allocator = { version = "0.28", default-features = false, features = ["std",
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 loom = "0.7"
+psvi-ir = { path = "crates/psvi-ir" }
+psvi-title = { path = "crates/psvi-title" }
+psvi-scan = { path = "crates/psvi-scan" }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 [profile.release]
 debug = 1

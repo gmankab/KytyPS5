@@ -1,0 +1,18 @@
+[package]
+name = "psvi-host"
+description = "Host interface traits (guest memory, intake, guest sync, presentation, shader translation, oracle) and the backend C ABI types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["trace"]
+# Implements the guest-memory traits for psvi-trace's TraceMemory.
+trace = ["dep:psvi-trace"]
+
+[dependencies]
+psvi-pm4.workspace = true
+psvi-trace = { workspace = true, optional = true, default-features = false }
+thiserror.workspace = true
