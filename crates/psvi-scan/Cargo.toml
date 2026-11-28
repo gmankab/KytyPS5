@@ -1,0 +1,17 @@
+[package]
+name = "psvi-scan"
+description = "SCAN stage: serial pass over released command ranges; register file, state snapshots, sync ops, verification outputs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-ir.workspace = true
+psvi-title.workspace = true
+psvi-pm4.workspace = true
+psvi-capture.workspace = true
+xxhash-rust.workspace = true
+serde.workspace = true
+thiserror.workspace = true

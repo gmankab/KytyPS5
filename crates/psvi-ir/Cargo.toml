@@ -1,0 +1,13 @@
+[package]
+name = "psvi-ir"
+description = "Contract types between PSVI stages: intake events, segments, draw/dispatch records, state snapshots, sync ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

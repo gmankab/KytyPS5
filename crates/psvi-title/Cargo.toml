@@ -1,0 +1,11 @@
+[package]
+name = "psvi-title"
+description = "Title-specific facts (addresses, pool globals, packet patterns) with evidence tags, as configuration for the stages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
