@@ -314,3 +314,45 @@ pub fn vertex_buffers(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mem;
+    impl GuestRead for Mem {
+        fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = (addr as usize + i) as u8;
+            }
+            addr >= 0x1000
+        }
+    }
+
+    #[test]
+    fn arena_aligns_and_pads() {
+        let mut a = Arena::new(256);
+        assert_eq!(a.put(&[1, 2, 3]), (0, 16));
+        assert_eq!(a.put_words(&[7; 8]), (256, 32));
+        assert_eq!(&a.bytes[256..260], &7u32.to_le_bytes());
+    }
+
+    #[test]
+    fn vertex_binding_base_is_resource_minus_offset() {
+        let mut vi = psvi_pipeline::key::VertexInputState::default();
+        vi.binding_count = 1;
+        vi.attribute_count = 2;
+        vi.bindings[0].stride = 16;
+        vi.attributes[0] = psvi_pipeline::key::VertexAttribute { offset: 0, binding: 0, format: 0 };
+        vi.attributes[1] = psvi_pipeline::key::VertexAttribute { offset: 8, binding: 0, format: 0 };
+        // Two V#s into one interleaved buffer at 0x2000: stride 16, 4 records.
+        let v = |base: u64| [base as u32, ((base >> 32) as u32) | (16 << 16), 4, 0];
+        let mut a = Arena::new(256);
+        let out = vertex_buffers(&[v(0x2000), v(0x2008)], &vi, &mut a, &Mem).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.guest, 0x2000);
+        assert_eq!(out[0].1.bytes, 64);
+        // Unreadable memory is refused, not bound.
+        assert!(vertex_buffers(&[v(0x10)], &{ let mut x = vi; x.attribute_count = 1; x }, &mut a, &Mem).is_err());
+    }
+}

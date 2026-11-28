@@ -31,6 +31,8 @@ pub enum TexSource {
     GoldenPass(u32),
     GpuState,
     Guest,
+    /// Null T#: a zero 1x1 image (cleared, never uploaded).
+    Null,
 }
 
 /// One texel upload region (arena offset, mip, layers, extent).
@@ -161,6 +163,9 @@ impl Textures {
             dynamic_mip: req.resource.mip_mode != 0 && req.resource.mip_count > 1,
             skip_degamma: req.resource.flags & psvi_shader::IMAGE_SKIP_DEGAMMA != 0,
         };
+        if d.is_null() {
+            return Ok(self.null_view(req));
+        }
         let b = d.binding(usage).map_err(|e| Error::Input(format!("T# {:08x?}: {e:?}", req.tsharp)))?;
         let k = b.image;
         let ikey = (k.address, b.view.format, k.width, k.height, k.levels, k.layers);
@@ -245,6 +250,62 @@ impl Textures {
         self.images.push(ti);
         self.image_by_key.insert(ikey, i);
         Ok(self.view_for(i, &b.view, req.storage, dyn_mip))
+    }
+
+    /// A null T#: a 1x1 zero image of the binding's class and dimension (the reference binds
+    /// no image; reads return zero).
+    fn null_view(&mut self, req: &ImageReq) -> usize {
+        let k = req.resource.binding_kind;
+        let compare = (22..29).contains(&k);
+        let format = if compare {
+            vk::Format::D32_SFLOAT
+        } else {
+            match req.resource.numeric_class {
+                1 => vk::Format::R8G8B8A8_UINT,
+                2 => vk::Format::R8G8B8A8_SINT,
+                _ => vk::Format::R8G8B8A8_UNORM,
+            }
+        };
+        let dim = if compare { k - 22 } else if k < 22 { (k - 1) % 7 } else { (k - 29) % 6 };
+        let (view_type, layers, volume) = match dim {
+            1 | 3 | 5 => (vk::ImageViewType::TYPE_2D_ARRAY, 1, false),
+            6 => (vk::ImageViewType::TYPE_3D, 1, true),
+            _ => (vk::ImageViewType::TYPE_2D, 1, false),
+        };
+        let key = (0u64, format.as_raw(), 1, 1, dim, 0);
+        let image = match self.image_by_key.get(&key) {
+            Some(&i) => i,
+            None => {
+                let i = self.images.len();
+                self.images.push(TexImage {
+                    address: 0,
+                    format,
+                    aspect: aspect_of(format),
+                    volume,
+                    extent: [1, 1, 1],
+                    levels: 1,
+                    layers,
+                    cube: false,
+                    regions: Vec::new(),
+                    source: TexSource::Null,
+                });
+                self.image_by_key.insert(key, i);
+                i
+            }
+        };
+        let i = self.views.len();
+        self.views.push(TexView {
+            image,
+            view_type,
+            format,
+            swizzle: vk::ComponentMapping::default(),
+            base_level: 0,
+            level_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+            storage: req.storage,
+        });
+        i
     }
 
     fn guest_texture(&mut self, k: &psvi_desc::texture::ImageKey, arena: &mut Arena, mem: &dyn GuestRead) -> Result<TexImage, Error> {

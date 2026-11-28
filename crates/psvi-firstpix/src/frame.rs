@@ -180,6 +180,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         state: Option<state::Decoded>,
         buffers: Vec<bind::BoundBuffer>,
         vertex: Vec<u64>,
+        index: Option<psvi_record::input::IndexBuffer>,
         /// (view index, shader mask) of every image binding.
         views: Vec<(usize, u8)>,
         compute: bool,
@@ -213,6 +214,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             };
             stage_ids[sb.slot as usize] = mid;
             let m = modules.get(programs.store(), mid)?.clone();
+            if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() {
+                return Err(Error::Stage(format!(
+                    "op {} slot {}: mesh-shader draw (primitive shader): launch size from the mesh info (primitives per group, input primitive size/step) and the 5 mesh draw push dwords are not wired",
+                    po.ordinal, sb.slot
+                )));
+            }
             if sb.slot == 3 {
                 rect = m.rect.clone();
             }
@@ -251,6 +258,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         }
         let (req, is_draw, draw_args, dispatch, st);
         let mut vertex = Vec::new();
+        let mut index = None;
         match &po.op {
             Op::Draw(d) => {
                 is_draw = true;
@@ -262,8 +270,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     return Err(Error::Stage(format!("op {}: store key stage ids {:x?} != resolved module ids {:x?}", po.ordinal, key.stage_ids, stage_ids)));
                 }
                 let vs = r.stages.iter().find(|s| s.slot == 0).map_or(&[][..], |s| &s.vertex_resources[..]);
+                let mut vertex_caps = Vec::new();
                 for (off, b) in bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)? {
                     vertex.push(off);
+                    vertex_caps.push(b.bytes);
                     buffers.push(b);
                 }
                 let regs = po.regs.as_ref().ok_or_else(|| Error::Stage(format!("op {}: no register snapshot", po.ordinal)))?;
@@ -276,6 +286,18 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 draw_args = Some(match d.kind {
                     DrawKind::IndexAuto { vertex_count } => {
                         DrawArgs::Direct { vertex_count, instance_count: instances, first_vertex: 0, first_instance: 0 }
+                    }
+                    DrawKind::Index { index_address, index_count, .. } => {
+                        let (off, size) = indices(&mut arena, &mem, po.ordinal, index_address, index_count, d.index_type, &key.vertex_input, &vertex_caps)?;
+                        index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
+                        DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset: 0, first_instance: 0 }
+                    }
+                    DrawKind::IndexOffset { index_offset, index_count, .. } => {
+                        let elem = if d.index_type & 3 == 1 { 4 } else if d.index_type & 3 == 2 { 1 } else { 2 };
+                        let addr = d.index_base.wrapping_add(u64::from(index_offset) * elem);
+                        let (off, size) = indices(&mut arena, &mem, po.ordinal, addr, index_count, d.index_type, &key.vertex_input, &vertex_caps)?;
+                        index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
+                        DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset: 0, first_instance: 0 }
                     }
                     k => return Err(Error::Stage(format!("op {}: draw kind {k:?} not wired yet", po.ordinal))),
                 });
@@ -295,7 +317,21 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             _ => continue,
         }
-        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, views, compute });
+        for b in buffers.iter().filter(|b| b.written) {
+            let alias: Vec<String> = targets
+                .iter()
+                .filter(|t| t.guest_address < b.guest + b.bytes && b.guest < t.guest_address + t.layout.total_bytes())
+                .map(|t| format!("{}{}", t.role.name(), t.slot))
+                .collect();
+            rep.line(format!(
+                "  op {} writes guest buffer {:#x}+{:#x}{}",
+                po.ordinal,
+                b.guest,
+                b.bytes,
+                if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
+            ));
+        }
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute });
     }
     // GPU safety: CPU-side caps of every guest-derived count.
     for p in &preps {
@@ -323,6 +359,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 TexSource::GoldenPass(p) => format!("golden pass {p} (GPU-written input)"),
                 TexSource::GpuState => "gpu-state at the window start (GPU-written input)".into(),
                 TexSource::Guest => "guest memory, detiled (CPU-written)".into(),
+                TexSource::Null => "null T# (zero image)".into(),
             }
         ));
     }
@@ -464,7 +501,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let storage_imgs: Vec<bool> = (0..textures.images.len()).map(|i| textures.views.iter().any(|v| v.image == i && v.storage)).collect();
         let mut tex_imgs: Vec<Arc<Image>> = Vec::new();
         for (i, t) in textures.images.iter().enumerate() {
-            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | if storage_imgs[i] { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
+            let usage = vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | if storage_imgs[i] { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() }
+                // Depth read-only layouts need the attachment usage.
+                | if t.aspect != aspect::COLOR { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::empty() };
             let mut d = ImageDesc::new_2d("texture", t.format, t.extent[0], t.extent[1], usage).mips(t.levels).layers(t.layers).flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
             if t.volume {
                 d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
@@ -484,6 +526,17 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 views: Vec::new(),
             });
             push_op(&mut pi, &mut ri, OpKind::Define { res: id, layout: Layout::Undefined, init: false }, &[], RecOp::None);
+            if t.source == TexSource::Null {
+                let range = ImageRange { aspects: t.aspect, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+                let value = if t.aspect == aspect::COLOR { psvi_record::input::ClearValue::ColorU32([0; 4]) } else { psvi_record::input::ClearValue::DepthStencil { depth: 0.0, stencil: 0 } };
+                push_op(
+                    &mut pi,
+                    &mut ri,
+                    OpKind::Clear { value: 0 },
+                    &[Access { res: id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 }],
+                    RecOp::Clear(psvi_record::input::Clear { res: id, value, aspects: t.aspect, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1, offset: 0, size: 0 }),
+                );
+            }
             for r in &t.regions {
                 let range = ImageRange { aspects: t.aspect, mip_base: r.mip as u8, mip_count: 1, layer_base: r.layer as u16, layer_count: r.layers as u16 };
                 push_op(
@@ -570,7 +623,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     &mut ri,
                     OpKind::Draw { target: target_idx, depth },
                     &acc,
-                    RecOp::Draw(Draw { pipeline: slot, state: sidx, descs, push, push_offset: 0, vertex, index: None, args: p.draw_args.expect("args"), program: p.ordinal }),
+                    RecOp::Draw(Draw { pipeline: slot, state: sidx, descs, push, push_offset: 0, vertex, index: p.index, args: p.draw_args.expect("args"), program: p.ordinal }),
                 );
             } else {
                 let [x, y, z] = p.dispatch.expect("grid");
@@ -694,5 +747,59 @@ fn sampler_desc(ci: &vk::SamplerCreateInfo<'_>) -> psvi_vk::SamplerDesc {
         border_color: ci.border_color,
         unnormalized_coordinates: ci.unnormalized_coordinates != 0,
         reduction: None,
+    }
+}
+
+/// Copies a draw's guest indices into the arena (8-bit indices widened to 16 bits) and checks
+/// on the CPU that no index fetches a vertex beyond its binding's guest range (the bound vertex
+/// buffers are arena ranges: an index past them would read other arena data or past the buffer).
+#[allow(clippy::too_many_arguments)]
+fn indices(
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    op: u64,
+    address: u64,
+    count: u32,
+    index_type: u32,
+    vi: &psvi_pipeline::key::VertexInputState,
+    vertex_bytes: &[u64],
+) -> Result<(u64, u8), Error> {
+    if count > crate::safety::MAX_VERTICES {
+        return Err(Error::Input(format!("op {op}: {count} indices over the cap")));
+    }
+    let elem: usize = match index_type & 3 {
+        1 => 4,
+        2 => 1,
+        _ => 2,
+    };
+    let mut raw = vec![0u8; count as usize * elem];
+    if !mem.read(address, &mut raw) {
+        return Err(Error::Input(format!("op {op}: index buffer {address:#x}+{:#x} unreadable", raw.len())));
+    }
+    let vals: Vec<u32> = match elem {
+        4 => raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        2 => raw.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect(),
+        _ => raw.iter().map(|&b| u32::from(b)).collect(),
+    };
+    let restart = if elem == 4 { u32::MAX } else if elem == 2 { 0xffff } else { 0xff };
+    let max = vals.iter().copied().filter(|&v| v != restart).max().unwrap_or(0);
+    for b in 0..(vi.binding_count as usize).min(vertex_bytes.len()) {
+        let vb = vi.bindings[b];
+        if vb.instance || vb.stride == 0 {
+            continue;
+        }
+        let need = (u64::from(max) + 1) * u64::from(vb.stride);
+        if need > vertex_bytes[b] + 64 {
+            return Err(Error::Input(format!(
+                "op {op}: refused before submission: index {max} reads vertex binding {b} past its {} bytes (stride {})",
+                vertex_bytes[b], vb.stride
+            )));
+        }
+    }
+    if elem == 1 {
+        let w: Vec<u8> = vals.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect();
+        Ok((arena.put(&w).0, 2))
+    } else {
+        Ok((arena.put(&raw).0, elem as u8))
     }
 }

@@ -36,6 +36,22 @@ pub fn compare_target(cfg: &RunConfig, t: &GoldenTarget, got: &[u8], want: &Texe
         let mean = if r.channels.is_empty() { 0.0 } else { r.channels.iter().map(|c| c.mean_diff).sum::<f64>() / r.channels.len() as f64 };
         lines.push(format!("    max diff {worst:.4}, mean diff {mean:.3e}, PSNR {:.2} dB, failing box {:?}", r.psnr, r.bbox));
     }
+    if let Some(st) = start {
+        let tb = (want.layout.texel_bytes.max(1)) as usize;
+        let changed = |img: &[u8]| img.chunks(tb).zip(st.chunks(tb)).filter(|(a, b)| a != b).count();
+        let rows = |img: &[u8]| -> Option<(usize, usize)> {
+            let rb = want.layout.row_bytes.max(1) as usize;
+            let ys: Vec<usize> = img.chunks(rb).zip(st.chunks(rb)).enumerate().filter(|(_, (a, b))| a != b).map(|(y, _)| y).collect();
+            Some((*ys.first()?, *ys.last()?))
+        };
+        lines.push(format!(
+            "    texels changed from the start image: PSVI {} (rows {:?}), reference {} (rows {:?})",
+            changed(got),
+            rows(got),
+            changed(want.bytes),
+            rows(want.bytes)
+        ));
+    }
     if unchanged {
         lines.push("    note: result equals the start image (the pass's ops changed nothing)".into());
     }

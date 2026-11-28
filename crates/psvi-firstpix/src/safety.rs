@@ -80,3 +80,17 @@ pub fn host_visibility(ctx: &Context) -> Result<(), Error> {
     ctx.queue().wait(v, Some(Duration::from_secs(20))).map_err(|x| e("wait", x))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_refuse_huge_counts() {
+        assert!(check_draw(1, &DrawArgs::Direct { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).is_ok());
+        assert!(check_draw(1, &DrawArgs::Direct { vertex_count: u32::MAX, instance_count: 1, first_vertex: 0, first_instance: 0 }).is_err());
+        assert!(check_dispatch(1, &[18432, 1, 1]).is_ok());
+        assert!(check_dispatch(1, &[65536, 1, 1]).is_err());
+        assert!(check_dispatch(1, &[4096, 4096, 1]).is_err());
+    }
+}
