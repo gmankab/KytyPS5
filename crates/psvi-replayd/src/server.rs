@@ -88,6 +88,8 @@ pub struct Server {
     counter: Option<InstructionCounter>,
     started: Instant,
     requests: u64,
+    /// Keep loaded backend copies on disk while loaded (for `perf` symbol resolution).
+    pub keep_lib_copies: bool,
 }
 
 fn key(p: &Path) -> PathBuf {
@@ -138,6 +140,7 @@ impl Server {
             counter: InstructionCounter::new(),
             started: Instant::now(),
             requests: 0,
+            keep_lib_copies: false,
         }
     }
 
@@ -162,7 +165,8 @@ impl Server {
             return Ok((k, reloaded));
         }
         self.next_lib_id += 1;
-        let lib = BackendLib::open(&k, &self.temp_dir, self.next_lib_id)?;
+        let lib =
+            BackendLib::open_with(&k, &self.temp_dir, self.next_lib_id, self.keep_lib_copies)?;
         self.libs.insert(k.clone(), lib);
         Ok((k, true))
     }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: psvi-replayd [--socket unix:<path>|tcp:127.0.0.1:<port>] [--backend <libpsvi_backend.so>] [--trace <trace dir>]... [--temp-dir <dir>]";
+const USAGE: &str = "usage: psvi-replayd [--socket unix:<path>|tcp:127.0.0.1:<port>] [--backend <libpsvi_backend.so>] [--trace <trace dir>]... [--temp-dir <dir>] [--keep-lib-copies]";
 
 fn main() -> ExitCode {
     let t0 = Instant::now();
@@ -16,7 +16,14 @@ fn main() -> ExitCode {
     let mut backend: Option<PathBuf> = None;
     let mut traces: Vec<PathBuf> = Vec::new();
     let mut temp_dir = std::env::temp_dir().join(format!("psvi-replayd-{}", std::process::id()));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let keep_copies = match args.iter().position(|a| a == "--keep-lib-copies") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned();
@@ -33,6 +40,7 @@ fn main() -> ExitCode {
         i += 2;
     }
     let mut server = Server::new(backend.clone(), temp_dir.clone());
+    server.keep_lib_copies = keep_copies;
     let mut detail = Vec::new();
     for t in &traces {
         match server.load_trace(t) {

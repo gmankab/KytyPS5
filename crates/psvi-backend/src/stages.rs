@@ -9,6 +9,8 @@ use psvi_ir::{EopLabel, RegHashes, RegRef, SegmentEnd, SegmentOutput, SegmentSta
 use psvi_scan::verify::{OracleDump, Verifier, VerifyReport, rerun_for_diff};
 use psvi_scan::{ScanConfig, Scanner};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cell::Cell;
 
 /// Intake output: the events for the scan (in order, invalid ones dropped) and counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,23 +216,60 @@ impl ScanStage {
     }
 }
 
-/// Guest memory as of one event, as the walker reads it.
+/// Guest memory as of one event, as the walker reads it. Remembers the last guest page the
+/// host lent as a borrowed slice, so repeated reads in one page (indirect tables, packets)
+/// cost no host call; pages do not change within an event.
 struct Mem<'a> {
-    at: At<'a, dyn psvi_host::MemoryTimeline + 'a>,
+    timeline: &'a dyn psvi_host::MemoryTimeline,
+    seq: u64,
+    page: Cell<Option<(u64, &'a [u8])>>,
 }
+
+const PAGE: u64 = psvi_host::PAGE_BYTES;
 
 impl<'a> Mem<'a> {
     fn new(cx: &StageCx<'a>, seq: u64) -> Self {
         Self {
-            at: At::new(cx.memory, seq),
+            timeline: cx.memory,
+            seq,
+            page: Cell::new(None),
+        }
+    }
+
+    /// The page at `page` (page-aligned) borrowed from the host, if it lends it.
+    #[inline]
+    fn page(&self, page: u64) -> Option<&'a [u8]> {
+        if let Some((p, b)) = self.page.get()
+            && p == page
+        {
+            return Some(b);
+        }
+        match self.timeline.view_at(self.seq, page, PAGE as usize) {
+            Ok(Cow::Borrowed(b)) if b.len() == PAGE as usize => {
+                self.page.set(Some((page, b)));
+                Some(b)
+            }
+            _ => None,
         }
     }
 }
 
 impl psvi_pm4::CommandMemory for Mem<'_> {
-    #[inline]
     fn read_dwords(&self, addr: u64, out: &mut [u32]) -> Result<(), psvi_pm4::MemFault> {
-        psvi_pm4::CommandMemory::read_dwords(&PmMemory(&self.at), addr, out)
+        let page = addr & !(PAGE - 1);
+        let off = (addr - page) as usize;
+        let len = out.len() * 4;
+        // Within one page: served from the borrowed page.
+        if off + len <= PAGE as usize
+            && let Some(b) = self.page(page)
+        {
+            for (d, c) in out.iter_mut().zip(b[off..off + len].chunks_exact(4)) {
+                *d = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            return Ok(());
+        }
+        let at = At::new(self.timeline, self.seq);
+        psvi_pm4::CommandMemory::read_dwords(&PmMemory(&at), addr, out)
     }
 }
 
@@ -275,5 +314,35 @@ impl Stage for ScanStage {
             self.history.extend(input);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_pm4::CommandMemory;
+
+    #[test]
+    fn page_cached_memory_reads_within_and_across_pages() {
+        let m = psvi_host::FlatGuestMemory {
+            base: 0x10_000,
+            bytes: (0..3 * 4096u32).map(|i| (i / 4) as u8).collect(),
+        };
+        let cx = StageCx { memory: &m };
+        let mem = Mem::new(&cx, 0);
+        let mut d = [0u32; 4];
+        mem.read_dwords(0x10_010, &mut d).unwrap();
+        let want = |a: u64| {
+            let b = ((a - 0x10_000) / 4) as u8;
+            u32::from_le_bytes([b; 4])
+        };
+        assert_eq!(d, [0x10_010, 0x10_014, 0x10_018, 0x10_01c].map(want));
+        // Served from the cached page, then across a page border (host path).
+        mem.read_dwords(0x10_ff0, &mut d).unwrap();
+        assert_eq!(d, [0x10_ff0, 0x10_ff4, 0x10_ff8, 0x10_ffc].map(want));
+        mem.read_dwords(0x10_ff8, &mut d).unwrap();
+        assert_eq!(d, [0x10_ff8, 0x10_ffc, 0x11_000, 0x11_004].map(want));
+        assert!(mem.read_dwords(0x12_ff8, &mut d).is_err());
+        assert!(mem.read_dwords(0x0f_000, &mut d).is_err());
     }
 }

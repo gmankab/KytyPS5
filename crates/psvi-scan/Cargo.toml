@@ -13,5 +13,6 @@ psvi-title.workspace = true
 psvi-pm4.workspace = true
 psvi-capture.workspace = true
 xxhash-rust.workspace = true
+bytemuck.workspace = true
 serde.workspace = true
 thiserror.workspace = true

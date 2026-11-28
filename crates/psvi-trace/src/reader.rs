@@ -376,6 +376,49 @@ pub struct Trace {
     deltas: Bytes,
     golden: Option<Sections>,
     gpu_state: Option<Sections>,
+    /// Page index ranges per 2 MiB guest region (`addr >> REGION_SHIFT`): page lookups binary
+    /// search only within their region (at most 512 entries) instead of the whole index.
+    regions: RegionIndex,
+}
+
+const REGION_SHIFT: u32 = 21;
+
+/// (first, end) page-index range per guest region, keyed by region number.
+type RegionIndex = std::collections::HashMap<u64, (u64, u64), std::hash::BuildHasherDefault<RegionHasher>>;
+
+/// A multiplicative hasher for region numbers (well distributed integers; no DoS concern for
+/// an index built from a validated, sorted file).
+#[derive(Default)]
+struct RegionHasher(u64);
+
+impl std::hash::Hasher for RegionHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (v ^ (v >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+fn build_regions(pages_idx: &[u8], count: u64) -> RegionIndex {
+    let mut m = RegionIndex::default();
+    let mut i = 0u64;
+    while i < count {
+        let r = u64_at(pages_idx, IDX_HEADER + i as usize * PAGE_ENTRY_BYTES) >> REGION_SHIFT;
+        let start = i;
+        while i < count
+            && u64_at(pages_idx, IDX_HEADER + i as usize * PAGE_ENTRY_BYTES) >> REGION_SHIFT == r
+        {
+            i += 1;
+        }
+        m.insert(r, (start, i));
+    }
+    m
 }
 
 impl std::fmt::Debug for Trace {
@@ -447,6 +490,7 @@ impl Trace {
         };
         let payload_start = validate_segments(&segments, header.event_count)?;
         validate_indices(&header, &pages_idx, &pages, &deltas_idx, &deltas)?;
+        let regions = build_regions(&pages_idx, header.page_count);
         let t = Self {
             dir,
             header,
@@ -458,6 +502,7 @@ impl Trace {
             deltas,
             golden,
             gpu_state,
+            regions,
         };
         if opts.verify_data {
             t.verify_data()?;
@@ -559,7 +604,7 @@ impl Trace {
 
     /// The entry of the page at `page` (page-aligned), if recorded.
     pub fn find_page(&self, page: u64) -> Option<PageEntry> {
-        let (mut lo, mut hi) = (0u64, self.header.page_count);
+        let (mut lo, mut hi) = *self.regions.get(&(page >> REGION_SHIFT))?;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             match self.page_addr(mid).cmp(&page) {

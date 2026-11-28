@@ -74,6 +74,9 @@ pub struct BackendLib {
     /// Distinguishes copies of several libraries loaded by one server.
     id: u64,
     copies: u64,
+    /// Keep the loaded copy on disk (profilers need the file to resolve symbols); removed on
+    /// drop either way.
+    keep_copy: bool,
     pub last_load_time: Duration,
 }
 
@@ -81,6 +84,16 @@ impl BackendLib {
     /// Loads the library at `path` (copied into `temp_dir` first). `id` must be unique among
     /// the libraries one process loads into the same `temp_dir`.
     pub fn open(path: impl AsRef<Path>, temp_dir: impl AsRef<Path>, id: u64) -> Result<Self> {
+        Self::open_with(path, temp_dir, id, false)
+    }
+
+    /// As [`Self::open`]; `keep_copy` keeps each loaded copy on disk until it is unloaded.
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        temp_dir: impl AsRef<Path>,
+        id: u64,
+        keep_copy: bool,
+    ) -> Result<Self> {
         let mut b = Self {
             path: path.as_ref().to_path_buf(),
             temp_dir: temp_dir.as_ref().to_path_buf(),
@@ -88,6 +101,7 @@ impl BackendLib {
             generation: 0,
             id,
             copies: 0,
+            keep_copy,
             last_load_time: Duration::ZERO,
         };
         b.reload()?;
@@ -193,7 +207,9 @@ impl BackendLib {
         // The mapping keeps the image; on Unix the copy can go now (on Windows it is removed
         // when the library is dropped).
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&copy);
+        if !self.keep_copy {
+            let _ = std::fs::remove_file(&copy);
+        }
         self.loaded = Some(loaded);
         self.generation += 1;
         self.last_load_time = t.elapsed();

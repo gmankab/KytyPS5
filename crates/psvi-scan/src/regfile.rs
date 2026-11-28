@@ -288,17 +288,25 @@ impl RegFile {
     }
 }
 
-/// XXH3-64 of dwords as little-endian bytes, converted in fixed-size chunks.
+/// XXH3-64 of dwords as little-endian bytes. On little-endian hosts the dwords are hashed in
+/// place (one-shot, no copy); elsewhere they are converted in fixed-size chunks.
 pub fn hash_dwords(values: &[u32]) -> u64 {
-    let mut h = xxhash_rust::xxh3::Xxh3::new();
-    let mut buf = [0u8; 4096];
-    for chunk in values.chunks(1024) {
-        for (b, v) in buf.chunks_exact_mut(4).zip(chunk) {
-            b.copy_from_slice(&v.to_le_bytes());
-        }
-        h.update(&buf[..chunk.len() * 4]);
+    #[cfg(target_endian = "little")]
+    {
+        xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(values))
     }
-    h.digest()
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        let mut buf = [0u8; 4096];
+        for chunk in values.chunks(1024) {
+            for (b, v) in buf.chunks_exact_mut(4).zip(chunk) {
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+            h.update(&buf[..chunk.len() * 4]);
+        }
+        h.digest()
+    }
 }
 
 /// The oracle-format hashes of a `RegisterShadow` (reference implementation for tests).
