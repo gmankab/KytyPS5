@@ -66,7 +66,9 @@ fn vkerr(e: impl std::fmt::Display) -> Error {
 impl<'c> GpuDetiler<'c> {
     pub fn new(ctx: &'c Context) -> Result<Self, Error> {
         if !shaders_available() {
-            return Err(Error::Unsupported("detiling shaders were not compiled (glslc missing)".into()));
+            return Err(Error::Unsupported(
+                "detiling shaders were not compiled (glslc missing)".into(),
+            ));
         }
         if ctx.push_descriptor().is_none() {
             return Err(Error::Unsupported("push descriptors".into()));
@@ -74,9 +76,21 @@ impl<'c> GpuDetiler<'c> {
         let dev = ctx.raw_device();
         let st = vk::ShaderStageFlags::COMPUTE;
         let bindings = [
-            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(st),
-            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(st),
-            vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(st),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(st),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(st),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(st),
         ];
         let ci = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
@@ -97,51 +111,82 @@ impl<'c> GpuDetiler<'c> {
         let pool = CommandPool::new(ctx, "psvi-cache.detile").map_err(vkerr)?;
         Ok(Self {
             ctx,
-            pipes: Mutex::new(Pipelines { set_layout, layout, cache: HashMap::new() }),
+            pipes: Mutex::new(Pipelines {
+                set_layout,
+                layout,
+                cache: HashMap::new(),
+            }),
             pool: Mutex::new(pool),
         })
     }
 
-    fn pipeline(&self, p: &mut Pipelines, family: Family, bpe: u32, tile: u32) -> Result<vk::Pipeline, Error> {
+    fn pipeline(
+        &self,
+        p: &mut Pipelines,
+        family: Family,
+        bpe: u32,
+        tile: u32,
+    ) -> Result<vk::Pipeline, Error> {
         if let Some(&pl) = p.cache.get(&(family, bpe, tile)) {
             return Ok(pl);
         }
         let code = shader_for(family);
-        let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = code
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         let dev = self.ctx.raw_device();
         let mci = vk::ShaderModuleCreateInfo::default().code(&words);
         // SAFETY: valid SPIR-V produced by glslc at build time.
         let module = unsafe { dev.create_shader_module(&mci, None) }.map_err(vkerr)?;
         let values = [bpe, tile];
         let entries = [
-            vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 },
-            vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 },
+            vk::SpecializationMapEntry {
+                constant_id: 0,
+                offset: 0,
+                size: 4,
+            },
+            vk::SpecializationMapEntry {
+                constant_id: 1,
+                offset: 4,
+                size: 4,
+            },
         ];
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let spec = vk::SpecializationInfo::default().map_entries(&entries).data(&bytes);
+        let spec = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&bytes);
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main")
             .specialization_info(&spec);
-        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(p.layout);
+        let ci = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(p.layout);
         // SAFETY: module and layout are alive; create info borrows locals.
         let r = unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) };
         // SAFETY: the module is no longer needed once the pipeline exists (or failed).
         unsafe { dev.destroy_shader_module(module, None) };
-        let pl = r.map_err(|(_, e)| vkerr(e))?.pop().ok_or_else(|| Error::Vulkan("no pipeline".into()))?;
+        let pl = r
+            .map_err(|(_, e)| vkerr(e))?
+            .pop()
+            .ok_or_else(|| Error::Vulkan("no pipeline".into()))?;
         p.cache.insert((family, bpe, tile), pl);
         Ok(pl)
     }
 
     /// Fills the std140 parameter block. Returns the element count.
     fn params(layout: &SurfaceLayout, tile: bool) -> Result<(Vec<u8>, u32), Error> {
-        let block = layout.block.ok_or_else(|| Error::Unsupported("linear surfaces need no detiling".into()))?;
+        let block = layout
+            .block
+            .ok_or_else(|| Error::Unsupported("linear surfaces need no detiling".into()))?;
         let lin = layout.linear();
         let mut p = vec![0u8; PARAMS_BYTES];
         let mut total: u64 = 0;
         let put = |p: &mut [u8], at: usize, v: u64| -> Result<(), Error> {
-            let v = u32::try_from(v).map_err(|_| Error::Unsupported("surface above 4 GiB".into()))?;
+            let v =
+                u32::try_from(v).map_err(|_| Error::Unsupported("surface above 4 GiB".into()))?;
             p[at..at + 4].copy_from_slice(&v.to_le_bytes());
             Ok(())
         };
@@ -151,7 +196,11 @@ impl<'c> GpuDetiler<'c> {
             let texels = u64::from(lv.width) * u64::from(lv.height) * u64::from(lv.slices);
             let o = 16 + l * MIP_STRIDE;
             // src_base / dst_base swap with the direction (reference `TileManager::Prepare`).
-            let (src, dst) = if tile { (lv.offset, m.offset) } else { (m.offset, lv.offset) };
+            let (src, dst) = if tile {
+                (lv.offset, m.offset)
+            } else {
+                (m.offset, lv.offset)
+            };
             put(&mut p, o, src)?;
             put(&mut p, o + 4, dst)?;
             put(&mut p, o + 8, u64::from(lv.width))?;
@@ -169,24 +218,65 @@ impl<'c> GpuDetiler<'c> {
         Ok((p, total as u32))
     }
 
-    fn run(&self, layout: &SurfaceLayout, input: &[u8], output: &mut [u8], tile: bool) -> Result<(), Error> {
-        let block = layout.block.ok_or_else(|| Error::Unsupported("linear surface".into()))?;
+    fn run(
+        &self,
+        layout: &SurfaceLayout,
+        input: &[u8],
+        output: &mut [u8],
+        tile: bool,
+    ) -> Result<(), Error> {
+        let block = layout
+            .block
+            .ok_or_else(|| Error::Unsupported("linear surface".into()))?;
         let (params, texels) = Self::params(layout, tile)?;
         let lin = layout.linear();
-        let (in_len, out_len) = if tile { (lin.size, layout.total_size) } else { (layout.total_size, lin.size) };
+        let (in_len, out_len) = if tile {
+            (lin.size, layout.total_size)
+        } else {
+            (layout.total_size, lin.size)
+        };
         if (input.len() as u64) < in_len || (output.len() as u64) < out_len {
             return Err(Error::Unsupported("buffer too small".into()));
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
         let pad = |n: u64| n.div_ceil(4).max(1) * 4;
-        let mut src = Buffer::new(self.ctx, &BufferDesc { name: "detile.src", size: pad(in_len), usage, class: MemoryClass::Upload }).map_err(vkerr)?;
+        let mut src = Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name: "detile.src",
+                size: pad(in_len),
+                usage,
+                class: MemoryClass::Upload,
+            },
+        )
+        .map_err(vkerr)?;
         src.write(0, &input[..in_len as usize]).map_err(vkerr)?;
-        let mut dst = Buffer::new(self.ctx, &BufferDesc { name: "detile.dst", size: pad(out_len), usage, class: MemoryClass::Readback }).map_err(vkerr)?;
+        let mut dst = Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name: "detile.dst",
+                size: pad(out_len),
+                usage,
+                class: MemoryClass::Readback,
+            },
+        )
+        .map_err(vkerr)?;
         if tile {
             // Tiling writes only element bytes: start from the caller's tiled bytes.
             dst.write(0, &output[..out_len as usize]).map_err(vkerr)?;
         }
-        let mut ubo = Buffer::new(self.ctx, &BufferDesc { name: "detile.params", size: PARAMS_BYTES as u64, usage: vk::BufferUsageFlags::UNIFORM_BUFFER, class: MemoryClass::Upload }).map_err(vkerr)?;
+        let mut ubo = Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name: "detile.params",
+                size: PARAMS_BYTES as u64,
+                usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
+                class: MemoryClass::Upload,
+            },
+        )
+        .map_err(vkerr)?;
         ubo.write(0, &params).map_err(vkerr)?;
         let pipeline = {
             let mut p = self.pipes.lock().map_err(|_| Error::Poisoned)?;
@@ -202,24 +292,49 @@ impl<'c> GpuDetiler<'c> {
             let cb = rec.raw();
             let dev = self.ctx.raw_device();
             let infos = [
-                [vk::DescriptorBufferInfo { buffer: src.raw(), offset: 0, range: vk::WHOLE_SIZE }],
-                [vk::DescriptorBufferInfo { buffer: dst.raw(), offset: 0, range: vk::WHOLE_SIZE }],
-                [vk::DescriptorBufferInfo { buffer: ubo.raw(), offset: 0, range: PARAMS_BYTES as u64 }],
+                [vk::DescriptorBufferInfo {
+                    buffer: src.raw(),
+                    offset: 0,
+                    range: vk::WHOLE_SIZE,
+                }],
+                [vk::DescriptorBufferInfo {
+                    buffer: dst.raw(),
+                    offset: 0,
+                    range: vk::WHOLE_SIZE,
+                }],
+                [vk::DescriptorBufferInfo {
+                    buffer: ubo.raw(),
+                    offset: 0,
+                    range: PARAMS_BYTES as u64,
+                }],
             ];
             let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..3)
                 .map(|i| {
                     vk::WriteDescriptorSet::default()
                         .dst_binding(i as u32)
-                        .descriptor_type(if i == 2 { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER })
+                        .descriptor_type(if i == 2 {
+                            vk::DescriptorType::UNIFORM_BUFFER
+                        } else {
+                            vk::DescriptorType::STORAGE_BUFFER
+                        })
                         .buffer_info(&infos[i])
                 })
                 .collect();
-            let pd = self.ctx.push_descriptor().ok_or_else(|| Error::Unsupported("push descriptors".into()))?;
+            let pd = self
+                .ctx
+                .push_descriptor()
+                .ok_or_else(|| Error::Unsupported("push descriptors".into()))?;
             // SAFETY: the command buffer is recording; pipeline, layout and buffers are alive
             // until the wait below; the group counts are within the device limits.
             unsafe {
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline.0);
-                pd.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, pipeline.1, 0, &writes);
+                pd.cmd_push_descriptor_set(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline.1,
+                    0,
+                    &writes,
+                );
                 if texels > 0 {
                     dev.cmd_dispatch(cb, gx as u32, gy as u32, 1);
                 }
@@ -231,9 +346,15 @@ impl<'c> GpuDetiler<'c> {
                 dst_access: vk::AccessFlags2::HOST_READ,
             });
             let list = rec.finish().map_err(vkerr)?;
-            self.ctx.queue().submit(Batch::new().with(list)).map_err(vkerr)?
+            self.ctx
+                .queue()
+                .submit(Batch::new().with(list))
+                .map_err(vkerr)?
         };
-        self.ctx.queue().wait(value, Some(std::time::Duration::from_secs(120))).map_err(vkerr)?;
+        self.ctx
+            .queue()
+            .wait(value, Some(std::time::Duration::from_secs(120)))
+            .map_err(vkerr)?;
         let bytes = dst.read(0, out_len).map_err(vkerr)?;
         output[..out_len as usize].copy_from_slice(&bytes);
         Ok(())
@@ -241,18 +362,33 @@ impl<'c> GpuDetiler<'c> {
 }
 
 impl Detiler for GpuDetiler<'_> {
-    fn detile(&self, layout: &SurfaceLayout, tiled: &[u8], linear: &mut [u8]) -> Result<(), psvi_detile::Error> {
-        self.run(layout, tiled, linear, false).map_err(|e| psvi_detile::Error::Backend(e.to_string()))
+    fn detile(
+        &self,
+        layout: &SurfaceLayout,
+        tiled: &[u8],
+        linear: &mut [u8],
+    ) -> Result<(), psvi_detile::Error> {
+        self.run(layout, tiled, linear, false)
+            .map_err(|e| psvi_detile::Error::Backend(e.to_string()))
     }
-    fn tile(&self, layout: &SurfaceLayout, linear: &[u8], tiled: &mut [u8]) -> Result<(), psvi_detile::Error> {
-        self.run(layout, linear, tiled, true).map_err(|e| psvi_detile::Error::Backend(e.to_string()))
+    fn tile(
+        &self,
+        layout: &SurfaceLayout,
+        linear: &[u8],
+        tiled: &mut [u8],
+    ) -> Result<(), psvi_detile::Error> {
+        self.run(layout, linear, tiled, true)
+            .map_err(|e| psvi_detile::Error::Backend(e.to_string()))
     }
 }
 
 impl Drop for GpuDetiler<'_> {
     fn drop(&mut self) {
         let dev = self.ctx.raw_device();
-        let _ = self.ctx.queue().wait(self.ctx.queue().timeline().last_submitted(), Some(std::time::Duration::from_secs(30)));
+        let _ = self.ctx.queue().wait(
+            self.ctx.queue().timeline().last_submitted(),
+            Some(std::time::Duration::from_secs(30)),
+        );
         if let Ok(p) = self.pipes.get_mut() {
             // SAFETY: every submission using these objects completed (waited above).
             unsafe {

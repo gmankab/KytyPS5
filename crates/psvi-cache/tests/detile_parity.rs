@@ -21,7 +21,9 @@ const CLASSES: &[(&str, bool, u32, u32, u32, u32, u32)] = &[
 
 #[test]
 fn cpu_matches_reference_shaders() {
-    let Some(ctx) = gpu_context("detile_parity") else { return };
+    let Some(ctx) = gpu_context("detile_parity") else {
+        return;
+    };
     if !psvi_cache::gpu_detile::shaders_available() {
         eprintln!("SKIP: shaders not compiled");
         return;
@@ -41,8 +43,21 @@ fn cpu_matches_reference_shaders() {
                     continue;
                 }
                 for &(name, volume, w, h, d, levels, layers) in CLASSES {
-                    let desc = SurfaceDesc { element_bytes: bpe, texel_dim: texel, mode, volume, width: w, height: h, depth: d, levels, layers, samples: 1 };
-                    let Ok(layout) = surface_layout(&desc) else { continue };
+                    let desc = SurfaceDesc {
+                        element_bytes: bpe,
+                        texel_dim: texel,
+                        mode,
+                        volume,
+                        width: w,
+                        height: h,
+                        depth: d,
+                        levels,
+                        layers,
+                        samples: 1,
+                    };
+                    let Ok(layout) = surface_layout(&desc) else {
+                        continue;
+                    };
                     let lin = layout.linear().size as usize;
                     let mut tiled = vec![0u8; layout.total_size as usize];
                     rng.fill(&mut tiled);
@@ -75,7 +90,16 @@ fn cpu_matches_reference_shaders() {
         eprintln!("  {k:<28} {p} pass {f} fail");
     }
     // Relative timing, lavapipe (CPU) vs Rust CPU, one 2048x2048 32-bit Standard64KB surface.
-    let layout = surface_layout(&SurfaceDesc::new_2d(4, 1, Mode::Standard64KB, 2048, 2048, 1, 1)).unwrap();
+    let layout = surface_layout(&SurfaceDesc::new_2d(
+        4,
+        1,
+        Mode::Standard64KB,
+        2048,
+        2048,
+        1,
+        1,
+    ))
+    .unwrap();
     let mut tiled = vec![0u8; layout.total_size as usize];
     rng.fill(&mut tiled);
     let mut out = vec![0u8; layout.linear().size as usize];
@@ -98,5 +122,9 @@ fn cpu_matches_reference_shaders() {
     );
     drop(gpu);
     assert_clean(&ctx);
-    assert!(failures.is_empty(), "parity failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "parity failures:\n{}",
+        failures.join("\n")
+    );
 }

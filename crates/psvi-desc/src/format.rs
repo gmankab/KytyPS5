@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 /// A guest buffer/image data format (raw value).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize,
+)]
 pub struct BufferFormat(pub u16);
 
 /// Channel number type of a format.
@@ -123,20 +125,104 @@ struct Group {
 }
 
 const GROUPS: &[Group] = &[
-    Group { first: 1, name: "8", bytes: 1, components: 1, types: &T6 },
-    Group { first: 7, name: "16", bytes: 2, components: 1, types: &T7 },
-    Group { first: 14, name: "8_8", bytes: 2, components: 2, types: &T6 },
-    Group { first: 20, name: "32", bytes: 4, components: 1, types: &T3 },
-    Group { first: 23, name: "16_16", bytes: 4, components: 2, types: &T7 },
-    Group { first: 30, name: "11_11_10", bytes: 4, components: 3, types: &T7 },
-    Group { first: 37, name: "10_11_11", bytes: 4, components: 3, types: &T7 },
-    Group { first: 44, name: "2_10_10_10", bytes: 4, components: 4, types: &T6 },
-    Group { first: 50, name: "10_10_10_2", bytes: 4, components: 4, types: &T6 },
-    Group { first: 56, name: "8_8_8_8", bytes: 4, components: 4, types: &T6 },
-    Group { first: 62, name: "32_32", bytes: 8, components: 2, types: &T3 },
-    Group { first: 65, name: "16_16_16_16", bytes: 8, components: 4, types: &T7 },
-    Group { first: 72, name: "32_32_32", bytes: 12, components: 3, types: &T3 },
-    Group { first: 75, name: "32_32_32_32", bytes: 16, components: 4, types: &T3 },
+    Group {
+        first: 1,
+        name: "8",
+        bytes: 1,
+        components: 1,
+        types: &T6,
+    },
+    Group {
+        first: 7,
+        name: "16",
+        bytes: 2,
+        components: 1,
+        types: &T7,
+    },
+    Group {
+        first: 14,
+        name: "8_8",
+        bytes: 2,
+        components: 2,
+        types: &T6,
+    },
+    Group {
+        first: 20,
+        name: "32",
+        bytes: 4,
+        components: 1,
+        types: &T3,
+    },
+    Group {
+        first: 23,
+        name: "16_16",
+        bytes: 4,
+        components: 2,
+        types: &T7,
+    },
+    Group {
+        first: 30,
+        name: "11_11_10",
+        bytes: 4,
+        components: 3,
+        types: &T7,
+    },
+    Group {
+        first: 37,
+        name: "10_11_11",
+        bytes: 4,
+        components: 3,
+        types: &T7,
+    },
+    Group {
+        first: 44,
+        name: "2_10_10_10",
+        bytes: 4,
+        components: 4,
+        types: &T6,
+    },
+    Group {
+        first: 50,
+        name: "10_10_10_2",
+        bytes: 4,
+        components: 4,
+        types: &T6,
+    },
+    Group {
+        first: 56,
+        name: "8_8_8_8",
+        bytes: 4,
+        components: 4,
+        types: &T6,
+    },
+    Group {
+        first: 62,
+        name: "32_32",
+        bytes: 8,
+        components: 2,
+        types: &T3,
+    },
+    Group {
+        first: 65,
+        name: "16_16_16_16",
+        bytes: 8,
+        components: 4,
+        types: &T7,
+    },
+    Group {
+        first: 72,
+        name: "32_32_32",
+        bytes: 12,
+        components: 3,
+        types: &T3,
+    },
+    Group {
+        first: 75,
+        name: "32_32_32_32",
+        bytes: 16,
+        components: 4,
+        types: &T3,
+    },
 ];
 
 /// Formats in the reference emulator's texture table that are NOT sampleable (`sampled_texture` false).
@@ -147,21 +233,62 @@ fn in_texture_table(f: BufferFormat) -> bool {
     use BufferFormat as F;
     matches!(
         f,
-        F::R8_UNORM | F::R8_USCALED | F::R8_SNORM | F::R8_UINT | F::R8_SINT
-            | F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT | F::R16_FLOAT
-            | F::R8G8_UNORM | F::R8G8_USCALED | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT
-            | F::R32_UINT | F::R32_SINT | F::R32_FLOAT
-            | F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R16G16_FLOAT
-            | F::F11_11_10_UNORM | F::F11_11_10_UINT | F::F11_11_10_FLOAT | F::F10_11_11_FLOAT
-            | F::F2_10_10_10_UNORM | F::F10_10_10_2_UNORM | F::F10_10_10_2_UINT
-            | F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT
-            | F::R32G32_UINT | F::R32G32_SINT | F::R32G32_FLOAT
-            | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT
-            | F::R16G16B16A16_SINT | F::R16G16B16A16_FLOAT
-            | F::R32G32B32_UINT | F::R32G32B32_SINT | F::R32G32B32_FLOAT
-            | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_FLOAT
-            | F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::E5B9G9R9_FLOAT
-            | F::F5_6_5_UNORM | F::F5_5_5_1_UNORM | F::F1_5_5_5_UNORM | F::F4_4_4_4_UNORM
+        F::R8_UNORM
+            | F::R8_USCALED
+            | F::R8_SNORM
+            | F::R8_UINT
+            | F::R8_SINT
+            | F::R16_UNORM
+            | F::R16_SNORM
+            | F::R16_UINT
+            | F::R16_SINT
+            | F::R16_FLOAT
+            | F::R8G8_UNORM
+            | F::R8G8_USCALED
+            | F::R8G8_SNORM
+            | F::R8G8_UINT
+            | F::R8G8_SINT
+            | F::R32_UINT
+            | F::R32_SINT
+            | F::R32_FLOAT
+            | F::R16G16_UNORM
+            | F::R16G16_SNORM
+            | F::R16G16_UINT
+            | F::R16G16_SINT
+            | F::R16G16_FLOAT
+            | F::F11_11_10_UNORM
+            | F::F11_11_10_UINT
+            | F::F11_11_10_FLOAT
+            | F::F10_11_11_FLOAT
+            | F::F2_10_10_10_UNORM
+            | F::F10_10_10_2_UNORM
+            | F::F10_10_10_2_UINT
+            | F::R8G8B8A8_UNORM
+            | F::R8G8B8A8_SNORM
+            | F::R8G8B8A8_UINT
+            | F::R8G8B8A8_SINT
+            | F::R32G32_UINT
+            | F::R32G32_SINT
+            | F::R32G32_FLOAT
+            | F::R16G16B16A16_UNORM
+            | F::R16G16B16A16_SNORM
+            | F::R16G16B16A16_UINT
+            | F::R16G16B16A16_SINT
+            | F::R16G16B16A16_FLOAT
+            | F::R32G32B32_UINT
+            | F::R32G32B32_SINT
+            | F::R32G32B32_FLOAT
+            | F::R32G32B32A32_UINT
+            | F::R32G32B32A32_SINT
+            | F::R32G32B32A32_FLOAT
+            | F::R8_SRGB
+            | F::R8G8_SRGB
+            | F::R8G8B8A8_SRGB
+            | F::E5B9G9R9_FLOAT
+            | F::F5_6_5_UNORM
+            | F::F5_5_5_1_UNORM
+            | F::F1_5_5_5_UNORM
+            | F::F4_4_4_4_UNORM
     ) || f.is_fmask()
         || f.is_block_compressed()
 }
@@ -311,8 +438,20 @@ fn group_name(layout: &'static str, t: NumType) -> &'static str {
         };
     }
     table!(
-        "8", "16", "8_8", "32", "16_16", "11_11_10", "10_11_11", "2_10_10_10", "10_10_10_2",
-        "8_8_8_8", "32_32", "16_16_16_16", "32_32_32", "32_32_32_32"
+        "8",
+        "16",
+        "8_8",
+        "32",
+        "16_16",
+        "11_11_10",
+        "10_11_11",
+        "2_10_10_10",
+        "10_10_10_2",
+        "8_8_8_8",
+        "32_32",
+        "16_16_16_16",
+        "32_32_32",
+        "32_32_32_32"
     )
 }
 
@@ -398,8 +537,14 @@ mod tests {
         assert!(BufferFormat::BC3_SRGB.is_srgb());
         assert!(!BufferFormat::F1_5_5_5_UNORM.info().unwrap().texture);
         assert_eq!(BufferFormat::R8_UINT.numeric_class(), NumericClass::Uint);
-        assert_eq!(BufferFormat::R16G16B16A16_SINT.numeric_class(), NumericClass::Sint);
-        assert_eq!(BufferFormat::R16_USCALED.numeric_class(), NumericClass::Unsupported);
+        assert_eq!(
+            BufferFormat::R16G16B16A16_SINT.numeric_class(),
+            NumericClass::Sint
+        );
+        assert_eq!(
+            BufferFormat::R16_USCALED.numeric_class(),
+            NumericClass::Unsupported
+        );
     }
 
     #[test]
@@ -422,7 +567,10 @@ mod tests {
             render_target_format(ChannelLayout(12), ChannelType(7), ChannelOrder(0)),
             Some((BufferFormat::R16G16B16A16_FLOAT, 4))
         );
-        assert_eq!(render_target_format(ChannelLayout(4), ChannelType(0), ChannelOrder(0)), None);
+        assert_eq!(
+            render_target_format(ChannelLayout(4), ChannelType(0), ChannelOrder(0)),
+            None
+        );
         assert_eq!(
             render_target_format(ChannelLayout(4), ChannelType(5), ChannelOrder(0)),
             Some((BufferFormat::R32_SINT, 1))
@@ -432,6 +580,9 @@ mod tests {
             render_target_format(ChannelLayout(31), ChannelType(7), ChannelOrder(0)),
             Some((BufferFormat::F10_10_10_2_FLOAT, 4))
         );
-        assert_eq!(render_target_format(ChannelLayout(31), ChannelType(7), ChannelOrder(1)), None);
+        assert_eq!(
+            render_target_format(ChannelLayout(31), ChannelType(7), ChannelOrder(1)),
+            None
+        );
     }
 }

@@ -10,10 +10,15 @@ pub const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 pub fn gpu_context(test: &str) -> Option<Context> {
     let icd = std::env::var("VK_DRIVER_FILES").unwrap_or_default();
     if !icd.contains("lvp_icd") {
-        eprintln!("SKIP {test}: set VK_DRIVER_FILES={LAVAPIPE_ICD} to run GPU tests (lavapipe only)");
+        eprintln!(
+            "SKIP {test}: set VK_DRIVER_FILES={LAVAPIPE_ICD} to run GPU tests (lavapipe only)"
+        );
         return None;
     }
-    assert!(std::env::var("PSVI_ALLOW_REAL_GPU").is_err(), "tests must never run with PSVI_ALLOW_REAL_GPU");
+    assert!(
+        std::env::var("PSVI_ALLOW_REAL_GPU").is_err(),
+        "tests must never run with PSVI_ALLOW_REAL_GPU"
+    );
     let ctx = Context::new(&ContextConfig {
         app_name: format!("psvi-cache-test-{test}"),
         policy: DevicePolicy::CpuOnly,

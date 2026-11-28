@@ -30,12 +30,17 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(ctx: &Context, features: DeviceFeatures) -> Self {
-        Self { dev: Arc::new(ctx.raw_device().clone()), timeline: Arc::clone(ctx.queue().timeline()), features }
+        Self {
+            dev: Arc::new(ctx.raw_device().clone()),
+            timeline: Arc::clone(ctx.queue().timeline()),
+            features,
+        }
     }
 
     /// Drops `obj` once everything submitted so far has completed.
     pub fn retire(&self, obj: impl Send + 'static) {
-        self.timeline.defer_until(self.timeline.last_submitted(), obj);
+        self.timeline
+            .defer_until(self.timeline.last_submitted(), obj);
     }
 }
 
@@ -72,9 +77,17 @@ impl ImageObj {
         let samples = vk::SampleCountFlags::from_raw(s.samples.max(1));
         let ci = vk::ImageCreateInfo::default()
             .flags(s.flags)
-            .image_type(if s.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
+            .image_type(if s.volume {
+                vk::ImageType::TYPE_3D
+            } else {
+                vk::ImageType::TYPE_2D
+            })
             .format(s.format)
-            .extent(vk::Extent3D { width: s.width, height: s.height, depth: s.depth })
+            .extent(vk::Extent3D {
+                width: s.width,
+                height: s.height,
+                depth: s.depth,
+            })
             .mip_levels(s.levels)
             .array_layers(s.layers)
             .samples(samples)
@@ -95,7 +108,9 @@ impl ImageObj {
         // Without the instance the memory properties cannot be queried here; the lowest
         // allowed type is device-local on common drivers and on lavapipe every type works.
         let type_index = req.memory_type_bits.trailing_zeros();
-        let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(type_index);
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(type_index);
         // SAFETY: valid device; allocation size and type come from the requirements.
         let memory = match unsafe { dev.allocate_memory(&ai, None) } {
             Ok(m) => m,
@@ -115,7 +130,13 @@ impl ImageObj {
             return Err(vkerr("vkBindImageMemory", e));
         }
         let _ = name;
-        Ok(Self { dev: Arc::clone(dev), raw, memory, format: s.format, bytes: req.size })
+        Ok(Self {
+            dev: Arc::clone(dev),
+            raw,
+            memory,
+            format: s.format,
+            bytes: req.size,
+        })
     }
 }
 
@@ -146,8 +167,13 @@ impl ViewObj {
     ) -> Result<Self, Error> {
         let ci = info.image(image);
         // SAFETY: the image is alive (held by `keep`), the create info is local.
-        let raw = unsafe { gpu.dev.create_image_view(&ci, None) }.map_err(|e| vkerr("vkCreateImageView", e))?;
-        Ok(Self { dev: Arc::clone(&gpu.dev), raw, image: keep })
+        let raw = unsafe { gpu.dev.create_image_view(&ci, None) }
+            .map_err(|e| vkerr("vkCreateImageView", e))?;
+        Ok(Self {
+            dev: Arc::clone(&gpu.dev),
+            raw,
+            image: keep,
+        })
     }
 }
 
@@ -168,8 +194,12 @@ pub struct SamplerObj {
 impl SamplerObj {
     pub fn new(gpu: &Gpu, ci: &vk::SamplerCreateInfo<'_>) -> Result<Self, Error> {
         // SAFETY: valid device, local create info.
-        let raw = unsafe { gpu.dev.create_sampler(ci, None) }.map_err(|e| vkerr("vkCreateSampler", e))?;
-        Ok(Self { dev: Arc::clone(&gpu.dev), raw })
+        let raw =
+            unsafe { gpu.dev.create_sampler(ci, None) }.map_err(|e| vkerr("vkCreateSampler", e))?;
+        Ok(Self {
+            dev: Arc::clone(&gpu.dev),
+            raw,
+        })
     }
 }
 

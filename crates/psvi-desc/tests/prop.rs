@@ -27,14 +27,20 @@ fn texture_random_words() {
         }
         if i % 2 == 0 {
             // Bias towards plausible descriptors: known type, mode and format.
-            w[3] = (w[3] & 0x0F0F_FFFF) | ([9u32, 10, 11, 13, 14][i % 5] << 28) | ([0u32, 5, 9, 0x1b, 0x18][(i / 5) % 5] << 20);
+            w[3] = (w[3] & 0x0F0F_FFFF)
+                | ([9u32, 10, 11, 13, 14][i % 5] << 28)
+                | ([0u32, 5, 9, 0x1b, 0x18][(i / 5) % 5] << 20);
             w[1] = (w[1] & !(0x1FF << 20)) | ((1 + (r.w() % 182)) << 20);
             w[5] &= 0xFF;
         }
         let d = TextureDescriptor::decode(&w, if i % 7 == 0 { 4 } else { 8 });
         assert!(d.width >= 1 && d.width <= 1 << 14 && d.height >= 1 && d.height <= 1 << 14);
         assert_eq!(d.base & 0xFF, 0);
-        if let Ok(b) = d.binding(TextureUsage { storage: i % 3 == 0, dynamic_mip: i % 5 == 0, skip_degamma: i % 11 == 0 }) {
+        if let Ok(b) = d.binding(TextureUsage {
+            storage: i % 3 == 0,
+            dynamic_mip: i % 5 == 0,
+            skip_degamma: i % 11 == 0,
+        }) {
             ok += 1;
             let im = b.image;
             let v = b.view;
@@ -59,7 +65,14 @@ fn buffer_random_words() {
         if let Some((b, s)) = d.range() {
             assert!(s > 0 && b + s <= 1 << 48);
         }
-        assert_eq!(d.size(), if d.stride == 0 { u64::from(d.num_records) } else { u64::from(d.stride) * u64::from(d.num_records) });
+        assert_eq!(
+            d.size(),
+            if d.stride == 0 {
+                u64::from(d.num_records)
+            } else {
+                u64::from(d.stride) * u64::from(d.num_records)
+            }
+        );
     }
 }
 
@@ -69,7 +82,11 @@ fn sampler_random_words() {
     for _ in 0..200_000 {
         let w = [r.w(), r.w(), r.w(), r.w()];
         let d = SamplerDescriptor::decode(&w);
-        let u = SamplerUsage { depth_compare: r.w() & 1 == 1, force_point: r.w() & 1 == 1, integer_border: r.w() & 1 == 1 };
+        let u = SamplerUsage {
+            depth_compare: r.w() & 1 == 1,
+            force_point: r.w() & 1 == 1,
+            integer_border: r.w() & 1 == 1,
+        };
         let p = d.params(u, 15.99);
         assert!(p.min_lod.is_finite() && p.max_lod.is_finite() && p.mip_lod_bias.abs() <= 15.99);
         assert!(p.min_lod >= 0.0 && p.max_lod < 16.0);

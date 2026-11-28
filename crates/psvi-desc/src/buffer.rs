@@ -79,7 +79,12 @@ mod tests {
 
     #[test]
     fn fields() {
-        let w = [0x1234_5600, 0x0010_0089, 100, (0xFAC) | (22 << 12) | (3 << 28)];
+        let w = [
+            0x1234_5600,
+            0x0010_0089,
+            100,
+            (0xFAC) | (22 << 12) | (3 << 28),
+        ];
         let d = BufferDescriptor::decode(&w);
         assert_eq!(d.base, 0x89_1234_5600);
         assert_eq!(d.stride, 16);

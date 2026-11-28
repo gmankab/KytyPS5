@@ -88,7 +88,11 @@ impl ComponentMapping {
     pub const ARGB: Self = Self(0x93);
 
     pub fn map(self, c: u32) -> u32 {
-        if c < 4 { (u32::from(self.0) >> (c * 2)) & 3 } else { c }
+        if c < 4 {
+            (u32::from(self.0) >> (c * 2)) & 3
+        } else {
+            c
+        }
     }
 
     /// `self` selects an intermediate component, `next` the final one.
@@ -113,7 +117,12 @@ pub struct ViewSwizzle(pub [u8; 4]);
 impl ViewSwizzle {
     pub fn to_vk(self) -> ash::vk::ComponentMapping {
         let c = |v: u8| ash::vk::ComponentSwizzle::from_raw(i32::from(v));
-        ash::vk::ComponentMapping { r: c(self.0[0]), g: c(self.0[1]), b: c(self.0[2]), a: c(self.0[3]) }
+        ash::vk::ComponentMapping {
+            r: c(self.0[0]),
+            g: c(self.0[1]),
+            b: c(self.0[2]),
+            a: c(self.0[3]),
+        }
     }
 }
 
@@ -155,8 +164,14 @@ mod tests {
 
     #[test]
     fn mapping_compose() {
-        assert_eq!(ComponentMapping::RGBA.then(ComponentMapping::BGRA), ComponentMapping::BGRA);
-        assert_eq!(ComponentMapping::BGRA.then(ComponentMapping::BGRA), ComponentMapping::RGBA);
+        assert_eq!(
+            ComponentMapping::RGBA.then(ComponentMapping::BGRA),
+            ComponentMapping::BGRA
+        );
+        assert_eq!(
+            ComponentMapping::BGRA.then(ComponentMapping::BGRA),
+            ComponentMapping::RGBA
+        );
         assert_eq!(ComponentMapping::ABGR.map(0), 3);
     }
 

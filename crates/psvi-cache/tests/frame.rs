@@ -28,7 +28,9 @@ struct CapMem<'a>(psvi_capture::GuestMemory<'a>);
 
 impl psvi_host::GuestMemory for CapMem<'_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), MemError> {
-        self.0.read(addr, out).map_err(|_| MemError::Unmapped { addr })
+        self.0
+            .read(addr, out)
+            .map_err(|_| MemError::Unmapped { addr })
     }
 }
 
@@ -44,21 +46,34 @@ fn submit(ctx: &Context, pool: &mut CommandPool, f: impl FnOnce(&mut psvi_vk::Re
 fn rss_mib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
         .unwrap_or(0)
         >> 10
 }
 
 #[test]
 fn frame0_through_the_caches() {
-    let (Some(odir), Some(cdir)) = (std::env::var_os("PSVI_ORACLE"), std::env::var_os("PSVI_CAPTURE")) else {
+    let (Some(odir), Some(cdir)) = (
+        std::env::var_os("PSVI_ORACLE"),
+        std::env::var_os("PSVI_CAPTURE"),
+    ) else {
         eprintln!("SKIP frame0: set PSVI_ORACLE (oracle dump dir) and PSVI_CAPTURE (capture dir)");
         return;
     };
-    let Some(ctx) = gpu_context("frame0") else { return };
+    let Some(ctx) = gpu_context("frame0") else {
+        return;
+    };
     let odir = PathBuf::from(odir);
     let ops = oracle::parse_ops(&oracle::read(&odir.join("ops.bin")).unwrap()).unwrap();
-    let frame0: HashSet<u64> = ops.iter().filter(|o| o.frame == 0).map(|o| o.ordinal).collect();
+    let frame0: HashSet<u64> = ops
+        .iter()
+        .filter(|o| o.frame == 0)
+        .map(|o| o.ordinal)
+        .collect();
     let mut images: HashMap<RawDesc, u64> = HashMap::new();
     let mut buffers: HashMap<RawDesc, u64> = HashMap::new();
     let mut samplers: HashMap<RawDesc, u64> = HashMap::new();
@@ -81,9 +96,19 @@ fn frame0_through_the_caches() {
     let target_addrs: HashSet<u64> = ops
         .iter()
         .filter(|o| o.frame == 0)
-        .flat_map(|o| o.colors.iter().map(|c| c.addr).chain(o.depth.iter().flat_map(|d| [d.z_addr, d.stencil_addr])))
+        .flat_map(|o| {
+            o.colors
+                .iter()
+                .map(|c| c.addr)
+                .chain(o.depth.iter().flat_map(|d| [d.z_addr, d.stencil_addr]))
+        })
         .collect();
-    eprintln!("frame 0: {} distinct T#, {} V#, {} S#", images.len(), buffers.len(), samplers.len());
+    eprintln!(
+        "frame 0: {} distinct T#, {} V#, {} S#",
+        images.len(),
+        buffers.len(),
+        samplers.len()
+    );
 
     let cap = psvi_capture::Capture::open(&cdir).expect("capture");
     let f0 = cap.frames().first().copied().expect("a frame");
@@ -96,7 +121,13 @@ fn frame0_through_the_caches() {
     let total = psvi_host::GuestMemory::read_u64(gm, psvi_title::guest(g.total_u64)).unwrap_or(0);
     eprintln!("chunk pool: base {base:#x} total {} KiB", total >> 10);
 
-    let gpu = Gpu::new(&ctx, DeviceFeatures { max_sampler_lod_bias: 15.0, ..Default::default() });
+    let gpu = Gpu::new(
+        &ctx,
+        DeviceFeatures {
+            max_sampler_lod_bias: 15.0,
+            ..Default::default()
+        },
+    );
     let rss0 = rss_mib();
     let mut cmd = CommandPool::new(&ctx, "frame0").unwrap();
 
@@ -106,7 +137,11 @@ fn frame0_through_the_caches() {
         let mut m = ClassAMirror::new(&ctx, base, total).unwrap();
         let t = Instant::now();
         let n = m.publish(gm, &[base..base + total]).unwrap();
-        eprintln!("class A: published {} MiB in {:.1} ms", n >> 20, t.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "class A: published {} MiB in {:.1} ms",
+            n >> 20,
+            t.elapsed().as_secs_f64() * 1e3
+        );
         let probe = m.read(base, 64).unwrap();
         let mut want = vec![0u8; 64];
         gm.read(base, &mut want).unwrap();
@@ -115,14 +150,24 @@ fn frame0_through_the_caches() {
     }
 
     // --- page table (reduced window: 128 GiB low space, the extended window) ---
-    let layout = PageTableLayout { lower_size: 1 << 37, ..PageTableLayout::REFERENCE };
+    let layout = PageTableLayout {
+        lower_size: 1 << 37,
+        ..PageTableLayout::REFERENCE
+    };
     let pt = Arc::new(PageTable::new(&ctx, layout).unwrap());
     if let Some((info, _)) = &mirror_info {
-        pt.map(info.guest_base, info.size, info.device_base).unwrap();
+        pt.map(info.guest_base, info.size, info.device_base)
+            .unwrap();
     }
 
     // --- buffers ---
-    let bc = GuestBufferCache::new(&ctx, gpu.clone(), Some(Arc::clone(&pt)), Arc::new(NeverChanged), 256 << 20);
+    let bc = GuestBufferCache::new(
+        &ctx,
+        gpu.clone(),
+        Some(Arc::clone(&pt)),
+        Arc::new(NeverChanged),
+        256 << 20,
+    );
     let mut local = LocalCounters::default();
     let mut bstat: BTreeMap<String, u64> = BTreeMap::new();
     let mut buf_keys = Vec::new();
@@ -147,7 +192,14 @@ fn frame0_through_the_caches() {
                 *bstat.entry("ok".into()).or_default() += 1;
                 buf_keys.push((a, s));
             }
-            Err(e) => *bstat.entry(format!("fail: {}", e.to_string().split("0x").next().unwrap_or(""))).or_default() += 1,
+            Err(e) => {
+                *bstat
+                    .entry(format!(
+                        "fail: {}",
+                        e.to_string().split("0x").next().unwrap_or("")
+                    ))
+                    .or_default() += 1
+            }
         }
         if i % 100 == 99 {
             submit(&ctx, &mut cmd, |r| {
@@ -162,8 +214,16 @@ fn frame0_through_the_caches() {
     });
     bc.flush(&mut local);
     let bs = bc.stats();
-    eprintln!("buffers: {:?} in {:.0} ms", bstat, t.elapsed().as_secs_f64() * 1e3);
-    eprintln!("buffers stats: {bs:?}; created outside the page-table window: {}", bc.outside_page_table.load(std::sync::atomic::Ordering::Relaxed));
+    eprintln!(
+        "buffers: {:?} in {:.0} ms",
+        bstat,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    eprintln!(
+        "buffers stats: {bs:?}; created outside the page-table window: {}",
+        bc.outside_page_table
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
 
     // --- textures ---
     let tc = TextureCache::new(&ctx, gpu.clone(), Arc::new(NeverChanged), 256 << 20);
@@ -188,7 +248,9 @@ fn frame0_through_the_caches() {
         if target_addrs.contains(&b.image.address) {
             target_alias += 1;
         }
-        if let Ok(l) = surface_of(&b.image).and_then(|s| surface_layout(&s).map_err(|e| psvi_cache::Error::Detile(e.to_string()))) {
+        if let Ok(l) = surface_of(&b.image)
+            .and_then(|s| surface_layout(&s).map_err(|e| psvi_cache::Error::Detile(e.to_string())))
+        {
             guest_bytes += l.total_size;
         }
         match tc.view(&b, gm, frame, &mut local) {
@@ -200,9 +262,22 @@ fn frame0_through_the_caches() {
             Err(e) => {
                 let win = match cap.range_of(b.image.address) {
                     None => "address in no capture range",
-                    Some(r) => if r.end() < b.image.address + 1 { "past range" } else { "range partly recorded" },
+                    Some(r) => {
+                        if r.end() < b.image.address + 1 {
+                            "past range"
+                        } else {
+                            "range partly recorded"
+                        }
+                    }
                 };
-                *tstat.entry(format!("fail: {} [{} {}]", e.to_string().split("0x").next().unwrap_or(""), b.image.tile_mode.name(), win)).or_default() += 1
+                *tstat
+                    .entry(format!(
+                        "fail: {} [{} {}]",
+                        e.to_string().split("0x").next().unwrap_or(""),
+                        b.image.tile_mode.name(),
+                        win
+                    ))
+                    .or_default() += 1
             }
         }
         if i % 50 == 49 {
@@ -228,13 +303,20 @@ fn frame0_through_the_caches() {
         target_alias
     );
     eprintln!("texture failure reasons: {:?}", tc.failure_reasons());
-    eprintln!("textures stats: {ts:?}; peak resident {} MiB; views {}", peak >> 20, tc.view_count());
+    eprintln!(
+        "textures stats: {ts:?}; peak resident {} MiB; views {}",
+        peak >> 20,
+        tc.view_count()
+    );
 
     // --- samplers ---
     let sc = SamplerCache::new(gpu.clone(), 4000);
     let mut sok = 0;
     let mut sfail = 0;
-    let svec: Vec<SamplerDescriptor> = samplers.keys().map(|d| SamplerDescriptor::decode(&[d.words[0], d.words[1], d.words[2], d.words[3]])).collect();
+    let svec: Vec<SamplerDescriptor> = samplers
+        .keys()
+        .map(|d| SamplerDescriptor::decode(&[d.words[0], d.words[1], d.words[2], d.words[3]]))
+        .collect();
     for s in &svec {
         match sc.get(s, SamplerUsage::default(), frame, &mut local) {
             Ok(_) => sok += 1,
@@ -252,7 +334,14 @@ fn frame0_through_the_caches() {
         let _ = tc.view(b, gm, frame, &mut local);
     }
     for d in &resident_raw {
-        let _ = tc.view_by_words(&d.words, d.dword_count, TextureUsage::default(), gm, frame, &mut local);
+        let _ = tc.view_by_words(
+            &d.words,
+            d.dword_count,
+            TextureUsage::default(),
+            gm,
+            frame,
+            &mut local,
+        );
     }
     let bufs: Vec<(u64, u64)> = buf_keys.iter().rev().take(256).copied().collect();
     for &(a, s) in &bufs {
@@ -268,7 +357,8 @@ fn frame0_through_the_caches() {
             let t = Instant::now();
             std::thread::scope(|s| {
                 for w in 0..threads {
-                    let (tc, bc, sc, resident, bufs, svec, rr) = (&tc, &bc, &sc, &resident, &bufs, &svec, &resident_raw);
+                    let (tc, bc, sc, resident, bufs, svec, rr) =
+                        (&tc, &bc, &sc, &resident, &bufs, &svec, &resident_raw);
                     s.spawn(move || {
                         let mut l = LocalCounters::default();
                         for i in 0..iters {
@@ -280,7 +370,14 @@ fn frame0_through_the_caches() {
                                 }
                                 3 => {
                                     let d = &rr[j % rr.len()];
-                                    let _ = std::hint::black_box(tc.view_by_words(&d.words, d.dword_count, TextureUsage::default(), gm, frame, &mut l));
+                                    let _ = std::hint::black_box(tc.view_by_words(
+                                        &d.words,
+                                        d.dword_count,
+                                        TextureUsage::default(),
+                                        gm,
+                                        frame,
+                                        &mut l,
+                                    ));
                                 }
                                 1 => {
                                     let (a, sz) = bufs[j % bufs.len()];
@@ -288,7 +385,12 @@ fn frame0_through_the_caches() {
                                 }
                                 _ => {
                                     let sd = &svec[j % svec.len()];
-                                    let _ = std::hint::black_box(sc.get(sd, SamplerUsage::default(), frame, &mut l));
+                                    let _ = std::hint::black_box(sc.get(
+                                        sd,
+                                        SamplerUsage::default(),
+                                        frame,
+                                        &mut l,
+                                    ));
                                 }
                             }
                         }
@@ -299,8 +401,13 @@ fn frame0_through_the_caches() {
             t.elapsed().as_secs_f64() * 1e9 / iters as f64
         };
         if !resident.is_empty() {
-            eprintln!("hit cost, {threads} thread(s): texture view by binding {:.0} ns, by raw T# words {:.0} ns, buffer {:.0} ns, sampler {:.0} ns (wall time per lookup per thread)",
-                measure(0), measure(3), if bufs.is_empty() { 0.0 } else { measure(1) }, measure(2));
+            eprintln!(
+                "hit cost, {threads} thread(s): texture view by binding {:.0} ns, by raw T# words {:.0} ns, buffer {:.0} ns, sampler {:.0} ns (wall time per lookup per thread)",
+                measure(0),
+                measure(3),
+                if bufs.is_empty() { 0.0 } else { measure(1) },
+                measure(2)
+            );
         }
     }
 
@@ -311,8 +418,12 @@ fn frame0_through_the_caches() {
         let mut by_mode: BTreeMap<String, (u32, u32)> = BTreeMap::new();
         let mut seen = HashSet::new();
         for b in &bindings {
-            let Ok(desc) = surface_of(&b.image) else { continue };
-            let Ok(l) = surface_layout(&desc) else { continue };
+            let Ok(desc) = surface_of(&b.image) else {
+                continue;
+            };
+            let Ok(l) = surface_layout(&desc) else {
+                continue;
+            };
             if l.block.is_none() || l.total_size > (16 << 20) || !seen.insert(b.image) {
                 continue;
             }
@@ -333,13 +444,21 @@ fn frame0_through_the_caches() {
         }
         let fails: u32 = by_mode.values().map(|v| v.1).sum();
         eprintln!("real-texture parity (mode format: pass/fail): {by_mode:?}");
-        assert_eq!(fails, 0, "CPU and reference shaders disagree on real textures");
+        assert_eq!(
+            fails, 0,
+            "CPU and reference shaders disagree on real textures"
+        );
     }
 
     drop(sc);
     drop(tc);
     drop(bc);
     drop(mirror_info);
-    ctx.queue().wait(ctx.queue().timeline().last_submitted(), Some(Duration::from_secs(60))).unwrap();
+    ctx.queue()
+        .wait(
+            ctx.queue().timeline().last_submitted(),
+            Some(Duration::from_secs(60)),
+        )
+        .unwrap();
     assert_clean(&ctx);
 }

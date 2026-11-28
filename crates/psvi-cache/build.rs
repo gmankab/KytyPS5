@@ -12,8 +12,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLSLC");
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
     let names = [
-        "gpu_tiler_standard256", "gpu_tiler_standard4", "gpu_tiler_standard4_3d", "gpu_tiler_standard64",
-        "gpu_tiler_standard64_3d", "gpu_tiler_prt", "gpu_tiler_prt_3d", "gpu_tiler_render_target",
+        "gpu_tiler_standard256",
+        "gpu_tiler_standard4",
+        "gpu_tiler_standard4_3d",
+        "gpu_tiler_standard64",
+        "gpu_tiler_standard64_3d",
+        "gpu_tiler_prt",
+        "gpu_tiler_prt_3d",
+        "gpu_tiler_render_target",
         "gpu_tiler_depth",
     ];
     for n in names {

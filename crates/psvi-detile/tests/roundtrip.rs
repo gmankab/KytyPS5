@@ -49,8 +49,21 @@ fn round_trip_all() {
                     continue;
                 }
                 for &(name, volume, w, h, d, levels, layers) in CLASSES {
-                    let desc = SurfaceDesc { element_bytes: bpe, texel_dim: texel, mode, volume, width: w, height: h, depth: d, levels, layers, samples: 1 };
-                    let Ok(layout) = surface_layout(&desc) else { continue };
+                    let desc = SurfaceDesc {
+                        element_bytes: bpe,
+                        texel_dim: texel,
+                        mode,
+                        volume,
+                        width: w,
+                        height: h,
+                        depth: d,
+                        levels,
+                        layers,
+                        samples: 1,
+                    };
+                    let Ok(layout) = surface_layout(&desc) else {
+                        continue;
+                    };
                     let lin = layout.linear();
                     // linear -> tiled -> linear
                     let mut a = vec![0u8; lin.size as usize];
@@ -59,7 +72,10 @@ fn round_trip_all() {
                     cpu1.tile(&layout, &a, &mut t).unwrap();
                     let mut b = vec![0u8; lin.size as usize];
                     cpu1.detile(&layout, &t, &mut b).unwrap();
-                    assert!(a == b, "{mode:?} bpe {bpe} texel {texel} {name}: linear round trip");
+                    assert!(
+                        a == b,
+                        "{mode:?} bpe {bpe} texel {texel} {name}: linear round trip"
+                    );
                     // random tiled -> linear (1 and 8 threads agree) -> tiled at element addresses
                     let mut t2 = vec![0u8; layout.total_size as usize];
                     rng.fill(&mut t2);
@@ -81,7 +97,10 @@ fn round_trip_all() {
                                     let o = layout.element_offset(l, x, y, s).unwrap();
                                     assert!(o + u64::from(bpe) <= layout.total_size);
                                     assert_eq!(o % u64::from(bpe.min(4)), 0);
-                                    assert!(seen.insert(o), "{mode:?} bpe {bpe} {name}: alias at l{l} ({x},{y},{s})");
+                                    assert!(
+                                        seen.insert(o),
+                                        "{mode:?} bpe {bpe} {name}: alias at l{l} ({x},{y},{s})"
+                                    );
                                 }
                             }
                         }
@@ -97,7 +116,16 @@ fn round_trip_all() {
 
 #[test]
 fn short_buffers_are_errors() {
-    let layout = surface_layout(&SurfaceDesc::new_2d(4, 1, Mode::Standard64KB, 100, 100, 3, 1)).unwrap();
+    let layout = surface_layout(&SurfaceDesc::new_2d(
+        4,
+        1,
+        Mode::Standard64KB,
+        100,
+        100,
+        3,
+        1,
+    ))
+    .unwrap();
     let mut out = vec![0u8; layout.linear().size as usize];
     let r = CpuDetiler::default().detile(&layout, &[0u8; 100], &mut out);
     assert!(matches!(r, Err(Error::ShortBuffer { .. })));

@@ -118,7 +118,9 @@ impl<K: Hash + Eq + Clone, V> Default for RcuMap<K, V> {
 impl<K: Hash + Eq + Clone, V> RcuMap<K, V> {
     pub fn new() -> Self {
         Self {
-            shards: (0..SHARDS).map(|_| ArcSwap::from_pointee(HashMap::with_hasher(FxBuild))).collect(),
+            shards: (0..SHARDS)
+                .map(|_| ArcSwap::from_pointee(HashMap::with_hasher(FxBuild)))
+                .collect(),
             writers: (0..SHARDS).map(|_| Mutex::new(())).collect(),
             bytes: AtomicU64::new(0),
             len: AtomicU64::new(0),
@@ -155,7 +157,11 @@ impl<K: Hash + Eq + Clone, V> RcuMap<K, V> {
         if let Some(e) = cur.get(&k) {
             return (Arc::clone(e), false);
         }
-        let e = Arc::new(Entry { value, bytes, last_used: AtomicU64::new(frame) });
+        let e = Arc::new(Entry {
+            value,
+            bytes,
+            last_used: AtomicU64::new(frame),
+        });
         let mut next: Shard<K, V> = (*cur).clone();
         next.insert(k, Arc::clone(&e));
         self.shards[s].store(Arc::new(next));

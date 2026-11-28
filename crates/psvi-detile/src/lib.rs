@@ -17,7 +17,9 @@ pub mod layout;
 pub mod swizzle;
 
 pub use cpu::CpuDetiler;
-pub use layout::{LinearLayout, LinearLevel, MipLayout, Mode, SurfaceDesc, SurfaceLayout, surface_layout};
+pub use layout::{
+    LinearLayout, LinearLevel, MipLayout, Mode, SurfaceDesc, SurfaceLayout, surface_layout,
+};
 pub use swizzle::{Block, Family};
 
 /// Errors of this crate.

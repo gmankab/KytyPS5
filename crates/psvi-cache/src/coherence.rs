@@ -48,8 +48,11 @@ impl ExplicitCoherence {
 
 impl Coherence for ExplicitCoherence {
     fn changed(&self, range: Range<u64>, epoch: u64) -> bool {
-        let Ok(m) = self.marks.read() else { return true };
-        m.iter().any(|(r, e)| *e > epoch && r.start < range.end && range.start < r.end)
+        let Ok(m) = self.marks.read() else {
+            return true;
+        };
+        m.iter()
+            .any(|(r, e)| *e > epoch && r.start < range.end && range.start < r.end)
     }
 }
 

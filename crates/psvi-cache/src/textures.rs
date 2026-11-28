@@ -19,16 +19,19 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 use psvi_desc::texture::ImageDim;
 use psvi_desc::vkmap::{ColorTransform, Conversion, texture_host_format};
-use psvi_desc::{DepthKey, ImageKey, TargetKey, TextureBinding, TextureDescriptor, TextureUsage, ViewDesc, ViewType};
+use psvi_desc::{
+    DepthKey, ImageKey, TargetKey, TextureBinding, TextureDescriptor, TextureUsage, ViewDesc,
+    ViewType,
+};
 use psvi_detile::{CpuDetiler, Detiler, Mode, SurfaceDesc, SurfaceLayout, surface_layout};
 use psvi_host::GuestMemory;
 use psvi_vk::{Buffer, BufferDesc, Context, MemoryClass, Recorder};
 
+use crate::Error;
 use crate::coherence::Coherence;
 use crate::gpu::{Gpu, ImageObj, ImageSpec, ViewObj};
 use crate::map::{Entry, RcuMap};
 use crate::stats::{Counters, LocalCounters, Snapshot};
-use crate::Error;
 
 /// A cached image.
 pub struct CachedImage {
@@ -102,8 +105,12 @@ pub struct TextureCache<'c> {
 
 /// Maps a decoded image key to a detiler surface description.
 pub fn surface_of(key: &ImageKey) -> Result<SurfaceDesc, Error> {
-    let info = key.format.info().ok_or_else(|| Error::Unsupported(format!("format {}", key.format.name())))?;
-    let mode = Mode::from_raw(key.tile_mode.0).ok_or_else(|| Error::Unsupported(format!("tile mode {}", key.tile_mode.name())))?;
+    let info = key
+        .format
+        .info()
+        .ok_or_else(|| Error::Unsupported(format!("format {}", key.format.name())))?;
+    let mode = Mode::from_raw(key.tile_mode.0)
+        .ok_or_else(|| Error::Unsupported(format!("tile mode {}", key.tile_mode.name())))?;
     Ok(SurfaceDesc {
         element_bytes: info.element_bytes,
         texel_dim: info.texel_dim,
@@ -213,7 +220,11 @@ impl<'c> TextureCache<'c> {
 
     /// Failure reasons so far.
     pub fn failure_reasons(&self) -> Vec<(String, u64)> {
-        let mut v: Vec<_> = self.failures.lock().map(|f| f.clone().into_iter().collect()).unwrap_or_default();
+        let mut v: Vec<_> = self
+            .failures
+            .lock()
+            .map(|f| f.clone().into_iter().collect())
+            .unwrap_or_default();
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v
     }
@@ -232,7 +243,10 @@ impl<'c> TextureCache<'c> {
         if let Some((v, fresh)) = self.views.peek(&key, |e| {
             e.touch(frame);
             e.value.image.touch(frame);
-            (e.value.view.raw, e.value.image.value.checked.load(Ordering::Relaxed) >= frame)
+            (
+                e.value.view.raw,
+                e.value.image.value.checked.load(Ordering::Relaxed) >= frame,
+            )
         }) {
             local.hits += 1;
             if !fresh {
@@ -241,8 +255,19 @@ impl<'c> TextureCache<'c> {
             return Ok(v);
         }
         let image = self.image(&b.image, mem, frame)?;
-        let view = self.make_view(&image, &b.image, &b.view).map_err(|e| self.fail(e))?;
-        let (e, _) = self.views.insert(key, ViewEntry { view, image_key: b.image, image }, 0, frame);
+        let view = self
+            .make_view(&image, &b.image, &b.view)
+            .map_err(|e| self.fail(e))?;
+        let (e, _) = self.views.insert(
+            key,
+            ViewEntry {
+                view,
+                image_key: b.image,
+                image,
+            },
+            0,
+            frame,
+        );
         Ok(e.value.view.raw)
     }
 
@@ -262,7 +287,11 @@ impl<'c> TextureCache<'c> {
             let ve = &e.value.value;
             e.value.touch(frame);
             ve.image.touch(frame);
-            (ve.view.raw, ve.image.value.checked.load(Ordering::Relaxed) >= frame, ve.image_key)
+            (
+                ve.view.raw,
+                ve.image.value.checked.load(Ordering::Relaxed) >= frame,
+                ve.image_key,
+            )
         }) {
             local.lookups += 1;
             local.hits += 1;
@@ -271,7 +300,9 @@ impl<'c> TextureCache<'c> {
             }
             return Ok(v);
         }
-        let b = TextureDescriptor::decode(words, dword_count).binding(usage).map_err(|e| Error::Unsupported(e.to_string()))?;
+        let b = TextureDescriptor::decode(words, dword_count)
+            .binding(usage)
+            .map_err(|e| Error::Unsupported(e.to_string()))?;
         let v = self.view(&b, mem, frame, local)?;
         if let Some(e) = self.views.get(&(b.image, b.view)) {
             self.raw.insert(rk, e, 0, frame);
@@ -291,13 +322,23 @@ impl<'c> TextureCache<'c> {
     /// the image and its views so the next lookup rebuilds them.
     fn revalidate(&self, key: &ImageKey, frame: u64) {
         // Fast path: already checked this frame (no `Arc` clone, no shared write).
-        if self.images.peek(key, |e| e.value.checked.load(Ordering::Relaxed) >= frame).unwrap_or(true) {
+        if self
+            .images
+            .peek(key, |e| e.value.checked.load(Ordering::Relaxed) >= frame)
+            .unwrap_or(true)
+        {
             return;
         }
-        let Some(img) = self.images.get(key) else { return };
+        let Some(img) = self.images.get(key) else {
+            return;
+        };
         let v = &img.value;
         let prev = v.checked.load(Ordering::Relaxed);
-        if prev >= frame || v.checked.compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        if prev >= frame
+            || v.checked
+                .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
             return;
         }
         if !v.range.is_empty() && self.coherence.changed(v.range.clone(), v.epoch) {
@@ -315,7 +356,12 @@ impl<'c> TextureCache<'c> {
         }
     }
 
-    fn image(&self, key: &ImageKey, mem: &dyn GuestMemory, frame: u64) -> Result<Arc<Entry<CachedImage>>, Error> {
+    fn image(
+        &self,
+        key: &ImageKey,
+        mem: &dyn GuestMemory,
+        frame: u64,
+    ) -> Result<Arc<Entry<CachedImage>>, Error> {
         if let Some(e) = self.images.get(key) {
             e.touch(frame);
             return Ok(e);
@@ -326,28 +372,46 @@ impl<'c> TextureCache<'c> {
                 && t.value.width == key.width
                 && t.value.height == key.height
             {
-                self.aliases.texture_is_target.fetch_add(1, Ordering::Relaxed);
+                self.aliases
+                    .texture_is_target
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(&t.value.image));
             }
-            self.aliases.same_address_other_key.fetch_add(1, Ordering::Relaxed);
+            self.aliases
+                .same_address_other_key
+                .fetch_add(1, Ordering::Relaxed);
         }
-        let img = self.create_texture(key, mem, frame).map_err(|e| self.fail(e))?;
+        let img = self
+            .create_texture(key, mem, frame)
+            .map_err(|e| self.fail(e))?;
         Ok(img)
     }
 
-    fn create_texture(&self, key: &ImageKey, mem: &dyn GuestMemory, frame: u64) -> Result<Arc<Entry<CachedImage>>, Error> {
+    fn create_texture(
+        &self,
+        key: &ImageKey,
+        mem: &dyn GuestMemory,
+        frame: u64,
+    ) -> Result<Arc<Entry<CachedImage>>, Error> {
         let host = texture_host_format(key.format);
         if host.conversion == Conversion::Unsupported {
-            return Err(Error::Unsupported(format!("no host format: {}", key.format.name())));
+            return Err(Error::Unsupported(format!(
+                "no host format: {}",
+                key.format.name()
+            )));
         }
         let desc = surface_of(key)?;
-        let layout = surface_layout(&desc).map_err(|e| Error::Unsupported(format!("layout: {e}")))?;
+        let layout =
+            surface_layout(&desc).map_err(|e| Error::Unsupported(format!("layout: {e}")))?;
         if !layout.addressable() {
-            return Err(Error::Unsupported("MSAA texture upload: not detiled".into()));
+            return Err(Error::Unsupported(
+                "MSAA texture upload: not detiled".into(),
+            ));
         }
         // Guest read and detiling happen with no lock held.
         let mut guest = vec![0u8; layout.total_size as usize];
-        mem.read(key.address, &mut guest).map_err(|e| Error::Memory(format!("guest read: {e}")))?;
+        mem.read(key.address, &mut guest)
+            .map_err(|e| Error::Memory(format!("guest read: {e}")))?;
         let lin = layout.linear();
         let mut linear = vec![0u8; lin.size as usize];
         match layout.block {
@@ -375,16 +439,25 @@ impl<'c> TextureCache<'c> {
             levels: key.levels,
             layers: key.layers,
             samples: 1,
-            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            usage: vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             flags,
         };
         let obj = ImageObj::new(&self.gpu, &spec, "texture")?;
         let mut staging = Buffer::new(
             self.ctx,
-            &BufferDesc { name: "texture.staging", size: lin.size.max(4), usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload },
+            &BufferDesc {
+                name: "texture.staging",
+                size: lin.size.max(4),
+                usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                class: MemoryClass::Upload,
+            },
         )
         .map_err(|e| Error::Vulkan(e.to_string()))?;
-        staging.write(0, &linear).map_err(|e| Error::Vulkan(e.to_string()))?;
+        staging
+            .write(0, &linear)
+            .map_err(|e| Error::Vulkan(e.to_string()))?;
         let regions = copy_regions(&layout, vk::ImageAspectFlags::COLOR);
         let bytes = obj.bytes;
         let raw = obj.raw;
@@ -403,16 +476,30 @@ impl<'c> TextureCache<'c> {
             self.counters.created();
             self.counters.uploaded(lin.size);
             if let Ok(mut p) = self.pending.lock() {
-                p.push(PendingUpload { staging, image: raw, keep: Arc::clone(&e), regions });
+                p.push(PendingUpload {
+                    staging,
+                    image: raw,
+                    keep: Arc::clone(&e),
+                    regions,
+                });
             }
         }
         Ok(e)
     }
 
-    fn make_view(&self, img: &Arc<Entry<CachedImage>>, key: &ImageKey, v: &ViewDesc) -> Result<ViewObj, Error> {
+    fn make_view(
+        &self,
+        img: &Arc<Entry<CachedImage>>,
+        key: &ImageKey,
+        v: &ViewDesc,
+    ) -> Result<ViewObj, Error> {
         let vt = match v.view_type {
-            ViewType::CubeArray if !self.gpu.features.image_cube_array => vk::ImageViewType::TYPE_2D_ARRAY,
-            ViewType::Cube | ViewType::CubeArray if key.width != key.height || key.layers % 6 != 0 => {
+            ViewType::CubeArray if !self.gpu.features.image_cube_array => {
+                vk::ImageViewType::TYPE_2D_ARRAY
+            }
+            ViewType::Cube | ViewType::CubeArray
+                if key.width != key.height || key.layers % 6 != 0 =>
+            {
                 vk::ImageViewType::TYPE_2D_ARRAY
             }
             t => t.to_vk(),
@@ -425,7 +512,9 @@ impl<'c> TextureCache<'c> {
             layer_count: v.layer_count,
         };
         let mut fmt = vk::Format::from_raw(v.format);
-        if fmt == vk::Format::UNDEFINED || (!is_srgb(img.value.obj.format) && fmt != img.value.obj.format) {
+        if fmt == vk::Format::UNDEFINED
+            || (!is_srgb(img.value.obj.format) && fmt != img.value.obj.format)
+        {
             fmt = img.value.obj.format;
         }
         let ci = vk::ImageViewCreateInfo::default()
@@ -438,7 +527,12 @@ impl<'c> TextureCache<'c> {
     }
 
     /// The image of a colour target (created on first use, never uploaded: targets are GPU-written).
-    pub fn color_target(&self, t: &psvi_desc::ColorTarget, frame: u64, local: &mut LocalCounters) -> Result<vk::Image, Error> {
+    pub fn color_target(
+        &self,
+        t: &psvi_desc::ColorTarget,
+        frame: u64,
+        local: &mut LocalCounters,
+    ) -> Result<vk::Image, Error> {
         local.lookups += 1;
         let key = t.key();
         if let Some(h) = self.targets.peek(&key, |e| {
@@ -448,7 +542,9 @@ impl<'c> TextureCache<'c> {
             local.hits += 1;
             return Ok(h);
         }
-        let (host, guest) = t.format(false).ok_or_else(|| self.fail(Error::Unsupported("colour target format".into())))?;
+        let (host, guest) = t
+            .format(false)
+            .ok_or_else(|| self.fail(Error::Unsupported("colour target format".into())))?;
         let spec = ImageSpec {
             format: host.format,
             volume: t.dimension == 2,
@@ -458,7 +554,10 @@ impl<'c> TextureCache<'c> {
             levels: t.max_mip + 1,
             layers: if t.dimension == 2 { 1 } else { t.slice_max + 1 },
             samples: 1 << t.num_samples_log2,
-            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
             flags: vk::ImageCreateFlags::empty(),
         };
         let obj = ImageObj::new(&self.gpu, &spec, "color-target").map_err(|e| self.fail(e))?;
@@ -477,13 +576,28 @@ impl<'c> TextureCache<'c> {
         let (e, fresh) = self.targets.insert(key, cached, bytes, frame);
         if fresh {
             self.counters.created();
-            self.by_addr.insert(t.base, TargetRef { image: Arc::clone(&e), element_bytes: eb, width: t.width, height: t.height }, 0, frame);
+            self.by_addr.insert(
+                t.base,
+                TargetRef {
+                    image: Arc::clone(&e),
+                    element_bytes: eb,
+                    width: t.width,
+                    height: t.height,
+                },
+                0,
+                frame,
+            );
         }
         Ok(e.value.obj.raw)
     }
 
     /// The image of a depth target.
-    pub fn depth_target(&self, d: &psvi_desc::DepthTarget, frame: u64, local: &mut LocalCounters) -> Result<vk::Image, Error> {
+    pub fn depth_target(
+        &self,
+        d: &psvi_desc::DepthTarget,
+        frame: u64,
+        local: &mut LocalCounters,
+    ) -> Result<vk::Image, Error> {
         local.lookups += 1;
         let key = d.key();
         if let Some(h) = self.depths.peek(&key, |e| {
@@ -511,7 +625,9 @@ impl<'c> TextureCache<'c> {
             levels: u32::from(d.max_mip) + 1,
             layers: d.slice_max + 1,
             samples: 1 << d.num_samples_log2,
-            usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC,
+            usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             flags: vk::ImageCreateFlags::empty(),
         };
         let obj = ImageObj::new(&self.gpu, &spec, "depth-target").map_err(|e| self.fail(e))?;
@@ -530,7 +646,17 @@ impl<'c> TextureCache<'c> {
         let (e, fresh) = self.depths.insert(key, cached, bytes, frame);
         if fresh {
             self.counters.created();
-            self.by_addr.insert(d.z_read, TargetRef { image: Arc::clone(&e), element_bytes: eb, width: d.width, height: d.height }, 0, frame);
+            self.by_addr.insert(
+                d.z_read,
+                TargetRef {
+                    image: Arc::clone(&e),
+                    element_bytes: eb,
+                    width: d.width,
+                    height: d.height,
+                },
+                0,
+                frame,
+            );
         }
         Ok(e.value.obj.raw)
     }
@@ -586,9 +712,18 @@ impl<'c> TextureCache<'c> {
         // submission completes (kept in `in_flight` / by their cache entries and retired after
         // the timeline value); regions were computed from the same layout as the staging data.
         unsafe {
-            dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&pre));
+            dev.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&pre),
+            );
             for u in &batch {
-                dev.cmd_copy_buffer_to_image(cb, u.staging.raw(), u.image, vk::ImageLayout::GENERAL, &u.regions);
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    u.staging.raw(),
+                    u.image,
+                    vk::ImageLayout::GENERAL,
+                    &u.regions,
+                );
                 bytes += u.staging.size();
             }
         }
@@ -607,7 +742,12 @@ impl<'c> TextureCache<'c> {
             })
             .collect();
         // SAFETY: as above.
-        unsafe { dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&post)) };
+        unsafe {
+            dev.cmd_pipeline_barrier2(
+                cb,
+                &vk::DependencyInfo::default().image_memory_barriers(&post),
+            )
+        };
         if let Ok(mut f) = self.in_flight.lock() {
             f.extend(batch.into_iter().map(|u| (u.staging, u.keep)));
         }
@@ -648,7 +788,16 @@ impl<'c> TextureCache<'c> {
 
     pub fn stats(&self) -> Snapshot {
         let bytes = self.images.bytes() + self.targets.bytes() + self.depths.bytes();
-        self.counters.snapshot(bytes, self.images.len() + self.targets.len() + self.depths.len(), self.budget)
+        self.counters.snapshot(
+            bytes,
+            self.images.len() + self.targets.len() + self.depths.len(),
+            self.budget,
+        )
+    }
+
+    /// The image of a cached texture key (diagnostics, tests).
+    pub fn image_handle(&self, key: &ImageKey) -> Option<vk::Image> {
+        self.images.peek(key, |e| e.value.obj.raw)
     }
 
     pub fn view_count(&self) -> usize {
@@ -657,7 +806,10 @@ impl<'c> TextureCache<'c> {
 }
 
 /// Buffer-to-image copies for the packed linear layout.
-pub fn copy_regions(layout: &SurfaceLayout, aspect: vk::ImageAspectFlags) -> Vec<vk::BufferImageCopy> {
+pub fn copy_regions(
+    layout: &SurfaceLayout,
+    aspect: vk::ImageAspectFlags,
+) -> Vec<vk::BufferImageCopy> {
     let lin = layout.linear();
     let d = &layout.desc;
     lin.levels
@@ -676,7 +828,11 @@ pub fn copy_regions(layout: &SurfaceLayout, aspect: vk::ImageAspectFlags) -> Vec
                     layer_count: if d.volume { 1 } else { s },
                 },
                 image_offset: vk::Offset3D::default(),
-                image_extent: vk::Extent3D { width: w, height: h, depth: if d.volume { s } else { 1 } },
+                image_extent: vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: if d.volume { s } else { 1 },
+                },
             }
         })
         .collect()

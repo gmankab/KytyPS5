@@ -28,8 +28,8 @@ pub use sampler::{SamplerDescriptor, SamplerParams, SamplerUsage};
 pub use swizzle::{CompSel, ComponentMapping, Swizzle, ViewSwizzle};
 pub use target::{ColorTarget, DepthKey, DepthTarget, TargetKey};
 pub use texture::{
-    ImageDim, ImageKey, ImageType, Metadata, TextureBinding, TextureDescriptor, TextureUsage, TileMode,
-    ViewDesc, ViewType,
+    ImageDim, ImageKey, ImageType, Metadata, TextureBinding, TextureDescriptor, TextureUsage,
+    TileMode, ViewDesc, ViewType,
 };
 
 /// Errors of this crate.

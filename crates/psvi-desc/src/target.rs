@@ -94,7 +94,10 @@ impl ColorTarget {
         let a3 = r(cx, reg::CB_COLOR0_ATTRIB3 + slot);
         Some(Self {
             slot: slot as u8,
-            base: addr(r(cx, reg::CB_COLOR0_BASE + s), r(cx, reg::CB_COLOR0_BASE_EXT + slot)),
+            base: addr(
+                r(cx, reg::CB_COLOR0_BASE + s),
+                r(cx, reg::CB_COLOR0_BASE_EXT + slot),
+            ),
             slice_start: view & 0x1FFF,
             slice_max: (view >> 13) & 0x1FFF,
             mip_level: (view >> 26) & 0xF,
@@ -118,7 +121,10 @@ impl ColorTarget {
             dimension: ((a3 >> 24) & 3) as u8,
             cmask: addr(r(cx, reg::CB_COLOR0_CMASK + s), r(cx, 0x398 + slot)),
             fmask: addr(r(cx, reg::CB_COLOR0_FMASK + s), r(cx, 0x3A0 + slot)),
-            dcc: addr(r(cx, reg::CB_COLOR0_DCC_BASE + s), r(cx, reg::CB_COLOR0_DCC_BASE_EXT + slot)),
+            dcc: addr(
+                r(cx, reg::CB_COLOR0_DCC_BASE + s),
+                r(cx, reg::CB_COLOR0_DCC_BASE_EXT + slot),
+            ),
             dcc_control: r(cx, reg::CB_COLOR0_DCC_CONTROL + s),
         })
     }
@@ -211,9 +217,18 @@ impl DepthTarget {
             stencil_tex_compat: si & 0x0010_0800 == 0x0010_0800,
             z_read: addr(r(cx, reg::DB_Z_READ_BASE), r(cx, reg::DB_Z_READ_BASE_HI)),
             z_write: addr(r(cx, reg::DB_Z_WRITE_BASE), r(cx, reg::DB_Z_WRITE_BASE_HI)),
-            stencil_read: addr(r(cx, reg::DB_STENCIL_READ_BASE), r(cx, reg::DB_STENCIL_READ_BASE_HI)),
-            stencil_write: addr(r(cx, reg::DB_STENCIL_WRITE_BASE), r(cx, reg::DB_STENCIL_WRITE_BASE_HI)),
-            htile: addr(r(cx, reg::DB_HTILE_DATA_BASE), r(cx, reg::DB_HTILE_DATA_BASE_HI)),
+            stencil_read: addr(
+                r(cx, reg::DB_STENCIL_READ_BASE),
+                r(cx, reg::DB_STENCIL_READ_BASE_HI),
+            ),
+            stencil_write: addr(
+                r(cx, reg::DB_STENCIL_WRITE_BASE),
+                r(cx, reg::DB_STENCIL_WRITE_BASE_HI),
+            ),
+            htile: addr(
+                r(cx, reg::DB_HTILE_DATA_BASE),
+                r(cx, reg::DB_HTILE_DATA_BASE_HI),
+            ),
             slice_start: (v & 0x7FF) | (((v >> 11) & 3) << 11),
             slice_max: ((v >> 13) & 0x7FF) | (((v >> 30) & 3) << 11),
             z_read_only: (v >> 24) & 1 == 1,
@@ -236,7 +251,11 @@ impl DepthTarget {
     pub fn key(&self) -> DepthKey {
         DepthKey {
             z: self.z_read,
-            stencil: if self.stencil_format != 0 { self.stencil_read } else { 0 },
+            stencil: if self.stencil_format != 0 {
+                self.stencil_read
+            } else {
+                0
+            },
             z_format: self.z_format,
             stencil_format: self.stencil_format,
             width: self.width,

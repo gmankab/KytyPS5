@@ -16,11 +16,11 @@ use ash::vk;
 use psvi_host::GuestMemory;
 use psvi_vk::{Buffer, BufferDesc, Context, MemoryClass, MirrorBuffer, Recorder};
 
+use crate::Error;
 use crate::coherence::Coherence;
 use crate::gpu::Gpu;
 use crate::map::RcuMap;
 use crate::stats::{Counters, LocalCounters, Snapshot};
-use crate::Error;
 
 fn vk_e(e: psvi_vk::VkError) -> Error {
     Error::Vulkan(e.to_string())
@@ -54,11 +54,19 @@ impl ClassAMirror {
     /// Mirrors the guest range `[base, base + size)` (the pool geometry is read from the
     /// title's globals at run time by the caller).
     pub fn new(ctx: &Context, base: u64, size: u64) -> Result<Self, Error> {
-        Ok(Self { mirror: MirrorBuffer::new(ctx, "psvi-cache.class-a", base, size).map_err(vk_e)?, published: 0, scratch: Vec::new() })
+        Ok(Self {
+            mirror: MirrorBuffer::new(ctx, "psvi-cache.class-a", base, size).map_err(vk_e)?,
+            published: 0,
+            scratch: Vec::new(),
+        })
     }
 
     pub fn info(&self) -> MirrorInfo {
-        MirrorInfo { guest_base: self.mirror.guest_base(), device_base: self.mirror.device_base(), size: self.mirror.size() }
+        MirrorInfo {
+            guest_base: self.mirror.guest_base(),
+            device_base: self.mirror.device_base(),
+            size: self.mirror.size(),
+        }
     }
 
     /// Copies the released byte ranges of a segment from guest memory into the mirror (one
@@ -66,17 +74,24 @@ impl ClassAMirror {
     pub fn publish(&mut self, mem: &dyn GuestMemory, ranges: &[Range<u64>]) -> Result<u64, Error> {
         let mut n = 0;
         for r in ranges {
-            let len = r.end.checked_sub(r.start).ok_or_else(|| Error::Unsupported("inverted range".into()))?;
+            let len = r
+                .end
+                .checked_sub(r.start)
+                .ok_or_else(|| Error::Unsupported("inverted range".into()))?;
             if len == 0 {
                 continue;
             }
             if self.info().device_address(r.start, len).is_none() {
-                return Err(Error::Unsupported(format!("range {:#x}..{:#x} outside the pool", r.start, r.end)));
+                return Err(Error::Unsupported(format!(
+                    "range {:#x}..{:#x} outside the pool",
+                    r.start, r.end
+                )));
             }
             // The mirror exposes no mapped slice yet (psvi-vk request): stage through a scratch
             // buffer reused across calls.
             self.scratch.resize(len as usize, 0);
-            mem.read(r.start, &mut self.scratch).map_err(|e| Error::Memory(e.to_string()))?;
+            mem.read(r.start, &mut self.scratch)
+                .map_err(|e| Error::Memory(e.to_string()))?;
             self.mirror.write(r.start, &self.scratch).map_err(vk_e)?;
             n += len;
         }
@@ -111,8 +126,13 @@ pub struct PageTableLayout {
 }
 
 impl PageTableLayout {
-    pub const REFERENCE: Self =
-        Self { page_bits: 14, lower_size: 1 << 40, ext_base: 0x0800_0000_0000, ext_size: 512 << 30, heap_row_bits: 1 << 24 };
+    pub const REFERENCE: Self = Self {
+        page_bits: 14,
+        lower_size: 1 << 40,
+        ext_base: 0x0800_0000_0000,
+        ext_size: 512 << 30,
+        heap_row_bits: 1 << 24,
+    };
 
     pub fn pages(&self) -> u64 {
         (self.lower_size + self.ext_size) >> self.page_bits
@@ -134,7 +154,11 @@ impl PageTableLayout {
     /// Guest address of a page index.
     pub fn guest_address(&self, page: u64) -> u64 {
         let off = page << self.page_bits;
-        if off < self.lower_size { off } else { off - self.lower_size + self.ext_base }
+        if off < self.lower_size {
+            off
+        } else {
+            off - self.lower_size + self.ext_base
+        }
     }
 
     pub fn table_bytes(&self) -> u64 {
@@ -163,8 +187,16 @@ impl PageTable {
             | vk::BufferUsageFlags::TRANSFER_SRC;
         // Host-mapped: entries are written by the CPU directly. A discrete-GPU build would keep
         // the table device-local and record the writes as copies.
-        let mut table = Buffer::new(ctx, &BufferDesc { name: "psvi-cache.bda-pagetable", size: layout.table_bytes(), usage, class: MemoryClass::Upload })
-            .map_err(vk_e)?;
+        let mut table = Buffer::new(
+            ctx,
+            &BufferDesc {
+                name: "psvi-cache.bda-pagetable",
+                size: layout.table_bytes(),
+                usage,
+                class: MemoryClass::Upload,
+            },
+        )
+        .map_err(vk_e)?;
         let zero = vec![0u8; (1 << 20).min(layout.table_bytes()) as usize];
         let mut o = 0;
         while o < layout.table_bytes() {
@@ -172,12 +204,28 @@ impl PageTable {
             table.write(o, &zero[..n]).map_err(vk_e)?;
             o += n as u64;
         }
-        let mut faults = Buffer::new(ctx, &BufferDesc { name: "psvi-cache.fault-bitmap", size: layout.fault_bitmap_bytes(), usage, class: MemoryClass::Readback })
+        let mut faults = Buffer::new(
+            ctx,
+            &BufferDesc {
+                name: "psvi-cache.fault-bitmap",
+                size: layout.fault_bitmap_bytes(),
+                usage,
+                class: MemoryClass::Readback,
+            },
+        )
+        .map_err(vk_e)?;
+        faults
+            .write(0, &vec![0u8; layout.fault_bitmap_bytes() as usize])
             .map_err(vk_e)?;
-        faults.write(0, &vec![0u8; layout.fault_bitmap_bytes() as usize]).map_err(vk_e)?;
         let table_address = table.device_address().unwrap_or(0);
         let fault_address = faults.device_address().unwrap_or(0);
-        Ok(Self { layout, table: Mutex::new(table), faults: Mutex::new(faults), table_address, fault_address })
+        Ok(Self {
+            layout,
+            table: Mutex::new(table),
+            faults: Mutex::new(faults),
+            table_address,
+            fault_address,
+        })
     }
 
     /// Device addresses of the table and the fault bitmap (for the shaders' bindings).
@@ -201,11 +249,15 @@ impl PageTable {
         if len == 0 {
             return Ok(());
         }
-        let first = self.layout.page_index(addr).ok_or_else(|| Error::Unsupported(format!("address {addr:#x} outside the page table")))?;
-        let last = self
-            .layout
-            .page_index(addr + len - 1)
-            .ok_or_else(|| Error::Unsupported(format!("range end {:#x} outside the page table", addr + len - 1)))?;
+        let first = self.layout.page_index(addr).ok_or_else(|| {
+            Error::Unsupported(format!("address {addr:#x} outside the page table"))
+        })?;
+        let last = self.layout.page_index(addr + len - 1).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "range end {:#x} outside the page table",
+                addr + len - 1
+            ))
+        })?;
         let lead = addr & (ps - 1);
         let mut entries = Vec::with_capacity((last - first + 1) as usize * 8);
         for i in 0..=(last - first) {
@@ -218,7 +270,10 @@ impl PageTable {
 
     /// The table entry of a guest address (diagnostics, tests).
     pub fn entry(&self, addr: u64) -> Result<u64, Error> {
-        let p = self.layout.page_index(addr).ok_or_else(|| Error::Unsupported("outside".into()))?;
+        let p = self
+            .layout
+            .page_index(addr)
+            .ok_or_else(|| Error::Unsupported("outside".into()))?;
         let t = self.table.lock().map_err(|_| Error::Poisoned)?;
         let b = t.read(p * 8, 8).map_err(vk_e)?;
         Ok(u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
@@ -266,7 +321,10 @@ impl PageTable {
 
     /// Sets a fault bit as a shader would (tests).
     pub fn inject_fault(&self, addr: u64) -> Result<(), Error> {
-        let p = self.layout.page_index(addr).ok_or_else(|| Error::Unsupported("outside".into()))?;
+        let p = self
+            .layout
+            .page_index(addr)
+            .ok_or_else(|| Error::Unsupported("outside".into()))?;
         let mut f = self.faults.lock().map_err(|_| Error::Poisoned)?;
         let wo = (p / 32) * 4;
         let mut w = f.read(wo, 4).map_err(vk_e)?;
@@ -327,8 +385,15 @@ pub struct GuestBufferCache<'c> {
 }
 
 impl<'c> GuestBufferCache<'c> {
-    pub fn new(ctx: &'c Context, gpu: Gpu, pages: Option<Arc<PageTable>>, coherence: Arc<dyn Coherence>, budget: u64) -> Self {
-        let max_size = u64::from(ctx.caps().limits.max_storage_buffer_range).min(ctx.caps().limits.max_buffer_size.max(1));
+    pub fn new(
+        ctx: &'c Context,
+        gpu: Gpu,
+        pages: Option<Arc<PageTable>>,
+        coherence: Arc<dyn Coherence>,
+        budget: u64,
+    ) -> Self {
+        let max_size = u64::from(ctx.caps().limits.max_storage_buffer_range)
+            .min(ctx.caps().limits.max_buffer_size.max(1));
         Self {
             ctx,
             gpu,
@@ -357,9 +422,18 @@ impl<'c> GuestBufferCache<'c> {
     /// The device buffer holding `[addr, addr + len)`. Hits are lock-free on the exact aligned
     /// range; containment in a larger entry takes a shared lock of the interval index; a miss
     /// creates a buffer covering the request plus every overlapping entry (which are retired).
-    pub fn get(&self, mem: &dyn GuestMemory, addr: u64, len: u64, frame: u64, local: &mut LocalCounters) -> Result<BufferBinding, Error> {
+    pub fn get(
+        &self,
+        mem: &dyn GuestMemory,
+        addr: u64,
+        len: u64,
+        frame: u64,
+        local: &mut LocalCounters,
+    ) -> Result<BufferBinding, Error> {
         local.lookups += 1;
-        let (s, e) = self.aligned(addr, len).ok_or_else(|| Error::Unsupported("range overflow".into()))?;
+        let (s, e) = self
+            .aligned(addr, len)
+            .ok_or_else(|| Error::Unsupported("range overflow".into()))?;
         let bind = |g: &GuestBuffer| BufferBinding {
             buffer: g.buffer.raw(),
             offset: addr - g.range.start,
@@ -383,7 +457,12 @@ impl<'c> GuestBufferCache<'c> {
             self.revalidate(&k, mem, frame)?;
             return Ok(b);
         }
-        let container = self.index.read().ok().and_then(|ix| ix.range(..=s).next_back().filter(|(_, end)| **end >= e).map(|(a, b)| (*a, *b)));
+        let container = self.index.read().ok().and_then(|ix| {
+            ix.range(..=s)
+                .next_back()
+                .filter(|(_, end)| **end >= e)
+                .map(|(a, b)| (*a, *b))
+        });
         if let Some(k) = container {
             if let Some(en) = self.entries.get(&k) {
                 en.touch(frame);
@@ -400,39 +479,84 @@ impl<'c> GuestBufferCache<'c> {
 
     fn revalidate(&self, k: &(u64, u64), mem: &dyn GuestMemory, frame: u64) -> Result<(), Error> {
         // Fast path: already checked this frame (no `Arc` clone, no shared write).
-        if self.entries.peek(k, |e| e.value.checked.load(Ordering::Relaxed) >= frame).unwrap_or(true) {
+        if self
+            .entries
+            .peek(k, |e| e.value.checked.load(Ordering::Relaxed) >= frame)
+            .unwrap_or(true)
+        {
             return Ok(());
         }
-        let Some(en) = self.entries.get(k) else { return Ok(()) };
+        let Some(en) = self.entries.get(k) else {
+            return Ok(());
+        };
         let g = &en.value;
         let prev = g.checked.load(Ordering::Relaxed);
-        if prev >= frame || g.checked.compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        if prev >= frame
+            || g.checked
+                .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
             return Ok(());
         }
-        if self.coherence.changed(g.range.clone(), g.epoch.load(Ordering::Relaxed)) {
+        if self
+            .coherence
+            .changed(g.range.clone(), g.epoch.load(Ordering::Relaxed))
+        {
             self.queue_upload(mem, g, Some(Arc::clone(&en)))?;
             g.epoch.store(frame, Ordering::Relaxed);
         }
         Ok(())
     }
 
-    fn queue_upload(&self, mem: &dyn GuestMemory, g: &GuestBuffer, keep: Option<Arc<crate::map::Entry<GuestBuffer>>>) -> Result<(), Error> {
+    fn queue_upload(
+        &self,
+        mem: &dyn GuestMemory,
+        g: &GuestBuffer,
+        keep: Option<Arc<crate::map::Entry<GuestBuffer>>>,
+    ) -> Result<(), Error> {
         let size = g.range.end - g.range.start;
-        let mut staging = Buffer::new(self.ctx, &BufferDesc { name: "guest-buffer.staging", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload })
-            .map_err(vk_e)?;
+        let mut staging = Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name: "guest-buffer.staging",
+                size,
+                usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                class: MemoryClass::Upload,
+            },
+        )
+        .map_err(vk_e)?;
         let mut data = vec![0u8; size as usize];
-        mem.read(g.range.start, &mut data).map_err(|e| Error::Memory(e.to_string()))?;
+        mem.read(g.range.start, &mut data)
+            .map_err(|e| Error::Memory(e.to_string()))?;
         staging.write(0, &data).map_err(vk_e)?;
         self.counters.uploaded(size);
-        self.pending.lock().map_err(|_| Error::Poisoned)?.push(PendingCopy { staging, dst: g.buffer.raw(), size, keep });
+        self.pending
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .push(PendingCopy {
+                staging,
+                dst: g.buffer.raw(),
+                size,
+                keep,
+            });
         Ok(())
     }
 
-    fn create(&self, mem: &dyn GuestMemory, mut s: u64, mut e: u64, frame: u64) -> Result<Arc<crate::map::Entry<GuestBuffer>>, Error> {
+    fn create(
+        &self,
+        mem: &dyn GuestMemory,
+        mut s: u64,
+        mut e: u64,
+        frame: u64,
+    ) -> Result<Arc<crate::map::Entry<GuestBuffer>>, Error> {
         // Absorb overlapping entries (KytyPS5 `JoinOverlap`).
         let overlapped: Vec<(u64, u64)> = {
             let ix = self.index.read().map_err(|_| Error::Poisoned)?;
-            let mut v: Vec<(u64, u64)> = ix.range(..e).filter(|(a, b)| **b > s && **a < e).map(|(a, b)| (*a, *b)).collect();
+            let mut v: Vec<(u64, u64)> = ix
+                .range(..e)
+                .filter(|(a, b)| **b > s && **a < e)
+                .map(|(a, b)| (*a, *b))
+                .collect();
             if let Some((a, b)) = ix.range(..s).next_back() {
                 if *b > s && !v.contains(&(*a, *b)) {
                     v.push((*a, *b));
@@ -447,7 +571,10 @@ impl<'c> GuestBufferCache<'c> {
         let size = e - s;
         if size > self.max_size {
             self.counters.failed();
-            return Err(Error::Unsupported(format!("buffer of {size} bytes above the device limit {}", self.max_size)));
+            return Err(Error::Unsupported(format!(
+                "buffer of {size} bytes above the device limit {}",
+                self.max_size
+            )));
         }
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -458,12 +585,27 @@ impl<'c> GuestBufferCache<'c> {
             | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
             | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
-        let buffer = Buffer::new(self.ctx, &BufferDesc { name: "guest-buffer", size, usage, class: MemoryClass::GpuOnly }).map_err(|e| {
+        let buffer = Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name: "guest-buffer",
+                size,
+                usage,
+                class: MemoryClass::GpuOnly,
+            },
+        )
+        .map_err(|e| {
             self.counters.failed();
             vk_e(e)
         })?;
         let device_address = buffer.device_address().unwrap_or(0);
-        let g = GuestBuffer { buffer, range: s..e, device_address, epoch: AtomicU64::new(frame), checked: AtomicU64::new(frame) };
+        let g = GuestBuffer {
+            buffer,
+            range: s..e,
+            device_address,
+            epoch: AtomicU64::new(frame),
+            checked: AtomicU64::new(frame),
+        };
         let (en, fresh) = self.entries.insert((s, e), g, size, frame);
         if fresh {
             self.queue_upload(mem, &en.value, Some(Arc::clone(&en)))?;
@@ -503,7 +645,8 @@ impl<'c> GuestBufferCache<'c> {
 
     /// Records the queued uploads (copies plus one barrier to all later reads).
     pub fn record_uploads(&self, rec: &mut Recorder<'_>) -> Result<u64, Error> {
-        let batch: Vec<PendingCopy> = std::mem::take(&mut *self.pending.lock().map_err(|_| Error::Poisoned)?);
+        let batch: Vec<PendingCopy> =
+            std::mem::take(&mut *self.pending.lock().map_err(|_| Error::Poisoned)?);
         if batch.is_empty() {
             return Ok(0);
         }
@@ -515,7 +658,16 @@ impl<'c> GuestBufferCache<'c> {
         // retired through the timeline.
         unsafe {
             for c in &batch {
-                dev.cmd_copy_buffer(cb, c.staging.raw(), c.dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: c.size }]);
+                dev.cmd_copy_buffer(
+                    cb,
+                    c.staging.raw(),
+                    c.dst,
+                    &[vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size: c.size,
+                    }],
+                );
                 bytes += c.size;
             }
         }
@@ -525,13 +677,21 @@ impl<'c> GuestBufferCache<'c> {
             dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
             dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
         });
-        self.in_flight.lock().map_err(|_| Error::Poisoned)?.extend(batch.into_iter().map(|c| (c.staging, c.keep)));
+        self.in_flight
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .extend(batch.into_iter().map(|c| (c.staging, c.keep)));
         Ok(bytes)
     }
 
     /// Frame end: retire staging buffers, evict above the budget (page-table entries cleared).
     pub fn end_frame(&self, keep_from_frame: u64) -> Result<(), Error> {
-        for b in self.in_flight.lock().map_err(|_| Error::Poisoned)?.drain(..) {
+        for b in self
+            .in_flight
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .drain(..)
+        {
             self.gpu.retire(b);
         }
         let ev = self.entries.evict_to(self.budget, keep_from_frame);
@@ -557,6 +717,7 @@ impl<'c> GuestBufferCache<'c> {
     }
 
     pub fn stats(&self) -> Snapshot {
-        self.counters.snapshot(self.entries.bytes(), self.entries.len(), self.budget)
+        self.counters
+            .snapshot(self.entries.bytes(), self.entries.len(), self.budget)
     }
 }

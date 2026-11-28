@@ -5,10 +5,10 @@ use ash::vk;
 use psvi_desc::sampler::{AddressMode, SamplerParams};
 use psvi_desc::{SamplerDescriptor, SamplerUsage};
 
+use crate::Error;
 use crate::gpu::{Gpu, SamplerObj};
 use crate::map::RcuMap;
 use crate::stats::{Counters, LocalCounters, Snapshot};
-use crate::Error;
 
 /// The sampler cache.
 pub struct SamplerCache {
@@ -24,7 +24,13 @@ pub struct SamplerCache {
 
 impl SamplerCache {
     pub fn new(gpu: Gpu, budget: u64) -> Self {
-        Self { gpu, map: RcuMap::new(), raw: RcuMap::new(), counters: Counters::default(), budget }
+        Self {
+            gpu,
+            map: RcuMap::new(),
+            raw: RcuMap::new(),
+            counters: Counters::default(),
+            budget,
+        }
     }
 
     /// Adapts state to the device's enabled features (recorded as approximations).
@@ -63,7 +69,11 @@ impl SamplerCache {
             return Ok(h);
         }
         local.lookups -= 1;
-        let bias = if self.gpu.features.max_sampler_lod_bias > 0.0 { self.gpu.features.max_sampler_lod_bias } else { 15.0 };
+        let bias = if self.gpu.features.max_sampler_lod_bias > 0.0 {
+            self.gpu.features.max_sampler_lod_bias
+        } else {
+            15.0
+        };
         let p = self.adapt(s.params(usage, bias));
         let key = p.key();
         local.lookups += 1;
@@ -116,6 +126,7 @@ impl SamplerCache {
     }
 
     pub fn stats(&self) -> Snapshot {
-        self.counters.snapshot(self.map.bytes(), self.map.len(), self.budget)
+        self.counters
+            .snapshot(self.map.bytes(), self.map.len(), self.budget)
     }
 }

@@ -45,7 +45,10 @@ impl Family {
 
     /// Thick (3D) families have a block depth above 1.
     pub fn is_thick(self) -> bool {
-        matches!(self, Self::Standard4KB3D | Self::Standard64KB3D | Self::Prt64KB3D)
+        matches!(
+            self,
+            Self::Standard4KB3D | Self::Standard64KB3D | Self::Prt64KB3D
+        )
     }
 
     /// RT and depth blocks XOR the slice index into the offset.
@@ -55,11 +58,16 @@ impl Family {
 
     /// log2 block dimensions (width, height, depth) for element size `log2(bpe)`.
     fn log2_dims(self, lb: usize) -> (u32, u32, u32) {
-        const THIN_256B: [(u32, u32, u32); 5] = [(4, 4, 0), (4, 3, 0), (3, 3, 0), (3, 2, 0), (2, 2, 0)];
-        const THIN_4KB: [(u32, u32, u32); 5] = [(6, 6, 0), (6, 5, 0), (5, 5, 0), (5, 4, 0), (4, 4, 0)];
-        const THIN_64KB: [(u32, u32, u32); 5] = [(8, 8, 0), (8, 7, 0), (7, 7, 0), (7, 6, 0), (6, 6, 0)];
-        const THICK_4KB: [(u32, u32, u32); 5] = [(4, 4, 4), (3, 4, 4), (3, 4, 3), (3, 3, 3), (2, 3, 3)];
-        const THICK_64KB: [(u32, u32, u32); 5] = [(6, 5, 5), (5, 5, 5), (5, 5, 4), (5, 4, 4), (4, 4, 4)];
+        const THIN_256B: [(u32, u32, u32); 5] =
+            [(4, 4, 0), (4, 3, 0), (3, 3, 0), (3, 2, 0), (2, 2, 0)];
+        const THIN_4KB: [(u32, u32, u32); 5] =
+            [(6, 6, 0), (6, 5, 0), (5, 5, 0), (5, 4, 0), (4, 4, 0)];
+        const THIN_64KB: [(u32, u32, u32); 5] =
+            [(8, 8, 0), (8, 7, 0), (7, 7, 0), (7, 6, 0), (6, 6, 0)];
+        const THICK_4KB: [(u32, u32, u32); 5] =
+            [(4, 4, 4), (3, 4, 4), (3, 4, 3), (3, 3, 3), (2, 3, 3)];
+        const THICK_64KB: [(u32, u32, u32); 5] =
+            [(6, 5, 5), (5, 5, 5), (5, 5, 4), (5, 4, 4), (4, 4, 4)];
         match self {
             Self::Standard256B => THIN_256B[lb],
             Self::Standard4KB => THIN_4KB[lb],
@@ -88,7 +96,14 @@ impl Block {
             return None;
         }
         let (w, h, d) = family.log2_dims(bpe.trailing_zeros() as usize);
-        Some(Self { family, bpe, size: family.block_size(), width: 1 << w, height: 1 << h, depth: 1 << d })
+        Some(Self {
+            family,
+            bpe,
+            size: family.block_size(),
+            width: 1 << w,
+            height: 1 << h,
+            depth: 1 << d,
+        })
     }
 
     /// Byte offset of element (x, y, z) inside its block. `x`, `y` are surface coordinates
@@ -98,7 +113,11 @@ impl Block {
     /// unreduced position). `z` is the full slice index for those two families (bits 0-3 are
     /// XORed in), the depth coordinate for thick ones.
     pub fn offset(&self, x: u32, y: u32, z: u32) -> u32 {
-        let (x, y) = if self.family.slice_xor() { (x, y) } else { (x & (self.width - 1), y & (self.height - 1)) };
+        let (x, y) = if self.family.slice_xor() {
+            (x, y)
+        } else {
+            (x & (self.width - 1), y & (self.height - 1))
+        };
         let bpe = self.bpe;
         let mut o = match self.family {
             Family::Standard256B => standard_4kb(x, y, bpe) & 0xFF,
@@ -108,7 +127,13 @@ impl Block {
                 let zz = z & (self.depth - 1);
                 let mut o = standard_64kb_3d(x, y, zz, bpe);
                 if self.family == Family::Prt64KB3D {
-                    const S: [[u32; 4]; 5] = [[4, 5, 4, 4], [4, 4, 3, 4], [4, 4, 3, 3], [3, 4, 3, 3], [3, 3, 2, 3]];
+                    const S: [[u32; 4]; 5] = [
+                        [4, 5, 4, 4],
+                        [4, 4, 3, 4],
+                        [4, 4, 3, 3],
+                        [3, 4, 3, 3],
+                        [3, 3, 2, 3],
+                    ];
                     let s = S[bpe.trailing_zeros() as usize];
                     o ^= bit(y, s[0], 10) ^ bit(x, s[1], 10) ^ bit(x, s[2], 11) ^ bit(zz, s[3], 11);
                 }
@@ -117,7 +142,13 @@ impl Block {
             Family::Standard64KB | Family::Prt64KB => {
                 let mut o = standard_64kb(x, y, bpe);
                 if self.family == Family::Prt64KB {
-                    const S: [[u32; 4]; 5] = [[7, 7, 6, 6], [7, 6, 6, 5], [6, 6, 5, 5], [6, 5, 5, 4], [5, 5, 4, 4]];
+                    const S: [[u32; 4]; 5] = [
+                        [7, 7, 6, 6],
+                        [7, 6, 6, 5],
+                        [6, 6, 5, 5],
+                        [6, 5, 5, 4],
+                        [5, 5, 4, 4],
+                    ];
                     let s = S[bpe.trailing_zeros() as usize];
                     o ^= bit(x, s[0], 8) ^ bit(y, s[1], 9) ^ bit(x, s[2], 10) ^ bit(y, s[3], 11);
                 }
@@ -144,7 +175,13 @@ const fn bit(v: u32, src: u32, dst: u32) -> u32 {
 
 pub(crate) const fn standard_4kb(x: u32, y: u32, bpe: u32) -> u32 {
     match bpe {
-        1 => ((y << 4) & 0x1f0) ^ ((y << 5) & 0x400) ^ (x & 0x00f) ^ ((x << 5) & 0x200) ^ ((x << 6) & 0x800),
+        1 => {
+            ((y << 4) & 0x1f0)
+                ^ ((y << 5) & 0x400)
+                ^ (x & 0x00f)
+                ^ ((x << 5) & 0x200)
+                ^ ((x << 6) & 0x800)
+        }
         2 => {
             ((y << 4) & 0x070)
                 ^ ((y << 5) & 0x100)
@@ -250,15 +287,36 @@ fn standard_4kb_3d(x: u32, y: u32, z: u32, bpe: u32) -> u32 {
 }
 
 fn standard_64kb_3d(x: u32, y: u32, z: u32, bpe: u32) -> u32 {
-    const S: [[u32; 4]; 5] = [[4, 4, 4, 5], [3, 4, 4, 4], [3, 3, 4, 4], [3, 3, 3, 4], [2, 3, 3, 3]];
+    const S: [[u32; 4]; 5] = [
+        [4, 4, 4, 5],
+        [3, 4, 4, 4],
+        [3, 3, 4, 4],
+        [3, 3, 3, 4],
+        [2, 3, 3, 3],
+    ];
     let s = S[bpe.trailing_zeros() as usize];
-    standard_4kb_3d(x, y, z, bpe) ^ bit(x, s[0], 12) ^ bit(z, s[1], 13) ^ bit(y, s[2], 14) ^ bit(x, s[3], 15)
+    standard_4kb_3d(x, y, z, bpe)
+        ^ bit(x, s[0], 12)
+        ^ bit(z, s[1], 13)
+        ^ bit(y, s[2], 14)
+        ^ bit(x, s[3], 15)
 }
 
 fn standard_64kb(x: u32, y: u32, bpe: u32) -> u32 {
-    const S: [[u32; 4]; 5] = [[6, 6, 7, 7], [5, 6, 6, 7], [5, 5, 6, 6], [4, 5, 5, 6], [4, 4, 5, 5]];
+    const S: [[u32; 4]; 5] = [
+        [6, 6, 7, 7],
+        [5, 6, 6, 7],
+        [5, 5, 6, 6],
+        [4, 5, 5, 6],
+        [4, 4, 5, 5],
+    ];
     let s = S[bpe.trailing_zeros() as usize];
-    standard_4kb(x, 0, bpe) ^ bit(x, s[1], 13) ^ bit(x, s[3], 15) ^ standard_4kb(0, y, bpe) ^ bit(y, s[0], 12) ^ bit(y, s[2], 14)
+    standard_4kb(x, 0, bpe)
+        ^ bit(x, s[1], 13)
+        ^ bit(x, s[3], 15)
+        ^ standard_4kb(0, y, bpe)
+        ^ bit(y, s[0], 12)
+        ^ bit(y, s[2], 14)
 }
 
 fn render_target(x: u32, y: u32, bpe: u32) -> u32 {
@@ -377,8 +435,20 @@ pub(crate) const fn depth_y(y: u32, bpe: u32) -> u32 {
                 ^ ((y << 6) & 0x1000)
                 ^ ((y << 7) & 0x4000)
         }
-        2 => ((y << 2) & 0x0004) ^ ((y << 3) & 0x0010) ^ ((y << 4) & 0x0040) ^ ((y << 5) & 0x0f00) ^ ((y << 8) & 0x5000),
-        4 => ((y << 3) & 0x0008) ^ ((y << 4) & 0x0020) ^ ((y << 5) & 0x0f80) ^ ((y << 9) & 0x1000) ^ ((y << 8) & 0x4000),
+        2 => {
+            ((y << 2) & 0x0004)
+                ^ ((y << 3) & 0x0010)
+                ^ ((y << 4) & 0x0040)
+                ^ ((y << 5) & 0x0f00)
+                ^ ((y << 8) & 0x5000)
+        }
+        4 => {
+            ((y << 3) & 0x0008)
+                ^ ((y << 4) & 0x0020)
+                ^ ((y << 5) & 0x0f80)
+                ^ ((y << 9) & 0x1000)
+                ^ ((y << 8) & 0x4000)
+        }
         _ => ((y << 4) & 0x0010) ^ ((y << 5) & 0x0f40) ^ ((y << 10) & 0x5000),
     }
 }
@@ -418,7 +488,9 @@ mod tests {
     fn bijective_and_separable() {
         for f in Family::ALL {
             for lb in 0..5 {
-                let Some(b) = Block::new(f, 1 << lb) else { continue };
+                let Some(b) = Block::new(f, 1 << lb) else {
+                    continue;
+                };
                 let n = (b.width * b.height * b.depth) as usize;
                 assert_eq!(n as u32 * b.bpe, b.size, "{f:?} {}", b.bpe);
                 let mut seen = vec![false; n];
@@ -426,11 +498,19 @@ mod tests {
                     for y in 0..b.height {
                         for x in 0..b.width {
                             let o = b.offset(x, y, z);
-                            assert!(o < b.size && o % b.bpe == 0, "{f:?} bpe {} ({x},{y},{z}) -> {o:#x}", b.bpe);
+                            assert!(
+                                o < b.size && o % b.bpe == 0,
+                                "{f:?} bpe {} ({x},{y},{z}) -> {o:#x}",
+                                b.bpe
+                            );
                             let i = (o / b.bpe) as usize;
                             assert!(!seen[i], "{f:?} bpe {} collision at ({x},{y},{z})", b.bpe);
                             seen[i] = true;
-                            let sep = b.offset(x, 0, 0) ^ b.offset(0, y, 0) ^ b.offset(0, 0, z) ^ b.offset(0, 0, 0) ^ b.offset(0, 0, 0);
+                            let sep = b.offset(x, 0, 0)
+                                ^ b.offset(0, y, 0)
+                                ^ b.offset(0, 0, z)
+                                ^ b.offset(0, 0, 0)
+                                ^ b.offset(0, 0, 0);
                             assert_eq!(o, sep, "{f:?} not separable");
                         }
                     }

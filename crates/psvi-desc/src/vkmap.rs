@@ -135,7 +135,9 @@ pub fn vulkan_format(f: BufferFormat) -> F {
 /// KytyPS5 `ResolveHostFormat(format, order)`.
 fn resolve_host(f: BufferFormat, order: ChannelOrder) -> (F, ComponentMapping) {
     match f {
-        BufferFormat::F10_11_11_FLOAT => return (F::B10G11R11_UFLOAT_PACK32, ComponentMapping::BGRA),
+        BufferFormat::F10_11_11_FLOAT => {
+            return (F::B10G11R11_UFLOAT_PACK32, ComponentMapping::BGRA);
+        }
         BufferFormat::F2_10_10_10_UNORM => {
             return (F::A2R10G10B10_UNORM_PACK32, ComponentMapping::ABGR);
         }
@@ -167,13 +169,19 @@ pub fn texture_host_format(f: BufferFormat) -> HostFormat {
     let storage = f.texture_storage_format();
     let (vk, m) = resolve_host(storage, ChannelOrder(0));
     if vk == F::UNDEFINED {
-        return HostFormat { format: vk, host_to_storage: m, conversion: Conversion::Unsupported };
+        return HostFormat {
+            format: vk,
+            host_to_storage: m,
+            conversion: Conversion::Unsupported,
+        };
     }
     let conversion = if storage != f {
         Conversion::ShaderDecode { storage }
     } else {
         match f {
-            BufferFormat::F10_11_11_FLOAT => Conversion::ColorTransform(ColorTransform::Reverse10_11_11),
+            BufferFormat::F10_11_11_FLOAT => {
+                Conversion::ColorTransform(ColorTransform::Reverse10_11_11)
+            }
             BufferFormat::F2_10_10_10_UNORM => {
                 Conversion::ColorTransform(ColorTransform::Rotate2_10_10_10)
             }
@@ -182,7 +190,11 @@ pub fn texture_host_format(f: BufferFormat) -> HostFormat {
             _ => Conversion::None,
         }
     };
-    HostFormat { format: vk, host_to_storage: m, conversion }
+    HostFormat {
+        format: vk,
+        host_to_storage: m,
+        conversion,
+    }
 }
 
 /// Host format of a colour target (KytyPS5 `TextureGetRenderTargetFormat`), with the mapping
@@ -194,18 +206,41 @@ pub fn render_target_host_format(
     order: ChannelOrder,
     r4g4b4a4_rt: bool,
 ) -> Option<(HostFormat, BufferFormat)> {
-    let layout = if layout.0 == 19 && !r4g4b4a4_rt { ChannelLayout(17) } else { layout };
+    let layout = if layout.0 == 19 && !r4g4b4a4_rt {
+        ChannelLayout(17)
+    } else {
+        layout
+    };
     let (guest, components) = render_target_format(layout, ty, order)?;
-    let backing = if guest == BufferFormat::F11_11_10_UNORM { guest.texture_storage_format() } else { guest };
+    let backing = if guest == BufferFormat::F11_11_10_UNORM {
+        guest.texture_storage_format()
+    } else {
+        guest
+    };
     let (vk, m) = resolve_host(backing, order);
     if vk == F::UNDEFINED {
         return None;
     }
     const ORDER: [[ComponentMapping; 4]; 4] = [
         [ComponentMapping::RGBA; 4],
-        [ComponentMapping::GR, ComponentMapping::RABG, ComponentMapping::RGAB, ComponentMapping::BGRA],
-        [ComponentMapping::BGRA, ComponentMapping::GR, ComponentMapping::BGRA, ComponentMapping::ABGR],
-        [ComponentMapping::AGBA, ComponentMapping::ARBG, ComponentMapping::AGBR, ComponentMapping::ARGB],
+        [
+            ComponentMapping::GR,
+            ComponentMapping::RABG,
+            ComponentMapping::RGAB,
+            ComponentMapping::BGRA,
+        ],
+        [
+            ComponentMapping::BGRA,
+            ComponentMapping::GR,
+            ComponentMapping::BGRA,
+            ComponentMapping::ABGR,
+        ],
+        [
+            ComponentMapping::AGBA,
+            ComponentMapping::ARBG,
+            ComponentMapping::AGBR,
+            ComponentMapping::ARGB,
+        ],
     ];
     let om = ORDER[usize::from(order.0 & 3)][usize::from(components.clamp(1, 4) - 1)];
     let conversion = if backing != guest {
@@ -213,7 +248,14 @@ pub fn render_target_host_format(
     } else {
         Conversion::None
     };
-    Some((HostFormat { format: vk, host_to_storage: m.then(om), conversion }, guest))
+    Some((
+        HostFormat {
+            format: vk,
+            host_to_storage: m.then(om),
+            conversion,
+        },
+        guest,
+    ))
 }
 
 /// Depth formats (`DB_Z_INFO.FORMAT`: 1 Z16, 3 Z32F; `DB_STENCIL_INFO.FORMAT`: 1 S8).
@@ -248,8 +290,14 @@ mod tests {
         let h = texture_host_format(BufferFormat::F11_11_10_UINT);
         assert_eq!(h.format, F::R32_UINT);
         assert!(matches!(h.conversion, Conversion::ShaderDecode { .. }));
-        assert_eq!(texture_host_format(BufferFormat::BC7_SRGB).format, F::BC7_SRGB_BLOCK);
-        assert_eq!(texture_host_format(BufferFormat::BC7_SRGB).conversion, Conversion::None);
+        assert_eq!(
+            texture_host_format(BufferFormat::BC7_SRGB).format,
+            F::BC7_SRGB_BLOCK
+        );
+        assert_eq!(
+            texture_host_format(BufferFormat::BC7_SRGB).conversion,
+            Conversion::None
+        );
         assert_eq!(
             texture_host_format(BufferFormat::FMASK8_S2_F1).conversion,
             Conversion::Unsupported
@@ -259,7 +307,8 @@ mod tests {
             Conversion::Unsupported
         );
         let (rt, g) =
-            render_target_host_format(ChannelLayout(10), ChannelType(0), ChannelOrder(1), true).unwrap();
+            render_target_host_format(ChannelLayout(10), ChannelType(0), ChannelOrder(1), true)
+                .unwrap();
         assert_eq!(rt.format, F::B8G8R8A8_UNORM);
         assert_eq!(g, BufferFormat::R8G8B8A8_UNORM);
         assert!(!conversion_table().is_empty());

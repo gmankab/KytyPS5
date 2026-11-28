@@ -20,7 +20,10 @@ impl Hist {
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         println!("  {title} ({} distinct, {total} total)", v.len());
         for (k, n) in v.iter().take(top) {
-            println!("    {n:>7} {:>5.1}%  {k}", **n as f64 * 100.0 / total.max(1) as f64);
+            println!(
+                "    {n:>7} {:>5.1}%  {k}",
+                **n as f64 * 100.0 / total.max(1) as f64
+            );
         }
         if v.len() > top {
             println!("    ... {} more", v.len() - top);
@@ -58,7 +61,10 @@ fn main() {
     let op_frame: HashMap<u64, u32> = ops.iter().map(|o| (o.ordinal, o.frame)).collect();
     let frames: Vec<u32> = {
         let s: HashSet<u32> = ops.iter().map(|o| o.frame).collect();
-        let mut v: Vec<u32> = s.into_iter().filter(|f| frame.is_none_or(|x| x == *f)).collect();
+        let mut v: Vec<u32> = s
+            .into_iter()
+            .filter(|f| frame.is_none_or(|x| x == *f))
+            .collect();
         v.sort();
         v
     };
@@ -72,10 +78,22 @@ fn main() {
     }
     let mut per: BTreeMap<u32, F> = frames
         .iter()
-        .map(|&f| (f, F { images: HashMap::new(), buffers: HashMap::new(), samplers: HashMap::new(), snaps: 0 }))
+        .map(|&f| {
+            (
+                f,
+                F {
+                    images: HashMap::new(),
+                    buffers: HashMap::new(),
+                    samplers: HashMap::new(),
+                    snaps: 0,
+                },
+            )
+        })
         .collect();
     let n = oracle::for_each_snapshot(&snaps, |c| {
-        let Some(f) = op_frame.get(&c.op).and_then(|fr| per.get_mut(fr)) else { return };
+        let Some(f) = op_frame.get(&c.op).and_then(|fr| per.get_mut(fr)) else {
+            return;
+        };
         f.snaps += 1;
         for d in &c.images {
             *f.images.entry(*d).or_default() += 1;
@@ -108,11 +126,44 @@ fn main() {
             f.samplers.len(),
             f.samplers.values().sum::<u64>()
         );
-        let (mut fmt, mut tile, mut ty, mut dims, mut lv, mut layers, mut res, mut conv, mut quirks, mut combo, mut meta) =
-            Default::default();
+        let (
+            mut fmt,
+            mut tile,
+            mut ty,
+            mut dims,
+            mut lv,
+            mut layers,
+            mut res,
+            mut conv,
+            mut quirks,
+            mut combo,
+            mut meta,
+        ) = Default::default();
         let (fmt, tile, ty, dims, lv, layers, res, conv, quirks, combo, meta): (
-            &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist, &mut Hist,
-        ) = (&mut fmt, &mut tile, &mut ty, &mut dims, &mut lv, &mut layers, &mut res, &mut conv, &mut quirks, &mut combo, &mut meta);
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+            &mut Hist,
+        ) = (
+            &mut fmt,
+            &mut tile,
+            &mut ty,
+            &mut dims,
+            &mut lv,
+            &mut layers,
+            &mut res,
+            &mut conv,
+            &mut quirks,
+            &mut combo,
+            &mut meta,
+        );
         let mut images: HashSet<ImageKey> = HashSet::new();
         for d in f.images.keys() {
             let t = TextureDescriptor::decode(&d.words, d.dword_count);
@@ -124,20 +175,34 @@ fn main() {
             tile.add(t.tile_mode.name());
             ty.add(t.image_type.name());
             dims.add(format!("{}x{}", bucket(t.width), bucket(t.height)));
-            combo.add(format!("{} {} {}", t.tile_mode.name(), t.format.name(), t.image_type.name()));
+            combo.add(format!(
+                "{} {} {}",
+                t.tile_mode.name(),
+                t.format.name(),
+                t.image_type.name()
+            ));
             meta.add(match (t.r128, t.meta_compress) {
                 (true, _) => "r128",
                 (false, true) => "meta-compressed",
                 _ => "uncompressed",
             });
-            conv.add(format!("{:?}", vkmap::texture_host_format(t.format).conversion));
+            conv.add(format!(
+                "{:?}",
+                vkmap::texture_host_format(t.format).conversion
+            ));
             match t.binding(TextureUsage::default()) {
                 Ok(b) => {
                     res.add("ok");
                     lv.add(format!("{}", b.image.levels));
                     layers.add(format!("{}", b.image.layers));
                     images.insert(b.image);
-                    for (bit, name) in [(1, "view-beyond-max-mip"), (2, "levels-clamped"), (4, "non-canonical"), (8, "cube-padded"), (16, "min-lod-clamped")] {
+                    for (bit, name) in [
+                        (1, "view-beyond-max-mip"),
+                        (2, "levels-clamped"),
+                        (4, "non-canonical"),
+                        (8, "cube-padded"),
+                        (16, "min-lod-clamped"),
+                    ] {
                         if b.quirks & bit != 0 {
                             quirks.add(name);
                         }
@@ -158,7 +223,12 @@ fn main() {
         meta.print("T# metadata", 5);
         conv.print("host conversion", 10);
         quirks.print("derivation quirks", 10);
-        let (mut bf, mut bs, mut bsz, mut bo) = (Hist::default(), Hist::default(), Hist::default(), Hist::default());
+        let (mut bf, mut bs, mut bsz, mut bo) = (
+            Hist::default(),
+            Hist::default(),
+            Hist::default(),
+            Hist::default(),
+        );
         let mut nulls = 0;
         let mut total_bytes: u64 = 0;
         for d in f.buffers.keys() {
@@ -168,14 +238,21 @@ fn main() {
                 None => nulls += 1,
                 Some((_, s)) => {
                     total_bytes += s;
-                    bsz.add(if s > u64::from(u32::MAX) { ">4G".into() } else { bucket(s as u32) });
+                    bsz.add(if s > u64::from(u32::MAX) {
+                        ">4G".into()
+                    } else {
+                        bucket(s as u32)
+                    });
                 }
             }
             bf.add(b.format.name());
             bs.add(format!("stride {}", b.stride));
             bo.add(format!("oob {} swz {}", b.oob_mode, b.swizzle_enable));
         }
-        println!("  V#: {nulls} null, {} MiB covered (sum of distinct ranges, overlaps counted)", total_bytes >> 20);
+        println!(
+            "  V#: {nulls} null, {} MiB covered (sum of distinct ranges, overlaps counted)",
+            total_bytes >> 20
+        );
         bf.print("V# formats", 15);
         bs.print("V# strides", 15);
         bsz.print("V# sizes (pow2 buckets)", 20);
@@ -184,9 +261,15 @@ fn main() {
         let mut sparams = HashSet::new();
         for d in f.samplers.keys() {
             let s = SamplerDescriptor::decode(&[d.words[0], d.words[1], d.words[2], d.words[3]]);
-            sf.add(format!("mag{} min{} mip{} aniso{}", s.mag_filter, s.min_filter, s.mip_filter, s.max_aniso_ratio));
+            sf.add(format!(
+                "mag{} min{} mip{} aniso{}",
+                s.mag_filter, s.min_filter, s.mip_filter, s.max_aniso_ratio
+            ));
             sa.add(format!("clamp {:?}", s.clamp));
-            sm.add(format!("cmp{} border{} unnorm{} filtermode{}", s.depth_compare_func, s.border_color_type, s.force_unnormalized, s.filter_mode));
+            sm.add(format!(
+                "cmp{} border{} unnorm{} filtermode{}",
+                s.depth_compare_func, s.border_color_type, s.force_unnormalized, s.filter_mode
+            ));
             sparams.insert(s.params(SamplerUsage::default(), 16.0).key());
         }
         println!("  S#: {} distinct Vulkan sampler states", sparams.len());
@@ -199,12 +282,21 @@ fn main() {
         for o in &fops {
             for c in &o.colors {
                 if rts.insert((c.addr, c.guest_format, c.width, c.height)) {
-                    rt.add(format!("{} {}x{} s{}", BufferFormat(c.guest_format as u16).name(), c.width, c.height, c.samples));
+                    rt.add(format!(
+                        "{} {}x{} s{}",
+                        BufferFormat(c.guest_format as u16).name(),
+                        c.width,
+                        c.height,
+                        c.samples
+                    ));
                 }
             }
             if let Some(d) = o.depth {
                 if dss.insert((d.z_addr, d.width, d.height)) {
-                    ds.add(format!("vk{} {}x{} s{}", d.vk_format, d.width, d.height, d.samples));
+                    ds.add(format!(
+                        "vk{} {}x{} s{}",
+                        d.vk_format, d.width, d.height, d.samples
+                    ));
                 }
             }
         }

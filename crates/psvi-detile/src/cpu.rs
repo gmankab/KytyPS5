@@ -14,7 +14,9 @@ pub struct CpuDetiler {
 
 impl Default for CpuDetiler {
     fn default() -> Self {
-        Self { threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) }
+        Self {
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+        }
     }
 }
 
@@ -33,7 +35,9 @@ fn tables(layout: &SurfaceLayout, level: u32) -> Option<Tables> {
     let (w, h, _) = layout.desc.mip_elements(level);
     let x = (0..w).map(|i| b.offset(i + m.tail_x, 0, 0)).collect();
     let y = (0..h).map(|j| b.offset(0, j + m.tail_y, 0)).collect();
-    let xcol = (0..w).map(|i| u64::from(i / b.width) * u64::from(b.size)).collect();
+    let xcol = (0..w)
+        .map(|i| u64::from(i / b.width) * u64::from(b.size))
+        .collect();
     Some(Tables { x, y, xcol })
 }
 
@@ -46,16 +50,26 @@ struct Job<'a> {
     dst: &'a mut [u8],
 }
 
-fn check_sizes(layout: &SurfaceLayout, tiled_len: usize, linear_len: usize) -> Result<LinearLayout, Error> {
+fn check_sizes(
+    layout: &SurfaceLayout,
+    tiled_len: usize,
+    linear_len: usize,
+) -> Result<LinearLayout, Error> {
     if !layout.addressable() {
         return Err(Error::Unsupported("MSAA surfaces are not detiled".into()));
     }
     let lin = layout.linear();
     if (tiled_len as u64) < layout.total_size {
-        return Err(Error::ShortBuffer { need: layout.total_size, have: tiled_len as u64 });
+        return Err(Error::ShortBuffer {
+            need: layout.total_size,
+            have: tiled_len as u64,
+        });
     }
     if (linear_len as u64) < lin.size {
-        return Err(Error::ShortBuffer { need: lin.size, have: linear_len as u64 });
+        return Err(Error::ShortBuffer {
+            need: lin.size,
+            have: linear_len as u64,
+        });
     }
     Ok(lin)
 }
@@ -96,7 +110,8 @@ fn run_rows(layout: &SurfaceLayout, t: Option<&Tables>, src: &[u8], job: Job<'_>
 impl Detiler for CpuDetiler {
     fn detile(&self, layout: &SurfaceLayout, tiled: &[u8], linear: &mut [u8]) -> Result<(), Error> {
         let lin = check_sizes(layout, tiled.len(), linear.len())?;
-        let tabs: Vec<Option<Tables>> = (0..layout.desc.levels).map(|l| tables(layout, l)).collect();
+        let tabs: Vec<Option<Tables>> =
+            (0..layout.desc.levels).map(|l| tables(layout, l)).collect();
         // Split the output into row bands of about 64 KiB, in layout order.
         let mut jobs = Vec::new();
         let mut rest: &mut [u8] = &mut linear[..lin.size as usize];
@@ -109,7 +124,13 @@ impl Detiler for CpuDetiler {
                     let n = (u64::from(y1 - y) * lv.row_bytes) as usize;
                     let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
                     rest = tail;
-                    jobs.push(Job { level: l as u32, slice: s, y0: y, y1, dst: head });
+                    jobs.push(Job {
+                        level: l as u32,
+                        slice: s,
+                        y0: y,
+                        y1,
+                        dst: head,
+                    });
                     y = y1;
                 }
             }
@@ -150,7 +171,9 @@ impl Detiler for CpuDetiler {
                 for y in 0..lv.height {
                     for x in 0..lv.width {
                         let a = layout.element_offset(l as u32, x, y, s)? as usize;
-                        let o = (lv.offset + u64::from(s) * lv.slice_bytes + u64::from(y) * lv.row_bytes) as usize
+                        let o = (lv.offset
+                            + u64::from(s) * lv.slice_bytes
+                            + u64::from(y) * lv.row_bytes) as usize
                             + x as usize * bpe;
                         tiled[a..a + bpe].copy_from_slice(&linear[o..o + bpe]);
                     }

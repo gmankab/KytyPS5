@@ -82,8 +82,27 @@ pub struct SurfaceDesc {
 }
 
 impl SurfaceDesc {
-    pub fn new_2d(element_bytes: u32, texel_dim: u32, mode: Mode, width: u32, height: u32, levels: u32, layers: u32) -> Self {
-        Self { element_bytes, texel_dim, mode, volume: false, width, height, depth: 1, levels, layers, samples: 1 }
+    pub fn new_2d(
+        element_bytes: u32,
+        texel_dim: u32,
+        mode: Mode,
+        width: u32,
+        height: u32,
+        levels: u32,
+        layers: u32,
+    ) -> Self {
+        Self {
+            element_bytes,
+            texel_dim,
+            mode,
+            volume: false,
+            width,
+            height,
+            depth: 1,
+            levels,
+            layers,
+            samples: 1,
+        }
     }
 
     /// Slices of the surface (layers, or depth for 3D).
@@ -97,7 +116,11 @@ impl SurfaceDesc {
         (
             (self.width >> s).max(1),
             (self.height >> s).max(1),
-            if self.volume { (self.depth >> s).max(1) } else { self.layers },
+            if self.volume {
+                (self.depth >> s).max(1)
+            } else {
+                self.layers
+            },
         )
     }
 
@@ -143,25 +166,190 @@ struct Tail {
 }
 
 const TAIL_THIN_4KB: [[(u32, u32); 8]; 5] = [
-    [(32, 0), (16, 32), (0, 48), (0, 32), (16, 16), (16, 0), (0, 16), (0, 0)],
-    [(32, 0), (16, 16), (0, 24), (0, 16), (16, 8), (16, 0), (0, 8), (0, 0)],
-    [(16, 0), (8, 16), (0, 24), (0, 16), (8, 8), (8, 0), (0, 8), (0, 0)],
-    [(16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4), (0, 0)],
-    [(8, 0), (4, 8), (0, 12), (0, 8), (4, 4), (4, 0), (0, 4), (0, 0)],
+    [
+        (32, 0),
+        (16, 32),
+        (0, 48),
+        (0, 32),
+        (16, 16),
+        (16, 0),
+        (0, 16),
+        (0, 0),
+    ],
+    [
+        (32, 0),
+        (16, 16),
+        (0, 24),
+        (0, 16),
+        (16, 8),
+        (16, 0),
+        (0, 8),
+        (0, 0),
+    ],
+    [
+        (16, 0),
+        (8, 16),
+        (0, 24),
+        (0, 16),
+        (8, 8),
+        (8, 0),
+        (0, 8),
+        (0, 0),
+    ],
+    [
+        (16, 0),
+        (8, 8),
+        (0, 12),
+        (0, 8),
+        (8, 4),
+        (8, 0),
+        (0, 4),
+        (0, 0),
+    ],
+    [
+        (8, 0),
+        (4, 8),
+        (0, 12),
+        (0, 8),
+        (4, 4),
+        (4, 0),
+        (0, 4),
+        (0, 0),
+    ],
 ];
 const TAIL_THIN_64KB: [[(u32, u32); 12]; 5] = [
-    [(128, 0), (0, 128), (64, 0), (0, 64), (32, 0), (16, 32), (0, 48), (0, 32), (16, 16), (16, 0), (0, 16), (0, 0)],
-    [(128, 0), (0, 64), (64, 0), (0, 32), (32, 0), (16, 16), (0, 24), (0, 16), (16, 8), (16, 0), (0, 8), (0, 0)],
-    [(64, 0), (0, 64), (32, 0), (0, 32), (16, 0), (8, 16), (0, 24), (0, 16), (8, 8), (8, 0), (0, 8), (0, 0)],
-    [(64, 0), (0, 32), (32, 0), (0, 16), (16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4), (0, 0)],
-    [(32, 0), (0, 32), (16, 0), (0, 16), (8, 0), (4, 8), (0, 12), (0, 8), (4, 4), (4, 0), (0, 4), (0, 0)],
+    [
+        (128, 0),
+        (0, 128),
+        (64, 0),
+        (0, 64),
+        (32, 0),
+        (16, 32),
+        (0, 48),
+        (0, 32),
+        (16, 16),
+        (16, 0),
+        (0, 16),
+        (0, 0),
+    ],
+    [
+        (128, 0),
+        (0, 64),
+        (64, 0),
+        (0, 32),
+        (32, 0),
+        (16, 16),
+        (0, 24),
+        (0, 16),
+        (16, 8),
+        (16, 0),
+        (0, 8),
+        (0, 0),
+    ],
+    [
+        (64, 0),
+        (0, 64),
+        (32, 0),
+        (0, 32),
+        (16, 0),
+        (8, 16),
+        (0, 24),
+        (0, 16),
+        (8, 8),
+        (8, 0),
+        (0, 8),
+        (0, 0),
+    ],
+    [
+        (64, 0),
+        (0, 32),
+        (32, 0),
+        (0, 16),
+        (16, 0),
+        (8, 8),
+        (0, 12),
+        (0, 8),
+        (8, 4),
+        (8, 0),
+        (0, 4),
+        (0, 0),
+    ],
+    [
+        (32, 0),
+        (0, 32),
+        (16, 0),
+        (0, 16),
+        (8, 0),
+        (4, 8),
+        (0, 12),
+        (0, 8),
+        (4, 4),
+        (4, 0),
+        (0, 4),
+        (0, 0),
+    ],
 ];
 const TAIL_THICK_64KB: [[(u32, u32); 10]; 5] = [
-    [(32, 0), (0, 16), (16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4), (0, 0)],
-    [(16, 0), (0, 16), (8, 0), (4, 8), (0, 12), (0, 8), (4, 4), (4, 0), (0, 4), (0, 0)],
-    [(16, 0), (0, 16), (8, 0), (4, 8), (0, 12), (0, 8), (4, 4), (4, 0), (0, 4), (0, 0)],
-    [(16, 0), (0, 8), (8, 0), (4, 4), (0, 6), (0, 4), (4, 2), (4, 0), (0, 2), (0, 0)],
-    [(8, 0), (0, 8), (4, 0), (2, 4), (0, 6), (0, 4), (2, 2), (2, 0), (0, 2), (0, 0)],
+    [
+        (32, 0),
+        (0, 16),
+        (16, 0),
+        (8, 8),
+        (0, 12),
+        (0, 8),
+        (8, 4),
+        (8, 0),
+        (0, 4),
+        (0, 0),
+    ],
+    [
+        (16, 0),
+        (0, 16),
+        (8, 0),
+        (4, 8),
+        (0, 12),
+        (0, 8),
+        (4, 4),
+        (4, 0),
+        (0, 4),
+        (0, 0),
+    ],
+    [
+        (16, 0),
+        (0, 16),
+        (8, 0),
+        (4, 8),
+        (0, 12),
+        (0, 8),
+        (4, 4),
+        (4, 0),
+        (0, 4),
+        (0, 0),
+    ],
+    [
+        (16, 0),
+        (0, 8),
+        (8, 0),
+        (4, 4),
+        (0, 6),
+        (0, 4),
+        (4, 2),
+        (4, 0),
+        (0, 2),
+        (0, 0),
+    ],
+    [
+        (8, 0),
+        (0, 8),
+        (4, 0),
+        (2, 4),
+        (0, 6),
+        (0, 4),
+        (2, 2),
+        (2, 0),
+        (0, 2),
+        (0, 0),
+    ],
 ];
 const TAIL_THICK_4KB: [[(u32, u32); 5]; 5] = [
     [(0, 8), (8, 4), (8, 0), (0, 4), (0, 0)],
@@ -174,22 +362,38 @@ const TAIL_THICK_4KB: [[(u32, u32); 5]; 5] = [
 fn tail_layout(b: &Block) -> Option<Tail> {
     let i = b.bpe.trailing_zeros() as usize;
     Some(match b.family {
-        Family::Standard4KB => Tail { locations: &TAIL_THIN_4KB[i], width_limit: b.width >> 1, height_limit: b.height },
-        Family::Standard4KB3D => Tail { locations: &TAIL_THICK_4KB[i], width_limit: b.width, height_limit: b.height >> 1 },
-        Family::Standard64KB3D | Family::Prt64KB3D => {
-            Tail { locations: &TAIL_THICK_64KB[i], width_limit: b.width >> 1, height_limit: b.height }
-        }
+        Family::Standard4KB => Tail {
+            locations: &TAIL_THIN_4KB[i],
+            width_limit: b.width >> 1,
+            height_limit: b.height,
+        },
+        Family::Standard4KB3D => Tail {
+            locations: &TAIL_THICK_4KB[i],
+            width_limit: b.width,
+            height_limit: b.height >> 1,
+        },
+        Family::Standard64KB3D | Family::Prt64KB3D => Tail {
+            locations: &TAIL_THICK_64KB[i],
+            width_limit: b.width >> 1,
+            height_limit: b.height,
+        },
         Family::Depth64KB => {
-            let mut t = Tail { locations: &TAIL_THIN_64KB[i], width_limit: b.width >> 1, height_limit: b.height };
+            let mut t = Tail {
+                locations: &TAIL_THIN_64KB[i],
+                width_limit: b.width >> 1,
+                height_limit: b.height,
+            };
             if b.bpe < 4 {
                 t.width_limit = 64;
                 t.height_limit = 128;
             }
             t
         }
-        Family::Standard64KB | Family::Prt64KB | Family::RenderTarget64KB => {
-            Tail { locations: &TAIL_THIN_64KB[i], width_limit: b.width >> 1, height_limit: b.height }
-        }
+        Family::Standard64KB | Family::Prt64KB | Family::RenderTarget64KB => Tail {
+            locations: &TAIL_THIN_64KB[i],
+            width_limit: b.width >> 1,
+            height_limit: b.height,
+        },
         Family::Standard256B => return None,
     })
 }
@@ -201,7 +405,10 @@ fn shift_ceil(v: u32, s: u32) -> u32 {
 fn first_tail_level(t: &Tail, w: u32, h: u32, levels: u32) -> u32 {
     if levels > 1 {
         for l in 0..levels {
-            if shift_ceil(w, l) <= t.width_limit && shift_ceil(h, l) <= t.height_limit && levels - l <= t.locations.len() as u32 {
+            if shift_ceil(w, l) <= t.width_limit
+                && shift_ceil(h, l) <= t.height_limit
+                && levels - l <= t.locations.len() as u32
+            {
                 return l;
             }
         }
@@ -217,7 +424,14 @@ fn align(v: u64, a: u64) -> u64 {
 /// panics, all arithmetic is checked.
 pub fn surface_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
     let bad = |s: &str| Err(Error::Unsupported(s.to_string()));
-    if d.width == 0 || d.height == 0 || d.depth == 0 || d.levels == 0 || d.levels > 16 || d.layers == 0 || d.samples == 0 {
+    if d.width == 0
+        || d.height == 0
+        || d.depth == 0
+        || d.levels == 0
+        || d.levels > 16
+        || d.layers == 0
+        || d.samples == 0
+    {
         return bad("zero or out-of-range extent");
     }
     if d.width > 16384 || d.height > 16384 || d.depth > 8192 || d.layers > 8192 {
@@ -229,7 +443,10 @@ pub fn surface_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
     if !d.volume && d.depth != 1 {
         return bad("2D surface with depth");
     }
-    if !d.element_bytes.is_power_of_two() || d.element_bytes > 16 || !(d.texel_dim == 1 || d.texel_dim == 4) {
+    if !d.element_bytes.is_power_of_two()
+        || d.element_bytes > 16
+        || !(d.texel_dim == 1 || d.texel_dim == 4)
+    {
         return bad("element size");
     }
     if !d.samples.is_power_of_two() || d.samples > 8 {
@@ -239,17 +456,29 @@ pub fn surface_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
         return msaa_layout(d);
     }
     let Some(family) = d.mode.family(d.volume) else {
-        return if d.mode == Mode::Linear { linear_layout(d) } else { bad("mode has no 3D form") };
+        return if d.mode == Mode::Linear {
+            linear_layout(d)
+        } else {
+            bad("mode has no 3D form")
+        };
     };
     if family == Family::Depth64KB && d.texel_dim != 1 {
         return bad("depth tiling of a block-compressed format");
     }
-    let Some(block) = Block::new(family, d.element_bytes) else { return bad("element size for block family") };
+    let Some(block) = Block::new(family, d.element_bytes) else {
+        return bad("element size for block family");
+    };
     let w0 = d.width.div_ceil(d.texel_dim);
     let h0 = d.height.div_ceil(d.texel_dim);
-    let block_slices = if d.volume { d.depth.div_ceil(block.depth) } else { d.layers };
+    let block_slices = if d.volume {
+        d.depth.div_ceil(block.depth)
+    } else {
+        d.layers
+    };
     let tail = tail_layout(&block);
-    let ftl = tail.as_ref().map_or(d.levels, |t| first_tail_level(t, w0, h0, d.levels));
+    let ftl = tail
+        .as_ref()
+        .map_or(d.levels, |t| first_tail_level(t, w0, h0, d.levels));
     let mut mips = vec![MipLayout::default(); d.levels as usize];
     let bs = u64::from(block.size);
     let mut offset: u64 = if ftl < d.levels { bs } else { 0 };
@@ -257,17 +486,40 @@ pub fn surface_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
         if l >= ftl {
             let t = tail.as_ref().expect("tail exists when ftl < levels");
             let (x, y) = t.locations[(l - ftl) as usize];
-            mips[l as usize] = MipLayout { offset: 0, size: bs, pitch: block.width, height: block.height, tail_x: x, tail_y: y };
+            mips[l as usize] = MipLayout {
+                offset: 0,
+                size: bs,
+                pitch: block.width,
+                height: block.height,
+                tail_x: x,
+                tail_y: y,
+            };
             continue;
         }
         let pitch = align(u64::from(shift_ceil(w0, l)), u64::from(block.width));
         let height = align(u64::from(shift_ceil(h0, l)), u64::from(block.height));
         let size = u64::from(block.depth) * pitch * height * u64::from(block.bpe);
-        mips[l as usize] = MipLayout { offset, size, pitch: pitch as u32, height: height as u32, tail_x: 0, tail_y: 0 };
+        mips[l as usize] = MipLayout {
+            offset,
+            size,
+            pitch: pitch as u32,
+            height: height as u32,
+            tail_x: 0,
+            tail_y: 0,
+        };
         offset += size;
     }
-    let total = offset.checked_mul(u64::from(block_slices)).ok_or(Error::Overflow)?;
-    Ok(SurfaceLayout { desc: *d, block: Some(block), mips, first_tail_level: ftl, slice_stride: offset, total_size: total })
+    let total = offset
+        .checked_mul(u64::from(block_slices))
+        .ok_or(Error::Overflow)?;
+    Ok(SurfaceLayout {
+        desc: *d,
+        block: Some(block),
+        mips,
+        first_tail_level: ftl,
+        slice_stride: offset,
+        total_size: total,
+    })
 }
 
 fn linear_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
@@ -282,18 +534,40 @@ fn linear_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
         let pitch = align(u64::from(shift_ceil(w0, l)), line);
         let rows = u64::from(shift_ceil(h0, l));
         let size = pitch * rows * bpe;
-        mips[l as usize] = MipLayout { offset, size, pitch: pitch as u32, height: rows as u32, tail_x: 0, tail_y: 0 };
+        mips[l as usize] = MipLayout {
+            offset,
+            size,
+            pitch: pitch as u32,
+            height: rows as u32,
+            tail_x: 0,
+            tail_y: 0,
+        };
         offset += size;
     }
     let slice = align(offset, 256);
-    let total = slice.checked_mul(u64::from(d.slices())).ok_or(Error::Overflow)?;
-    Ok(SurfaceLayout { desc: *d, block: None, mips, first_tail_level: d.levels, slice_stride: slice, total_size: total })
+    let total = slice
+        .checked_mul(u64::from(d.slices()))
+        .ok_or(Error::Overflow)?;
+    Ok(SurfaceLayout {
+        desc: *d,
+        block: None,
+        mips,
+        first_tail_level: d.levels,
+        slice_stride: slice,
+        total_size: total,
+    })
 }
 
 fn msaa_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
     // KytyPS5 `TileGetRenderTargetSize` with `LOG2_BLOCK_MSAA`: size only, no detiling.
-    if d.volume || d.levels != 1 || !matches!(d.mode, Mode::Depth | Mode::RenderTarget) || d.texel_dim != 1 {
-        return Err(Error::Unsupported("MSAA layout outside single-level RT/depth".into()));
+    if d.volume
+        || d.levels != 1
+        || !matches!(d.mode, Mode::Depth | Mode::RenderTarget)
+        || d.texel_dim != 1
+    {
+        return Err(Error::Unsupported(
+            "MSAA layout outside single-level RT/depth".into(),
+        ));
     }
     const MSAA: [[(u32, u32); 5]; 4] = [
         [(8, 8), (8, 7), (7, 7), (7, 6), (6, 6)],
@@ -306,11 +580,20 @@ fn msaa_layout(d: &SurfaceDesc) -> Result<SurfaceLayout, Error> {
     let pitch = align(u64::from(d.width), 1 << lw);
     let h = align(u64::from(d.height), 1 << lh);
     let slice = pitch * h * u64::from(d.element_bytes) * u64::from(d.samples);
-    let total = slice.checked_mul(u64::from(d.layers)).ok_or(Error::Overflow)?;
+    let total = slice
+        .checked_mul(u64::from(d.layers))
+        .ok_or(Error::Overflow)?;
     Ok(SurfaceLayout {
         desc: *d,
         block: None,
-        mips: vec![MipLayout { offset: 0, size: slice, pitch: pitch as u32, height: h as u32, tail_x: 0, tail_y: 0 }],
+        mips: vec![MipLayout {
+            offset: 0,
+            size: slice,
+            pitch: pitch as u32,
+            height: h as u32,
+            tail_x: 0,
+            tail_y: 0,
+        }],
         first_tail_level: 1,
         slice_stride: slice,
         total_size: total,
@@ -332,13 +615,18 @@ impl SurfaceLayout {
         let m = &self.mips[level as usize];
         let bpe = u64::from(self.desc.element_bytes);
         let Some(b) = &self.block else {
-            return Ok(u64::from(slice) * self.slice_stride + m.offset + (u64::from(y) * u64::from(m.pitch) + u64::from(x)) * bpe);
+            return Ok(u64::from(slice) * self.slice_stride
+                + m.offset
+                + (u64::from(y) * u64::from(m.pitch) + u64::from(x)) * bpe);
         };
         let bz = slice / b.depth;
         let cols = u64::from(m.pitch.div_ceil(b.width));
         let index = u64::from(y / b.height) * cols + u64::from(x / b.width);
         let inner = b.offset(x + m.tail_x, y + m.tail_y, slice);
-        Ok(u64::from(bz) * self.slice_stride + m.offset + index * u64::from(b.size) + u64::from(inner))
+        Ok(u64::from(bz) * self.slice_stride
+            + m.offset
+            + index * u64::from(b.size)
+            + u64::from(inner))
     }
 
     /// The packed linear layout the detilers write: levels in order, each holding its slices,
@@ -350,7 +638,14 @@ impl SurfaceLayout {
             let (w, h, s) = self.desc.mip_elements(l);
             let row = u64::from(w) * u64::from(self.desc.element_bytes);
             let slice = row * u64::from(h);
-            levels.push(LinearLevel { offset: off, row_bytes: row, slice_bytes: slice, width: w, height: h, slices: s });
+            levels.push(LinearLevel {
+                offset: off,
+                row_bytes: row,
+                slice_bytes: slice,
+                width: w,
+                height: h,
+                slices: s,
+            });
             off += slice * u64::from(s);
         }
         LinearLayout { levels, size: off }
@@ -385,9 +680,22 @@ mod tests {
     #[test]
     fn reference_bc3_tail_vectors() {
         for &(width, levels) in &[(32u32, 1u32), (32, 4), (64, 1), (64, 4)] {
-            let l = surface_layout(&SurfaceDesc::new_2d(16, 4, Mode::Standard4KB, width, 64, levels, 1)).unwrap();
+            let l = surface_layout(&SurfaceDesc::new_2d(
+                16,
+                4,
+                Mode::Standard4KB,
+                width,
+                64,
+                levels,
+                1,
+            ))
+            .unwrap();
             let want_ftl = if width == 32 && levels > 1 { 0 } else { 1 };
-            let want_total = if width == 64 && levels > 1 { 0x2000 } else { 0x1000 };
+            let want_total = if width == 64 && levels > 1 {
+                0x2000
+            } else {
+                0x1000
+            };
             // With one level there is no tail: first_tail_level == levels == 1.
             assert_eq!(l.first_tail_level, want_ftl, "w {width} levels {levels}");
             assert_eq!(l.total_size, want_total, "w {width} levels {levels}");
@@ -404,7 +712,12 @@ mod tests {
         assert_eq!(l.mips[0].pitch, 4097u32.div_ceil(64) * 64);
         assert_eq!(l.total_size % 256, 0);
         // Volume of 1x1x2 32-bit: two 256-byte slices.
-        let v = surface_layout(&SurfaceDesc { volume: true, depth: 2, ..SurfaceDesc::new_2d(4, 1, Mode::Linear, 1, 1, 1, 1) }).unwrap();
+        let v = surface_layout(&SurfaceDesc {
+            volume: true,
+            depth: 2,
+            ..SurfaceDesc::new_2d(4, 1, Mode::Linear, 1, 1, 1, 1)
+        })
+        .unwrap();
         assert_eq!(v.total_size, 512);
         assert_eq!(v.slice_stride, 256);
     }
@@ -414,6 +727,13 @@ mod tests {
         assert!(surface_layout(&SurfaceDesc::new_2d(3, 1, Mode::Linear, 4, 4, 1, 1)).is_err());
         assert!(surface_layout(&SurfaceDesc::new_2d(4, 1, Mode::Linear, 0, 4, 1, 1)).is_err());
         assert!(surface_layout(&SurfaceDesc::new_2d(16, 1, Mode::Depth, 4, 4, 1, 1)).is_err());
-        assert!(surface_layout(&SurfaceDesc { volume: true, depth: 4, ..SurfaceDesc::new_2d(4, 1, Mode::Standard256B, 4, 4, 1, 1) }).is_err());
+        assert!(
+            surface_layout(&SurfaceDesc {
+                volume: true,
+                depth: 4,
+                ..SurfaceDesc::new_2d(4, 1, Mode::Standard256B, 4, 4, 1, 1)
+            })
+            .is_err()
+        );
     }
 }

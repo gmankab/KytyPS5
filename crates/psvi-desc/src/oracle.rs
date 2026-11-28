@@ -8,7 +8,8 @@ use std::path::Path;
 pub const OP_RECORD: usize = 0x400;
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
-    b.get(at..at + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    b.get(at..at + 4)
+        .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from(u32_at(b, at)) | (u64::from(u32_at(b, at + 4)) << 32)
@@ -52,7 +53,9 @@ pub struct OracleOp {
 /// Parses `ops.bin`.
 pub fn parse_ops(b: &[u8]) -> Result<Vec<OracleOp>, Error> {
     if b.len() % OP_RECORD != 0 {
-        return Err(Error::Malformed("ops.bin size is not a multiple of 1024".into()));
+        return Err(Error::Malformed(
+            "ops.bin size is not a multiple of 1024".into(),
+        ));
     }
     Ok(b.chunks_exact(OP_RECORD)
         .map(|r| {
@@ -119,8 +122,13 @@ fn decode_core(p: &[u8], out: &mut SnapCore) -> Result<(), Error> {
     }
     let n = |i: usize| u32_at(p, i * 4) as usize;
     let (nb, ni, ns) = (n(0), n(1), n(2));
-    let total = nb.checked_add(ni).and_then(|v| v.checked_add(ns)).ok_or_else(bad)?;
-    let need = 16usize.checked_add(total.checked_mul(36).ok_or_else(bad)?).ok_or_else(bad)?;
+    let total = nb
+        .checked_add(ni)
+        .and_then(|v| v.checked_add(ns))
+        .ok_or_else(bad)?;
+    let need = 16usize
+        .checked_add(total.checked_mul(36).ok_or_else(bad)?)
+        .ok_or_else(bad)?;
     if need > p.len() {
         return Err(bad());
     }
@@ -132,7 +140,10 @@ fn decode_core(p: &[u8], out: &mut SnapCore) -> Result<(), Error> {
                 for (j, w) in words.iter_mut().enumerate() {
                     *w = u32_at(p, at + 4 + 4 * j);
                 }
-                let d = RawDesc { dword_count: u32_at(p, at), words };
+                let d = RawDesc {
+                    dword_count: u32_at(p, at),
+                    words,
+                };
                 at += 36;
                 d
             })
@@ -155,7 +166,10 @@ pub fn for_each_snapshot(b: &[u8], mut f: impl FnMut(&SnapCore)) -> Result<usize
         }
         let len = u32_at(b, at + 4) as usize;
         let start = at + 8;
-        let end = start.checked_add(len).filter(|&e| e <= b.len()).ok_or_else(|| bad("truncated"))?;
+        let end = start
+            .checked_add(len)
+            .filter(|&e| e <= b.len())
+            .ok_or_else(|| bad("truncated"))?;
         if len < 32 {
             return Err(bad("short record"));
         }
@@ -170,7 +184,10 @@ pub fn for_each_snapshot(b: &[u8], mut f: impl FnMut(&SnapCore)) -> Result<usize
             let tag = u32_at(b, p);
             let len = u32_at(b, p + 4) as usize;
             let q = p + 8;
-            let qe = q.checked_add(len).filter(|&e| e <= end).ok_or_else(|| bad("section overrun"))?;
+            let qe = q
+                .checked_add(len)
+                .filter(|&e| e <= end)
+                .ok_or_else(|| bad("section overrun"))?;
             if tag == 1 {
                 decode_core(&b[q..qe], &mut core)?;
             }

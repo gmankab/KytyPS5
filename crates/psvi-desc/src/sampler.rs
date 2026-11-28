@@ -41,7 +41,11 @@ impl SamplerDescriptor {
     pub fn decode(w: &[u32; 4]) -> Self {
         Self {
             words: *w,
-            clamp: [(w[0] & 7) as u8, ((w[0] >> 3) & 7) as u8, ((w[0] >> 6) & 7) as u8],
+            clamp: [
+                (w[0] & 7) as u8,
+                ((w[0] >> 3) & 7) as u8,
+                ((w[0] >> 6) & 7) as u8,
+            ],
             max_aniso_ratio: ((w[0] >> 9) & 7) as u8,
             depth_compare_func: ((w[0] >> 12) & 7) as u8,
             force_unnormalized: (w[0] >> 15) & 1 == 1,
@@ -85,7 +89,11 @@ impl SamplerDescriptor {
                 mip = 1;
             }
         }
-        let compare = if usage.depth_compare { self.depth_compare_func } else { 0 };
+        let compare = if usage.depth_compare {
+            self.depth_compare_func
+        } else {
+            0
+        };
         let aniso = is_aniso(mag) || is_aniso(min);
         let ratio = match self.max_aniso_ratio {
             0 => 1.0,
@@ -95,7 +103,10 @@ impl SamplerDescriptor {
             _ => 16.0,
         };
         let (mut min_lod, mut max_lod) = if mip != 0 {
-            (f32::from(self.min_lod) / 256.0, f32::from(self.max_lod) / 256.0)
+            (
+                f32::from(self.min_lod) / 256.0,
+                f32::from(self.max_lod) / 256.0,
+            )
         } else {
             (0.0, 0.0)
         };
@@ -120,7 +131,11 @@ impl SamplerDescriptor {
             mag_linear: mag & 1 == 1,
             min_linear: min & 1 == 1,
             mip_linear: mip == 2,
-            address: [addr(self.clamp[0]), addr(self.clamp[1]), addr(self.clamp[2])],
+            address: [
+                addr(self.clamp[0]),
+                addr(self.clamp[1]),
+                addr(self.clamp[2]),
+            ],
             mip_lod_bias: bias.clamp(-max_lod_bias, max_lod_bias),
             anisotropy: if aniso { Some(ratio) } else { None },
             compare_op: if compare != 0 { Some(compare) } else { None },
@@ -202,7 +217,13 @@ impl SamplerParams {
     /// when `reduction` is set and the device supports it).
     pub fn to_vk(&self) -> ash::vk::SamplerCreateInfo<'static> {
         use ash::vk;
-        let f = |l: bool| if l { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let f = |l: bool| {
+            if l {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            }
+        };
         let a = |m: AddressMode| match m {
             AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
             AddressMode::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
@@ -233,7 +254,9 @@ impl SamplerParams {
             .anisotropy_enable(self.anisotropy.is_some())
             .max_anisotropy(self.anisotropy.unwrap_or(1.0))
             .compare_enable(self.compare_op.is_some())
-            .compare_op(vk::CompareOp::from_raw(i32::from(self.compare_op.unwrap_or(0))))
+            .compare_op(vk::CompareOp::from_raw(i32::from(
+                self.compare_op.unwrap_or(0),
+            )))
             .min_lod(self.min_lod)
             .max_lod(self.max_lod)
             .border_color(border)
@@ -283,7 +306,13 @@ mod tests {
         assert_eq!(p.address[1], AddressMode::MirroredRepeat);
         assert_eq!(p.max_lod, 13.0);
         assert_eq!(p.mip_lod_bias, -1.0);
-        let pp = s.params(SamplerUsage { force_point: true, ..Default::default() }, 16.0);
+        let pp = s.params(
+            SamplerUsage {
+                force_point: true,
+                ..Default::default()
+            },
+            16.0,
+        );
         assert!(!pp.mag_linear && !pp.mip_linear && pp.anisotropy.is_none());
     }
 }

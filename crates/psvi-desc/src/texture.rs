@@ -10,7 +10,9 @@ use crate::vkmap::{Conversion, texture_host_format};
 use serde::{Deserialize, Serialize};
 
 /// Swizzle (tiling) mode, 5 bits (`SW_MODE`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize,
+)]
 pub struct TileMode(pub u8);
 
 impl TileMode {
@@ -202,9 +204,13 @@ pub enum ImageDim {
 pub enum Metadata {
     None,
     /// Colour compression (DCC) at an address.
-    Dcc { addr: u64 },
+    Dcc {
+        addr: u64,
+    },
     /// Depth HTILE at an address.
-    Htile { addr: u64 },
+    Htile {
+        addr: u64,
+    },
 }
 
 /// Identity of a physical guest surface: everything that changes its memory layout or host
@@ -297,7 +303,10 @@ impl TextureDescriptor {
             quirks |= quirk::NON_CANONICAL;
         }
         if !self.tile_mode.is_known() {
-            return Err(Error::Unsupported(format!("tile mode {}", self.tile_mode.name())));
+            return Err(Error::Unsupported(format!(
+                "tile mode {}",
+                self.tile_mode.name()
+            )));
         }
         let it = self.image_type;
         if !(8..=15).contains(&it.0) {
@@ -311,18 +320,28 @@ impl TextureDescriptor {
             return Err(Error::Unsupported(format!("format {}", self.format.name())));
         }
         let msaa = it.is_msaa();
-        let max_mip = if self.r128 { self.last_level } else { self.max_mip };
+        let max_mip = if self.r128 {
+            self.last_level
+        } else {
+            self.max_mip
+        };
         let physical_levels = if msaa { 1 } else { u32::from(max_mip) + 1 };
         let base = u32::from(self.base_level);
         let last = u32::from(self.last_level);
         if !msaa && base > last {
-            return Err(Error::Unsupported(format!("base level {base} > last level {last}")));
+            return Err(Error::Unsupported(format!(
+                "base level {base} > last level {last}"
+            )));
         }
         if msaa && (base != 0 || last == 0 || last > 3) {
             return Err(Error::Unsupported("MSAA level encoding".into()));
         }
         let samples = if msaa { 1u32 << last } else { 1 };
-        let mut view_levels = if msaa || (usage.storage && !usage.dynamic_mip) { 1 } else { last - base + 1 };
+        let mut view_levels = if msaa || (usage.storage && !usage.dynamic_mip) {
+            1
+        } else {
+            last - base + 1
+        };
         let mut levels = physical_levels;
         if !msaa && base + view_levels > physical_levels {
             if base >= physical_levels {
@@ -354,26 +373,36 @@ impl TextureDescriptor {
         }
         let base_layer = u32::from(self.base_array);
         if base_layer >= layers {
-            return Err(Error::Unsupported(format!("base layer {base_layer} >= {layers} layers")));
+            return Err(Error::Unsupported(format!(
+                "base layer {base_layer} >= {layers} layers"
+            )));
         }
         let metadata = if !self.r128 && self.meta_compress {
             if self.tile_mode == TileMode::DEPTH {
-                Metadata::Htile { addr: self.meta_addr }
+                Metadata::Htile {
+                    addr: self.meta_addr,
+                }
             } else {
-                Metadata::Dcc { addr: self.meta_addr }
+                Metadata::Dcc {
+                    addr: self.meta_addr,
+                }
             }
         } else {
             Metadata::None
         };
         let host = texture_host_format(self.format);
         if host.conversion == Conversion::Unsupported {
-            return Err(Error::Unsupported(format!("no host format for {}", self.format.name())));
+            return Err(Error::Unsupported(format!(
+                "no host format for {}",
+                self.format.name()
+            )));
         }
         let mut view_format = host.format;
         if usage.skip_degamma {
             view_format = srgb_to_unorm(view_format);
         }
-        let swizzle = if usage.storage || matches!(host.conversion, Conversion::ShaderDecode { .. }) {
+        let swizzle = if usage.storage || matches!(host.conversion, Conversion::ShaderDecode { .. })
+        {
             ViewSwizzle([0; 4])
         } else {
             view_swizzle(self.dst_sel, host.host_to_storage)
@@ -448,7 +477,15 @@ mod tests {
     use super::*;
 
     /// Builds T# words from fields.
-    pub(crate) fn make(addr: u64, fmt: u16, w: u32, h: u32, tile: u8, ty: u8, levels: u8) -> [u32; 8] {
+    pub(crate) fn make(
+        addr: u64,
+        fmt: u16,
+        w: u32,
+        h: u32,
+        tile: u8,
+        ty: u8,
+        levels: u8,
+    ) -> [u32; 8] {
         let b = addr >> 8;
         let (w1, h1) = (w - 1, h - 1);
         [
@@ -483,7 +520,9 @@ mod tests {
     fn cube_and_null() {
         let mut w = make(0x1000_0000, 169, 256, 256, 5, 11, 1);
         w[4] = 5; // six faces
-        let b = TextureDescriptor::decode(&w, 8).binding(TextureUsage::default()).unwrap();
+        let b = TextureDescriptor::decode(&w, 8)
+            .binding(TextureUsage::default())
+            .unwrap();
         assert_eq!(b.image.layers, 6);
         assert_eq!(b.view.view_type, ViewType::Cube);
         let n = TextureDescriptor::decode(&[0; 8], 8);
