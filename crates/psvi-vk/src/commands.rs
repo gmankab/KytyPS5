@@ -161,6 +161,8 @@ pub struct CommandPool {
 }
 
 const ALLOC_CHUNK: u32 = 16;
+/// Buffers in flight per pool before `begin` waits for the GPU.
+const MAX_PENDING: usize = 1024;
 
 impl CommandPool {
     /// Creates a pool on the context's queue family; buffers are recycled against its timeline.
@@ -242,6 +244,16 @@ impl CommandPool {
         }
         if let Some(cb) = self.free[level.idx()].pop() {
             return Ok(cb);
+        }
+        if self.pending.len() >= MAX_PENDING {
+            // Backpressure instead of unbounded growth when recording outruns the GPU: block on
+            // the timeline (an event wait, not a poll) until the oldest pending buffer is free.
+            let oldest = self.pending.iter().map(|p| p.2).min().unwrap_or(0);
+            self.completed_cache = self.inner.timeline.wait(oldest, None)?;
+            self.reclaim()?;
+            if let Some(cb) = self.free[level.idx()].pop() {
+                return Ok(cb);
+            }
         }
         let ai = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.raw_pool())
