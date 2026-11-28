@@ -38,5 +38,14 @@ debug = 1
 [profile.dev.package."*"]
 opt-level = 2
 
+[profile.dev.package.psvi-pm4]
+opt-level = 2
+
+[profile.dev.package.psvi-capture]
+opt-level = 2
+
+[profile.dev.package.psvi-trace]
+opt-level = 2
+
 [profile.test]
 opt-level = 1
