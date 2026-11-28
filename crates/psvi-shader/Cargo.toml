@@ -1,0 +1,14 @@
+[package]
+name = "psvi-shader"
+description = "Safe wrapper over the shader translator C library: translate, plans, walks with per-thread scratch, emit, store and recipe readers, key helpers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-shader-sys = { path = "../psvi-shader-sys" }
+thiserror.workspace = true
+xxhash-rust.workspace = true
+serde.workspace = true
