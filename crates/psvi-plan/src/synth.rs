@@ -19,7 +19,7 @@ impl Rng {
     pub fn new(seed: u64) -> Self {
         Rng(seed ^ 0x9e37_79b9_7f4a_7c15)
     }
-    pub fn next(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -27,13 +27,13 @@ impl Rng {
         z ^ (z >> 31)
     }
     pub fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next() % n }
+        if n == 0 { 0 } else { self.next_u64() % n }
     }
     pub fn chance(&mut self, p: f64) -> bool {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 1.0 < p
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * 1.0 < p
     }
     pub fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 
@@ -120,20 +120,51 @@ const CONST: u32 = 100_000; // 8000 rotating, host-written
 const VTX: u32 = 200_000; // 2000 static vertex/index buffers
 
 fn buf(res: u32, kind: AccessKind, usage: Usage, shader: u8) -> Access {
-    Access { res, range: Range::Buffer { offset: 0, len: 1 << 16 }, kind, usage, shader, flags: 0 }
+    Access {
+        res,
+        range: Range::Buffer {
+            offset: 0,
+            len: 1 << 16,
+        },
+        kind,
+        usage,
+        shader,
+        flags: 0,
+    }
 }
 fn cpu(mut a: Access) -> Access {
     a.flags |= access_flags::CPU_ONLY;
     a
 }
 fn img(res: u32, r: ImageRange, kind: AccessKind, usage: Usage, shader: u8) -> Access {
-    Access { res, range: Range::Image(r), kind, usage, shader, flags: 0 }
+    Access {
+        res,
+        range: Range::Image(r),
+        kind,
+        usage,
+        shader,
+        flags: 0,
+    }
 }
 fn wild(kind: AccessKind) -> Access {
-    Access { res: 0, range: Range::Memory, kind, usage: Usage::Storage, shader: 0, flags: 0 }
+    Access {
+        res: 0,
+        range: Range::Memory,
+        kind,
+        usage: Usage::Storage,
+        shader: 0,
+        flags: 0,
+    }
 }
 fn heap() -> Access {
-    Access { res: 0, range: Range::ImageHeap, kind: AccessKind::Read, usage: Usage::Sampled, shader: 0, flags: 0 }
+    Access {
+        res: 0,
+        range: Range::ImageHeap,
+        kind: AccessKind::Read,
+        usage: Usage::Sampled,
+        shader: 0,
+        flags: 0,
+    }
 }
 
 enum Item {
@@ -155,15 +186,27 @@ pub fn frame_targets(p: &FrameProfile) -> Vec<TargetSet> {
         };
         let mut used = Vec::new();
         for slot in 0..n {
-            let mut r = if k % 9 == 4 { RT_MIPPED + rng.below(16) as u32 } else { RT_COLOR + rng.below(80) as u32 };
+            let mut r = if k % 9 == 4 {
+                RT_MIPPED + rng.below(16) as u32
+            } else {
+                RT_COLOR + rng.below(80) as u32
+            };
             while used.contains(&r) {
                 r = RT_COLOR + rng.below(80) as u32;
             }
             used.push(r);
-            ts.color[slot] = Some(Attachment { res: r, range: ImageRange::color(0, 1), resolve: None });
+            ts.color[slot] = Some(Attachment {
+                res: r,
+                range: ImageRange::color(0, 1),
+                resolve: None,
+            });
         }
         if rng.chance(0.6) {
-            ts.depth = Some(Attachment { res: RT_DEPTH + rng.below(16) as u32, range: ImageRange::depth(), resolve: None });
+            ts.depth = Some(Attachment {
+                res: RT_DEPTH + rng.below(16) as u32,
+                range: ImageRange::depth(),
+                resolve: None,
+            });
         }
         v.push(ts);
     }
@@ -172,10 +215,19 @@ pub fn frame_targets(p: &FrameProfile) -> Vec<TargetSet> {
 
 fn spread(rng: &mut Rng, total: u32, parts: usize, zero_p: f64) -> Vec<u32> {
     let w: Vec<f64> = (0..parts)
-        .map(|_| if rng.chance(zero_p) { 0.0 } else { rng.unit() * rng.unit() * rng.unit() + 0.01 })
+        .map(|_| {
+            if rng.chance(zero_p) {
+                0.0
+            } else {
+                rng.unit() * rng.unit() * rng.unit() + 0.01
+            }
+        })
         .collect();
     let s: f64 = w.iter().sum::<f64>().max(1e-9);
-    let mut out: Vec<u32> = w.iter().map(|x| (x / s * total as f64).floor() as u32).collect();
+    let mut out: Vec<u32> = w
+        .iter()
+        .map(|x| (x / s * total as f64).floor() as u32)
+        .collect();
     let mut rem = total.saturating_sub(out.iter().sum());
     while rem > 0 {
         let k = rng.below(parts as u64) as usize;
@@ -196,7 +248,15 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
     let mut items: Vec<Item> = Vec::new();
     if defines {
         for t in 0..3000 {
-            items.push(Item::Op(OpKind::Define { res: TEX + t, layout: Layout::ShaderReadOnly, init: true }, 0, vec![]));
+            items.push(Item::Op(
+                OpKind::Define {
+                    res: TEX + t,
+                    layout: Layout::ShaderReadOnly,
+                    init: true,
+                },
+                0,
+                vec![],
+            ));
         }
     }
     let passes = p.rt_changes.max(1) as usize;
@@ -247,9 +307,26 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
                 let r = RT_MIPPED + rng.below(16) as u32;
                 for m in 0..5u8 {
                     let acc = vec![
-                        cpu(buf(new_const(&mut cst), AccessKind::Read, Usage::Uniform, 0)),
-                        img(r, ImageRange::color(m, 1), AccessKind::Read, Usage::Sampled, 0),
-                        img(r, ImageRange::color(m + 1, 1), AccessKind::Write, Usage::Storage, 0),
+                        cpu(buf(
+                            new_const(&mut cst),
+                            AccessKind::Read,
+                            Usage::Uniform,
+                            0,
+                        )),
+                        img(
+                            r,
+                            ImageRange::color(m, 1),
+                            AccessKind::Read,
+                            Usage::Sampled,
+                            0,
+                        ),
+                        img(
+                            r,
+                            ImageRange::color(m + 1, 1),
+                            AccessKind::Write,
+                            Usage::Storage,
+                            0,
+                        ),
                     ];
                     items.push(Item::Op(OpKind::Dispatch { indirect: false }, 0, acc));
                     items.push(Item::WaveEnd);
@@ -258,12 +335,24 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
                 continue;
             }
             for _ in 0..wsize {
-                let mut acc = vec![cpu(buf(new_const(&mut cst), AccessKind::Read, Usage::Uniform, 0))];
+                let mut acc = vec![cpu(buf(
+                    new_const(&mut cst),
+                    AccessKind::Read,
+                    Usage::Uniform,
+                    0,
+                ))];
                 for _ in 0..rng.below(3) {
-                    acc.push(cpu(img(TEX + rng.below(3000) as u32, ImageRange::color(0, 1), AccessKind::Read, Usage::Sampled, 0)));
+                    acc.push(cpu(img(
+                        TEX + rng.below(3000) as u32,
+                        ImageRange::color(0, 1),
+                        AccessKind::Read,
+                        Usage::Sampled,
+                        0,
+                    )));
                 }
                 for _ in 0..(1 + rng.below(2)) {
-                    if let Some(&b) = prev_out.get(rng.below(prev_out.len().max(1) as u64) as usize) {
+                    if let Some(&b) = prev_out.get(rng.below(prev_out.len().max(1) as u64) as usize)
+                    {
                         if !acc.iter().any(|a| a.res == b) {
                             acc.push(buf(b, AccessKind::Read, Usage::Storage, 0));
                         }
@@ -271,11 +360,21 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
                 }
                 let indirect = rng.chance(ind_frac);
                 if indirect {
-                    let src = prev_args.get(rng.below(prev_args.len().max(1) as u64) as usize).copied().or_else(|| all_args.last().copied());
+                    let src = prev_args
+                        .get(rng.below(prev_args.len().max(1) as u64) as usize)
+                        .copied()
+                        .or_else(|| all_args.last().copied());
                     match src {
-                        Some(a) if !acc.iter().any(|x| x.res == a) => acc.push(buf(a, AccessKind::Read, Usage::Indirect, 0)),
+                        Some(a) if !acc.iter().any(|x| x.res == a) => {
+                            acc.push(buf(a, AccessKind::Read, Usage::Indirect, 0))
+                        }
                         Some(_) => {}
-                        None => acc.push(cpu(buf(VTX + rng.below(2000) as u32, AccessKind::Read, Usage::Indirect, 0))),
+                        None => acc.push(cpu(buf(
+                            VTX + rng.below(2000) as u32,
+                            AccessKind::Read,
+                            Usage::Indirect,
+                            0,
+                        ))),
                     }
                 }
                 if rng.chance(0.5) {
@@ -300,7 +399,13 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
                 }
                 if rng.chance(0.06) && !written_rts.is_empty() {
                     let r = written_rts[rng.below(written_rts.len() as u64) as usize];
-                    acc.push(img(r, ImageRange::color(0, 1), AccessKind::Read, Usage::Sampled, 0));
+                    acc.push(img(
+                        r,
+                        ImageRange::color(0, 1),
+                        AccessKind::Read,
+                        Usage::Sampled,
+                        0,
+                    ));
                 }
                 if rng.chance(p.wild_dispatch) {
                     acc.push(wild(AccessKind::ReadWrite));
@@ -317,7 +422,10 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
                 items.push(Item::Op(
                     OpKind::Copy,
                     0,
-                    vec![buf(s, AccessKind::Read, Usage::TransferSrc, 0), buf(d, AccessKind::Write, Usage::TransferDst, 0)],
+                    vec![
+                        buf(s, AccessKind::Read, Usage::TransferSrc, 0),
+                        buf(d, AccessKind::Write, Usage::TransferDst, 0),
+                    ],
                 ));
                 outs.push(d);
                 copies_left -= 1;
@@ -341,45 +449,103 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
         // Clears for first use of a target in the frame.
         if clears_left > 0 {
             for a in ts.color.iter().flatten().chain(ts.depth.iter()) {
-                if clears_left > 0 && !written_rts.contains(&a.res) && !written_depth.contains(&a.res) {
-                    items.push(Item::Op(OpKind::Clear { value: 0 }, 0, vec![img(a.res, a.range, AccessKind::Write, Usage::TransferDst, 0)]));
+                if clears_left > 0
+                    && !written_rts.contains(&a.res)
+                    && !written_depth.contains(&a.res)
+                {
+                    items.push(Item::Op(
+                        OpKind::Clear { value: 0 },
+                        0,
+                        vec![img(
+                            a.res,
+                            a.range,
+                            AccessKind::Write,
+                            Usage::TransferDst,
+                            0,
+                        )],
+                    ));
                     clears_left -= 1;
                 }
             }
         }
         let sample_rts: Vec<u32> = if post {
-            written_rts.iter().copied().filter(|r| !ts.color.iter().flatten().any(|a| a.res == *r)).rev().take(4).collect()
+            written_rts
+                .iter()
+                .copied()
+                .filter(|r| !ts.color.iter().flatten().any(|a| a.res == *r))
+                .rev()
+                .take(4)
+                .collect()
         } else {
             Vec::new()
         };
         let sample_depth = if depth_use != DepthUse::ReadWrite {
-            ts.depth.map(|d| d.res).filter(|r| written_depth.contains(r))
+            ts.depth
+                .map(|d| d.res)
+                .filter(|r| written_depth.contains(r))
         } else {
             None
         };
         for _ in 0..draws[pi] {
-            let mut acc = vec![cpu(buf(new_const(&mut cst), AccessKind::Read, Usage::Uniform, 0))];
+            let mut acc = vec![cpu(buf(
+                new_const(&mut cst),
+                AccessKind::Read,
+                Usage::Uniform,
+                0,
+            ))];
             if rng.chance(p.draw_indirect_frac) {
-                let src = block_args.get(rng.below(block_args.len().max(1) as u64) as usize).copied().or_else(|| all_args.last().copied());
+                let src = block_args
+                    .get(rng.below(block_args.len().max(1) as u64) as usize)
+                    .copied()
+                    .or_else(|| all_args.last().copied());
                 match src {
                     Some(a) => acc.push(buf(a, AccessKind::Read, Usage::Indirect, 0)),
-                    None => acc.push(cpu(buf(VTX + rng.below(2000) as u32, AccessKind::Read, Usage::Indirect, 0))),
+                    None => acc.push(cpu(buf(
+                        VTX + rng.below(2000) as u32,
+                        AccessKind::Read,
+                        Usage::Indirect,
+                        0,
+                    ))),
                 }
-                if let Some(&i) = block_inst.get(rng.below(block_inst.len().max(1) as u64) as usize) {
+                if let Some(&i) = block_inst.get(rng.below(block_inst.len().max(1) as u64) as usize)
+                {
                     acc.push(buf(i, AccessKind::Read, Usage::Storage, shader::PRE_RASTER));
                 }
             }
-            acc.push(cpu(buf(VTX + rng.below(2000) as u32, AccessKind::Read, Usage::Vertex, 0)));
+            acc.push(cpu(buf(
+                VTX + rng.below(2000) as u32,
+                AccessKind::Read,
+                Usage::Vertex,
+                0,
+            )));
             for _ in 0..(1 + rng.below(3)) {
-                acc.push(cpu(img(TEX + rng.below(3000) as u32, ImageRange::color(0, 1), AccessKind::Read, Usage::Sampled, shader::FRAGMENT)));
+                acc.push(cpu(img(
+                    TEX + rng.below(3000) as u32,
+                    ImageRange::color(0, 1),
+                    AccessKind::Read,
+                    Usage::Sampled,
+                    shader::FRAGMENT,
+                )));
             }
             if !sample_rts.is_empty() && rng.chance(0.7) {
                 let r = sample_rts[rng.below(sample_rts.len() as u64) as usize];
-                acc.push(img(r, ImageRange::color(0, 1), AccessKind::Read, Usage::Sampled, shader::FRAGMENT));
+                acc.push(img(
+                    r,
+                    ImageRange::color(0, 1),
+                    AccessKind::Read,
+                    Usage::Sampled,
+                    shader::FRAGMENT,
+                ));
             }
             if let Some(d) = sample_depth {
                 if rng.chance(0.3) {
-                    acc.push(img(d, ImageRange::depth(), AccessKind::Read, Usage::Sampled, shader::FRAGMENT));
+                    acc.push(img(
+                        d,
+                        ImageRange::depth(),
+                        AccessKind::Read,
+                        Usage::Sampled,
+                        shader::FRAGMENT,
+                    ));
                 }
             }
             if rng.chance(p.wild_draw) {
@@ -388,7 +554,14 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
             if rng.chance(p.heap_frac) {
                 acc.push(heap());
             }
-            items.push(Item::Op(OpKind::Draw { target: t as u32, depth: depth_use }, 0, acc));
+            items.push(Item::Op(
+                OpKind::Draw {
+                    target: t as u32,
+                    depth: depth_use,
+                },
+                0,
+                acc,
+            ));
         }
         for a in ts.color.iter().flatten() {
             if !written_rts.contains(&a.res) {
@@ -402,13 +575,38 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
         }
         items.push(Item::WaveEnd);
     }
-    let last_rt = targets[seq[passes - 1]].color.iter().flatten().next().map_or(RT_COLOR, |a| a.res);
-    items.push(Item::Op(OpKind::Present, 0, vec![img(last_rt, ImageRange::color(0, 1), AccessKind::Read, Usage::TransferSrc, 0)]));
+    let last_rt = targets[seq[passes - 1]]
+        .color
+        .iter()
+        .flatten()
+        .next()
+        .map_or(RT_COLOR, |a| a.res);
+    items.push(Item::Op(
+        OpKind::Present,
+        0,
+        vec![img(
+            last_rt,
+            ImageRange::color(0, 1),
+            AccessKind::Read,
+            Usage::TransferSrc,
+            0,
+        )],
+    ));
 
     // Sync ops: drains (+ cache action) at wave ends first, the rest anywhere; partial
     // flushes and stand-alone cache actions anywhere; labels evenly; general waits anywhere.
-    let gpu_positions: Vec<usize> = items.iter().enumerate().filter(|(_, it)| matches!(it, Item::Op(k, _, _) if !matches!(k, OpKind::Define { .. }))).map(|(i, _)| i).collect();
-    let wave_ends: Vec<usize> = items.iter().enumerate().filter(|(_, it)| matches!(it, Item::WaveEnd)).map(|(i, _)| i).collect();
+    let gpu_positions: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it, Item::Op(k, _, _) if !matches!(k, OpKind::Define { .. })))
+        .map(|(i, _)| i)
+        .collect();
+    let wave_ends: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it, Item::WaveEnd))
+        .map(|(i, _)| i)
+        .collect();
     let n_items = items.len();
     let mut before: Vec<Vec<SyncKind>> = vec![Vec::new(); n_items + 1];
     let mut label_val = frame * 1_000_000;
@@ -419,7 +617,11 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
         }
         label_val += 1;
         before[w].push(SyncKind::Drain { value: label_val });
-        before[w].push(SyncKind::CacheAction { base: 0, size: u64::MAX, flags: 0 });
+        before[w].push(SyncKind::CacheAction {
+            base: 0,
+            size: u64::MAX,
+            flags: 0,
+        });
         drains_left -= 1;
     }
     let pick = |rng: &mut Rng| gpu_positions[rng.below(gpu_positions.len() as u64) as usize];
@@ -427,11 +629,19 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
         label_val += 1;
         let k = pick(&mut rng);
         before[k].push(SyncKind::Drain { value: label_val });
-        before[k].push(SyncKind::CacheAction { base: 0, size: u64::MAX, flags: 0 });
+        before[k].push(SyncKind::CacheAction {
+            base: 0,
+            size: u64::MAX,
+            flags: 0,
+        });
     }
     for _ in 0..p.cache_actions.saturating_sub(p.drains) {
         let k = pick(&mut rng);
-        before[k].push(SyncKind::CacheAction { base: 0, size: 1 << 20, flags: 1 });
+        before[k].push(SyncKind::CacheAction {
+            base: 0,
+            size: 1 << 20,
+            flags: 1,
+        });
     }
     for _ in 0..p.partial_flushes {
         let k = pick(&mut rng);
@@ -439,15 +649,24 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
     }
     for _ in 0..p.general_waits {
         let k = pick(&mut rng);
-        before[k].push(SyncKind::Wait { id: rng.below(1000) as u32 });
+        before[k].push(SyncKind::Wait {
+            id: rng.below(1000) as u32,
+        });
     }
     let nl = p.labels.max(1) as usize;
     for l in 0..nl {
         let k = gpu_positions[(l + 1) * gpu_positions.len() / (nl + 1)];
         label_val += 1;
-        before[k].push(SyncKind::Label { value: label_val, urgent: true });
+        before[k].push(SyncKind::Label {
+            value: label_val,
+            urgent: true,
+        });
     }
-    let mut out = PlanInput { ops: Vec::new(), accesses: Vec::new(), targets };
+    let mut out = PlanInput {
+        ops: Vec::new(),
+        accesses: Vec::new(),
+        targets,
+    };
     for (i, it) in items.into_iter().enumerate() {
         for s in &before[i] {
             out.push(OpKind::Sync(*s), 0, None, &[]);
@@ -473,7 +692,15 @@ pub struct RandomOpts {
 
 impl Default for RandomOpts {
     fn default() -> Self {
-        RandomOpts { ops: 120, wildcard: 0.08, heap: 0.04, safe: 0.02, invalid: 0.01, feedback: 0.05, define: 0.02 }
+        RandomOpts {
+            ops: 120,
+            wildcard: 0.08,
+            heap: 0.04,
+            safe: 0.02,
+            invalid: 0.01,
+            feedback: 0.05,
+            define: 0.02,
+        }
     }
 }
 
@@ -490,7 +717,13 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
         let mc = 1 + rng.below(2 - mb as u64) as u8;
         let lb = rng.below(2) as u16;
         let lc = 1 + rng.below(2 - lb as u64) as u16;
-        ImageRange { aspects: aspect::COLOR, mip_base: mb, mip_count: mc, layer_base: lb, layer_count: lc }
+        ImageRange {
+            aspects: aspect::COLOR,
+            mip_base: mb,
+            mip_count: mc,
+            layer_base: lb,
+            layer_count: lc,
+        }
     };
     let mut targets = Vec::new();
     for _ in 0..6 {
@@ -503,20 +736,45 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
                 continue;
             }
             used.push(r);
-            let range = ImageRange { aspects: aspect::COLOR, mip_base: rng.below(2) as u8, mip_count: 1, layer_base: rng.below(2) as u16, layer_count: 1 };
+            let range = ImageRange {
+                aspects: aspect::COLOR,
+                mip_base: rng.below(2) as u8,
+                mip_count: 1,
+                layer_base: rng.below(2) as u16,
+                layer_count: 1,
+            };
             let resolve = if rng.chance(0.15) {
                 let rr = C + rng.below(4) as u32;
-                if used.contains(&rr) { None } else { used.push(rr); Some((rr, ImageRange::color(0, 1))) }
+                if used.contains(&rr) {
+                    None
+                } else {
+                    used.push(rr);
+                    Some((rr, ImageRange::color(0, 1)))
+                }
             } else {
                 None
             };
-            ts.color[slot] = Some(Attachment { res: r, range, resolve });
+            ts.color[slot] = Some(Attachment {
+                res: r,
+                range,
+                resolve,
+            });
         }
         if rng.chance(0.6) {
-            let aspects = if rng.chance(0.3) { aspect::DEPTH | aspect::STENCIL } else { aspect::DEPTH };
+            let aspects = if rng.chance(0.3) {
+                aspect::DEPTH | aspect::STENCIL
+            } else {
+                aspect::DEPTH
+            };
             ts.depth = Some(Attachment {
                 res: D + rng.below(2) as u32,
-                range: ImageRange { aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 },
+                range: ImageRange {
+                    aspects,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                },
                 resolve: None,
             });
         }
@@ -525,36 +783,93 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
     if rng.chance(0.1) {
         // A malformed target set.
         targets.push(TargetSet {
-            color: [Some(Attachment { res: C, range: ImageRange::color(0, 2), resolve: None }), None, None, None, None, None, None, None],
+            color: [
+                Some(Attachment {
+                    res: C,
+                    range: ImageRange::color(0, 2),
+                    resolve: None,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
             depth: None,
         });
     }
-    let mut input = PlanInput { ops: Vec::new(), accesses: Vec::new(), targets: targets.clone() };
+    let mut input = PlanInput {
+        ops: Vec::new(),
+        accesses: Vec::new(),
+        targets: targets.clone(),
+    };
     let rand_buf = |rng: &mut Rng, kind: AccessKind, usage: Usage| {
         let off = rng.below(4) * 256;
-        Access { res: B + rng.below(6) as u32, range: Range::Buffer { offset: off, len: 256 * (1 + rng.below(3)) }, kind, usage, shader: rng.below(4) as u8, flags: 0 }
+        Access {
+            res: B + rng.below(6) as u32,
+            range: Range::Buffer {
+                offset: off,
+                len: 256 * (1 + rng.below(3)),
+            },
+            kind,
+            usage,
+            shader: rng.below(4) as u8,
+            flags: 0,
+        }
     };
     let rand_img = |rng: &mut Rng, kind: AccessKind, usage: Usage| {
         if rng.chance(0.2) {
-            let aspects = if rng.chance(0.5) { aspect::DEPTH } else { aspect::DEPTH | aspect::STENCIL };
+            let aspects = if rng.chance(0.5) {
+                aspect::DEPTH
+            } else {
+                aspect::DEPTH | aspect::STENCIL
+            };
             Access {
                 res: D + rng.below(2) as u32,
-                range: Range::Image(ImageRange { aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 }),
+                range: Range::Image(ImageRange {
+                    aspects,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                }),
                 kind,
                 usage,
                 shader: rng.below(4) as u8,
                 flags: 0,
             }
         } else {
-            Access { res: C + rng.below(4) as u32, range: Range::Image(color_range(rng)), kind, usage, shader: rng.below(4) as u8, flags: 0 }
+            Access {
+                res: C + rng.below(4) as u32,
+                range: Range::Image(color_range(rng)),
+                kind,
+                usage,
+                shader: rng.below(4) as u8,
+                flags: 0,
+            }
         }
     };
-    input.push(OpKind::Define { res: H + 1, layout: Layout::ShaderReadOnly, init: true }, 0, None, &[]);
+    input.push(
+        OpKind::Define {
+            res: H + 1,
+            layout: Layout::ShaderReadOnly,
+            init: true,
+        },
+        0,
+        None,
+        &[],
+    );
     for _ in 0..o.ops {
         let mut acc: Vec<Access> = Vec::new();
         let mut safe = None;
         if rng.chance(o.safe) {
-            safe = Some(if rng.chance(0.5) { SafeReason::UnknownAccess } else { SafeReason::Upstream(rng.below(17) as u16) });
+            safe = Some(if rng.chance(0.5) {
+                SafeReason::UnknownAccess
+            } else {
+                SafeReason::Upstream(rng.below(17) as u16)
+            });
         }
         let r = rng.below(100);
         let kind = match r {
@@ -571,7 +886,11 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
                         1 => rand_buf(&mut rng, AccessKind::Read, Usage::Indirect),
                         2 => rand_buf(&mut rng, AccessKind::Read, Usage::Uniform),
                         3 => {
-                            let k = if rng.chance(0.5) { AccessKind::Write } else { AccessKind::ReadWrite };
+                            let k = if rng.chance(0.5) {
+                                AccessKind::Write
+                            } else {
+                                AccessKind::ReadWrite
+                            };
                             rand_buf(&mut rng, k, Usage::Storage)
                         }
                         4 | 5 => rand_img(&mut rng, AccessKind::Read, Usage::Sampled),
@@ -580,7 +899,14 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
                     acc.push(a);
                 }
                 if rng.chance(0.2) {
-                    acc.push(Access { res: H + 1, range: Range::Image(ImageRange::color(0, 1)), kind: AccessKind::Read, usage: Usage::Sampled, shader: 0, flags: access_flags::CPU_ONLY });
+                    acc.push(Access {
+                        res: H + 1,
+                        range: Range::Image(ImageRange::color(0, 1)),
+                        kind: AccessKind::Read,
+                        usage: Usage::Sampled,
+                        shader: 0,
+                        flags: access_flags::CPU_ONLY,
+                    });
                 }
                 OpKind::Draw { target, depth }
             }
@@ -593,16 +919,29 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
                         3 => rand_buf(&mut rng, AccessKind::Write, Usage::Storage),
                         4 => rand_img(&mut rng, AccessKind::Read, Usage::Sampled),
                         _ => {
-                            let k = if rng.chance(0.5) { AccessKind::Write } else { AccessKind::Read };
+                            let k = if rng.chance(0.5) {
+                                AccessKind::Write
+                            } else {
+                                AccessKind::Read
+                            };
                             rand_img(&mut rng, k, Usage::Storage)
                         }
                     };
                     acc.push(a);
                 }
                 if rng.chance(0.2) {
-                    acc.push(Access { res: H, range: Range::Buffer { offset: 0, len: 64 }, kind: AccessKind::Read, usage: Usage::Uniform, shader: 0, flags: access_flags::CPU_ONLY });
+                    acc.push(Access {
+                        res: H,
+                        range: Range::Buffer { offset: 0, len: 64 },
+                        kind: AccessKind::Read,
+                        usage: Usage::Uniform,
+                        shader: 0,
+                        flags: access_flags::CPU_ONLY,
+                    });
                 }
-                OpKind::Dispatch { indirect: rng.chance(0.4) }
+                OpKind::Dispatch {
+                    indirect: rng.chance(0.4),
+                }
             }
             60..=65 => {
                 if rng.chance(0.5) {
@@ -617,24 +956,56 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
             66..=71 => {
                 // Often exactly an attachment of a target set (fold / in-pass candidates).
                 let ts = &targets[rng.below(targets.len() as u64) as usize];
-                let att = ts.color.iter().flatten().chain(ts.depth.iter()).nth(rng.below(3) as usize).copied();
+                let att = ts
+                    .color
+                    .iter()
+                    .flatten()
+                    .chain(ts.depth.iter())
+                    .nth(rng.below(3) as usize)
+                    .copied();
                 match att {
-                    Some(a) if rng.chance(0.7) => acc.push(Access { res: a.res, range: Range::Image(a.range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 }),
-                    _ => acc.push(if rng.chance(0.5) { rand_img(&mut rng, AccessKind::Write, Usage::TransferDst) } else { rand_buf(&mut rng, AccessKind::Write, Usage::TransferDst) }),
+                    Some(a) if rng.chance(0.7) => acc.push(Access {
+                        res: a.res,
+                        range: Range::Image(a.range),
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    }),
+                    _ => acc.push(if rng.chance(0.5) {
+                        rand_img(&mut rng, AccessKind::Write, Usage::TransferDst)
+                    } else {
+                        rand_buf(&mut rng, AccessKind::Write, Usage::TransferDst)
+                    }),
                 }
                 OpKind::Clear { value: 0 }
             }
             72..=73 => {
-                acc.push(if rng.chance(0.5) { rand_img(&mut rng, AccessKind::Read, Usage::Present) } else { rand_img(&mut rng, AccessKind::Read, Usage::TransferSrc) });
+                acc.push(if rng.chance(0.5) {
+                    rand_img(&mut rng, AccessKind::Read, Usage::Present)
+                } else {
+                    rand_img(&mut rng, AccessKind::Read, Usage::TransferSrc)
+                });
                 OpKind::Present
             }
             74..=96 => {
                 let k = match rng.below(8) {
-                    0 | 1 => SyncKind::Drain { value: rng.next() },
-                    2 => SyncKind::Label { value: rng.next(), urgent: rng.chance(0.5) },
-                    3 => SyncKind::Wait { id: rng.below(9) as u32 },
+                    0 | 1 => SyncKind::Drain {
+                        value: rng.next_u64(),
+                    },
+                    2 => SyncKind::Label {
+                        value: rng.next_u64(),
+                        urgent: rng.chance(0.5),
+                    },
+                    3 => SyncKind::Wait {
+                        id: rng.below(9) as u32,
+                    },
                     4 => SyncKind::PartialFlush { event: 7 },
-                    5 | 6 => SyncKind::CacheAction { base: 0, size: 4096, flags: 0 },
+                    5 | 6 => SyncKind::CacheAction {
+                        base: 0,
+                        size: 4096,
+                        flags: 0,
+                    },
                     _ => SyncKind::PfpSync,
                 };
                 input.push(OpKind::Sync(k), 0, None, &[]);
@@ -642,9 +1013,21 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
             }
             _ => {
                 if rng.chance(o.define * 25.0) {
-                    let res = if rng.chance(0.5) { B + rng.below(6) as u32 } else { C + rng.below(4) as u32 };
+                    let res = if rng.chance(0.5) {
+                        B + rng.below(6) as u32
+                    } else {
+                        C + rng.below(4) as u32
+                    };
                     let k = if rng.chance(0.8) {
-                        OpKind::Define { res, layout: if res >= C { Layout::ShaderReadOnly } else { Layout::Undefined }, init: rng.chance(0.5) }
+                        OpKind::Define {
+                            res,
+                            layout: if res >= C {
+                                Layout::ShaderReadOnly
+                            } else {
+                                Layout::Undefined
+                            },
+                            init: rng.chance(0.5),
+                        }
                     } else {
                         OpKind::Retire { res }
                     };
@@ -660,16 +1043,41 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
                     1 => AccessKind::Write,
                     _ => AccessKind::ReadWrite,
                 };
-                acc.push(Access { res: 0, range: Range::Memory, kind: k, usage: Usage::Storage, shader: 0, flags: 0 });
+                acc.push(Access {
+                    res: 0,
+                    range: Range::Memory,
+                    kind: k,
+                    usage: Usage::Storage,
+                    shader: 0,
+                    flags: 0,
+                });
             }
             if rng.chance(o.heap) {
-                acc.push(Access { res: 0, range: Range::ImageHeap, kind: AccessKind::Read, usage: Usage::Sampled, shader: 0, flags: 0 });
+                acc.push(Access {
+                    res: 0,
+                    range: Range::ImageHeap,
+                    kind: AccessKind::Read,
+                    usage: Usage::Sampled,
+                    shader: 0,
+                    flags: 0,
+                });
             }
         }
         if rng.chance(o.invalid) {
-            acc.push(Access { res: B, range: Range::Buffer { offset: 0, len: 0 }, kind: AccessKind::Read, usage: Usage::Uniform, shader: 0, flags: 0 });
+            acc.push(Access {
+                res: B,
+                range: Range::Buffer { offset: 0, len: 0 },
+                kind: AccessKind::Read,
+                usage: Usage::Uniform,
+                shader: 0,
+                flags: 0,
+            });
         }
-        let flags = if rng.chance(o.feedback) { op_flags::FEEDBACK } else { 0 };
+        let flags = if rng.chance(o.feedback) {
+            op_flags::FEEDBACK
+        } else {
+            0
+        };
         input.push(kind, flags, safe, &acc);
     }
     input

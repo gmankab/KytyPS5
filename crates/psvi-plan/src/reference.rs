@@ -2,13 +2,17 @@
 //! (ALL_COMMANDS / MEMORY_READ|WRITE) that also carries the layout transitions it needs; every
 //! draw is its own render pass with LOAD/STORE. Obviously safe and the baseline for counts.
 
+use crate::PlanError;
 use crate::model::*;
 use crate::plan::*;
-use crate::PlanError;
 use std::collections::HashMap;
 
-const FULL: MemBarrier =
-    MemBarrier { src_stage: stage::ALL, src_access: access::ALL, dst_stage: stage::ALL, dst_access: access::ALL };
+const FULL: MemBarrier = MemBarrier {
+    src_stage: stage::ALL,
+    src_access: access::ALL,
+    dst_stage: stage::ALL,
+    dst_access: access::ALL,
+};
 
 /// Reference planner state: per-layer image layouts, carried across calls.
 #[derive(Default)]
@@ -32,7 +36,11 @@ impl Reference {
     }
 
     fn layer_layouts(&mut self, res: ResourceId, pl: u8, hi: u16) -> &mut Vec<Layout> {
-        let def = self.defaults.get(&res).copied().unwrap_or(Layout::Undefined);
+        let def = self
+            .defaults
+            .get(&res)
+            .copied()
+            .unwrap_or(Layout::Undefined);
         let v = self.layouts.entry((res, pl)).or_default();
         if v.len() < hi as usize {
             v.resize(hi as usize, def);
@@ -74,7 +82,11 @@ impl Reference {
     }
 
     fn all_image_planes(&self) -> Vec<(ResourceId, u8, u16)> {
-        let mut v: Vec<_> = self.layouts.iter().map(|(&(r, p), l)| (r, p, l.len() as u16)).collect();
+        let mut v: Vec<_> = self
+            .layouts
+            .iter()
+            .map(|(&(r, p), l)| (r, p, l.len() as u16))
+            .collect();
         v.sort_unstable();
         v
     }
@@ -85,7 +97,10 @@ impl Reference {
         let mut batch_start = 0u32;
         let mut batch_labels = 0u32;
         let mut wait: Option<u32> = None;
-        let cut = |out: &mut Plan, batch_start: &mut u32, batch_labels: &mut u32, wait: &mut Option<u32>| {
+        let cut = |out: &mut Plan,
+                   batch_start: &mut u32,
+                   batch_labels: &mut u32,
+                   wait: &mut Option<u32>| {
             let ne = out.nodes.len() as u32;
             if ne == *batch_start {
                 return;
@@ -105,7 +120,11 @@ impl Reference {
         for (i, op) in input.ops.iter().enumerate() {
             let i = i as u32;
             let img_start = out.image_barriers.len() as u32;
-            let empty = BarrierSet { global: None, img_start, img_len: 0 };
+            let empty = BarrierSet {
+                global: None,
+                img_start,
+                img_len: 0,
+            };
             let mut node = Node {
                 kind: NodeKind::Empty,
                 ops_start: i,
@@ -182,7 +201,11 @@ impl Reference {
                 for x in 0..needs.len() {
                     for y in x + 1..needs.len() {
                         let (a, b) = (&needs[x], &needs[y]);
-                        if (a.res, a.aspect, a.mip) == (b.res, b.aspect, b.mip) && a.lo < b.hi && b.lo < a.hi && a.layout != b.layout {
+                        if (a.res, a.aspect, a.mip) == (b.res, b.aspect, b.mip)
+                            && a.lo < b.hi
+                            && b.lo < a.hi
+                            && a.layout != b.layout
+                        {
                             needs[x].layout = Layout::General;
                             needs[y].layout = Layout::General;
                             changed = true;
@@ -206,17 +229,42 @@ impl Reference {
                         let mut atts: Vec<(Need, usize, bool)> = Vec::new();
                         for (slot, a) in ts.color.iter().enumerate() {
                             if let Some(a) = a {
-                                push_att_tagged(&mut atts, a.res, &a.range, Layout::ColorAttachment, slot, false);
+                                push_att_tagged(
+                                    &mut atts,
+                                    a.res,
+                                    &a.range,
+                                    Layout::ColorAttachment,
+                                    slot,
+                                    false,
+                                );
                                 if let Some((rr, rg)) = a.resolve {
-                                    push_att_tagged(&mut atts, rr, &rg, Layout::ColorAttachment, slot, true);
+                                    push_att_tagged(
+                                        &mut atts,
+                                        rr,
+                                        &rg,
+                                        Layout::ColorAttachment,
+                                        slot,
+                                        true,
+                                    );
                                 }
                             }
                         }
                         if let Some(a) = ts.depth {
-                            let l = if depth == DepthUse::ReadOnly { Layout::DepthReadOnly } else { Layout::DepthAttachment };
+                            let l = if depth == DepthUse::ReadOnly {
+                                Layout::DepthReadOnly
+                            } else {
+                                Layout::DepthAttachment
+                            };
                             push_att_tagged(&mut atts, a.res, &a.range, l, 8, false);
                             if let Some((rr, rg)) = a.resolve {
-                                push_att_tagged(&mut atts, rr, &rg, Layout::DepthAttachment, 8, true);
+                                push_att_tagged(
+                                    &mut atts,
+                                    rr,
+                                    &rg,
+                                    Layout::DepthAttachment,
+                                    8,
+                                    true,
+                                );
                             }
                         }
                         // Clusters of overlapping needs and attachments (union-find).
@@ -230,7 +278,10 @@ impl Reference {
                             }
                             x
                         }
-                        let get = |k: usize, atts: &[(Need, usize, bool)], needs: &[Need]| -> (ResourceId, u8, u8, u16, u16) {
+                        let get = |k: usize,
+                                   atts: &[(Need, usize, bool)],
+                                   needs: &[Need]|
+                         -> (ResourceId, u8, u8, u16, u16) {
                             let n = if k < na { &atts[k].0 } else { &needs[k - na] };
                             (n.res, n.aspect, n.mip, n.lo, n.hi)
                         };
@@ -249,14 +300,22 @@ impl Reference {
                             if find(&mut parent, root) != root {
                                 continue;
                             }
-                            let members: Vec<usize> = (0..total).filter(|&k| find(&mut parent, k) == root).collect();
+                            let members: Vec<usize> = (0..total)
+                                .filter(|&k| find(&mut parent, k) == root)
+                                .collect();
                             let has_att = members.iter().any(|&k| k < na);
                             let has_need = members.iter().any(|&k| k >= na);
                             if has_att && has_need {
-                                let only_depth = members.iter().all(|&k| k >= na || (atts[k].1 == 8 && !atts[k].2));
-                                let all_sampled = members.iter().filter(|&&k| k >= na).all(|&k| needs[k - na].layout == Layout::DepthReadOnly);
+                                let only_depth = members
+                                    .iter()
+                                    .all(|&k| k >= na || (atts[k].1 == 8 && !atts[k].2));
+                                let all_sampled = members
+                                    .iter()
+                                    .filter(|&&k| k >= na)
+                                    .all(|&k| needs[k - na].layout == Layout::DepthReadOnly);
                                 let _ = accs;
-                                let l = if only_depth && all_sampled && depth != DepthUse::ReadWrite {
+                                let l = if only_depth && all_sampled && depth != DepthUse::ReadWrite
+                                {
                                     Layout::DepthReadOnly
                                 } else {
                                     need_fb = true;
@@ -282,10 +341,21 @@ impl Reference {
                         // DepthReadOnly; propagate to the clusters of that attachment.
                         for slot in 0..9 {
                             for resolve in [false, true] {
-                                let ks: Vec<usize> = (0..na).filter(|&k| atts[k].1 == slot && atts[k].2 == resolve).collect();
-                                let fl = ks.iter().any(|&k| atts[k].0.layout == Layout::FeedbackLoop);
-                                let dro = ks.iter().any(|&k| atts[k].0.layout == Layout::DepthReadOnly);
-                                let target_l = if fl { Layout::FeedbackLoop } else if dro && depth != DepthUse::ReadWrite { Layout::DepthReadOnly } else { continue };
+                                let ks: Vec<usize> = (0..na)
+                                    .filter(|&k| atts[k].1 == slot && atts[k].2 == resolve)
+                                    .collect();
+                                let fl =
+                                    ks.iter().any(|&k| atts[k].0.layout == Layout::FeedbackLoop);
+                                let dro = ks
+                                    .iter()
+                                    .any(|&k| atts[k].0.layout == Layout::DepthReadOnly);
+                                let target_l = if fl {
+                                    Layout::FeedbackLoop
+                                } else if dro && depth != DepthUse::ReadWrite {
+                                    Layout::DepthReadOnly
+                                } else {
+                                    continue;
+                                };
                                 for &k in &ks {
                                     if atts[k].0.layout == target_l {
                                         continue;
@@ -306,8 +376,16 @@ impl Reference {
                                 }
                             }
                         }
-                        let mut pi = PassInfo { target, color: [None; 8], depth: None };
-                        let lay_of = |slot: usize, resolve: bool| atts.iter().find(|x| x.1 == slot && x.2 == resolve).map(|x| x.0.layout);
+                        let mut pi = PassInfo {
+                            target,
+                            color: [None; 8],
+                            depth: None,
+                        };
+                        let lay_of = |slot: usize, resolve: bool| {
+                            atts.iter()
+                                .find(|x| x.1 == slot && x.2 == resolve)
+                                .map(|x| x.0.layout)
+                        };
                         for (slot, a) in ts.color.iter().enumerate() {
                             if let Some(a) = a {
                                 pi.color[slot] = Some(AttachmentPlan {
@@ -328,7 +406,11 @@ impl Reference {
                                 range: a.range,
                                 layout,
                                 load: LoadOp::Load,
-                                store: if layout == Layout::DepthReadOnly { StoreOp::None } else { StoreOp::Store },
+                                store: if layout == Layout::DepthReadOnly {
+                                    StoreOp::None
+                                } else {
+                                    StoreOp::Store
+                                },
                                 resolve: a.resolve,
                                 resolve_layout: lay_of(8, true).unwrap_or(Layout::Undefined),
                             });
@@ -353,7 +435,10 @@ impl Reference {
                 self.transition(n, &mut imgs);
             }
             if heap {
-                let own: Vec<(ResourceId, u8)> = att_needs.iter().map(|n| (n.res, plane(aspect_index(n.aspect), n.mip))).collect();
+                let own: Vec<(ResourceId, u8)> = att_needs
+                    .iter()
+                    .map(|n| (n.res, plane(aspect_index(n.aspect), n.mip)))
+                    .collect();
                 for (res, pl, len) in self.all_image_planes() {
                     if own.contains(&(res, pl)) {
                         continue;
@@ -367,7 +452,14 @@ impl Reference {
                     let mut l = 0usize;
                     while l < len as usize {
                         if !sampleable(v[l], ab) {
-                            let n = Need { res, aspect: ab, mip: pl % MAX_MIPS, lo: l as u16, hi: l as u16 + 1, layout: preferred_layout(Usage::Sampled, ab) };
+                            let n = Need {
+                                res,
+                                aspect: ab,
+                                mip: pl % MAX_MIPS,
+                                lo: l as u16,
+                                hi: l as u16 + 1,
+                                layout: preferred_layout(Usage::Sampled, ab),
+                            };
                             self.transition(&n, &mut imgs);
                         }
                         l += 1;
@@ -375,7 +467,11 @@ impl Reference {
                 }
             }
             out.image_barriers.extend_from_slice(&imgs);
-            node.pre = BarrierSet { global: Some(FULL), img_start, img_len: imgs.len() as u32 };
+            node.pre = BarrierSet {
+                global: Some(FULL),
+                img_start,
+                img_len: imgs.len() as u32,
+            };
             if let Some(pi) = pass {
                 if safe != Some(SafeReason::InvalidTarget) {
                     node.kind = NodeKind::Pass;
@@ -391,7 +487,11 @@ impl Reference {
                 if let Some(c) = out.stats.safe_by_reason.get_mut(r.index()) {
                     *c += 1;
                 }
-                node.post = BarrierSet { global: Some(FULL), img_start: out.image_barriers.len() as u32, img_len: 0 };
+                node.post = BarrierSet {
+                    global: Some(FULL),
+                    img_start: out.image_barriers.len() as u32,
+                    img_len: 0,
+                };
             }
             match node.kind {
                 NodeKind::Pass => out.stats.passes += 1,
@@ -411,8 +511,26 @@ impl Reference {
     }
 }
 
-fn push_att_tagged(v: &mut Vec<(Need, usize, bool)>, res: ResourceId, r: &ImageRange, layout: Layout, slot: usize, resolve: bool) {
+fn push_att_tagged(
+    v: &mut Vec<(Need, usize, bool)>,
+    res: ResourceId,
+    r: &ImageRange,
+    layout: Layout,
+    slot: usize,
+    resolve: bool,
+) {
     for ab in aspect_bits(r.aspects) {
-        v.push((Need { res, aspect: ab, mip: r.mip_base, lo: r.layer_base, hi: r.layer_base + r.layer_count, layout }, slot, resolve));
+        v.push((
+            Need {
+                res,
+                aspect: ab,
+                mip: r.mip_base,
+                lo: r.layer_base,
+                hi: r.layer_base + r.layer_count,
+                layout,
+            },
+            slot,
+            resolve,
+        ));
     }
 }

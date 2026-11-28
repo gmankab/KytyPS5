@@ -145,10 +145,22 @@ pub const MAX_LAYERS: u32 = 2048;
 
 impl ImageRange {
     pub fn color(mip_base: u8, mip_count: u8) -> Self {
-        ImageRange { aspects: aspect::COLOR, mip_base, mip_count, layer_base: 0, layer_count: 1 }
+        ImageRange {
+            aspects: aspect::COLOR,
+            mip_base,
+            mip_count,
+            layer_base: 0,
+            layer_count: 1,
+        }
     }
     pub fn depth() -> Self {
-        ImageRange { aspects: aspect::DEPTH, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 }
+        ImageRange {
+            aspects: aspect::DEPTH,
+            mip_base: 0,
+            mip_count: 1,
+            layer_base: 0,
+            layer_count: 1,
+        }
     }
     pub fn is_valid(&self) -> bool {
         self.aspects != 0
@@ -166,7 +178,10 @@ impl ImageRange {
 /// The sub-range an access touches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Range {
-    Buffer { offset: u64, len: u64 },
+    Buffer {
+        offset: u64,
+        len: u64,
+    },
     Image(ImageRange),
     /// Unknown guest memory reached through the address page table (wildcard over every
     /// buffer; images are not reachable this way). `res` is ignored.
@@ -219,11 +234,13 @@ impl TargetSet {
         self.color.iter().flatten().all(|a| {
             one_mip(&a.range)
                 && a.range.aspects == aspect::COLOR
-                && a.resolve.is_none_or(|(_, r)| one_mip(&r) && r.aspects == aspect::COLOR)
+                && a.resolve
+                    .is_none_or(|(_, r)| one_mip(&r) && r.aspects == aspect::COLOR)
         }) && self.depth.is_none_or(|a| {
             one_mip(&a.range)
                 && a.range.aspects & aspect::COLOR == 0
-                && a.resolve.is_none_or(|(_, r)| one_mip(&r) && r.aspects == a.range.aspects)
+                && a.resolve
+                    .is_none_or(|(_, r)| one_mip(&r) && r.aspects == a.range.aspects)
         })
     }
 }
@@ -293,19 +310,32 @@ impl SafeReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OpKind {
     /// A draw into `targets[target]`.
-    Draw { target: u32, depth: DepthUse },
-    Dispatch { indirect: bool },
+    Draw {
+        target: u32,
+        depth: DepthUse,
+    },
+    Dispatch {
+        indirect: bool,
+    },
     Copy,
     /// A clear; its single write access names what is cleared. `value` is opaque.
-    Clear { value: u32 },
+    Clear {
+        value: u32,
+    },
     Present,
     Sync(SyncKind),
     /// The resource was created, uploaded or recycled outside the plan and is now in `layout`
     /// (images) with valid (`init`) or undefined contents. The producer guarantees earlier
     /// GPU use of it is complete or ordered.
-    Define { res: ResourceId, layout: Layout, init: bool },
+    Define {
+        res: ResourceId,
+        layout: Layout,
+        init: bool,
+    },
     /// The resource is destroyed; its id may be reused after this point.
-    Retire { res: ResourceId },
+    Retire {
+        res: ResourceId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -322,7 +352,11 @@ impl Op {
     pub fn is_gpu_work(&self) -> bool {
         matches!(
             self.kind,
-            OpKind::Draw { .. } | OpKind::Dispatch { .. } | OpKind::Copy | OpKind::Clear { .. } | OpKind::Present
+            OpKind::Draw { .. }
+                | OpKind::Dispatch { .. }
+                | OpKind::Copy
+                | OpKind::Clear { .. }
+                | OpKind::Present
         )
     }
 }
@@ -364,7 +398,13 @@ impl PlanInput {
         let acc_start = self.accesses.len() as u32;
         let n = acc.len().min(u16::MAX as usize);
         self.accesses.extend_from_slice(&acc[..n]);
-        self.ops.push(Op { kind, acc_start, acc_len: n as u16, flags, safe });
+        self.ops.push(Op {
+            kind,
+            acc_start,
+            acc_len: n as u16,
+            flags,
+            safe,
+        });
     }
 }
 
@@ -404,12 +444,32 @@ fn shader_stages(op: &OpKind, mask: u8) -> Option<u16> {
 /// planner, reference and checker.
 pub fn access_sem(op: &OpKind, a: &Access) -> Option<Sem> {
     let (r, w) = (a.kind.reads(), a.kind.writes());
-    let read_only = |stage: u16, acc: u16| if w { None } else { Some(Sem { stage, access: acc, read: true, write: false }) };
+    let read_only = |stage: u16, acc: u16| {
+        if w {
+            None
+        } else {
+            Some(Sem {
+                stage,
+                access: acc,
+                read: true,
+                write: false,
+            })
+        }
+    };
     // Range validity per usage.
     let range_ok = match a.range {
         Range::Buffer { len, .. } => len > 0 && !matches!(a.usage, Usage::Sampled | Usage::Present),
-        Range::Image(ir) => ir.is_valid() && !matches!(a.usage, Usage::Vertex | Usage::Index | Usage::Indirect | Usage::Uniform),
-        Range::Memory => matches!(a.usage, Usage::Storage | Usage::Uniform | Usage::Indirect | Usage::Vertex | Usage::Index),
+        Range::Image(ir) => {
+            ir.is_valid()
+                && !matches!(
+                    a.usage,
+                    Usage::Vertex | Usage::Index | Usage::Indirect | Usage::Uniform
+                )
+        }
+        Range::Memory => matches!(
+            a.usage,
+            Usage::Storage | Usage::Uniform | Usage::Indirect | Usage::Vertex | Usage::Index
+        ),
         Range::ImageHeap => a.usage == Usage::Sampled,
     };
     if !range_ok {
@@ -421,8 +481,12 @@ pub fn access_sem(op: &OpKind, a: &Access) -> Option<Sem> {
         Usage::Vertex if is_draw => read_only(stage::VERTEX_INPUT, access::VERTEX_READ),
         Usage::Index if is_draw => read_only(stage::VERTEX_INPUT, access::INDEX_READ),
         Usage::Indirect if is_shader_op => read_only(stage::DRAW_INDIRECT, access::INDIRECT_READ),
-        Usage::Uniform if is_shader_op => read_only(shader_stages(op, a.shader)?, access::UNIFORM_READ),
-        Usage::Sampled if is_shader_op => read_only(shader_stages(op, a.shader)?, access::SAMPLED_READ),
+        Usage::Uniform if is_shader_op => {
+            read_only(shader_stages(op, a.shader)?, access::UNIFORM_READ)
+        }
+        Usage::Sampled if is_shader_op => {
+            read_only(shader_stages(op, a.shader)?, access::SAMPLED_READ)
+        }
         Usage::Storage if is_shader_op => {
             let mut acc = 0;
             if r {
@@ -431,7 +495,12 @@ pub fn access_sem(op: &OpKind, a: &Access) -> Option<Sem> {
             if w {
                 acc |= access::STORAGE_WRITE;
             }
-            Some(Sem { stage: shader_stages(op, a.shader)?, access: acc, read: r, write: w })
+            Some(Sem {
+                stage: shader_stages(op, a.shader)?,
+                access: acc,
+                read: r,
+                write: w,
+            })
         }
         Usage::TransferSrc if matches!(op, OpKind::Copy | OpKind::Present) => {
             read_only(stage::TRANSFER, access::TRANSFER_READ)
@@ -440,10 +509,17 @@ pub fn access_sem(op: &OpKind, a: &Access) -> Option<Sem> {
             if a.kind != AccessKind::Write {
                 None
             } else {
-                Some(Sem { stage: stage::TRANSFER, access: access::TRANSFER_WRITE, read: false, write: true })
+                Some(Sem {
+                    stage: stage::TRANSFER,
+                    access: access::TRANSFER_WRITE,
+                    read: false,
+                    write: true,
+                })
             }
         }
-        Usage::Present if matches!(op, OpKind::Present) => read_only(stage::PRESENT, access::PRESENT_READ),
+        Usage::Present if matches!(op, OpKind::Present) => {
+            read_only(stage::PRESENT, access::PRESENT_READ)
+        }
         _ => None,
     }
 }
@@ -505,27 +581,45 @@ pub fn attach_sem(role: AttachRole) -> Sem {
             read: true,
             write: true,
         },
-        AttachRole::DepthRo => {
-            Sem { stage: stage::EARLY_TESTS | stage::LATE_TESTS, access: access::DS_READ, read: true, write: false }
-        }
-        AttachRole::Resolve => {
-            Sem { stage: stage::COLOR_OUTPUT, access: access::COLOR_WRITE, read: false, write: true }
-        }
+        AttachRole::DepthRo => Sem {
+            stage: stage::EARLY_TESTS | stage::LATE_TESTS,
+            access: access::DS_READ,
+            read: true,
+            write: false,
+        },
+        AttachRole::Resolve => Sem {
+            stage: stage::COLOR_OUTPUT,
+            access: access::COLOR_WRITE,
+            read: false,
+            write: true,
+        },
     }
 }
 
 /// Whether an attachment layout is legal for the role.
 pub fn attach_layout_ok(role: AttachRole, layout: Layout) -> bool {
     match role {
-        AttachRole::Color => matches!(layout, Layout::ColorAttachment | Layout::General | Layout::FeedbackLoop),
+        AttachRole::Color => matches!(
+            layout,
+            Layout::ColorAttachment | Layout::General | Layout::FeedbackLoop
+        ),
         AttachRole::Resolve => matches!(
             layout,
-            Layout::ColorAttachment | Layout::DepthAttachment | Layout::General | Layout::FeedbackLoop
+            Layout::ColorAttachment
+                | Layout::DepthAttachment
+                | Layout::General
+                | Layout::FeedbackLoop
         ),
-        AttachRole::DepthRw => matches!(layout, Layout::DepthAttachment | Layout::General | Layout::FeedbackLoop),
+        AttachRole::DepthRw => matches!(
+            layout,
+            Layout::DepthAttachment | Layout::General | Layout::FeedbackLoop
+        ),
         AttachRole::DepthRo => matches!(
             layout,
-            Layout::DepthAttachment | Layout::DepthReadOnly | Layout::General | Layout::FeedbackLoop
+            Layout::DepthAttachment
+                | Layout::DepthReadOnly
+                | Layout::General
+                | Layout::FeedbackLoop
         ),
     }
 }
@@ -552,10 +646,29 @@ pub fn aspect_index(bit: u8) -> u8 {
 
 /// Iterate the single aspect bits of a mask.
 pub fn aspect_bits(mask: u8) -> impl Iterator<Item = u8> {
-    [aspect::COLOR, aspect::DEPTH, aspect::STENCIL].into_iter().filter(move |b| mask & b != 0)
+    [aspect::COLOR, aspect::DEPTH, aspect::STENCIL]
+        .into_iter()
+        .filter(move |b| mask & b != 0)
 }
 
 /// Iterate the stage bits of a mask as indices.
-pub fn stage_indices(mask: u16) -> impl Iterator<Item = usize> {
-    (0..stage::COUNT).filter(move |i| mask & (1 << i) != 0)
+pub fn stage_indices(mask: u16) -> BitIter {
+    BitIter(mask & stage::ALL)
+}
+
+/// Iterator over the set bit positions of a mask.
+#[derive(Clone, Copy, Debug)]
+pub struct BitIter(u16);
+
+impl Iterator for BitIter {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let i = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(i)
+    }
 }

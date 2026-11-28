@@ -119,7 +119,11 @@ impl CSeg {
             lo: 0,
             hi: u64::MAX,
             layout,
-            content: if init { Content::Valid } else { Content::Uninit },
+            content: if init {
+                Content::Valid
+            } else {
+                Content::Uninit
+            },
             w: None,
             r: [CRead::default(); RN],
         }
@@ -196,6 +200,9 @@ const MIXED_OP: u64 = u64::MAX - 2;
 pub struct Checker {
     wildcard: WildcardOrdering,
     tracks: BTreeMap<(ResourceId, u8), Vec<CSeg>>,
+    /// Tracks that may hold writes not visible everywhere or reads not ordered everywhere;
+    /// global barriers and wildcard checks only visit these.
+    pending: std::collections::BTreeSet<(ResourceId, u8)>,
     defaults: BTreeMap<ResourceId, (Layout, bool)>,
     wild_w: Vec<CWrite>,
     wild_r: Reads,
@@ -222,6 +229,7 @@ impl Checker {
         Checker {
             wildcard,
             tracks: BTreeMap::new(),
+            pending: Default::default(),
             defaults: BTreeMap::new(),
             wild_w: Vec::new(),
             wild_r: [CRead::default(); RN],
@@ -238,14 +246,26 @@ impl Checker {
 
     fn violate(&mut self, kind: ViolationKind, res: ResourceId, detail: impl Into<String>) {
         if self.violations.len() < self.max_violations {
-            self.violations.push(Violation { kind, node: self.cur_node, op: self.cur_op, res, detail: detail.into() });
+            self.violations.push(Violation {
+                kind,
+                node: self.cur_node,
+                op: self.cur_op,
+                res,
+                detail: detail.into(),
+            });
         }
     }
 
     fn segs(&mut self, res: ResourceId, pl: u8, image: bool) -> &mut Vec<CSeg> {
-        let (l, init) = self.defaults.get(&res).copied().unwrap_or((Layout::Undefined, false));
+        let (l, init) = self
+            .defaults
+            .get(&res)
+            .copied()
+            .unwrap_or((Layout::Undefined, false));
         let l = if image { l } else { Layout::Undefined };
-        self.tracks.entry((res, pl)).or_insert_with(|| vec![CSeg::new(l, init)])
+        self.tracks
+            .entry((res, pl))
+            .or_insert_with(|| vec![CSeg::new(l, init)])
     }
 
     fn split(v: &mut Vec<CSeg>, lo: u64, hi: u64) -> (usize, usize) {
@@ -281,8 +301,18 @@ impl Checker {
         let mut expect = 0u32;
         for (ni, node) in plan.nodes.iter().enumerate() {
             self.cur_node = ni as u32;
-            if node.ops_start != expect || node.ops_end < node.ops_start || node.ops_end as usize > input.ops.len() {
-                self.violate(ViolationKind::NodeOrder, 0, format!("node covers {}..{}, expected start {}", node.ops_start, node.ops_end, expect));
+            if node.ops_start != expect
+                || node.ops_end < node.ops_start
+                || node.ops_end as usize > input.ops.len()
+            {
+                self.violate(
+                    ViolationKind::NodeOrder,
+                    0,
+                    format!(
+                        "node covers {}..{}, expected start {}",
+                        node.ops_start, node.ops_end, expect
+                    ),
+                );
                 break;
             }
             expect = node.ops_end;
@@ -326,7 +356,11 @@ impl Checker {
             rep.nodes += 1;
         }
         if expect as usize != input.ops.len() && self.violations.is_empty() {
-            self.violate(ViolationKind::NodeOrder, 0, format!("nodes end at op {expect} of {}", input.ops.len()));
+            self.violate(
+                ViolationKind::NodeOrder,
+                0,
+                format!("nodes end at op {expect} of {}", input.ops.len()),
+            );
         }
         self.check_batches(input, plan);
         self.node_base += plan.nodes.len() as u64;
@@ -350,8 +384,18 @@ impl Checker {
             .collect();
         let mut waits_seen = 0usize;
         for b in &plan.batches {
-            if b.node_start != next || b.node_end <= b.node_start || b.node_end as usize > plan.nodes.len() {
-                self.violate(ViolationKind::Batch, 0, format!("batch {}..{} not contiguous (expected {next})", b.node_start, b.node_end));
+            if b.node_start != next
+                || b.node_end <= b.node_start
+                || b.node_end as usize > plan.nodes.len()
+            {
+                self.violate(
+                    ViolationKind::Batch,
+                    0,
+                    format!(
+                        "batch {}..{} not contiguous (expected {next})",
+                        b.node_start, b.node_end
+                    ),
+                );
                 return;
             }
             next = b.node_end;
@@ -359,29 +403,58 @@ impl Checker {
             let last = plan.nodes[b.node_end as usize - 1];
             let s = b.labels_start as usize;
             let got = plan.labels.get(s..s + b.labels_len as usize).unwrap_or(&[]);
-            let want: Vec<u32> = label_ops[label_cursor..].iter().copied().take_while(|&l| l < last.ops_end).collect();
+            let want: Vec<u32> = label_ops[label_cursor..]
+                .iter()
+                .copied()
+                .take_while(|&l| l < last.ops_end)
+                .collect();
             if got != want.as_slice() || want.first().is_some_and(|&l| l < first.ops_start) {
-                self.violate(ViolationKind::Batch, 0, format!("batch labels {got:?} != {want:?}"));
+                self.violate(
+                    ViolationKind::Batch,
+                    0,
+                    format!("batch labels {got:?} != {want:?}"),
+                );
             }
             label_cursor += want.len();
             if let Some(w) = b.wait {
-                if w != first.ops_start || !matches!(input.ops.get(w as usize).map(|o| o.kind), Some(OpKind::Sync(SyncKind::Wait { .. }))) {
-                    self.violate(ViolationKind::Batch, 0, format!("batch wait {w} is not the first op of the batch"));
+                if w != first.ops_start
+                    || !matches!(
+                        input.ops.get(w as usize).map(|o| o.kind),
+                        Some(OpKind::Sync(SyncKind::Wait { .. }))
+                    )
+                {
+                    self.violate(
+                        ViolationKind::Batch,
+                        0,
+                        format!("batch wait {w} is not the first op of the batch"),
+                    );
                 }
                 waits_seen += 1;
             }
             for n in &plan.nodes[b.node_start as usize..b.node_end as usize - 1] {
                 if n.kind == NodeKind::Present {
-                    self.violate(ViolationKind::Batch, 0, "present is not the last node of its batch");
+                    self.violate(
+                        ViolationKind::Batch,
+                        0,
+                        "present is not the last node of its batch",
+                    );
                 }
             }
         }
         if next as usize != plan.nodes.len() {
             self.violate(ViolationKind::Batch, 0, "batches do not cover all nodes");
         }
-        let waits = input.ops.iter().filter(|o| matches!(o.kind, OpKind::Sync(SyncKind::Wait { .. }))).count();
+        let waits = input
+            .ops
+            .iter()
+            .filter(|o| matches!(o.kind, OpKind::Sync(SyncKind::Wait { .. })))
+            .count();
         if waits != waits_seen {
-            self.violate(ViolationKind::Batch, 0, format!("{waits} waits, {waits_seen} batch waits"));
+            self.violate(
+                ViolationKind::Batch,
+                0,
+                format!("{waits} waits, {waits_seen} batch waits"),
+            );
         }
         if label_cursor != label_ops.len() {
             self.violate(ViolationKind::Batch, 0, "labels not all signalled");
@@ -393,14 +466,33 @@ impl Checker {
     fn apply_set(&mut self, plan: &Plan, set: &BarrierSet, nid: u64, rep: &mut CheckReport) {
         if let Some(g) = set.global {
             rep.barriers_applied += 1;
-            let b = Bar { src_s: g.src_stage, src_a: g.src_access, dst_s: g.dst_stage, dst_a: g.dst_access };
-            for v in self.tracks.values_mut() {
+            let b = Bar {
+                src_s: g.src_stage,
+                src_a: g.src_access,
+                dst_s: g.dst_stage,
+                dst_a: g.dst_access,
+            };
+            let mut settled = Vec::new();
+            for k in &self.pending {
+                let Some(v) = self.tracks.get_mut(k) else {
+                    settled.push(*k);
+                    continue;
+                };
+                let mut clean = true;
                 for s in v.iter_mut() {
                     if let Some(w) = s.w.as_mut() {
                         bar_write(w, &b);
+                        clean &= w.ordered == stage::ALL && w.vis == [access::ALL; stage::COUNT];
                     }
                     bar_reads(&mut s.r, &b);
+                    clean &= s.r.iter().all(|r| !r.present || r.ordered == stage::ALL);
                 }
+                if clean {
+                    settled.push(*k);
+                }
+            }
+            for k in settled {
+                self.pending.remove(&k);
             }
             for w in &mut self.wild_w {
                 bar_write(w, &b);
@@ -416,20 +508,33 @@ impl Checker {
     }
 
     fn image_barrier(&mut self, ib: &ImageBarrier, nid: u64) {
-        let b = Bar { src_s: ib.src_stage, src_a: ib.src_access, dst_s: ib.dst_stage, dst_a: ib.dst_access };
+        let b = Bar {
+            src_s: ib.src_stage,
+            src_a: ib.src_access,
+            dst_s: ib.dst_stage,
+            dst_a: ib.dst_access,
+        };
         let ok_range = ib.mip_count >= 1
             && ib.mip_base as u32 + ib.mip_count as u32 <= MAX_MIPS as u32
             && ib.layer_count >= 1
             && matches!(ib.aspect, aspect::COLOR | aspect::DEPTH | aspect::STENCIL);
         if !ok_range {
-            self.violate(ViolationKind::TransitionOldLayout, ib.res, "malformed image barrier");
+            self.violate(
+                ViolationKind::TransitionOldLayout,
+                ib.res,
+                "malformed image barrier",
+            );
             return;
         }
         let transition = ib.old != ib.new || ib.old == Layout::Undefined;
         // Exec dependency on the global heap-read record (image barriers order all prior work).
         let heap_ok = (0..RN).all(|i| read_ordered_before(i, &self.heap_r[i], &b));
         if transition && !heap_ok {
-            let d = format!("transition not ordered after image-heap reads {:?} src {:#x}", self.heap_r.iter().filter(|r| r.present).collect::<Vec<_>>(), ib.src_stage);
+            let d = format!(
+                "transition not ordered after image-heap reads {:?} src {:#x}",
+                self.heap_r.iter().filter(|r| r.present).collect::<Vec<_>>(),
+                ib.src_stage
+            );
             self.violate(ViolationKind::TransitionUnordered, ib.res, d);
         }
         bar_reads(&mut self.heap_r, &b);
@@ -437,12 +542,20 @@ impl Checker {
         let mut errs: Vec<(ViolationKind, String)> = Vec::new();
         for mip in ib.mip_base..ib.mip_base + ib.mip_count {
             let pl = plane(aspect_index(ib.aspect), mip);
+            self.pending.insert((ib.res, pl));
             let v = self.segs(ib.res, pl, true);
-            let (a, bb) = Self::split(v, ib.layer_base as u64, ib.layer_base as u64 + ib.layer_count as u64);
+            let (a, bb) = Self::split(
+                v,
+                ib.layer_base as u64,
+                ib.layer_base as u64 + ib.layer_count as u64,
+            );
             for s in &mut v[a..bb] {
                 if transition {
                     if ib.old != Layout::Undefined && ib.old != s.layout {
-                        errs.push((ViolationKind::TransitionOldLayout, format!("old {:?} but current {:?} (mip {mip})", ib.old, s.layout)));
+                        errs.push((
+                            ViolationKind::TransitionOldLayout,
+                            format!("old {:?} but current {:?} (mip {mip})", ib.old, s.layout),
+                        ));
                     }
                     if let Some(w) = &s.w {
                         if !write_ordered_before(w, &b) {
@@ -451,7 +564,10 @@ impl Checker {
                     }
                     for (i, rd) in s.r.iter().enumerate() {
                         if !read_ordered_before(i, rd, &b) {
-                            errs.push((ViolationKind::TransitionUnordered, format!("transition not after read at stage bit {i}")));
+                            errs.push((
+                                ViolationKind::TransitionUnordered,
+                                format!("transition not after read at stage bit {i}"),
+                            ));
                         }
                     }
                     s.layout = ib.new;
@@ -490,46 +606,90 @@ impl Checker {
 
     // ------------------------------------------------------------------ passes
 
-    fn pass_atts(p: &PassInfo) -> Vec<(ResourceId, ImageRange, Layout, AttachRole, LoadOp, StoreOp)> {
+    fn pass_atts(
+        p: &PassInfo,
+    ) -> Vec<(ResourceId, ImageRange, Layout, AttachRole, LoadOp, StoreOp)> {
         let mut v = Vec::new();
         for a in p.color.iter().flatten() {
             v.push((a.res, a.range, a.layout, AttachRole::Color, a.load, a.store));
             if let Some((rr, rg)) = a.resolve {
-                v.push((rr, rg, a.resolve_layout, AttachRole::Resolve, LoadOp::DontCare, StoreOp::Store));
+                v.push((
+                    rr,
+                    rg,
+                    a.resolve_layout,
+                    AttachRole::Resolve,
+                    LoadOp::DontCare,
+                    StoreOp::Store,
+                ));
             }
         }
         if let Some(a) = p.depth {
-            let role = if a.layout == Layout::DepthReadOnly { AttachRole::DepthRo } else { AttachRole::DepthRw };
+            let role = if a.layout == Layout::DepthReadOnly {
+                AttachRole::DepthRo
+            } else {
+                AttachRole::DepthRw
+            };
             v.push((a.res, a.range, a.layout, role, a.load, a.store));
             if let Some((rr, rg)) = a.resolve {
-                v.push((rr, rg, a.resolve_layout, AttachRole::Resolve, LoadOp::DontCare, StoreOp::Store));
+                v.push((
+                    rr,
+                    rg,
+                    a.resolve_layout,
+                    AttachRole::Resolve,
+                    LoadOp::DontCare,
+                    StoreOp::Store,
+                ));
             }
         }
         v
     }
 
-    fn pass_begin(&mut self, input: &PlanInput, node: &Node, p: &PassInfo, nid: u64, rep: &mut CheckReport) {
+    fn pass_begin(
+        &mut self,
+        input: &PlanInput,
+        node: &Node,
+        p: &PassInfo,
+        nid: u64,
+        rep: &mut CheckReport,
+    ) {
         let Some(ts) = input.targets.get(p.target as usize) else {
             self.violate(ViolationKind::PassTarget, 0, "pass target out of range");
             return;
         };
-        let same = ts.color.iter().zip(p.color.iter()).all(|(t, a)| match (t, a) {
-            (None, None) => true,
-            (Some(t), Some(a)) => t.res == a.res && t.range == a.range && t.resolve == a.resolve,
-            _ => false,
-        }) && match (ts.depth, p.depth) {
-            (None, None) => true,
-            (Some(t), Some(a)) => t.res == a.res && t.range == a.range && t.resolve == a.resolve,
-            _ => false,
-        };
+        let same = ts
+            .color
+            .iter()
+            .zip(p.color.iter())
+            .all(|(t, a)| match (t, a) {
+                (None, None) => true,
+                (Some(t), Some(a)) => {
+                    t.res == a.res && t.range == a.range && t.resolve == a.resolve
+                }
+                _ => false,
+            })
+            && match (ts.depth, p.depth) {
+                (None, None) => true,
+                (Some(t), Some(a)) => {
+                    t.res == a.res && t.range == a.range && t.resolve == a.resolve
+                }
+                _ => false,
+            };
         if !same {
-            self.violate(ViolationKind::PassTarget, 0, "pass attachments differ from the target set");
+            self.violate(
+                ViolationKind::PassTarget,
+                0,
+                "pass attachments differ from the target set",
+            );
             return;
         }
         let fb = node.safe.is_some();
         for (res, range, layout, role, load, _store) in Self::pass_atts(p) {
             if !attach_layout_ok(role, layout) {
-                self.violate(ViolationKind::PassLayout, res, format!("{layout:?} illegal for {role:?}"));
+                self.violate(
+                    ViolationKind::PassLayout,
+                    res,
+                    format!("{layout:?} illegal for {role:?}"),
+                );
             }
             let sem = attach_sem(role);
             let acc = match (role, load) {
@@ -556,7 +716,11 @@ impl Checker {
                                 && input.op_accesses(o)[0].range == Range::Image(range)
                         });
                     if !ok || role == AttachRole::DepthRo {
-                        self.violate(ViolationKind::ClearMismatch, res, "load-op clear does not name a clear of this attachment in the pass");
+                        self.violate(
+                            ViolationKind::ClearMismatch,
+                            res,
+                            "load-op clear does not name a clear of this attachment in the pass",
+                        );
                     }
                     Some(CAcc {
                         stage: sem.stage,
@@ -568,7 +732,7 @@ impl Checker {
                         aspect: 0,
                         fb,
                         load_or_store: true,
-                    cpu: false,
+                        cpu: false,
                     })
                 }
                 (_, LoadOp::DontCare) => {
@@ -576,9 +740,16 @@ impl Checker {
                     for ab in aspect_bits(range.aspects) {
                         let v = self.segs(res, plane(aspect_index(ab), range.mip_base), true);
                         let a = v.partition_point(|s| s.hi <= range.layer_base as u64);
-                        let valid = v[a..].iter().take_while(|s| s.lo < range.layer_end()).any(|s| s.content == Content::Valid);
+                        let valid = v[a..]
+                            .iter()
+                            .take_while(|s| s.lo < range.layer_end())
+                            .any(|s| s.content == Content::Valid);
                         if valid {
-                            self.violate(ViolationKind::DontCareDiscards, res, "DONT_CARE load on valid contents");
+                            self.violate(
+                                ViolationKind::DontCareDiscards,
+                                res,
+                                "DONT_CARE load on valid contents",
+                            );
                         }
                     }
                     Some(CAcc {
@@ -591,7 +762,7 @@ impl Checker {
                         aspect: 0,
                         fb,
                         load_or_store: true,
-                    cpu: false,
+                        cpu: false,
                     })
                 }
             };
@@ -599,9 +770,16 @@ impl Checker {
             for ab in aspect_bits(range.aspects) {
                 let v = self.segs(res, plane(aspect_index(ab), range.mip_base), true);
                 let a = v.partition_point(|s| s.hi <= range.layer_base as u64);
-                let bad = v[a..].iter().take_while(|s| s.lo < range.layer_end()).any(|s| s.layout != layout);
+                let bad = v[a..]
+                    .iter()
+                    .take_while(|s| s.lo < range.layer_end())
+                    .any(|s| s.layout != layout);
                 if bad {
-                    self.violate(ViolationKind::PassLayout, res, format!("attachment not in {layout:?} at pass begin"));
+                    self.violate(
+                        ViolationKind::PassLayout,
+                        res,
+                        format!("attachment not in {layout:?} at pass begin"),
+                    );
                 }
             }
             if let Some(mut acc) = acc {
@@ -630,7 +808,7 @@ impl Checker {
                         aspect: 0,
                         fb: false,
                         load_or_store: true,
-                    cpu: false,
+                        cpu: false,
                     };
                     self.image_access(res, &range, acc, nid, rep, &[]);
                 }
@@ -650,7 +828,15 @@ impl Checker {
 
     // ------------------------------------------------------------------ ops
 
-    fn op(&mut self, input: &PlanInput, node: &Node, pass: Option<&PassInfo>, oi: u32, nid: u64, rep: &mut CheckReport) {
+    fn op(
+        &mut self,
+        input: &PlanInput,
+        node: &Node,
+        pass: Option<&PassInfo>,
+        oi: u32,
+        nid: u64,
+        rep: &mut CheckReport,
+    ) {
         let op = input.ops[oi as usize];
         let gop = self.op_base + oi as u64;
         match op.kind {
@@ -662,16 +848,28 @@ impl Checker {
             }
             OpKind::Define { res, layout, init } => {
                 self.defaults.insert(res, (layout, init));
-                let keys: Vec<_> = self.tracks.range((res, 0)..=(res, u8::MAX)).map(|(k, _)| *k).collect();
+                let keys: Vec<_> = self
+                    .tracks
+                    .range((res, 0)..=(res, u8::MAX))
+                    .map(|(k, _)| *k)
+                    .collect();
                 for k in keys {
-                    let l = if k.1 == BUFFER_PLANE { Layout::Undefined } else { layout };
+                    let l = if k.1 == BUFFER_PLANE {
+                        Layout::Undefined
+                    } else {
+                        layout
+                    };
                     self.tracks.insert(k, vec![CSeg::new(l, init)]);
                 }
                 return;
             }
             OpKind::Retire { res } => {
                 self.defaults.remove(&res);
-                let keys: Vec<_> = self.tracks.range((res, 0)..=(res, u8::MAX)).map(|(k, _)| *k).collect();
+                let keys: Vec<_> = self
+                    .tracks
+                    .range((res, 0)..=(res, u8::MAX))
+                    .map(|(k, _)| *k)
+                    .collect();
                 for k in keys {
                     self.tracks.remove(&k);
                 }
@@ -681,14 +879,22 @@ impl Checker {
         }
         // Node kind rules.
         let kind_ok = match op.kind {
-            OpKind::Draw { .. } => node.kind == NodeKind::Pass || (node.kind == NodeKind::Empty && node.safe == Some(SafeReason::InvalidTarget)),
+            OpKind::Draw { .. } => {
+                node.kind == NodeKind::Pass
+                    || (node.kind == NodeKind::Empty
+                        && node.safe == Some(SafeReason::InvalidTarget))
+            }
             OpKind::Dispatch { .. } | OpKind::Copy => node.kind == NodeKind::Group,
             OpKind::Clear { .. } => matches!(node.kind, NodeKind::Group | NodeKind::Pass),
             OpKind::Present => node.kind == NodeKind::Present,
             _ => true,
         };
         if !kind_ok {
-            self.violate(ViolationKind::NodeKind, 0, format!("{:?} in a {:?} node", op.kind, node.kind));
+            self.violate(
+                ViolationKind::NodeKind,
+                0,
+                format!("{:?} in a {:?} node", op.kind, node.kind),
+            );
             return;
         }
         if node.kind == NodeKind::Empty {
@@ -700,11 +906,20 @@ impl Checker {
         if let (OpKind::Clear { .. }, Some(p)) = (op.kind, pass) {
             let acc = input.op_accesses(&op);
             let hit = match (acc.len(), acc.first()) {
-                (1, Some(a)) => atts.iter().find(|x| Range::Image(x.1) == a.range && x.0 == a.res && x.3 != AttachRole::Resolve).copied(),
+                (1, Some(a)) => atts
+                    .iter()
+                    .find(|x| {
+                        Range::Image(x.1) == a.range && x.0 == a.res && x.3 != AttachRole::Resolve
+                    })
+                    .copied(),
                 _ => None,
             };
             let Some((res, range, _l, role, load, _)) = hit else {
-                self.violate(ViolationKind::ClearMismatch, 0, "clear in a pass is not an attachment of it");
+                self.violate(
+                    ViolationKind::ClearMismatch,
+                    0,
+                    "clear in a pass is not an attachment of it",
+                );
                 return;
             };
             let _ = p;
@@ -712,7 +927,11 @@ impl Checker {
                 return;
             }
             if role == AttachRole::DepthRo {
-                self.violate(ViolationKind::ClearMismatch, res, "clear of a read-only depth attachment");
+                self.violate(
+                    ViolationKind::ClearMismatch,
+                    res,
+                    "clear of a read-only depth attachment",
+                );
                 return;
             }
             let sem = attach_sem(role);
@@ -732,9 +951,14 @@ impl Checker {
             return;
         }
         if let (OpKind::Draw { target, .. }, Some(p)) = (op.kind, pass) {
-            let same = target == p.target || input.targets.get(target as usize) == input.targets.get(p.target as usize);
+            let same = target == p.target
+                || input.targets.get(target as usize) == input.targets.get(p.target as usize);
             if !same {
-                self.violate(ViolationKind::PassTarget, 0, "draw target differs from its pass");
+                self.violate(
+                    ViolationKind::PassTarget,
+                    0,
+                    "draw target differs from its pass",
+                );
                 return;
             }
         }
@@ -746,7 +970,11 @@ impl Checker {
         for a in input.op_accesses(&op) {
             let Some(sem) = access_sem(&op.kind, a) else {
                 if node.safe.is_none() {
-                    self.violate(ViolationKind::InvalidAccessInFastLane, a.res, "malformed access outside the safe lane");
+                    self.violate(
+                        ViolationKind::InvalidAccessInFastLane,
+                        a.res,
+                        "malformed access outside the safe lane",
+                    );
                 }
                 continue;
             };
@@ -794,7 +1022,11 @@ impl Checker {
                     },
                 };
                 if !attach_layout_ok(role, layout) {
-                    self.violate(ViolationKind::PassLayout, res, format!("draw uses {role:?} in a {layout:?} attachment"));
+                    self.violate(
+                        ViolationKind::PassLayout,
+                        res,
+                        format!("draw uses {role:?} in a {layout:?} attachment"),
+                    );
                 }
                 let sem = attach_sem(role);
                 list.push((
@@ -810,20 +1042,24 @@ impl Checker {
                         aspect: 0,
                         fb,
                         load_or_store: false,
-                cpu: false,
+                        cpu: false,
                     },
                 ));
             }
         }
         let own: Vec<(ResourceId, u8)> = atts
             .iter()
-            .flat_map(|x| aspect_bits(x.1.aspects).map(move |ab| (x.0, plane(aspect_index(ab), x.1.mip_base))))
+            .flat_map(|x| {
+                aspect_bits(x.1.aspects).map(move |ab| (x.0, plane(aspect_index(ab), x.1.mip_base)))
+            })
             .collect();
         // Check phase.
         for &(res, range, acc) in &list {
             rep.accesses_checked += 1;
             match range {
-                Range::Buffer { offset, len } => self.buffer_check(res, offset, offset.saturating_add(len), acc, nid, gop),
+                Range::Buffer { offset, len } => {
+                    self.buffer_check(res, offset, offset.saturating_add(len), acc, nid, gop)
+                }
                 Range::Image(r) => self.image_check(res, &r, acc, nid, gop),
                 _ => {}
             }
@@ -841,11 +1077,29 @@ impl Checker {
                     continue;
                 }
                 match range {
-                    Range::Buffer { offset, len } => self.update(res, BUFFER_PLANE, false, offset, offset.saturating_add(len), acc, nid, gop),
+                    Range::Buffer { offset, len } => self.update(
+                        res,
+                        BUFFER_PLANE,
+                        false,
+                        offset,
+                        offset.saturating_add(len),
+                        acc,
+                        nid,
+                        gop,
+                    ),
                     Range::Image(r) => {
                         for ab in aspect_bits(r.aspects) {
                             for mip in r.mip_base..r.mip_base + r.mip_count {
-                                self.update(res, plane(aspect_index(ab), mip), true, r.layer_base as u64, r.layer_end(), acc, nid, gop);
+                                self.update(
+                                    res,
+                                    plane(aspect_index(ab), mip),
+                                    true,
+                                    r.layer_base as u64,
+                                    r.layer_end(),
+                                    acc,
+                                    nid,
+                                    gop,
+                                );
                             }
                         }
                     }
@@ -868,18 +1122,44 @@ impl Checker {
                 vis: [0; stage::COUNT],
             });
         }
-        add_reads(&mut self.wild_r, wild_r, nid, gop, epoch, false, false, false);
+        add_reads(
+            &mut self.wild_r,
+            wild_r,
+            nid,
+            gop,
+            epoch,
+            false,
+            false,
+            false,
+        );
         add_reads(&mut self.heap_r, heap, nid, gop, epoch, false, false, false);
     }
 
-    fn image_access(&mut self, res: ResourceId, r: &ImageRange, acc: CAcc, nid: u64, rep: &mut CheckReport, _own: &[(ResourceId, u8)]) {
+    fn image_access(
+        &mut self,
+        res: ResourceId,
+        r: &ImageRange,
+        acc: CAcc,
+        nid: u64,
+        rep: &mut CheckReport,
+        _own: &[(ResourceId, u8)],
+    ) {
         rep.accesses_checked += 1;
         let gop = self.op_base + self.cur_op as u64;
         let gop = if acc.load_or_store { u64::MAX - 1 } else { gop };
         self.image_check(res, r, acc, nid, gop);
         for ab in aspect_bits(r.aspects) {
             for mip in r.mip_base..r.mip_base + r.mip_count {
-                self.update(res, plane(aspect_index(ab), mip), true, r.layer_base as u64, r.layer_end(), acc, nid, gop);
+                self.update(
+                    res,
+                    plane(aspect_index(ab), mip),
+                    true,
+                    r.layer_base as u64,
+                    r.layer_end(),
+                    acc,
+                    nid,
+                    gop,
+                );
             }
         }
     }
@@ -889,7 +1169,16 @@ impl Checker {
             for mip in r.mip_base..r.mip_base + r.mip_count {
                 let mut a2 = acc;
                 a2.aspect = ab;
-                self.seg_check(res, plane(aspect_index(ab), mip), true, r.layer_base as u64, r.layer_end(), a2, nid, gop);
+                self.seg_check(
+                    res,
+                    plane(aspect_index(ab), mip),
+                    true,
+                    r.layer_base as u64,
+                    r.layer_end(),
+                    a2,
+                    nid,
+                    gop,
+                );
             }
         }
         if acc.write {
@@ -897,7 +1186,9 @@ impl Checker {
             let mut bad = false;
             for (i, rd) in self.heap_r.iter().enumerate() {
                 let last = i < stage::COUNT;
-                if !rd.present || (last && (rd.op == gop || (acc.attach.is_some() && rd.node_min == nid))) {
+                if !rd.present
+                    || (last && (rd.op == gop || (acc.attach.is_some() && rd.node_min == nid)))
+                {
                     continue;
                 }
                 if rd.ordered & acc.stage != acc.stage {
@@ -905,7 +1196,11 @@ impl Checker {
                 }
             }
             if bad {
-                self.violate(ViolationKind::Heap, res, "image write not ordered after image-heap reads");
+                self.violate(
+                    ViolationKind::Heap,
+                    res,
+                    "image write not ordered after image-heap reads",
+                );
             }
         }
     }
@@ -925,7 +1220,11 @@ impl Checker {
         }
         if acc.write {
             for rd in &self.wild_r {
-                if rd.present && rd.op != gop && rd.epoch_min < e && rd.ordered & acc.stage != acc.stage {
+                if rd.present
+                    && rd.op != gop
+                    && rd.epoch_min < e
+                    && rd.ordered & acc.stage != acc.stage
+                {
                     bad = Some("buffer write not ordered after an earlier wildcard read");
                 }
             }
@@ -946,10 +1245,13 @@ impl Checker {
             acc |= access::STORAGE_WRITE;
         }
         let mut bad: Option<(ResourceId, &'static str)> = None;
-        for (&(res, pl), v) in &self.tracks {
+        for &(res, pl) in &self.pending {
             if pl != BUFFER_PLANE {
                 continue;
             }
+            let Some(v) = self.tracks.get(&(res, pl)) else {
+                continue;
+            };
             for s in v {
                 if let Some(w) = &s.w {
                     if w.op != gop && w.epoch < e && !covered(&w.vis, st, acc) {
@@ -958,8 +1260,16 @@ impl Checker {
                 }
                 if ww != 0 {
                     for rd in &s.r {
-                        if rd.present && !rd.cpu && rd.op != gop && rd.epoch_min < e && rd.ordered & ww != ww {
-                            bad = Some((res, "wildcard write not ordered after an earlier buffer read"));
+                        if rd.present
+                            && !rd.cpu
+                            && rd.op != gop
+                            && rd.epoch_min < e
+                            && rd.ordered & ww != ww
+                        {
+                            bad = Some((
+                                res,
+                                "wildcard write not ordered after an earlier buffer read",
+                            ));
                         }
                     }
                 }
@@ -973,7 +1283,10 @@ impl Checker {
         if ww != 0 {
             for rd in &self.wild_r {
                 if rd.present && rd.op != gop && rd.epoch_min < e && rd.ordered & ww != ww {
-                    bad = Some((0, "wildcard write not ordered after an earlier wildcard read"));
+                    bad = Some((
+                        0,
+                        "wildcard write not ordered after an earlier wildcard read",
+                    ));
                 }
             }
         }
@@ -995,7 +1308,11 @@ impl Checker {
             };
             for s in v {
                 // Never-touched layers (possibly beyond the image's real extent) are not read.
-                if s.lo >= MAX_LAYERS as u64 || (s.layout == Layout::Undefined && s.content != Content::Valid && s.w.is_none()) {
+                if s.lo >= MAX_LAYERS as u64
+                    || (s.layout == Layout::Undefined
+                        && s.content != Content::Valid
+                        && s.w.is_none())
+                {
                     continue;
                 }
                 if !sampleable(s.layout, ab) {
@@ -1004,7 +1321,10 @@ impl Checker {
                 if let Some(w) = &s.w {
                     // A layout transition of contents never written carries no data.
                     let empty_transition = w.op == u64::MAX && s.content != Content::Valid;
-                    if w.op != gop && !empty_transition && !covered(&w.vis, st, access::SAMPLED_READ) {
+                    if w.op != gop
+                        && !empty_transition
+                        && !covered(&w.vis, st, access::SAMPLED_READ)
+                    {
                         bad = Some((res, "image-heap read does not see a write".into()));
                     }
                 }
@@ -1016,7 +1336,17 @@ impl Checker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn seg_check(&mut self, res: ResourceId, pl: u8, image: bool, lo: u64, hi: u64, acc: CAcc, nid: u64, gop: u64) {
+    fn seg_check(
+        &mut self,
+        res: ResourceId,
+        pl: u8,
+        image: bool,
+        lo: u64,
+        hi: u64,
+        acc: CAcc,
+        nid: u64,
+        gop: u64,
+    ) {
         let mut errs: Vec<(ViolationKind, String)> = Vec::new();
         let v = self.segs(res, pl, image);
         let a = v.partition_point(|s| s.hi <= lo);
@@ -1027,19 +1357,33 @@ impl Checker {
                     None => layout_ok(acc.usage, acc.aspect, s.layout, acc.fb),
                 };
                 if !ok {
-                    errs.push((ViolationKind::LayoutMismatch, format!("{:?} access in {:?} (plane {pl})", acc.usage, s.layout)));
+                    errs.push((
+                        ViolationKind::LayoutMismatch,
+                        format!("{:?} access in {:?} (plane {pl})", acc.usage, s.layout),
+                    ));
                 }
             }
             if acc.read && s.content == Content::Destroyed {
-                errs.push((ViolationKind::ContentDestroyed, "read of discarded contents".into()));
+                errs.push((
+                    ViolationKind::ContentDestroyed,
+                    "read of discarded contents".into(),
+                ));
             }
             let fb_layout = matches!(s.layout, Layout::FeedbackLoop | Layout::General);
             if let Some(w) = &s.w {
                 let same_op = w.op == gop && gop != u64::MAX - 1;
                 let raster = w.attach && acc.attach.is_some() && w.node == nid;
-                let feedback = w.node == nid && fb_layout && (w.attach || w.fb) && (acc.attach.is_some() || acc.fb) && (w.fb || acc.fb);
+                let feedback = w.node == nid
+                    && fb_layout
+                    && (w.attach || w.fb)
+                    && (acc.attach.is_some() || acc.fb)
+                    && (w.fb || acc.fb);
                 if !same_op && !raster && !feedback && !covered(&w.vis, acc.stage, acc.access) {
-                    let k = if acc.write { ViolationKind::WriteUnordered } else { ViolationKind::ReadNotVisible };
+                    let k = if acc.write {
+                        ViolationKind::WriteUnordered
+                    } else {
+                        ViolationKind::ReadNotVisible
+                    };
                     errs.push((k, format!("stage {:#x} access {:#x} after write stage {:#x} (plane {pl}, layers {}..{})", acc.stage, acc.access, w.stage, s.lo, s.hi)));
                 }
             }
@@ -1050,9 +1394,17 @@ impl Checker {
                         continue;
                     }
                     let raster = last && rd.attach && acc.attach.is_some() && rd.node_min == nid;
-                    let feedback = last && rd.node_min == nid && fb_layout && (rd.attach || rd.fb) && (acc.attach.is_some() || acc.fb) && (rd.fb || acc.fb);
+                    let feedback = last
+                        && rd.node_min == nid
+                        && fb_layout
+                        && (rd.attach || rd.fb)
+                        && (acc.attach.is_some() || acc.fb)
+                        && (rd.fb || acc.fb);
                     if !raster && !feedback && rd.ordered & acc.stage != acc.stage {
-                        errs.push((ViolationKind::WarUnordered, format!("write stage {:#x} not after read (plane {pl})", acc.stage)));
+                        errs.push((
+                            ViolationKind::WarUnordered,
+                            format!("write stage {:#x} not after read (plane {pl})", acc.stage),
+                        ));
                     }
                 }
             }
@@ -1063,8 +1415,19 @@ impl Checker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update(&mut self, res: ResourceId, pl: u8, image: bool, lo: u64, hi: u64, acc: CAcc, nid: u64, gop: u64) {
+    fn update(
+        &mut self,
+        res: ResourceId,
+        pl: u8,
+        image: bool,
+        lo: u64,
+        hi: u64,
+        acc: CAcc,
+        nid: u64,
+        gop: u64,
+    ) {
         let epoch = self.epoch;
+        self.pending.insert((res, pl));
         let v = self.segs(res, pl, image);
         let (a, b) = Self::split(v, lo, hi);
         for s in &mut v[a..b] {
@@ -1084,7 +1447,16 @@ impl Checker {
                 });
                 s.r = [CRead::default(); RN];
             } else if acc.read {
-                add_reads(&mut s.r, acc.stage, nid, gop, epoch, acc.attach.is_some(), acc.fb, acc.cpu);
+                add_reads(
+                    &mut s.r,
+                    acc.stage,
+                    nid,
+                    gop,
+                    epoch,
+                    acc.attach.is_some(),
+                    acc.fb,
+                    acc.cpu,
+                );
             }
         }
     }
@@ -1111,9 +1483,28 @@ fn merge_read(into: &mut CRead, r: &CRead) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_reads(r: &mut Reads, st: u16, nid: u64, gop: u64, epoch: u64, attach: bool, fb: bool, cpu: bool) {
+fn add_reads(
+    r: &mut Reads,
+    st: u16,
+    nid: u64,
+    gop: u64,
+    epoch: u64,
+    attach: bool,
+    fb: bool,
+    cpu: bool,
+) {
     for i in stage_indices(st) {
-        let fresh = CRead { present: true, node: nid, node_min: nid, op: gop, epoch_min: epoch, attach, fb, cpu, ordered: 0 };
+        let fresh = CRead {
+            present: true,
+            node: nid,
+            node_min: nid,
+            op: gop,
+            epoch_min: epoch,
+            attach,
+            fb,
+            cpu,
+            ordered: 0,
+        };
         let last = r[i];
         if last.present && last.node_min == nid {
             merge_read(&mut r[i], &fresh);

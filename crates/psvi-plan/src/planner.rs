@@ -13,10 +13,10 @@
 //! barrier packets, so a wildcard hazard needs a barrier only across a title sync point; it is
 //! then resolved by one full barrier. `Strict` puts a sync point after every op.
 
+use crate::PlanError;
 use crate::fxmap::FxMap;
 use crate::model::*;
 use crate::plan::*;
-use crate::PlanError;
 use serde::{Deserialize, Serialize};
 
 const NO_NODE: u64 = u64::MAX;
@@ -109,13 +109,21 @@ impl Seg {
             w_pre: false,
         }
     }
+    #[inline]
     fn same_state(&self, o: &Seg) -> bool {
-        let (mut a, mut b) = (*self, *o);
-        a.lo = 0;
-        a.hi = 0;
-        b.lo = 0;
-        b.hi = 0;
-        a == b
+        self.w_node == o.w_node
+            && self.r_node == o.r_node
+            && self.trans_node == o.trans_node
+            && self.trans == o.trans
+            && self.w_stage == o.w_stage
+            && self.w_access == o.w_access
+            && self.r_stage == o.r_stage
+            && self.layout == o.layout
+            && self.written == o.written
+            && self.w_attach == o.w_attach
+            && self.w_pre == o.w_pre
+            && self.vis == o.vis
+            && self.r_ord == o.r_ord
     }
     /// Apply a full barrier that sits at the start of node `full`.
     #[inline]
@@ -223,7 +231,11 @@ impl Wild {
         self.set_ww |= self.cur_ww;
         self.set_wr |= self.cur_wr;
         if self.cur_bw | self.cur_br | self.cur_ww | self.cur_wr != 0 {
-            self.set_max = if self.any_set { self.set_max.max(self.cur_max) } else { self.cur_max };
+            self.set_max = if self.any_set {
+                self.set_max.max(self.cur_max)
+            } else {
+                self.cur_max
+            };
             self.any_set = true;
         }
         self.cur_bw = 0;
@@ -330,7 +342,11 @@ impl Planner {
 
     /// Number of live tracked ranges (diagnostics).
     pub fn tracked_segments(&self) -> usize {
-        self.tracks.iter().filter(|t| t.live).map(|t| t.segs.len()).sum()
+        self.tracks
+            .iter()
+            .filter(|t| t.live)
+            .map(|t| t.segs.len())
+            .sum()
     }
 
     /// Plan one input stream. `out` is cleared and reused (its capacity is kept).
@@ -338,7 +354,8 @@ impl Planner {
         input.validate()?;
         out.clear();
         self.target_ok.clear();
-        self.target_ok.extend(input.targets.iter().map(|t| t.is_valid()));
+        self.target_ok
+            .extend(input.targets.iter().map(|t| t.is_valid()));
         self.pending_start = 0;
         self.batch_node_start = 0;
         self.batch_wait = None;
@@ -373,7 +390,11 @@ impl Planner {
         if let Some(&r) = self.res_map.get(&res) {
             return r;
         }
-        let e = ResEntry { planes: Vec::new(), layout: Layout::Undefined, init: false };
+        let e = ResEntry {
+            planes: Vec::new(),
+            layout: Layout::Undefined,
+            init: false,
+        };
         let idx = if let Some(i) = self.free_res.pop() {
             self.res[i as usize] = e;
             i
@@ -396,7 +417,14 @@ impl Planner {
             (if image { e.layout } else { Layout::Undefined }, e.init)
         };
         let dirty = image && !sampleable(layout, aspect_bit_of_plane(plane));
-        let t = Track { res, plane, image, live: true, dirty, segs: vec![Seg::fresh(layout, init)] };
+        let t = Track {
+            res,
+            plane,
+            image,
+            live: true,
+            dirty,
+            segs: vec![Seg::fresh(layout, init)],
+        };
         let idx = if let Some(i) = self.free_tracks.pop() {
             self.tracks[i as usize] = t;
             i
@@ -439,7 +467,9 @@ impl Planner {
     }
 
     fn retire(&mut self, res: ResourceId) {
-        let Some(r) = self.res_map.remove(&res) else { return };
+        let Some(r) = self.res_map.remove(&res) else {
+            return;
+        };
         let planes = std::mem::take(&mut self.res[r as usize].planes);
         for &(plane, t) in &planes {
             self.track_map.remove(&(((res as u64) << 8) | plane as u64));
@@ -635,13 +665,22 @@ impl Planner {
             for x in 0..n {
                 for y in x + 1..n {
                     let (a, b) = (subs[x], subs[y]);
-                    if !a.image || !b.image || a.attach || b.attach || a.track != b.track || a.layout == b.layout || a.hi <= b.lo || b.hi <= a.lo {
+                    if !a.image
+                        || !b.image
+                        || a.attach
+                        || b.attach
+                        || a.track != b.track
+                        || a.layout == b.layout
+                        || a.hi <= b.lo
+                        || b.hi <= a.lo
+                    {
                         continue;
                     }
                     if a.layout == Layout::DepthReadOnly || b.layout == Layout::DepthReadOnly {
                         return false;
                     }
-                    let l = if a.layout == Layout::FeedbackLoop || b.layout == Layout::FeedbackLoop {
+                    let l = if a.layout == Layout::FeedbackLoop || b.layout == Layout::FeedbackLoop
+                    {
                         if !feedback {
                             return false;
                         }
@@ -697,7 +736,9 @@ impl Planner {
             let mip = tr.plane % MAX_MIPS;
             let own = ts.is_some_and(|ts| {
                 ts.color.iter().flatten().chain(ts.depth.iter()).any(|a| {
-                    let hit = |res: ResourceId, r: &ImageRange| res == tr.res && r.aspects & ab != 0 && r.mip_base == mip;
+                    let hit = |res: ResourceId, r: &ImageRange| {
+                        res == tr.res && r.aspects & ab != 0 && r.mip_base == mip
+                    };
                     hit(a.res, &a.range) || a.resolve.is_some_and(|(rr, rg)| hit(rr, &rg))
                 })
             });
@@ -709,30 +750,40 @@ impl Planner {
                     continue;
                 }
                 self.subs.push(Sub {
-                track: t,
-                res: tr.res,
-                lo: g.lo,
-                hi: g.hi.min(MAX_LAYERS as u64),
-                stage: stage::SHADERS,
-                access: access::SAMPLED_READ,
-                read: true,
-                write: false,
-                layout: preferred_layout(Usage::Sampled, ab),
-                image: true,
-                attach: false,
-                feedback_ok: false,
-                discard: false,
-                heap: true,
-                usage: Usage::Sampled,
-                aspect: ab,
-                mip,
-            });
+                    track: t,
+                    res: tr.res,
+                    lo: g.lo,
+                    hi: g.hi.min(MAX_LAYERS as u64),
+                    stage: stage::SHADERS,
+                    access: access::SAMPLED_READ,
+                    read: true,
+                    write: false,
+                    layout: preferred_layout(Usage::Sampled, ab),
+                    image: true,
+                    attach: false,
+                    feedback_ok: false,
+                    discard: false,
+                    heap: true,
+                    usage: Usage::Sampled,
+                    aspect: ab,
+                    mip,
+                });
             }
         }
         self.heap_scratch = cand;
     }
 
-    fn draw(&mut self, input: &PlanInput, i: u32, op: Op, target: u32, depth: DepthUse, info: OpInfo, out: &mut Plan) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        input: &PlanInput,
+        i: u32,
+        op: Op,
+        target: u32,
+        depth: DepthUse,
+        info: OpInfo,
+        out: &mut Plan,
+    ) {
         let feedback = op.flags & op_flags::FEEDBACK != 0;
         let need = self.need_full(&info);
         let joinable = match (&self.open, &self.pass) {
@@ -740,8 +791,12 @@ impl Planner {
             _ => None,
         };
         if let Some(ps) = joinable {
-            let depth_ok = !(depth == DepthUse::ReadWrite && ps.depth_layout == Some(Layout::DepthReadOnly));
-            if Self::same_target(input, ps.target, target) && depth_ok && Self::fit_subs_to_pass(&mut self.subs, &ps, feedback) {
+            let depth_ok =
+                !(depth == DepthUse::ReadWrite && ps.depth_layout == Some(Layout::DepthReadOnly));
+            if Self::same_target(input, ps.target, target)
+                && depth_ok
+                && Self::fit_subs_to_pass(&mut self.subs, &ps, feedback)
+            {
                 if need && !self.full_hoistable(out) {
                     out.stats.split_full += 1;
                 } else if self.probe(out) {
@@ -791,34 +846,54 @@ impl Planner {
         clears: &[(ResourceId, ImageRange)],
     ) -> Result<PassState, ()> {
         let ts = &input.targets[target as usize];
-        let mut ps = PassState { target, att: [(0, 0, 0, 0, 0, Layout::Undefined); 18], n: 0, depth_layout: None };
+        let mut ps = PassState {
+            target,
+            att: [(0, 0, 0, 0, 0, Layout::Undefined); 18],
+            n: 0,
+            depth_layout: None,
+        };
         let overlaps = |res: ResourceId, r: &ImageRange, any_write: &mut bool| -> bool {
             let mut hit = false;
             for s in &self.subs {
-                if s.image && !s.heap && s_res(s) == res && r.aspects & s.aspect != 0 && s.mip == r.mip_base {
-                    if s.lo < r.layer_end() && (r.layer_base as u64) < s.hi {
-                        hit = true;
-                        if s.usage != Usage::Sampled {
-                            *any_write = true;
-                        }
+                if s.image
+                    && !s.heap
+                    && s_res(s) == res
+                    && r.aspects & s.aspect != 0
+                    && s.mip == r.mip_base
+                    && s.lo < r.layer_end()
+                    && (r.layer_base as u64) < s.hi
+                {
+                    hit = true;
+                    if s.usage != Usage::Sampled {
+                        *any_write = true;
                     }
                 }
             }
             hit
         };
-        let resolve_layout = |res: ResourceId, r: &ImageRange, normal: Layout| -> Result<Layout, ()> {
-            let mut w = false;
-            if overlaps(res, r, &mut w) {
-                if allow_feedback { Ok(Layout::FeedbackLoop) } else { Err(()) }
-            } else {
-                Ok(normal)
-            }
-        };
+        let resolve_layout =
+            |res: ResourceId, r: &ImageRange, normal: Layout| -> Result<Layout, ()> {
+                let mut w = false;
+                if overlaps(res, r, &mut w) {
+                    if allow_feedback {
+                        Ok(Layout::FeedbackLoop)
+                    } else {
+                        Err(())
+                    }
+                } else {
+                    Ok(normal)
+                }
+            };
         for a in ts.color.iter().flatten() {
             let layout = resolve_layout(a.res, &a.range, Layout::ColorAttachment)?;
             push_att(&mut ps, a.res, &a.range, layout);
             if let Some((rr, rg)) = a.resolve {
-                push_att(&mut ps, rr, &rg, resolve_layout(rr, &rg, Layout::ColorAttachment)?);
+                push_att(
+                    &mut ps,
+                    rr,
+                    &rg,
+                    resolve_layout(rr, &rg, Layout::ColorAttachment)?,
+                );
             }
         }
         if let Some(a) = ts.depth {
@@ -841,24 +916,48 @@ impl Planner {
             ps.depth_layout = Some(layout);
             push_att(&mut ps, a.res, &a.range, layout);
             if let Some((rr, rg)) = a.resolve {
-                push_att(&mut ps, rr, &rg, resolve_layout(rr, &rg, Layout::DepthAttachment)?);
+                push_att(
+                    &mut ps,
+                    rr,
+                    &rg,
+                    resolve_layout(rr, &rg, Layout::DepthAttachment)?,
+                );
             }
         }
         Ok(ps)
     }
 
     /// Open a pass node and register its attachment accesses (load ops decided here).
-    fn open_pass(&mut self, input: &PlanInput, ps: PassState, clears: Option<(&[(ResourceId, ImageRange)], u32)>, out: &mut Plan) {
+    fn open_pass(
+        &mut self,
+        input: &PlanInput,
+        ps: PassState,
+        clears: Option<(&[(ResourceId, ImageRange)], u32)>,
+        out: &mut Plan,
+    ) {
         let ts = input.targets[ps.target as usize];
         self.open_node(NodeKind::Pass, None, out);
         let pass_idx = out.passes.len() as u32;
-        self.open.as_mut().map(|n| n.pass = pass_idx);
-        let mut info = PassInfo { target: ps.target, color: [None; 8], depth: None };
+        if let Some(n) = self.open.as_mut() {
+            n.pass = pass_idx;
+        }
+        let mut info = PassInfo {
+            target: ps.target,
+            color: [None; 8],
+            depth: None,
+        };
         let mut att_subs: [Option<Sub>; 64] = [None; 64];
         let mut na = 0usize;
-        let mut mk = |this: &mut Self, a: &Attachment, layout: Layout, role: AttachRole, out: &mut Plan| -> AttachmentPlan {
+        let mut mk = |this: &mut Self,
+                      a: &Attachment,
+                      layout: Layout,
+                      role: AttachRole,
+                      out: &mut Plan|
+         -> AttachmentPlan {
             let clear_op = clears.and_then(|(c, first)| {
-                c.iter().position(|x| x.0 == a.res && x.1 == a.range).map(|k| first + k as u32)
+                c.iter()
+                    .position(|x| x.0 == a.res && x.1 == a.range)
+                    .map(|k| first + k as u32)
             });
             let written = this.range_written(a.res, &a.range);
             let load = if let Some(op) = clear_op {
@@ -870,7 +969,11 @@ impl Planner {
             } else {
                 LoadOp::Load
             };
-            let store = if role == AttachRole::DepthRo { StoreOp::None } else { StoreOp::Store };
+            let store = if role == AttachRole::DepthRo {
+                StoreOp::None
+            } else {
+                StoreOp::Store
+            };
             let mut sem = attach_sem(role);
             if layout == Layout::FeedbackLoop {
                 // Draws in the pass may sample or write it from shaders: the pass-start barrier
@@ -904,7 +1007,15 @@ impl Planner {
                     na += 1;
                 }
             }
-            AttachmentPlan { res: a.res, range: a.range, layout, load, store, resolve: a.resolve, resolve_layout: Layout::Undefined }
+            AttachmentPlan {
+                res: a.res,
+                range: a.range,
+                layout,
+                load,
+                store,
+                resolve: a.resolve,
+                resolve_layout: Layout::Undefined,
+            }
         };
         let mut k = 0usize;
         for (slot, a) in ts.color.iter().enumerate() {
@@ -913,7 +1024,11 @@ impl Planner {
                 k += 1;
                 let mut ap = mk(self, a, layout, AttachRole::Color, out);
                 if let Some((rr, rg)) = a.resolve {
-                    let ra = Attachment { res: rr, range: rg, resolve: None };
+                    let ra = Attachment {
+                        res: rr,
+                        range: rg,
+                        resolve: None,
+                    };
                     let rl = ps.att[k].5;
                     let _ = mk(self, &ra, rl, AttachRole::Resolve, out);
                     k += 1;
@@ -925,12 +1040,24 @@ impl Planner {
         }
         if let Some(a) = ts.depth {
             let layout = ps.depth_layout.unwrap_or(Layout::DepthAttachment);
-            let role = if layout == Layout::DepthReadOnly { AttachRole::DepthRo } else { AttachRole::DepthRw };
+            let role = if layout == Layout::DepthReadOnly {
+                AttachRole::DepthRo
+            } else {
+                AttachRole::DepthRw
+            };
             let mut ap = mk(self, &a, layout, role, out);
             if let Some((rr, rg)) = a.resolve {
-                let ra = Attachment { res: rr, range: rg, resolve: None };
+                let ra = Attachment {
+                    res: rr,
+                    range: rg,
+                    resolve: None,
+                };
                 // The depth resolve entries follow the depth entries in `ps.att`.
-                let rl = ps.att[..ps.n].iter().rev().find(|x| x.0 == rr).map_or(Layout::DepthAttachment, |x| x.5);
+                let rl = ps.att[..ps.n]
+                    .iter()
+                    .rev()
+                    .find(|x| x.0 == rr)
+                    .map_or(Layout::DepthAttachment, |x| x.5);
                 let _ = mk(self, &ra, rl, AttachRole::Resolve, out);
                 ap.resolve = Some((rr, rg));
                 ap.resolve_layout = rl;
@@ -981,7 +1108,11 @@ impl Planner {
             if let (Some(n), Some(ps)) = (&self.open, &self.pass) {
                 if n.kind == NodeKind::Pass && n.safe.is_none() {
                     let ts = &input.targets[ps.target as usize];
-                    let hit_color = ts.color.iter().flatten().any(|a| a.res == res && a.range == r);
+                    let hit_color = ts
+                        .color
+                        .iter()
+                        .flatten()
+                        .any(|a| a.res == res && a.range == r);
                     let hit_depth = ts.depth.is_some_and(|a| a.res == res && a.range == r)
                         && ps.depth_layout != Some(Layout::DepthReadOnly);
                     if (hit_color || hit_depth) && !self.need_full(&info) {
@@ -996,19 +1127,27 @@ impl Planner {
             // Fold into the next pass's load op.
             if self.cfg.fold_clears {
                 if let Some((j, target, depth)) = self.fold_lookahead(input, i) {
-                    let mut clears: [(ResourceId, ImageRange); 8] = [(0, ImageRange::color(0, 1)); 8];
+                    let mut clears: [(ResourceId, ImageRange); 8] =
+                        [(0, ImageRange::color(0, 1)); 8];
                     let nc = (j - i) as usize;
-                    for k in 0..nc {
+                    for (k, c) in clears.iter_mut().enumerate().take(nc) {
                         let o = input.ops[(i as usize) + k];
                         let a = input.op_accesses(&o)[0];
                         if let Range::Image(r) = a.range {
-                            clears[k] = (a.res, r);
+                            *c = (a.res, r);
                         }
                     }
                     // Layouts come from the draw that follows; build its subs to detect overlaps.
                     let draw = input.ops[j as usize];
                     self.rebuild(input, &draw);
-                    if let Ok(ps) = self.pass_layouts(input, target, depth, draw.flags & op_flags::FEEDBACK != 0, false, &clears[..nc]) {
+                    if let Ok(ps) = self.pass_layouts(
+                        input,
+                        target,
+                        depth,
+                        draw.flags & op_flags::FEEDBACK != 0,
+                        false,
+                        &clears[..nc],
+                    ) {
                         if self.open.is_some() {
                             out.stats.split_change += 1;
                             self.close(i, out);
@@ -1043,12 +1182,16 @@ impl Planner {
             return None;
         }
         let d = &input.ops[j as usize];
-        let OpKind::Draw { target, depth } = d.kind else { return None };
+        let OpKind::Draw { target, depth } = d.kind else {
+            return None;
+        };
         if d.safe.is_some() || !self.target_ok[target as usize] {
             return None;
         }
         if let Some(ps) = &self.pass {
-            if self.open.as_ref().is_some_and(|n| n.kind == NodeKind::Pass) && Self::same_target(input, ps.target, target) {
+            if self.open.as_ref().is_some_and(|n| n.kind == NodeKind::Pass)
+                && Self::same_target(input, ps.target, target)
+            {
                 return None;
             }
         }
@@ -1059,9 +1202,15 @@ impl Planner {
             if acc.len() != 1 || acc[0].usage != Usage::TransferDst {
                 return None;
             }
-            let Range::Image(r) = acc[0].range else { return None };
+            let Range::Image(r) = acc[0].range else {
+                return None;
+            };
             let res = acc[0].res;
-            let hit = ts.color.iter().flatten().any(|a| a.res == res && a.range == r)
+            let hit = ts
+                .color
+                .iter()
+                .flatten()
+                .any(|a| a.res == res && a.range == r)
                 || ts.depth.is_some_and(|a| a.res == res && a.range == r);
             if !hit {
                 return None;
@@ -1079,7 +1228,15 @@ impl Planner {
 
     // ------------------------------------------------------------------ safe lane
 
-    fn safe_op(&mut self, input: &PlanInput, i: u32, op: Op, reason: SafeReason, info: OpInfo, out: &mut Plan) {
+    fn safe_op(
+        &mut self,
+        input: &PlanInput,
+        i: u32,
+        op: Op,
+        reason: SafeReason,
+        info: OpInfo,
+        out: &mut Plan,
+    ) {
         out.stats.safe_lane += 1;
         if let Some(c) = out.stats.safe_by_reason.get_mut(reason.index()) {
             *c += 1;
@@ -1091,7 +1248,9 @@ impl Planner {
         self.maybe_size_cut(out);
         match op.kind {
             OpKind::Draw { target, depth } if reason != SafeReason::InvalidTarget => {
-                let ps = self.pass_layouts(input, target, depth, true, true, &[]).unwrap_or_else(|_| unreachable_ps(target));
+                let ps = self
+                    .pass_layouts(input, target, depth, true, true, &[])
+                    .unwrap_or_else(|_| unreachable_ps(target));
                 self.open_pass(input, ps, None, out);
                 let _ = Self::fit_subs_to_pass(&mut self.subs, &ps, true);
             }
@@ -1207,7 +1366,13 @@ impl Planner {
                 }
                 for y in x + 1..n {
                     let (a, b) = (self.subs[x], self.subs[y]);
-                    if b.image && !b.attach && a.track == b.track && a.lo < b.hi && b.lo < a.hi && a.layout != b.layout {
+                    if b.image
+                        && !b.attach
+                        && a.track == b.track
+                        && a.lo < b.hi
+                        && b.lo < a.hi
+                        && a.layout != b.layout
+                    {
                         self.subs[x].layout = Layout::General;
                         self.subs[y].layout = Layout::General;
                         changed = true;
@@ -1286,19 +1451,55 @@ impl Planner {
             let s = self.subs[si];
             let tr = &mut self.tracks[s.track as usize];
             let (res, pl) = (tr.res, tr.plane);
+            // Fast path: nothing to do for this access (common for repeated reads).
+            {
+                let a0 = tr.segs.partition_point(|g| g.hi <= s.lo);
+                let mut need = false;
+                for g in &mut tr.segs[a0..] {
+                    if g.lo >= s.hi {
+                        break;
+                    }
+                    g.norm(full);
+                    let w_exists = g.w_node != NO_NODE;
+                    let w_in = w_exists && g.w_node == cur && !g.w_pre;
+                    if (s.image && g.layout != s.layout)
+                        || (w_exists
+                            && !(w_in && s.feedback_ok && g.w_attach)
+                            && !covered(&g.vis, s.stage, s.access))
+                        || (s.write
+                            && g.r_stage != 0
+                            && stage_indices(g.r_stage).any(|r| g.r_ord[r] & s.stage != s.stage))
+                    {
+                        need = true;
+                        break;
+                    }
+                }
+                let heap_war = s.image && s.write && self.heap_r_stage != 0;
+                if !need && !heap_war {
+                    continue;
+                }
+            }
             let (a, b) = split_range(&mut tr.segs, s.lo, s.hi);
             for gi in a..b {
                 let seg = &mut tr.segs[gi];
                 seg.norm(full);
                 let w_exists = seg.w_node != NO_NODE;
                 if s.image && seg.layout != s.layout {
-                    let old = if !seg.written || s.discard { Layout::Undefined } else { seg.layout };
+                    let old = if !seg.written || s.discard {
+                        Layout::Undefined
+                    } else {
+                        seg.layout
+                    };
                     let mut src_stage = (if w_exists { seg.w_stage } else { 0 }) | seg.r_stage;
                     // A transition is a write: it must also follow image-heap reads.
                     if self.heap_r_stage != 0 {
                         src_stage |= self.heap_r_stage;
                     }
-                    let src_access = if w_exists { seg.w_access & access::WRITES } else { 0 };
+                    let src_access = if w_exists {
+                        seg.w_access & access::WRITES
+                    } else {
+                        0
+                    };
                     self.trans.push(ImageBarrier {
                         res,
                         aspect: aspect_bit_of_plane(pl),
@@ -1335,7 +1536,10 @@ impl Planner {
                     continue;
                 }
                 let w_in = w_exists && seg.w_node == cur && !seg.w_pre;
-                if w_exists && !(w_in && s.feedback_ok && seg.w_attach) && !covered(&seg.vis, s.stage, s.access) {
+                if w_exists
+                    && !(w_in && s.feedback_ok && seg.w_attach)
+                    && !covered(&seg.vis, s.stage, s.access)
+                {
                     if seg.w_pre && seg.trans_node == cur {
                         let e = &mut self.trans[seg.trans as usize];
                         e.dst_stage |= s.stage;
@@ -1402,6 +1606,18 @@ impl Planner {
                 }
                 let t = s.track as usize;
                 let tr = &mut self.tracks[t];
+                if !s.write {
+                    // Fast path: already recorded as an unordered read of this node.
+                    let a0 = tr.segs.partition_point(|g| g.hi <= s.lo);
+                    let done = tr.segs[a0..].iter().take_while(|g| g.lo < s.hi).all(|g| {
+                        g.r_node == cur
+                            && g.r_stage & s.stage == s.stage
+                            && stage_indices(s.stage).all(|st| g.r_ord[st] == 0)
+                    });
+                    if done {
+                        continue;
+                    }
+                }
                 let (a, b) = split_range(&mut tr.segs, s.lo, s.hi);
                 for seg in &mut tr.segs[a..b] {
                     if s.write && s.feedback_ok && seg.w_attach && seg.w_node == cur && !seg.w_pre {
@@ -1434,7 +1650,11 @@ impl Planner {
                 merge_around(&mut tr.segs, a, b);
                 if tr.image && !tr.dirty {
                     let ab = aspect_bit_of_plane(tr.plane);
-                    if s.write || !tr.segs.iter().all(|g| g.lo >= MAX_LAYERS as u64 || untouched(g) || sampleable(g.layout, ab)) {
+                    if s.write
+                        || !tr.segs.iter().all(|g| {
+                            g.lo >= MAX_LAYERS as u64 || untouched(g) || sampleable(g.layout, ab)
+                        })
+                    {
                         tr.dirty = true;
                         self.heap_dirty.push(t as u32);
                     }
@@ -1499,14 +1719,25 @@ impl Planner {
     fn finish_barriers(&mut self, out: &mut Plan, full: bool, g: MemBarrier) -> BarrierSet {
         let img_start = out.image_barriers.len() as u32;
         // Merge transitions of adjacent mips with the same (res, aspect, layers, layouts).
-        self.trans.sort_unstable_by_key(|b| (b.res, b.aspect, b.layer_base, b.layer_count, b.old, b.new, b.mip_base));
+        self.trans.sort_unstable_by_key(|b| {
+            (
+                b.res,
+                b.aspect,
+                b.layer_base,
+                b.layer_count,
+                b.old,
+                b.new,
+                b.mip_base,
+            )
+        });
         let mut k = 0;
         while k < self.trans.len() {
             let mut b = self.trans[k];
             let mut j = k + 1;
             while j < self.trans.len() {
                 let c = self.trans[j];
-                if (c.res, c.aspect, c.layer_base, c.layer_count, c.old, c.new) == (b.res, b.aspect, b.layer_base, b.layer_count, b.old, b.new)
+                if (c.res, c.aspect, c.layer_base, c.layer_count, c.old, c.new)
+                    == (b.res, b.aspect, b.layer_base, b.layer_count, b.old, b.new)
                     && c.mip_base == b.mip_base + b.mip_count
                 {
                     b.mip_count += 1;
@@ -1524,13 +1755,22 @@ impl Planner {
         }
         self.trans.clear();
         let global = if full {
-            Some(MemBarrier { src_stage: stage::ALL, src_access: access::ALL, dst_stage: stage::ALL, dst_access: access::ALL })
+            Some(MemBarrier {
+                src_stage: stage::ALL,
+                src_access: access::ALL,
+                dst_stage: stage::ALL,
+                dst_access: access::ALL,
+            })
         } else if g.is_empty() {
             None
         } else {
             Some(g)
         };
-        BarrierSet { global, img_start, img_len: out.image_barriers.len() as u32 - img_start }
+        BarrierSet {
+            global,
+            img_start,
+            img_len: out.image_barriers.len() as u32 - img_start,
+        }
     }
 
     fn close(&mut self, end: u32, out: &mut Plan) {
@@ -1538,7 +1778,16 @@ impl Planner {
         let end = end.max(n.start);
         let pre = self.finish_barriers(out, n.full, n.g);
         self.count_hint(&pre, n.hint, out);
-        self.push_node(n, end, pre, BarrierSet { img_start: out.image_barriers.len() as u32, ..Default::default() }, out);
+        self.push_node(
+            n,
+            end,
+            pre,
+            BarrierSet {
+                img_start: out.image_barriers.len() as u32,
+                ..Default::default()
+            },
+            out,
+        );
     }
 
     fn close_safe(&mut self, end: u32, out: &mut Plan) {
@@ -1546,7 +1795,12 @@ impl Planner {
         let pre = self.finish_barriers(out, true, n.g);
         self.count_hint(&pre, n.hint, out);
         let post = BarrierSet {
-            global: Some(MemBarrier { src_stage: stage::ALL, src_access: access::ALL, dst_stage: stage::ALL, dst_access: access::ALL }),
+            global: Some(MemBarrier {
+                src_stage: stage::ALL,
+                src_access: access::ALL,
+                dst_stage: stage::ALL,
+                dst_access: access::ALL,
+            }),
             img_start: out.image_barriers.len() as u32,
             img_len: 0,
         };
@@ -1570,7 +1824,14 @@ impl Planner {
         }
     }
 
-    fn push_node(&mut self, n: NodeBuild, end: u32, pre: BarrierSet, post: BarrierSet, out: &mut Plan) {
+    fn push_node(
+        &mut self,
+        n: NodeBuild,
+        end: u32,
+        pre: BarrierSet,
+        post: BarrierSet,
+        out: &mut Plan,
+    ) {
         match n.kind {
             NodeKind::Pass => out.stats.passes += 1,
             NodeKind::Group => out.stats.groups += 1,
@@ -1604,8 +1865,14 @@ impl Planner {
             ops_start: self.pending_start,
             ops_end: end,
             gpu_ops: 0,
-            pre: BarrierSet { img_start, ..Default::default() },
-            post: BarrierSet { img_start, ..Default::default() },
+            pre: BarrierSet {
+                img_start,
+                ..Default::default()
+            },
+            post: BarrierSet {
+                img_start,
+                ..Default::default()
+            },
             pass: NONE,
             safe: None,
         });
@@ -1666,14 +1933,26 @@ fn aspect_bit_of_plane(plane: u8) -> u8 {
 fn push_att(ps: &mut PassState, res: ResourceId, r: &ImageRange, layout: Layout) {
     for ab in aspect_bits(r.aspects) {
         if ps.n < ps.att.len() {
-            ps.att[ps.n] = (res, ab, r.mip_base, r.layer_base as u64, r.layer_end(), layout);
+            ps.att[ps.n] = (
+                res,
+                ab,
+                r.mip_base,
+                r.layer_base as u64,
+                r.layer_end(),
+                layout,
+            );
             ps.n += 1;
         }
     }
 }
 
 fn unreachable_ps(target: u32) -> PassState {
-    PassState { target, att: [(0, 0, 0, 0, 0, Layout::Undefined); 18], n: 0, depth_layout: None }
+    PassState {
+        target,
+        att: [(0, 0, 0, 0, 0, Layout::Undefined); 18],
+        n: 0,
+        depth_layout: None,
+    }
 }
 
 /// Split segments so that `[lo, hi)` is covered exactly by `segs[a..b]`.

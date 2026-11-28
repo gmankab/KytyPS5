@@ -64,7 +64,9 @@ impl BarrierSet {
 pub enum LoadOp {
     Load,
     /// Cleared at pass begin with the value of the (folded) clear op `op`.
-    Clear { op: u32 },
+    Clear {
+        op: u32,
+    },
     /// Contents never written before: nothing to load.
     DontCare,
 }
@@ -204,12 +206,17 @@ impl Plan {
         let mut by = std::mem::take(&mut self.stats.safe_by_reason);
         by.clear();
         by.resize(SafeReason::SLOTS, 0);
-        self.stats = PlanStats { safe_by_reason: by, ..PlanStats::default() };
+        self.stats = PlanStats {
+            safe_by_reason: by,
+            ..PlanStats::default()
+        };
     }
 
     pub fn images(&self, b: &BarrierSet) -> &[ImageBarrier] {
         let s = b.img_start as usize;
-        self.image_barriers.get(s..s + b.img_len as usize).unwrap_or(&[])
+        self.image_barriers
+            .get(s..s + b.img_len as usize)
+            .unwrap_or(&[])
     }
 
     /// Recompute the barrier counters from the nodes (used for every planner, so counts are
@@ -225,7 +232,9 @@ impl Plan {
                 img += b.img_len;
                 if let Some(g) = b.global {
                     glob += 1;
-                    if g.src_stage == crate::model::stage::ALL && g.dst_stage == crate::model::stage::ALL {
+                    if g.src_stage == crate::model::stage::ALL
+                        && g.dst_stage == crate::model::stage::ALL
+                    {
                         full += 1;
                     }
                 }

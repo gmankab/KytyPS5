@@ -1,10 +1,10 @@
 //! Compact binary form of the stage input and output (postcard behind a small header), so the
 //! stage can be replayed alone (`--stage plan`).
 
+use crate::PlanError;
 use crate::model::PlanInput;
 use crate::plan::Plan;
-use crate::PlanError;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 pub const INPUT_MAGIC: [u8; 8] = *b"PSVIPLI\0";
 pub const PLAN_MAGIC: [u8; 8] = *b"PSVIPLO\0";
