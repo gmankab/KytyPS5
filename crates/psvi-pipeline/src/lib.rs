@@ -6,11 +6,43 @@
 //!   [`layout::ModuleFacts`] and the per-pipeline [`layout::PipelineLayoutDesc`].
 //! - [`key`] (pure data, `forbid(unsafe_code)`): the 548-byte graphics pipeline key with an
 //!   exact byte encoding and the builder from resolved inputs.
+//! - [`device`]: [`device::PipelineDevice`], a device that only creates layouts, modules and
+//!   pipelines (no queue is ever retrieved, nothing can be submitted); a compile-only device of
+//!   our own with the feature set the translated SPIR-V needs, or an adopted one.
 //! - [`vk`]: Vulkan creation (descriptor set layouts, pipeline layouts, shader modules, compute
-//!   and graphics pipelines, driver pipeline cache). The only module with `unsafe`.
-//! - [`device`]: a compile-only device (own instance, no queue is ever retrieved, so nothing can
-//!   be submitted) with the feature set the translated SPIR-V needs.
+//!   and graphics pipelines, driver pipeline cache).
+//!
+//! `unsafe` is confined to [`device`] and [`vk`] (Vulkan calls; each block states its contract).
 #![deny(unsafe_code)]
 
+pub mod device;
 pub mod key;
 pub mod layout;
+pub mod vk;
+
+pub use ash;
+
+/// The crate's error type.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("device: {0}")]
+    Device(String),
+    #[error("{what} failed: VkResult {result}")]
+    Vulkan { what: &'static str, result: i32 },
+    #[error("layout: {0}")]
+    Layout(#[from] layout::LayoutError),
+    #[error("key: {0}")]
+    Key(#[from] key::KeyError),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("stage/key mismatch: {0}")]
+    Mismatch(String),
+    #[error("not SPIR-V")]
+    BadSpirv,
+    #[error("driver returned no pipeline")]
+    NoPipeline,
+    #[error("lock poisoned")]
+    Poisoned,
+    #[error("io: {0}")]
+    Io(String),
+}
