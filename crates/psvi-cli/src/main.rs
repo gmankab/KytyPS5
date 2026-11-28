@@ -62,7 +62,9 @@ fn parse() -> Result<Args, String> {
             "--skip" => a.skip = num("--skip")?,
             "--rebuild-index" => a.options.rebuild_index = true,
             "--no-cache" => a.options.cache_dir = None,
-            "--cache-dir" => a.options.cache_dir = Some(it.next().ok_or("--cache-dir needs a path")?.into()),
+            "--cache-dir" => {
+                a.options.cache_dir = Some(it.next().ok_or("--cache-dir needs a path")?.into())
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
             s => dir = Some(PathBuf::from(s)),
         }
@@ -104,7 +106,10 @@ fn open(a: &Args) -> Result<Capture, String> {
             IndexSource::Built => "built",
         },
         r.index_time.as_secs_f64() * 1e3,
-        r.cache_error.as_ref().map(|e| format!(", cache not written: {e}")).unwrap_or_default()
+        r.cache_error
+            .as_ref()
+            .map(|e| format!(", cache not written: {e}"))
+            .unwrap_or_default()
     );
     Ok(cap)
 }
@@ -135,7 +140,10 @@ fn info(cap: &Capture) -> Result<(), String> {
     }
     println!("  ranges by type/protection:");
     for ((k, p), (n, b)) in &by_type {
-        println!("    {k:<8} prot {p:#04x}: {n:>6} ranges {:>9.1} MiB", mib(*b));
+        println!(
+            "    {k:<8} prot {p:#04x}: {n:>6} ranges {:>9.1} MiB",
+            mib(*b)
+        );
     }
     println!("  physical blocks {}", cap.physical_blocks().len());
     let (pieces, bytes, aliased) = cap.delta_stats();
@@ -152,7 +160,10 @@ fn info(cap: &Capture) -> Result<(), String> {
             *queues.entry(queue).or_default() += 1;
         }
     }
-    let k: Vec<String> = kinds.iter().map(|(k, v)| format!("{} {v}", k.name())).collect();
+    let k: Vec<String> = kinds
+        .iter()
+        .map(|(k, v)| format!("{} {v}", k.name()))
+        .collect();
     println!("  calls by kind: {}", k.join(", "));
     let q: Vec<String> = queues.iter().map(|(k, v)| format!("{k:#x}: {v}")).collect();
     println!("  submits by queue: {}", q.join(", "));
@@ -195,7 +206,11 @@ fn run() -> Result<(), String> {
             print!("{}", stats::report(&sink.frames));
             println!(
                 "== chain: submits {} rewind releases {} (already walked {}, unmatched {}), rewinds pending at end {}",
-                rep.submits, rep.releases, rep.releases_already_walked, rep.releases_unmatched, rep.pending_at_end
+                rep.submits,
+                rep.releases,
+                rep.releases_already_walked,
+                rep.releases_unmatched,
+                rep.pending_at_end
             );
             let ends: Vec<String> = rep.ends.iter().map(|(k, v)| format!("{k} {v}")).collect();
             println!("   walk ends: {}", ends.join(", "));

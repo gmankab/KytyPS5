@@ -2,7 +2,7 @@
 
 use crate::drive::{Mem, Segment, Sink, Slot};
 use psvi_pm4::{
-    ApplyStats, CommandMemory, Decoded, Flow, PacketCtx, Packet, RegisterShadow, WalkSummary,
+    ApplyStats, CommandMemory, Decoded, Flow, Packet, PacketCtx, RegisterShadow, WalkSummary,
 };
 use std::io::Write;
 
@@ -62,10 +62,19 @@ impl<W: Write> Sink for DumpSink<W> {
         let indent = "  ".repeat(ctx.depth);
         let pred = if d.predicated { " [pred]" } else { "" };
         let detail = match d.packet {
-            Packet::SetReg { space, offset, values, .. } => {
+            Packet::SetReg {
+                space,
+                offset,
+                values,
+                ..
+            } => {
                 format!("{} {offset:#x} = {}", space.name(), words(values, 8))
             }
-            Packet::SetRegIndirect { space, table, count } => {
+            Packet::SetRegIndirect {
+                space,
+                table,
+                count,
+            } => {
                 let mut pairs = vec![0u32; (count.min(6) * 2) as usize];
                 let shown = match CommandMemory::read_dwords(mem, table, &mut pairs) {
                     Ok(()) => pairs
@@ -87,11 +96,23 @@ impl<W: Write> Sink for DumpSink<W> {
             | Packet::PushMarker { payload }
             | Packet::PopMarker { payload }
             | Packet::Pssr { payload } => words(payload, 8),
-            Packet::WriteData { control, address, data, .. } => {
-                format!("control {control:#x} addr {address:#x} data {}", words(data, 8))
+            Packet::WriteData {
+                control,
+                address,
+                data,
+                ..
+            } => {
+                format!(
+                    "control {control:#x} addr {address:#x} data {}",
+                    words(data, 8)
+                )
             }
             Packet::Unknown { opcode, body } | Packet::Malformed { opcode, body } => {
-                format!("opcode {opcode:#04x} header {:#010x} body {}", d.header, words(body, 12))
+                format!(
+                    "opcode {opcode:#04x} header {:#010x} body {}",
+                    d.header,
+                    words(body, 12)
+                )
             }
             p => format!("{p:x?}"),
         };
@@ -108,7 +129,11 @@ impl<W: Write> Sink for DumpSink<W> {
     fn segment_end(&mut self, _seg: &Segment, s: &WalkSummary) {
         if self.open {
             self.open = false;
-            let _ = writeln!(self.out, "-- end: {:?} ({} packets, {} buffers)", s.end, s.packets, s.buffers);
+            let _ = writeln!(
+                self.out,
+                "-- end: {:?} ({} packets, {} buffers)",
+                s.end, s.packets, s.buffers
+            );
         }
     }
 }

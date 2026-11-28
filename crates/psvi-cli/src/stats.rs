@@ -3,8 +3,8 @@
 use crate::drive::{Mem, Segment, SegmentKind, Sink, Slot};
 use psvi_capture::Call;
 use psvi_pm4::{
-    ApplyStats, DecodeError, Decoded, Flow, PacketCtx, Packet, RegSpace,
-    RegisterShadow, Stage, WalkEnd, WalkSummary,
+    ApplyStats, DecodeError, Decoded, Flow, Packet, PacketCtx, RegSpace, RegisterShadow, Stage,
+    WalkEnd, WalkSummary,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -139,7 +139,11 @@ impl Sink for StatsSink {
         f.segments.push((seg.kind, s.dwords, s.packets, s.buffers));
         *f.ends.entry(crate::drive::end_name(&s.end)).or_default() += 1;
         f.max_depth = f.max_depth.max(s.max_depth);
-        if let WalkEnd::Error { error: DecodeError::NotType3 { .. }, .. } = s.end {
+        if let WalkEnd::Error {
+            error: DecodeError::NotType3 { .. },
+            ..
+        } = s.end
+        {
             *f.ops.entry("(not type-3)").or_default() += 1;
         }
     }
@@ -185,7 +189,13 @@ pub fn report(frames: &BTreeMap<Slot, FrameStats>) -> String {
             f.memory_records,
             f.memory_bytes as f64 / (1 << 20) as f64
         );
-        let _ = writeln!(o, "  packets {} ({} KiB of commands), max call depth {}", f.packets, f.dwords * 4 / 1024, f.max_depth);
+        let _ = writeln!(
+            o,
+            "  packets {} ({} KiB of commands), max call depth {}",
+            f.packets,
+            f.dwords * 4 / 1024,
+            f.max_depth
+        );
         let draws: Vec<String> = f
             .ops
             .iter()
@@ -225,7 +235,15 @@ pub fn report(frames: &BTreeMap<Slot, FrameStats>) -> String {
         let _ = writeln!(
             o,
             "  control: IB chain {} call {} branch {}, rewinds passed {}, cond-exec {}, NOP {} (payload {} dw), fillers {}, predicated {}",
-            f.ib_chain, f.ib_call, f.branches, f.rewinds_passed, f.cond_exec, f.nops, f.nop_payload_dw, f.fillers, f.predicated
+            f.ib_chain,
+            f.ib_call,
+            f.branches,
+            f.rewinds_passed,
+            f.cond_exec,
+            f.nops,
+            f.nop_payload_dw,
+            f.fillers,
+            f.predicated
         );
         let g = |k: &str| f.ops.get(k).copied().unwrap_or(0);
         let _ = writeln!(
@@ -243,14 +261,27 @@ pub fn report(frames: &BTreeMap<Slot, FrameStats>) -> String {
         for (st, _) in &f.shaders {
             *by_stage.entry(*st).or_default() += 1;
         }
-        let stages: Vec<String> = by_stage.iter().map(|(s, n)| format!("{} {n}", s.name())).collect();
+        let stages: Vec<String> = by_stage
+            .iter()
+            .map(|(s, n)| format!("{} {n}", s.name()))
+            .collect();
         let distinct: BTreeSet<u64> = f.shaders.iter().map(|(_, a)| *a).collect();
-        let _ = writeln!(o, "  distinct shader addresses {} ({})", distinct.len(), stages.join(", "));
+        let _ = writeln!(
+            o,
+            "  distinct shader addresses {} ({})",
+            distinct.len(),
+            stages.join(", ")
+        );
         for kind in [SegmentKind::Submit, SegmentKind::Release] {
             let segs: Vec<_> = f.segments.iter().filter(|s| s.0 == kind).collect();
             let mut bytes: Vec<u64> = segs.iter().map(|s| s.1 * 4).collect();
             let mut bufs: Vec<u64> = segs.iter().map(|s| s.3).collect();
-            let _ = writeln!(o, "  walks from {kind:?}: bytes {}; buffers {}", dist(&mut bytes), dist(&mut bufs));
+            let _ = writeln!(
+                o,
+                "  walks from {kind:?}: bytes {}; buffers {}",
+                dist(&mut bytes),
+                dist(&mut bufs)
+            );
         }
         let ends: Vec<String> = f.ends.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let _ = writeln!(o, "  walk ends: {}", ends.join(", "));

@@ -22,3 +22,5 @@ psvi-oracle.workspace = true
 
 [dev-dependencies]
 psvi-trace.workspace = true
+psvi-ffi = { path = "../psvi-ffi" }
+psvi-ir.workspace = true

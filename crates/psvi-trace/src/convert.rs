@@ -343,6 +343,78 @@ fn key_targets(cap: &Capture, pages: impl Iterator<Item = u64>) -> HashMap<u64, 
     m
 }
 
+/// The trace event of one capture call record (`None` for memory records, which become
+/// deltas). The one capture-call -> intake-event mapping: the kind numbers are
+/// [`format::kind`] (= `psvi_ir::EventKind::raw`); `frame` is left at 0 for the caller.
+pub fn capture_event(i: u32, rec: &psvi_capture::CallRecord<'_>) -> Option<EventRecord> {
+    let mut e = EventRecord {
+        source: i,
+        time_ns: rec.header.time_ns,
+        ..Default::default()
+    };
+    match rec.call() {
+        Call::Memory { .. } => return None,
+        Call::Submit {
+            queue,
+            address,
+            dwords,
+        } => {
+            e.kind = if queue == 0 {
+                kind::SUBMIT
+            } else {
+                kind::COMPUTE_SUBMIT
+            };
+            e.queue = queue as u16;
+            e.addr = address;
+            e.dwords = u64::from(dwords);
+        }
+        Call::ReleaseRewind { rewind } => {
+            e.kind = kind::RELEASE;
+            e.addr = rewind;
+        }
+        Call::SuspendPoint => e.kind = kind::SUSPEND_POINT,
+        Call::VideoOut { kind: _, args: _ } => {
+            e.kind = kind::VIDEO_OUT;
+            let a = rec.args();
+            e.aux = a.get(0).unwrap_or(0) as u64;
+            e.payload = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        }
+        Call::FrameEnd { flip } => {
+            e.kind = kind::FLIP;
+            e.aux = flip;
+        }
+        Call::Start { flip } => {
+            e.kind = kind::START;
+            e.aux = flip;
+        }
+        Call::End => e.kind = kind::END,
+        Call::Shader(s) => {
+            e.kind = kind::SHADER;
+            e.addr = s.address;
+            e.queue = s.shader_type as u16;
+            e.aux = u64::from(s.code_size_bytes);
+            e.payload = rec.args().iter().flat_map(|v| v.to_le_bytes()).collect();
+        }
+        Call::Other { kind: k, .. } => {
+            e.kind = 0x100 | (k.raw() as u16 & 0xff);
+            e.payload = rec.args().iter().flat_map(|v| v.to_le_bytes()).collect();
+        }
+    }
+    Some(e)
+}
+
+/// The trace events of every call of `cap`, in call order, with the index of their call.
+pub fn capture_events(cap: &Capture) -> Result<Vec<(u32, EventRecord)>> {
+    let mut out = Vec::new();
+    for i in 0..cap.num_calls() {
+        let rec = cap.call(i).map_err(|e| Error::Capture(e.to_string()))?;
+        if let Some(e) = capture_event(i, &rec) {
+            out.push((i, e));
+        }
+    }
+    Ok(out)
+}
+
 /// Converts `cap` into a new trace directory `out` (must not exist or be empty). With
 /// `opts.golden`, the capture's reference image and its golden data (GPU-state images,
 /// golden passes; see [`crate::gold`]) are copied too.
@@ -381,60 +453,10 @@ pub fn convert_with(
     let mut call_of_event: Vec<u32> = Vec::new();
     for i in 0..cap.num_calls() {
         let rec = cap.call(i).map_err(|e| Error::Capture(e.to_string()))?;
-        let mut e = EventRecord {
-            source: i,
-            frame: frame_of(i),
-            time_ns: rec.header.time_ns,
-            ..Default::default()
+        let Some(mut e) = capture_event(i, &rec) else {
+            continue;
         };
-        match rec.call() {
-            Call::Memory { .. } => continue,
-            Call::Submit {
-                queue,
-                address,
-                dwords,
-            } => {
-                e.kind = if queue == 0 {
-                    kind::SUBMIT
-                } else {
-                    kind::COMPUTE_SUBMIT
-                };
-                e.queue = queue as u16;
-                e.addr = address;
-                e.dwords = u64::from(dwords);
-            }
-            Call::ReleaseRewind { rewind } => {
-                e.kind = kind::RELEASE;
-                e.addr = rewind;
-            }
-            Call::SuspendPoint => e.kind = kind::SUSPEND_POINT,
-            Call::VideoOut { kind: _, args: _ } => {
-                e.kind = kind::VIDEO_OUT;
-                let a = rec.args();
-                e.aux = a.get(0).unwrap_or(0) as u64;
-                e.payload = a.iter().flat_map(|v| v.to_le_bytes()).collect();
-            }
-            Call::FrameEnd { flip } => {
-                e.kind = kind::FLIP;
-                e.aux = flip;
-            }
-            Call::Start { flip } => {
-                e.kind = kind::START;
-                e.aux = flip;
-            }
-            Call::End => e.kind = kind::END,
-            Call::Shader(s) => {
-                e.kind = kind::SHADER;
-                e.addr = s.address;
-                e.queue = s.shader_type as u16;
-                e.aux = u64::from(s.code_size_bytes);
-                e.payload = rec.args().iter().flat_map(|v| v.to_le_bytes()).collect();
-            }
-            Call::Other { kind: k, .. } => {
-                e.kind = 0x100 | (k.raw() as u16 & 0xff);
-                e.payload = rec.args().iter().flat_map(|v| v.to_le_bytes()).collect();
-            }
-        }
+        e.frame = frame_of(i);
         w.add_event(e);
         call_of_event.push(i);
     }
