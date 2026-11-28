@@ -27,6 +27,38 @@ pub struct RunConfig {
     /// Ops whose oracle record differs between two oracle runs (unstable in the old renderer).
     pub unstable: HashSet<u64>,
     pub examples_per_class: usize,
+    /// Guest memory for an op: `false` = as of the call that released its segment; `true` = as
+    /// late as the capture's pacing allows (every memory record whose GPU-progress wait the op
+    /// does not block).
+    pub late_memory: bool,
+}
+
+/// The latest call whose memory the GPU may already see at an op: the call before the first
+/// memory record (after `call`) whose wait needs more than `packets` executed packets on queue 0.
+pub fn late_ordinal(cap: &Capture, waits: &[(u32, u64)], call: u32, packets: u64) -> u32 {
+    let i = waits.partition_point(|&(c, _)| c <= call);
+    for &(c, n) in &waits[i..] {
+        if n > packets {
+            return c.saturating_sub(1).max(call);
+        }
+    }
+    cap.num_calls().saturating_sub(1)
+}
+
+/// (call, queue-0 packets completed) of every memory record.
+pub fn memory_waits(cap: &Capture) -> Vec<(u32, u64)> {
+    let mut v = Vec::new();
+    for i in 0..cap.num_calls() {
+        if cap.call_kind(i) != Some(psvi_capture::CallKind::Memory) {
+            continue;
+        }
+        if let Ok(rec) = cap.call(i)
+            && let Some(w) = rec.waits().find(|w| w.queue == 0 && w.kind == psvi_capture::WaitKind::Packets)
+        {
+            v.push((i, w.completed));
+        }
+    }
+    v
 }
 
 /// One stage walk prepared for re-running (timing, census).
@@ -56,6 +88,8 @@ pub struct Report {
     pub stages_no_program: usize,
     pub stages_from_recipe: usize,
     pub stages_walk_failed: usize,
+    pub stages_heap: usize,
+    pub stages_heap_exact: usize,
     /// class -> (count, count in unstable ops, examples)
     pub classes: BTreeMap<&'static str, (usize, usize, Vec<String>)>,
     pub user_data_reg_mismatch: usize,
@@ -95,6 +129,7 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
     // Heap rows are allocated in first-acquisition order from the start of the run, so frames
     // after the first see different `first` bits than a run started at that frame.
     let rows = HeapRows::default();
+    let waits = memory_waits(cap);
     let mut map = GuestMap::new(cap, first_call)?;
     let _ = psvi_shader::install_walker_fault_handler();
     let mut scratch = WalkScratch::new()?;
@@ -118,8 +153,9 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
         }
         done += 1;
         let site = &scan.sites[si];
-        if site.call > map.ordinal() {
-            map.advance(site.call)?;
+        let want = if cfg.late_memory && site.queue == 0 { late_ordinal(cap, &waits, site.call, site.packets_before) } else { site.call };
+        if want > map.ordinal() {
+            map.advance(want)?;
         }
         let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
         let unstable = cfg.unstable.contains(&op.ordinal);
@@ -157,8 +193,7 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
                 }
             }
             let info = prog.plan.info()?;
-            let heap = info.uses_image_heap != 0;
-            let kinds: Vec<Descriptor> = if heap {
+            let kinds: Vec<Descriptor> = if true {
                 crate::oracle::Core::decode(&snap.core)
                     .map(|c| {
                         c.images
@@ -197,15 +232,22 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
             let push = programs.push_start(slot.module_id);
             rep.stages_compared += 1;
             let diffs: Vec<Diff> =
-                match resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, heap.then_some(&hs), Some(&rows), &req, None) {
+                match resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, Some(&hs), Some(&rows), &req, None) {
                     Ok(r) => compare(&r, snap, slot.module_id),
                     Err(e) => {
                         rep.stages_walk_failed += 1;
                         vec![Diff { class: "walk_failed", detail: e.to_string() }]
                     }
                 };
+            let heap = !hs.requests.lock().unwrap().is_empty();
+            if heap {
+                rep.stages_heap += 1;
+            }
             if diffs.is_empty() {
                 rep.stages_exact += 1;
+                if heap {
+                    rep.stages_heap_exact += 1;
+                }
             } else {
                 op_exact = false;
                 let mut seen = HashSet::new();
@@ -288,7 +330,7 @@ fn walk_job(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRows) -
         memory: Some(&reader),
         workgroup_counts: j.workgroup_counts,
         indirect_args_address: j.indirect_args_address,
-        image_heap: if j.heap { Some(&hs) } else { None },
+        image_heap: Some(&hs),
         heap_rows: Some(rows),
     };
     s.walk(&j.plan, &input).is_ok()

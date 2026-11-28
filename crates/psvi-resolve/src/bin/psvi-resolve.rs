@@ -52,6 +52,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(r) = arg("--dump-calls") {
+        let (a, b) = r.split_once("..").map(|(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0))).unwrap_or((0, 0));
+        for i in a..b.min(cap.num_calls()) {
+            if let Ok(rec) = cap.call(i) {
+                let w: Vec<String> = rec.waits().map(|w| format!("q{}:{:?}={}", w.queue, w.kind, w.completed)).collect();
+                println!("call {i} {:?} t={} waits [{}]", rec.call(), rec.header.time_ns, w.join(" "));
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let mut unstable = HashSet::new();
     if let Some(alt) = env_path("PSVI_ORACLE_ALT")
         && let Ok(o2) = Oracle::open(&alt)
@@ -82,6 +92,7 @@ fn main() -> ExitCode {
         census: flag("--census"),
         unstable,
         examples_per_class: 4,
+        late_memory: flag("--late-memory"),
     };
     let (rep, census) = match run_frame(&cap, &oracle, &programs, &cfg) {
         Ok(r) => r,
@@ -100,6 +111,7 @@ fn main() -> ExitCode {
         "  stages compared {}, exact {}, no snapshot {}, no program {}, from recipe {}, walk failed {}",
         rep.stages_compared, rep.stages_exact, rep.stages_no_snapshot, rep.stages_no_program, rep.stages_from_recipe, rep.stages_walk_failed
     );
+    println!("  image-heap stages {}, exact {}", rep.stages_heap, rep.stages_heap_exact);
     for (class, (n, n_unstable, ex)) in &rep.classes {
         println!("  mismatch {class}: {n} stages ({n_unstable} in unstable ops)");
         for e in ex {

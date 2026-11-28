@@ -54,6 +54,8 @@ pub struct OpSite {
     pub packet_addr: u64,
     pub call: u32,
     pub queue: u32,
+    /// Packets this queue's walks visited before this one (since the capture start).
+    pub packets_before: u64,
     pub regs: OpRegs,
 }
 
@@ -111,10 +113,13 @@ struct V<'s, 'm> {
     out: &'s mut Vec<OpSite>,
     call: u32,
     queue: u32,
+    packets: &'s mut u64,
 }
 
 impl Visitor for V<'_, '_> {
     fn packet(&mut self, ctx: &PacketCtx, d: &Decoded<'_>) -> Flow {
+        let before = *self.packets;
+        *self.packets += 1;
         if let Packet::Rewind { released: true, .. } = d.packet
             && self.release_start != Some(ctx.address)
         {
@@ -125,6 +130,7 @@ impl Visitor for V<'_, '_> {
                 packet_addr: ctx.address,
                 call: self.call,
                 queue: self.queue,
+                packets_before: before,
                 regs: OpRegs::from_shadow(self.shadow),
             });
         }
@@ -139,6 +145,7 @@ pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) 
     let mut walkers: HashMap<bool, Walker> = HashMap::new();
     let mut pending: HashMap<u64, u32> = HashMap::new();
     let mut passed: HashSet<u64> = HashSet::new();
+    let mut packets: HashMap<u32, u64> = HashMap::new();
     let mut out = ChainScan::default();
     let recorded = RefCell::new(BTreeSet::new());
     for i in 0..end_call.min(cap.num_calls()) {
@@ -158,7 +165,9 @@ pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) 
         let mem = Mem { mem: cap.memory_at(i), record: in_census.then_some(&recorded) };
         let walker = walkers.entry(queue != 0).or_insert_with(|| Walker::new(DecodeOptions { compute_queue: queue != 0 }));
         let shadow = shadows.entry(queue).or_default();
+        let packets = packets.entry(queue).or_default();
         let mut v = V {
+            packets,
             shadow,
             mem: &mem,
             passed: &mut passed,
