@@ -1,0 +1,19 @@
+[package]
+name = "psvi-chainprobe"
+description = "Tool: drives the current resolve stage over a capture and feeds its output through the contract (psvi_ir::resolved) into the backend's plan adapter and psvi-plan, to plan real frames before the stages are wired"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-backend = { path = "../psvi-backend" }
+psvi-capture.workspace = true
+psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-ir.workspace = true
+psvi-plan = { path = "../psvi-plan" }
+psvi-resolve = { path = "../psvi-resolve", default-features = false }
+psvi-scan.workspace = true
+psvi-shader = { path = "../psvi-shader" }
+thiserror.workspace = true
