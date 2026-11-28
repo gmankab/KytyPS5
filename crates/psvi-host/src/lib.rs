@@ -122,6 +122,15 @@ pub trait MemoryTimeline: Send + Sync {
     }
 }
 
+impl<T: MemoryTimeline + ?Sized> MemoryTimeline for &T {
+    fn read_at(&self, seq: u64, addr: u64, out: &mut [u8]) -> Result<(), MemError> {
+        (**self).read_at(seq, addr, out)
+    }
+    fn view_at(&self, seq: u64, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, MemError> {
+        (**self).view_at(seq, addr, len)
+    }
+}
+
 /// A [`MemoryTimeline`] fixed at one event: a [`GuestMemory`].
 #[derive(Clone, Copy)]
 pub struct At<'a, T: ?Sized> {

@@ -105,6 +105,7 @@ pub fn serve(ep: &Endpoint, server: &mut Server, mut log: impl FnMut(&str)) -> R
                 let _ = std::fs::remove_file(path);
             }
             let l = UnixListener::bind(path).map_err(|e| Error::Io(path.clone(), e))?;
+            log(&format!("listening on {ep}"));
             for s in l.incoming() {
                 let Ok(s) = s else { continue };
                 if serve_conn(Box::new(s), server, &mut log) {
@@ -121,6 +122,7 @@ pub fn serve(ep: &Endpoint, server: &mut Server, mut log: impl FnMut(&str)) -> R
         Endpoint::Tcp(addr) => {
             let l = std::net::TcpListener::bind(addr)
                 .map_err(|e| Error::Transport(format!("bind {addr}: {e}")))?;
+            log(&format!("listening on {ep}"));
             for s in l.incoming() {
                 let Ok(s) = s else { continue };
                 let local = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
