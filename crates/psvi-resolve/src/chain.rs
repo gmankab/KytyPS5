@@ -59,6 +59,55 @@ pub struct OpSite {
     pub regs: OpRegs,
 }
 
+/// A guest-memory write the command processor makes (in stream order).
+#[derive(Clone, Debug)]
+pub enum CpWrite {
+    /// WRITE_DATA / RELEASE_MEM data: bytes at an address.
+    Data { address: u64, bytes: Vec<u8> },
+    /// DMA_DATA / COPY_DATA memory-to-memory copy.
+    Copy { dst: u64, src: u64, bytes: u32 },
+    /// DMA_DATA with an immediate source: fill with a dword.
+    Fill { dst: u64, value: u32, bytes: u32 },
+}
+
+/// A CP write, positioned before site index `before_site`.
+#[derive(Clone, Debug)]
+pub struct CpEvent {
+    pub before_site: usize,
+    pub write: CpWrite,
+}
+
+fn cp_write(p: &Packet<'_>) -> Option<CpWrite> {
+    let mem = |sel: u32| sel == 0 || sel == 3;
+    match *p {
+        Packet::WriteData { dst_sel, address, data, .. } if matches!(dst_sel, 2 | 5) => {
+            Some(CpWrite::Data { address, bytes: data.iter().flat_map(|d| d.to_le_bytes()).collect() })
+        }
+        Packet::ReleaseMem { data_sel, address, data, .. } if address != 0 && matches!(data_sel, 1 | 2) => {
+            let n = if data_sel == 1 { 4 } else { 8 };
+            Some(CpWrite::Data { address, bytes: data.to_le_bytes()[..n].to_vec() })
+        }
+        Packet::DmaData { src_sel, dst_sel, src, dst, bytes, .. } if mem(dst_sel) && bytes > 0 => {
+            if src_sel == 2 {
+                Some(CpWrite::Fill { dst, value: src as u32, bytes })
+            } else if mem(src_sel) {
+                Some(CpWrite::Copy { dst, src, bytes })
+            } else {
+                None
+            }
+        }
+        Packet::CopyData { src_sel, dst_sel, src, dst, control } if matches!(dst_sel, 2 | 4) => {
+            let bytes = if (control >> 16) & 1 != 0 { 8 } else { 4 };
+            match src_sel {
+                2 | 4 | 5 => Some(CpWrite::Copy { dst, src, bytes }),
+                10 | 11 => Some(CpWrite::Fill { dst, value: src as u32, bytes: 4 }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Result of the chain walk.
 #[derive(Debug, Default)]
 pub struct ChainScan {
@@ -66,6 +115,8 @@ pub struct ChainScan {
     pub sites: Vec<OpSite>,
     /// Guest pages read by the walk for calls in the census window.
     pub read_pages: BTreeSet<u64>,
+    /// Command-processor memory writes in stream order (all queues).
+    pub cp_writes: Vec<CpEvent>,
     pub problems: Vec<String>,
 }
 
@@ -111,6 +162,7 @@ struct V<'s, 'm> {
     passed: &'s mut HashSet<u64>,
     release_start: Option<u64>,
     out: &'s mut Vec<OpSite>,
+    cp: &'s mut Vec<CpEvent>,
     call: u32,
     queue: u32,
     packets: &'s mut u64,
@@ -118,12 +170,20 @@ struct V<'s, 'm> {
 
 impl Visitor for V<'_, '_> {
     fn packet(&mut self, ctx: &PacketCtx, d: &Decoded<'_>) -> Flow {
+        // Counted like KytyPS5's ExecutedPackets: one-dword fillers and predicated packets are not.
         let before = *self.packets;
-        *self.packets += 1;
+        if !matches!(d.packet, Packet::Filler) && !d.predicated && d.size > 1 {
+            *self.packets += 1;
+        }
         if let Packet::Rewind { released: true, .. } = d.packet
             && self.release_start != Some(ctx.address)
         {
             self.passed.insert(ctx.address);
+        }
+        if !d.predicated
+            && let Some(w) = cp_write(&d.packet)
+        {
+            self.cp.push(CpEvent { before_site: self.out.len(), write: w });
         }
         if (d.packet.is_draw() || d.packet.is_dispatch()) && !d.predicated {
             self.out.push(OpSite {
@@ -173,6 +233,7 @@ pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) 
             passed: &mut passed,
             release_start: release.then_some(start),
             out: &mut out.sites,
+            cp: &mut out.cp_writes,
             call: i,
             queue,
         };

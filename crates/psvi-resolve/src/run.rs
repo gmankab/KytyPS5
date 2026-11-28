@@ -31,6 +31,15 @@ pub struct RunConfig {
     /// late as the capture's pacing allows (every memory record whose GPU-progress wait the op
     /// does not block).
     pub late_memory: bool,
+    /// Packets added to an op's count before the late-memory lookup (calibration of this
+    /// walker's packet count against the capture's).
+    pub late_slack: u64,
+    /// Debug: for these op ordinals, walk at every memory-record ordinal from the release call
+    /// to the end and print where the result equals the oracle's.
+    pub probe_ops: Vec<u64>,
+    /// Apply the command processor's memory writes (WRITE_DATA, DMA/COPY_DATA, RELEASE_MEM data)
+    /// to the guest map in stream order.
+    pub cp_writes: bool,
 }
 
 /// The latest call whose memory the GPU may already see at an op: the call before the first
@@ -124,16 +133,50 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
     for (i, o) in oracle.ops.iter().enumerate() {
         site_of[i] = by_addr.get_mut(&o.packet_addr).and_then(|q| q.pop_front());
     }
+    if std::env::var_os("PSVI_RESOLVE_DEBUG").is_some() {
+        let mut prev: Option<(usize, u64)> = None;
+        let mut inv = 0;
+        for (i, o) in oracle.ops.iter().enumerate() {
+            if o.queue != 0 {
+                continue;
+            }
+            if let Some(si) = site_of[i] {
+                if let Some((p, pk)) = prev
+                    && si < p
+                {
+                    inv += 1;
+                    if inv < 6 {
+                        eprintln!("order: oracle op {} site {} (k {}) after site {} (k {})", o.ordinal, si, scan.sites[si].packets_before, p, pk);
+                    }
+                }
+                prev = Some((si, scan.sites[si].packets_before));
+            }
+        }
+        eprintln!("order inversions (queue 0): {inv}");
+    }
     let first_call = frame_ops.iter().filter_map(|&i| site_of[i]).map(|s| scan.sites[s].call).min().unwrap_or(0);
     let last_call = frame_ops.iter().filter_map(|&i| site_of[i]).map(|s| scan.sites[s].call).max().unwrap_or(0);
     // Heap rows are allocated in first-acquisition order from the start of the run, so frames
     // after the first see different `first` bits than a run started at that frame.
     let rows = HeapRows::default();
     let waits = memory_waits(cap);
+    let _ = &waits;
+    if !cfg.probe_ops.is_empty() {
+        let _ = psvi_shader::install_walker_fault_handler();
+        for (i, o) in oracle.ops.iter().enumerate() {
+            if cfg.probe_ops.contains(&o.ordinal)
+                && let Some(si) = site_of[i]
+            {
+                probe(cap, oracle, programs, o, &scan.sites[si], &waits, &rows)?;
+            }
+        }
+        return Ok((rep, None));
+    }
     let mut map = GuestMap::new(cap, first_call)?;
     let _ = psvi_shader::install_walker_fault_handler();
     let mut scratch = WalkScratch::new()?;
     let mut done = 0usize;
+    let mut next_cp = 0usize;
     for &oi in &frame_ops {
         let op = &oracle.ops[oi];
         if op.status != STATUS_EXECUTED {
@@ -153,9 +196,19 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
         }
         done += 1;
         let site = &scan.sites[si];
-        let want = if cfg.late_memory && site.queue == 0 { late_ordinal(cap, &waits, site.call, site.packets_before) } else { site.call };
+        if std::env::var_os("PSVI_RESOLVE_DEBUG").is_some() && op.ordinal % 500 == 0 {
+            let i = waits.partition_point(|&(c, _)| c <= site.call);
+            eprintln!("dbg op {} call {} q{} packets_before {} next waits {:?}", op.ordinal, site.call, site.queue, site.packets_before, &waits[i..(i + 3).min(waits.len())]);
+        }
+        let want = if cfg.late_memory && site.queue == 0 { late_ordinal(cap, &waits, site.call, site.packets_before + cfg.late_slack) } else { site.call };
         if want > map.ordinal() {
             map.advance(want)?;
+        }
+        if cfg.cp_writes {
+            while next_cp < scan.cp_writes.len() && scan.cp_writes[next_cp].before_site <= si {
+                apply_cp(&map, &scan.cp_writes[next_cp].write);
+                next_cp += 1;
+            }
         }
         let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
         let unstable = cfg.unstable.contains(&op.ordinal);
@@ -261,7 +314,10 @@ pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunC
                         e.1 += 1;
                     }
                     if e.2.len() < cfg.examples_per_class {
-                        e.2.push(format!("op {} slot {} (stage {} key {:#x}): {}", op.ordinal, slot_i, slot.stage_type, slot.program_key_hash, df.detail));
+                        e.2.push(format!(
+                            "op {} q{} opc {:#x} slot {} (stage {} key {:#x} call {} lo {}): {}",
+                            op.ordinal, op.queue, op.opcode, slot_i, slot.stage_type, slot.program_key_hash, map.ordinal(), site.call, df.detail
+                        ));
                     }
                 }
             }
@@ -422,4 +478,71 @@ fn timing(jobs: &[Job], map: &GuestMap<'_>, rows: &HeapRows, cfg: &RunConfig) ->
     }
     drop(g);
     Ok(())
+}
+
+fn probe(
+    cap: &Capture,
+    oracle: &Oracle,
+    programs: &Programs,
+    op: &crate::oracle::OpRecord,
+    site: &chain::OpSite,
+    waits: &[(u32, u64)],
+    rows: &HeapRows,
+) -> Result<()> {
+    let mut m = GuestMap::new(cap, site.call)?;
+    let mut s = WalkScratch::new()?;
+    let mut line = String::new();
+    let mut ords: Vec<u32> = vec![site.call];
+    ords.extend(waits.iter().filter(|w| w.0 > site.call).map(|w| w.0));
+    ords.push(cap.num_calls() - 1);
+    let mut last: Option<bool> = None;
+    for &o in &ords {
+        if o > m.ordinal() {
+            m.advance(o)?;
+        }
+        let g = WalkerGuard::install(m.guard_counts(), Box::new(|a| m.guard_load(a)))?;
+        let mut all = true;
+        for (slot_i, slot) in op.slots.iter().enumerate() {
+            if !slot.present() {
+                continue;
+            }
+            let (Some(snap), Some(prog)) = (oracle.snaps.get(&(op.ordinal, slot_i as u32)), programs.get(slot.program_key_hash)) else { continue };
+            let req = StageRequest { user_data: &snap.user_data, shader_base: slot.code_addr, workgroup_counts: None, indirect_args_address: 0 };
+            let wg = if op.is_dispatch() { Some([op.params[0], op.params[1], op.params[2]]) } else { None };
+            let req = StageRequest { workgroup_counts: wg, ..req };
+            let hs = ImageHeap::new(&[]);
+            let ok = resolve_stage(&mut s, &prog.plan, &prog.key, programs.push_start(slot.module_id), &m, Some(&hs), Some(rows), &req, None)
+                .map(|r| r.core == snap.core)
+                .unwrap_or(false);
+            all &= ok;
+        }
+        drop(g);
+        if last != Some(all) {
+            let n = waits.iter().find(|w| w.0 == o).map_or(0, |w| w.1);
+            line.push_str(&format!(" [{o} N={n}: {}]", if all { "MATCH" } else { "differ" }));
+            last = Some(all);
+        }
+    }
+    eprintln!("probe op {} call {} k {}:{line}", op.ordinal, site.call, site.packets_before);
+    Ok(())
+}
+
+fn apply_cp(map: &GuestMap<'_>, w: &chain::CpWrite) {
+    match w {
+        chain::CpWrite::Data { address, bytes } => {
+            map.write(*address, bytes);
+        }
+        chain::CpWrite::Fill { dst, value, bytes } => {
+            let b: Vec<u8> = (0..*bytes as usize).map(|i| value.to_le_bytes()[i % 4]).collect();
+            map.write(*dst, &b);
+        }
+        chain::CpWrite::Copy { dst, src, bytes } => {
+            if *bytes <= 64 << 20 {
+                let mut b = vec![0u8; *bytes as usize];
+                if map.read(*src, &mut b) {
+                    map.write(*dst, &b);
+                }
+            }
+        }
+    }
 }

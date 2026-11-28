@@ -91,8 +91,11 @@ fn main() -> ExitCode {
         timing_repeats: arg("--repeats").and_then(|v| v.parse().ok()).unwrap_or(3),
         census: flag("--census"),
         unstable,
-        examples_per_class: 4,
+        examples_per_class: arg("--examples").and_then(|v| v.parse().ok()).unwrap_or(4),
         late_memory: flag("--late-memory"),
+        cp_writes: flag("--cp-writes"),
+        late_slack: arg("--late-slack").and_then(|v| v.parse().ok()).unwrap_or(0),
+        probe_ops: arg("--probe").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default(),
     };
     let (rep, census) = match run_frame(&cap, &oracle, &programs, &cfg) {
         Ok(r) => r,

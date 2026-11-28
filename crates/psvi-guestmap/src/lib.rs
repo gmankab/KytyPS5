@@ -144,6 +144,9 @@ pub struct GuestMap<'c> {
     guard: Arc<[AtomicU16]>,
     locks: Vec<Mutex<()>>,
     aliases: Aliases,
+    /// Writes made through [`GuestMap::write`] (the command processor's memory writes), per page:
+    /// (offset, bytes) in order; re-applied when a page is refilled.
+    overlay: Mutex<std::collections::HashMap<u64, Vec<(u16, Vec<u8>)>>>,
     pub stats: Stats,
 }
 
@@ -208,6 +211,7 @@ impl<'c> GuestMap<'c> {
             guard,
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             aliases: Aliases::new(cap),
+            overlay: Mutex::new(std::collections::HashMap::new()),
             stats: Stats::default(),
         };
         // Map one by one so Drop unmaps exactly what was mapped.
@@ -262,6 +266,12 @@ impl<'c> GuestMap<'c> {
         if self.cap.memory_at(self.ordinal).read(page, &mut buf).is_err() {
             self.stats.populate_failures.fetch_add(1, Ordering::Relaxed);
             buf.fill(0);
+        }
+        if let Some(list) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
+            for (off, bytes) in list {
+                let o = *off as usize;
+                buf[o..o + bytes.len()].copy_from_slice(bytes);
+            }
         }
         os::write_page(page, &buf);
         self.state[idx].fetch_or(ST_POPULATED, Ordering::Release);
@@ -318,6 +328,34 @@ impl<'c> GuestMap<'c> {
         true
     }
 
+    /// Writes guest bytes (the command processor's memory writes: WRITE_DATA, DMA_DATA, labels).
+    /// The bytes survive refills; a later CPU memory record of the page (see
+    /// [`GuestMap::advance`]) drops them. Must not run concurrently with walks reading the same
+    /// bytes. Returns false if any byte lies outside the map (those bytes are dropped).
+    pub fn write(&self, addr: u64, data: &[u8]) -> bool {
+        let mut done = 0usize;
+        let mut ok = true;
+        while done < data.len() {
+            let Some(a) = addr.checked_add(done as u64) else { return false };
+            let page = a & !(PAGE - 1);
+            let off = (a - page) as usize;
+            let n = (PAGE as usize - off).min(data.len() - done);
+            if self.ensure(a) {
+                os::write_bytes(a, &data[done..done + n]);
+                self.overlay
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(page)
+                    .or_default()
+                    .push((off as u16, data[done..done + n].to_vec()));
+            } else {
+                ok = false;
+            }
+            done += n;
+        }
+        ok
+    }
+
     fn invalidate_page(&mut self, page: u64) -> bool {
         let Some(idx) = self.page_index(page) else { return false };
         if self.state[idx].load(Ordering::Relaxed) & ST_POPULATED == 0 {
@@ -365,6 +403,12 @@ impl<'c> GuestMap<'c> {
         written.sort_unstable();
         written.dedup();
         let mut al = Vec::new();
+        let overlay = self.overlay.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !overlay.is_empty() {
+            for p in &written {
+                overlay.remove(p);
+            }
+        }
         for &p in &written {
             self.aliases.of(cap, p, &mut al);
             for &a in &al {
@@ -459,6 +503,13 @@ mod os {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), page as *mut u8, 4096) }
     }
 
+    /// Copies bytes into a populated page of the mapping.
+    pub fn write_bytes(addr: u64, data: &[u8]) {
+        // SAFETY: the caller checked that [addr, addr+len) lies in one populated page of a live
+        // read-write reservation; the API contract forbids concurrent walks over these bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) }
+    }
+
     /// Copies bytes out of the mapping.
     pub fn read_mapped(addr: u64, out: &mut [u8]) {
         // SAFETY: the caller checked that [addr, addr+len) lies in one populated page of a live
@@ -489,6 +540,7 @@ mod os {
     pub fn read_mapped(_addr: u64, out: &mut [u8]) {
         out.fill(0)
     }
+    pub fn write_bytes(_addr: u64, _data: &[u8]) {}
     pub fn release(_start: u64, _len: u64) {}
     pub fn unmap(_start: u64, _len: u64) {}
 }
@@ -569,6 +621,11 @@ mod tests {
         assert_eq!(m.guard_counts()[slot(base)].load(Ordering::Relaxed), 1);
         assert_eq!(m.guard_load(base + 8), Some(0xdead_beef));
         assert!(m.advance(0).is_err());
+        // Overlay writes survive refills.
+        assert!(m.write(base + 4096 + 4, &0xabcd_ef01u32.to_le_bytes()));
+        m.invalidate_all();
+        assert_eq!(m.guard_load(base + 4096 + 4), Some(0xabcd_ef01));
+        assert!(!m.write(0x20, &[1]));
         // Concurrent population of the same pages from many threads.
         m.invalidate_all();
         std::thread::scope(|sc| {
@@ -581,7 +638,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(m.stats.populated.load(Ordering::Relaxed), 1 + 1 + 2);
+        assert_eq!(m.stats.populated.load(Ordering::Relaxed), 1 + 1 + 1 + 1 + 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
