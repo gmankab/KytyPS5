@@ -48,9 +48,15 @@ fn events(t: &Trace) -> Vec<IntakeEvent> {
     t.events().map(|e| intake_event(&e)).collect()
 }
 
+/// The verify configuration of the scan (production defaults have no verification outputs).
 fn cfg(segments: bool) -> Config {
     Config {
         segments,
+        scan: ScanStageConfig {
+            hash_segments: true,
+            self_containment: true,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -114,17 +120,12 @@ fn counts_and_determinism() {
 }
 
 #[test]
-fn verification_outputs_are_switchable() {
+fn verification_outputs_are_off_by_default() {
     let (t, layout) = synth_trace("switches");
     let mut b = Backend::new(
         Box::new(&t),
         Config {
             segments: true,
-            scan: ScanStageConfig {
-                hash_segments: false,
-                self_containment: false,
-                ..Default::default()
-            },
             ..Default::default()
         },
     );

@@ -1,7 +1,7 @@
 //! In-process scan timing over a PSVI trace, without the replay server and its C boundary
 //! (for profilers: symbols resolve directly). Counts guest-memory calls too.
 //!
-//! `cargo run --release -p psvi-backend --example scan_bench -- <trace dir> [--repeat N] [--config <JSON>]`
+//! `cargo run --release -p psvi-backend --example scan_bench -- <trace dir> [--repeat N] [--config <JSON>] [--counters]`
 
 use psvi_backend::{Backend, Config};
 use psvi_host::{MemError, MemoryTimeline, intake_event};
@@ -82,4 +82,10 @@ fn main() {
         calls.0 as f64 / ops.max(1) as f64,
         r.digest
     );
+    if args.iter().any(|a| a == "--counters") {
+        let frames = r.counters.get("intake.flips").copied().unwrap_or(0).max(1);
+        for (k, v) in &r.counters {
+            println!("  {k:<40} {v:>10} ({:.1}/frame)", *v as f64 / frames as f64);
+        }
+    }
 }

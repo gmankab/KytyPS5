@@ -62,36 +62,81 @@ impl Default for Budgets {
     }
 }
 
-/// Scan configuration.
+/// Scan configuration. Two presets: [`ScanConfig::production`] (= `Default`: no verification
+/// outputs, resets applied) and [`ScanConfig::verify`] (every verification output, plus the raw
+/// register shadow the oracle hashes are defined on).
+///
+/// # State resets (REVIEW-1 S9)
+/// The scan keeps two views of a queue's registers when needed:
+/// - the **resolving view**: the register file snapshots and user data are cut from. With
+///   `apply_resets` (default) CLEAR_STATE / context-state / queue-reset packets act on it as on
+///   the old renderer's decoded state (reset to zero, forget written bits, push / pop the
+///   context file);
+/// - the **raw shadow**: the oracle's definition (PSVIORACLE §1.1), which never resets. Every
+///   verification output (segment / op hashes, register captures, self-containment) is computed
+///   on it, so verify runs stay comparable to the oracle.
+///
+/// With `apply_resets` off the two are the same file (the pre-contract behaviour). With
+/// `apply_resets` on and `raw_shadow` off (production) only the resolving view exists and the
+/// verification outputs, if enabled anyway, describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
     pub profile: ScanProfile,
     pub budgets: Budgets,
-    /// Hash the register files at every draw / dispatch (verify mode; costs a few µs per op
-    /// when registers changed).
+    /// Hash the register files at every draw / dispatch (verify output; costs a few µs per op
+    /// when registers changed). Off in production.
     pub hash_every_op: bool,
-    /// Hash the register files after every segment (verify output; off in production).
+    /// Hash the register files after every segment (verify output). Off in production.
     pub hash_segments: bool,
-    /// Apply CLEAR_STATE / context-state / queue-reset packets to the register file (reset to
-    /// zero, forget written bits, push / pop the context file). Off by default: the oracle's
-    /// raw shadow never resets (PSVIORACLE §1.1); the packets are always emitted as ops.
+    /// Apply state-reset packets to the resolving view (module docs). On by default; the
+    /// packets are always emitted as ops too.
     pub apply_resets: bool,
+    /// Keep the oracle-comparable raw register shadow next to the resolving view (module docs).
+    /// On in the verify preset.
+    pub raw_shadow: bool,
     /// Self-containment check (`SegmentVerify::read_before_write`, ARCHITECTURE §12): consumed
-    /// registers read before the segment wrote them. On by default; a verify output that can
-    /// be switched off where only the ops are wanted.
+    /// registers read before the segment wrote them. A verify output: off in production.
     pub self_containment: bool,
 }
 
 impl Default for ScanConfig {
     fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl ScanConfig {
+    /// Production: no verification outputs; resets applied to the resolving view.
+    pub fn production() -> Self {
         Self {
             profile: ScanProfile::title(),
             budgets: Budgets::default(),
             hash_every_op: false,
-            hash_segments: true,
-            apply_resets: false,
-            self_containment: true,
+            hash_segments: false,
+            apply_resets: true,
+            raw_shadow: false,
+            self_containment: false,
         }
+    }
+
+    /// Verification: segment and op hashes, self-containment, raw shadow; resets applied to the
+    /// resolving view only.
+    pub fn verify() -> Self {
+        Self::production().with_verify()
+    }
+
+    /// This configuration with every verification output on (budgets and profile kept).
+    pub fn with_verify(mut self) -> Self {
+        self.hash_every_op = true;
+        self.hash_segments = true;
+        self.self_containment = true;
+        self.raw_shadow = true;
+        self
+    }
+
+    /// Whether a separate raw shadow is kept.
+    pub fn keeps_raw_shadow(&self) -> bool {
+        self.apply_resets && self.raw_shadow
     }
 }
 
@@ -272,7 +317,10 @@ struct ConsumedCache {
 struct QueueState {
     id: u32,
     compute: bool,
+    /// The resolving view (resets applied when configured).
     regs: RegFile,
+    /// The raw shadow (never reset), when kept separately (`ScanConfig::keeps_raw_shadow`).
+    raw: Option<Box<RegFile>>,
     seg_written: Bits,
     seg_rbw: Bits,
     cp: CpState,
@@ -291,11 +339,12 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn new(id: u32) -> Self {
+    fn new(id: u32, raw_shadow: bool) -> Self {
         Self {
             id,
             compute: id != psvi_ir::intake::GRAPHICS_QUEUE,
             regs: RegFile::new(),
+            raw: raw_shadow.then(|| Box::new(RegFile::new())),
             seg_written: Bits::new(),
             seg_rbw: Bits::new(),
             cp: CpState {
@@ -318,6 +367,18 @@ impl QueueState {
         }
     }
 
+    /// The file verification outputs are computed on (raw shadow if kept, else the view).
+    fn shadow(&self) -> &RegFile {
+        self.raw.as_deref().unwrap_or(&self.regs)
+    }
+
+    fn shadow_mut(&mut self) -> &mut RegFile {
+        match self.raw.as_deref_mut() {
+            Some(r) => r,
+            None => &mut self.regs,
+        }
+    }
+
     /// After a reset: every group is dirty and every consumed key must be re-checked.
     fn after_reset(&mut self) {
         self.groups.dirty = !0 >> (8 - GROUP_COUNT);
@@ -331,6 +392,8 @@ struct Ids {
     group: u32,
     snapshot: u32,
     segment: u32,
+    /// Flip packets walked so far = the current frame index (`psvi_ir::id`).
+    frame: u32,
 }
 
 /// The scan stage. Feed it intake events in publish order with guest memory as of each event.
@@ -388,9 +451,23 @@ impl Scanner {
         self.cache.len()
     }
 
-    /// The register file of a queue (for dumps and verification).
-    pub fn register_file(&self, queue: u32) -> Option<&RegFile> {
+    /// The resolving view of a queue's registers (resets applied when configured).
+    pub fn resolving_file(&self, queue: u32) -> Option<&RegFile> {
         self.queues.iter().find(|q| q.id == queue).map(|q| &q.regs)
+    }
+
+    /// The current frame index (flip packets walked so far).
+    pub fn frame(&self) -> u32 {
+        self.ids.frame
+    }
+
+    /// The raw-shadow register file of a queue (for dumps and verification; the resolving view
+    /// when no separate shadow is kept).
+    pub fn register_file(&self, queue: u32) -> Option<&RegFile> {
+        self.queues
+            .iter()
+            .find(|q| q.id == queue)
+            .map(|q| q.shadow())
     }
 
     /// Queues seen so far.
@@ -416,7 +493,8 @@ impl Scanner {
         if let Some(i) = self.queues.iter().position(|q| q.id == id) {
             return i;
         }
-        self.queues.push(QueueState::new(id));
+        self.queues
+            .push(QueueState::new(id, self.cfg.keeps_raw_shadow()));
         self.queues.len() - 1
     }
 
@@ -579,11 +657,20 @@ impl Scanner {
             stack,
             capture,
         } = self;
+        // Other queues' state does not change during this walk.
+        let others: Vec<StateSnapshot> = queues
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != qi)
+            .filter_map(|(_, q)| q.groups.snapshot)
+            .collect();
+        let others = others.into_iter();
         let q = &mut queues[qi];
         out.clear();
         out.segment.event_seq = event_seq;
         out.segment.queue = q.id;
         out.segment.start = Some(kind);
+        out.frame = ids.frame;
         q.seg_written.clear();
         q.seg_rbw.clear();
         q.checked_draw = None;
@@ -712,14 +799,38 @@ impl Scanner {
         out.segment.seq = ids.segment;
         ids.segment += 1;
         if cfg.hash_segments {
-            out.verify.reg_hashes_after = q.regs.hashes();
+            out.verify.reg_hashes_after = q.shadow_mut().hashes();
         }
         counters.inc(C::Segments);
         if out.ops.iter().any(|o| o.is_draw_or_dispatch()) {
             counters.inc(C::SegmentsWithOps);
         }
+        out.retire = retire_watermark(others.chain(q.groups.snapshot));
         debug_assert!(out.validate().is_ok(), "{:?}", out.validate());
         sink(out);
+    }
+}
+
+/// The retirement watermark over all queues (`psvi_ir::RetireWatermark`): the minimum of each
+/// queue's current snapshot and current group versions (one current snapshot per queue that has
+/// state).
+fn retire_watermark(snapshots: impl Iterator<Item = StateSnapshot>) -> psvi_ir::RetireWatermark {
+    let mut w = psvi_ir::RetireWatermark {
+        snapshots_before: SnapshotId(u32::MAX),
+        groups_before: [GroupId(u32::MAX); GROUP_COUNT],
+    };
+    let mut any = false;
+    for s in snapshots {
+        any = true;
+        w.snapshots_before = w.snapshots_before.min(s.id);
+        for (g, id) in w.groups_before.iter_mut().zip(s.groups) {
+            *g = (*g).min(id);
+        }
+    }
+    if any {
+        w
+    } else {
+        psvi_ir::RetireWatermark::default()
     }
 }
 
@@ -796,6 +907,9 @@ impl<M: CommandMemory> Pass<'_, M> {
     fn write_run(&mut self, space: RegSpace, offset: u32, values: &[u32]) {
         let q = &mut *self.q;
         let fit = q.regs.write_run(space, offset, values);
+        if let Some(r) = q.raw.as_deref_mut() {
+            r.write_run(space, offset, values);
+        }
         if fit < values.len() {
             self.counters
                 .add(C::RegOutOfRange, (values.len() - fit) as u64);
@@ -983,7 +1097,7 @@ impl<M: CommandMemory> Pass<'_, M> {
         let mut scan =
             |s: usize, w: usize, consumed: u64, out: &mut Vec<RegRef>, counters: &mut Counters| {
                 let c = consumed
-                    & q.regs.written(RegSpace::ALL[s])[w]
+                    & q.shadow().written(RegSpace::ALL[s])[w]
                     & !q.seg_written.0[s][w]
                     & !q.seg_rbw.0[s][w];
                 if c != 0 {
@@ -1022,13 +1136,13 @@ impl<M: CommandMemory> Pass<'_, M> {
             let key = (self.q.id, nth);
             for (k, slot) in self.capture.iter_mut() {
                 if *k == key {
-                    *slot = Some(self.q.regs.clone());
+                    *slot = Some(self.q.shadow().clone());
                 }
             }
         }
         if self.cfg.hash_every_op {
             let op = self.out.ops.len() as u32 - 1;
-            let hashes = self.q.regs.hashes();
+            let hashes = self.q.shadow_mut().hashes();
             self.out.verify.op_hashes.push(OpHash { op, hashes });
         }
     }
@@ -1133,6 +1247,13 @@ impl<M: CommandMemory> Pass<'_, M> {
         let masks =
             &self.cache.masks[e.masks_start as usize..(e.masks_start + e.masks_len) as usize];
         q.regs.mark_written(space, masks);
+        if let Some(r) = q.raw.as_deref_mut() {
+            r.write_pairs(
+                space,
+                &self.cache.pairs[e.start as usize..(e.start + e.len) as usize],
+            );
+            r.mark_written(space, masks);
+        }
         let seg = &mut q.seg_written.0[s];
         for &(w, m) in masks {
             if let Some(x) = seg.get_mut(w as usize) {
@@ -1506,6 +1627,8 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
                     label,
                 });
                 self.counters.inc(C::Flips);
+                // The flip packet ends the frame (`psvi_ir::id`).
+                self.ids.frame = self.ids.frame.wrapping_add(1);
             }
             Packet::WaitFlipDone {
                 buffer_index,

@@ -130,7 +130,8 @@ pub struct ScanOut {
     pub outputs: Vec<SegmentOutput>,
 }
 
-/// Switches of the scan stage.
+/// Switches of the scan stage. Defaults are the production configuration: no verification
+/// outputs (REVIEW-1 F3); a configured oracle forces the verification outputs on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScanStageConfig {
@@ -142,15 +143,18 @@ pub struct ScanStageConfig {
     pub self_containment: bool,
     /// Keep full `SegmentOutput`s in the stage output.
     pub full_outputs: bool,
+    /// Apply state resets to the resolving register view (`psvi_scan::ScanConfig`).
+    pub apply_resets: bool,
 }
 
 impl Default for ScanStageConfig {
     fn default() -> Self {
         Self {
-            hash_segments: true,
+            hash_segments: false,
             hash_every_op: false,
-            self_containment: true,
+            self_containment: false,
             full_outputs: false,
+            apply_resets: true,
         }
     }
 }
@@ -169,11 +173,15 @@ pub struct ScanStage {
 
 impl ScanStage {
     pub fn new(stage_cfg: ScanStageConfig, oracle: Option<OracleDump>) -> Self {
+        let verify = oracle.is_some();
         let cfg = ScanConfig {
-            hash_segments: stage_cfg.hash_segments || oracle.is_some(),
-            hash_every_op: stage_cfg.hash_every_op || oracle.is_some(),
+            hash_segments: stage_cfg.hash_segments || verify,
+            hash_every_op: stage_cfg.hash_every_op || verify,
             self_containment: stage_cfg.self_containment,
-            ..ScanConfig::default()
+            apply_resets: stage_cfg.apply_resets,
+            // Hashes are only meaningful in the oracle's (raw) definition.
+            raw_shadow: verify || stage_cfg.hash_segments || stage_cfg.hash_every_op,
+            ..ScanConfig::production()
         };
         Self {
             scanner: Scanner::new(cfg.clone()),

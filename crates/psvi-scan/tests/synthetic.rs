@@ -409,7 +409,7 @@ fn self_containment_reports_inherited_consumed_registers_only() {
     let ch = Chain { rewind0, ..ch };
     release_patch(&mut m2, &ch, 0x400, b1.dw.len() as u32);
     put(&mut m2, 0x400, &b1.dw);
-    let mut s = Scanner::new(ScanConfig::default());
+    let mut s = Scanner::new(ScanConfig::verify());
     let outs = run(
         &mut s,
         &[
@@ -748,6 +748,7 @@ fn register_state_matches_the_pm4_shadow_on_random_streams() {
         // psvi-pm4's shadow applies resets.
         let cfg = ScanConfig {
             hash_every_op: true,
+            hash_segments: true,
             apply_resets: true,
             ..Default::default()
         };
@@ -1079,17 +1080,36 @@ fn state_resets_are_ops_and_optional() {
     b.push(draw());
     let mut m = mem();
     put(&mut m, 0, &b.dw);
-    for apply in [false, true] {
+    // (apply_resets, raw_shadow): legacy raw file; production view; verify (view + raw shadow).
+    for (apply, raw) in [(false, false), (true, false), (true, true)] {
         let mut s = Scanner::new(ScanConfig {
             apply_resets: apply,
+            raw_shadow: raw,
+            hash_segments: true,
             ..Default::default()
         });
         let outs = run(&mut s, &[(submit(&b, 0), &m)]);
         let names: Vec<&str> = outs[0].ops.iter().map(|o| o.name()).collect();
         assert_eq!(names, ["context-state", "context-state", "draw"]);
+        // The resolving view reflects resets when they are applied.
+        let view = s.resolving_file(0).unwrap();
+        assert_eq!(
+            view.get(RegSpace::Context, 0x200),
+            if apply { 0 } else { 5 }
+        );
+        assert_eq!(view.is_written(RegSpace::Context, 0x200), !apply);
+        // The verification file is the raw shadow when kept, else the view.
         let rf = s.register_file(0).unwrap();
-        assert_eq!(rf.get(RegSpace::Context, 0x200), if apply { 0 } else { 5 });
-        assert_eq!(rf.is_written(RegSpace::Context, 0x200), !apply);
+        let raw_value = !apply || raw;
+        assert_eq!(
+            rf.get(RegSpace::Context, 0x200),
+            if raw_value { 5 } else { 0 }
+        );
         assert_eq!(rf.hashes_uncached(), outs[0].verify.reg_hashes_after);
+        // Snapshots are cut from the view.
+        let grp = psvi_ir::Group::of(psvi_ir::RegSpace::Context, 0x200).unwrap();
+        let g = outs[0].groups.iter().find(|v| v.group == grp).unwrap();
+        let pos = grp.position(psvi_ir::RegSpace::Context, 0x200).unwrap();
+        assert_eq!(outs[0].group_values(g)[pos], if apply { 0 } else { 5 });
     }
 }

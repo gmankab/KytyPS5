@@ -626,7 +626,9 @@ pub fn rerun_for_diff<M: CommandMemory>(
     queue: u32,
     nth: u64,
 ) -> Result<(Option<RegFile>, Option<RegFile>), ScanError> {
-    let mut s = Scanner::new(cfg.clone());
+    let mut cfg = cfg.clone();
+    cfg.raw_shadow = true;
+    let mut s = Scanner::new(cfg);
     s.capture_at(queue, nth);
     if nth > 0 {
         s.capture_at(queue, nth - 1);
@@ -647,16 +649,15 @@ pub fn rerun_for_diff<M: CommandMemory>(
 }
 
 /// Runs the scan over `events` (guest memory per event from `mem_for`) and compares it with
-/// an oracle dump, including the readable diff of the first mismatch. `cfg.hash_every_op` is
-/// forced on.
+/// an oracle dump, including the readable diff of the first mismatch. Every verification output
+/// (op hashes, raw shadow, ...) is forced on.
 pub fn verify_events<M: CommandMemory>(
     events: &[IntakeEvent],
     mut mem_for: impl FnMut(&IntakeEvent) -> M,
     oracle: OracleDump,
     cfg: &ScanConfig,
 ) -> Result<VerifyReport, ScanError> {
-    let mut cfg = cfg.clone();
-    cfg.hash_every_op = true;
+    let cfg = cfg.clone().with_verify();
     let mut v = Verifier::new(oracle);
     let mut scanner = Scanner::new(cfg.clone());
     for ev in events {
@@ -673,7 +674,7 @@ pub fn verify_events<M: CommandMemory>(
     Ok(v.report())
 }
 
-/// Compares the scan of `cap` with an oracle dump. `cfg.hash_every_op` is forced on.
+/// Compares the scan of `cap` with an oracle dump. Verification outputs are forced on.
 pub fn verify_capture(
     cap: &Capture,
     oracle: &OracleDump,

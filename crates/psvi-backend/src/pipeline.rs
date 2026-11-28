@@ -17,7 +17,7 @@ use std::time::Instant;
 pub struct Config {
     /// Include per-segment records in the results (counters are always included).
     pub segments: bool,
-    /// Scan switches (verification outputs on by default, see [`ScanStageConfig`]).
+    /// Scan switches (production defaults: verification outputs off, see [`ScanStageConfig`]).
     pub scan: ScanStageConfig,
     /// A KytyPS5 oracle dump directory (PSVIORACLE format v1): compare the scan with it as it
     /// runs. Only paths given by the caller; nothing is looked up.
