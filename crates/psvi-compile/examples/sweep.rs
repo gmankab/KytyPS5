@@ -20,7 +20,7 @@ use psvi_pipeline::device::{CompileDeviceConfig, PipelineDevice};
 use psvi_pipeline::key::GraphicsPipelineKey;
 use psvi_pipeline::layout::{PipelineLayoutDesc, Stage};
 use psvi_pipeline::rect_list::{RectListParameter, interface_locations};
-use psvi_pipeline::vk::{DriverCache, Layout, ShaderModule, create_compute, create_graphics};
+use psvi_pipeline::vk::{DriverCache, Layout, ShaderModule, create_compute, create_graphics, create_graphics_libraries};
 use psvi_shader::{RecordKind, Store};
 use serde::Serialize;
 
@@ -33,6 +33,7 @@ struct Args {
     real_gpu: bool,
     validation: bool,
     twice: bool,
+    gpl: bool,
     oracles: Vec<PathBuf>,
     out: Option<PathBuf>,
 }
@@ -47,6 +48,7 @@ fn args() -> Args {
         real_gpu: false,
         validation: true,
         twice: false,
+        gpl: false,
         oracles: vec![],
         out: None,
     };
@@ -62,6 +64,7 @@ fn args() -> Args {
             "--real-gpu" => a.real_gpu = true,
             "--no-validation" => a.validation = false,
             "--twice" => a.twice = true,
+            "--gpl" => a.gpl = true,
             "--oracle" => a.oracles.push(v().into()),
             "--out" => a.out = Some(v().into()),
             _ => panic!("unknown argument {x}"),
@@ -131,6 +134,10 @@ struct Part {
     warm: Times,
     by_stage: BTreeMap<String, usize>,
     spirv_words_median: u32,
+    gpl_parts: Times,
+    gpl_fast_link: Times,
+    gpl_optimized_link: Times,
+    gpl_failed: BTreeMap<String, usize>,
 }
 
 impl Part {
@@ -426,6 +433,7 @@ fn main() {
     let mut key_list: Vec<(u64, GraphicsPipelineKey)> = keys.iter().map(|(h, k)| (*h, *k)).collect();
     key_list.sort_by_key(|(h, _)| *h);
     let ks = sample(&key_list, a.graphics, a.seed);
+    let (mut gpl_parts, mut gpl_fast, mut gpl_opt) = (vec![], vec![], vec![]);
     eprintln!("graphics: {} of {}", ks.len(), key_list.len());
     let mut cold = vec![];
     let mut warm = vec![];
@@ -496,6 +504,19 @@ fn main() {
         match r {
             Ok((l, (_p, t))) => {
                 cold.push(t.driver_ns);
+                if a.gpl {
+                    match create_graphics_libraries(&dev, &l, k, st, &rect, cache.raw())
+                        .and_then(|libs| libs.link(cache.raw(), false).map(|f| (libs, f)))
+                        .and_then(|(libs, f)| libs.link(cache.raw(), true).map(|o| (libs, f, o)))
+                    {
+                        Ok((libs, (_f, tf), (_o, to))) => {
+                            gpl_parts.push(libs.parts_ns);
+                            gpl_fast.push(tf.driver_ns);
+                            gpl_opt.push(to.driver_ns);
+                        }
+                        Err(e) => *gp.gpl_failed.entry(classify(&e)).or_default() += 1,
+                    }
+                }
                 if a.twice {
                     if let Ok((_p2, t2)) = create_graphics(&dev, &l, k, st, &rect, cache.raw(), true) {
                         warm.push(t2.driver_ns);
@@ -515,6 +536,9 @@ fn main() {
         }
     }
     gp.validation_errors = gp.validation_by_vuid.values().map(|&v| v as u64).sum();
+    gp.gpl_parts = times(gpl_parts);
+    gp.gpl_fast_link = times(gpl_fast);
+    gp.gpl_optimized_link = times(gpl_opt);
     gp.cold = times(cold);
     gp.warm = times(warm);
     words.sort_unstable();

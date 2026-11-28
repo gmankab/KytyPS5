@@ -5,9 +5,10 @@
 //! `VkPipelineCache` that can be loaded from and saved to a file under a size budget. Every
 //! failure becomes a [`SafeLaneReason`].
 //!
-//! Fast builds ([`BuildMode::Fast`]) disable driver optimisation (what the renderer's
-//! `fast_first` does). Fast-linking through `VK_EXT_graphics_pipeline_library` is reported in
-//! [`StoreCompiler::gpl_available`] but not used yet.
+//! Fast builds ([`BuildMode::Fast`]): graphics pipelines are fast-linked from graphics pipeline
+//! library parts when the device has `VK_EXT_graphics_pipeline_library` (the parts are kept
+//! and re-linked with link-time optimisation for the optimised build); otherwise, and for
+//! compute, driver optimisation is disabled (what the renderer's `fast_first` does).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,10 @@ use psvi_pipeline::device::PipelineDevice;
 use psvi_pipeline::key::GraphicsPipelineKey;
 use psvi_pipeline::layout::{LayoutLimits, PipelineLayoutDesc, Stage};
 use psvi_pipeline::rect_list::RectListParameter;
-use psvi_pipeline::vk::{DriverCache, Layout, Pipeline, ShaderModule, create_compute, create_graphics};
+use psvi_pipeline::vk::{
+    DriverCache, GplLibraries, Layout, Pipeline, ShaderModule, create_compute, create_graphics,
+    create_graphics_libraries,
+};
 use psvi_shader::{RecordKind, Store};
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +72,7 @@ pub struct StoreCompiler {
     layouts: Mutex<HashMap<PipelineLayoutDesc, Arc<Layout>>>,
     cache: DriverCache,
     cache_config: DriverCacheConfig,
+    gpl: Mutex<HashMap<GraphicsPipelineKey, Arc<GplLibraries>>>,
 }
 
 impl StoreCompiler {
@@ -95,6 +100,7 @@ impl StoreCompiler {
             layouts: Mutex::new(HashMap::new()),
             cache,
             cache_config,
+            gpl: Mutex::new(HashMap::new()),
         })
     }
 
@@ -192,8 +198,18 @@ impl Compiler for StoreCompiler {
                 let facts: Vec<_> = mods.iter().flatten().map(|m| &m.facts).collect();
                 let l = self.layout(&facts)?;
                 let st = [mods[0].as_deref(), mods[1].as_deref(), mods[2].as_deref(), mods[3].as_deref()];
-                let (p, t) =
-                    create_graphics(&self.dev, &l, key, st, rect, self.cache.raw(), optimize).map_err(map_err)?;
+                let (p, t) = if self.gpl_available() && !optimize {
+                    let libs = Arc::new(
+                        create_graphics_libraries(&self.dev, &l, key, st, rect, self.cache.raw()).map_err(map_err)?,
+                    );
+                    let r = libs.link(self.cache.raw(), false).map_err(map_err)?;
+                    lock(&self.gpl).insert(*key, libs);
+                    r
+                } else if let Some(libs) = optimize.then(|| lock(&self.gpl).remove(key)).flatten() {
+                    libs.link(self.cache.raw(), true).map_err(map_err)?
+                } else {
+                    create_graphics(&self.dev, &l, key, st, rect, self.cache.raw(), optimize).map_err(map_err)?
+                };
                 Ok(BuiltPipeline { pipeline: p, modules: mods.into_iter().flatten().collect(), driver_ns: t.driver_ns })
             }
         }

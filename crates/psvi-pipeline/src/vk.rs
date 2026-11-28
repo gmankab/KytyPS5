@@ -392,21 +392,34 @@ pub fn graphics_dynamic_states(info: &crate::device::DeviceInfo) -> Vec<vk::Dyna
     v
 }
 
-/// `CreateHostPipeline(key, stages)`: a graphics pipeline for dynamic rendering.
-///
-/// `stages` follows `key.stage_ids`: VS/LS/mesh, HS, TES, PS. Rectangle lists get generated
-/// tessellation stages from `rect_parameters` (the pixel module's stored rect parameters).
-/// Mesh task stages need the renderer's task SPIR-V and return [`Error::Unsupported`].
+/// All state structs of a graphics pipeline, alive while the closure of [`graphics_state`] runs
+/// (their internal pointers reference locals of that function).
+struct GState<'a> {
+    cis: &'a [vk::PipelineShaderStageCreateInfo<'a>],
+    vis: vk::PipelineVertexInputStateCreateInfo<'a>,
+    ia: vk::PipelineInputAssemblyStateCreateInfo<'a>,
+    vp: vk::PipelineViewportStateCreateInfo<'a>,
+    rs: vk::PipelineRasterizationStateCreateInfo<'a>,
+    ms: vk::PipelineMultisampleStateCreateInfo<'a>,
+    cb: vk::PipelineColorBlendStateCreateInfo<'a>,
+    dss: Option<vk::PipelineDepthStencilStateCreateInfo<'a>>,
+    dynamic: vk::PipelineDynamicStateCreateInfo<'a>,
+    rendering: vk::PipelineRenderingCreateInfo<'a>,
+    tess: Option<vk::PipelineTessellationStateCreateInfo<'a>>,
+    mesh: bool,
+    layout: vk::PipelineLayout,
+}
+
+/// Builds every state struct of `CreateHostPipeline(key, stages)` and runs `f` with them.
 #[allow(clippy::too_many_lines)]
-pub fn create_graphics(
+fn graphics_state<R>(
     dev: &Arc<PipelineDevice>,
     layout: &Arc<Layout>,
     key: &GraphicsPipelineKey,
     stages: [Option<&ShaderModule>; 4],
     rect_parameters: &[RectListParameter],
-    cache: vk::PipelineCache,
-    optimize: bool,
-) -> Result<(Pipeline, CreateTiming), Error> {
+    f: impl FnOnce(&GState<'_>) -> Result<R, Error>,
+) -> Result<R, Error> {
     let info = &dev.info;
     let vertex = stages[0].ok_or(Error::Unsupported("graphics pipeline without a vertex stage".into()))?;
     for (i, s) in stages.iter().enumerate() {
@@ -556,50 +569,194 @@ pub fn create_graphics(
     let dyn_states = graphics_dynamic_states(info);
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let formats: Vec<vk::Format> = r.color_formats[..color_count].iter().map(|&f| vk::Format::from_raw(f)).collect();
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+    let rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&formats)
         .depth_attachment_format(vk::Format::from_raw(r.depth_format))
         .stencil_attachment_format(vk::Format::from_raw(r.stencil_format));
     let tess = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(s.patch_control_points);
-    let mut flags = vk::PipelineCreateFlags::empty();
-    if !optimize {
-        flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
-    }
-    let mut ci = vk::GraphicsPipelineCreateInfo::default()
-        .flags(flags)
-        .stages(&cis)
-        .viewport_state(&vp)
-        .rasterization_state(&rs)
-        .multisample_state(&ms)
-        .color_blend_state(&cb)
-        .dynamic_state(&dynamic)
-        .layout(layout.raw)
-        .push_next(&mut rendering);
-    if !mesh {
-        ci = ci.vertex_input_state(&vis).input_assembly_state(&ia);
-    }
-    if s.patch_control_points != 0 {
-        ci = ci.tessellation_state(&tess);
-    }
-    if key.has_depth_stencil() {
-        ci = ci.depth_stencil_state(&dss);
-    }
+    let g = GState {
+        cis: &cis,
+        vis,
+        ia,
+        vp,
+        rs,
+        ms,
+        cb,
+        dss: key.has_depth_stencil().then_some(dss),
+        dynamic,
+        rendering,
+        tess: (s.patch_control_points != 0).then_some(tess),
+        mesh,
+        layout: layout.raw,
+    };
+    f(&g)
+}
+
+/// `CreateHostPipeline(key, stages)`: a graphics pipeline for dynamic rendering.
+///
+/// `stages` follows `key.stage_ids`: VS/LS/mesh, HS, TES, PS. Rectangle lists get generated
+/// tessellation stages from `rect_parameters` (the pixel module's stored rect parameters).
+/// Mesh task stages need the renderer's task SPIR-V and return [`Error::Unsupported`].
+pub fn create_graphics(
+    dev: &Arc<PipelineDevice>,
+    layout: &Arc<Layout>,
+    key: &GraphicsPipelineKey,
+    stages: [Option<&ShaderModule>; 4],
+    rect_parameters: &[RectListParameter],
+    cache: vk::PipelineCache,
+    optimize: bool,
+) -> Result<(Pipeline, CreateTiming), Error> {
+    graphics_state(dev, layout, key, stages, rect_parameters, |g| {
+        let mut flags = vk::PipelineCreateFlags::empty();
+        if !optimize {
+            flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+        }
+        let mut rendering = g.rendering;
+        let mut ci = vk::GraphicsPipelineCreateInfo::default()
+            .flags(flags)
+            .stages(g.cis)
+            .viewport_state(&g.vp)
+            .rasterization_state(&g.rs)
+            .multisample_state(&g.ms)
+            .color_blend_state(&g.cb)
+            .dynamic_state(&g.dynamic)
+            .layout(g.layout)
+            .push_next(&mut rendering);
+        if !g.mesh {
+            ci = ci.vertex_input_state(&g.vis).input_assembly_state(&g.ia);
+        }
+        if let Some(t) = &g.tess {
+            ci = ci.tessellation_state(t);
+        }
+        if let Some(d) = &g.dss {
+            ci = ci.depth_stencil_state(d);
+        }
+        let (raw, driver_ns) = create_one(dev, cache, &ci, "vkCreateGraphicsPipelines")?;
+        Ok((
+            Pipeline {
+                dev: Arc::clone(dev),
+                raw,
+                layout: Arc::clone(layout),
+                bind_point: vk::PipelineBindPoint::GRAPHICS,
+                unoptimized: !optimize,
+            },
+            CreateTiming { driver_ns },
+        ))
+    })
+}
+
+fn create_one(
+    dev: &PipelineDevice,
+    cache: vk::PipelineCache,
+    ci: &vk::GraphicsPipelineCreateInfo<'_>,
+    what: &'static str,
+) -> Result<(vk::Pipeline, u64), Error> {
     let t = std::time::Instant::now();
-    // SAFETY: valid device, modules, layout, cache; every referenced struct is a local alive for
-    // the call.
-    let res = unsafe { dev.raw.create_graphics_pipelines(cache, &[ci], None) };
+    // SAFETY: valid device and cache; every struct `ci` references is alive for the call
+    // (locals of `graphics_state` or of the caller).
+    let res = unsafe { dev.raw.create_graphics_pipelines(cache, std::slice::from_ref(ci), None) };
     let driver_ns = t.elapsed().as_nanos() as u64;
-    let raw = res.map_err(|(_, e)| vkerr("vkCreateGraphicsPipelines")(e))?.pop().ok_or(Error::NoPipeline)?;
-    Ok((
-        Pipeline {
-            dev: Arc::clone(dev),
-            raw,
-            layout: Arc::clone(layout),
-            bind_point: vk::PipelineBindPoint::GRAPHICS,
-            unoptimized: !optimize,
-        },
-        CreateTiming { driver_ns },
-    ))
+    let raw = res.map_err(|(_, e)| vkerr(what)(e))?.pop().ok_or(Error::NoPipeline)?;
+    Ok((raw, driver_ns))
+}
+
+/// The four graphics pipeline library parts of one pipeline (`VK_EXT_graphics_pipeline_library`),
+/// kept to re-link an optimised pipeline later without recompiling the shaders from SPIR-V.
+pub struct GplLibraries {
+    dev: Arc<PipelineDevice>,
+    parts: Vec<vk::Pipeline>,
+    layout: Arc<Layout>,
+    /// Driver time to create the parts.
+    pub parts_ns: u64,
+}
+
+impl Drop for GplLibraries {
+    fn drop(&mut self) {
+        for p in &self.parts {
+            // SAFETY: linked pipelines do not reference their libraries after creation.
+            unsafe { self.dev.raw.destroy_pipeline(*p, None) };
+        }
+    }
+}
+
+impl GplLibraries {
+    /// Links the parts: fast (no link-time optimisation) or optimised.
+    pub fn link(&self, cache: vk::PipelineCache, optimize: bool) -> Result<(Pipeline, CreateTiming), Error> {
+        let mut li = vk::PipelineLibraryCreateInfoKHR::default().libraries(&self.parts);
+        let flags = if optimize {
+            vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT
+        } else {
+            vk::PipelineCreateFlags::empty()
+        };
+        let ci = vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(self.layout.raw).push_next(&mut li);
+        let (raw, driver_ns) = create_one(&self.dev, cache, &ci, "vkCreateGraphicsPipelines(link)")?;
+        Ok((
+            Pipeline {
+                dev: Arc::clone(&self.dev),
+                raw,
+                layout: Arc::clone(&self.layout),
+                bind_point: vk::PipelineBindPoint::GRAPHICS,
+                unoptimized: !optimize,
+            },
+            CreateTiming { driver_ns },
+        ))
+    }
+}
+
+/// Creates the four library parts of `CreateHostPipeline(key, stages)` (vertex input interface,
+/// pre-rasterisation shaders, fragment shader, fragment output interface), retaining link-time
+/// optimisation info. Requires the device's graphics pipeline library feature.
+pub fn create_graphics_libraries(
+    dev: &Arc<PipelineDevice>,
+    layout: &Arc<Layout>,
+    key: &GraphicsPipelineKey,
+    stages: [Option<&ShaderModule>; 4],
+    rect_parameters: &[RectListParameter],
+    cache: vk::PipelineCache,
+) -> Result<GplLibraries, Error> {
+    if !dev.info.graphics_pipeline_library {
+        return Err(Error::Unsupported("graphics pipeline library not enabled".into()));
+    }
+    graphics_state(dev, layout, key, stages, rect_parameters, |g| {
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let mut libs = GplLibraries { dev: Arc::clone(dev), parts: Vec::new(), layout: Arc::clone(layout), parts_ns: 0 };
+        let pre: Vec<_> = g.cis.iter().copied().filter(|c| c.stage != vk::ShaderStageFlags::FRAGMENT).collect();
+        let frag: Vec<_> = g.cis.iter().copied().filter(|c| c.stage == vk::ShaderStageFlags::FRAGMENT).collect();
+        let flags = vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
+        let dss_default = g.dss.unwrap_or_default();
+        let parts: &[L] = if g.mesh {
+            &[L::PRE_RASTERIZATION_SHADERS, L::FRAGMENT_SHADER, L::FRAGMENT_OUTPUT_INTERFACE]
+        } else {
+            &[L::VERTEX_INPUT_INTERFACE, L::PRE_RASTERIZATION_SHADERS, L::FRAGMENT_SHADER, L::FRAGMENT_OUTPUT_INTERFACE]
+        };
+        for &part in parts {
+            let mut gl = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
+            let mut rendering = g.rendering;
+            let mut ci = vk::GraphicsPipelineCreateInfo::default()
+                .flags(flags)
+                .dynamic_state(&g.dynamic)
+                .push_next(&mut gl)
+                .push_next(&mut rendering);
+            if part == L::VERTEX_INPUT_INTERFACE {
+                ci = ci.vertex_input_state(&g.vis).input_assembly_state(&g.ia);
+            } else if part == L::PRE_RASTERIZATION_SHADERS {
+                ci = ci.stages(&pre).viewport_state(&g.vp).rasterization_state(&g.rs).layout(g.layout);
+                if let Some(t) = &g.tess {
+                    ci = ci.tessellation_state(t);
+                }
+            } else if part == L::FRAGMENT_SHADER {
+                // With dynamic rendering the fragment shader part always needs depth/stencil
+                // state (the default struct when there is no depth attachment).
+                ci = ci.stages(&frag).multisample_state(&g.ms).layout(g.layout).depth_stencil_state(&dss_default);
+            } else {
+                ci = ci.color_blend_state(&g.cb).multisample_state(&g.ms);
+            }
+            let (raw, ns) = create_one(dev, cache, &ci, "vkCreateGraphicsPipelines(library)")?;
+            libs.parts.push(raw);
+            libs.parts_ns += ns;
+        }
+        Ok(libs)
+    })
 }
 
 /// The driver's `VkPipelineCache`, persisted to a file with a size budget.
