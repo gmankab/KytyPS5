@@ -13,9 +13,21 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The host's memory callbacks as a [`MemoryTimeline`].
-struct VtTimeline {
+/// The host's memory callbacks as a [`MemoryTimeline`]. Public so an in-process host (the
+/// emulator interface in `psvi-ffi`) drives the pipeline through the very adapter the C
+/// interface uses.
+pub struct VtTimeline {
     vt: HostVTable,
+}
+
+impl VtTimeline {
+    /// # Safety
+    /// The callbacks and `ctx` in `vt` must stay valid, and be callable from any thread, for as
+    /// long as the returned value lives; `view` must keep every pointer it returns valid for
+    /// that time too (the rules of `psvi_host::abi`).
+    pub unsafe fn new(vt: HostVTable) -> Self {
+        Self { vt }
+    }
 }
 
 // SAFETY: the ABI requires the host's memory callbacks and `ctx` to be callable from any

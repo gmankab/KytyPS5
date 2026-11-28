@@ -387,6 +387,12 @@ impl<'h> Backend<'h> {
         }
     }
 
+    /// Takes the per-segment records collected so far (with `segments` in the config), so a
+    /// long-running host can consume them incrementally instead of letting them accumulate.
+    pub fn take_segments(&mut self) -> Vec<SegmentSummary> {
+        std::mem::take(&mut self.segments)
+    }
+
     /// Clears results and stage state; keeps the configuration (and re-reads the oracle).
     pub fn reset(&mut self) -> Result<(), Error> {
         let memory = std::mem::replace(
