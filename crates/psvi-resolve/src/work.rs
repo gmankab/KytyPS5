@@ -176,6 +176,9 @@ pub struct Worker {
     pub(crate) row_log: Vec<RowEntry>,
     pub(crate) hashes: Vec<(u64, Option<u64>)>,
     pub(crate) details: Vec<StageDetail>,
+    /// Decoded image identity by descriptor content (a pure function of the words; textures
+    /// recur thousands of times per frame while their tables move).
+    images: FxHashMap<([u32; 8], u32), (ImageKey, ImageWindow, GuestRange)>,
     /// Image-heap walks timed (ns), for the harness.
     pub heap_ns: u64,
 }
@@ -192,6 +195,7 @@ impl Worker {
             row_log: Vec::new(),
             hashes: Vec::new(),
             details: Vec::new(),
+            images: FxHashMap::default(),
             heap_ns: 0,
         })
     }
@@ -580,6 +584,10 @@ impl Shared<'_> {
                     psvi_shader::WALK_DIRECT_TABLE_READS
                 } else {
                     0
+                } | if self.detail {
+                    0
+                } else {
+                    psvi_shader::WALK_SKIP_LOADS
                 },
                 user_data: &sd.user_data,
                 shader_base: sd.code_addr,
@@ -740,7 +748,13 @@ impl Shared<'_> {
                     written: false,
                     atomic: false,
                 });
-                let (ikey, window, range) = image_key(&d.dwords, d.dword_count);
+                if w.images.len() > 1 << 16 {
+                    w.images.clear();
+                }
+                let (ikey, window, range) = *w
+                    .images
+                    .entry((d.dwords, d.dword_count))
+                    .or_insert_with(|| image_key(&d.dwords, d.dword_count));
                 a.images.push(ImageBinding {
                     tsharp: d.dwords,
                     dword_count: d.dword_count,

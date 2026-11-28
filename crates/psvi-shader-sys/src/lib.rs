@@ -27,7 +27,7 @@ pub const AVAILABLE: bool = true;
 pub const AVAILABLE: bool = false;
 
 pub const KYTY_SHADER_ABI_MAJOR: u32 = 1;
-pub const KYTY_SHADER_ABI_MINOR: u32 = 1;
+pub const KYTY_SHADER_ABI_MINOR: u32 = 2;
 /// Bit 31 of `kyty_shader_image_heap_request::root_key`: the key is valid (ABI 1.1).
 pub const KYTY_SHADER_HEAP_ROOT_VALID: u32 = 1 << 31;
 pub const KYTY_SHADER_ABI_VERSION: u32 = (KYTY_SHADER_ABI_MAJOR << 16) | KYTY_SHADER_ABI_MINOR;
@@ -274,6 +274,8 @@ pub type kyty_shader_heap_row_reject_fn = Option<
 pub const KYTY_SHADER_WALK_DIRECT_TABLE_READS: u32 = 1 << 0;
 pub const KYTY_SHADER_WALK_CAPTURE_SPECIALIZATION_READS: u32 = 1 << 1;
 pub const KYTY_SHADER_WALK_SPECULATIVE: u32 = 1 << 2;
+/// ABI 1.2: leave `walker_loads` empty (the count is still set).
+pub const KYTY_SHADER_WALK_SKIP_LOADS: u32 = 1 << 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

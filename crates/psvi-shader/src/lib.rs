@@ -857,6 +857,8 @@ pub const WALK_DIRECT_TABLE_READS: u32 = sys::KYTY_SHADER_WALK_DIRECT_TABLE_READ
 pub const WALK_CAPTURE_SPECIALIZATION_READS: u32 =
     sys::KYTY_SHADER_WALK_CAPTURE_SPECIALIZATION_READS;
 pub const WALK_SPECULATIVE: u32 = sys::KYTY_SHADER_WALK_SPECULATIVE;
+/// ABI 1.2: no walker-load list in the output (saves a copy per walk); older libraries ignore it.
+pub const WALK_SKIP_LOADS: u32 = sys::KYTY_SHADER_WALK_SKIP_LOADS;
 
 unsafe extern "C" fn read_tramp(
     user: *mut c_void,
@@ -1144,7 +1146,12 @@ impl<'s> WalkOutput<'s> {
     pub fn specialization_hash(&self) -> u64 {
         self.raw.specialization_hash
     }
-    /// Every walker load: (address, value) pairs flattened (value in the low 32 bits).
+    /// Number of guest loads the walker made (also with [`WALK_SKIP_LOADS`]).
+    pub fn walker_load_count(&self) -> u32 {
+        self.raw.walker_load_count
+    }
+    /// Every walker load: (address, value) pairs flattened (value in the low 32 bits); empty
+    /// with [`WALK_SKIP_LOADS`].
     pub fn walker_loads(&self) -> &'s [u64] {
         out_slice(
             self.raw.walker_loads,

@@ -1092,7 +1092,10 @@ fn timing(jobs: &[Job], ops: usize, map: &GuestMap<'_>, cfg: &RunConfig) -> Resu
         let t = Instant::now();
         let mut n = 0u64;
         for _ in 0..reps {
-            for j in jobs.iter().filter(|j| j.heap.is_empty() != heap) {
+            for j in jobs
+                .iter()
+                .filter(|j| cls == "all" || j.heap.is_empty() != heap)
+            {
                 walk_job(&mut s, j, map, rows, true);
                 n += 1;
             }
