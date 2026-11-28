@@ -1113,3 +1113,51 @@ fn state_resets_are_ops_and_optional() {
         assert_eq!(outs[0].group_values(g)[pos], if apply { 0 } else { 5 });
     }
 }
+
+#[test]
+fn flip_packets_end_frames_and_watermark_retires_old_state() {
+    let mut b = Builder::new();
+    b.push(cx(0x200, &[1]));
+    b.push(draw());
+    b.push(Packet::Flip {
+        handle: 1,
+        buffer_index: 0,
+        flip_mode: 0,
+        flip_arg: 0,
+        label: 0,
+    });
+    b.push(cx(0x200, &[2]));
+    b.push(draw());
+    let mut m = mem();
+    put(&mut m, 0, &b.dw);
+    let mut s = Scanner::new(ScanConfig::default());
+    let outs = run(&mut s, &[(submit(&b, 0), &m), (submit(&b, 0), &m)]);
+    assert_eq!(outs.len(), 2);
+    let o = &outs[0];
+    assert_eq!(o.frame, 0);
+    let ids: Vec<_> = o.op_ids().collect();
+    let names: Vec<_> = o.ops.iter().map(|x| x.name()).collect();
+    assert_eq!(names, ["draw", "flip", "draw"]);
+    // The flip belongs to the frame it ends; the op after it is the next frame.
+    assert_eq!(ids.iter().map(|i| i.frame).collect::<Vec<_>>(), [0, 0, 1]);
+    assert_eq!(o.op_id(2), ids[2]);
+    assert_eq!(o.frame_after(), 1);
+    assert_eq!(outs[1].frame, 1);
+    assert_eq!(outs[1].frame_after(), 2);
+    assert_eq!(s.frame(), 2);
+    // Watermark: after segment 0 only the latest snapshot is live; older ones are dead.
+    let w = o.retire;
+    let last = o.snapshots.last().unwrap().id;
+    assert!(!w.snapshot_dead(last));
+    assert!(
+        o.snapshots
+            .iter()
+            .filter(|x| x.id != last)
+            .all(|x| w.snapshot_dead(x.id))
+    );
+    for v in &o.groups {
+        let live = o.snapshots.last().unwrap().group(v.group) == v.id;
+        assert_eq!(w.group_dead(v.group, v.id), !live, "{:?}", v.group);
+    }
+    assert!(outs[1].retire.snapshots_before >= w.snapshots_before);
+}

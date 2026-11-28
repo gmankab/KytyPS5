@@ -8,7 +8,24 @@ worker. Other crates adopt these types; see the adoption list at the end.
 Each entry names the commit that introduced it (`git log --oneline` subject in brackets when
 the hash was not known at writing time).
 
-- **C2** [psvi-ir: state groups v3] — `Group` gains `GfxPrograms` (SH 0x000-0x00C, 0x080-0x08C,
+- **C6** [psvi-chainprobe] — tool crate (layer 5) that drives the current resolve stage over
+  a capture, converts its output to `psvi_ir::resolved` and plans real frames (env-gated test).
+- **C5** b22086f — `psvi-backend`: `chain::Chain` (typed slots; `ResolveSlot`, `RecordSlot`,
+  `SubmitSlot` trait objects; `RetireHook` for `seal_retired` / `retire_before`;
+  `NonDrawResolve` for translator-less hosts), `plan_adapter::PlanAdapter` (resolved ->
+  plan input, mapping table in its docs; images interned by `ImageKey`, Define/Retire on
+  first sighting / address reuse; guest memory = resource 0), `labels::{batch_actions,
+  schedule_batch}` (plan batch -> `psvi_sync::LabelWrite`s with addresses; memory writes for
+  the complete stage), `lane::safe_lane` (the one safe-lane boundary, counted per
+  `SafeReason`).
+- **C4** 314525b — `rustc-hash` is the workspace hot-path hasher (`[workspace.dependencies]`).
+- **C3** fc4b130 — `psvi_host::ShaderTranslator` (+ `NoTranslator`, `TranslateRequest`,
+  `WalkRequest`, `WalkResult`, `EmittedModule`, handles) replaces the deprecated
+  `ShaderTranslation`; `GuestMemory::mapping()` / `directly_readable()` with
+  `GuestMapping::{Copied, AtGuestAddress}`; `psvi_sync::LabelTable::{apply_through_host,
+  run_completion_host}` over `psvi_host::GuestSync` (`psvi_sync::GuestSyncSink` deprecated),
+  `LabelWrite: From<psvi_ir::resolved::LabelTarget>`.
+- **C2** cfa5f91 — `Group` gains `GfxPrograms` (SH 0x000-0x00C, 0x080-0x08C,
   0x0C0-0x0D0), `PsInterface` (CX 0x191-0x1E0, 0x2D5) and `ComputeProgram` (SH 0x200-0x230),
   split out of `GfxShaders` / `Compute` by measured churn: group-value words emitted per frame
   drop ~70% (snapshot count unchanged: a snapshot changes only when a group changes; user data
