@@ -140,7 +140,8 @@ impl SamplerDesc {
                 }
             }
         }
-        if d.reduction.is_some_and(|r| r != vk::SamplerReductionMode::WEIGHTED_AVERAGE)
+        if d.reduction
+            .is_some_and(|r| r != vk::SamplerReductionMode::WEIGHTED_AVERAGE)
             && !f.sampler_filter_minmax
         {
             d.reduction = None;
@@ -180,8 +181,10 @@ impl Sampler {
     pub fn new(ctx: &impl DeviceContext, name: &str, d: &SamplerDesc) -> Result<Self, VkError> {
         let shared = ctx.shared();
         d.check(&shared.caps.enabled, &shared.caps.limits)?;
-        let mut red = vk::SamplerReductionModeCreateInfo::default()
-            .reduction_mode(d.reduction.unwrap_or(vk::SamplerReductionMode::WEIGHTED_AVERAGE));
+        let mut red = vk::SamplerReductionModeCreateInfo::default().reduction_mode(
+            d.reduction
+                .unwrap_or(vk::SamplerReductionMode::WEIGHTED_AVERAGE),
+        );
         let mut ci = vk::SamplerCreateInfo::default()
             .mag_filter(d.mag_filter)
             .min_filter(d.min_filter)

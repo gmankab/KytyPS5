@@ -638,8 +638,7 @@ fn finish(
     } = inst;
     let allow_env = real_gpu_allowed();
     // SAFETY: valid instance.
-    let pds =
-        unsafe { instance.enumerate_physical_devices() }.ctx("vkEnumeratePhysicalDevices")?;
+    let pds = unsafe { instance.enumerate_physical_devices() }.ctx("vkEnumeratePhysicalDevices")?;
     let mut rejected = Vec::new();
     let mut best: Option<(i32, vk::PhysicalDevice, caps::Probe)> = None;
     for pd in pds {
@@ -742,7 +741,8 @@ fn finish(
     f11.protected_memory = vk::FALSE;
     f12.buffer_device_address_capture_replay = vk::FALSE;
     f12.buffer_device_address_multi_device = vk::FALSE;
-    f13.robust_image_access = vk::Bool32::from(f13.robust_image_access == vk::TRUE && options.robust_image_access2);
+    f13.robust_image_access =
+        vk::Bool32::from(f13.robust_image_access == vk::TRUE && options.robust_image_access2);
     let mut f2 = vk::PhysicalDeviceFeatures2::default().features(f10);
     let mut fgpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
         .graphics_pipeline_library(en.graphics_pipeline_library);
@@ -774,8 +774,7 @@ fn finish(
     }
     // SAFETY: physical comes from this instance; all chained structs are locals alive for
     // the call; only features the device reported as available are enabled.
-    let device =
-        unsafe { instance.create_device(physical, &dci, None) }.ctx("vkCreateDevice")?;
+    let device = unsafe { instance.create_device(physical, &dci, None) }.ctx("vkCreateDevice")?;
 
     let markers = options
         .debug_markers
@@ -783,8 +782,8 @@ fn finish(
     let (debug_instance, messenger, debug_device) = if debug_utils {
         let di = ash::ext::debug_utils::Instance::new(&entry, &instance);
         // SAFETY: valid instance; the user-data pointer is kept alive by `log` in DeviceShared.
-        let m = unsafe { di.create_debug_utils_messenger(messenger_info, None) }
-            .unwrap_or_default();
+        let m =
+            unsafe { di.create_debug_utils_messenger(messenger_info, None) }.unwrap_or_default();
         let dd = markers.then(|| ash::ext::debug_utils::Device::new(&instance, &device));
         (Some(di), m, dd)
     } else {

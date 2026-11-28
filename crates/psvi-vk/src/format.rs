@@ -208,8 +208,7 @@ impl FormatSupport {
     /// Usable as a vertex attribute.
     #[must_use]
     pub fn vertex_buffer(&self) -> bool {
-        self.buffer
-            .contains(vk::FormatFeatureFlags2::VERTEX_BUFFER)
+        self.buffer.contains(vk::FormatFeatureFlags2::VERTEX_BUFFER)
     }
     /// Nothing supported at all (unknown to the driver).
     #[must_use]
@@ -284,30 +283,72 @@ mod tests {
         let c = vk::ImageAspectFlags::COLOR;
         assert_eq!(block_info(vk::Format::R8G8B8A8_UNORM, c).unwrap().bytes, 4);
         assert_eq!(block_info(vk::Format::B8G8R8A8_SRGB, c).unwrap().bytes, 4);
-        assert_eq!(block_info(vk::Format::A2B10G10R10_UNORM_PACK32, c).unwrap().bytes, 4);
-        assert_eq!(block_info(vk::Format::R16G16B16A16_SFLOAT, c).unwrap().bytes, 8);
-        assert_eq!(block_info(vk::Format::R32G32B32_SFLOAT, c).unwrap().bytes, 12);
+        assert_eq!(
+            block_info(vk::Format::A2B10G10R10_UNORM_PACK32, c)
+                .unwrap()
+                .bytes,
+            4
+        );
+        assert_eq!(
+            block_info(vk::Format::R16G16B16A16_SFLOAT, c)
+                .unwrap()
+                .bytes,
+            8
+        );
+        assert_eq!(
+            block_info(vk::Format::R32G32B32_SFLOAT, c).unwrap().bytes,
+            12
+        );
         assert_eq!(block_info(vk::Format::R8_UNORM, c).unwrap().bytes, 1);
-        assert_eq!(block_info(vk::Format::B10G11R11_UFLOAT_PACK32, c).unwrap().bytes, 4);
+        assert_eq!(
+            block_info(vk::Format::B10G11R11_UFLOAT_PACK32, c)
+                .unwrap()
+                .bytes,
+            4
+        );
         assert_eq!(
             block_info(vk::Format::BC1_RGBA_SRGB_BLOCK, c),
-            Some(BlockInfo { width: 4, height: 4, bytes: 8 })
+            Some(BlockInfo {
+                width: 4,
+                height: 4,
+                bytes: 8
+            })
         );
-        assert_eq!(block_info(vk::Format::BC7_UNORM_BLOCK, c).unwrap().bytes, 16);
+        assert_eq!(
+            block_info(vk::Format::BC7_UNORM_BLOCK, c).unwrap().bytes,
+            16
+        );
         assert_eq!(block_info(vk::Format::BC4_SNORM_BLOCK, c).unwrap().bytes, 8);
-        assert_eq!(block_info(vk::Format::BC6H_UFLOAT_BLOCK, c).unwrap().bytes, 16);
+        assert_eq!(
+            block_info(vk::Format::BC6H_UFLOAT_BLOCK, c).unwrap().bytes,
+            16
+        );
         assert_eq!(
             block_info(vk::Format::ASTC_12X12_SRGB_BLOCK, c),
-            Some(BlockInfo { width: 12, height: 12, bytes: 16 })
+            Some(BlockInfo {
+                width: 12,
+                height: 12,
+                bytes: 16
+            })
         );
         assert_eq!(
             block_info(vk::Format::ASTC_8X5_UNORM_BLOCK, c),
-            Some(BlockInfo { width: 8, height: 5, bytes: 16 })
+            Some(BlockInfo {
+                width: 8,
+                height: 5,
+                bytes: 16
+            })
         );
         let d = vk::ImageAspectFlags::DEPTH;
         let s = vk::ImageAspectFlags::STENCIL;
-        assert_eq!(block_info(vk::Format::D32_SFLOAT_S8_UINT, d).unwrap().bytes, 4);
-        assert_eq!(block_info(vk::Format::D32_SFLOAT_S8_UINT, s).unwrap().bytes, 1);
+        assert_eq!(
+            block_info(vk::Format::D32_SFLOAT_S8_UINT, d).unwrap().bytes,
+            4
+        );
+        assert_eq!(
+            block_info(vk::Format::D32_SFLOAT_S8_UINT, s).unwrap().bytes,
+            1
+        );
         assert_eq!(block_info(vk::Format::D32_SFLOAT_S8_UINT, c), None);
         assert_eq!(block_info(vk::Format::R8G8B8A8_UNORM, d), None);
         assert_eq!(block_info(vk::Format::G8_B8R8_2PLANE_420_UNORM, c), None);

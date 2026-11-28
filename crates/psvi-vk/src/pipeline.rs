@@ -43,12 +43,7 @@ impl Layout {
             offset: 0,
             size: push_size,
         }];
-        Self::with_sets(
-            ctx,
-            name,
-            &[],
-            if push_size > 0 { &ranges } else { &[] },
-        )
+        Self::with_sets(ctx, name, &[], if push_size > 0 { &ranges } else { &[] })
     }
 
     /// A layout with descriptor-set layouts (set `i` = `sets[i]`) and push-constant ranges.
@@ -93,7 +88,9 @@ impl Layout {
             .map(|(i, _)| i)
             .collect();
         if pushes.len() > 1 {
-            return Err(VkError::Misuse("more than one push-descriptor set in a layout"));
+            return Err(VkError::Misuse(
+                "more than one push-descriptor set in a layout",
+            ));
         }
         let raws: Vec<vk::DescriptorSetLayout> = sets.iter().map(|s| s.raw()).collect();
         let ci = vk::PipelineLayoutCreateInfo::default()
@@ -195,7 +192,11 @@ impl ShaderModule {
     }
 
     /// From SPIR-V words.
-    pub fn from_words(ctx: &impl DeviceContext, name: &str, words: &[u32]) -> Result<Self, VkError> {
+    pub fn from_words(
+        ctx: &impl DeviceContext,
+        name: &str,
+        words: &[u32],
+    ) -> Result<Self, VkError> {
         Self::create(ctx.shared(), name, words)
     }
 
@@ -956,7 +957,9 @@ fn internal_representations(
     exec: &ash::khr::pipeline_executable_properties::Device,
     einfo: &vk::PipelineExecutableInfoKHR<'_>,
 ) -> Result<Vec<(String, String)>, VkError> {
-    let f = exec.fp().get_pipeline_executable_internal_representations_khr;
+    let f = exec
+        .fp()
+        .get_pipeline_executable_internal_representations_khr;
     let mut n = 0u32;
     // SAFETY: two-call idiom; first call only writes the count.
     unsafe { f(exec.device(), einfo, &mut n, std::ptr::null_mut()) }

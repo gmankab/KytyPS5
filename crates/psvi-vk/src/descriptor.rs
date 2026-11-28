@@ -81,7 +81,10 @@ pub struct DescriptorSetLayout {
 }
 
 fn check_uab(c: &Capabilities, b: &BindingDesc) -> Result<(), VkError> {
-    if !b.flags.contains(vk::DescriptorBindingFlags::UPDATE_AFTER_BIND) {
+    if !b
+        .flags
+        .contains(vk::DescriptorBindingFlags::UPDATE_AFTER_BIND)
+    {
         return Ok(());
     }
     let f = &c.enabled;
@@ -120,9 +123,12 @@ impl DescriptorSetLayout {
                 return Err(VkError::Misuse("duplicate binding in a set layout"));
             }
             if kind == SetLayoutKind::Push && !b.flags.is_empty() {
-                return Err(VkError::Misuse("push-descriptor bindings take no binding flags"));
+                return Err(VkError::Misuse(
+                    "push-descriptor bindings take no binding flags",
+                ));
             }
-            if b.flags.contains(vk::DescriptorBindingFlags::UPDATE_AFTER_BIND)
+            if b.flags
+                .contains(vk::DescriptorBindingFlags::UPDATE_AFTER_BIND)
                 && kind != SetLayoutKind::UpdateAfterBind
             {
                 return Err(VkError::Misuse(
@@ -135,7 +141,8 @@ impl DescriptorSetLayout {
             {
                 return Err(VkError::Unsupported("variable descriptor counts".into()));
             }
-            if b.flags.contains(vk::DescriptorBindingFlags::PARTIALLY_BOUND)
+            if b.flags
+                .contains(vk::DescriptorBindingFlags::PARTIALLY_BOUND)
                 && !c.enabled.descriptor_binding_partially_bound
             {
                 return Err(VkError::Unsupported("partially bound descriptors".into()));
@@ -537,8 +544,8 @@ impl DescriptorPool {
         }
         let layouts = [layout.raw];
         let counts = [variable_count.unwrap_or(0)];
-        let mut vc =
-            vk::DescriptorSetVariableDescriptorCountAllocateInfo::default().descriptor_counts(&counts);
+        let mut vc = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+            .descriptor_counts(&counts);
         let mut ai = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.inner.raw)
             .set_layouts(&layouts);

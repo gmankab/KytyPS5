@@ -156,6 +156,7 @@ impl Drop for Timeline {
 #[derive(Default)]
 pub struct Batch {
     pub(crate) lists: Vec<CommandList>,
+    pub(crate) frame: Option<crate::wsi::FrameSync>,
 }
 
 impl Batch {
@@ -181,18 +182,28 @@ impl Batch {
     pub fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
+    /// Makes the batch wait for the swapchain image of `frame` and signal its presentation
+    /// (pass the same frame to [`SubmitQueue::present`] afterwards).
+    #[must_use]
+    pub fn presenting(mut self, frame: &crate::wsi::Frame) -> Self {
+        self.frame = Some(frame.sync());
+        self
+    }
 }
 
-struct QueueInner {
-    raw: vk::Queue,
+pub(crate) struct QueueInner {
+    pub(crate) raw: vk::Queue,
     next: u64,
 }
+
+/// Lists per submit without a heap allocation.
+const INLINE_LISTS: usize = 16;
 
 /// A queue and its timeline. `submit` is serialised internally (Vulkan requires external
 /// synchronisation of queues).
 pub struct SubmitQueue {
     shared: Arc<DeviceShared>,
-    inner: Mutex<QueueInner>,
+    pub(crate) inner: Arc<Mutex<QueueInner>>,
     timeline: Arc<Timeline>,
 }
 
@@ -205,7 +216,7 @@ impl SubmitQueue {
         let timeline = Arc::new(Timeline::new(Arc::clone(&shared), name)?);
         Ok(Self {
             shared,
-            inner: Mutex::new(QueueInner { raw, next: 0 }),
+            inner: Arc::new(Mutex::new(QueueInner { raw, next: 0 })),
             timeline,
         })
     }
@@ -224,24 +235,47 @@ impl SubmitQueue {
                 "only primary command lists can be submitted",
             ));
         }
-        let cbs: Vec<vk::CommandBufferSubmitInfo<'_>> = batch
-            .lists
-            .iter()
-            .map(|l| vk::CommandBufferSubmitInfo::default().command_buffer(l.raw()))
-            .collect();
+        let mut inline = [vk::CommandBufferSubmitInfo::default(); INLINE_LISTS];
+        let heap: Vec<vk::CommandBufferSubmitInfo<'_>>;
+        let cbs: &[vk::CommandBufferSubmitInfo<'_>] = if batch.lists.len() <= INLINE_LISTS {
+            for (d, l) in inline.iter_mut().zip(&batch.lists) {
+                *d = vk::CommandBufferSubmitInfo::default().command_buffer(l.raw());
+            }
+            &inline[..batch.lists.len()]
+        } else {
+            heap = batch
+                .lists
+                .iter()
+                .map(|l| vk::CommandBufferSubmitInfo::default().command_buffer(l.raw()))
+                .collect();
+            &heap
+        };
         let result = {
             let mut g = match self.inner.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
             let value = g.next + 1;
-            let sig = [vk::SemaphoreSubmitInfo::default()
+            let mut sig = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(self.timeline.raw())
                 .value(value)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS); 2];
+            let mut wait = [vk::SemaphoreSubmitInfo::default()];
+            let (nsig, nwait) = if let Some(f) = &batch.frame {
+                sig[1] = vk::SemaphoreSubmitInfo::default()
+                    .semaphore(f.signal)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+                wait[0] = vk::SemaphoreSubmitInfo::default()
+                    .semaphore(f.wait)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+                (2, 1)
+            } else {
+                (1, 0)
+            };
             let submit = [vk::SubmitInfo2::default()
-                .command_buffer_infos(&cbs)
-                .signal_semaphore_infos(&sig)];
+                .command_buffer_infos(cbs)
+                .wait_semaphore_infos(&wait[..nwait])
+                .signal_semaphore_infos(&sig[..nsig])];
             // SAFETY: queue access is serialised by the mutex; command buffers are finished
             // primaries owned by `batch` and are kept out of reuse until `value` is reached.
             let r = unsafe {
@@ -253,6 +287,10 @@ impl SubmitQueue {
                 Ok(()) => {
                     g.next = value;
                     self.timeline.note_submitted(value);
+                    if let Some(f) = &batch.frame {
+                        f.consumed_at
+                            .store(value, std::sync::atomic::Ordering::Release);
+                    }
                     Ok(value)
                 }
                 Err(e) => Err(crate::error::vk_err("vkQueueSubmit2", e)),
@@ -275,6 +313,16 @@ impl SubmitQueue {
             }
         }
         result
+    }
+
+    /// Presents the frame's image (after a batch built with [`Batch::presenting`] was
+    /// submitted). Serialised with submits on the queue lock.
+    pub fn present(
+        &self,
+        swapchain: &crate::wsi::Swapchain,
+        frame: crate::wsi::Frame,
+    ) -> Result<crate::wsi::Presented, VkError> {
+        swapchain.present_on(self, frame)
     }
 
     /// Blocks until `value` is complete.

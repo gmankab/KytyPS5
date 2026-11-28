@@ -1,34 +1,58 @@
-//! Shared test harness: lavapipe-only contexts with validation, CPU golden rasteriser.
+//! Shared test harness: contexts with validation on lavapipe, or on the real GPU when the
+//! process was started with `PSVI_ALLOW_REAL_GPU=1` (the user's decision: the real GPU is the
+//! default test device; run one test process at a time and check the kernel log before and
+//! after). CPU golden rasteriser.
 #![allow(dead_code)]
 
-use psvi_vk::{Context, ContextConfig, DevicePolicy};
+use psvi_vk::{Context, ContextConfig, DeviceOptions, DevicePolicy};
 
 pub const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 
-/// A context on lavapipe with validation enabled, or `None` (skip) when the process was not
-/// started with `VK_DRIVER_FILES` pointing at the lavapipe ICD. Tests never create an instance
-/// without it, so the real GPU driver is never even loaded.
+/// Whether this process may use the real GPU.
+pub fn real_gpu() -> bool {
+    std::env::var("PSVI_ALLOW_REAL_GPU").is_ok_and(|v| v == "1")
+}
+
+/// A context with validation enabled, or `None` (skip). Without `PSVI_ALLOW_REAL_GPU=1` the
+/// process must have been started with `VK_DRIVER_FILES` pointing at the lavapipe ICD, so the
+/// real GPU driver is not even loaded, and the device must be a CPU device.
 pub fn gpu_context(test: &str) -> Option<Context> {
+    gpu_context_with(test, &DeviceOptions::default())
+}
+
+/// As [`gpu_context`] with device options.
+pub fn gpu_context_with(test: &str, options: &DeviceOptions) -> Option<Context> {
+    let real = real_gpu();
     let icd = std::env::var("VK_DRIVER_FILES").unwrap_or_default();
-    if !icd.contains("lvp_icd") {
+    if !real && !icd.contains("lvp_icd") {
         eprintln!(
-            "SKIP {test}: set VK_DRIVER_FILES={LAVAPIPE_ICD} to run GPU tests (lavapipe only)"
+            "SKIP {test}: set VK_DRIVER_FILES={LAVAPIPE_ICD} (lavapipe) or PSVI_ALLOW_REAL_GPU=1 (real GPU) to run GPU tests"
         );
         return None;
     }
-    assert!(
-        std::env::var("PSVI_ALLOW_REAL_GPU").is_err(),
-        "tests must never run with PSVI_ALLOW_REAL_GPU"
+    let ctx = Context::with_options(
+        &ContextConfig {
+            app_name: format!("psvi-vk-test-{test}"),
+            policy: if real {
+                DevicePolicy::RealGpuIfAllowed
+            } else {
+                DevicePolicy::CpuOnly
+            },
+            validation: true,
+            print_validation: true,
+            sync_validation: true,
+        },
+        options,
+    )
+    .expect("test context");
+    if !real {
+        assert!(ctx.caps().is_cpu, "selected device must be a CPU device");
+    }
+    eprintln!(
+        "{test}: device {} ({})",
+        ctx.caps().device_name,
+        ctx.caps().device_type
     );
-    let ctx = Context::new(&ContextConfig {
-        app_name: format!("psvi-vk-test-{test}"),
-        policy: DevicePolicy::CpuOnly,
-        validation: true,
-        print_validation: true,
-        sync_validation: true,
-    })
-    .expect("context on lavapipe");
-    assert!(ctx.caps().is_cpu, "selected device must be a CPU device");
     Some(ctx)
 }
 

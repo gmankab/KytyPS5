@@ -269,6 +269,30 @@ fn mapped<T, U: Copy + Default, R>(src: &[T], f: impl Fn(&T) -> U, k: impl FnOnc
     }
 }
 
+fn need(img: &Image, usage: vk::ImageUsageFlags, what: &'static str) -> Result<(), VkError> {
+    if img.usage().contains(usage) {
+        Ok(())
+    } else {
+        Err(VkError::Misuse(what))
+    }
+}
+
+fn need_src(img: &Image) -> Result<(), VkError> {
+    need(
+        img,
+        vk::ImageUsageFlags::TRANSFER_SRC,
+        "source image lacks TRANSFER_SRC usage",
+    )
+}
+
+fn need_dst(img: &Image) -> Result<(), VkError> {
+    need(
+        img,
+        vk::ImageUsageFlags::TRANSFER_DST,
+        "destination image lacks TRANSFER_DST usage",
+    )
+}
+
 fn layout_ok_dst(l: vk::ImageLayout) -> bool {
     matches!(
         l,
@@ -308,13 +332,11 @@ fn region_bytes(img: &Image, r: &vk::BufferImageCopy) -> Result<u64, VkError> {
         r.buffer_image_height
     };
     if row_texels < e.width || img_rows < e.height {
-        return Err(VkError::Misuse("buffer row length / image height below the extent"));
+        return Err(VkError::Misuse(
+            "buffer row length / image height below the extent",
+        ));
     }
-    let (bw, bh, bb) = (
-        u64::from(b.width),
-        u64::from(b.height),
-        u64::from(b.bytes),
-    );
+    let (bw, bh, bb) = (u64::from(b.width), u64::from(b.height), u64::from(b.bytes));
     let row_pitch = u64::from(row_texels).div_ceil(bw) * bb;
     let slice_pitch = u64::from(img_rows).div_ceil(bh) * row_pitch;
     let slices = u64::from(e.depth) * u64::from(r.image_subresource.layer_count.max(1));
@@ -326,7 +348,9 @@ fn region_bytes(img: &Image, r: &vk::BufferImageCopy) -> Result<u64, VkError> {
         4
     };
     if r.buffer_offset % align != 0 {
-        return Err(VkError::Misuse("buffer offset not aligned to the texel block"));
+        return Err(VkError::Misuse(
+            "buffer offset not aligned to the texel block",
+        ));
     }
     (slices - 1)
         .checked_mul(slice_pitch)
@@ -346,7 +370,11 @@ fn check_buffer_image(
             return Err(VkError::Misuse("buffer/image copies take one aspect"));
         }
         img.check_layers(&r.image_subresource)?;
-        img.check_region(r.image_subresource.mip_level, r.image_offset, r.image_extent)?;
+        img.check_region(
+            r.image_subresource.mip_level,
+            r.image_offset,
+            r.image_extent,
+        )?;
         let len = region_bytes(img, r)?;
         indirect::check_buffer_range("buffer/image copy", r.buffer_offset, len, buf.size())?;
     }
@@ -466,6 +494,7 @@ impl Recorder<'_> {
         if !layout_ok_dst(dst_layout) {
             return Err(VkError::Misuse("copy destination layout"));
         }
+        need_dst(dst)?;
         check_buffer_image(src, dst, regions)?;
         if regions.is_empty() {
             return Ok(());
@@ -491,6 +520,7 @@ impl Recorder<'_> {
         if !layout_ok_src(src_layout) {
             return Err(VkError::Misuse("copy source layout"));
         }
+        need_src(src)?;
         check_buffer_image(dst, src, regions)?;
         if regions.is_empty() {
             return Ok(());
@@ -517,6 +547,8 @@ impl Recorder<'_> {
         if !layout_ok_src(src_layout) || !layout_ok_dst(dst_layout) {
             return Err(VkError::Misuse("copy layouts"));
         }
+        need_src(src)?;
+        need_dst(dst)?;
         for r in regions {
             src.check_layers(&r.src_subresource)?;
             dst.check_layers(&r.dst_subresource)?;
@@ -567,6 +599,8 @@ impl Recorder<'_> {
         if !layout_ok_src(src_layout) || !layout_ok_dst(dst_layout) {
             return Err(VkError::Misuse("blit layouts"));
         }
+        need_src(src)?;
+        need_dst(dst)?;
         let inside = |img: &Image, mip: u32, o: &[vk::Offset3D; 2]| {
             let m = img.mip_extent(mip);
             o.iter().all(|p| {
@@ -619,11 +653,15 @@ impl Recorder<'_> {
         if src.samples() == vk::SampleCountFlags::TYPE_1
             || dst.samples() != vk::SampleCountFlags::TYPE_1
         {
-            return Err(VkError::Misuse("resolve needs a multisampled source and a single-sampled destination"));
+            return Err(VkError::Misuse(
+                "resolve needs a multisampled source and a single-sampled destination",
+            ));
         }
         if !layout_ok_src(src_layout) || !layout_ok_dst(dst_layout) {
             return Err(VkError::Misuse("resolve layouts"));
         }
+        need_src(src)?;
+        need_dst(dst)?;
         for r in regions {
             src.check_layers(&r.src_subresource)?;
             dst.check_layers(&r.dst_subresource)?;
@@ -662,6 +700,7 @@ impl Recorder<'_> {
         if !layout_ok_dst(layout) {
             return Err(VkError::Misuse("clear layout"));
         }
+        need_dst(image)?;
         for r in ranges {
             image.check_range(r)?;
             if r.aspect_mask != vk::ImageAspectFlags::COLOR {
@@ -689,6 +728,7 @@ impl Recorder<'_> {
         if !layout_ok_dst(layout) {
             return Err(VkError::Misuse("clear layout"));
         }
+        need_dst(image)?;
         for r in ranges {
             image.check_range(r)?;
             if r.aspect_mask.contains(vk::ImageAspectFlags::COLOR) {
@@ -697,13 +737,8 @@ impl Recorder<'_> {
         }
         // SAFETY: recording state; ranges checked against the image.
         unsafe {
-            self.d().cmd_clear_depth_stencil_image(
-                self.raw,
-                image.raw(),
-                layout,
-                &value,
-                ranges,
-            )
+            self.d()
+                .cmd_clear_depth_stencil_image(self.raw, image.raw(), layout, &value, ranges)
         };
         self.commands += 1;
         Ok(())
@@ -717,10 +752,7 @@ impl Recorder<'_> {
     ) -> Result<(), VkError> {
         self.inside_rendering("clear_attachments outside rendering")?;
         // SAFETY: recording state inside rendering; plain values.
-        unsafe {
-            self.d()
-                .cmd_clear_attachments(self.raw, attachments, rects)
-        };
+        unsafe { self.d().cmd_clear_attachments(self.raw, attachments, rects) };
         self.commands += 1;
         Ok(())
     }
@@ -739,7 +771,9 @@ impl Recorder<'_> {
         ds: &[Descriptor<'_>; N],
     ) -> Result<(), VkError> {
         if layout.push_set != Some(set) {
-            return Err(VkError::Misuse("set is not the layout's push-descriptor set"));
+            return Err(VkError::Misuse(
+                "set is not the layout's push-descriptor set",
+            ));
         }
         let caps = self.caps();
         for d in ds {
@@ -761,7 +795,9 @@ impl Recorder<'_> {
         ds: &[Descriptor<'_>],
     ) -> Result<(), VkError> {
         if layout.push_set != Some(set) {
-            return Err(VkError::Misuse("set is not the layout's push-descriptor set"));
+            return Err(VkError::Misuse(
+                "set is not the layout's push-descriptor set",
+            ));
         }
         if ds.len() > MAX_PUSH_SLICE {
             return Err(VkError::Misuse("too many push descriptors in one call"));
@@ -891,8 +927,7 @@ impl Recorder<'_> {
             a.offset.x >= 0
                 && a.offset.y >= 0
                 && u64::from(a.offset.x as u32) + u64::from(a.extent.width) <= u64::from(e.width)
-                && u64::from(a.offset.y as u32) + u64::from(a.extent.height)
-                    <= u64::from(e.height)
+                && u64::from(a.offset.y as u32) + u64::from(a.extent.height) <= u64::from(e.height)
         };
         let all = d
             .colors
@@ -973,7 +1008,10 @@ impl Recorder<'_> {
     #[inline]
     pub fn set_depth_bias(&mut self, constant: f32, clamp: f32, slope: f32) {
         // SAFETY: recording state; plain values.
-        unsafe { self.d().cmd_set_depth_bias(self.raw, constant, clamp, slope) };
+        unsafe {
+            self.d()
+                .cmd_set_depth_bias(self.raw, constant, clamp, slope)
+        };
         self.commands += 1;
     }
     #[inline]
@@ -1003,7 +1041,10 @@ impl Recorder<'_> {
     #[inline]
     pub fn set_stencil_reference(&mut self, face: vk::StencilFaceFlags, reference: u32) {
         // SAFETY: recording state; plain values.
-        unsafe { self.d().cmd_set_stencil_reference(self.raw, face, reference) };
+        unsafe {
+            self.d()
+                .cmd_set_stencil_reference(self.raw, face, reference)
+        };
         self.commands += 1;
     }
     #[inline]
@@ -1173,12 +1214,14 @@ impl Recorder<'_> {
             .index_capacity
             .ok_or(VkError::Misuse("draw_indexed without an index buffer"))?;
         if u64::from(first_index) + u64::from(index_count) > cap {
-            return Err(VkError::Indirect(indirect::IndirectViolation::RangeOutOfBounds {
-                what: "index".into(),
-                first: u64::from(first_index),
-                count: u64::from(index_count),
-                capacity: cap,
-            }));
+            return Err(VkError::Indirect(
+                indirect::IndirectViolation::RangeOutOfBounds {
+                    what: "index".into(),
+                    first: u64::from(first_index),
+                    count: u64::from(index_count),
+                    capacity: cap,
+                },
+            ));
         }
         // SAFETY: recording state; index range checked against the bound buffer.
         unsafe {
@@ -1214,7 +1257,9 @@ impl Recorder<'_> {
         stride: u32,
     ) -> Result<(), VkError> {
         if self.index_capacity.is_none() {
-            return Err(VkError::Misuse("draw_indexed_indirect without an index buffer"));
+            return Err(VkError::Misuse(
+                "draw_indexed_indirect without an index buffer",
+            ));
         }
         indirect::check_indirect_call(
             buf.size(),

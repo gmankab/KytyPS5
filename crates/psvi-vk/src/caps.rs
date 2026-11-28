@@ -210,26 +210,98 @@ pub const FEATURES: &[FeatureSpec] = &[
         false,
         "fault address report after a device loss"
     ),
-    spec!(texture_compression_bc, false, "BC textures sampled directly (else CPU/GPU decode)"),
-    spec!(sampler_anisotropy, false, "guest anisotropic filtering (else clamped to 1)"),
-    spec!(sampler_mirror_clamp_to_edge, false, "guest mirror-once wrap mode"),
-    spec!(sampler_filter_minmax, false, "guest min/max reduction filters"),
-    spec!(image_cube_array, false, "cube-array views of guest textures"),
+    spec!(
+        texture_compression_bc,
+        false,
+        "BC textures sampled directly (else CPU/GPU decode)"
+    ),
+    spec!(
+        sampler_anisotropy,
+        false,
+        "guest anisotropic filtering (else clamped to 1)"
+    ),
+    spec!(
+        sampler_mirror_clamp_to_edge,
+        false,
+        "guest mirror-once wrap mode"
+    ),
+    spec!(
+        sampler_filter_minmax,
+        false,
+        "guest min/max reduction filters"
+    ),
+    spec!(
+        image_cube_array,
+        false,
+        "cube-array views of guest textures"
+    ),
     spec!(independent_blend, false, "per-target blend state"),
     spec!(dual_src_blend, false, "dual-source blending"),
-    spec!(fragment_stores_and_atomics, false, "pixel shaders writing memory"),
-    spec!(vertex_pipeline_stores_and_atomics, false, "vertex-stage memory writes"),
-    spec!(storage_image_write_without_format, false, "typeless storage image writes"),
-    spec!(storage_image_read_without_format, false, "typeless storage image reads"),
-    spec!(descriptor_binding_update_unused_while_pending, false, "heap slots rewritten while frames are in flight"),
-    spec!(uniform_buffer_update_after_bind, false, "update-after-bind uniform buffers"),
-    spec!(storage_buffer_update_after_bind, false, "update-after-bind storage buffers"),
-    spec!(variable_descriptor_count, false, "heap set sized at allocation"),
-    spec!(robust_buffer_access2, false, "hardware bounds checks instead of explicit ones (ARCH 11); enabled on request only"),
-    spec!(robust_image_access2, false, "out-of-bounds image access returns zero; enabled on request only"),
-    spec!(null_descriptor, false, "empty heap slots as null descriptors"),
-    spec!(robust_buffer_access, false, "prerequisite of robust_buffer_access2; enabled with it only"),
-    spec!(pipeline_executable_properties, false, "compiler statistics of pipelines (compile-only study)"),
+    spec!(
+        fragment_stores_and_atomics,
+        false,
+        "pixel shaders writing memory"
+    ),
+    spec!(
+        vertex_pipeline_stores_and_atomics,
+        false,
+        "vertex-stage memory writes"
+    ),
+    spec!(
+        storage_image_write_without_format,
+        false,
+        "typeless storage image writes"
+    ),
+    spec!(
+        storage_image_read_without_format,
+        false,
+        "typeless storage image reads"
+    ),
+    spec!(
+        descriptor_binding_update_unused_while_pending,
+        false,
+        "heap slots rewritten while frames are in flight"
+    ),
+    spec!(
+        uniform_buffer_update_after_bind,
+        false,
+        "update-after-bind uniform buffers"
+    ),
+    spec!(
+        storage_buffer_update_after_bind,
+        false,
+        "update-after-bind storage buffers"
+    ),
+    spec!(
+        variable_descriptor_count,
+        false,
+        "heap set sized at allocation"
+    ),
+    spec!(
+        robust_buffer_access2,
+        false,
+        "hardware bounds checks instead of explicit ones (ARCH 11); enabled on request only"
+    ),
+    spec!(
+        robust_image_access2,
+        false,
+        "out-of-bounds image access returns zero; enabled on request only"
+    ),
+    spec!(
+        null_descriptor,
+        false,
+        "empty heap slots as null descriptors"
+    ),
+    spec!(
+        robust_buffer_access,
+        false,
+        "prerequisite of robust_buffer_access2; enabled with it only"
+    ),
+    spec!(
+        pipeline_executable_properties,
+        false,
+        "compiler statistics of pipelines (compile-only study)"
+    ),
     spec!(swapchain, false, "presentation (with surface support)"),
 ];
 

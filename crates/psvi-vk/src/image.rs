@@ -411,7 +411,9 @@ impl Image {
         let e = d.extent;
         if e.width == 0 || e.height == 0 || e.depth == 0 || d.mip_levels == 0 || d.array_layers == 0
         {
-            return Err(VkError::Misuse("image with an empty extent, level or layer count"));
+            return Err(VkError::Misuse(
+                "image with an empty extent, level or layer count",
+            ));
         }
         let shape_ok = match d.kind {
             ImageKind::D1 => e.height == 1 && e.depth == 1,
@@ -425,9 +427,7 @@ impl Image {
         if d.mip_levels > full_mip_count(e) {
             return Err(VkError::Misuse("more mip levels than the extent allows"));
         }
-        if d.kind == ImageKind::Cube
-            && d.array_layers > 6
-            && !shared.caps.enabled.image_cube_array
+        if d.kind == ImageKind::Cube && d.array_layers > 6 && !shared.caps.enabled.image_cube_array
         {
             return Err(VkError::Unsupported("cube arrays (imageCubeArray)".into()));
         }
@@ -623,8 +623,12 @@ impl Image {
         };
         if lv == 0
             || ly == 0
-            || r.base_mip_level.checked_add(lv).is_none_or(|x| x > self.mip_levels)
-            || r.base_array_layer.checked_add(ly).is_none_or(|x| x > self.array_layers)
+            || r.base_mip_level
+                .checked_add(lv)
+                .is_none_or(|x| x > self.mip_levels)
+            || r.base_array_layer
+                .checked_add(ly)
+                .is_none_or(|x| x > self.array_layers)
             || r.aspect_mask.is_empty()
             || !self.aspects.contains(r.aspect_mask)
         {
@@ -727,7 +731,9 @@ impl ImageView {
             (ImageKind::Cube, _) => vk::ImageViewType::TYPE_2D_ARRAY,
         });
         if view_type == vk::ImageViewType::CUBE_ARRAY && !shared.caps.enabled.image_cube_array {
-            return Err(VkError::Unsupported("cube-array views (imageCubeArray)".into()));
+            return Err(VkError::Unsupported(
+                "cube-array views (imageCubeArray)".into(),
+            ));
         }
         let format = d.format.unwrap_or(image.format);
         let ci = vk::ImageViewCreateInfo::default()
@@ -738,8 +744,7 @@ impl ImageView {
             .subresource_range(range);
         // SAFETY: the image is alive (held by the view) and bound to memory; the range was
         // checked against it.
-        let raw =
-            unsafe { shared.device.create_image_view(&ci, None) }.ctx("vkCreateImageView")?;
+        let raw = unsafe { shared.device.create_image_view(&ci, None) }.ctx("vkCreateImageView")?;
         Ok(Self {
             shared: Arc::clone(shared),
             raw,
