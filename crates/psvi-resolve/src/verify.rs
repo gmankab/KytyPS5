@@ -82,7 +82,7 @@ pub fn compare(ours: &ResolvedStage, snap: &SnapRecord, oracle_module_id: u64) -
     let mut out = Vec::new();
     match ours.module_id {
         Some(id) if id != oracle_module_id => out.push(d("module_id", format!("ours {id:#x} oracle {oracle_module_id:#x}"))),
-        None => out.push(d("module_id_unknown", "no push-data start for the oracle's module".into())),
+        None => out.push(d("module_not_compiled", format!("no compiled module for this program, specialization and push window (oracle {oracle_module_id:#x})"))),
         _ => {}
     }
     if ours.specialization_oracle != snap.specialization {

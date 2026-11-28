@@ -22,8 +22,10 @@ pub struct Programs {
     by_hash: HashMap<u64, (ProgramKey, Source)>,
     plans: Mutex<HashMap<u64, Option<Arc<Plan>>>>,
     push: Mutex<HashMap<u64, Option<u32>>>,
-    /// (program key hash, XXH3 of the serialized specialization, window start) -> module id.
-    modules: HashMap<(u64, u64, u32), u64>,
+    /// (program key hash, XXH3 of the serialized specialization) -> compiled module ids.
+    modules: HashMap<(u64, u64), Vec<u64>>,
+    /// Module id -> (push-data start, shader-data dwords) from the store's module info.
+    layouts: Mutex<HashMap<u64, Option<(u32, u32)>>>,
 }
 
 /// A program ready to walk.
@@ -53,8 +55,10 @@ impl Programs {
             let ri = rc.info()?;
             for i in 0..ri.variant_count {
                 let r = rc.get(i)?;
-                let start = if r.key.stage == 2 { r.window.end } else { r.window.begin };
-                modules.insert((r.key.packed_hash(), xxhash_rust::xxh3::xxh3_64(r.specialization), start), r.module_id);
+                let ids: &mut Vec<u64> = modules.entry((r.key.packed_hash(), xxhash_rust::xxh3::xxh3_64(r.specialization))).or_default();
+                if !ids.contains(&r.module_id) {
+                    ids.push(r.module_id);
+                }
                 if r.code.is_empty() || !r.input_info_usable {
                     continue;
                 }
@@ -69,6 +73,7 @@ impl Programs {
             plans: Mutex::new(HashMap::new()),
             push: Mutex::new(HashMap::new()),
             modules,
+            layouts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -111,13 +116,40 @@ impl Programs {
         plan.map(|plan| ProgramRef { key: key.clone(), plan, from_recipe: matches!(src, Source::Recipe(_)) })
     }
 
-    /// The module the old renderer's `FindModule` selects for this program and specialization
-    /// (the compiled modules are known from the recipes), or `None` when it would compile one.
-    /// `window` = the push-data window the stage is bound with (the pixel stage takes its end,
-    /// the others its beginning).
+    /// The module the old renderer's `FindModule` selects for this program, specialization and
+    /// push-data window: a compiled module (known from the recipes, layout from the store) whose
+    /// push-data start equals `Window::StartFor(its shader-data size, stage)`. `None` when it
+    /// would compile one. The pixel stage is bound first and takes the window's end; the vertex
+    /// stage gets the window the pixel module left.
     pub fn module_for(&self, key_hash: u64, stage: u32, window: (u32, u32), specialization: &[u8]) -> Option<u64> {
-        let start = if stage == 2 { window.1 } else { window.0 };
-        self.modules.get(&(key_hash, xxhash_rust::xxh3::xxh3_64(specialization), start)).copied()
+        let ids = self.modules.get(&(key_hash, xxhash_rust::xxh3::xxh3_64(specialization)))?;
+        ids.iter().copied().find(|&id| {
+            let Some((start, size)) = self.layout(id) else { return false };
+            let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
+                u32::MAX
+            } else if stage == 2 {
+                window.1 - size
+            } else {
+                window.0
+            };
+            start == expected
+        })
+    }
+
+    /// (push-data start, shader-data dwords) of a stored module.
+    pub fn layout(&self, module_id: u64) -> Option<(u32, u32)> {
+        if let Some(v) = self.layouts.lock().unwrap().get(&module_id) {
+            return *v;
+        }
+        let v = self
+            .store
+            .find_module(module_id)
+            .ok()
+            .and_then(|i| self.store.load_module(i).ok())
+            .and_then(|m| m.info().ok())
+            .map(|i| (i.push_data_start_dword, i.shader_data_dwords));
+        self.layouts.lock().unwrap().insert(module_id, v);
+        v
     }
 
     /// Push-data start of the stored module with this id (needed for module ids).

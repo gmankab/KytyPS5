@@ -504,7 +504,18 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
                 }
             }
         }
-        for sd in &stages {
+        // The old renderer binds the pixel stage first; the vertex stage gets the push-data
+        // window the pixel module leaves.
+        let mut stages = stages;
+        stages.sort_by_key(|s| std::cmp::Reverse(s.slot));
+        let mut window_end: Option<u32> = None;
+        for sd in &mut stages {
+            if sd.slot != 3
+                && let Some(e) = window_end
+            {
+                sd.push_window.1 = e;
+            }
+            let sd = &*sd;
             let key = ProgramKey { stage: sd.stage, user_data_count: sd.user_data.len() as u32, hash: sd.code_hash, static_state: sd.static_state.clone() };
             let key_hash = key.packed_hash();
             let oslot = orec.filter(|_| oracle_executed).map(|r| (&r.slots[usize::from(sd.slot)], r.ordinal));
@@ -544,7 +555,14 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
             let req = StageRequest { user_data: &sd.user_data, shader_base: sd.code_addr, workgroup_counts: sd.workgroup_counts, indirect_args_address: sd.indirect_args };
             let hw = HeapWalk::new(&heap, &reader);
             let th = Instant::now();
-            let result = resolve_stage(&mut scratch, &prog.plan, &prog.key, None, Some(&reader), 0, Some(&hw), Some(&rows), &req, None);
+            let mut result = resolve_stage(&mut scratch, &prog.plan, &prog.key, None, Some(&reader), 0, Some(&hw), Some(&rows), &req, None);
+            if let Ok(r) = &mut result {
+                // FindModule over the compiled modules (known from the recipes).
+                r.module_id = programs.module_for(key_hash, sd.stage, sd.push_window, &r.specialization);
+                if sd.slot == 3 {
+                    window_end = r.module_id.and_then(|m| programs.layout(m)).map(|l| l.0).filter(|&p| p != u32::MAX);
+                }
+            }
             let acquired = hw.acquired.load(std::sync::atomic::Ordering::Relaxed) > 0;
             if acquired {
                 heap_ns += th.elapsed().as_nanos() as u64;
@@ -560,10 +578,11 @@ pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &Ru
             if let Some((slot, _)) = oslot.filter(|(s, _)| s.present()) {
                 match &result {
                     Ok(r) => {
-                        let mut r = r.clone();
-                        r.module_id = programs.module_for(key_hash, sd.stage, sd.push_window, &r.specialization);
                         if let Some(sn) = osnap {
-                            for d in compare(&r, sn, slot.module_id) {
+                            for mut d in compare(r, sn, slot.module_id) {
+                                if d.class == "module_not_compiled" || d.class == "module_id" {
+                                    d.detail.push_str(&format!(" window {:?}", sd.push_window));
+                                }
                                 diffs.push(d);
                             }
                         } else {
