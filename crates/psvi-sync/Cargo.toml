@@ -1,0 +1,17 @@
+[package]
+name = "psvi-sync"
+description = "Event-driven completion model: ordered reorder buffer, guest label table and address-keyed waiters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
