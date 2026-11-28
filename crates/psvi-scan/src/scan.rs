@@ -290,7 +290,7 @@ struct GroupStore {
     ids: [GroupId; GROUP_COUNT],
     values: [Vec<u32>; GROUP_COUNT],
     valid: [bool; GROUP_COUNT],
-    dirty: u8,
+    dirty: u16,
     snapshot: Option<StateSnapshot>,
 }
 
@@ -381,7 +381,7 @@ impl QueueState {
 
     /// After a reset: every group is dirty and every consumed key must be re-checked.
     fn after_reset(&mut self) {
-        self.groups.dirty = !0 >> (8 - GROUP_COUNT);
+        self.groups.dirty = (1u16 << GROUP_COUNT) - 1;
         self.checked_draw = None;
         self.checked_dispatch = None;
     }
@@ -986,9 +986,19 @@ impl<M: CommandMemory> Pass<'_, M> {
                     len: cur.len() as u32,
                 });
                 self.counters.inc(C::GroupVersions);
-                if group == Group::RenderTargets {
-                    self.counters.inc(C::RtGroupVersions);
-                }
+                self.counters.inc(match group {
+                    Group::RenderTargets => C::RtGroupVersions,
+                    Group::Viewport => C::GvViewport,
+                    Group::Raster => C::GvRaster,
+                    Group::GfxShaders => C::GvGfxShaders,
+                    Group::Compute => C::GvCompute,
+                    Group::MiscContext => C::GvMiscContext,
+                    Group::Uconfig => C::GvUconfig,
+                    Group::GfxPrograms => C::GvGfxPrograms,
+                    Group::PsInterface => C::GvPsInterface,
+                    Group::ComputeProgram => C::GvComputeProgram,
+                });
+                self.counters.add(C::GroupWords, cur.len() as u64);
                 changed = true;
             }
         }

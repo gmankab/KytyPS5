@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 pub const MAGIC: &[u8; 6] = b"PSVIIR";
 /// 2: `IntakeEvent` became the flat event (kind number, queue, flags, frame, origin, addr,
 /// dwords, aux); version-1 streams are rejected.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Records larger than this are rejected when reading (untrusted input).
 pub const MAX_RECORD: u32 = 256 << 20;
 
@@ -158,7 +158,7 @@ mod tests {
         });
         o.snapshots.push(StateSnapshot {
             id: SnapshotId(9),
-            groups: [GroupId(4); 7],
+            groups: [GroupId(4); crate::state::GROUP_COUNT],
         });
         o.user_data.extend([1, 2, 3]);
         o.ops.push(Op::Dispatch(DispatchRecord {
@@ -215,7 +215,7 @@ mod tests {
             }
         }
         assert!(StreamReader::new(&b"PSVIIR\x01\x00"[..]).is_err());
-        assert!(StreamReader::new(&b"PSVIIR\x03\x00"[..]).is_err());
+        assert!(StreamReader::new(&b"PSVIIR\x04\x00"[..]).is_err());
     }
 
     #[test]

@@ -192,7 +192,7 @@ fn table_cache_hits_and_invalidates_on_new_contents() {
         .map(|o| {
             o.groups
                 .iter()
-                .filter(|v| v.group == Group::GfxShaders)
+                .filter(|v| v.group == Group::GfxPrograms)
                 .count()
         })
         .collect();

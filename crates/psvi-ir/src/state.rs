@@ -159,18 +159,29 @@ pub enum Group {
     Viewport,
     /// Raster, blend, depth-stencil, multisample state.
     Raster,
-    /// Graphics shader registers (SH, without user data) and the context registers that
-    /// configure shader interfaces (SPI_PS_INPUT_*, VGT_SHADER_STAGES_EN).
+    /// Graphics shader SH registers (without user data) that rarely change between draws
+    /// (everything not in [`Group::GfxPrograms`]).
     GfxShaders,
-    /// Compute shader registers (SH, without user data).
+    /// Compute shader SH registers (without user data) outside [`Group::ComputeProgram`].
     Compute,
     /// All other context registers.
     MiscContext,
     /// User-config registers in [`UC_WINDOW`].
     Uconfig,
+    /// The graphics program registers that change with almost every shader switch (program
+    /// addresses and resource words of the PS, ES/GS and VS-side stages): split out of
+    /// `GfxShaders` so a program change versions 40 words, not 500 (measured churn on the
+    /// reference traces, contract C2).
+    GfxPrograms,
+    /// Context registers that configure shader interfaces: SPI_PS_INPUT_* and
+    /// VGT_SHADER_STAGES_EN.
+    PsInterface,
+    /// Compute program registers (thread counts, program address, resource words): split out
+    /// of `Compute` for the same reason as `GfxPrograms`.
+    ComputeProgram,
 }
 
-pub const GROUP_COUNT: usize = 7;
+pub const GROUP_COUNT: usize = 10;
 
 use RegSpace::{Context as CX, Sh as SH, Uconfig as UC};
 
@@ -196,14 +207,19 @@ const RASTER: &[RegRange] = &[
     r(CX, 0x2FE, 0x310),
 ];
 const GFX_SHADERS: &[RegRange] = &[
-    r(CX, 0x191, 0x1E0),
-    r(CX, 0x2D5, 0x2D6),
-    r(SH, 0x000, 0x00C),
-    r(SH, 0x02C, 0x08C),
-    r(SH, 0x0AC, 0x10C),
+    r(SH, 0x02C, 0x080),
+    r(SH, 0x0AC, 0x0C0),
+    r(SH, 0x0D0, 0x10C),
     r(SH, 0x12C, 0x200),
 ];
-const COMPUTE: &[RegRange] = &[r(SH, 0x200, 0x240), r(SH, 0x250, 0x300)];
+const GFX_PROGRAMS: &[RegRange] = &[
+    r(SH, 0x000, 0x00C),
+    r(SH, 0x080, 0x08C),
+    r(SH, 0x0C0, 0x0D0),
+];
+const PS_INTERFACE: &[RegRange] = &[r(CX, 0x191, 0x1E0), r(CX, 0x2D5, 0x2D6)];
+const COMPUTE: &[RegRange] = &[r(SH, 0x230, 0x240), r(SH, 0x250, 0x300)];
+const COMPUTE_PROGRAM: &[RegRange] = &[r(SH, 0x200, 0x230)];
 const MISC_CX: &[RegRange] = &[
     r(CX, 0x020, 0x080),
     r(CX, 0x0D4, 0x100),
@@ -228,6 +244,9 @@ impl Group {
         Group::Compute,
         Group::MiscContext,
         Group::Uconfig,
+        Group::GfxPrograms,
+        Group::PsInterface,
+        Group::ComputeProgram,
     ];
 
     pub const fn index(self) -> usize {
@@ -247,6 +266,9 @@ impl Group {
             Self::Compute => "compute",
             Self::MiscContext => "misc-context",
             Self::Uconfig => "uconfig",
+            Self::GfxPrograms => "gfx-programs",
+            Self::PsInterface => "ps-interface",
+            Self::ComputeProgram => "compute-program",
         }
     }
 
@@ -260,6 +282,9 @@ impl Group {
             Self::Compute => COMPUTE,
             Self::MiscContext => MISC_CX,
             Self::Uconfig => UCONFIG,
+            Self::GfxPrograms => GFX_PROGRAMS,
+            Self::PsInterface => PS_INTERFACE,
+            Self::ComputeProgram => COMPUTE_PROGRAM,
         }
     }
 

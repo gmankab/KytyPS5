@@ -54,7 +54,7 @@ pub struct Entry {
     pub skipped: u32,
     pub out_of_range: u32,
     /// Bit mask of the state groups the table writes.
-    pub groups: u8,
+    pub groups: u16,
     /// Writes to registers outside every group (user data, user config outside the window).
     pub ungrouped: u32,
     /// The registers written, as (bitset word, mask) pairs in the mask arena.
@@ -153,7 +153,7 @@ impl TableCache {
         let start = self.pairs.len() as u32;
         let raw_start = self.raw_arena.len() as u32;
         self.raw_arena.extend_from_slice(&self.raw);
-        let (mut skipped, mut out_of_range, mut groups, mut ungrouped) = (0, 0, 0u8, 0);
+        let (mut skipped, mut out_of_range, mut groups, mut ungrouped) = (0, 0, 0u16, 0);
         for pair in self.raw.chunks_exact(2) {
             let raw = pair[0];
             let o = regs::normalize_offset(raw);

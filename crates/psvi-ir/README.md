@@ -8,7 +8,14 @@ worker. Other crates adopt these types; see the adoption list at the end.
 Each entry names the commit that introduced it (`git log --oneline` subject in brackets when
 the hash was not known at writing time).
 
-- **C1** [psvi-ir: stage contracts after scan] — new modules:
+- **C2** [psvi-ir: state groups v3] — `Group` gains `GfxPrograms` (SH 0x000-0x00C, 0x080-0x08C,
+  0x0C0-0x0D0), `PsInterface` (CX 0x191-0x1E0, 0x2D5) and `ComputeProgram` (SH 0x200-0x230),
+  split out of `GfxShaders` / `Compute` by measured churn: group-value words emitted per frame
+  drop ~70% (snapshot count unchanged: a snapshot changes only when a group changes; user data
+  was already outside). `GROUP_COUNT` 7 -> 10, ir stream codec version 3. Consumers that use
+  `Group::ALL` / `ranges()` / `position()` need no change. Scan (b1ed354): production preset
+  applies state resets to the snapshot view; verification outputs off by default.
+- **C1** be3561c — new modules:
   - `id`: `OpId { segment, op, queue, frame }` (stable op identity, ordered by publish order),
     `FrameIndex`, `Span32` (range into a batch's flat table). **Frame boundary defined once**:
     a frame ends with the flip packet in the stream (scan `Op::Flip`); intake `Flip` /
