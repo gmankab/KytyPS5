@@ -85,6 +85,8 @@ fn run(server: &mut Server, trace: &Path, repeat: u32) -> serde_json::Value {
             backend: None,
             segments: false,
             misses_out: None,
+            verify_oracle: None,
+            config: None,
         })
         .unwrap()
 }
@@ -226,10 +228,20 @@ fn tcp_fallback_round_trip() {
     let ep = Endpoint::parse(&format!("tcp:127.0.0.1:{port}"));
     let ep2 = ep.clone();
     let tmpd = dir.join("tmp");
+    // Requests only after the server is listening: a connect to a loopback port nobody
+    // listens on yet can occupy that port (self-connect) and make the server's bind fail.
+    let (tx, rx) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
         let mut server = Server::new(Some(a), tmpd);
-        transport::serve(&ep2, &mut server, |_| {}).unwrap();
+        transport::serve(&ep2, &mut server, |m| {
+            if m.starts_with("listening") {
+                let _ = tx.send(());
+            }
+        })
+        .unwrap();
     });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("server did not start listening");
     let mut ok = false;
     for _ in 0..200 {
         if let Ok(r) = transport::request(&ep, &json!({"cmd": "run", "trace": trace})) {
@@ -265,10 +277,42 @@ fn real_backend_library_is_deterministic() {
         let mut server = Server::new(Some(lib.clone()), dir.join(format!("tmp{i}")));
         let r = run(&mut server, &trace, 3);
         assert_eq!(r["deterministic_across_repeats"], true);
-        assert_eq!(r["counters"]["draws"], 3);
-        assert_eq!(r["counters"]["dispatches"], 1);
+        assert_eq!(r["counters"]["ops.draw"], 3);
+        assert_eq!(r["counters"]["ops.dispatch"], 1);
+        assert_eq!(r["self_containment"]["segments"], 3);
+        assert!(r["verify"].is_null());
         assert_eq!(r["misses"], 0);
         digests.push(r["digest"].clone());
     }
     assert_eq!(digests[0], digests[1]);
+
+    // Verification plumbing: an (empty) oracle dump is compared in the loop; a missing one is
+    // an error, not a crash. The real comparison is the env-gated `oracle_regression` test.
+    let mut server = Server::new(Some(lib.clone()), dir.join("tmp-verify"));
+    let empty = dir.join("empty-oracle");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(empty.join("ops.bin"), b"").unwrap();
+    let r = server
+        .handle(Request::Verify {
+            trace: trace.clone(),
+            oracle: empty,
+            frames: None,
+            repeat: 1,
+            backend: None,
+            config: Some(json!({"scan": {"self_containment": false}})),
+        })
+        .unwrap();
+    assert_eq!(r["verify"]["ok"], false);
+    assert_eq!(r["verify"]["oracle_ops"], 0);
+    assert_eq!(r["verify"]["op_mismatches"], 4, "{r}");
+    assert_eq!(r["self_containment"]["checked"], false);
+    let e = server.handle(Request::Verify {
+        trace,
+        oracle: dir.join("no-such-oracle"),
+        frames: None,
+        repeat: 1,
+        backend: None,
+        config: None,
+    });
+    assert!(e.is_err());
 }

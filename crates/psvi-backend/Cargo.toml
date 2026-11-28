@@ -12,7 +12,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 psvi-host = { workspace = true, default-features = false }
+psvi-ir.workspace = true
 psvi-pm4.workspace = true
+psvi-scan.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 xxhash-rust.workspace = true

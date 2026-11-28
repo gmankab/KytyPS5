@@ -220,7 +220,8 @@ impl BackendLib {
         let ctx = unsafe { (l.fns.create)(&*vt, config.as_ptr(), config.len()) };
         if ctx.is_null() {
             return Err(Error::Backend(
-                "backend refused to create a context (ABI or config)".into(),
+                "backend refused to create a context (ABI, config, or an unreadable oracle dump)"
+                    .into(),
             ));
         }
         Ok(Instance {

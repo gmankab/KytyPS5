@@ -120,8 +120,11 @@ pub unsafe extern "C" fn psvi_backend_create(
             let Ok(cfg) = Config::from_json(cfg_bytes) else {
                 return std::ptr::null_mut();
             };
+            let Ok(backend) = Backend::try_new(Box::new(VtTimeline { vt }), cfg) else {
+                return std::ptr::null_mut();
+            };
             let ctx = Ctx {
-                backend: Backend::new(Box::new(VtTimeline { vt }), cfg),
+                backend,
                 results: None,
                 poisoned: false,
             };
@@ -273,8 +276,10 @@ pub unsafe extern "C" fn psvi_backend_reset(ctx: *mut c_void) -> i32 {
     unsafe {
         with_ctx(ctx, status::BAD_ARG, status::PANIC, |c| {
             c.results = None;
-            c.backend.reset();
-            status::OK
+            match c.backend.reset() {
+                Ok(()) => status::OK,
+                Err(_) => status::STAGE_ERROR,
+            }
         })
     }
 }

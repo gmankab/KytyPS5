@@ -1,11 +1,14 @@
-//! The backend context: queued intake events, the stage pipeline, accumulated results.
+//! The backend context: queued intake events, the stage pipeline (intake -> scan), accumulated
+//! results.
 
 use crate::stage::{Stage, StageCx};
-use crate::stages::{Event, IntakeStage, SegmentStats, WalkStatsStage};
+use crate::stages::{IntakeStage, ScanStage, ScanStageConfig, SegmentSummary};
 use crate::{BACKEND_NAME, Error};
 use psvi_host::{IntakeEvent, MemoryTimeline};
+use psvi_ir::{RegRef, RegSpace};
+use psvi_scan::verify::{OracleDump, VerifyReport};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 /// Backend configuration (JSON over the C interface; every field optional).
@@ -14,6 +17,11 @@ use std::time::Instant;
 pub struct Config {
     /// Include per-segment records in the results (counters are always included).
     pub segments: bool,
+    /// Scan switches (verification outputs on by default, see [`ScanStageConfig`]).
+    pub scan: ScanStageConfig,
+    /// A KytyPS5 oracle dump directory (PSVIORACLE format v1): compare the scan with it as it
+    /// runs. Only paths given by the caller; nothing is looked up.
+    pub verify_oracle: Option<String>,
 }
 
 impl Config {
@@ -25,26 +33,6 @@ impl Config {
     }
 }
 
-/// Deterministic counters (same trace + same backend -> same values).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Counters {
-    pub events: u64,
-    pub walk_jobs: u64,
-    pub packets: u64,
-    pub dwords: u64,
-    pub draws: u64,
-    pub dispatches: u64,
-    pub reg_writes: u64,
-    pub table_faults: u64,
-    pub walks_not_ending_at_rewind: u64,
-    pub flips: u64,
-    pub suspend_points: u64,
-    pub shaders: u64,
-    pub unknown_ranges: u64,
-    /// xxh3 over every segment's (seq, packets, draws, dispatches, end, register hash).
-    pub segment_digest: u64,
-}
-
 /// Wall time of one stage (not deterministic).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageTime {
@@ -54,35 +42,113 @@ pub struct StageTime {
     pub wall_ns: u64,
 }
 
+/// The self-containment report (ARCHITECTURE §12): could segments be scanned independently?
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfContainment {
+    /// Whether the check ran (`scan.self_containment`).
+    pub checked: bool,
+    pub segments: u64,
+    /// Segments with at least one draw or dispatch.
+    pub segments_with_ops: u64,
+    /// Segments with ops whose consumed registers were all written inside the segment (or
+    /// never written before).
+    pub self_contained: u64,
+    /// Registers read before written, summed over segments.
+    pub reads_before_write: u64,
+    /// The registers most often read before written: ("cx:0x1234", segments), up to 16.
+    pub top_registers: Vec<(String, u64)>,
+}
+
+/// Verification against an oracle dump (plain data for the results JSON).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyResult {
+    pub oracle: String,
+    pub oracle_ops: u64,
+    pub oracle_boundaries: u64,
+    pub ops_compared: u64,
+    pub op_mismatches: u64,
+    pub oracle_ops_unmatched: u64,
+    pub boundaries_compared: u64,
+    pub boundary_mismatches: u64,
+    pub segments_without_record: u64,
+    /// Oracle queue -> scan queue.
+    pub queue_map: Vec<(u32, u32)>,
+    pub ok: bool,
+    /// Readable report (summary line, first op and first boundary mismatch with register diff).
+    pub report: String,
+}
+
+impl VerifyResult {
+    fn of(path: &str, oracle_ops: u64, oracle_boundaries: u64, r: &VerifyReport) -> Self {
+        Self {
+            oracle: path.to_string(),
+            oracle_ops,
+            oracle_boundaries,
+            ops_compared: r.ops_compared,
+            op_mismatches: r.op_mismatches,
+            oracle_ops_unmatched: r.oracle_ops_unmatched,
+            boundaries_compared: r.segments_compared,
+            boundary_mismatches: r.segment_mismatches,
+            segments_without_record: r.segments_without_record,
+            queue_map: r.queue_map.clone(),
+            ok: r.ok(),
+            report: r.render(),
+        }
+    }
+}
+
 /// What `psvi_backend_results` returns (as JSON).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Results {
     pub backend: String,
-    pub counters: Counters,
+    /// Deterministic counters: the scan's (`psvi_scan::C` names, packet kinds, unsupported
+    /// reasons) plus `intake.*`.
+    pub counters: BTreeMap<String, u64>,
     pub stages: Vec<StageTime>,
+    /// Scan wall time per draw / dispatch (not deterministic).
+    pub scan_ns_per_op: f64,
+    pub self_containment: SelfContainment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub segments: Vec<SegmentStats>,
-    /// Hex xxh3 of the counters: equal digests = equal deterministic output.
+    pub segments: Vec<SegmentSummary>,
+    /// Hex xxh3 over the counters and every segment's identity, end, op counts and register
+    /// hashes: equal digests = equal deterministic output.
     pub digest: String,
 }
 
 /// The stages, in order.
-#[derive(Default)]
 struct Pipeline {
     intake: IntakeStage,
-    walk: WalkStatsStage,
+    scan: ScanStage,
+}
+
+/// Intake counters kept by the backend.
+#[derive(Clone, Debug, Default)]
+struct IntakeCounters {
+    received: u64,
+    walks: u64,
+    flips: u64,
+    suspend_points: u64,
+    shaders: u64,
+    invalid: u64,
+    orphan_releases: u64,
 }
 
 /// A backend context. Everything the backend knows lives here.
 pub struct Backend<'h> {
     memory: Box<dyn MemoryTimeline + 'h>,
     config: Config,
+    oracle_sizes: (u64, u64),
     pending: VecDeque<IntakeEvent>,
     pipeline: Pipeline,
-    counters: Counters,
+    intake: IntakeCounters,
     digest: xxhash_rust::xxh3::Xxh3,
     stages: Vec<StageTime>,
-    segments: Vec<SegmentStats>,
+    segments: Vec<SegmentSummary>,
+    rbw: BTreeMap<RegRef, u64>,
+    sc: SelfContainment,
+    verify: Option<VerifyReport>,
 }
 
 fn timed<S: Stage>(
@@ -112,17 +178,56 @@ fn timed<S: Stage>(
     out
 }
 
+fn reg_name(r: &RegRef) -> String {
+    let s = match r.space {
+        RegSpace::Context => "cx",
+        RegSpace::Sh => "sh",
+        RegSpace::Uconfig => "uc",
+    };
+    format!("{s}:{:#06x}", r.offset)
+}
+
 impl<'h> Backend<'h> {
-    pub fn new(memory: Box<dyn MemoryTimeline + 'h>, config: Config) -> Self {
-        Self {
+    /// A context over `memory`. Fails only when the configured oracle dump cannot be read.
+    pub fn try_new(memory: Box<dyn MemoryTimeline + 'h>, config: Config) -> Result<Self, Error> {
+        let oracle = match &config.verify_oracle {
+            Some(p) => Some(
+                OracleDump::open(p).map_err(|e| Error::Config(format!("oracle dump {p}: {e}")))?,
+            ),
+            None => None,
+        };
+        let oracle_sizes = oracle
+            .as_ref()
+            .map_or((0, 0), |o| (o.ops.len() as u64, o.segments.len() as u64));
+        let pipeline = Pipeline {
+            intake: IntakeStage,
+            scan: ScanStage::new(config.scan.clone(), oracle),
+        };
+        Ok(Self {
             memory,
+            sc: SelfContainment {
+                checked: config.scan.self_containment,
+                ..Default::default()
+            },
             config,
+            oracle_sizes,
             pending: VecDeque::new(),
-            pipeline: Pipeline::default(),
-            counters: Counters::default(),
+            pipeline,
+            intake: IntakeCounters::default(),
             digest: xxhash_rust::xxh3::Xxh3::new(),
             stages: Vec::new(),
             segments: Vec::new(),
+            rbw: BTreeMap::new(),
+            verify: None,
+        })
+    }
+
+    /// A context without an oracle (infallible).
+    pub fn new(memory: Box<dyn MemoryTimeline + 'h>, mut config: Config) -> Self {
+        config.verify_oracle = None;
+        match Self::try_new(memory, config) {
+            Ok(b) => b,
+            Err(_) => unreachable!("no oracle to open"),
         }
     }
 
@@ -148,43 +253,62 @@ impl<'h> Backend<'h> {
         if n == 0 {
             return Ok(0);
         }
-        let batch: Vec<Event> = self.pending.drain(..n).map(Event::from).collect();
+        let batch: Vec<IntakeEvent> = self.pending.drain(..n).collect();
         let cx = StageCx {
             memory: &*self.memory,
         };
         let intake = timed(&mut self.stages, &mut self.pipeline.intake, &cx, batch)?;
-        let c = &mut self.counters;
-        c.events += intake.events;
-        c.walk_jobs += intake.jobs.len() as u64;
+        let c = &mut self.intake;
+        c.received += intake.received;
+        c.walks += intake.walks;
         c.flips += intake.flips;
         c.suspend_points += intake.suspend_points;
         c.shaders += intake.shaders;
-        c.unknown_ranges += intake.unknown_ranges;
-        let walk = timed(&mut self.stages, &mut self.pipeline.walk, &cx, intake.jobs)?;
-        for s in walk.segments {
-            let c = &mut self.counters;
-            c.packets += s.packets;
-            c.dwords += s.dwords;
-            c.draws += u64::from(s.draws);
-            c.dispatches += u64::from(s.dispatches);
-            c.reg_writes += u64::from(s.reg_writes);
-            c.table_faults += u64::from(s.table_faults);
-            c.walks_not_ending_at_rewind += u64::from(s.end != "rewind");
+        c.invalid += intake.invalid;
+        c.orphan_releases += intake.orphan_releases;
+        let scan = timed(
+            &mut self.stages,
+            &mut self.pipeline.scan,
+            &cx,
+            intake.events,
+        )?;
+        for s in scan.segments {
+            let h = &mut self.digest;
             for v in [
-                s.seq,
-                s.packets,
+                u64::from(s.seq),
+                s.event_seq,
+                u64::from(s.queue),
+                s.addr,
+                u64::from(s.packets),
+                u64::from(s.ops),
                 u64::from(s.draws),
                 u64::from(s.dispatches),
-                s.reg_hash,
+                s.reg_hashes.cx,
+                s.reg_hashes.sh,
+                s.reg_hashes.uc,
+                s.reg_hashes.written,
+                s.read_before_write.len() as u64,
             ] {
-                self.digest.update(&v.to_le_bytes());
+                h.update(&v.to_le_bytes());
             }
-            self.digest.update(s.end.as_bytes());
+            h.update(format!("{:?}", s.end).as_bytes());
+            let sc = &mut self.sc;
+            sc.segments += 1;
+            if s.draws + s.dispatches > 0 {
+                sc.segments_with_ops += 1;
+                sc.self_contained += u64::from(s.read_before_write.is_empty());
+            }
+            sc.reads_before_write += s.read_before_write.len() as u64;
+            for r in &s.read_before_write {
+                *self.rbw.entry(*r).or_default() += 1;
+            }
             if self.config.segments {
                 self.segments.push(s);
             }
         }
-        self.counters.segment_digest = self.digest.digest();
+        if self.pipeline.scan.verifying() {
+            self.verify = self.pipeline.scan.verify_report(&cx)?;
+        }
         Ok(n)
     }
 
@@ -193,30 +317,83 @@ impl<'h> Backend<'h> {
         self.step(usize::MAX)
     }
 
+    fn counters(&self) -> BTreeMap<String, u64> {
+        let mut m: BTreeMap<String, u64> = self
+            .pipeline
+            .scan
+            .scanner()
+            .counters()
+            .entries()
+            .into_iter()
+            .collect();
+        let c = &self.intake;
+        for (k, v) in [
+            ("intake.received", c.received),
+            ("intake.walks", c.walks),
+            ("intake.flips", c.flips),
+            ("intake.suspend_points", c.suspend_points),
+            ("intake.shaders", c.shaders),
+            ("intake.invalid", c.invalid),
+            ("intake.orphan_releases", c.orphan_releases),
+        ] {
+            m.insert(k.to_string(), v);
+        }
+        m
+    }
+
     /// The results so far.
     pub fn results(&self) -> Results {
-        let counters = self.counters.clone();
+        let counters = self.counters();
         let digest = {
-            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            let mut h = self.digest.clone();
             h.update(&serde_json::to_vec(&counters).unwrap_or_default());
             format!("{:016x}", h.digest())
         };
+        let ops = counters.get("ops.draw").copied().unwrap_or(0)
+            + counters.get("ops.dispatch").copied().unwrap_or(0);
+        let scan_ns = self
+            .stages
+            .iter()
+            .find(|s| s.name == "scan")
+            .map_or(0, |s| s.wall_ns);
+        let mut sc = self.sc.clone();
+        let mut top: Vec<(&RegRef, &u64)> = self.rbw.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        sc.top_registers = top
+            .into_iter()
+            .take(16)
+            .map(|(r, n)| (reg_name(r), *n))
+            .collect();
         Results {
             backend: BACKEND_NAME.to_string(),
             counters,
             stages: self.stages.clone(),
+            scan_ns_per_op: if ops == 0 {
+                0.0
+            } else {
+                scan_ns as f64 / ops as f64
+            },
+            self_containment: sc,
+            verify: self.verify.as_ref().map(|r| {
+                VerifyResult::of(
+                    self.config.verify_oracle.as_deref().unwrap_or(""),
+                    self.oracle_sizes.0,
+                    self.oracle_sizes.1,
+                    r,
+                )
+            }),
             segments: self.segments.clone(),
             digest,
         }
     }
 
-    /// Clears results and stage state (shadows); keeps the configuration.
-    pub fn reset(&mut self) {
-        self.pending.clear();
-        self.pipeline = Pipeline::default();
-        self.counters = Counters::default();
-        self.digest = xxhash_rust::xxh3::Xxh3::new();
-        self.stages.clear();
-        self.segments.clear();
+    /// Clears results and stage state; keeps the configuration (and re-reads the oracle).
+    pub fn reset(&mut self) -> Result<(), Error> {
+        let memory = std::mem::replace(
+            &mut self.memory,
+            Box::new(psvi_host::FlatGuestMemory::default()),
+        );
+        *self = Self::try_new(memory, self.config.clone())?;
+        Ok(())
     }
 }

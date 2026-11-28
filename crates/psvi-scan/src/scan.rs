@@ -76,6 +76,10 @@ pub struct ScanConfig {
     /// zero, forget written bits, push / pop the context file). Off by default: the oracle's
     /// raw shadow never resets (PSVIORACLE §1.1); the packets are always emitted as ops.
     pub apply_resets: bool,
+    /// Self-containment check (`SegmentVerify::read_before_write`, ARCHITECTURE §12): consumed
+    /// registers read before the segment wrote them. On by default; a verify output that can
+    /// be switched off where only the ops are wanted.
+    pub self_containment: bool,
 }
 
 impl Default for ScanConfig {
@@ -86,6 +90,7 @@ impl Default for ScanConfig {
             hash_every_op: false,
             hash_segments: true,
             apply_resets: false,
+            self_containment: true,
         }
     }
 }
@@ -450,7 +455,15 @@ impl Scanner {
                     }
                     return Ok(());
                 }
-                self.run(qi, ev.seq, addr, buffer_end(addr, dwords), SegmentStart::Submit, mem, sink);
+                self.run(
+                    qi,
+                    ev.seq,
+                    addr,
+                    buffer_end(addr, dwords),
+                    SegmentStart::Submit,
+                    mem,
+                    sink,
+                );
             }
             IntakeKind::Release { rewind } => {
                 self.counters.inc(C::EvRelease);
@@ -496,7 +509,15 @@ impl Scanner {
                 };
                 // Resume to the end of the buffer holding the REWIND (bounded like a submit).
                 let dwords = (end.saturating_sub(at) / 4).clamp(2, 0xf_ffff) as u32;
-                self.run(qi, ev.seq, at, buffer_end(at, dwords), SegmentStart::Release, mem, sink);
+                self.run(
+                    qi,
+                    ev.seq,
+                    at,
+                    buffer_end(at, dwords),
+                    SegmentStart::Release,
+                    mem,
+                    sink,
+                );
             }
             IntakeKind::Flip { .. } => self.counters.inc(C::EvFlip),
             IntakeKind::SuspendPoint => self.counters.inc(C::EvSuspendPoint),
@@ -1020,7 +1041,9 @@ impl<M: CommandMemory> Pass<'_, M> {
                 .regs
                 .get(RegSpace::Context, irs::regs::CB_TARGET_MASK),
         );
-        self.check_consumed(false, color_slots, user_data.counts);
+        if self.cfg.self_containment {
+            self.check_consumed(false, color_slots, user_data.counts);
+        }
         let cp = self.q.cp;
         self.out.ops.push(Op::Draw(DrawRecord {
             packet,
@@ -1048,7 +1071,9 @@ impl<M: CommandMemory> Pass<'_, M> {
     fn dispatch(&mut self, packet: u64, kind: DispatchKind, initiator: u32) {
         let snapshot = self.flush_state();
         let user_data = self.user_data(true);
-        self.check_consumed(true, 0, user_data.counts);
+        if self.cfg.self_containment {
+            self.check_consumed(true, 0, user_data.counts);
+        }
         self.out.ops.push(Op::Dispatch(DispatchRecord {
             packet,
             kind,

@@ -11,7 +11,10 @@ use std::time::Instant;
 const USAGE: &str = "usage: psvi-replay [--socket <endpoint>] [--json] <command>
   load <trace>
   run <trace> [--frames A..B] [--repeat N] [--segments] [--backend <lib>] [--misses-out <file>]
+      [--verify-oracle <oracle dir>] [--config <backend config JSON>]
+  verify <trace> --oracle <oracle dir> [--frames A..B] [--repeat N] [--backend <lib>] [--config <JSON>]
   ab <trace> --a <lib> --b <lib> [--rounds N] [--frames A..B]
+exit status 1 when a verification finds a difference
   status
   shutdown";
 
@@ -22,6 +25,17 @@ fn abs(p: &str) -> PathBuf {
             .map(|d| d.join(p))
             .unwrap_or_else(|_| p.to_path_buf())
     })
+}
+
+/// `--config` value: a JSON object, or nothing.
+fn backend_config(s: Option<String>) -> Result<Value, ()> {
+    match s {
+        None => Ok(Value::Null),
+        Some(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(v @ Value::Object(_)) => Ok(v),
+            _ => Err(()),
+        },
+    }
 }
 
 fn frames(s: &str) -> Option<Value> {
@@ -77,6 +91,36 @@ fn print_run(r: &Value) {
             stages.join(", ")
         );
     }
+    let c = &r["counters"];
+    let ops = c["ops.draw"].as_u64().unwrap_or(0) + c["ops.dispatch"].as_u64().unwrap_or(0);
+    println!(
+        "scan: {} segments, {} ops ({} draws, {} dispatches), {} packets, {} ns/op (last run)",
+        c["segments"],
+        ops,
+        c["ops.draw"],
+        c["ops.dispatch"],
+        c["packets"],
+        f(&r["scan_ns_per_op"])
+    );
+    if let (Some(i), true) = (r["instructions"]["median"].as_f64(), ops > 0) {
+        println!(
+            "  instructions per op (whole run, median): {:.0}",
+            i / ops as f64
+        );
+    }
+    let sc = &r["self_containment"];
+    if sc["checked"].as_bool() == Some(true) {
+        println!(
+            "self-containment: {} of {} segments with ops self-contained, {} reads before write; top {}",
+            sc["self_contained"],
+            sc["segments_with_ops"],
+            sc["reads_before_write"],
+            sc["top_registers"]
+        );
+    }
+    if !r["verify"].is_null() {
+        print_verify(&r["verify"]);
+    }
     println!("counters: {}", r["counters"]);
     println!(
         "digest {} (deterministic across repeats: {}), misses {}, server request {} ms",
@@ -85,6 +129,21 @@ fn print_run(r: &Value) {
         r["misses"],
         f(&r["request_ms"])
     );
+}
+
+fn print_verify(v: &Value) {
+    println!(
+        "verify vs {}: {} ({} oracle ops, {} boundary records)",
+        v["oracle"].as_str().unwrap_or("?"),
+        if v["ok"].as_bool() == Some(true) {
+            "MATCH, 0 diffs"
+        } else {
+            "MISMATCH"
+        },
+        v["oracle_ops"],
+        v["oracle_boundaries"]
+    );
+    print!("{}", v["report"].as_str().unwrap_or(""));
 }
 
 fn print_ab(r: &Value) {
@@ -153,13 +212,36 @@ fn main() -> ExitCode {
                 .unwrap_or(1);
             let backend = opt(&mut args, "--backend").map(|p| abs(&p));
             let misses = opt(&mut args, "--misses-out").map(|p| abs(&p));
+            let oracle = opt(&mut args, "--verify-oracle").map(|p| abs(&p));
+            let Ok(config) = backend_config(opt(&mut args, "--config")) else {
+                eprintln!("psvi-replay: --config is not a JSON object\n{USAGE}");
+                return ExitCode::from(2);
+            };
             let segments = flag(&mut args, "--segments");
             let Some(t) = args.get(1) else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
             json!({"cmd": "run", "trace": abs(t), "frames": fr.as_deref().and_then(frames), "repeat": repeat,
-                   "backend": backend, "segments": segments, "misses_out": misses})
+                   "backend": backend, "segments": segments, "misses_out": misses,
+                   "verify_oracle": oracle, "config": config})
+        }
+        Some("verify") => {
+            let fr = opt(&mut args, "--frames");
+            let repeat = opt(&mut args, "--repeat")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let backend = opt(&mut args, "--backend").map(|p| abs(&p));
+            let Ok(config) = backend_config(opt(&mut args, "--config")) else {
+                eprintln!("psvi-replay: --config is not a JSON object\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            let (Some(o), Some(t)) = (opt(&mut args, "--oracle"), args.get(1).cloned()) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            json!({"cmd": "verify", "trace": abs(&t), "oracle": abs(&o), "frames": fr.as_deref().and_then(frames),
+                   "repeat": repeat, "backend": backend, "config": config})
         }
         Some("ab") => {
             let fr = opt(&mut args, "--frames");
@@ -201,11 +283,14 @@ fn main() -> ExitCode {
         println!("{}", serde_json::to_string_pretty(r).unwrap_or_default());
     } else {
         match req["cmd"].as_str() {
-            Some("run") => print_run(r),
+            Some("run" | "verify") => print_run(r),
             Some("ab") => print_ab(r),
             _ => println!("{}", serde_json::to_string_pretty(r).unwrap_or_default()),
         }
     }
     eprintln!("client wall {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+    if r["verify"]["ok"].as_bool() == Some(false) {
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

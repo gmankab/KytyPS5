@@ -18,8 +18,8 @@ use psvi_capture::Capture;
 use psvi_ir::{
     DispatchKind, DrawKind, IntakeEvent, Op, RegHashes, SegmentEnd, SegmentOutput, SegmentStart,
 };
-use psvi_pm4::walk::CommandMemory;
 use psvi_pm4::regs::RegSpace;
+use psvi_pm4::walk::CommandMemory;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
@@ -479,9 +479,7 @@ impl Verifier {
                 }
                 continue;
             };
-            let o = self.by_queue[&c.oracle_queue]
-                .get(c.next)
-                .map(|&i| &ops[i]);
+            let o = self.by_queue[&c.oracle_queue].get(c.next).map(|&i| &ops[i]);
             c.next += 1;
             rep.ops_compared += 1;
             let (same_stream, spaces) = match o {
@@ -583,9 +581,10 @@ impl Verifier {
             .iter()
             .find(|(_, sq)| *sq == m.queue)
             .map(|(oq, _)| *oq);
-        let boundary = self.oracle.segments.iter().rev().find(|b| {
-            Some(b.queue) == oq && b.next_op <= m.oracle_ordinal && b.full_at.is_some()
-        });
+        let boundary =
+            self.oracle.segments.iter().rev().find(|b| {
+                Some(b.queue) == oq && b.next_op <= m.oracle_ordinal && b.full_at.is_some()
+            });
         let orc = boundary.and_then(|b| self.oracle.full_registers(b).ok().flatten());
         let empty = RegFile::new();
         m.diff = file_diff(before.unwrap_or(&empty), at, None, &m.spaces);

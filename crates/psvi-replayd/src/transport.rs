@@ -152,10 +152,19 @@ pub fn request(ep: &Endpoint, req: &Value) -> Result<Value> {
         Endpoint::Unix(_) => {
             return Err(Error::Transport("Unix sockets need a Unix system".into()));
         }
-        Endpoint::Tcp(a) => Box::new(
-            std::net::TcpStream::connect(a)
-                .map_err(|e| Error::Transport(format!("connect {a}: {e}")))?,
-        ),
+        Endpoint::Tcp(a) => Box::new({
+            let t = std::net::TcpStream::connect(a)
+                .map_err(|e| Error::Transport(format!("connect {a}: {e}")))?;
+            // Connecting to a loopback port nobody listens on can connect the socket to
+            // itself (TCP simultaneous open when the ephemeral source port equals the
+            // target), which would also keep the server from binding: refuse it.
+            if t.local_addr().ok() == t.peer_addr().ok() {
+                return Err(Error::Transport(format!(
+                    "connect {a}: connected to itself (no server listening)"
+                )));
+            }
+            t
+        }),
     };
     let mut r = BufReader::new(s);
     let mut line = serde_json::to_vec(req).map_err(|e| Error::Transport(e.to_string()))?;

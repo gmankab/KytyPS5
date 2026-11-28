@@ -1,72 +1,38 @@
-//! M1 stages: intake (events -> walk jobs) and walk statistics (the trivial scan-level stage).
+//! M2 stages: intake (events -> validated scan input) and SCAN (`psvi_scan::Scanner` over the
+//! host's guest memory as of each event). Inputs and outputs are plain serde data
+//! (ARCHITECTURE §4.4 rule 2), so either stage can be replayed from a recorded input.
 
 use crate::Error;
 use crate::stage::{Stage, StageCx};
-use psvi_host::{At, EventKind, IntakeEvent, PmMemory};
-use psvi_pm4::{
-    CommandMemory, DecodeOptions, Decoded, Flow, PacketCtx, RegisterShadow, Visitor, WalkEnd,
-    Walker,
-};
+use psvi_host::{At, EventKind, IntakeEvent, PmMemory, event_flags};
+use psvi_ir::{EopLabel, RegHashes, RegRef, SegmentEnd, SegmentOutput, SegmentStart};
+use psvi_scan::verify::{OracleDump, Verifier, VerifyReport, rerun_for_diff};
+use psvi_scan::{ScanConfig, Scanner};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-/// Serialisable mirror of [`IntakeEvent`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Event {
-    pub seq: u64,
-    pub kind: u16,
-    pub queue: u16,
-    pub flags: u32,
-    pub frame: u32,
-    pub addr: u64,
-    pub dwords: u64,
-    pub aux: u64,
-}
-
-impl From<IntakeEvent> for Event {
-    fn from(e: IntakeEvent) -> Self {
-        Self {
-            seq: e.seq,
-            kind: e.kind,
-            queue: e.queue,
-            flags: e.flags,
-            frame: e.frame,
-            addr: e.addr,
-            dwords: e.dwords,
-            aux: e.aux,
-        }
-    }
-}
-
-/// A command range to walk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WalkJob {
-    pub seq: u64,
-    pub frame: u32,
-    pub queue: u16,
-    pub release: bool,
-    pub addr: u64,
-    pub dwords: u32,
-}
-
-/// Intake output: jobs plus counts of the events that need no walk.
+/// Intake output: the events for the scan (in order, invalid ones dropped) and counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntakeOut {
-    pub jobs: Vec<WalkJob>,
-    pub events: u64,
+    pub events: Vec<IntakeEvent>,
+    pub received: u64,
+    /// Events that expose commands (submit, compute submit, release).
+    pub walks: u64,
     pub flips: u64,
     pub suspend_points: u64,
     pub shaders: u64,
-    /// Releases whose range the converter could not determine.
-    pub unknown_ranges: u64,
+    /// Events whose fields failed validation (unaligned address, oversized submit): dropped.
+    pub invalid: u64,
+    /// Releases the trace converter found no suspended walk for (informational; the scan
+    /// decides from memory).
+    pub orphan_releases: u64,
 }
 
-/// Turns intake events into walk jobs.
+/// Validates and counts intake events; passes them on in publish order.
 #[derive(Default)]
 pub struct IntakeStage;
 
 impl Stage for IntakeStage {
-    type Input = Vec<Event>;
+    type Input = Vec<IntakeEvent>;
     type Output = IntakeOut;
 
     fn name(&self) -> &'static str {
@@ -77,132 +43,236 @@ impl Stage for IntakeStage {
         input.len() as u64
     }
 
-    fn run(&mut self, _cx: &StageCx<'_>, input: Vec<Event>) -> Result<IntakeOut, Error> {
+    fn run(&mut self, _cx: &StageCx<'_>, input: Vec<IntakeEvent>) -> Result<IntakeOut, Error> {
         let mut out = IntakeOut {
-            events: input.len() as u64,
+            received: input.len() as u64,
+            events: Vec::with_capacity(input.len()),
             ..Default::default()
         };
         for e in input {
-            match EventKind::from_raw(e.kind) {
+            if e.validate().is_err() {
+                out.invalid += 1;
+                continue;
+            }
+            match e.event_kind() {
                 k if k.walks() => {
-                    if e.dwords == 0 || e.dwords > u64::from(u32::MAX) {
-                        out.unknown_ranges += u64::from(k == EventKind::Release);
-                        continue;
+                    out.walks += 1;
+                    if k == EventKind::Release && e.flags & event_flags::ORPHAN_RELEASE != 0 {
+                        out.orphan_releases += 1;
                     }
-                    out.jobs.push(WalkJob {
-                        seq: e.seq,
-                        frame: e.frame,
-                        queue: e.queue,
-                        release: k == EventKind::Release,
-                        addr: e.addr,
-                        dwords: e.dwords as u32,
-                    });
                 }
                 EventKind::Flip => out.flips += 1,
                 EventKind::SuspendPoint => out.suspend_points += 1,
                 EventKind::ShaderRegistration => out.shaders += 1,
                 _ => {}
             }
+            out.events.push(e);
         }
         Ok(out)
     }
 }
 
-/// Per-segment result of the walk stage.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SegmentStats {
-    pub seq: u64,
-    pub frame: u32,
-    pub queue: u16,
-    pub packets: u64,
-    pub dwords: u64,
+/// What the results interface keeps per segment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentSummary {
+    /// Scan segment number (publish order over all queues).
+    pub seq: u32,
+    /// The intake event that exposed it.
+    pub event_seq: u64,
+    pub queue: u32,
+    pub start: Option<SegmentStart>,
+    pub end: Option<SegmentEnd>,
+    /// First walked address.
+    pub addr: u64,
+    pub packets: u32,
+    pub dwords: u32,
+    pub ops: u32,
     pub draws: u32,
     pub dispatches: u32,
-    pub reg_writes: u32,
-    pub table_faults: u32,
-    /// How the walk ended: "rewind", "done", or the failure.
-    pub end: String,
-    /// Register shadow hash (this queue's shadow) after the segment.
-    pub reg_hash: u64,
+    pub label: Option<EopLabel>,
+    /// The queue's register-file hashes after the segment (oracle definition; zero when
+    /// `hash_segments` is off).
+    pub reg_hashes: RegHashes,
+    /// Self-containment: consumed registers read before this segment wrote them.
+    pub read_before_write: Vec<RegRef>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WalkOut {
-    pub segments: Vec<SegmentStats>,
-}
-
-/// Walks each job with psvi-pm4, applying register writes to one shadow per queue.
-#[derive(Default)]
-pub struct WalkStatsStage {
-    walker: Walker,
-    shadows: BTreeMap<u16, RegisterShadow>,
-}
-
-struct Count<'a> {
-    shadow: &'a mut RegisterShadow,
-    mem: &'a dyn CommandMemory,
-    s: SegmentStats,
-}
-
-impl Visitor for Count<'_> {
-    fn packet(&mut self, _ctx: &PacketCtx, d: &Decoded<'_>) -> Flow {
-        self.s.draws += u32::from(d.packet.is_draw());
-        self.s.dispatches += u32::from(d.packet.is_dispatch());
-        let st = self.shadow.apply(&d.packet, Some(self.mem));
-        self.s.reg_writes += st.direct + st.indirect;
-        self.s.table_faults += u32::from(st.table_fault);
-        Flow::Continue
+impl SegmentSummary {
+    pub fn of(out: &SegmentOutput) -> Self {
+        let s = &out.segment;
+        Self {
+            seq: s.seq,
+            event_seq: s.event_seq,
+            queue: s.queue,
+            start: s.start,
+            end: s.end,
+            addr: s.spans.first().map_or(0, |sp| sp.addr),
+            packets: s.packets,
+            dwords: s.dwords,
+            ops: out.ops.len() as u32,
+            draws: out.draws() as u32,
+            dispatches: out.dispatches() as u32,
+            label: s.label,
+            reg_hashes: out.verify.reg_hashes_after,
+            read_before_write: out.verify.read_before_write.clone(),
+        }
     }
 }
 
-impl Stage for WalkStatsStage {
-    type Input = Vec<WalkJob>;
-    type Output = WalkOut;
+/// Scan output of one batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanOut {
+    pub segments: Vec<SegmentSummary>,
+    /// Full stage outputs (only with [`ScanStageConfig::full_outputs`]: `--stage` dumps).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<SegmentOutput>,
+}
+
+/// Switches of the scan stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanStageConfig {
+    /// Register-file hashes after every segment (verify output).
+    pub hash_segments: bool,
+    /// Register-file hashes at every draw / dispatch (forced on when verifying).
+    pub hash_every_op: bool,
+    /// Self-containment check (consumed registers read before written per segment).
+    pub self_containment: bool,
+    /// Keep full `SegmentOutput`s in the stage output.
+    pub full_outputs: bool,
+}
+
+impl Default for ScanStageConfig {
+    fn default() -> Self {
+        Self {
+            hash_segments: true,
+            hash_every_op: false,
+            self_containment: true,
+            full_outputs: false,
+        }
+    }
+}
+
+/// The SCAN stage: one [`Scanner`] fed in publish order, optionally compared with a KytyPS5
+/// oracle dump as it goes ([`Verifier`]).
+pub struct ScanStage {
+    cfg: ScanConfig,
+    stage_cfg: ScanStageConfig,
+    scanner: Scanner,
+    verify: Option<Verifier>,
+    /// Events seen (kept only while verifying: the readable diff of a first mismatch needs a
+    /// second pass).
+    history: Vec<IntakeEvent>,
+}
+
+impl ScanStage {
+    pub fn new(stage_cfg: ScanStageConfig, oracle: Option<OracleDump>) -> Self {
+        let cfg = ScanConfig {
+            hash_segments: stage_cfg.hash_segments || oracle.is_some(),
+            hash_every_op: stage_cfg.hash_every_op || oracle.is_some(),
+            self_containment: stage_cfg.self_containment,
+            ..ScanConfig::default()
+        };
+        Self {
+            scanner: Scanner::new(cfg.clone()),
+            cfg,
+            stage_cfg,
+            verify: oracle.map(Verifier::new),
+            history: Vec::new(),
+        }
+    }
+
+    pub fn scanner(&self) -> &Scanner {
+        &self.scanner
+    }
+
+    pub fn verifying(&self) -> bool {
+        self.verify.is_some()
+    }
+
+    /// The verify report so far; first runs the second pass for the readable register diff of
+    /// a first op mismatch, if one is pending.
+    pub fn verify_report(&mut self, cx: &StageCx<'_>) -> Result<Option<VerifyReport>, Error> {
+        let Some(v) = self.verify.as_mut() else {
+            return Ok(None);
+        };
+        if let Some((q, n)) = v.diff_request() {
+            let (before, at) =
+                rerun_for_diff(&self.cfg, &self.history, |ev| Mem::new(cx, ev.seq), q, n).map_err(
+                    |e| Error::Stage {
+                        stage: "scan",
+                        msg: e.to_string(),
+                    },
+                )?;
+            match at {
+                Some(at) => v.fill_op_diff(before.as_ref(), &at),
+                // Not reached again (cannot happen with deterministic memory): give up on it.
+                None => v.fill_op_diff(None, &psvi_scan::regfile::RegFile::new()),
+            }
+        }
+        Ok(Some(v.report()))
+    }
+}
+
+/// Guest memory as of one event, as the walker reads it.
+struct Mem<'a> {
+    at: At<'a, dyn psvi_host::MemoryTimeline + 'a>,
+}
+
+impl<'a> Mem<'a> {
+    fn new(cx: &StageCx<'a>, seq: u64) -> Self {
+        Self {
+            at: At::new(cx.memory, seq),
+        }
+    }
+}
+
+impl psvi_pm4::CommandMemory for Mem<'_> {
+    #[inline]
+    fn read_dwords(&self, addr: u64, out: &mut [u32]) -> Result<(), psvi_pm4::MemFault> {
+        psvi_pm4::CommandMemory::read_dwords(&PmMemory(&self.at), addr, out)
+    }
+}
+
+impl Stage for ScanStage {
+    type Input = Vec<IntakeEvent>;
+    type Output = ScanOut;
 
     fn name(&self) -> &'static str {
-        "walk"
+        "scan"
     }
 
     fn items(&self, input: &Self::Input) -> u64 {
         input.len() as u64
     }
 
-    fn run(&mut self, cx: &StageCx<'_>, input: Vec<WalkJob>) -> Result<WalkOut, Error> {
-        let mut out = WalkOut {
-            segments: Vec::with_capacity(input.len()),
-        };
-        for job in input {
-            let at = At::new(cx.memory, job.seq);
-            let pm = PmMemory(&at);
-            let shadow = self.shadows.entry(job.queue).or_default();
-            self.walker.opts = DecodeOptions {
-                compute_queue: job.queue != 0,
+    fn run(&mut self, cx: &StageCx<'_>, input: Vec<IntakeEvent>) -> Result<ScanOut, Error> {
+        let mut out = ScanOut::default();
+        let full = self.stage_cfg.full_outputs;
+        for ev in &input {
+            let mem = Mem::new(cx, ev.seq);
+            let verify = &mut self.verify;
+            let mut sink = |o: &SegmentOutput| {
+                out.segments.push(SegmentSummary::of(o));
+                if full {
+                    out.outputs.push(o.clone());
+                }
+                if let Some(v) = verify.as_mut() {
+                    v.segment(o);
+                }
             };
-            let mut v = Count {
-                shadow,
-                mem: &pm,
-                s: SegmentStats {
-                    seq: job.seq,
-                    frame: job.frame,
-                    queue: job.queue,
-                    ..Default::default()
-                },
-            };
-            let sum = self.walker.walk(&pm, job.addr, job.dwords, &mut v);
-            let mut s = v.s;
-            s.packets = sum.packets;
-            s.dwords = sum.dwords;
-            s.end = match sum.end {
-                WalkEnd::Done => "done".into(),
-                WalkEnd::Suspended { .. } => "rewind".into(),
-                WalkEnd::Fault { at, addr } => format!("fault at {at:#x} reading {addr:#x}"),
-                WalkEnd::Error { at, error } => format!("decode error at {at:#x}: {error:?}"),
-                WalkEnd::Stopped { at } => format!("stopped at {at:#x}"),
-                WalkEnd::CondExecOverrun { at } => format!("cond-exec overrun at {at:#x}"),
-                WalkEnd::Limit { at } => format!("limit at {at:#x}"),
-            };
-            s.reg_hash = self.shadows.get(&job.queue).map_or(0, RegisterShadow::hash);
-            out.segments.push(s);
+            self.scanner
+                .on_event(ev, &mem, &mut sink)
+                .map_err(|e| Error::Stage {
+                    stage: "scan",
+                    msg: e.to_string(),
+                })?;
+            if let Some(v) = self.verify.as_mut() {
+                v.after_event(&self.scanner);
+            }
+        }
+        if self.verify.is_some() {
+            self.history.extend(input);
         }
         Ok(out)
     }

@@ -22,9 +22,7 @@ pub mod abi;
 mod trace_impl;
 
 /// Intake events are defined once, in the contract crate `psvi-ir` (ARCHITECTURE §4.4).
-pub use psvi_ir::intake::{
-    EventKind, INTAKE_EVENT_BYTES, IntakeEvent, IntakeKind, event_flags,
-};
+pub use psvi_ir::intake::{EventKind, INTAKE_EVENT_BYTES, IntakeEvent, IntakeKind, event_flags};
 #[cfg(feature = "trace")]
 pub use trace_impl::{TraceIntake, intake_event};
 

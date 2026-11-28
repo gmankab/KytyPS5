@@ -6,10 +6,11 @@
 //! fetch results as JSON bytes. All state lives in the context ([`Backend`]); there are no
 //! statics, so dropping the context and unloading the library leaves nothing behind.
 //!
-//! Work is a [`Pipeline`] of [`Stage`]s with serialisable inputs and outputs. M1 has two: an
-//! intake stage (events -> walk jobs) and a trivial scan-level stage that walks each released
-//! range with psvi-pm4, counts packets / draws / dispatches and hashes the register shadow per
-//! segment. Real stages (scan, resolve, ...) replace or follow it.
+//! Work is a pipeline of [`Stage`]s with serialisable inputs and outputs: intake (validates and
+//! counts events) -> SCAN ([`stages::ScanStage`]: `psvi_scan::Scanner` over the host's guest
+//! memory as of each event). Results carry the scan counters, per-segment register hashes, the
+//! self-containment report and, with `verify_oracle` in the config, the comparison with a
+//! KytyPS5 oracle dump (ARCHITECTURE §12). Resolve and later stages follow the scan.
 //!
 //! `unsafe` appears only in [`ffi`], at the C boundary.
 
@@ -20,11 +21,11 @@ mod pipeline;
 pub mod stage;
 pub mod stages;
 
-pub use pipeline::{Backend, Config, Counters, Results, StageTime};
+pub use pipeline::{Backend, Config, Results, SelfContainment, StageTime, VerifyResult};
 pub use stage::{DynStage, Stage, StageCx};
 
 /// Identifies this build in results (edit to tell builds apart in A/B runs).
-pub const BACKEND_NAME: &str = "psvi-backend/m1-walkstats";
+pub const BACKEND_NAME: &str = "psvi-backend/m2-scan";
 
 /// Errors of the backend.
 #[derive(Debug, thiserror::Error)]

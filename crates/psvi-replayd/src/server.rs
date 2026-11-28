@@ -37,6 +37,25 @@ pub enum Request {
         /// Write the pages the backend missed (one address per line) here.
         #[serde(default)]
         misses_out: Option<PathBuf>,
+        /// Compare the scan with this KytyPS5 oracle dump directory as it runs.
+        #[serde(default)]
+        verify_oracle: Option<PathBuf>,
+        /// Extra backend configuration (merged into the backend's JSON config).
+        #[serde(default)]
+        config: Option<Value>,
+    },
+    /// `run` with `verify_oracle` (one pass over the whole trace unless `frames` is given).
+    Verify {
+        trace: PathBuf,
+        oracle: PathBuf,
+        #[serde(default)]
+        frames: Option<(usize, usize)>,
+        #[serde(default = "one")]
+        repeat: u32,
+        #[serde(default)]
+        backend: Option<PathBuf>,
+        #[serde(default)]
+        config: Option<Value>,
     },
     /// A/B of two backend builds on one trace, in ABBA order.
     Ab {
@@ -242,6 +261,23 @@ impl Server {
                 "instruction_counter": self.counter.is_some(),
             })),
             Request::Shutdown => Ok(json!({"shutdown": true})),
+            Request::Verify {
+                trace,
+                oracle,
+                frames,
+                repeat,
+                backend,
+                config,
+            } => self.handle(Request::Run {
+                trace,
+                frames,
+                repeat,
+                backend,
+                segments: false,
+                misses_out: None,
+                verify_oracle: Some(oracle),
+                config,
+            }),
             Request::Run {
                 trace,
                 frames,
@@ -249,6 +285,8 @@ impl Server {
                 backend,
                 segments,
                 misses_out,
+                verify_oracle,
+                config: extra,
             } => {
                 let t_req = Instant::now();
                 let bpath = self.backend_path(backend.as_ref())?;
@@ -262,8 +300,16 @@ impl Server {
                         (f, bytes, n)
                     })
                     .collect();
-                let config =
-                    serde_json::to_vec(&json!({ "segments": segments })).unwrap_or_default();
+                let mut cfg = json!({ "segments": segments });
+                if let Some(o) = &verify_oracle {
+                    cfg["verify_oracle"] = json!(key(o));
+                }
+                if let Some(Value::Object(m)) = extra {
+                    for (k, v) in m {
+                        cfg[k] = v;
+                    }
+                }
+                let config = serde_json::to_vec(&cfg).unwrap_or_default();
                 let mut runs = Vec::new();
                 for _ in 0..repeat.max(1) {
                     runs.push(Self::run_once(lib, tr, &enc, &config, &mut self.counter)?);
@@ -316,6 +362,9 @@ impl Server {
                     "digest": last.results["digest"],
                     "deterministic_across_repeats": deterministic,
                     "segments": if segments { last.results["segments"].clone() } else { Value::Null },
+                    "scan_ns_per_op": last.results["scan_ns_per_op"],
+                    "self_containment": last.results["self_containment"],
+                    "verify": last.results.get("verify").cloned().unwrap_or(Value::Null),
                     "misses": last.misses.len(),
                     "misses_written": misses_written,
                     "request_ms": t_req.elapsed().as_secs_f64() * 1e3,
