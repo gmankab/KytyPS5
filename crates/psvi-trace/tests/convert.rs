@@ -247,3 +247,39 @@ fn real_captures_walked_equivalence() {
         let _ = std::fs::remove_dir_all(&out);
     }
 }
+
+/// An existing all-nonzero trace (`PSVI_TRACE_ALL=<trace dir>`) of the first `PSVI_CAPTURE`:
+/// a deterministic sample of pages at a few events equals the capture's memory.
+#[test]
+fn real_all_nonzero_trace_sampled_equivalence() {
+    let (Some(tdir), Some(cdir)) = (
+        std::env::var_os("PSVI_TRACE_ALL").map(PathBuf::from),
+        std::env::var_os("PSVI_CAPTURE").and_then(|v| std::env::split_paths(&v).next()),
+    ) else {
+        eprintln!("skipped: set PSVI_TRACE_ALL=<all-nonzero trace> and PSVI_CAPTURE=<its capture>");
+        return;
+    };
+    let cap = Capture::open(&cdir).unwrap();
+    let t = Trace::open(&tdir).unwrap();
+    let n = t.num_pages();
+    let mut buf = vec![0u8; PAGE_BYTES as usize];
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let events: Vec<u64> = (0..6).map(|k| k * (t.num_events() - 1) / 5).collect();
+    let mut checked = 0;
+    for &seq in &events {
+        let e = t.event(seq).unwrap();
+        let (cm, tm) = (cap.memory_at(e.source), t.memory_at(seq));
+        for _ in 0..3000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let p = t.page_entry(x % n).unwrap().addr;
+            if cm.read(p, &mut buf).is_ok() {
+                assert_eq!(tm.page(p).unwrap(), &buf[..], "page {p:#x} event {seq}");
+                checked += 1;
+            }
+        }
+    }
+    eprintln!("checked {checked} pages");
+    assert!(checked > 10_000);
+}

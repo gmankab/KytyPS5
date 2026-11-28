@@ -24,7 +24,7 @@ pub use pipeline::{Backend, Config, Counters, Results, StageTime};
 pub use stage::{DynStage, Stage, StageCx};
 
 /// Identifies this build in results (edit to tell builds apart in A/B runs).
-pub const BACKEND_NAME: &str = "psvi-backend/m1-walkstats-edit1";
+pub const BACKEND_NAME: &str = "psvi-backend/m1-walkstats";
 
 /// Errors of the backend.
 #[derive(Debug, thiserror::Error)]
