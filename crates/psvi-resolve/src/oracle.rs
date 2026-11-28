@@ -223,3 +223,53 @@ impl Core {
         Some(Self { buffers, images, samplers, flat: w[4 + 9 * (nb + ni + ns)..].to_vec() })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(op: u64, slot: u32, sections: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&op.to_le_bytes());
+        body.extend_from_slice(&slot.to_le_bytes());
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(&0x1234u64.to_le_bytes());
+        body.extend_from_slice(&0x10_0000_0000u64.to_le_bytes());
+        for (tag, p) in sections {
+            body.extend_from_slice(&tag.to_le_bytes());
+            body.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            body.extend_from_slice(p);
+        }
+        let mut out = 0x504E_534Fu32.to_le_bytes().to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn snapshots_and_core_roundtrip() {
+        let mut core = Vec::new();
+        for v in [1u32, 0, 0, 2] {
+            core.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [4u32, 1, 2, 3, 4, 0, 0, 0, 0, 7, 8] {
+            core.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut b = rec(5, 0, &[(1, core.clone()), (2, vec![9, 0, 0, 0])]);
+        b.extend(rec(6, 3, &[]));
+        let m = parse_snapshots(&b).unwrap();
+        assert_eq!(m.len(), 2);
+        let r = &m[&(5, 0)];
+        assert_eq!(r.user_data, vec![9]);
+        let c = Core::decode(&r.core).unwrap();
+        assert_eq!(c.buffers.len(), 1);
+        assert_eq!(c.buffers[0][..5], [4, 1, 2, 3, 4]);
+        assert_eq!(c.flat, vec![7, 8]);
+        // Truncations never panic and are errors.
+        for n in 0..b.len() {
+            let _ = parse_snapshots(&b[..n]);
+        }
+        assert!(parse_snapshots(&b[..b.len() - 1]).is_err());
+        assert!(Core::decode(&core[..core.len() - 4]).is_none());
+    }
+}

@@ -108,3 +108,21 @@ impl Census {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_and_ranges() {
+        let pool = PoolBounds { base: 0x10000, total: 0x4000, count: 4, chunk_size: 0x1000 };
+        let pages: BTreeSet<u64> = [0x10000, 0x11000, 0x13000, 0x20000, 0x21000].into_iter().collect();
+        let written: BTreeSet<u64> = [0x11000, 0x21000].into_iter().collect();
+        let c = Census::build(&pages, Some(pool), &written);
+        assert_eq!(c.buckets[0][0].pages, 1); // pool changed: 0x11000
+        assert_eq!(c.buckets[0][1].pages, 2); // pool unchanged: 0x10000, 0x13000
+        assert_eq!(c.buckets[0][1].ranges, 2);
+        assert_eq!(c.buckets[1][0].pages, 1);
+        assert_eq!(c.buckets[1][1].pages, 1);
+    }
+}

@@ -60,10 +60,13 @@ impl ImageHeapSource for ImageHeap<'_, '_> {
     }
 }
 
+/// Next free bit, and the first bit per (shader, source, count) root.
+type RowState = (u32, HashMap<(u64, u32, u64), u32>);
+
 /// Heap-row report bits, allocated in first-acquisition order (no GPU reports).
 #[derive(Default)]
 pub struct HeapRows {
-    inner: Mutex<(u32, HashMap<(u64, u32, u64), u32>)>,
+    inner: Mutex<RowState>,
 }
 
 pub const HEAP_ROW_BITS: u64 = 1 << 24;

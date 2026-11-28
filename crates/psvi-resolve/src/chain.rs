@@ -80,7 +80,7 @@ pub struct CpEvent {
 fn cp_write(p: &Packet<'_>) -> Option<CpWrite> {
     let mem = |sel: u32| sel == 0 || sel == 3;
     match *p {
-        Packet::WriteData { dst_sel, address, data, .. } if matches!(dst_sel, 2 | 5) => {
+        Packet::WriteData { dst_sel: 2 | 5, address, data, .. } => {
             Some(CpWrite::Data { address, bytes: data.iter().flat_map(|d| d.to_le_bytes()).collect() })
         }
         Packet::ReleaseMem { data_sel, address, data, .. } if address != 0 && matches!(data_sel, 1 | 2) => {
@@ -96,7 +96,7 @@ fn cp_write(p: &Packet<'_>) -> Option<CpWrite> {
                 None
             }
         }
-        Packet::CopyData { src_sel, dst_sel, src, dst, control } if matches!(dst_sel, 2 | 4) => {
+        Packet::CopyData { src_sel, dst_sel: 2 | 4, src, dst, control } => {
             let bytes = if (control >> 16) & 1 != 0 { 8 } else { 4 };
             match src_sel {
                 2 | 4 | 5 => Some(CpWrite::Copy { dst, src, bytes }),

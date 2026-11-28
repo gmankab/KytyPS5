@@ -70,6 +70,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 const ST_POPULATED: u8 = 1;
 
+/// Per page: (offset, bytes) writes in order.
+type Overlay = std::collections::HashMap<u64, Vec<(u16, Vec<u8>)>>;
+
 /// One coalesced reservation.
 #[derive(Debug)]
 struct Region {
@@ -146,7 +149,7 @@ pub struct GuestMap<'c> {
     aliases: Aliases,
     /// Writes made through [`GuestMap::write`] (the command processor's memory writes), per page:
     /// (offset, bytes) in order; re-applied when a page is refilled.
-    overlay: Mutex<std::collections::HashMap<u64, Vec<(u16, Vec<u8>)>>>,
+    overlay: Mutex<Overlay>,
     pub stats: Stats,
 }
 
