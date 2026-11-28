@@ -416,6 +416,47 @@ impl PipelineLayoutDesc {
     }
 }
 
+/// Where the descriptors of one set-0 binding come from when a draw is recorded (the renderer's
+/// `CommitBindings` write loop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DescriptorSource {
+    /// The walk's buffer V#s, resolved to buffer ranges, in the module's buffer order.
+    Buffers,
+    /// The walk's images whose `DescriptorBindingForImage` is this kind, in module image order.
+    Images,
+    /// The walk's sampler S#s, in module sampler order.
+    Samplers,
+    /// The global address page table buffer (one per device).
+    AddressPageTable,
+    /// The global fault buffer.
+    FaultBuffer,
+    /// This draw's uploaded flattened-SRT words.
+    FlattenedSrt,
+    /// This draw's shader-data dwords (when not in push constants).
+    ShaderData,
+    /// Emulated shared memory buffer.
+    SharedMemory,
+    /// The GDS buffer.
+    Gds,
+}
+
+/// The source of a binding kind.
+#[must_use]
+pub fn descriptor_source(kind: u32) -> Option<DescriptorSource> {
+    Some(match kind {
+        KIND_BUFFERS => DescriptorSource::Buffers,
+        KIND_FIRST_IMAGE..KIND_SAMPLERS => DescriptorSource::Images,
+        KIND_SAMPLERS => DescriptorSource::Samplers,
+        KIND_GDS => DescriptorSource::Gds,
+        KIND_BDA_PAGETABLE => DescriptorSource::AddressPageTable,
+        KIND_FAULT_BUFFER => DescriptorSource::FaultBuffer,
+        KIND_FLATTENED_SRT => DescriptorSource::FlattenedSrt,
+        KIND_SHADER_DATA => DescriptorSource::ShaderData,
+        KIND_SHARED_MEMORY => DescriptorSource::SharedMemory,
+        _ => return None,
+    })
+}
+
 fn check_limits(bindings: &[LayoutBinding], l: &LayoutLimits) -> Result<u64, LayoutError> {
     let mut total = 0u64;
     let mut storage = 0u64;
