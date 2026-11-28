@@ -935,6 +935,13 @@ impl Context {
         self.shared.push_descriptor.as_ref()
     }
 
+    /// The mesh-shader extension functions (`None` when `VK_EXT_mesh_shader` is not enabled), for
+    /// recorders that issue raw mesh draws on command buffers they record themselves.
+    #[must_use]
+    pub fn mesh_shader(&self) -> Option<&ash::ext::mesh_shader::Device> {
+        self.shared.mesh_fn.as_ref()
+    }
+
     /// The selected physical device.
     #[must_use]
     pub fn physical_device(&self) -> vk::PhysicalDevice {

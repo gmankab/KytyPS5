@@ -33,6 +33,8 @@ pub mod pipelines;
 pub mod record;
 pub mod resolve_boundary;
 pub mod resources;
+#[allow(unsafe_code)]
+pub mod sets;
 pub mod stage;
 pub mod vkmap;
 pub mod vkx;

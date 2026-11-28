@@ -153,7 +153,6 @@ pub struct RecordStage<'c> {
     pub config: RecordConfig,
     pools: Vec<CommandPool>,
     submit_pool: CommandPool,
-    mesh: Option<ash::ext::mesh_shader::Device>,
     breadcrumbs: Option<Breadcrumbs>,
     crumb_names: u32,
     limits: IndirectLimits,
@@ -174,7 +173,6 @@ impl<'c> RecordStage<'c> {
             config: RecordConfig { threads, ..config },
             pools,
             submit_pool,
-            mesh: None,
             breadcrumbs,
             crumb_names: 0,
             limits: IndirectLimits::from_caps(caps),
@@ -208,6 +206,7 @@ impl<'c> RecordStage<'c> {
             }
         }
         let pipelines = PipelineTable::new(&f.input.pipelines);
+        let sets = crate::sets::SetPools::new(self.ctx.raw_device());
         let refs = FrameRefs {
             plan_input: f.plan_input,
             plan: f.plan,
@@ -224,7 +223,8 @@ impl<'c> RecordStage<'c> {
             breadcrumbs: self.breadcrumbs.as_ref(),
             device: self.ctx.raw_device(),
             push: self.ctx.push_descriptor(),
-            mesh: self.mesh.as_ref(),
+            mesh: self.ctx.mesh_shader(),
+            sets: &sets,
         };
         let jobs = make_jobs(f.plan, self.config.split_draws.max(1));
         let mut report = FrameReport { nodes: f.plan.nodes.len() as u32, jobs: jobs.len() as u32, ..Default::default() };
@@ -246,6 +246,8 @@ impl<'c> RecordStage<'c> {
             r
         });
         report.pipeline_wait_ns = pipelines.wait_ns();
+        drop(refs);
+        sets.retire(self.ctx);
         report.wall_ns = t0.elapsed().as_nanos() as u64;
         // Pin every pipeline the recorded buffers reference until the GPU passed the last value
         // submitted so far (also when the frame failed half-way: earlier batches may be in

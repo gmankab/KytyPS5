@@ -238,6 +238,7 @@ impl psvi_record::pipelines::AsBound for Built {
             push_stages: vk::ShaderStageFlags::from_raw(d.push_stages),
             set0_push: d.push_descriptor,
             uses_heap: d.uses_image_heap,
+            set0_layout: self.p.layout.set0(),
         }
     }
 }

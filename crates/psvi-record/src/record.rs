@@ -25,7 +25,7 @@ use crate::vkmap::{self, LayoutCaps};
 use crate::vkx::Cmd;
 
 /// Largest number of set-0 descriptors pushed per op (scratch array size).
-pub const MAX_DESCS: usize = 64;
+pub const MAX_DESCS: usize = 256;
 
 /// Per-op counters of one command buffer (merged per frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,6 +99,8 @@ pub struct FrameRefs<'a> {
     pub device: &'a ash::Device,
     pub push: Option<&'a ash::khr::push_descriptor::Device>,
     pub mesh: Option<&'a ash::ext::mesh_shader::Device>,
+    /// Pools for set-0 descriptor sets of non-push pipelines.
+    pub sets: &'a crate::sets::SetPools<'a>,
 }
 
 /// The bind state of one command buffer, for deduplication.
@@ -282,7 +284,7 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     fn slot(&mut self, slot: u32) -> Option<BoundPipeline> {
         match self.f.pipelines.get(slot, self.f.source) {
             Slot::Ready(p) => {
-                if !p.set0_push || !self.cmd.has_push_descriptors() {
+                if p.set0_push && !self.cmd.has_push_descriptors() {
                     self.stats.reject(Reject::Unsupported);
                     return None;
                 }
@@ -404,7 +406,16 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             };
             writes[k] = w;
         }
-        self.cmd.push_descriptors(p.bind_point, p.layout, 0, &writes[..descs.len()]);
+        if p.set0_push {
+            self.cmd.push_descriptors(p.bind_point, p.layout, 0, &writes[..descs.len()]);
+        } else {
+            let Some(set) = self.f.sets.allocate(p.set0_layout) else {
+                self.stats.reject(Reject::Unsupported);
+                return false;
+            };
+            self.f.sets.update(set, &mut writes[..descs.len()]);
+            self.cmd.bind_set(p.bind_point, p.layout, 0, set);
+        }
         self.stats.descriptor_pushes += 1;
         self.b.descs = span;
         self.b.descs_layout = p.layout;

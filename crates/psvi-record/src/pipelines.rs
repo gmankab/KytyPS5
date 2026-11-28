@@ -23,10 +23,12 @@ pub struct BoundPipeline {
     pub layout: vk::PipelineLayout,
     pub bind_point: vk::PipelineBindPoint,
     pub push_stages: vk::ShaderStageFlags,
-    /// Set 0 is a push-descriptor set (otherwise the op goes to the safe lane: not supported).
+    /// Set 0 is a push-descriptor set (otherwise a set is allocated per descriptor change).
     pub set0_push: bool,
     /// Set 1 (image heap) is part of the layout.
     pub uses_heap: bool,
+    /// The set-0 layout (allocated sets when `set0_push` is false).
+    pub set0_layout: vk::DescriptorSetLayout,
 }
 
 /// The decision for one slot in this frame.
@@ -108,6 +110,7 @@ pub fn bound_from_built(b: &BuiltPipeline) -> BoundPipeline {
         push_stages: vk::ShaderStageFlags::from_raw(d.push_stages),
         set0_push: d.push_descriptor,
         uses_heap: d.uses_image_heap,
+        set0_layout: b.pipeline.layout.set0(),
     }
 }
 

@@ -230,6 +230,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         /// Program hash (PS, else VS; CS), as the reference's GPU timing keys regions.
         program: u64,
         resolve_ns: u64,
+        /// Mesh draw push data (dwords 0..5), the index address resolved at device time.
+        mesh: Option<MeshPush>,
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
@@ -267,11 +269,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             };
             stage_ids[sb.slot as usize] = mid;
             let m = modules.get(programs.store(), mid)?.clone();
-            if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() {
-                return Err(Error::Stage(format!(
-                    "op {} slot {}: mesh-shader draw (primitive shader): launch size from the mesh info (primitives per group, input primitive size/step) and the 5 mesh draw push dwords are not wired",
-                    po.ordinal, sb.slot
-                )));
+            if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() && po.mesh.is_none() {
+                return Err(Error::Stage(format!("op {} slot {}: mesh-shader module but no mesh launch info in the resolved stage", po.ordinal, sb.slot)));
+            }
+            if m.info.mesh_task != 0 {
+                return Err(Error::Stage(format!("op {} slot {}: module needs the task shader (refused: no task shaders)", po.ordinal, sb.slot)));
             }
             if sb.slot == 3 {
                 rect = m.rect.clone();
@@ -309,6 +311,26 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             descs.extend(sd.descs);
             buffers.extend(sd.buffers);
         }
+        // Fixed push dwords of graphics programs (renderDraw.cpp:1630-1655): mesh draw data at
+        // 0..5 (filled below / at device time), user clip planes from dword 5, object id at 31.
+        let mut object_id = false;
+        if let (Op::Draw(_), Some(regs)) = (&po.op, po.regs.as_ref()) {
+            object_id = r.stages.iter().any(|s| s.push_window.1 == PUSH_OBJECT_ID);
+            if object_id {
+                push[PUSH_OBJECT_ID as usize] = regs.uc(VGT_OBJECT_ID);
+                any_push = true;
+            }
+            if po.user_clip_planes != 0 {
+                let n = (32 - po.user_clip_planes.leading_zeros()) as usize * 4;
+                for (i, w) in push[PUSH_CLIP_PLANES..PUSH_CLIP_PLANES + n].iter_mut().enumerate() {
+                    *w = regs.cx(PA_CL_UCP_0_X + i as u32);
+                }
+                any_push = true;
+            }
+        }
+        if po.mesh.is_some() {
+            any_push = true;
+        }
         if !any_push {
             push.clear();
         }
@@ -323,6 +345,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
         }
         let (req, is_draw, draw_args, dispatch, st);
+        let mut mesh_push: Option<MeshPush> = None;
         let mut vertex = Vec::new();
         let mut index = None;
         let mut indirect: Option<u64> = None;
@@ -338,10 +361,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 }
                 let vs = r.stages.iter().find(|s| s.slot == 0).map_or(&[][..], |s| &s.vertex_resources[..]);
                 let mut vertex_caps = Vec::new();
-                for (off, b) in bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)? {
-                    vertex.push(off);
-                    vertex_caps.push(b.bytes);
-                    buffers.push(b);
+                if po.mesh.is_none() {
+                    for (off, b) in bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)? {
+                        vertex.push(off);
+                        vertex_caps.push(b.bytes);
+                        buffers.push(b);
+                    }
                 }
                 let regs = po.regs.as_ref().ok_or_else(|| Error::Stage(format!("op {}: no register snapshot", po.ordinal)))?;
                 let dt = depth_target(&all_targets, ci);
@@ -354,6 +379,44 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     rep.line(format!("  op {} state: {n}", po.ordinal));
                 }
                 let instances = d.instances.max(1);
+                if let Some(ml) = po.mesh {
+                    let regs = po.regs.as_ref().expect("checked above");
+                    let (count, index_addr, elem) = match d.kind {
+                        DrawKind::IndexAuto { vertex_count } => (vertex_count, None, 0u32),
+                        DrawKind::Index { index_address, index_count, .. } => (index_count, Some(index_address), index_elem(d.index_type)),
+                        DrawKind::IndexOffset { index_offset, index_count, .. } => {
+                            let e = index_elem(d.index_type);
+                            (index_count, Some(d.index_base.wrapping_add(u64::from(index_offset) * u64::from(e))), e)
+                        }
+                        k => return Err(Error::Stage(format!("op {}: mesh draw kind {k:?} not wired yet (indirect mesh records)", po.ordinal))),
+                    };
+                    if ml.fast_launch && index_addr.is_some() {
+                        return Err(Error::Stage(format!("op {}: fast-launch mesh draw with indices (reference: not implemented)", po.ordinal)));
+                    }
+                    if count > crate::safety::MAX_VERTICES {
+                        return Err(Error::Input(format!("op {}: {count} mesh input vertices over the cap", po.ordinal)));
+                    }
+                    let groups = ml.groups(count);
+                    mesh_push = Some(MeshPush { count, vertex_offset: regs.uc(GE_INDX_OFFSET), elem, index: None });
+                    if let Some(a) = index_addr {
+                        // Mesh shaders read the guest indices in whole dwords by device address.
+                        let begin = a & !3;
+                        let end = (a + u64::from(count) * u64::from(elem) + 3) & !3;
+                        let mut raw = vec![0u8; (end - begin) as usize];
+                        if !mem.read(begin, &mut raw) {
+                            return Err(Error::Input(format!("op {}: mesh index buffer {a:#x}+{:#x} unreadable", po.ordinal, raw.len())));
+                        }
+                        let (off, _, _) = arena.put_guest(begin, &raw);
+                        mesh_push.as_mut().expect("set").index = Some(off + (a & 3));
+                    }
+                    draw_args = Some(DrawArgs::Mesh { x: groups, y: instances, z: 1 });
+                    dispatch = None;
+                    req = pipes::graphics_request(key, &rect);
+                    st = Some(dec);
+                    let _ = object_id;
+                    preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push });
+                    continue;
+                }
                 draw_args = Some(match d.kind {
                     DrawKind::IndexAuto { vertex_count } => {
                         DrawArgs::Direct { vertex_count, instance_count: instances, first_vertex: 0, first_instance: 0 }
@@ -420,7 +483,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
             ));
         }
-        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns });
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push });
     }
     // GPU safety: CPU-side caps of every guest-derived count.
     for p in &preps {
@@ -471,7 +534,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         sync_validation: false,
     })
     .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
-    rep.line(format!("device: {} ({}), validation {}", ctx.caps().device_name, ctx.caps().driver_name, cfg.validation));
+    rep.line(format!("device: {} ({}), validation {}, mesh shaders {}", ctx.caps().device_name, ctx.caps().driver_name, cfg.validation, ctx.mesh_shader().is_some()));
     if cfg.real_gpu && ctx.caps().is_cpu {
         return Err(Error::Stage("real GPU requested but a CPU device was selected (PSVI_ALLOW_REAL_GPU=1?)".into()));
     }
@@ -490,8 +553,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             if !slots.contains(&p.req) {
                 let t = Instant::now();
                 let b = pipes.get(p.req.clone())?;
-                rep.line(format!("  pipeline for op {} ({}): built in {:.1} ms", p.ordinal, if p.compute { "compute" } else { "graphics" }, t.elapsed().as_secs_f64() * 1e3));
-                bound.push(bound_from_built(&b));
+                let bp = bound_from_built(&b);
+                rep.line(format!("  pipeline for op {} ({}): built in {:.1} ms (set-0 push {}, heap {})", p.ordinal, if p.compute { "compute" } else { "graphics" }, t.elapsed().as_secs_f64() * 1e3, bp.set0_push, bp.uses_heap));
+                bound.push(bp);
                 built.push(b);
                 slots.push(p.req.clone());
             }
@@ -508,8 +572,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
         // Upload arena.
         let arena_size = (arena.bytes.len() as u64).max(256);
-        let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload })
+        let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, class: MemoryClass::Upload })
             .map_err(|e| Error::Stage(format!("arena: {e}")))?;
+        let arena_address = ab.device_address().ok_or_else(|| Error::Stage("arena has no device address".into()))?;
         if !arena.bytes.is_empty() {
             ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
         }
@@ -674,7 +739,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             ri.descs.extend_from_slice(&p.descs);
             let descs = Span { start: dstart, len: p.descs.len() as u32 };
             let pstart = ri.push.len() as u32;
-            ri.push.extend_from_slice(&p.push);
+            let mut pw = p.push.clone();
+            if let Some(m) = &p.mesh {
+                let a = m.index.map_or(0, |o| arena_address + o);
+                pw[..5].copy_from_slice(&[m.count, m.vertex_offset, m.elem, a as u32, (a >> 32) as u32]);
+            }
+            ri.push.extend_from_slice(&pw);
             let push = Span { start: pstart, len: p.push.len() as u32 };
             let sh = if p.compute { shader::COMPUTE } else { shader::PRE_RASTER | shader::FRAGMENT };
             let mut acc: Vec<Access> = Vec::new();
@@ -891,6 +961,35 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         rep.line("kernel log clean");
     }
     Ok(rep)
+}
+
+/// Push dword of the object id (`PushData::ObjectIdDword`).
+const PUSH_OBJECT_ID: u32 = 31;
+/// First push dword of the user clip planes (`PushData::UserClipPlaneDword`).
+const PUSH_CLIP_PLANES: usize = 5;
+/// User-config VGT_OBJECT_ID.
+const VGT_OBJECT_ID: u32 = 0x248;
+/// User-config GE_INDX_OFFSET.
+const GE_INDX_OFFSET: u32 = 0x24A;
+/// Context PA_CL_UCP_0_X.
+const PA_CL_UCP_0_X: u32 = 0x16F;
+
+/// Push data of a mesh draw: (index or vertex count, vertex offset, guest index size, index
+/// address = arena device address + `index`).
+#[derive(Clone, Copy, Debug)]
+struct MeshPush {
+    count: u32,
+    vertex_offset: u32,
+    elem: u32,
+    index: Option<u64>,
+}
+
+fn index_elem(index_type: u32) -> u32 {
+    match index_type & 3 {
+        1 => 4,
+        2 => 1,
+        _ => 2,
+    }
 }
 
 /// The depth/stencil attachment of chain pass `ci`.

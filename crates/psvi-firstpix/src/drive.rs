@@ -52,6 +52,67 @@ pub struct PassOp {
     pub stage_errors: Vec<(u8, String)>,
     /// CPU time of `resolve_op` for this op (walks included), ns.
     pub resolve_ns: u64,
+    /// Mesh launch info of a primitive-shader (mesh) vertex stage.
+    pub mesh: Option<MeshLaunch>,
+    /// PA_CL_CLIP_CNTL user clip plane mask of the last vertex stage (0: none).
+    pub user_clip_planes: u32,
+}
+
+/// The mesh launch fields of the translator's `ShaderMeshInputInfo` (what the reference's
+/// renderDraw.cpp:1391-1433 and the mesh push dwords use).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshLaunch {
+    pub input_primitive: u32,
+    pub primitives_per_group: u32,
+    pub fast_launch: bool,
+    /// The draw takes its parameters from a block a compute pass wrote (indirect mesh path).
+    pub indirect_buffer: bool,
+}
+
+impl MeshLaunch {
+    pub fn input_primitive_size(&self) -> u32 {
+        match self.input_primitive {
+            1 => 1, // point list
+            2 => 2, // line list
+            _ => 3,
+        }
+    }
+    pub fn input_primitive_step(&self) -> u32 {
+        match self.input_primitive {
+            5 | 6 => 1, // tri fan, tri strip
+            _ => self.input_primitive_size(),
+        }
+    }
+    pub fn input_primitive_count(&self, vertices: u32) -> u32 {
+        let s = self.input_primitive_size();
+        if vertices < s { 0 } else { (vertices - s) / self.input_primitive_step() + 1 }
+    }
+    /// Mesh workgroups for `vertices` input vertices (indices).
+    pub fn groups(&self, vertices: u32) -> u32 {
+        let p = self.input_primitive_count(vertices);
+        if p == 0 || self.primitives_per_group == 0 { 0 } else { (p - 1) / self.primitives_per_group + 1 }
+    }
+}
+
+/// Mesh launch info and user clip planes from a vertex stage's static key (the layout of
+/// psvi-resolve's `derive::vertex_key`: 11 fixed words, 6 clip words when word 10 is set, then
+/// the 15 mesh words when the first is non-zero). Adapter until the resolve contract carries
+/// these fields (`DrawState`).
+pub fn mesh_from_static_key(k: &[u32]) -> (Option<MeshLaunch>, u32) {
+    let clip_planes = k.get(8).copied().unwrap_or(0);
+    let indirect = k.get(9).copied().unwrap_or(0);
+    let mut i = 11;
+    if k.get(10).copied().unwrap_or(0) != 0 {
+        i += 6;
+    }
+    if k.get(i).copied().unwrap_or(0) == 0 || k.len() < i + 15 {
+        return (None, clip_planes);
+    }
+    let m = &k[i..i + 15];
+    (
+        Some(MeshLaunch { input_primitive: m[5], primitives_per_group: m[7], fast_launch: m[12] != 0, indirect_buffer: indirect & (1 << 17) != 0 }),
+        clip_planes,
+    )
 }
 
 /// What the drive produced.
@@ -247,6 +308,10 @@ pub fn drive<'c>(
             continue;
         };
         let mut stage_errors = Vec::new();
+        let (mut mesh, mut user_clip_planes) = (None, 0);
+        if let Some(st) = out.stages.iter().find(|s| s.desc.slot == 0 && matches!(op.op, Op::Draw(_))) {
+            (mesh, user_clip_planes) = mesh_from_static_key(&st.desc.static_state);
+        }
         for st in &out.stages {
             match &st.walk {
                 None => stage_errors.push((st.desc.slot, "no program (neither stored nor a call program)".to_string())),
@@ -263,6 +328,8 @@ pub fn drive<'c>(
             derive_error: out.derive_error.map(|e| format!("{e:?}")),
             stage_errors,
             resolve_ns,
+            mesh,
+            user_clip_planes,
         });
     }
     out_ops.sort_by_key(|o| o.ordinal);

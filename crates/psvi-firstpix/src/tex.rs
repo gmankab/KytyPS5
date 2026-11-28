@@ -245,7 +245,20 @@ impl Textures {
         // 3. CPU-written: detile guest memory.
         let ti = match found {
             Some(t) => t,
-            None => self.guest_texture(&k, arena, mem)?,
+            None => match self.guest_texture(&k, b.view.base_level, arena, mem) {
+                Ok(t) => t,
+                Err(e) => {
+                    let near: Vec<String> = gold
+                        .lookup(k.address, &ImageQuery::default())
+                        .iter()
+                        .map(|m| {
+                            let b = &gold.gpu_images()[m.index].backing;
+                            format!("gpu-state {}x{}x{} levels {} vk{} mismatches {:?}", b.width, b.height, b.depth, b.levels, b.format, m.mismatches)
+                        })
+                        .collect();
+                    return Err(Error::Input(format!("{e} (T# {}x{}x{} levels {} {}; gpu-state candidates: {near:?})", k.width, k.height, k.depth, k.levels, k.format.name())));
+                }
+            },
         };
         let i = self.images.len();
         self.images.push(ti);
@@ -312,7 +325,7 @@ impl Textures {
         i
     }
 
-    fn guest_texture(&mut self, k: &psvi_desc::texture::ImageKey, arena: &mut Arena, mem: &dyn GuestRead) -> Result<TexImage, Error> {
+    fn guest_texture(&mut self, k: &psvi_desc::texture::ImageKey, base_level: u32, arena: &mut Arena, mem: &dyn GuestRead) -> Result<TexImage, Error> {
         let host = texture_host_format(k.format);
         if host.conversion == Conversion::Unsupported || matches!(host.conversion, Conversion::ShaderDecode { .. }) {
             return Err(Error::Input(format!("texture {:#x}: format {} not uploadable ({:?})", k.address, k.format.name(), host.conversion)));
@@ -327,7 +340,37 @@ impl Textures {
         }
         let mut guest = vec![0u8; layout.total_size as usize];
         if !mem.read(k.address, &mut guest) {
-            return Err(Error::Input(format!("texture {:#x}+{:#x}: guest memory unreadable", k.address, layout.total_size)));
+            // Page by page: streamed textures often have only the levels the view samples
+            // resident (the T#'s base level skips the others). Unreadable pages read zero; that is
+            // accepted only when no sampled level touches one.
+            let mut holes: Vec<(u64, u64)> = Vec::new();
+            let mut o = 0u64;
+            while o < layout.total_size {
+                let next = ((k.address + o) & !0xfff) + 0x1000 - k.address;
+                let end = next.min(layout.total_size);
+                if !mem.read(k.address + o, &mut guest[o as usize..end as usize]) {
+                    guest[o as usize..end as usize].fill(0);
+                    holes.push((o, end));
+                }
+                o = end;
+            }
+            let bad: Vec<u32> = layout
+                .mips
+                .iter()
+                .enumerate()
+                .filter(|(l, m)| *l as u32 >= base_level && holes.iter().any(|&(a, b)| a < m.offset + m.size && m.offset < b))
+                .map(|(l, _)| l as u32)
+                .collect();
+            if !bad.is_empty() {
+                return Err(Error::Input(format!(
+                    "texture {:#x}+{:#x}: sampled levels {bad:?} (view base level {base_level}) not in the capture ({} of {} pages missing)",
+                    k.address,
+                    layout.total_size,
+                    holes.len(),
+                    layout.total_size.div_ceil(4096)
+                )));
+            }
+            self.notes.push(format!("texture {:#x}: {} pages of levels below the view's base level {base_level} not in the capture (zero)", k.address, holes.len()));
         }
         let lin = layout.linear();
         let mut linear = vec![0u8; lin.size as usize];
