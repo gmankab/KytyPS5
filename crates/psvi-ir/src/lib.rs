@@ -12,23 +12,35 @@
 //!   a [`state::StateSnapshot`] is a set of group handles, so consecutive draws share groups.
 //! - [`ops`]: draw / dispatch records and sync ops in stream order, including the
 //!   `Unsupported` op that carries a raw packet range for the safe lane (ARCHITECTURE §9).
-//! - [`output`]: what the scan stage emits per segment, with its verification data.
+//! - [`output`]: what the scan stage emits per segment, with its verification data and the
+//!   snapshot retirement watermark.
+//! - [`id`]: op identity ([`OpId`]) and the one definition of the frame boundary.
+//! - [`reason`]: the one safe-lane reason vocabulary ([`SafeReason`]).
+//! - [`resolved`]: the resolve stage's output (every scan op, non-draw ops included).
+//! - [`plan`]: the plan stage's input and output (types moved from `psvi-plan`).
 
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod id;
 pub mod intake;
 pub mod ops;
 pub mod output;
+pub mod plan;
+pub mod reason;
+pub mod resolved;
 pub mod segment;
 pub mod state;
+
+pub use id::{FrameIndex, OpId, Span32};
+pub use reason::{ReasonCounts, ReasonStage, SafeReason};
 
 pub use intake::{EventKind, INTAKE_EVENT_BYTES, IntakeEvent, IntakeKind, event_flags};
 pub use ops::{
     DataSource, DispatchKind, DispatchRecord, DrawKind, DrawRecord, Op, UnsupportedReason,
     UserDataRef,
 };
-pub use output::{OpHash, RegHashes, SegmentOutput, SegmentVerify};
+pub use output::{OpHash, RegHashes, RetireWatermark, SegmentOutput, SegmentVerify};
 pub use segment::{EopLabel, Segment, SegmentEnd, SegmentStart, Span};
 pub use state::{
     Consumed, Group, GroupId, GroupVersion, RegRange, RegRef, RegSpace, SnapshotId, StateSnapshot,

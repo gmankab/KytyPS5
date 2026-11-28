@@ -1,9 +1,10 @@
 //! What the scan stage emits per segment.
 
 use crate::IrError;
+use crate::id::{FrameIndex, OpId};
 use crate::ops::Op;
 use crate::segment::Segment;
-use crate::state::{GroupVersion, RegRef, StateSnapshot};
+use crate::state::{GROUP_COUNT, Group, GroupId, GroupVersion, RegRef, SnapshotId, StateSnapshot};
 use serde::{Deserialize, Serialize};
 
 /// Hashes of a queue's raw register files, in the oracle dump's definition (KytyPS5
@@ -38,6 +39,29 @@ pub struct SegmentVerify {
     pub read_before_write: Vec<RegRef>,
 }
 
+/// Snapshot / group-version retirement (REVIEW-1 S14, B6): once a consumer has processed this
+/// segment's ops, no op of any later segment references a snapshot with id below
+/// `snapshots_before`, nor a version of group `g` with id below `groups_before[g.index()]`.
+/// Consumers keeping an id -> content map may free those entries. The scan computes it as the
+/// minimum over all queues of the queue's current snapshot / current version of each group
+/// (state is inherited, so an idle queue keeps its state alive). Default (all zero) retires
+/// nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetireWatermark {
+    pub snapshots_before: SnapshotId,
+    pub groups_before: [GroupId; GROUP_COUNT],
+}
+
+impl RetireWatermark {
+    pub fn snapshot_dead(&self, id: SnapshotId) -> bool {
+        id < self.snapshots_before
+    }
+
+    pub fn group_dead(&self, group: Group, id: GroupId) -> bool {
+        id < self.groups_before[group.index()]
+    }
+}
+
 /// The scan output of one segment. Buffers are reused by the producer between segments.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentOutput {
@@ -53,6 +77,13 @@ pub struct SegmentOutput {
     /// WRITE_DATA payloads.
     pub payload: Vec<u32>,
     pub verify: SegmentVerify,
+    /// Frame index of the segment's first op (see [`crate::id`]: a frame ends with the flip
+    /// packet).
+    #[serde(default)]
+    pub frame: FrameIndex,
+    /// What downstream may free after this segment (snapshots, group versions).
+    #[serde(default)]
+    pub retire: RetireWatermark,
 }
 
 impl SegmentOutput {
@@ -73,6 +104,45 @@ impl SegmentOutput {
         self.verify.op_hashes.clear();
         self.verify.read_before_write.clear();
         self.verify.reg_hashes_after = RegHashes::default();
+    }
+
+    /// Frame of op `index`: the segment's frame plus the flip ops before it in this segment
+    /// (the flip op itself still belongs to the frame it ends).
+    pub fn frame_of(&self, index: usize) -> FrameIndex {
+        let flips = self
+            .ops
+            .iter()
+            .take(index.min(self.ops.len()))
+            .filter(|o| matches!(o, Op::Flip { .. }))
+            .count() as u32;
+        self.frame.saturating_add(flips)
+    }
+
+    /// Frame index after the segment (= the next segment's `frame` on any queue).
+    pub fn frame_after(&self) -> FrameIndex {
+        self.frame_of(self.ops.len())
+    }
+
+    /// The stable identity of op `index` (see [`crate::id`]).
+    pub fn op_id(&self, index: usize) -> OpId {
+        OpId::new(
+            self.segment.seq,
+            index as u32,
+            self.segment.queue,
+            self.frame_of(index),
+        )
+    }
+
+    /// Ids of every op, in order (one pass, no quadratic frame counting).
+    pub fn op_ids(&self) -> impl Iterator<Item = OpId> + '_ {
+        let mut frame = self.frame;
+        self.ops.iter().enumerate().map(move |(i, o)| {
+            let id = OpId::new(self.segment.seq, i as u32, self.segment.queue, frame);
+            if matches!(o, Op::Flip { .. }) {
+                frame = frame.saturating_add(1);
+            }
+            id
+        })
     }
 
     pub fn draws(&self) -> usize {

@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub const INPUT_MAGIC: [u8; 8] = *b"PSVIPLI\0";
 pub const PLAN_MAGIC: [u8; 8] = *b"PSVIPLO\0";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 fn encode<T: Serialize>(magic: [u8; 8], v: &T) -> Result<Vec<u8>, PlanError> {
     let mut out = Vec::with_capacity(1 << 16);

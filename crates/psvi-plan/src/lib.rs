@@ -48,6 +48,9 @@ pub enum PlanError {
     AccessIndex { op: u32 },
     #[error("op {op}: target index outside the target table")]
     TargetIndex { op: u32 },
+    /// The input violates the contract (`psvi_ir::plan::input::PlanInput::validate`).
+    #[error("input: {0}")]
+    Input(#[from] psvi_ir::IrError),
     #[error("bad stream header")]
     BadHeader,
     #[error("unsupported stream version {0}")]

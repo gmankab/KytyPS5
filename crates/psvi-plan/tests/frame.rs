@@ -91,7 +91,7 @@ fn safe_lane_counts_by_reason() {
             op.safe = Some(if i % 2 == 0 {
                 SafeReason::UnknownAccess
             } else {
-                SafeReason::Upstream(3)
+                SafeReason::IbCall
             });
             marked += 1;
         }
@@ -106,7 +106,7 @@ fn safe_lane_counts_by_reason() {
     assert_eq!(plan.stats.safe_lane, marked);
     let by = &plan.stats.safe_by_reason;
     assert_eq!(
-        by[SafeReason::UnknownAccess.index()] + by[SafeReason::Upstream(3).index()],
+        by[SafeReason::UnknownAccess.index()] + by[SafeReason::IbCall.index()],
         marked
     );
     for n in plan.nodes.iter().filter(|n| n.safe.is_some()) {

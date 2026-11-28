@@ -666,6 +666,7 @@ pub fn synth_frame(p: &FrameProfile, seed: u64, frame: u64, defines: bool) -> Pl
         ops: Vec::new(),
         accesses: Vec::new(),
         targets,
+        ..Default::default()
     };
     for (i, it) in items.into_iter().enumerate() {
         for s in &before[i] {
@@ -804,6 +805,7 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
         ops: Vec::new(),
         accesses: Vec::new(),
         targets: targets.clone(),
+        ..Default::default()
     };
     let rand_buf = |rng: &mut Rng, kind: AccessKind, usage: Usage| {
         let off = rng.below(4) * 256;
@@ -868,7 +870,7 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
             safe = Some(if rng.chance(0.5) {
                 SafeReason::UnknownAccess
             } else {
-                SafeReason::Upstream(rng.below(17) as u16)
+                psvi_ir::SafeReason::from(psvi_ir::UnsupportedReason::ALL[rng.below(17) as usize])
             });
         }
         let r = rng.below(100);
