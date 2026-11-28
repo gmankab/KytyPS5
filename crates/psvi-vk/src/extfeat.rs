@@ -208,7 +208,7 @@ pub(crate) fn enable_blocks(
                 *v = vk::TRUE;
             }
         }
-        if let (Some(e), true) = (p.ext, b.iter().any(|&x| x == vk::TRUE)) {
+        if let (Some(e), true) = (p.ext, b.contains(&vk::TRUE)) {
             exts.push(e.as_ptr());
             idx.push(blocks.len());
             blocks.push(RawFeatures {

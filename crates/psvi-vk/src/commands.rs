@@ -75,7 +75,11 @@ pub struct CommandList {
     retired: bool,
     commands: u32,
     seq: u64,
+    pins: Vec<Pin>,
 }
+
+/// An object kept alive until the GPU finished the command list it was pinned to.
+pub type Pin = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
 impl CommandList {
     /// The raw handle.
@@ -98,6 +102,10 @@ impl CommandList {
     pub(crate) fn retire(mut self, value: u64) {
         for c in std::mem::take(&mut self.children) {
             c.retire(value);
+        }
+        let pins = std::mem::take(&mut self.pins);
+        if !pins.is_empty() && value > 0 {
+            self.pool.timeline.defer_until(value, pins);
         }
         self.give_back(value);
     }
@@ -306,6 +314,7 @@ impl CommandPool {
             raw: cb,
             level: Level::Primary,
             children: Vec::new(),
+            pins: Vec::new(),
             finished: false,
             commands: 0,
             in_rendering: false,
@@ -347,6 +356,7 @@ impl CommandPool {
             raw: cb,
             level: Level::Secondary,
             children: Vec::new(),
+            pins: Vec::new(),
             finished: false,
             commands: 0,
             in_rendering: true,
@@ -398,6 +408,7 @@ pub struct Recorder<'a> {
     pub(crate) raw: vk::CommandBuffer,
     pub(crate) level: Level,
     children: Vec<CommandList>,
+    pins: Vec<Pin>,
     finished: bool,
     pub(crate) commands: u32,
     pub(crate) in_rendering: bool,
@@ -467,6 +478,14 @@ impl Recorder<'_> {
         &self.pool.shared
     }
 
+    /// Keeps `obj` alive until the GPU has finished this command list (dropped at once if the
+    /// list is never submitted). Wrapper objects need no pin (their destruction is deferred
+    /// automatically); pin objects with their own `Drop` that the recorded commands depend on.
+    /// Per command buffer bookkeeping: pin once per object and list, not per command.
+    pub fn pin(&mut self, obj: Pin) {
+        self.pins.push(obj);
+    }
+
     /// Whether the recorder is inside a dynamic-rendering instance (always for secondaries).
     #[must_use]
     pub fn in_rendering(&self) -> bool {
@@ -498,6 +517,7 @@ impl Recorder<'_> {
             retired: false,
             commands: self.commands,
             seq: self.seq,
+            pins: std::mem::take(&mut self.pins),
         })
     }
 
@@ -562,20 +582,30 @@ impl Recorder<'_> {
     }
 
     /// Executes secondary lists (moved into this list; returned to their pools with it).
-    pub fn execute(&mut self, lists: Vec<CommandList>) -> Result<(), VkError> {
+    pub fn execute(&mut self, mut lists: Vec<CommandList>) -> Result<(), VkError> {
+        self.execute_from(&mut lists)
+    }
+
+    /// Executes secondary lists drained from `lists` (the caller's vector keeps its capacity
+    /// for reuse); handles are passed in stack chunks, no allocation per call.
+    pub fn execute_from(&mut self, lists: &mut Vec<CommandList>) -> Result<(), VkError> {
         if self.level != Level::Primary || lists.iter().any(|l| l.level != Level::Secondary) {
             return Err(VkError::Misuse(
                 "execute needs a primary recorder and secondary lists",
             ));
         }
-        let raws: Vec<vk::CommandBuffer> = lists.iter().map(|l| l.raw).collect();
-        if !raws.is_empty() {
+        const CHUNK: usize = 32;
+        for part in lists.chunks(CHUNK) {
+            let mut raws = [vk::CommandBuffer::null(); CHUNK];
+            for (r, l) in raws.iter_mut().zip(part) {
+                *r = l.raw;
+            }
             // SAFETY: finished secondaries recorded with RENDER_PASS_CONTINUE and matching
-            // inheritance; they stay alive (moved into self.children) until retired.
-            unsafe { self.d().cmd_execute_commands(self.raw, &raws) };
+            // inheritance; they stay alive (moved into self.children below) until retired.
+            unsafe { self.d().cmd_execute_commands(self.raw, &raws[..part.len()]) };
         }
         self.commands += 1;
-        self.children.extend(lists);
+        self.children.append(lists);
         Ok(())
     }
 

@@ -374,7 +374,6 @@ pub fn full_mip_count(e: vk::Extent3D) -> u32 {
 }
 
 /// Extent of mip `level` (each axis halved, at least 1).
-#[must_use]
 pub fn mip_extent(e: vk::Extent3D, level: u32) -> vk::Extent3D {
     let f = |x: u32| x.checked_shr(level).unwrap_or(0).max(1);
     vk::Extent3D {
@@ -553,7 +552,6 @@ impl Image {
     pub fn format(&self) -> vk::Format {
         self.format
     }
-    #[must_use]
     pub fn extent(&self) -> vk::Extent3D {
         self.extent
     }
@@ -584,12 +582,10 @@ impl Image {
         self.bytes
     }
     /// Extent of a mip level.
-    #[must_use]
     pub fn mip_extent(&self, level: u32) -> vk::Extent3D {
         mip_extent(self.extent, level)
     }
     /// All levels and layers, all aspects.
-    #[must_use]
     pub fn full_range(&self) -> vk::ImageSubresourceRange {
         vk::ImageSubresourceRange {
             aspect_mask: self.aspects,
@@ -600,7 +596,6 @@ impl Image {
         }
     }
     /// One level, all layers, the given aspect.
-    #[must_use]
     pub fn layers_of(&self, mip: u32, aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {
         vk::ImageSubresourceLayers {
             aspect_mask: aspect,
@@ -772,12 +767,10 @@ impl ImageView {
     pub fn format(&self) -> vk::Format {
         self.format
     }
-    #[must_use]
     pub fn range(&self) -> vk::ImageSubresourceRange {
         self.range
     }
     /// Extent of the view's first level (attachment size).
-    #[must_use]
     pub fn extent(&self) -> vk::Extent2D {
         let e = self.image.mip_extent(self.range.base_mip_level);
         vk::Extent2D {

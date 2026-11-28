@@ -508,6 +508,124 @@ impl PipelineFlags {
     }
 }
 
+/// A driver pipeline cache with load/save under a byte budget. Data from another driver or
+/// device (header vendor/device/UUID mismatch) or above the budget is ignored on load.
+pub struct PipelineCache {
+    shared: Arc<DeviceShared>,
+    raw: vk::PipelineCache,
+}
+
+/// What [`PipelineCache::load`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheLoad {
+    Loaded(u64),
+    Missing,
+    TooLarge(u64),
+    Incompatible,
+}
+
+impl PipelineCache {
+    /// A cache, optionally seeded with data (validated against this device's header first).
+    pub fn new(
+        ctx: &impl DeviceContext,
+        name: &str,
+        initial: Option<&[u8]>,
+    ) -> Result<Self, VkError> {
+        let shared = ctx.shared();
+        let data = initial
+            .filter(|d| Self::compatible(shared, d))
+            .unwrap_or(&[]);
+        let ci = vk::PipelineCacheCreateInfo::default().initial_data(data);
+        // SAFETY: valid device; the initial data passed the header check (the driver validates
+        // the rest and ignores what it does not accept).
+        let raw = unsafe { shared.device.create_pipeline_cache(&ci, None) }
+            .ctx("vkCreatePipelineCache")?;
+        shared.name(raw, name);
+        Ok(Self {
+            shared: Arc::clone(shared),
+            raw,
+        })
+    }
+
+    fn compatible(s: &DeviceShared, d: &[u8]) -> bool {
+        if d.len() < 32 {
+            return false;
+        }
+        let w = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        w(0) >= 32
+            && w(4) == 1
+            && w(8) == s.caps.vendor_id
+            && w(12) == s.caps.device_id
+            && d[16..32] == s.caps.pipeline_cache_uuid
+    }
+
+    /// Loads `path` (at most `max_bytes`); an unusable file gives an empty cache.
+    pub fn load(
+        ctx: &impl DeviceContext,
+        name: &str,
+        path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<(Self, CacheLoad), VkError> {
+        let len = std::fs::metadata(path).map(|m| m.len()).ok();
+        let (data, what) = match len {
+            None => (None, CacheLoad::Missing),
+            Some(n) if n > max_bytes => (None, CacheLoad::TooLarge(n)),
+            Some(n) => match std::fs::read(path) {
+                Ok(d) if Self::compatible(ctx.shared(), &d) => (Some(d), CacheLoad::Loaded(n)),
+                Ok(_) => (None, CacheLoad::Incompatible),
+                Err(_) => (None, CacheLoad::Missing),
+            },
+        };
+        Ok((Self::new(ctx, name, data.as_deref())?, what))
+    }
+
+    /// The cache's current data.
+    pub fn data(&self) -> Result<Vec<u8>, VkError> {
+        // SAFETY: cache of this device; the call synchronises internally per the spec only for
+        // pipeline creation, and this wrapper does not mutate the cache concurrently itself.
+        unsafe { self.shared.device.get_pipeline_cache_data(self.raw) }
+            .ctx("vkGetPipelineCacheData")
+    }
+
+    /// Writes the data to `path` atomically (temporary file + rename) unless it exceeds
+    /// `max_bytes`. Returns the bytes written (0 when skipped for the budget).
+    pub fn save(&self, path: &std::path::Path, max_bytes: u64) -> Result<u64, VkError> {
+        let d = self.data()?;
+        if d.len() as u64 > max_bytes {
+            return Ok(0);
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &d)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| VkError::Unsupported(format!("pipeline cache save: {e}")))?;
+        Ok(d.len() as u64)
+    }
+
+    /// Merges other caches into this one.
+    pub fn merge(&self, others: &[&PipelineCache]) -> Result<(), VkError> {
+        let raws: Vec<vk::PipelineCache> = others.iter().map(|c| c.raw).collect();
+        // SAFETY: caches of this device; the sources are not this cache (the borrow checker
+        // allows it, so it is checked here).
+        if raws.contains(&self.raw) {
+            return Err(VkError::Misuse("a cache cannot merge into itself"));
+        }
+        // SAFETY: as above.
+        unsafe { self.shared.device.merge_pipeline_caches(self.raw, &raws) }
+            .ctx("vkMergePipelineCaches")
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> vk::PipelineCache {
+        self.raw
+    }
+}
+
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        self.shared.retire(Garbage::PipelineCache(self.raw));
+    }
+}
+
 /// A full graphics pipeline description for dynamic rendering.
 #[derive(Clone)]
 pub struct GraphicsPipelineDesc<'a> {
@@ -531,6 +649,7 @@ pub struct GraphicsPipelineDesc<'a> {
     pub dynamic_states: &'a [vk::DynamicState],
     pub viewport_count: u32,
     pub flags: PipelineFlags,
+    pub cache: Option<&'a PipelineCache>,
 }
 
 impl<'a> GraphicsPipelineDesc<'a> {
@@ -560,6 +679,7 @@ impl<'a> GraphicsPipelineDesc<'a> {
             dynamic_states: &[],
             viewport_count: 1,
             flags: PipelineFlags::default(),
+            cache: None,
         }
     }
 }
@@ -720,9 +840,11 @@ impl GraphicsPipeline {
         // SAFETY: all referenced state structs are locals alive for the call; modules and the
         // layout are alive.
         let raw = unsafe {
-            shared
-                .device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+            shared.device.create_graphics_pipelines(
+                d.cache.map_or(vk::PipelineCache::null(), |c| c.raw),
+                &[ci],
+                None,
+            )
         }
         .map_err(|(_, e)| crate::error::vk_err("vkCreateGraphicsPipelines", e))?
         .pop()
@@ -733,6 +855,53 @@ impl GraphicsPipeline {
             raw,
             layout,
             flags: d.flags,
+        })
+    }
+
+    /// A pipeline from a raw create-info (tessellation, depth clip, provoking vertex, required
+    /// subgroup sizes, graphics pipeline libraries and fast/optimised linking, ...). The
+    /// pipeline is owned by the wrapper and retired on drop like every other pipeline.
+    ///
+    /// # Safety
+    /// `info` must be valid for this device (every handle it references alive, every chained
+    /// struct valid); its `layout` must be `layout.raw()`.
+    pub unsafe fn from_raw_info(
+        ctx: &impl DeviceContext,
+        layout: Arc<Layout>,
+        name: &str,
+        info: &vk::GraphicsPipelineCreateInfo<'_>,
+        cache: Option<&PipelineCache>,
+    ) -> Result<Self, VkError> {
+        let shared = ctx.shared();
+        if info.layout != layout.raw {
+            return Err(VkError::Misuse(
+                "create-info layout differs from the given layout",
+            ));
+        }
+        // SAFETY: caller contract.
+        let raw = unsafe {
+            shared.device.create_graphics_pipelines(
+                cache.map_or(vk::PipelineCache::null(), |c| c.raw),
+                std::slice::from_ref(info),
+                None,
+            )
+        }
+        .map_err(|(_, e)| crate::error::vk_err("vkCreateGraphicsPipelines", e))?
+        .pop()
+        .ok_or(VkError::Misuse("no pipeline returned"))?;
+        shared.name(raw, name);
+        Ok(Self {
+            shared: Arc::clone(shared),
+            raw,
+            layout,
+            flags: PipelineFlags {
+                capture_statistics: info
+                    .flags
+                    .contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR),
+                capture_internal_representations: info
+                    .flags
+                    .contains(vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR),
+            },
         })
     }
 
@@ -791,6 +960,18 @@ impl ComputePipeline {
         stage: &ShaderStage<'_>,
         flags: PipelineFlags,
     ) -> Result<Self, VkError> {
+        Self::with_stage_in(ctx, layout, name, stage, flags, None)
+    }
+
+    /// As [`ComputePipeline::with_stage`], through a pipeline cache.
+    pub fn with_stage_in(
+        ctx: &impl DeviceContext,
+        layout: Arc<Layout>,
+        name: &str,
+        stage: &ShaderStage<'_>,
+        flags: PipelineFlags,
+        cache: Option<&PipelineCache>,
+    ) -> Result<Self, VkError> {
         let shared = ctx.shared();
         if stage.stage != vk::ShaderStageFlags::COMPUTE {
             return Err(VkError::Misuse("compute pipeline needs a compute stage"));
@@ -809,9 +990,11 @@ impl ComputePipeline {
             .layout(layout.raw);
         // SAFETY: module and layout are alive; create info borrows locals.
         let raw = unsafe {
-            shared
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[ci], None)
+            shared.device.create_compute_pipelines(
+                cache.map_or(vk::PipelineCache::null(), |c| c.raw),
+                &[ci],
+                None,
+            )
         }
         .map_err(|(_, e)| crate::error::vk_err("vkCreateComputePipelines", e))?
         .pop()

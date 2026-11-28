@@ -157,6 +157,7 @@ impl Drop for Timeline {
 pub struct Batch {
     pub(crate) lists: Vec<CommandList>,
     pub(crate) frame: Option<crate::wsi::FrameSync>,
+    pub(crate) pins: Vec<crate::commands::Pin>,
 }
 
 impl Batch {
@@ -182,6 +183,11 @@ impl Batch {
     pub fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
+    /// Keeps `obj` alive until the GPU has finished this batch.
+    pub fn pin(&mut self, obj: crate::commands::Pin) {
+        self.pins.push(obj);
+    }
+
     /// Makes the batch wait for the swapchain image of `frame` and signal its presentation
     /// (pass the same frame to [`SubmitQueue::present`] afterwards).
     #[must_use]
@@ -299,6 +305,9 @@ impl SubmitQueue {
         let tag = *result.as_ref().unwrap_or(&0);
         for l in batch.lists {
             l.retire(tag);
+        }
+        if !batch.pins.is_empty() && tag > 0 {
+            self.timeline.defer_until(tag, batch.pins);
         }
         // At most one counter query per submit, and only when something waits for it.
         let deferred = self.timeline.has_deferred();

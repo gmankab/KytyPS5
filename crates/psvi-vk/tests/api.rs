@@ -1405,7 +1405,7 @@ fn compile_only_statistics() {
         }
         eprintln!("  {} internal representations", e.internal.len());
     }
-    assert!(stats[0].statistics.len() > 0);
+    assert!(!stats[0].statistics.is_empty());
     let gl = Arc::new(Layout::new(&cc, "g", 16, vk::ShaderStageFlags::VERTEX).unwrap());
     let vsm = ShaderModule::new(&cc, "v", vs).unwrap();
     let fsm = ShaderModule::new(&cc, "f", fs).unwrap();
@@ -1553,5 +1553,151 @@ fn memory_budget_reports_heaps() {
     assert!(b.device_local_budget() > 0);
     assert!(b.heaps.iter().all(|h| h.budget <= h.size.max(h.budget)));
     assert_eq!(b.from_extension, ctx.features().memory_budget);
+    assert_clean(&ctx);
+}
+
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn adopt_pin_and_pipeline_cache() {
+    let Some(ctx) = gpu_context("adopt") else {
+        return;
+    };
+    let Some(cs) = spirv(shader!("fill.comp"), "adopt") else {
+        return;
+    };
+    let mut pool = CommandPool::new(&ctx, "t").unwrap();
+    run(&ctx, &mut pool, |_| Ok(()));
+    // A raw object made elsewhere joins the lifetime model.
+    let ci = vk::SamplerCreateInfo::default();
+    // SAFETY: valid device, local create info.
+    let raw = unsafe { ctx.raw_device().create_sampler(&ci, None) }.unwrap();
+    // SAFETY: the sampler is ours and nobody else destroys it.
+    let adopted = unsafe { ctx.adopt(psvi_vk::RawObject::Sampler(raw)) };
+    assert_eq!(adopted.object(), psvi_vk::RawObject::Sampler(raw));
+    let r = pool.begin_primary().unwrap();
+    drop(adopted);
+    assert_eq!(
+        ctx.collect_garbage().unwrap(),
+        0,
+        "an older list is still open"
+    );
+    drop(r);
+    assert_eq!(ctx.collect_garbage().unwrap(), 1);
+
+    // Pins live until the GPU finished the list; unsubmitted lists release them at once.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut r = pool.begin_primary().unwrap();
+    r.pin(Arc::new(DropFlag(Arc::clone(&flag))));
+    drop(r);
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut r = pool.begin_primary().unwrap();
+    r.pin(Arc::new(DropFlag(Arc::clone(&flag))));
+    let v = ctx
+        .queue()
+        .submit(Batch::new().with(r.finish().unwrap()))
+        .unwrap();
+    ctx.queue().wait(v, WAIT).unwrap();
+    ctx.collect_garbage().unwrap();
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+
+    // execute_from drains the caller's vector and keeps its capacity.
+    let inh = psvi_vk::RenderingInheritance::color(RGBA8);
+    let mut lists: Vec<psvi_vk::CommandList> = (0..40)
+        .map(|_| pool.begin_secondary(&inh).unwrap().finish().unwrap())
+        .collect();
+    let (rt, rt_view) = target(&ctx, 8, 8);
+    run(&ctx, &mut pool, |r| {
+        r.barrier(
+            &[],
+            &[],
+            &[ImageBarrier::new(
+                &rt,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ANY,
+            )],
+        )?;
+        let colors = [RenderingAttachment::color(
+            &rt_view,
+            AttachmentLoad::clear_color([0.0; 4]),
+        )];
+        r.begin_rendering_with(
+            &RenderingDesc::new(
+                vk::Extent2D {
+                    width: 8,
+                    height: 8,
+                },
+                &colors,
+            )
+            .secondaries(),
+        )?;
+        let cap = lists.capacity();
+        r.execute_from(&mut lists)?;
+        assert!(lists.is_empty() && lists.capacity() == cap);
+        r.end_rendering();
+        Ok(())
+    });
+
+    // Pipeline cache: compile through it, save, load back; foreign or oversized data is ignored.
+    let dir = std::env::temp_dir().join(format!("psvi-vk-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pipelines.bin");
+    let cache = psvi_vk::PipelineCache::new(&ctx, "cache", None).unwrap();
+    let c = vk::ShaderStageFlags::COMPUTE;
+    let set = Arc::new(
+        DescriptorSetLayout::new(
+            &ctx,
+            "s",
+            SetLayoutKind::Push,
+            &[BindingDesc::new(0, vk::DescriptorType::STORAGE_BUFFER, c)],
+        )
+        .unwrap(),
+    );
+    let layout = Arc::new(
+        Layout::with_sets(
+            &ctx,
+            "l",
+            &[set],
+            &[vk::PushConstantRange {
+                stage_flags: c,
+                offset: 0,
+                size: 8,
+            }],
+        )
+        .unwrap(),
+    );
+    let m = ShaderModule::new(&ctx, "fill", cs).unwrap();
+    let _p = ComputePipeline::with_stage_in(
+        &ctx,
+        Arc::clone(&layout),
+        "fill",
+        &ShaderStage::new(c, &m),
+        PipelineFlags::default(),
+        Some(&cache),
+    )
+    .unwrap();
+    let n = cache.save(&path, 64 << 20).unwrap();
+    assert!(n >= 32);
+    let (_c2, what) = psvi_vk::PipelineCache::load(&ctx, "c2", &path, 64 << 20).unwrap();
+    assert_eq!(what, psvi_vk::CacheLoad::Loaded(n));
+    let (_c3, what) = psvi_vk::PipelineCache::load(&ctx, "c3", &path, 16).unwrap();
+    assert_eq!(what, psvi_vk::CacheLoad::TooLarge(n));
+    std::fs::write(&path, vec![7u8; 64]).unwrap();
+    let (_c4, what) = psvi_vk::PipelineCache::load(&ctx, "c4", &path, 64 << 20).unwrap();
+    assert_eq!(what, psvi_vk::CacheLoad::Incompatible);
+    assert_eq!(cache.save(&path, 8).unwrap(), 0, "over budget: not written");
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!(
+        "mesh shader {} task shader {} (task+mesh indirect is never exercised)",
+        ctx.features().mesh_shader,
+        ctx.features().task_shader
+    );
     assert_clean(&ctx);
 }

@@ -16,9 +16,28 @@
 //! `gpu`), so neither depends on the other.
 //!
 //! No globals: everything hangs off a [`Context`]. All `unsafe` is confined to this crate and each
-//! block states its contract. Resource lifetime across GPU use is the caller's responsibility:
-//! keep resources alive until their last use completes, or hand them to
-//! [`Timeline::defer_until`].
+//! block states its contract.
+//!
+//! # GPU-object lifetimes (the one model for every crate)
+//!
+//! psvi-vk owns the lifetime of every Vulkan object. Callers never destroy handles:
+//!
+//! - **Wrapper objects** (buffers, images, views, samplers, set layouts, descriptor pools,
+//!   pipeline layouts, modules, pipelines, pipeline caches, query pools, swapchains) retire
+//!   themselves on drop. A retired object is destroyed only after (1) every command list that
+//!   was *begun* before the drop has been submitted or abandoned — recorded-but-unsubmitted
+//!   lists are covered — and (2) the timeline passed the last value submitted at that point
+//!   ([`lifetime`] module). Recorder helpers take borrows of wrapper objects, so an object
+//!   cannot be recorded after it was dropped.
+//! - **Raw objects** created elsewhere on [`Context::raw_device`] enter the same model with
+//!   [`DeviceContext::adopt`] (owned handle, retired on drop) or
+//!   [`DeviceContext::retire_raw`].
+//! - **Pins** keep arbitrary values alive until the GPU finished a particular list or batch:
+//!   [`Recorder::pin`], [`Batch::pin`] (an `Arc` per object and list, never per command).
+//!   [`Timeline::defer_until`] remains for values tied to a known timeline value.
+//!
+//! Bookkeeping is per command buffer (one short lock at begin and at retire), never per draw.
+//! Destruction runs on submit, on [`Context::collect_garbage`] and at context teardown.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
@@ -35,7 +54,7 @@ mod extfeat;
 pub mod format;
 mod image;
 pub mod indirect;
-mod lifetime;
+pub mod lifetime;
 mod memory;
 mod pipeline;
 mod query;
@@ -48,7 +67,7 @@ pub use ash::vk;
 pub use caps::{Capabilities, FeatureStatus, Features, HeapInfo, Limits};
 pub use commands::{
     ColorAttachment, CommandList, CommandPool, ImageTransition, Level, LoadOp, MemoryDependency,
-    PoolStats, Recorder, RenderingInheritance,
+    Pin, PoolStats, Recorder, RenderingInheritance,
 };
 pub use compile::CompileContext;
 pub use context::{
@@ -64,11 +83,12 @@ pub use format::{FormatSupport, ImageFormatLimits};
 pub use image::{
     Image, ImageDesc, ImageKind, ImageView, OffscreenTarget, ViewDesc, full_mip_count, mip_extent,
 };
+pub use lifetime::{Adopted, RawObject};
 pub use memory::{Buffer, BufferDesc, MemoryClass, MirrorBuffer};
 pub use pipeline::{
-    BlendAttachment, ComputePipeline, DepthState, ExecutableStats, GraphicsDesc, GraphicsPipeline,
-    GraphicsPipelineDesc, Layout, MultisampleState, PipelineFlags, RasterState, ShaderModule,
-    ShaderStage, SpecConstants, StatValue, Statistic,
+    BlendAttachment, CacheLoad, ComputePipeline, DepthState, ExecutableStats, GraphicsDesc,
+    GraphicsPipeline, GraphicsPipelineDesc, Layout, MultisampleState, PipelineCache, PipelineFlags,
+    RasterState, ShaderModule, ShaderStage, SpecConstants, StatValue, Statistic,
 };
 pub use query::{RegionTime, TimestampPool};
 pub use queue::{Batch, SubmitQueue, Timeline};

@@ -1383,6 +1383,53 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    /// A mesh-shader draw (`VK_EXT_mesh_shader`), group counts checked against nothing but
+    /// the pipeline binding (limits are the pipeline's).
+    #[inline]
+    pub fn draw_mesh_tasks(&mut self, x: u32, y: u32, z: u32) -> Result<(), VkError> {
+        self.ready_draw()?;
+        let m = self
+            .shared()
+            .mesh_fn
+            .as_ref()
+            .ok_or_else(|| VkError::Unsupported("VK_EXT_mesh_shader".into()))?;
+        // SAFETY: recording state inside rendering with a pipeline bound; plain values.
+        unsafe { m.cmd_draw_mesh_tasks(self.raw, x, y, z) };
+        self.commands += 1;
+        Ok(())
+    }
+
+    /// An indirect mesh-shader draw; the call (12-byte records) is checked like
+    /// [`Recorder::draw_indirect`]. Note: task+mesh indirect draws have hung RADV before; the
+    /// wrapper's tests do not exercise them.
+    #[inline]
+    pub fn draw_mesh_tasks_indirect(
+        &mut self,
+        buf: &Buffer,
+        offset: u64,
+        count: u32,
+        stride: u32,
+    ) -> Result<(), VkError> {
+        self.ready_draw()?;
+        indirect::check_indirect_call(
+            buf.size(),
+            offset,
+            count,
+            stride,
+            indirect::DISPATCH_RECORD_SIZE,
+            self.max_draws(),
+        )?;
+        let m = self
+            .shared()
+            .mesh_fn
+            .as_ref()
+            .ok_or_else(|| VkError::Unsupported("VK_EXT_mesh_shader".into()))?;
+        // SAFETY: recording state inside rendering with a pipeline bound; call range checked.
+        unsafe { m.cmd_draw_mesh_tasks_indirect(self.raw, buf.raw(), offset, count, stride) };
+        self.commands += 1;
+        Ok(())
+    }
+
     /// An indirect dispatch; the 12-byte record must lie inside the buffer, 4-aligned. The
     /// record contents are the producer's responsibility (validate CPU-written records with
     /// [`crate::indirect::validate_dispatch`], clamp GPU-written ones in the producer).

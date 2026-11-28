@@ -221,6 +221,7 @@ pub struct DeviceShared {
     pub(crate) headless_fn: Option<ash::ext::headless_surface::Instance>,
     pub(crate) swapchain_fn: Option<ash::khr::swapchain::Device>,
     pub(crate) exec_fn: Option<ash::khr::pipeline_executable_properties::Device>,
+    pub(crate) mesh_fn: Option<ash::ext::mesh_shader::Device>,
     pub(crate) instance_extensions: Vec<String>,
     pub(crate) allocator: ManuallyDrop<Mutex<gpu_allocator::vulkan::Allocator>>,
     pub(crate) caps: Capabilities,
@@ -427,6 +428,27 @@ pub trait DeviceContext: sealed::Sealed {
     /// Validation messages captured so far.
     fn validation_log(&self) -> &ValidationLog {
         &self.shared().log
+    }
+    /// Hands a raw object created on this device to the lifetime model: it is destroyed once
+    /// no command list that was begun before this call can still execute (see the crate docs).
+    ///
+    /// # Safety
+    /// `obj` must be a live object of this device, owned by the caller and not used (recorded,
+    /// written into descriptors, destroyed) by anyone after this call.
+    unsafe fn retire_raw(&self, obj: crate::lifetime::RawObject) {
+        self.shared().retire(obj.into());
+    }
+    /// Takes ownership of a raw object created on this device; it is retired (deferred
+    /// destruction) when the returned value is dropped. Raw objects of other crates thereby
+    /// share the wrapper's one lifetime model instead of destroying handles themselves.
+    ///
+    /// # Safety
+    /// `obj` must be a live object of this device that nobody else destroys.
+    unsafe fn adopt(&self, obj: crate::lifetime::RawObject) -> crate::lifetime::Adopted {
+        crate::lifetime::Adopted {
+            shared: std::sync::Arc::clone(self.shared()),
+            obj,
+        }
     }
     /// What the device supports for `format` (sampled, storage, attachment, blit, ...).
     fn format_support(&self, format: vk::Format) -> crate::format::FormatSupport {
@@ -805,6 +827,9 @@ fn finish(
     let exec_fn = en
         .pipeline_executable_properties
         .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
+    let mesh_fn = en
+        .mesh_shader
+        .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
     let allocator =
         gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
             instance: instance.clone(),
@@ -847,6 +872,7 @@ fn finish(
         headless_fn,
         swapchain_fn,
         exec_fn,
+        mesh_fn,
         instance_extensions,
         allocator: ManuallyDrop::new(Mutex::new(allocator)),
         caps,

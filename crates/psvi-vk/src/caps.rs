@@ -469,6 +469,9 @@ pub struct Capabilities {
     /// Features enabled on the logical device (required plus available optional).
     pub enabled: Features,
     pub limits: Limits,
+    /// `pipelineCacheUUID`: pipeline cache data from another driver/device is not reused.
+    #[serde(default)]
+    pub pipeline_cache_uuid: [u8; 16],
     /// Memory heaps (sizes; live budgets come from [`crate::Context::memory_budget`]).
     #[serde(default)]
     pub heaps: Vec<HeapInfo>,
@@ -827,6 +830,7 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
                     .graphics_pipeline_library_independent_interpolation_decoration
                     == vk::TRUE,
             },
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
             heaps,
         };
         Probe {

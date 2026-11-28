@@ -33,17 +33,19 @@ pub struct Breadcrumbs {
     names: Mutex<Vec<String>>,
 }
 
+// vkCmdUpdateBuffer executes in the CLEAR stage (synchronization2), not COPY: the barriers
+// name ALL_TRANSFER so sync validation sees the breadcrumb writes ordered.
 const ALL_TO_COPY: MemoryDependency = MemoryDependency {
     src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
     src_access: vk::AccessFlags2::MEMORY_WRITE,
-    dst_stage: vk::PipelineStageFlags2::COPY,
+    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
     dst_access: vk::AccessFlags2::TRANSFER_WRITE,
 };
 
 const COPY_TO_COPY: MemoryDependency = MemoryDependency {
-    src_stage: vk::PipelineStageFlags2::COPY,
+    src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
     src_access: vk::AccessFlags2::TRANSFER_WRITE,
-    dst_stage: vk::PipelineStageFlags2::COPY,
+    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
     dst_access: vk::AccessFlags2::TRANSFER_WRITE,
 };
 

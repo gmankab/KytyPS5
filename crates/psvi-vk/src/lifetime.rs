@@ -34,6 +34,8 @@ pub(crate) enum Garbage {
     Semaphore(vk::Semaphore),
     Swapchain(vk::SwapchainKHR),
     Surface(vk::SurfaceKHR),
+    Memory(vk::DeviceMemory),
+    PipelineCache(vk::PipelineCache),
 }
 
 impl Garbage {
@@ -72,6 +74,8 @@ impl Garbage {
                 Garbage::ShaderModule(x) => d.destroy_shader_module(x, None),
                 Garbage::QueryPool(x) => d.destroy_query_pool(x, None),
                 Garbage::Semaphore(x) => d.destroy_semaphore(x, None),
+                Garbage::Memory(x) => d.free_memory(x, None),
+                Garbage::PipelineCache(x) => d.destroy_pipeline_cache(x, None),
                 Garbage::Swapchain(x) => {
                     if let Some(f) = &s.swapchain_fn {
                         f.destroy_swapchain(x, None);
@@ -84,6 +88,67 @@ impl Garbage {
                 }
             }
         }
+    }
+}
+
+/// A raw Vulkan object created outside the wrapper (with [`crate::Context::raw_device`]) that
+/// is handed to the wrapper's lifetime model: [`crate::DeviceContext::adopt`] /
+/// [`crate::DeviceContext::retire_raw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawObject {
+    Buffer(vk::Buffer),
+    Image(vk::Image),
+    ImageView(vk::ImageView),
+    Sampler(vk::Sampler),
+    Pipeline(vk::Pipeline),
+    PipelineLayout(vk::PipelineLayout),
+    DescriptorSetLayout(vk::DescriptorSetLayout),
+    DescriptorPool(vk::DescriptorPool),
+    ShaderModule(vk::ShaderModule),
+    QueryPool(vk::QueryPool),
+    Semaphore(vk::Semaphore),
+    DeviceMemory(vk::DeviceMemory),
+    PipelineCache(vk::PipelineCache),
+}
+
+impl From<RawObject> for Garbage {
+    fn from(o: RawObject) -> Self {
+        match o {
+            RawObject::Buffer(x) => Garbage::Buffer(x, None),
+            RawObject::Image(x) => Garbage::Image(x, None),
+            RawObject::ImageView(x) => Garbage::ImageView(x),
+            RawObject::Sampler(x) => Garbage::Sampler(x),
+            RawObject::Pipeline(x) => Garbage::Pipeline(x),
+            RawObject::PipelineLayout(x) => Garbage::PipelineLayout(x),
+            RawObject::DescriptorSetLayout(x) => Garbage::DescriptorSetLayout(x),
+            RawObject::DescriptorPool(x) => Garbage::DescriptorPool(x),
+            RawObject::ShaderModule(x) => Garbage::ShaderModule(x),
+            RawObject::QueryPool(x) => Garbage::QueryPool(x),
+            RawObject::Semaphore(x) => Garbage::Semaphore(x),
+            RawObject::DeviceMemory(x) => Garbage::Memory(x),
+            RawObject::PipelineCache(x) => Garbage::PipelineCache(x),
+        }
+    }
+}
+
+/// An adopted raw object: owned by the wrapper from now on and retired (deferred destruction)
+/// when this value is dropped. Hold it in an `Arc` to share it.
+pub struct Adopted {
+    pub(crate) shared: std::sync::Arc<DeviceShared>,
+    pub(crate) obj: RawObject,
+}
+
+impl Adopted {
+    /// The raw object (valid while this value lives).
+    #[must_use]
+    pub fn object(&self) -> RawObject {
+        self.obj
+    }
+}
+
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        self.shared.retire(self.obj.into());
     }
 }
 
