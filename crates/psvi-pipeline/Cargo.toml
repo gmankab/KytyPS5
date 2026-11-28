@@ -1,0 +1,17 @@
+[package]
+name = "psvi-pipeline"
+description = "Translator output to Vulkan objects: the fixed descriptor/binding layout, push constants, pipeline layouts, shader modules, compute and graphics pipelines, the 548-byte graphics pipeline key, driver pipeline cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

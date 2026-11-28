@@ -1,0 +1,12 @@
+[package]
+name = "psvi-compile"
+description = "Asynchronous shader/pipeline compile service (ARCHITECTURE 8): own pool, priority queue, ready-once handles, de-duplication, first-seen policies, driver cache persistence, counters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
