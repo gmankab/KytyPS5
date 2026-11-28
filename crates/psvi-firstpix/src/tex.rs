@@ -261,7 +261,10 @@ impl Textures {
         let format = if compare {
             vk::Format::D32_SFLOAT
         } else {
-            match req.resource.numeric_class {
+            // Sampled kinds 1..22 are float/uint/sint x 7 dimensions; storage kinds 29..41 float,
+            // 41..51 uint (psvi-pipeline `kind_name`).
+            let class = if k < 22 { (k - 1) / 7 } else if k >= 41 { 1 } else { 0 };
+            match class {
                 1 => vk::Format::R8G8B8A8_UINT,
                 2 => vk::Format::R8G8B8A8_SINT,
                 _ => vk::Format::R8G8B8A8_UNORM,

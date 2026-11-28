@@ -301,6 +301,16 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         if !any_push {
             push.clear();
         }
+        // An image bound as storage and sampled by the same op stays in GENERAL.
+        let storage_images: Vec<usize> = views.iter().filter(|(v, _)| textures.views[*v].storage).map(|(v, _)| textures.views[*v].image).collect();
+        for d in descs.iter_mut() {
+            if let DescKind::SampledImage { view, layout } = &mut d.kind
+                && let Some(tv) = textures.views.get((*view - TEX_VIEW0) as usize)
+                && storage_images.contains(&tv.image)
+            {
+                *layout = ImageUseLayout::General;
+            }
+        }
         let (req, is_draw, draw_args, dispatch, st);
         let mut vertex = Vec::new();
         let mut index = None;
@@ -670,7 +680,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let tv = &textures.views[v];
                 let t = &textures.images[tv.image];
                 let range = ImageRange { aspects: t.aspect, mip_base: tv.base_level as u8, mip_count: tv.level_count as u8, layer_base: tv.base_layer as u16, layer_count: tv.layer_count as u16 };
-                let (kind, usage) = if tv.storage { (AccessKind::ReadWrite, Usage::Storage) } else { (AccessKind::Read, Usage::Sampled) };
+                let general = p.views.iter().any(|(w, _)| textures.views[*w].storage && textures.views[*w].image == tv.image);
+                let (kind, usage) = if tv.storage || general { (AccessKind::ReadWrite, Usage::Storage) } else { (AccessKind::Read, Usage::Sampled) };
                 acc.push(Access { res: TEX_IMG0 + tv.image as u32, range: Range::Image(range), kind, usage, shader: smask, flags: 0 });
             }
             if p.is_draw {
