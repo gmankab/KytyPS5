@@ -1,0 +1,12 @@
+[package]
+name = "psvi-detile"
+description = "CPU reference implementation of the guest surface tiling modes: surface sizes, texel-to-byte mapping, detile and tile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

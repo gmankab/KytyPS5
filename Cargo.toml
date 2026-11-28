@@ -31,6 +31,8 @@ psvi-ir = { path = "crates/psvi-ir" }
 psvi-title = { path = "crates/psvi-title" }
 psvi-scan = { path = "crates/psvi-scan" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+psvi-desc = { path = "crates/psvi-desc" }
+psvi-detile = { path = "crates/psvi-detile" }
 
 [profile.release]
 debug = 1
