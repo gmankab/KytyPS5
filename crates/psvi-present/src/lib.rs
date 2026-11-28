@@ -4,18 +4,24 @@
 //! - [`fit`], [`params`]: where and how the frame lands in the window image.
 //! - [`oracle`]: CPU implementation of the reference presenter's scale/convert step.
 //! - [`gpu`]: the same step recorded on the GPU (blit, or the conversion draw).
+//! - [`flip`]: flip status, "safe for rendering", flip events and the pacing policy, driven by
+//!   timeline completions and pacing events (no polling).
+//! - [`swapchain`]: create/recreate/acquire/present policy behind `Surface`/`SwapchainBackend`.
 //!
 //! `unsafe` is confined to [`gpu`] (raw Vulkan calls the wrapper does not cover yet).
 
 #![deny(unsafe_code)]
 
 pub mod fit;
+pub mod flip;
 pub mod format;
 pub mod gpu;
 pub mod oracle;
 pub mod params;
+pub mod swapchain;
 
 pub use fit::{Filter, Rect, ScaleMode};
+pub use flip::{FlipSink, FlipStatus, FlipTracker, FramePacing};
 pub use params::PresentParams;
 
 /// Errors of this crate.
