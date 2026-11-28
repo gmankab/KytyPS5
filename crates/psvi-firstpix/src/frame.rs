@@ -11,9 +11,9 @@ use psvi_ir::{DispatchKind, DrawKind, Op};
 use psvi_plan::model::{Access, AccessKind, Attachment, DepthUse, ImageRange, Layout, OpKind, Range, TargetSet, Usage, access_flags, aspect, shader};
 use psvi_plan::{Config as PlanConfig, Plan, PlanInput, Planner};
 use psvi_record::device::{ScopeEnd, device_info, with_pipeline_device};
-use psvi_record::input::{Copy, CopyRegion, Dispatch, DispatchArgs, Draw, DrawArgs, RecOp, RecordInput, Span};
+use psvi_record::input::{Copy, CopyRegion, DescKind, Dispatch, ImageUseLayout, DispatchArgs, Draw, DrawArgs, RecOp, RecordInput, Span};
 use psvi_record::pipelines::{BoundPipeline, PipelineSource, Slot, bound_from_built};
-use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView};
+use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView, ViewEntry};
 use psvi_record::{FrameIn, RecordConfig, RecordStage};
 use psvi_resolve::output::OpClass;
 use psvi_resolve::programs::Programs;
@@ -26,6 +26,7 @@ use crate::gold::{self, StartSource};
 use crate::modules::Modules;
 use crate::pipes::{self, Pipes};
 use crate::report::{self, TargetResult};
+use crate::tex::{TexSource, Textures};
 use crate::{Error, safety, state};
 
 /// Run settings.
@@ -112,6 +113,8 @@ struct TargetImage {
 const TARGET_ID0: u32 = 100;
 const STAGING_ID0: u32 = 1000;
 const READBACK_ID0: u32 = 2000;
+const TEX_IMG0: u32 = 3000;
+const TEX_VIEW0: u32 = 0;
 
 /// Runs one pass.
 pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, programs: &Programs, cfg: &RunConfig) -> Result<RunReport, Error> {
@@ -177,8 +180,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         state: Option<state::Decoded>,
         buffers: Vec<bind::BoundBuffer>,
         vertex: Vec<u64>,
+        /// (view index, shader mask) of every image binding.
+        views: Vec<(usize, u8)>,
         compute: bool,
     }
+    let mut textures = Textures::default();
     let mut preps: Vec<Prep> = Vec::new();
     let has_depth = targets.iter().any(|t| t.role != Role::Color);
     for po in &driven.ops {
@@ -200,6 +206,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let mut buffers = Vec::new();
         let mut stage_ids = [0u64; 4];
         let mut rect = Vec::new();
+        let mut views = Vec::new();
         for sb in &r.stages {
             let Some(mid) = sb.module_id else {
                 return Err(Error::Stage(format!("op {} slot {}: no module in the store (needs a live translation)", po.ordinal, sb.slot)));
@@ -209,12 +216,24 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             if sb.slot == 3 {
                 rect = m.rect.clone();
             }
-            let sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
+            let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
             for n in &sd.notes {
                 rep.line(format!("  op {} {n}", po.ordinal));
             }
-            if !sd.images.is_empty() || !sd.samplers.is_empty() {
-                return Err(Error::Stage(format!("op {} slot {}: {} images / {} samplers: texture binding not wired yet", po.ordinal, sb.slot, sd.images.len(), sd.samplers.len())));
+            let smask = if compute { shader::COMPUTE } else if sb.slot == 3 { shader::FRAGMENT } else { shader::PRE_RASTER };
+            for ir in &sd.images {
+                let v = textures.image(ir, trace, cfg.pass, &mut arena, &mem).map_err(|e| Error::Stage(format!("op {} slot {}: {e}", po.ordinal, sb.slot)))?;
+                let depth = textures.images[textures.views[v].image].aspect != aspect::COLOR;
+                sd.descs[ir.desc].kind = if ir.storage {
+                    DescKind::StorageImage { view: TEX_VIEW0 + v as u32 }
+                } else {
+                    DescKind::SampledImage { view: TEX_VIEW0 + v as u32, layout: if depth { ImageUseLayout::DepthReadOnly } else { ImageUseLayout::ShaderReadOnly } }
+                };
+                views.push((v, smask));
+            }
+            for sr in &sd.samplers {
+                let i = textures.sampler(sr, 15.99);
+                sd.descs[sr.desc].kind = DescKind::Sampler { sampler: i as u32 };
             }
             if let Some((off, words)) = &sd.push {
                 let off = *off as usize;
@@ -276,7 +295,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             _ => continue,
         }
-        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, compute });
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, views, compute });
     }
     // GPU safety: CPU-side caps of every guest-derived count.
     for p in &preps {
@@ -286,6 +305,26 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         if let Some(g) = &p.dispatch {
             safety::check_dispatch(p.ordinal, g)?;
         }
+    }
+    for n in &textures.notes {
+        rep.line(format!("  texture note: {n}"));
+    }
+    for (i, t) in textures.images.iter().enumerate() {
+        rep.line(format!(
+            "  texture {i} @ {:#x}: {:?} {}x{}x{} levels {} layers {} from {}",
+            t.address,
+            t.format,
+            t.extent[0],
+            t.extent[1],
+            t.extent[2],
+            t.levels,
+            t.layers,
+            match &t.source {
+                TexSource::GoldenPass(p) => format!("golden pass {p} (GPU-written input)"),
+                TexSource::GpuState => "gpu-state at the window start (GPU-written input)".into(),
+                TexSource::Guest => "guest memory, detiled (CPU-written)".into(),
+            }
+        ));
     }
     rep.line(format!("prepared {} ops; upload arena {} KiB", preps.len(), arena.bytes.len() / 1024));
 
@@ -419,6 +458,66 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 RecOp::Copy(Copy { src: sid, dst: ti.id, region: CopyRegion::BufferToImage { buffer_offset: 0, row_length: 0, aspect: vk_aspect(t.aspect), mip: 0, layer: 0, layers: 1, offset: [0; 3], extent: [t.layout.width, t.layout.height, 1] } }),
             );
         }
+        // Textures: images, uploads from the arena, views, samplers.
+        let mut keep_tex: Vec<ImageView> = Vec::new();
+        let mut keep_smp: Vec<psvi_vk::Sampler> = Vec::new();
+        let storage_imgs: Vec<bool> = (0..textures.images.len()).map(|i| textures.views.iter().any(|v| v.image == i && v.storage)).collect();
+        let mut tex_imgs: Vec<Arc<Image>> = Vec::new();
+        for (i, t) in textures.images.iter().enumerate() {
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | if storage_imgs[i] { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
+            let mut d = ImageDesc::new_2d("texture", t.format, t.extent[0], t.extent[1], usage).mips(t.levels).layers(t.layers).flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+            if t.volume {
+                d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
+            } else if t.cube {
+                d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE);
+            }
+            let im = Arc::new(Image::new(&ctx, &d).map_err(|e| Error::Stage(format!("texture image {i} {:?}: {e}", t.format)))?);
+            let id = TEX_IMG0 + i as u32;
+            res.set_image(id, ImageEntry {
+                raw: im.raw(),
+                format: t.format,
+                extent: vk::Extent3D { width: t.extent[0], height: t.extent[1], depth: t.extent[2] },
+                mips: t.levels as u8,
+                layers: t.layers as u16,
+                samples: vk::SampleCountFlags::TYPE_1,
+                aspects: t.aspect,
+                views: Vec::new(),
+            });
+            push_op(&mut pi, &mut ri, OpKind::Define { res: id, layout: Layout::Undefined, init: false }, &[], RecOp::None);
+            for r in &t.regions {
+                let range = ImageRange { aspects: t.aspect, mip_base: r.mip as u8, mip_count: 1, layer_base: r.layer as u16, layer_count: r.layers as u16 };
+                push_op(
+                    &mut pi,
+                    &mut ri,
+                    OpKind::Copy,
+                    &[
+                        Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: access_flags::CPU_ONLY },
+                        Access { res: id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                    ],
+                    RecOp::Copy(Copy { src: ARENA, dst: id, region: CopyRegion::BufferToImage { buffer_offset: r.arena_offset, row_length: 0, aspect: t.aspect, mip: r.mip as u8, layer: r.layer as u16, layers: r.layers as u16, offset: [0; 3], extent: r.extent } }),
+                );
+            }
+            tex_imgs.push(im);
+        }
+        for (vi, v) in textures.views.iter().enumerate() {
+            let t = &textures.images[v.image];
+            let vd = ViewDesc {
+                view_type: Some(v.view_type),
+                format: Some(v.format),
+                components: v.swizzle,
+                range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)), base_mip_level: v.base_level, level_count: v.level_count, base_array_layer: v.base_layer, layer_count: v.layer_count }),
+            };
+            let view = ImageView::new(&ctx, &tex_imgs[v.image], &vd).map_err(|e| Error::Stage(format!("texture view {vi}: {e}")))?;
+            res.set_view(TEX_VIEW0 + vi as u32, ViewEntry { raw: view.raw(), image: TEX_IMG0 + v.image as u32 });
+            keep_tex.push(view);
+        }
+        for (si, ci) in textures.samplers.iter().enumerate() {
+            let d = sampler_desc(ci);
+            let (d, _fb) = d.adapt(&ctx.caps().enabled, &ctx.caps().limits);
+            let smp = psvi_vk::Sampler::new(&ctx, "sampler", &d).map_err(|e| Error::Stage(format!("sampler {si}: {e}")))?;
+            res.set_sampler(si as u32, smp.raw());
+            keep_smp.push(smp);
+        }
         let target_idx = pi.targets.len() as u32;
         pi.targets.push(tset);
 
@@ -442,6 +541,13 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             if acc.len() > 1 {
                 // A written range inside the arena: the arena is not CPU-only for this frame.
                 acc[0].flags = 0;
+            }
+            for &(v, smask) in &p.views {
+                let tv = &textures.views[v];
+                let t = &textures.images[tv.image];
+                let range = ImageRange { aspects: t.aspect, mip_base: tv.base_level as u8, mip_count: tv.level_count as u8, layer_base: tv.base_layer as u16, layer_count: tv.layer_count as u16 };
+                let (kind, usage) = if tv.storage { (AccessKind::ReadWrite, Usage::Storage) } else { (AccessKind::Read, Usage::Sampled) };
+                acc.push(Access { res: TEX_IMG0 + tv.image as u32, range: Range::Image(range), kind, usage, shader: smask, flags: 0 });
             }
             if p.is_draw {
                 let dec = p.state.as_ref().expect("draw state");
@@ -545,6 +651,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         drop(keep_bufs);
         drop(readbacks);
         drop(timgs);
+        drop(keep_tex);
+        drop(keep_smp);
+        drop(tex_imgs);
         Ok(())
     });
     res?;
@@ -566,4 +675,24 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
 fn programs_dir() -> Result<PathBuf, Error> {
     std::env::var_os("PSVI_SHADER_STORE").map(PathBuf::from).ok_or_else(|| Error::Input("PSVI_SHADER_STORE not set".into()))
+}
+
+/// psvi-vk's sampler description from the decoded create info.
+fn sampler_desc(ci: &vk::SamplerCreateInfo<'_>) -> psvi_vk::SamplerDesc {
+    psvi_vk::SamplerDesc {
+        mag_filter: ci.mag_filter,
+        min_filter: ci.min_filter,
+        mipmap_mode: ci.mipmap_mode,
+        address_u: ci.address_mode_u,
+        address_v: ci.address_mode_v,
+        address_w: ci.address_mode_w,
+        mip_lod_bias: ci.mip_lod_bias,
+        max_anisotropy: (ci.anisotropy_enable != 0).then_some(ci.max_anisotropy),
+        compare: (ci.compare_enable != 0).then_some(ci.compare_op),
+        min_lod: ci.min_lod,
+        max_lod: ci.max_lod,
+        border_color: ci.border_color,
+        unnormalized_coordinates: ci.unnormalized_coordinates != 0,
+        reduction: None,
+    }
 }

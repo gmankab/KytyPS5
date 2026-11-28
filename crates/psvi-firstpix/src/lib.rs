@@ -8,6 +8,7 @@
 //! - [`pipes`]: pipelines through psvi-compile's store compiler.
 //! - [`state`]: dynamic state from the register snapshot.
 //! - [`gold`]: golden pass, expected and start images (adapter to psvi-trace).
+//! - [`tex`]: textures (golden / GPU-state inputs, detiled guest textures) and samplers.
 //! - [`frame`]: the run: plan -> record -> submit -> readback -> compare.
 //! - [`report`], [`safety`]: comparison/PNGs; CPU caps, kernel-log watch.
 #![forbid(unsafe_code)]
@@ -21,6 +22,7 @@ pub mod pipes;
 pub mod report;
 pub mod safety;
 pub mod state;
+pub mod tex;
 
 /// The crate's error type.
 #[derive(Debug, thiserror::Error)]

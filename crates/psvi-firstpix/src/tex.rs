@@ -1,0 +1,319 @@
+//! Textures and samplers of the pass's ops (the one adapter to psvi-desc / psvi-detile for
+//! T#/S# materialisation).
+//!
+//! Per sampled/storage image binding: the T# is decoded (`psvi_desc` image key + view), then the
+//! contents come from, in order:
+//! 1. GPU-written inputs: the latest earlier golden pass image of a target at the T#'s address
+//!    with the same extent (state at the start of this pass), else the GPU-state image at the
+//!    window start (host-format untiled texels, loaded as is);
+//! 2. CPU-written textures: guest memory as of the op, detiled on the CPU (`psvi-detile`, the
+//!    surface description of `psvi_cache::textures::surface_of`) and converted to the host format.
+//!
+//! Texel data goes into the upload arena; the device step creates images, views and samplers and
+//! the plan copies from the arena.
+
+use std::collections::HashMap;
+
+use ash::vk;
+use psvi_desc::sampler::{SamplerDescriptor, SamplerUsage};
+use psvi_desc::texture::{TextureDescriptor, TextureUsage, ViewDesc};
+use psvi_desc::vkmap::{Conversion, texture_host_format};
+use psvi_detile::Detiler;
+use psvi_trace::Trace;
+use psvi_trace::gold::{Aspect, DataStatus, ImageQuery, PassKind};
+
+use crate::Error;
+use crate::bind::{Arena, GuestRead, ImageReq, SamplerReq};
+
+/// Where an image's contents came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TexSource {
+    GoldenPass(u32),
+    GpuState,
+    Guest,
+}
+
+/// One texel upload region (arena offset, mip, layers, extent).
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub arena_offset: u64,
+    pub mip: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub extent: [u32; 3],
+}
+
+/// One device image to create and fill.
+#[derive(Clone, Debug)]
+pub struct TexImage {
+    pub address: u64,
+    pub format: vk::Format,
+    pub aspect: u8,
+    pub volume: bool,
+    pub extent: [u32; 3],
+    pub levels: u32,
+    pub layers: u32,
+    pub cube: bool,
+    pub regions: Vec<Region>,
+    pub source: TexSource,
+}
+
+/// One view on a [`TexImage`].
+#[derive(Clone, Copy, Debug)]
+pub struct TexView {
+    pub image: usize,
+    pub view_type: vk::ImageViewType,
+    pub format: vk::Format,
+    pub swizzle: vk::ComponentMapping,
+    pub base_level: u32,
+    pub level_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+    pub storage: bool,
+}
+
+/// All textures/samplers of the frame (deduplicated).
+#[derive(Default)]
+pub struct Textures {
+    pub images: Vec<TexImage>,
+    pub views: Vec<TexView>,
+    pub samplers: Vec<vk::SamplerCreateInfo<'static>>,
+    image_by_key: HashMap<(u64, i32, u32, u32, u32, u32), usize>,
+    view_by_key: HashMap<(usize, i32, u32, u32, u32, u32, [u8; 4], bool), usize>,
+    sampler_by_words: HashMap<([u32; 4], u32), usize>,
+    pub notes: Vec<String>,
+}
+
+fn aspect_of(f: vk::Format) -> u8 {
+    use psvi_plan::model::aspect;
+    match f {
+        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => aspect::DEPTH,
+        vk::Format::D16_UNORM_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => aspect::DEPTH,
+        vk::Format::S8_UINT => aspect::STENCIL,
+        _ => aspect::COLOR,
+    }
+}
+
+fn texel_bytes(f: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    Some(match f {
+        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::S8_UINT => 1,
+        F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R16_UNORM | F::R16_SFLOAT | F::R16_UINT | F::R16_SINT | F::D16_UNORM => 2,
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32
+        | F::B10G11R11_UFLOAT_PACK32 | F::E5B9G9R9_UFLOAT_PACK32 | F::R16G16_UNORM | F::R16G16_SFLOAT | F::R16G16_UINT | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT | F::D32_SFLOAT
+        | F::X8_D24_UNORM_PACK32 => 4,
+        F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UINT | F::R32G32_SFLOAT | F::R32G32_UINT => 8,
+        F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT => 16,
+        _ => return None,
+    })
+}
+
+impl Textures {
+    fn view_for(&mut self, image: usize, v: &ViewDesc, storage: bool, mip: Option<u32>) -> usize {
+        let img = &self.images[image];
+        let mut fmt = vk::Format::from_raw(v.format);
+        // A golden/GPU-state backing may differ from the T#'s host format: views keep the
+        // backing's format unless both have the same texel size.
+        if fmt == vk::Format::UNDEFINED || texel_bytes(fmt) != texel_bytes(img.format) || img.aspect != psvi_plan::model::aspect::COLOR {
+            fmt = img.format;
+        }
+        let (mut base, mut count) = (v.base_level, v.level_count);
+        if let Some(m) = mip {
+            base += m.min(count.saturating_sub(1));
+            count = 1;
+        }
+        base = base.min(img.levels - 1);
+        count = count.clamp(1, img.levels - base);
+        let layer_count = v.layer_count.min(img.layers.saturating_sub(v.base_layer)).max(1);
+        let mut vt = v.view_type.to_vk();
+        if matches!(vt, vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) && !img.cube {
+            vt = vk::ImageViewType::TYPE_2D_ARRAY;
+        }
+        if vt == vk::ImageViewType::TYPE_2D_ARRAY && img.layers == 1 {
+            vt = vk::ImageViewType::TYPE_2D_ARRAY;
+        }
+        let swz = if storage { [0u8; 4] } else { v.swizzle.0 };
+        let key = (image, fmt.as_raw(), base, count, v.base_layer, layer_count, swz, storage);
+        if let Some(&i) = self.view_by_key.get(&key) {
+            return i;
+        }
+        let i = self.views.len();
+        self.views.push(TexView {
+            image,
+            view_type: vt,
+            format: fmt,
+            swizzle: psvi_desc::swizzle::ViewSwizzle(swz).to_vk(),
+            base_level: base,
+            level_count: count,
+            base_layer: v.base_layer,
+            layer_count,
+            storage,
+        });
+        self.view_by_key.insert(key, i);
+        i
+    }
+
+    /// Materialises one image binding; returns the view index.
+    pub fn image(&mut self, req: &ImageReq, trace: &Trace, pass: u32, arena: &mut Arena, mem: &dyn GuestRead) -> Result<usize, Error> {
+        let d = TextureDescriptor::decode(&req.tsharp, req.dword_count);
+        let usage = TextureUsage {
+            storage: req.storage,
+            dynamic_mip: req.resource.mip_mode != 0 && req.resource.mip_count > 1,
+            skip_degamma: req.resource.flags & psvi_shader::IMAGE_SKIP_DEGAMMA != 0,
+        };
+        let b = d.binding(usage).map_err(|e| Error::Input(format!("T# {:08x?}: {e:?}", req.tsharp)))?;
+        let k = b.image;
+        let ikey = (k.address, b.view.format, k.width, k.height, k.levels, k.layers);
+        let dyn_mip = if usage.dynamic_mip { Some(req.mip) } else { None };
+        if let Some(&i) = self.image_by_key.get(&ikey) {
+            return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
+        }
+        // 1. GPU-written: an earlier golden pass image at the address.
+        let gold = trace.gold();
+        let mut found: Option<TexImage> = None;
+        for p in gold.passes().iter().rev().filter(|p| p.pass < pass && p.kind == PassKind::Pass) {
+            let Some(t) = p.targets.iter().find(|t| {
+                t.guest_address == k.address && t.layout.width == k.width && t.layout.height == k.height && t.status == DataStatus::Ok && t.data.is_some() && t.aspect != Aspect::Stencil
+            }) else {
+                continue;
+            };
+            let Some(bytes) = trace.golden_bytes(&t.data) else { continue };
+            let (off, _) = arena.put(bytes);
+            let f = vk::Format::from_raw(t.format as i32);
+            if k.levels > 1 {
+                self.notes.push(format!("texture {:#x}: golden pass {} holds level 0 only ({} levels in the T#)", k.address, p.pass, k.levels));
+            }
+            found = Some(TexImage {
+                address: k.address,
+                format: f,
+                aspect: aspect_of(f),
+                volume: false,
+                extent: [k.width, k.height, 1],
+                levels: 1,
+                layers: 1,
+                cube: false,
+                regions: vec![Region { arena_offset: off, mip: 0, layer: 0, layers: 1, extent: [k.width, k.height, 1] }],
+                source: TexSource::GoldenPass(p.pass),
+            });
+            break;
+        }
+        // 2. GPU-state at the window start.
+        if found.is_none() {
+            let q = ImageQuery { width: Some(k.width), height: Some(k.height), ..Default::default() };
+            for m in gold.lookup(k.address, &q) {
+                if !m.mismatches.is_empty() {
+                    continue;
+                }
+                let img = &gold.gpu_images()[m.index];
+                let f = vk::Format::from_raw(img.backing.format as i32);
+                let asp = if aspect_of(f) == psvi_plan::model::aspect::COLOR { Aspect::Color } else { Aspect::Depth };
+                let mut regions = Vec::new();
+                let levels = img.backing.levels.max(1);
+                for l in 0..levels {
+                    let Some(s) = img.subresource(asp, l, 0) else { break };
+                    if s.status != DataStatus::Ok {
+                        break;
+                    }
+                    let Some(bytes) = trace.gpu_state_bytes(&s.data) else { break };
+                    let (off, _) = arena.put(bytes);
+                    regions.push(Region { arena_offset: off, mip: l, layer: s.layout.base_layer, layers: s.layout.layers.max(1), extent: [s.layout.width, s.layout.height, s.layout.depth.max(1)] });
+                }
+                if regions.is_empty() {
+                    continue;
+                }
+                found = Some(TexImage {
+                    address: k.address,
+                    format: f,
+                    aspect: aspect_of(f),
+                    volume: img.backing.image_type == 2,
+                    extent: [img.backing.width, img.backing.height, img.backing.depth.max(1)],
+                    levels: regions.len() as u32,
+                    layers: img.backing.layers.max(1),
+                    cube: img.backing.layers >= 6 && img.backing.layers % 6 == 0 && img.backing.width == img.backing.height,
+                    regions,
+                    source: TexSource::GpuState,
+                });
+                break;
+            }
+        }
+        // 3. CPU-written: detile guest memory.
+        let ti = match found {
+            Some(t) => t,
+            None => self.guest_texture(&k, arena, mem)?,
+        };
+        let i = self.images.len();
+        self.images.push(ti);
+        self.image_by_key.insert(ikey, i);
+        Ok(self.view_for(i, &b.view, req.storage, dyn_mip))
+    }
+
+    fn guest_texture(&mut self, k: &psvi_desc::texture::ImageKey, arena: &mut Arena, mem: &dyn GuestRead) -> Result<TexImage, Error> {
+        let host = texture_host_format(k.format);
+        if host.conversion == Conversion::Unsupported || matches!(host.conversion, Conversion::ShaderDecode { .. }) {
+            return Err(Error::Input(format!("texture {:#x}: format {} not uploadable ({:?})", k.address, k.format.name(), host.conversion)));
+        }
+        let desc = psvi_cache::textures::surface_of(k).map_err(|e| Error::Input(format!("texture {:#x}: {e}", k.address)))?;
+        let layout = psvi_detile::surface_layout(&desc).map_err(|e| Error::Input(format!("texture {:#x} layout: {e}", k.address)))?;
+        if !layout.addressable() {
+            return Err(Error::Input(format!("texture {:#x}: MSAA texture not detiled", k.address)));
+        }
+        if layout.total_size > 256 << 20 {
+            return Err(Error::Input(format!("texture {:#x}: {} bytes over the cap", k.address, layout.total_size)));
+        }
+        let mut guest = vec![0u8; layout.total_size as usize];
+        if !mem.read(k.address, &mut guest) {
+            return Err(Error::Input(format!("texture {:#x}+{:#x}: guest memory unreadable", k.address, layout.total_size)));
+        }
+        let lin = layout.linear();
+        let mut linear = vec![0u8; lin.size as usize];
+        psvi_detile::CpuDetiler::default().detile(&layout, &guest, &mut linear).map_err(|e| Error::Input(format!("texture {:#x} detile: {e}", k.address)))?;
+        if let Conversion::ColorTransform(_) = host.conversion {
+            return Err(Error::Input(format!("texture {:#x}: colour transform {:?} not wired", k.address, host.conversion)));
+        }
+        let (base, _) = arena.put(&linear);
+        let regions = psvi_cache::textures::copy_regions(&layout, vk::ImageAspectFlags::COLOR)
+            .iter()
+            .map(|r| Region {
+                arena_offset: base + r.buffer_offset,
+                mip: r.image_subresource.mip_level,
+                layer: 0,
+                layers: r.image_subresource.layer_count,
+                extent: [r.image_extent.width, r.image_extent.height, r.image_extent.depth],
+            })
+            .collect();
+        Ok(TexImage {
+            address: k.address,
+            format: host.format,
+            aspect: psvi_plan::model::aspect::COLOR,
+            volume: desc.volume,
+            extent: [k.width, k.height, k.depth.max(1)],
+            levels: k.levels,
+            layers: k.layers,
+            cube: !desc.volume && k.layers >= 6 && k.layers % 6 == 0 && k.width == k.height,
+            regions,
+            source: TexSource::Guest,
+        })
+    }
+
+    /// Materialises one sampler; returns its index.
+    pub fn sampler(&mut self, req: &SamplerReq, max_lod_bias: f32) -> usize {
+        let key = (req.ssharp, req.flags);
+        if let Some(&i) = self.sampler_by_words.get(&key) {
+            return i;
+        }
+        let d = SamplerDescriptor::decode(&req.ssharp);
+        let usage = SamplerUsage {
+            depth_compare: req.flags & psvi_shader::SAMPLER_DEPTH_COMPARE != 0,
+            force_point: req.flags & psvi_shader::SAMPLER_FORCE_POINT_FILTERING != 0,
+            integer_border: req.flags & psvi_shader::SAMPLER_INTEGER_BORDER != 0,
+        };
+        let p = d.params(usage, max_lod_bias);
+        if p.reduction.is_some() {
+            self.notes.push("sampler reduction mode not applied".into());
+        }
+        let i = self.samplers.len();
+        self.samplers.push(p.to_vk());
+        self.sampler_by_words.insert(key, i);
+        i
+    }
+}

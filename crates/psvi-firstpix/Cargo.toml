@@ -19,6 +19,7 @@ psvi-pm4.workspace = true
 psvi-vk.workspace = true
 psvi-verify.workspace = true
 psvi-cache.workspace = true
+psvi-detile.workspace = true
 psvi-resolve = { path = "../psvi-resolve" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 psvi-shader = { path = "../psvi-shader" }
