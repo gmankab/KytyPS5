@@ -518,6 +518,20 @@ fn walker_follows_chains_calls_branches_and_rewinds() {
     assert_eq!(s.end, WalkEnd::Done);
     let names: Vec<&str> = t.names.iter().map(|n| n.2).collect();
     assert_eq!(names, ["REWIND", "INDIRECT_BUFFER(chain)", "PFP_SYNC_ME"]);
+    // The same through `resume` with the buffer end kept from the suspension.
+    let mut t2 = Trace::default();
+    let s2 = w.resume(&mem, at(304), at(310), &mut t2);
+    assert_eq!((s2.end, s2.packets), (s.end, s.packets));
+    assert_eq!(t2.names, t.names);
+    // Degenerate ranges: nothing walked, or a limit before any packet.
+    let mut t3 = Trace::default();
+    let s3 = w.resume(&mem, at(304), at(304), &mut t3);
+    assert_eq!((s3.end, s3.packets), (WalkEnd::Done, 0));
+    let s3 = w.resume(&mem, at(304), at(300), &mut t3);
+    assert_eq!((s3.end, s3.packets), (WalkEnd::Done, 0));
+    let s3 = w.resume(&mem, 0, u64::MAX, &mut t3);
+    assert_eq!((s3.end, s3.packets), (WalkEnd::Limit { at: 0 }, 0));
+    assert!(t3.names.is_empty());
 
     // The else side when the compare fails.
     mem.dw[flag] = 4;

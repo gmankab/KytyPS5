@@ -152,6 +152,7 @@ impl RegisterShadow {
     }
 
     /// Writes one register; `false` if the offset is outside the file.
+    #[inline]
     pub fn write(&mut self, space: RegSpace, offset: u32, value: u32) -> bool {
         let o = offset as usize;
         if o >= space.size() {

@@ -206,6 +206,19 @@ impl Walker {
         r
     }
 
+    /// Resumes a suspended walk: walks from the packet at `at` (normally the released REWIND)
+    /// to `end`, the exclusive end of the buffer that holds it, so callers keep the buffer end
+    /// from the suspension instead of re-deriving a dword count. `end <= at` walks nothing
+    /// (`Done`); a range longer than `u32::MAX` dwords ends in `Limit` before any packet; a
+    /// partial last dword is ignored.
+    pub fn resume<M: CommandMemory, V: Visitor>(&mut self, mem: &M, at: u64, end: u64, visitor: &mut V) -> WalkSummary {
+        let dwords = end.saturating_sub(at) / 4;
+        match u32::try_from(dwords) {
+            Ok(n) => self.walk(mem, at, n, visitor),
+            Err(_) => WalkSummary { end: WalkEnd::Limit { at }, packets: 0, dwords: 0, buffers: 0, max_depth: 0 },
+        }
+    }
+
     /// Walks the buffer at `start` (`dwords` long).
     pub fn walk<M: CommandMemory, V: Visitor>(
         &mut self,

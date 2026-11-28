@@ -450,7 +450,7 @@ impl Scanner {
                     }
                     return Ok(());
                 }
-                self.run(qi, ev.seq, addr, dwords, SegmentStart::Submit, mem, sink);
+                self.run(qi, ev.seq, addr, buffer_end(addr, dwords), SegmentStart::Submit, mem, sink);
             }
             IntakeKind::Release { rewind } => {
                 self.counters.inc(C::EvRelease);
@@ -494,8 +494,9 @@ impl Scanner {
                 let Status::Suspended { rewind: at, end } = self.queues[qi].status else {
                     unreachable!()
                 };
+                // Resume to the end of the buffer holding the REWIND (bounded like a submit).
                 let dwords = (end.saturating_sub(at) / 4).clamp(2, 0xf_ffff) as u32;
-                self.run(qi, ev.seq, at, dwords, SegmentStart::Release, mem, sink);
+                self.run(qi, ev.seq, at, buffer_end(at, dwords), SegmentStart::Release, mem, sink);
             }
             IntakeKind::Flip { .. } => self.counters.inc(C::EvFlip),
             IntakeKind::SuspendPoint => self.counters.inc(C::EvSuspendPoint),
@@ -512,21 +513,21 @@ impl Scanner {
         qi: usize,
         event_seq: u64,
         start: u64,
-        dwords: u32,
+        end: u64,
         kind: SegmentStart,
         mem: &M,
         sink: &mut F,
     ) {
-        let (mut start, mut dwords, mut kind) = (start, dwords, kind);
+        let (mut start, mut end, mut kind) = (start, end, kind);
         loop {
-            self.walk_segment(qi, event_seq, start, dwords, kind, mem, sink);
+            self.walk_segment(qi, event_seq, start, end, kind, mem, sink);
             let q = &mut self.queues[qi];
             if q.status != Status::Idle {
                 return;
             }
             match q.pending.pop_front() {
                 Some((a, n, _)) => {
-                    (start, dwords, kind) = (a, n, SegmentStart::Queued);
+                    (start, end, kind) = (a, buffer_end(a, n), SegmentStart::Queued);
                 }
                 None => return,
             }
@@ -539,7 +540,7 @@ impl Scanner {
         qi: usize,
         event_seq: u64,
         start: u64,
-        dwords: u32,
+        end: u64,
         kind: SegmentStart,
         mem: &M,
         sink: &mut F,
@@ -594,7 +595,7 @@ impl Scanner {
             stopped: None,
             capture,
         };
-        let summary = walker.walk(mem, start, dwords, &mut pass);
+        let summary = walker.resume(mem, start, end, &mut pass);
         let Pass {
             q,
             out,
@@ -699,6 +700,11 @@ impl Scanner {
         debug_assert!(out.validate().is_ok(), "{:?}", out.validate());
         sink(out);
     }
+}
+
+/// Exclusive end of a buffer of `dwords` dwords at `addr`.
+fn buffer_end(addr: u64, dwords: u32) -> u64 {
+    addr.saturating_add(u64::from(dwords) * 4)
 }
 
 fn q_end(q: &QueueState) -> u64 {
