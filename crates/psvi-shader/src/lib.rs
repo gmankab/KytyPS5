@@ -33,6 +33,8 @@ pub mod files;
 mod guard;
 mod spec;
 
+mod resources;
+pub use resources::*;
 pub use guard::{GUARD_SLOTS, WalkerGuard, install_walker_fault_handler};
 pub use spec::{BufferSpec, ImageSpec, SamplerSpec, Specialization};
 pub use sys::{
