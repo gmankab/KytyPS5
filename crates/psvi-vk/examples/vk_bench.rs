@@ -6,7 +6,9 @@
 //!
 //! Options: `--passes N` (100), `--draws N` per pass (5000), `--dispatches N` (4000),
 //! `--frames N` measured frames (2, after one warm-up), `--threads a,b,c` (1,4,6),
-//! `--submits N` (5000), `--submit-only`.
+//! `--submits N` (5000), `--submit-only`, `--submit` (also execute every recorded frame, two
+//! frames in flight, so command buffers recycle through the timeline as in the record stage;
+//! the draws use a vertex shader without memory access and are trivially safe).
 //!
 //! - per-submit cost of `SubmitQueue::submit` (one empty primary, and eight), trivially safe;
 //! - a synthetic frame: `passes` render passes of `draws` draws, each recorded into one
@@ -27,7 +29,7 @@ use psvi_vk::{
     Sampler, SamplerDesc, SetLayoutKind, ShaderModule, ShaderStage, ViewDesc, vk,
 };
 
-const SPV_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tri.vert.spv"));
+const SPV_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/safe.vert.spv"));
 const SPV_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flat.frag.spv"));
 const SPV_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill.comp.spv"));
 const FMT: vk::Format = vk::Format::R8G8B8A8_UNORM;
@@ -84,6 +86,58 @@ impl InstrCounter {
     }
 }
 
+/// Per-thread resource usage: user/system time, minor faults, voluntary/involuntary switches.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    user_us: f64,
+    sys_us: f64,
+    minflt: f64,
+    vcsw: f64,
+    ivcsw: f64,
+}
+
+#[cfg(target_os = "linux")]
+fn thread_usage() -> Usage {
+    // SAFETY: getrusage fills a zeroed rusage struct for the calling thread.
+    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointer to a local.
+    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut r) };
+    let us = |t: libc::timeval| t.tv_sec as f64 * 1e6 + t.tv_usec as f64;
+    Usage {
+        user_us: us(r.ru_utime),
+        sys_us: us(r.ru_stime),
+        minflt: r.ru_minflt as f64,
+        vcsw: r.ru_nvcsw as f64,
+        ivcsw: r.ru_nivcsw as f64,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_usage() -> Usage {
+    Usage::default()
+}
+
+impl Usage {
+    fn minus(self, o: Usage) -> Usage {
+        Usage {
+            user_us: self.user_us - o.user_us,
+            sys_us: self.sys_us - o.sys_us,
+            minflt: self.minflt - o.minflt,
+            vcsw: self.vcsw - o.vcsw,
+            ivcsw: self.ivcsw - o.ivcsw,
+        }
+    }
+    fn plus(self, o: Usage) -> Usage {
+        Usage {
+            user_us: self.user_us + o.user_us,
+            sys_us: self.sys_us + o.sys_us,
+            minflt: self.minflt + o.minflt,
+            vcsw: self.vcsw + o.vcsw,
+            ivcsw: self.ivcsw + o.ivcsw,
+        }
+    }
+}
+
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -97,6 +151,7 @@ struct Opts {
     threads: Vec<usize>,
     submits: usize,
     submit_only: bool,
+    submit: bool,
     modes: Vec<Mode>,
 }
 
@@ -109,6 +164,7 @@ fn opts() -> Opts {
         threads: vec![1, 4, 6],
         submits: 5000,
         submit_only: false,
+        submit: false,
         modes: vec![
             Mode::Raw,
             Mode::Wrapper,
@@ -140,6 +196,11 @@ fn opts() -> Opts {
                     m => panic!("mode {m}"),
                 }];
             }
+            "--submit" => {
+                o.submit = true;
+                i += 1;
+                continue;
+            }
             "--submit-only" => {
                 o.submit_only = true;
                 i += 1;
@@ -163,9 +224,11 @@ struct Scene {
     view: ImageView,
     sampler: Sampler,
     align: u64,
+    target: Arc<Image>,
+    target_view: ImageView,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Wrapper,
     Raw,
@@ -279,6 +342,19 @@ fn scene(ctx: &Context) -> Scene {
         )
         .unwrap(),
     );
+    let target = Arc::new(
+        Image::new(
+            ctx,
+            &ImageDesc::new_2d(
+                "bench.rt",
+                FMT,
+                EXTENT.width,
+                EXTENT.height,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ),
+        )
+        .unwrap(),
+    );
     Scene {
         layout,
         pipes,
@@ -289,6 +365,8 @@ fn scene(ctx: &Context) -> Scene {
         view: ImageView::new(ctx, &img, &ViewDesc::default()).unwrap(),
         sampler: Sampler::new(ctx, "bench.smp", &SamplerDesc::linear()).unwrap(),
         align,
+        target_view: ImageView::new(ctx, &target, &ViewDesc::default()).unwrap(),
+        target,
     }
 }
 
@@ -508,6 +586,78 @@ struct FrameTimes {
     dispatch_cpu_ns: f64,
     draw_instr: f64,
     dispatch_instr: f64,
+    usage: Usage,
+}
+
+/// Executes recorded frames: one primary per frame (a rendering instance per pass executing
+/// its secondary) plus the dispatch primaries; two frames in flight.
+struct Submitter {
+    pool: CommandPool,
+    in_flight: std::collections::VecDeque<u64>,
+    submit_ns: Vec<f64>,
+}
+
+impl Submitter {
+    fn execute(
+        &mut self,
+        ctx: &Context,
+        s: &Scene,
+        lists: Vec<(usize, CommandList)>,
+        passes: usize,
+    ) {
+        while self.in_flight.len() >= 2 {
+            let v = self.in_flight.pop_front().unwrap();
+            ctx.queue().wait(v, Some(Duration::from_secs(60))).unwrap();
+        }
+        let mut r = self.pool.begin_primary().unwrap();
+        let mut compute = Vec::new();
+        let mut secondaries = Vec::with_capacity(1);
+        for (i, l) in lists {
+            if i < passes {
+                r.barrier(
+                    &[],
+                    &[],
+                    &[psvi_vk::ImageBarrier::new(
+                        &s.target,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        psvi_vk::MemoryDependency {
+                            src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        },
+                    )],
+                )
+                .unwrap();
+                let colors = [psvi_vk::RenderingAttachment::color(
+                    &s.target_view,
+                    psvi_vk::AttachmentLoad::DontCare,
+                )];
+                r.begin_rendering_with(&psvi_vk::RenderingDesc::new(EXTENT, &colors).secondaries())
+                    .unwrap();
+                secondaries.push(l);
+                r.execute_from(&mut secondaries).unwrap();
+                r.end_rendering();
+            } else {
+                compute.push(l);
+            }
+        }
+        let mut b = Batch::new().with(r.finish().unwrap());
+        for l in compute {
+            b.push(l);
+        }
+        let t0 = Instant::now();
+        let v = ctx.queue().submit(b).unwrap();
+        self.submit_ns.push(t0.elapsed().as_nanos() as f64);
+        self.in_flight.push_back(v);
+    }
+
+    fn drain(&mut self, ctx: &Context) {
+        while let Some(v) = self.in_flight.pop_front() {
+            ctx.queue().wait(v, Some(Duration::from_secs(60))).unwrap();
+        }
+    }
 }
 
 fn frame(
@@ -516,6 +666,7 @@ fn frame(
     s: &Scene,
     o: &Opts,
     mode: Mode,
+    submit: Option<&mut Submitter>,
 ) -> FrameTimes {
     let inh = RenderingInheritance::color(FMT);
     let chunks = o.dispatches.div_ceil(DISPATCH_CHUNK);
@@ -529,11 +680,13 @@ fn frame(
     let draw_in = Mutex::new(0f64);
     let disp_in = Mutex::new(0f64);
     let barrier = Barrier::new(pools.len() + 1);
-    let lists: Mutex<Vec<CommandList>> = Mutex::new(Vec::new());
+    let lists: Mutex<Vec<(usize, CommandList)>> = Mutex::new(Vec::new());
+    let usage = Mutex::new(Usage::default());
     let start = std::thread::scope(|sc| {
         for pool in pools {
-            let (next, jobs, draw_ns, disp_ns, barrier, inh, lists, draw_in, disp_in) = (
+            let (next, jobs, draw_ns, disp_ns, barrier, inh, lists, draw_in, disp_in, usage) = (
                 &next, &jobs, &draw_ns, &disp_ns, &barrier, &inh, &lists, &draw_in, &disp_in,
+                &usage,
             );
             sc.spawn(move || {
                 let mut pool = pool.lock().unwrap();
@@ -542,6 +695,7 @@ fn frame(
                 let (mut di, mut pi) = (0f64, 0f64);
                 let counter = InstrCounter::new();
                 barrier.wait();
+                let u0 = thread_usage();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(i) else { break };
@@ -549,17 +703,22 @@ fn frame(
                     let t0 = Instant::now();
                     match *job {
                         Job::Pass(p) => {
-                            mine.push(record_pass(ctx, &mut pool, inh, s, p, o.draws, mode));
+                            mine.push((i, record_pass(ctx, &mut pool, inh, s, p, o.draws, mode)));
                             dn += t0.elapsed().as_nanos() as f64;
                             di += (counter.as_ref().map_or(0, InstrCounter::read) - i0) as f64;
                         }
                         Job::Dispatches(c) => {
                             let n = DISPATCH_CHUNK.min(o.dispatches - c * DISPATCH_CHUNK);
-                            mine.push(record_dispatches(ctx, &mut pool, s, c, n, mode));
+                            mine.push((i, record_dispatches(ctx, &mut pool, s, c, n, mode)));
                             pn += t0.elapsed().as_nanos() as f64;
                             pi += (counter.as_ref().map_or(0, InstrCounter::read) - i0) as f64;
                         }
                     }
+                }
+                let du = thread_usage().minus(u0);
+                {
+                    let mut u = usage.lock().unwrap();
+                    *u = u.plus(du);
                 }
                 *draw_ns.lock().unwrap() += dn;
                 *disp_ns.lock().unwrap() += pn;
@@ -573,8 +732,13 @@ fn frame(
         Instant::now()
     });
     let wall = start.elapsed();
-    drop(lists);
+    let mut lists = lists.into_inner().unwrap();
+    if let Some(sub) = submit {
+        lists.sort_by_key(|x| x.0);
+        sub.execute(ctx, s, lists, o.passes);
+    }
     FrameTimes {
+        usage: usage.into_inner().unwrap(),
         wall_ns: wall.as_nanos() as f64,
         draw_cpu_ns: draw_ns.into_inner().unwrap() / (o.passes * o.draws) as f64,
         dispatch_cpu_ns: if o.dispatches > 0 {
@@ -677,6 +841,12 @@ fn main() {
             .map(|t| Mutex::new(CommandPool::new(&ctx, &format!("bench.w{t}")).unwrap()))
             .collect();
         let mut res = Vec::new();
+        let mut sub = o.submit.then(|| Submitter {
+            pool: CommandPool::new(&ctx, "bench.primary").unwrap(),
+            in_flight: std::collections::VecDeque::new(),
+            submit_ns: Vec::new(),
+        });
+        let mut usage_by_mode: Vec<(Mode, Usage, usize)> = Vec::new();
         // Alternating rounds; the minimum per mode is reported (the machine is shared, so the
         // minimum is the least disturbed measurement).
         for &mode in &o.modes {
@@ -684,15 +854,18 @@ fn main() {
             let mut draws = Vec::new();
             let mut disps = Vec::new();
             let mut ins = (0f64, 0f64);
+            let mut usage = Usage::default();
             for f in 0..=o.frames {
-                let t = frame(&ctx, &pools, &s, &o, mode);
+                let t = frame(&ctx, &pools, &s, &o, mode, sub.as_mut());
                 if f > 0 {
+                    usage = usage.plus(t.usage);
                     walls.push(t.wall_ns);
                     draws.push(t.draw_cpu_ns);
                     disps.push(t.dispatch_cpu_ns);
                     ins = (t.draw_instr, t.dispatch_instr);
                 }
             }
+            usage_by_mode.push((mode, usage, o.frames));
             let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
             res.push((mode, min(&walls), min(&draws), min(&disps), ins.0, ins.1));
         }
@@ -716,6 +889,47 @@ fn main() {
             ww / 1e6,
             rss_mib()
         );
+        if let Some(sb) = sub.as_mut() {
+            sb.drain(&ctx);
+        }
+        let ops = (o.passes * o.draws + o.dispatches) as f64;
+        for m in [Mode::Raw, Mode::Wrapper] {
+            let (n, u) = usage_by_mode
+                .iter()
+                .filter(|x| x.0 == m)
+                .fold((0usize, Usage::default()), |a, x| {
+                    (a.0 + x.2, a.1.plus(x.1))
+                });
+            if n == 0 {
+                continue;
+            }
+            let per = |v: f64| v / n as f64;
+            println!(
+                "    {:?} threads' rusage per frame: user {:.1} ms, sys {:.1} ms ({:.0}% sys), {:.0} minor faults, {:.0} voluntary / {:.0} involuntary switches; CPU per op {:.0} ns",
+                m,
+                per(u.user_us) / 1e3,
+                per(u.sys_us) / 1e3,
+                u.sys_us / (u.user_us + u.sys_us).max(1.0) * 100.0,
+                per(u.minflt),
+                per(u.vcsw),
+                per(u.ivcsw),
+                per(u.user_us + u.sys_us) * 1e3 / ops
+            );
+        }
+        if let Some(sb) = &sub {
+            let mut v = sb.submit_ns.clone();
+            if !v.is_empty() {
+                println!(
+                    "    frame submit ({} lists): median {:.1} us; pools {:?}",
+                    o.dispatches.div_ceil(DISPATCH_CHUNK) + 1,
+                    median(&mut v) / 1e3,
+                    pools
+                        .iter()
+                        .map(|p| p.lock().unwrap().stats())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
         let (ri, rpi, wi, wpi) = (
             best(Mode::Raw, 3),
             best(Mode::Raw, 4),
