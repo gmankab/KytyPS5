@@ -917,7 +917,7 @@ fn push_descriptors_bindless_heap_and_samplers() {
                     Descriptor::uniform(1, &ubo, off, 32),
                 ],
             )?;
-            r.draw(3, 1, 0, 0);
+            r.draw(3, 1, 0, 0)?;
         }
         // Checked: wrong set, misaligned / out-of-range uniform, push range outside the layout.
         assert!(
@@ -1161,6 +1161,7 @@ fn compute_push_descriptors_and_dispatch_indirect() {
     .unwrap();
     let n = 200u32;
     run(&ctx, &mut pool, |r| {
+        assert!(r.dispatch(1, 1, 1).is_err(), "no pipeline bound");
         r.fill_buffer(&out, 0, 1024, 0)?;
         let mut a = Vec::new();
         for w in [rec.x, rec.y, rec.z] {

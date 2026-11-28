@@ -1210,6 +1210,7 @@ impl Recorder<'_> {
         vertex_offset: i32,
         first_instance: u32,
     ) -> Result<(), VkError> {
+        self.ready_draw()?;
         let cap = self
             .index_capacity
             .ok_or(VkError::Misuse("draw_indexed without an index buffer"))?;
@@ -1279,6 +1280,7 @@ impl Recorder<'_> {
     }
 
     fn check_count(&self, count_buf: &Buffer, count_offset: u64) -> Result<(), VkError> {
+        self.ready_draw()?;
         if !self.caps().enabled.draw_indirect_count {
             return Err(VkError::Unsupported("drawIndirectCount".into()));
         }
@@ -1370,7 +1372,7 @@ impl Recorder<'_> {
     /// [`crate::indirect::validate_dispatch`], clamp GPU-written ones in the producer).
     #[inline]
     pub fn dispatch_indirect(&mut self, buf: &Buffer, offset: u64) -> Result<(), VkError> {
-        self.outside_rendering("dispatch inside rendering")?;
+        self.ready_dispatch()?;
         indirect::check_indirect_call(
             buf.size(),
             offset,

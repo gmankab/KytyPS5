@@ -81,7 +81,7 @@ fn device_creation_and_capability_report() {
         return;
     };
     let caps = ctx.caps();
-    assert!(caps.is_cpu);
+    assert!(caps.is_cpu || real_gpu());
     assert!(psvi_vk::caps::missing_required(&caps.enabled).is_empty());
     let report = caps.report();
     for f in &report {
@@ -153,7 +153,7 @@ fn secondaries_on_four_threads_in_sequence_order() {
                         .unwrap();
                     r.push_constants(pipe.layout(), 0, &push_tri(addr, pack_color(colors[i])))
                         .unwrap();
-                    r.draw(3, 1, 0, 0);
+                    r.draw(3, 1, 0, 0).unwrap();
                     let list = r.finish().unwrap();
                     slots.lock().unwrap()[i] = Some(list);
                     filled.notify_all();
@@ -313,6 +313,13 @@ fn compute_writes_indirect_args_consumed_by_draw() {
     {
         let mut r = pool.begin_primary().unwrap();
         assert!(matches!(
+            r.draw_indirect(&args, 0, 1, 16),
+            Err(VkError::Misuse(_))
+        ));
+        r.transition_images(&[target.to_attachment_from_undefined()]);
+        r.begin_rendering(&[target.attachment(LoadOp::DontCare)], EXTENT, false);
+        r.bind_graphics(&pipe);
+        assert!(matches!(
             r.draw_indirect(&args, 256, 1, 16),
             Err(VkError::Indirect(IndirectViolation::BufferRange { .. }))
         ));
@@ -320,7 +327,13 @@ fn compute_writes_indirect_args_consumed_by_draw() {
             r.draw_indirect(&args, 0, 3, 8),
             Err(VkError::Indirect(IndirectViolation::BadStride { .. }))
         ));
-        assert!(r.dispatch(u32::MAX, 1, 1).is_err());
+        r.end_rendering();
+        r.bind_compute(&generator);
+        // RADV allows 2^32-1 groups on X; test the limit only where one exists.
+        let m = ctx.caps().limits.max_compute_work_group_count;
+        if m[1] < u32::MAX {
+            assert!(r.dispatch(1, m[1] + 1, 1).is_err());
+        }
         // Dropped unfinished: the buffer goes back to the pool.
     }
 
@@ -543,10 +556,28 @@ fn validation_errors_are_detected() {
         return;
     };
     let mut pool = CommandPool::new(&ctx, "invalid").unwrap();
+    let img = psvi_vk::Image::new(
+        &ctx,
+        &psvi_vk::ImageDesc::new_2d("v", FMT, 4, 4, vk::ImageUsageFlags::SAMPLED),
+    )
+    .unwrap();
     {
         let mut r = pool.begin_primary().unwrap();
-        // A draw outside any rendering instance, no pipeline bound: invalid usage.
-        r.draw(3, 1, 0, 0);
+        // A layout the image's usage does not allow: invalid usage the driver tolerates (a
+        // draw without a pipeline, used before, crashes RADV at record time). Never submitted.
+        r.barrier(
+            &[],
+            &[],
+            &[psvi_vk::ImageBarrier::new(
+                &img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                COPY_AFTER_COPY,
+            )],
+        )
+        .unwrap();
+        // The wrapper itself refuses a draw without rendering and pipeline.
+        assert!(r.draw(3, 1, 0, 0).is_err());
     }
     assert!(
         ctx.validation().error_count() > 0,

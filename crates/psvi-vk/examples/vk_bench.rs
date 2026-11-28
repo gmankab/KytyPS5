@@ -142,7 +142,7 @@ fn main() {
                                             .to_le_bytes(),
                                     );
                                     r.push_constants(pipe.layout(), 0, &push).unwrap();
-                                    r.draw(3, 1, 0, 0);
+                                    r.draw(3, 1, 0, 0).unwrap();
                                 }
                                 mine.push((i, r.finish().unwrap()));
                             }

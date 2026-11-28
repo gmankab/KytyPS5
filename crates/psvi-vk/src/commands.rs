@@ -309,6 +309,8 @@ impl CommandPool {
             in_rendering: false,
             seq,
             index_capacity: None,
+            graphics_bound: false,
+            compute_bound: false,
         })
     }
 
@@ -348,6 +350,8 @@ impl CommandPool {
             in_rendering: true,
             seq,
             index_capacity: None,
+            graphics_bound: false,
+            compute_bound: false,
         })
     }
 }
@@ -398,6 +402,11 @@ pub struct Recorder<'a> {
     seq: u64,
     /// Indices addressable from the bound index buffer offset (`None` = none bound).
     pub(crate) index_capacity: Option<u64>,
+    /// A graphics / compute pipeline was bound in this command buffer (RADV dereferences the
+    /// bound pipeline when a draw or dispatch is recorded: without one it crashes at record
+    /// time, lavapipe does not).
+    pub(crate) graphics_bound: bool,
+    pub(crate) compute_bound: bool,
 }
 
 impl Recorder<'_> {
@@ -416,6 +425,30 @@ impl Recorder<'_> {
             Ok(())
         } else {
             Err(VkError::Misuse(what))
+        }
+    }
+
+    /// O(1) precondition of every draw: inside rendering, graphics pipeline bound.
+    #[inline]
+    pub(crate) fn ready_draw(&self) -> Result<(), VkError> {
+        if self.in_rendering && self.graphics_bound {
+            Ok(())
+        } else {
+            Err(VkError::Misuse(
+                "draw needs a rendering instance and a bound graphics pipeline",
+            ))
+        }
+    }
+
+    /// O(1) precondition of every dispatch: outside rendering, compute pipeline bound.
+    #[inline]
+    pub(crate) fn ready_dispatch(&self) -> Result<(), VkError> {
+        if !self.in_rendering && self.compute_bound {
+            Ok(())
+        } else {
+            Err(VkError::Misuse(
+                "dispatch needs a bound compute pipeline outside rendering",
+            ))
         }
     }
 
@@ -575,6 +608,7 @@ impl Recorder<'_> {
             self.d()
                 .cmd_bind_pipeline(self.raw, vk::PipelineBindPoint::GRAPHICS, p.raw())
         };
+        self.graphics_bound = true;
         self.commands += 1;
     }
 
@@ -586,6 +620,7 @@ impl Recorder<'_> {
             self.d()
                 .cmd_bind_pipeline(self.raw, vk::PipelineBindPoint::COMPUTE, p.raw())
         };
+        self.compute_bound = true;
         self.commands += 1;
     }
 
@@ -616,7 +651,7 @@ impl Recorder<'_> {
         Ok(())
     }
 
-    /// A direct draw.
+    /// A direct draw (inside rendering, with a graphics pipeline bound).
     #[inline]
     pub fn draw(
         &mut self,
@@ -624,8 +659,9 @@ impl Recorder<'_> {
         instance_count: u32,
         first_vertex: u32,
         first_instance: u32,
-    ) {
-        // SAFETY: recording state; parameters are plain values.
+    ) -> Result<(), VkError> {
+        self.ready_draw()?;
+        // SAFETY: recording state inside rendering with a pipeline bound; plain values.
         unsafe {
             self.d().cmd_draw(
                 self.raw,
@@ -636,6 +672,7 @@ impl Recorder<'_> {
             )
         };
         self.commands += 1;
+        Ok(())
     }
 
     /// An indirect draw. The call itself (offset, stride, count against the buffer and the device
@@ -650,6 +687,7 @@ impl Recorder<'_> {
         count: u32,
         stride: u32,
     ) -> Result<(), VkError> {
+        self.ready_draw()?;
         let max = if self.caps().enabled.multi_draw_indirect {
             self.caps().limits.max_draw_indirect_count
         } else {
@@ -675,7 +713,7 @@ impl Recorder<'_> {
     /// A compute dispatch, checked against the device's work-group count limits.
     #[inline]
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), VkError> {
-        self.outside_rendering("dispatch inside rendering")?;
+        self.ready_dispatch()?;
         let m = self.caps().limits.max_compute_work_group_count;
         if x > m[0] || y > m[1] || z > m[2] {
             indirect::validate_dispatch(
