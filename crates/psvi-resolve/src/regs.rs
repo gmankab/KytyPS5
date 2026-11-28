@@ -19,7 +19,11 @@ pub struct RegFile {
 
 impl Default for RegFile {
     fn default() -> Self {
-        Self { cx: vec![0; CX_NUM as usize], sh: vec![0; SH_NUM as usize], uc: vec![0; UC_NUM as usize] }
+        Self {
+            cx: vec![0; CX_NUM as usize],
+            sh: vec![0; SH_NUM as usize],
+            uc: vec![0; UC_NUM as usize],
+        }
     }
 }
 
@@ -43,7 +47,10 @@ impl RegFile {
                 RegSpace::Uconfig => &mut self.uc,
             };
             let n = r.len();
-            if let (Some(dst), Some(src)) = (file.get_mut(r.start as usize..r.start as usize + n), values.get(at..at + n)) {
+            if let (Some(dst), Some(src)) = (
+                file.get_mut(r.start as usize..r.start as usize + n),
+                values.get(at..at + n),
+            ) {
                 dst.copy_from_slice(src);
             }
             at += n;

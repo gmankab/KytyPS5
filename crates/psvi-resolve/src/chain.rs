@@ -6,8 +6,8 @@
 
 use psvi_capture::{Call, Capture, GuestMemory, MemError};
 use psvi_pm4::{
-    CommandMemory, DecodeOptions, Decoded, Flow, MemFault, Packet, PacketCtx, RegSpace, RegisterShadow, Visitor,
-    WalkEnd, Walker,
+    CommandMemory, DecodeOptions, Decoded, Flow, MemFault, Packet, PacketCtx, RegSpace,
+    RegisterShadow, Visitor, WalkEnd, Walker,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -32,7 +32,13 @@ pub struct OpRegs {
 impl OpRegs {
     fn from_shadow(s: &RegisterShadow) -> Self {
         let get = |o: u32| s.get(RegSpace::Sh, o);
-        let mut r = OpRegs { ps: [0; 32], gs: [0; 32], hs: [0; 32], cs: [0; 16], num_thread: [0; 3] };
+        let mut r = OpRegs {
+            ps: [0; 32],
+            gs: [0; 32],
+            hs: [0; 32],
+            cs: [0; 16],
+            num_thread: [0; 3],
+        };
         for i in 0..32u32 {
             r.ps[i as usize] = get(SH_USER_DATA_PS + i);
             r.gs[i as usize] = get(SH_USER_DATA_GS + i);
@@ -80,27 +86,62 @@ pub struct CpEvent {
 fn cp_write(p: &Packet<'_>) -> Option<CpWrite> {
     let mem = |sel: u32| sel == 0 || sel == 3;
     match *p {
-        Packet::WriteData { dst_sel: 2 | 5, address, data, .. } => {
-            Some(CpWrite::Data { address, bytes: data.iter().flat_map(|d| d.to_le_bytes()).collect() })
-        }
-        Packet::ReleaseMem { data_sel, address, data, .. } if address != 0 && matches!(data_sel, 1 | 2) => {
+        Packet::WriteData {
+            dst_sel: 2 | 5,
+            address,
+            data,
+            ..
+        } => Some(CpWrite::Data {
+            address,
+            bytes: data.iter().flat_map(|d| d.to_le_bytes()).collect(),
+        }),
+        Packet::ReleaseMem {
+            data_sel,
+            address,
+            data,
+            ..
+        } if address != 0 && matches!(data_sel, 1 | 2) => {
             let n = if data_sel == 1 { 4 } else { 8 };
-            Some(CpWrite::Data { address, bytes: data.to_le_bytes()[..n].to_vec() })
+            Some(CpWrite::Data {
+                address,
+                bytes: data.to_le_bytes()[..n].to_vec(),
+            })
         }
-        Packet::DmaData { src_sel, dst_sel, src, dst, bytes, .. } if mem(dst_sel) && bytes > 0 => {
+        Packet::DmaData {
+            src_sel,
+            dst_sel,
+            src,
+            dst,
+            bytes,
+            ..
+        } if mem(dst_sel) && bytes > 0 => {
             if src_sel == 2 {
-                Some(CpWrite::Fill { dst, value: src as u32, bytes })
+                Some(CpWrite::Fill {
+                    dst,
+                    value: src as u32,
+                    bytes,
+                })
             } else if mem(src_sel) {
                 Some(CpWrite::Copy { dst, src, bytes })
             } else {
                 None
             }
         }
-        Packet::CopyData { src_sel, dst_sel: 2 | 4, src, dst, control } => {
+        Packet::CopyData {
+            src_sel,
+            dst_sel: 2 | 4,
+            src,
+            dst,
+            control,
+        } => {
             let bytes = if (control >> 16) & 1 != 0 { 8 } else { 4 };
             match src_sel {
                 2 | 4 | 5 => Some(CpWrite::Copy { dst, src, bytes }),
-                10 | 11 => Some(CpWrite::Fill { dst, value: src as u32, bytes: 4 }),
+                10 | 11 => Some(CpWrite::Fill {
+                    dst,
+                    value: src as u32,
+                    bytes: 4,
+                }),
                 _ => None,
             }
         }
@@ -183,7 +224,10 @@ impl Visitor for V<'_, '_> {
         if !d.predicated
             && let Some(w) = cp_write(&d.packet)
         {
-            self.cp.push(CpEvent { before_site: self.out.len(), write: w });
+            self.cp.push(CpEvent {
+                before_site: self.out.len(),
+                write: w,
+            });
         }
         if (d.packet.is_draw() || d.packet.is_dispatch()) && !d.predicated {
             self.out.push(OpSite {
@@ -194,13 +238,18 @@ impl Visitor for V<'_, '_> {
                 regs: OpRegs::from_shadow(self.shadow),
             });
         }
-        self.shadow.apply(&d.packet, Some(self.mem as &dyn CommandMemory));
+        self.shadow
+            .apply(&d.packet, Some(self.mem as &dyn CommandMemory));
         Flow::Continue
     }
 }
 
 /// Walks every call with index < `end_call`; pages read by walks of calls in `census` are recorded.
-pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) -> Result<ChainScan, psvi_capture::Error> {
+pub fn scan(
+    cap: &Capture,
+    end_call: u32,
+    census: Option<std::ops::Range<u32>>,
+) -> Result<ChainScan, psvi_capture::Error> {
     let mut shadows: HashMap<u32, RegisterShadow> = HashMap::new();
     let mut walkers: HashMap<bool, Walker> = HashMap::new();
     let mut pending: HashMap<u64, u32> = HashMap::new();
@@ -211,7 +260,11 @@ pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) 
     for i in 0..end_call.min(cap.num_calls()) {
         let rec = cap.call(i)?;
         let (queue, start, dwords, release) = match rec.call() {
-            Call::Submit { queue, address, dwords } => (queue, address, dwords, false),
+            Call::Submit {
+                queue,
+                address,
+                dwords,
+            } => (queue, address, dwords, false),
             Call::ReleaseRewind { rewind } => {
                 if passed.remove(&rewind) {
                     continue;
@@ -222,8 +275,15 @@ pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) 
             _ => continue,
         };
         let in_census = census.as_ref().is_some_and(|r| r.contains(&i));
-        let mem = Mem { mem: cap.memory_at(i), record: in_census.then_some(&recorded) };
-        let walker = walkers.entry(queue != 0).or_insert_with(|| Walker::new(DecodeOptions { compute_queue: queue != 0 }));
+        let mem = Mem {
+            mem: cap.memory_at(i),
+            record: in_census.then_some(&recorded),
+        };
+        let walker = walkers.entry(queue != 0).or_insert_with(|| {
+            Walker::new(DecodeOptions {
+                compute_queue: queue != 0,
+            })
+        });
         let shadow = shadows.entry(queue).or_default();
         let packets = packets.entry(queue).or_default();
         let mut v = V {
@@ -245,7 +305,8 @@ pub fn scan(cap: &Capture, end_call: u32, census: Option<std::ops::Range<u32>>) 
             WalkEnd::Done => {}
             e => {
                 if out.problems.len() < 8 {
-                    out.problems.push(format!("call {i} q{queue:#x} at {start:#x}: {e:?}"));
+                    out.problems
+                        .push(format!("call {i} q{queue:#x} at {start:#x}: {e:?}"));
                 }
             }
         }

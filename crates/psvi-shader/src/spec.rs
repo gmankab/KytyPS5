@@ -54,12 +54,18 @@ pub struct Specialization {
 struct Rd<'a>(&'a [u8]);
 impl Rd<'_> {
     fn u32(&mut self) -> Result<u32> {
-        let (h, t) = self.0.split_at_checked(4).ok_or_else(|| Error::Specialization("truncated".into()))?;
+        let (h, t) = self
+            .0
+            .split_at_checked(4)
+            .ok_or_else(|| Error::Specialization("truncated".into()))?;
         self.0 = t;
         Ok(u32::from_le_bytes(h.try_into().unwrap()))
     }
     fn bool(&mut self) -> Result<bool> {
-        let (h, t) = self.0.split_first().ok_or_else(|| Error::Specialization("truncated".into()))?;
+        let (h, t) = self
+            .0
+            .split_first()
+            .ok_or_else(|| Error::Specialization("truncated".into()))?;
         self.0 = t;
         match h {
             0 => Ok(false),
@@ -123,7 +129,10 @@ impl Specialization {
             });
         }
         if !r.0.is_empty() {
-            return Err(Error::Specialization(format!("{} trailing bytes", r.0.len())));
+            return Err(Error::Specialization(format!(
+                "{} trailing bytes",
+                r.0.len()
+            )));
         }
         Ok(s)
     }
@@ -139,7 +148,11 @@ impl Specialization {
             }
             o.push(b.zero_stride_oob as u8);
             o.push(b.scalar_empty as u8);
-            for v in [b.indirect_root, b.indirect_mapping_offset, b.indirect_search_iterations] {
+            for v in [
+                b.indirect_root,
+                b.indirect_mapping_offset,
+                b.indirect_search_iterations,
+            ] {
                 u(&mut o, v);
             }
             o.push(b.heap_rows as u8);
@@ -165,7 +178,11 @@ impl Specialization {
         }
         u(&mut o, self.samplers.len() as u32);
         for s in &self.samplers {
-            for v in [s.indirect_root, s.indirect_mapping_offset, s.indirect_search_iterations] {
+            for v in [
+                s.indirect_root,
+                s.indirect_mapping_offset,
+                s.indirect_search_iterations,
+            ] {
                 u(&mut o, v);
             }
         }
@@ -175,7 +192,11 @@ impl Specialization {
     /// The oracle dump's SPECIALIZATION section bytes: `u32 nb, ni, ns`, then 9 / 14 / 3 u32 per
     /// buffer / image / sampler, bools as 0/1.
     pub fn to_oracle_bytes(&self) -> Vec<u8> {
-        let mut w: Vec<u32> = vec![self.buffers.len() as u32, self.images.len() as u32, self.samplers.len() as u32];
+        let mut w: Vec<u32> = vec![
+            self.buffers.len() as u32,
+            self.images.len() as u32,
+            self.samplers.len() as u32,
+        ];
         for b in &self.buffers {
             w.extend([
                 b.packed_stride,
@@ -208,7 +229,11 @@ impl Specialization {
             ]);
         }
         for s in &self.samplers {
-            w.extend([s.indirect_root, s.indirect_mapping_offset, s.indirect_search_iterations]);
+            w.extend([
+                s.indirect_root,
+                s.indirect_mapping_offset,
+                s.indirect_search_iterations,
+            ]);
         }
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
@@ -221,15 +246,32 @@ mod tests {
     #[test]
     fn roundtrip_and_oracle_layout() {
         let s = Specialization {
-            buffers: vec![BufferSpec { packed_stride: 16, descriptor_format: 3, heap_rows: true, ..Default::default() }],
-            images: vec![ImageSpec { numeric_class: 1, dimension: 2, mip_count: 5, cube: true, ..Default::default() }],
-            samplers: vec![SamplerSpec { indirect_root: 7, ..Default::default() }],
+            buffers: vec![BufferSpec {
+                packed_stride: 16,
+                descriptor_format: 3,
+                heap_rows: true,
+                ..Default::default()
+            }],
+            images: vec![ImageSpec {
+                numeric_class: 1,
+                dimension: 2,
+                mip_count: 5,
+                cube: true,
+                ..Default::default()
+            }],
+            samplers: vec![SamplerSpec {
+                indirect_root: 7,
+                ..Default::default()
+            }],
         };
         let b = s.encode();
         assert_eq!(b.len(), 12 + 27 + 41 + 12);
         assert_eq!(Specialization::decode(&b).unwrap(), s);
         assert_eq!(s.to_oracle_bytes().len(), 4 * (3 + 9 + 14 + 3));
-        assert_eq!(Specialization::decode(&[]).unwrap(), Specialization::default());
+        assert_eq!(
+            Specialization::decode(&[]).unwrap(),
+            Specialization::default()
+        );
     }
 
     #[test]
@@ -241,7 +283,9 @@ mod tests {
         assert!(Specialization::decode(&b).is_err());
         // Arbitrary bytes never panic.
         for seed in 0u32..2000 {
-            let v: Vec<u8> = (0..(seed % 97)).map(|i| (seed.wrapping_mul(2654435761).wrapping_add(i * 40503) >> 7) as u8).collect();
+            let v: Vec<u8> = (0..(seed % 97))
+                .map(|i| (seed.wrapping_mul(2654435761).wrapping_add(i * 40503) >> 7) as u8)
+                .collect();
             let _ = Specialization::decode(&v);
         }
     }

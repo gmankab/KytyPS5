@@ -44,7 +44,11 @@ pub trait TableReader {
 }
 
 fn probes(size: u64, first: u64, step: u64) -> u64 {
-    if size >= first + 4 { (size - first - 4) / step + 1 } else { 0 }
+    if size >= first + 4 {
+        (size - first - 4) / step + 1
+    } else {
+        0
+    }
 }
 
 fn widen(r: &mut (u64, u64), first: u64, last: u64) {
@@ -109,7 +113,10 @@ pub struct HeapState {
 
 impl HeapState {
     pub fn new() -> Self {
-        Self { draw: 1, ..Default::default() }
+        Self {
+            draw: 1,
+            ..Default::default()
+        }
     }
 
     /// `ImageHeap::BeginDraw`: one per draw or dispatch.
@@ -123,7 +130,12 @@ impl HeapState {
         let before = self.memories.len();
         self.memories.retain_mut(|m| {
             m.idle = if m.draw > sd { 0 } else { m.idle + 1 };
-            m.idle < if m.size < MIN_TABLE_BYTES { 1 } else { LARGE_TABLE_IDLE_FRAMES }
+            m.idle
+                < if m.size < MIN_TABLE_BYTES {
+                    1
+                } else {
+                    LARGE_TABLE_IDLE_FRAMES
+                }
         });
         self.counters.memories_dropped += (before - self.memories.len()) as u64;
         self.suspend_draw = self.draw;
@@ -152,7 +164,9 @@ impl HeapState {
         }
         let first = address & !(PAGE - 1);
         let last = (address + bytes - 1) & !(PAGE - 1);
-        let pages: Vec<u64> = (0..=(last - first) / PAGE).map(|i| first + i * PAGE).collect();
+        let pages: Vec<u64> = (0..=(last - first) / PAGE)
+            .map(|i| first + i * PAGE)
+            .collect();
         self.note_written(&pages);
     }
 
@@ -168,7 +182,13 @@ impl HeapState {
         }
     }
 
-    fn refresh(m: &mut Memory, reader: &dyn TableReader, scratch: &mut Vec<u32>, full: bool, counters: &mut HeapCounters) -> bool {
+    fn refresh(
+        m: &mut Memory,
+        reader: &dyn TableReader,
+        scratch: &mut Vec<u32>,
+        full: bool,
+        counters: &mut HeapCounters,
+    ) -> bool {
         counters.refreshes += 1;
         let origin = m.base & !(PAGE - 1);
         let pages_total = (m.base + m.size).div_ceil(PAGE) - origin / PAGE;
@@ -221,15 +241,28 @@ impl HeapState {
         true
     }
 
-    fn update_probes(v: &mut View, words: &[u32], begin: u64, end: u64, counters: &mut HeapCounters) {
+    fn update_probes(
+        v: &mut View,
+        words: &[u32],
+        begin: u64,
+        end: u64,
+        counters: &mut HeapCounters,
+    ) {
         let r128 = v.root & (1 << 10) != 0;
         let bytes = if r128 { 16 } else { 32 };
-        let mut probe = if begin < v.first + bytes { 0 } else { (begin - v.first - bytes) / v.step + 1 };
+        let mut probe = if begin < v.first + bytes {
+            0
+        } else {
+            (begin - v.first - bytes) / v.step + 1
+        };
         let mut new_kinds: Option<Vec<Descriptor>> = None;
         while probe < v.count && v.first + probe * v.step < end {
             counters.probes_updated += 1;
             let offset = ((v.first + probe * v.step) / 4) as usize;
-            let mut d = Descriptor { dwords: [0; 8], dword_count: 8 };
+            let mut d = Descriptor {
+                dwords: [0; 8],
+                dword_count: 8,
+            };
             let n = (if r128 { 4 } else { 8 }).min(words.len().saturating_sub(offset));
             d.dwords[..n].copy_from_slice(&words[offset..offset + n]);
             let kind = psvi_shader::image_heap_kind(v.root, &mut d);
@@ -245,10 +278,17 @@ impl HeapState {
     }
 
     /// `ImageHeap::Acquire`: `(slot_count, kinds)` or `None` when the table is not resident.
-    pub fn acquire(&mut self, request: &ImageHeapRequest, reader: &dyn TableReader) -> Option<(u32, Arc<[Descriptor]>)> {
+    pub fn acquire(
+        &mut self,
+        request: &ImageHeapRequest,
+        reader: &dyn TableReader,
+    ) -> Option<(u32, Arc<[Descriptor]>)> {
         self.counters.acquires += 1;
         let size = request.size & !3;
-        if request.count == 0 || request.step == 0 || (request.base | request.first | request.step) & 3 != 0 {
+        if request.count == 0
+            || request.step == 0
+            || (request.base | request.first | request.step) & 3 != 0
+        {
             return None;
         }
         if request.root_key & psvi_shader::HEAP_ROOT_VALID == 0 {
@@ -262,13 +302,25 @@ impl HeapState {
             }
             if mi.is_none() {
                 let sd = self.suspend_draw;
-                mi = self.memories.iter().position(|m| m.size == size && m.idle != 0 && m.draw <= sd);
+                mi = self
+                    .memories
+                    .iter()
+                    .position(|m| m.size == size && m.idle != 0 && m.draw <= sd);
                 if mi.is_some() {
                     self.counters.memories_moved += 1;
                 }
             }
             if mi.is_none() {
-                self.memories.push(Memory { base: 0, size: 0, words: Vec::new(), draw: 0, idle: 0, views: Vec::new(), dirty: BTreeSet::new(), all_dirty: true });
+                self.memories.push(Memory {
+                    base: 0,
+                    size: 0,
+                    words: Vec::new(),
+                    draw: 0,
+                    idle: 0,
+                    views: Vec::new(),
+                    dirty: BTreeSet::new(),
+                    all_dirty: true,
+                });
                 self.counters.memories_created += 1;
                 mi = Some(self.memories.len() - 1);
             }
@@ -276,7 +328,8 @@ impl HeapState {
         }
         let i = mi?;
         let full = self.full_refresh;
-        let (memories, scratch, counters) = (&mut self.memories, &mut self.scratch, &mut self.counters);
+        let (memories, scratch, counters) =
+            (&mut self.memories, &mut self.scratch, &mut self.counters);
         let m = &mut memories[i];
         if m.draw != draw {
             if !Self::refresh(m, reader, scratch, full, counters) {
@@ -286,10 +339,20 @@ impl HeapState {
         }
         let bytes = m.size;
         let probe_n = probes(size, request.first, request.step);
-        let limit = if request.count < probe_n { request.count } else { u64::MAX };
-        let first = if limit == u64::MAX { request.first % request.step } else { request.first };
+        let limit = if request.count < probe_n {
+            request.count
+        } else {
+            u64::MAX
+        };
+        let first = if limit == u64::MAX {
+            request.first % request.step
+        } else {
+            request.first
+        };
         let root = request.root_key;
-        let vi = match m.views.iter().position(|v| v.step == request.step && v.first == first && v.limit == limit && v.root == root) {
+        let vi = match m.views.iter().position(|v| {
+            v.step == request.step && v.first == first && v.limit == limit && v.root == root
+        }) {
             Some(vi) => {
                 let (b, e) = std::mem::take(&mut m.views[vi].changed);
                 Self::update_probes(&mut m.views[vi], &m.words, b, e, counters);
@@ -297,7 +360,16 @@ impl HeapState {
             }
             None => {
                 let count = limit.min(probes(bytes, first, request.step));
-                let mut v = View { step: request.step, first, count, limit, root, kind_keys: Vec::new(), kinds: Arc::from(Vec::new()), changed: (0, 0) };
+                let mut v = View {
+                    step: request.step,
+                    first,
+                    count,
+                    limit,
+                    root,
+                    kind_keys: Vec::new(),
+                    kinds: Arc::from(Vec::new()),
+                    changed: (0, 0),
+                };
                 Self::update_probes(&mut v, &m.words, 0, bytes, counters);
                 counters.views_created += 1;
                 m.views.push(v);
@@ -320,7 +392,13 @@ pub struct HeapWalk<'a> {
 
 impl<'a> HeapWalk<'a> {
     pub fn new(state: &'a Mutex<HeapState>, reader: &'a (dyn TableReader + Sync)) -> Self {
-        Self { state, reader, slots: Default::default(), next: AtomicUsize::new(0), acquired: AtomicU32::new(0) }
+        Self {
+            state,
+            reader,
+            slots: Default::default(),
+            next: AtomicUsize::new(0),
+            acquired: AtomicU32::new(0),
+        }
     }
 }
 
@@ -328,7 +406,10 @@ impl HeapWalk<'_> {
     /// The answers this walk got, in acquisition order.
     pub fn answers(&self) -> Vec<(u32, Arc<[Descriptor]>)> {
         let n = self.next.load(Ordering::Relaxed).min(self.slots.len());
-        self.slots[..n].iter().filter_map(|c| c.get().cloned()).collect()
+        self.slots[..n]
+            .iter()
+            .filter_map(|c| c.get().cloned())
+            .collect()
     }
 }
 
@@ -340,7 +421,11 @@ impl ImageHeapSource for HeapWalk<'_> {
         let cell = self.slots.get(i)?;
         let _ = cell.set((slot_count, kinds));
         let k = cell.get()?;
-        Some(ImageHeapView { slots: FAKE_SLOTS, slot_count: k.0, kinds: &k.1 })
+        Some(ImageHeapView {
+            slots: FAKE_SLOTS,
+            slot_count: k.0,
+            kinds: &k.1,
+        })
     }
 }
 
@@ -402,11 +487,27 @@ mod tests {
     fn requests_are_validated_and_rows_allocate_in_order() {
         let mut s = HeapState::new();
         let m = Mem(vec![0; 1024], 0x10000);
-        let bad = ImageHeapRequest { base: 0x10000, size: 4096, step: 0, first: 0, count: 1, root_image: 0, root_key: psvi_shader::HEAP_ROOT_VALID };
+        let bad = ImageHeapRequest {
+            base: 0x10000,
+            size: 4096,
+            step: 0,
+            first: 0,
+            count: 1,
+            root_image: 0,
+            root_key: psvi_shader::HEAP_ROOT_VALID,
+        };
         assert!(s.acquire(&bad, &m).is_none());
-        let no_key = ImageHeapRequest { step: 32, root_key: 0, ..bad };
+        let no_key = ImageHeapRequest {
+            step: 32,
+            root_key: 0,
+            ..bad
+        };
         assert!(s.acquire(&no_key, &m).is_none());
-        let unmapped = ImageHeapRequest { base: 0x90000, step: 32, ..bad };
+        let unmapped = ImageHeapRequest {
+            base: 0x90000,
+            step: 32,
+            ..bad
+        };
         assert!(s.acquire(&unmapped, &m).is_none());
         let rows = HeapRows::default();
         assert_eq!(rows.acquire(1, 0, 10).map(|r| r.0), Some(0));
@@ -418,7 +519,15 @@ mod tests {
     fn idle_tables_leave_at_suspend_points() {
         let mut s = HeapState::new();
         let m = Mem(vec![0; 1024], 0x10000);
-        let r = ImageHeapRequest { base: 0x10000, size: 4096, step: 32, first: 0, count: 128, root_image: 0, root_key: psvi_shader::HEAP_ROOT_VALID | 2 };
+        let r = ImageHeapRequest {
+            base: 0x10000,
+            size: 4096,
+            step: 32,
+            first: 0,
+            count: 128,
+            root_image: 0,
+            root_key: psvi_shader::HEAP_ROOT_VALID | 2,
+        };
         let got = s.acquire(&r, &m);
         if !psvi_shader::available() {
             // Stub library: classification is unavailable but bookkeeping still works.

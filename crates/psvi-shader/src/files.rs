@@ -24,6 +24,10 @@ pub fn store_file(path: &Path) -> Option<PathBuf> {
 
 /// The `.recipes` file next to the store.
 pub fn recipes_file(path: &Path) -> Option<PathBuf> {
-    let dir = if path.is_file() { path.parent()?.to_path_buf() } else { path.to_path_buf() };
+    let dir = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
     find_ext(&dir, "recipes").or_else(|| find_ext(&dir.join("_PipelineCache"), "recipes"))
 }

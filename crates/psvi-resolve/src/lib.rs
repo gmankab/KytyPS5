@@ -12,10 +12,12 @@ pub mod derive;
 pub mod dirty;
 pub mod heap;
 pub mod oracle;
+pub mod output;
 pub mod programs;
 pub mod regs;
 pub mod resolve;
 pub mod run;
+pub mod stage;
 pub mod verify;
 
 #[derive(Debug, thiserror::Error)]

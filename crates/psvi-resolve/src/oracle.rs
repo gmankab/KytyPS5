@@ -91,7 +91,12 @@ impl OpRecord {
             raw_pgm,
             slots,
             pipeline_key_hash: u64_at(b, 0x1E0),
-            params: [u32_at(b, 0x350), u32_at(b, 0x354), u32_at(b, 0x358), u32_at(b, 0x35C)],
+            params: [
+                u32_at(b, 0x350),
+                u32_at(b, 0x354),
+                u32_at(b, 0x358),
+                u32_at(b, 0x35C),
+            ],
             indirect_args_addr: u64_at(b, 0x360),
         }
     }
@@ -128,7 +133,9 @@ impl Oracle {
         let rd = |p: &Path| std::fs::read(p).map_err(|e| Error::Io(p.display().to_string(), e));
         let ops_b = rd(&dir.join("ops.bin"))?;
         if ops_b.len() % OP_RECORD != 0 {
-            return Err(Error::Oracle("ops.bin size is not a multiple of 1024".into()));
+            return Err(Error::Oracle(
+                "ops.bin size is not a multiple of 1024".into(),
+            ));
         }
         let ops: Vec<OpRecord> = ops_b.chunks_exact(OP_RECORD).map(OpRecord::parse).collect();
         let snaps = match std::fs::read(dir.join("snapshots").join("snapshots.bin")) {
@@ -153,7 +160,10 @@ pub fn parse_snapshots(b: &[u8]) -> Result<HashMap<(u64, u32), SnapRecord>> {
         }
         let len = u32_at(b, at + 4) as usize;
         let start = at + 8;
-        let end = start.checked_add(len).filter(|&e| e <= b.len()).ok_or_else(|| bad("truncated record"))?;
+        let end = start
+            .checked_add(len)
+            .filter(|&e| e <= b.len())
+            .ok_or_else(|| bad("truncated record"))?;
         if len < 32 {
             return Err(bad("short record"));
         }
@@ -173,11 +183,19 @@ pub fn parse_snapshots(b: &[u8]) -> Result<HashMap<(u64, u32), SnapRecord>> {
             let tag = u32_at(b, p);
             let n = u32_at(b, p + 4) as usize;
             let q = p + 8;
-            let qe = q.checked_add(n).filter(|&e| e <= end).ok_or_else(|| bad("section overruns record"))?;
+            let qe = q
+                .checked_add(n)
+                .filter(|&e| e <= end)
+                .ok_or_else(|| bad("section overruns record"))?;
             let payload = &b[q..qe];
             match tag {
                 1 => r.core = payload.to_vec(),
-                2 => r.user_data = payload.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect(),
+                2 => {
+                    r.user_data = payload
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                        .collect()
+                }
                 3 => r.specialization = payload.to_vec(),
                 4 => r.indirect_tables = payload.to_vec(),
                 5 => r.misc = payload.to_vec(),
@@ -202,25 +220,37 @@ pub struct Core {
 
 impl Core {
     pub fn decode(b: &[u8]) -> Option<Self> {
-        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let w: Vec<u32> = b
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         if w.len() < 4 {
             return None;
         }
         let (nb, ni, ns, nf) = (w[0] as usize, w[1] as usize, w[2] as usize, w[3] as usize);
-        let need = 4usize.checked_add((nb + ni + ns).checked_mul(9)?)?.checked_add(nf)?;
+        let need = 4usize
+            .checked_add((nb + ni + ns).checked_mul(9)?)?
+            .checked_add(nf)?;
         if need != w.len() {
             return None;
         }
         let mut at = 4;
         let mut take = |n: usize| -> Vec<[u32; 9]> {
-            let v = (0..n).map(|k| w[at + 9 * k..at + 9 * k + 9].try_into().unwrap()).collect();
+            let v = (0..n)
+                .map(|k| w[at + 9 * k..at + 9 * k + 9].try_into().unwrap())
+                .collect();
             at += 9 * n;
             v
         };
         let buffers = take(nb);
         let images = take(ni);
         let samplers = take(ns);
-        Some(Self { buffers, images, samplers, flat: w[4 + 9 * (nb + ni + ns)..].to_vec() })
+        Some(Self {
+            buffers,
+            images,
+            samplers,
+            flat: w[4 + 9 * (nb + ni + ns)..].to_vec(),
+        })
     }
 }
 

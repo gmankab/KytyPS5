@@ -24,7 +24,12 @@ impl PoolBounds {
         let total = m.read_u64(psvi_title::guest(g.total_u64)).ok()?;
         let count = m.read_u32(psvi_title::guest(g.count_u32)).ok()?;
         let chunk_size = m.read_u32(psvi_title::guest(g.chunk_size_u32)).ok()?;
-        (base != 0 && total != 0).then_some(Self { base, total, count, chunk_size })
+        (base != 0 && total != 0).then_some(Self {
+            base,
+            total,
+            count,
+            chunk_size,
+        })
     }
 
     pub fn contains(&self, addr: u64) -> bool {
@@ -33,7 +38,10 @@ impl PoolBounds {
 }
 
 /// Guest pages written by the memory records of calls in `calls`.
-pub fn written_pages(cap: &Capture, calls: std::ops::Range<u32>) -> Result<BTreeSet<u64>, psvi_capture::Error> {
+pub fn written_pages(
+    cap: &Capture,
+    calls: std::ops::Range<u32>,
+) -> Result<BTreeSet<u64>, psvi_capture::Error> {
     let mut out = BTreeSet::new();
     for i in calls {
         if cap.call_kind(i) != Some(psvi_capture::CallKind::Memory) {
@@ -94,9 +102,15 @@ impl Census {
 
     pub fn print(&self, title: &str) {
         let tot: u64 = self.buckets.iter().flatten().map(|b| b.pages).sum();
-        println!("  {title}: {tot} pages ({:.1} MiB)", tot as f64 * PAGE as f64 / 1048576.0);
+        println!(
+            "  {title}: {tot} pages ({:.1} MiB)",
+            tot as f64 * PAGE as f64 / 1048576.0
+        );
         for (r, rn) in ["pool ", "other"].iter().enumerate() {
-            for (w, wn) in ["CPU-changed this frame", "unchanged this frame  "].iter().enumerate() {
+            for (w, wn) in ["CPU-changed this frame", "unchanged this frame  "]
+                .iter()
+                .enumerate()
+            {
                 let b = self.buckets[r][w];
                 println!(
                     "    {rn} {wn}: {:>7} pages {:>8.1} MiB in {:>6} ranges",
@@ -115,8 +129,15 @@ mod tests {
 
     #[test]
     fn buckets_and_ranges() {
-        let pool = PoolBounds { base: 0x10000, total: 0x4000, count: 4, chunk_size: 0x1000 };
-        let pages: BTreeSet<u64> = [0x10000, 0x11000, 0x13000, 0x20000, 0x21000].into_iter().collect();
+        let pool = PoolBounds {
+            base: 0x10000,
+            total: 0x4000,
+            count: 4,
+            chunk_size: 0x1000,
+        };
+        let pages: BTreeSet<u64> = [0x10000, 0x11000, 0x13000, 0x20000, 0x21000]
+            .into_iter()
+            .collect();
         let written: BTreeSet<u64> = [0x11000, 0x21000].into_iter().collect();
         let c = Census::build(&pages, Some(pool), &written);
         assert_eq!(c.buckets[0][0].pages, 1); // pool changed: 0x11000

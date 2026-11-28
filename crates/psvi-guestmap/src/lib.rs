@@ -57,7 +57,11 @@ pub enum Error {
     #[error("guest range {start:#x}..{end:#x} collides with an existing mapping of this process")]
     Collision { start: u64, end: u64 },
     #[error("mmap of guest range {start:#x}..{end:#x} failed: {err}")]
-    Map { start: u64, end: u64, err: std::io::Error },
+    Map {
+        start: u64,
+        end: u64,
+        err: std::io::Error,
+    },
     #[error("too many reserved pages hash to one guard slot")]
     GuardOverflow,
     #[error("capture: {0}")]
@@ -155,7 +159,10 @@ pub struct GuestMap<'c> {
 
 impl std::fmt::Debug for GuestMap<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GuestMap").field("ordinal", &self.ordinal).field("regions", &self.regions.len()).finish()
+        f.debug_struct("GuestMap")
+            .field("ordinal", &self.ordinal)
+            .field("regions", &self.regions.len())
+            .finish()
     }
 }
 
@@ -190,7 +197,11 @@ impl<'c> GuestMap<'c> {
         let mut regions = Vec::with_capacity(spans.len());
         let mut pages = 0usize;
         for &(s, e) in &spans {
-            regions.push(Region { start: s, len: e - s, first_page: pages });
+            regions.push(Region {
+                start: s,
+                len: e - s,
+                first_page: pages,
+            });
             pages += ((e - s) / PAGE) as usize;
         }
         let guard: Arc<[AtomicU16]> = (0..GUARD_SLOTS).map(|_| AtomicU16::new(0)).collect();
@@ -244,7 +255,10 @@ impl<'c> GuestMap<'c> {
     }
 
     fn page_index(&self, addr: u64) -> Option<usize> {
-        let i = self.regions.partition_point(|r| r.start <= addr).checked_sub(1)?;
+        let i = self
+            .regions
+            .partition_point(|r| r.start <= addr)
+            .checked_sub(1)?;
         let r = &self.regions[i];
         (addr < r.start + r.len).then(|| r.first_page + ((addr - r.start) / PAGE) as usize)
     }
@@ -256,21 +270,35 @@ impl<'c> GuestMap<'c> {
 
     /// Makes the page holding `addr` hold the capture's bytes. Returns false outside the map.
     pub fn ensure(&self, addr: u64) -> bool {
-        let Some(idx) = self.page_index(addr) else { return false };
+        let Some(idx) = self.page_index(addr) else {
+            return false;
+        };
         if self.state[idx].load(Ordering::Acquire) & ST_POPULATED != 0 {
             return true;
         }
         let page = addr & !(PAGE - 1);
-        let _g = self.locks[idx % LOCK_STRIPES].lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.locks[idx % LOCK_STRIPES]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.state[idx].load(Ordering::Acquire) & ST_POPULATED != 0 {
             return true;
         }
         let mut buf = [0u8; PAGE as usize];
-        if self.cap.memory_at(self.ordinal).read(page, &mut buf).is_err() {
+        if self
+            .cap
+            .memory_at(self.ordinal)
+            .read(page, &mut buf)
+            .is_err()
+        {
             self.stats.populate_failures.fetch_add(1, Ordering::Relaxed);
             buf.fill(0);
         }
-        if let Some(list) = self.overlay.lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
+        if let Some(list) = self
+            .overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&page)
+        {
             for (off, bytes) in list {
                 let o = *off as usize;
                 buf[o..o + bytes.len()].copy_from_slice(bytes);
@@ -303,7 +331,9 @@ impl<'c> GuestMap<'c> {
         self.stats.read_calls.fetch_add(1, Ordering::Relaxed);
         let mut done = 0usize;
         while done < out.len() {
-            let Some(a) = addr.checked_add(done as u64) else { return false };
+            let Some(a) = addr.checked_add(done as u64) else {
+                return false;
+            };
             let n = ((PAGE - (a & (PAGE - 1))) as usize).min(out.len() - done);
             if !self.ensure(a) {
                 return false;
@@ -339,7 +369,9 @@ impl<'c> GuestMap<'c> {
         let mut done = 0usize;
         let mut ok = true;
         while done < data.len() {
-            let Some(a) = addr.checked_add(done as u64) else { return false };
+            let Some(a) = addr.checked_add(done as u64) else {
+                return false;
+            };
             let page = a & !(PAGE - 1);
             let off = (a - page) as usize;
             let n = (PAGE as usize - off).min(data.len() - done);
@@ -360,7 +392,9 @@ impl<'c> GuestMap<'c> {
     }
 
     fn invalidate_page(&mut self, page: u64) -> bool {
-        let Some(idx) = self.page_index(page) else { return false };
+        let Some(idx) = self.page_index(page) else {
+            return false;
+        };
         if self.state[idx].load(Ordering::Relaxed) & ST_POPULATED == 0 {
             return false;
         }
@@ -375,7 +409,10 @@ impl<'c> GuestMap<'c> {
     /// guest pages those records wrote and their physical aliases, sorted.
     pub fn advance(&mut self, to: u32) -> Result<Vec<u64>> {
         if to < self.ordinal {
-            return Err(Error::Backwards { from: self.ordinal, to });
+            return Err(Error::Backwards {
+                from: self.ordinal,
+                to,
+            });
         }
         let cap = self.cap;
         let mut written: Vec<u64> = Vec::new();
@@ -431,7 +468,11 @@ impl<'c> GuestMap<'c> {
     /// Marks every page unpopulated and releases its memory (for a fresh read census).
     pub fn invalidate_all(&mut self) {
         for i in 0..self.regions.len() {
-            let (start, len, first) = (self.regions[i].start, self.regions[i].len, self.regions[i].first_page);
+            let (start, len, first) = (
+                self.regions[i].start,
+                self.regions[i].len,
+                self.regions[i].first_page,
+            );
             for k in 0..(len / PAGE) as usize {
                 if self.state[first + k].load(Ordering::Relaxed) & ST_POPULATED != 0 {
                     self.state[first + k].store(0, Ordering::Relaxed);
@@ -458,7 +499,11 @@ impl<'c> GuestMap<'c> {
 
     /// Bytes currently populated.
     pub fn populated_bytes(&self) -> u64 {
-        self.state.iter().filter(|s| s.load(Ordering::Relaxed) & ST_POPULATED != 0).count() as u64 * PAGE
+        self.state
+            .iter()
+            .filter(|s| s.load(Ordering::Relaxed) & ST_POPULATED != 0)
+            .count() as u64
+            * PAGE
     }
 }
 
@@ -483,7 +528,10 @@ mod os {
                 start as *mut libc::c_void,
                 len as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+                libc::MAP_PRIVATE
+                    | libc::MAP_ANONYMOUS
+                    | libc::MAP_NORESERVE
+                    | libc::MAP_FIXED_NOREPLACE,
                 -1,
                 0,
             )
@@ -491,15 +539,25 @@ mod os {
         if p == libc::MAP_FAILED {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EEXIST) {
-                return Err(Error::Collision { start, end: start + len });
+                return Err(Error::Collision {
+                    start,
+                    end: start + len,
+                });
             }
-            return Err(Error::Map { start, end: start + len, err });
+            return Err(Error::Map {
+                start,
+                end: start + len,
+                err,
+            });
         }
         if p as u64 != start {
             // Old kernels ignore the flag and treat the address as a hint.
             // SAFETY: p/len is the mapping just created.
             unsafe { libc::munmap(p, len as usize) };
-            return Err(Error::Collision { start, end: start + len });
+            return Err(Error::Collision {
+                start,
+                end: start + len,
+            });
         }
         Ok(())
     }
@@ -530,7 +588,13 @@ mod os {
     pub fn release(start: u64, len: u64) {
         // SAFETY: the range is our reservation; MADV_DONTNEED on private anonymous memory only
         // discards contents.
-        unsafe { libc::madvise(start as *mut libc::c_void, len as usize, libc::MADV_DONTNEED) };
+        unsafe {
+            libc::madvise(
+                start as *mut libc::c_void,
+                len as usize,
+                libc::MADV_DONTNEED,
+            )
+        };
     }
 
     pub fn unmap(start: u64, len: u64) {
@@ -567,7 +631,10 @@ mod tests {
     }
 
     fn open(dir: &std::path::Path) -> Capture {
-        let o = psvi_capture::OpenOptions { cache_dir: None, ..Default::default() };
+        let o = psvi_capture::OpenOptions {
+            cache_dir: None,
+            ..Default::default()
+        };
         Capture::open_with(dir, &o).unwrap()
     }
 
@@ -583,7 +650,10 @@ mod tests {
         s.add_range(direct_range(base, 3 * 4096, 0), a);
         // An alias of the same physical memory.
         s.add_range(direct_range(base + 0x100_0000, 3 * 4096, 0), vec![0u8; 0]);
-        s.push(SynthCall::Memory(vec![(base + 4096, 0x3333_3333u32.to_le_bytes().to_vec())]));
+        s.push(SynthCall::Memory(vec![(
+            base + 4096,
+            0x3333_3333u32.to_le_bytes().to_vec(),
+        )]));
         s.push(SynthCall::SuspendPoint);
         s.write(&dir).unwrap();
         let cap = open(&dir);
@@ -607,7 +677,10 @@ mod tests {
         // Remap works after teardown.
         let m2 = GuestMap::new(&cap, 0).unwrap();
         // Collision: a second map over the same addresses fails cleanly.
-        assert!(matches!(GuestMap::new(&cap, 0), Err(Error::Collision { .. })));
+        assert!(matches!(
+            GuestMap::new(&cap, 0),
+            Err(Error::Collision { .. })
+        ));
         drop(m2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -619,7 +692,10 @@ mod tests {
         let mut s = SynthCapture::new();
         s.add_range(direct_range(base, 2 * 4096, 0x10_0000), vec![7u8; 2 * 4096]);
         s.push(SynthCall::SuspendPoint);
-        s.push(SynthCall::Memory(vec![(base + 8, 0xdead_beefu32.to_le_bytes().to_vec())]));
+        s.push(SynthCall::Memory(vec![(
+            base + 8,
+            0xdead_beefu32.to_le_bytes().to_vec(),
+        )]));
         s.push(SynthCall::SuspendPoint);
         s.write(&dir).unwrap();
         let cap = open(&dir);

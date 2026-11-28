@@ -14,7 +14,11 @@ fn first_ops_match_the_oracle() {
         return;
     }
     let get = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let (Some(c), Some(o), Some(s)) = (get("PSVI_CAPTURE"), get("PSVI_ORACLE"), get("PSVI_SHADER_STORE")) else {
+    let (Some(c), Some(o), Some(s)) = (
+        get("PSVI_CAPTURE"),
+        get("PSVI_ORACLE"),
+        get("PSVI_SHADER_STORE"),
+    ) else {
         eprintln!("SKIP: PSVI_CAPTURE / PSVI_ORACLE / PSVI_SHADER_STORE unset");
         return;
     };
@@ -22,7 +26,12 @@ fn first_ops_match_the_oracle() {
     let cap = psvi_capture::Capture::open(&c).unwrap();
     let oracle = Oracle::open(&o).unwrap();
     let programs = Programs::open(&s).unwrap();
-    let cfg = RunConfig { max_frames: Some(1), max_ops: 500, examples_per_class: 2, ..Default::default() };
+    let cfg = RunConfig {
+        max_frames: Some(1),
+        max_ops: 500,
+        examples_per_class: 2,
+        ..Default::default()
+    };
     let rep = run(&cap, Some(&oracle), &programs, &cfg).unwrap();
     let (mut compared, mut exact) = (0, 0);
     for f in rep.frames.values() {

@@ -61,14 +61,26 @@ impl<'a> WalkerGuard<'a> {
     pub fn install(counts: Arc<[AtomicU16]>, load: Box<LoadFn<'a>>) -> Result<WalkerGuard<'a>> {
         need_lib()?;
         if counts.len() != GUARD_SLOTS {
-            return Err(Error::Argument(format!("guard table needs {GUARD_SLOTS} slots, got {}", counts.len())));
+            return Err(Error::Argument(format!(
+                "guard table needs {GUARD_SLOTS} slots, got {}",
+                counts.len()
+            )));
         }
         // SAFETY (lifetime erasure): the closure is only called through ACTIVE while this handle
         // lives; Drop disables the guard and clears ACTIVE before freeing it, so 'a outlives every
         // call. The transmute changes only the trait object's lifetime bound.
-        let load: Box<LoadFn<'static>> = unsafe { std::mem::transmute::<Box<LoadFn<'a>>, Box<LoadFn<'static>>>(load) };
+        let load: Box<LoadFn<'static>> =
+            unsafe { std::mem::transmute::<Box<LoadFn<'a>>, Box<LoadFn<'static>>>(load) };
         let state = Box::into_raw(Box::new(GuardState { counts, load }));
-        if ACTIVE.compare_exchange(std::ptr::null_mut(), state, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if ACTIVE
+            .compare_exchange(
+                std::ptr::null_mut(),
+                state,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             // SAFETY: we just created `state` and nobody else saw it.
             drop(unsafe { Box::from_raw(state) });
             return Err(Error::GuardBusy);
@@ -76,14 +88,19 @@ impl<'a> WalkerGuard<'a> {
         // SAFETY: `state` is live; AtomicU16 has the layout of u16; the table stays alive (Arc held
         // in the state) until drop disables the guard first.
         let counts_ptr = unsafe { (*state).counts.as_ptr() } as *const u16;
-        let st = unsafe { sys::kyty_shader_set_walker_guard(counts_ptr, GUARD_SLOTS as u64, Some(guard_tramp), 1) };
+        let st = unsafe {
+            sys::kyty_shader_set_walker_guard(counts_ptr, GUARD_SLOTS as u64, Some(guard_tramp), 1)
+        };
         if let Err(e) = check(st, None) {
             ACTIVE.store(std::ptr::null_mut(), Ordering::Release);
             // SAFETY: the library rejected the table, so nothing references `state`.
             drop(unsafe { Box::from_raw(state) });
             return Err(e);
         }
-        Ok(WalkerGuard { state, _load: std::marker::PhantomData })
+        Ok(WalkerGuard {
+            state,
+            _load: std::marker::PhantomData,
+        })
     }
 }
 
@@ -102,5 +119,8 @@ impl Drop for WalkerGuard<'_> {
 pub fn install_walker_fault_handler() -> Result<()> {
     need_lib()?;
     // SAFETY: no arguments; the caller upholds "at startup" (documented).
-    check(unsafe { sys::kyty_shader_install_walker_fault_handler() }, None)
+    check(
+        unsafe { sys::kyty_shader_install_walker_fault_handler() },
+        None,
+    )
 }

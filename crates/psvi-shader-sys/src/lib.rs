@@ -54,7 +54,10 @@ pub struct kyty_shader_error {
 }
 impl Default for kyty_shader_error {
     fn default() -> Self {
-        Self { code: 0, message: [0; KYTY_SHADER_ERROR_MESSAGE_SIZE] }
+        Self {
+            code: 0,
+            message: [0; KYTY_SHADER_ERROR_MESSAGE_SIZE],
+        }
     }
 }
 
@@ -212,8 +215,9 @@ pub struct kyty_shader_descriptor {
     pub dword_count: u32,
 }
 
-pub type kyty_shader_read_fn =
-    Option<unsafe extern "C" fn(user: *mut c_void, address: u64, values: *mut u32, count: u32) -> c_int>;
+pub type kyty_shader_read_fn = Option<
+    unsafe extern "C" fn(user: *mut c_void, address: u64, values: *mut u32, count: u32) -> c_int,
+>;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -348,7 +352,8 @@ pub struct kyty_shader_walk_output {
     pub reserved: u32,
 }
 
-pub type kyty_shader_guard_load_fn = Option<unsafe extern "C" fn(address: u64, value: *mut u32) -> c_int>;
+pub type kyty_shader_guard_load_fn =
+    Option<unsafe extern "C" fn(address: u64, value: *mut u32) -> c_int>;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -665,7 +670,10 @@ mod stub_defaults {
     }
     impl StubDefault for kyty_shader_host_profile {
         fn stub() -> Self {
-            Self { struct_size: core::mem::size_of::<Self>() as u32, ..Default::default() }
+            Self {
+                struct_size: core::mem::size_of::<Self>() as u32,
+                ..Default::default()
+            }
         }
     }
 }
@@ -841,12 +849,24 @@ mod tests {
         assert_eq!(size_of::<kyty_shader_rect_parameter>(), 12);
         assert_eq!(size_of::<kyty_shader_recipes_info>(), 32);
         assert_eq!(size_of::<kyty_shader_gpu_forward>(), 16);
-        assert_eq!(core::mem::offset_of!(kyty_shader_walk_output, uniform_fill), 88);
-        assert_eq!(core::mem::offset_of!(kyty_shader_walk_output, specialization), 120);
-        assert_eq!(core::mem::offset_of!(kyty_shader_walk_output, walker_loads), 144);
+        assert_eq!(
+            core::mem::offset_of!(kyty_shader_walk_output, uniform_fill),
+            88
+        );
+        assert_eq!(
+            core::mem::offset_of!(kyty_shader_walk_output, specialization),
+            120
+        );
+        assert_eq!(
+            core::mem::offset_of!(kyty_shader_walk_output, walker_loads),
+            144
+        );
         assert_eq!(core::mem::offset_of!(kyty_shader_recipe, module_id), 96);
         assert_eq!(core::mem::offset_of!(kyty_shader_recipe, input_info), 104);
-        assert_eq!(core::mem::offset_of!(kyty_shader_module_info, descriptor_mask), 320);
+        assert_eq!(
+            core::mem::offset_of!(kyty_shader_module_info, descriptor_mask),
+            320
+        );
     }
 
     #[test]

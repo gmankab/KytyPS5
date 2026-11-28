@@ -36,7 +36,9 @@ fn main() {
                     Some(m) => panic!(
                         "kyty_shader.h ABI major {m} != {BINDINGS_ABI_MAJOR} of these bindings; update psvi-shader-sys"
                     ),
-                    None => println!("cargo:warning=kyty_shader.h: KYTY_SHADER_ABI_MAJOR not found"),
+                    None => {
+                        println!("cargo:warning=kyty_shader.h: KYTY_SHADER_ABI_MAJOR not found")
+                    }
                 }
             }
             Err(e) => println!("cargo:warning=cannot read {}: {e}", header.display()),

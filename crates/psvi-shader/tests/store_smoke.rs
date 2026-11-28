@@ -33,10 +33,16 @@ fn store_read_translate_emit_identical() {
     let Some(dir) = store_dir() else { return };
     init(false, true).unwrap();
     let v = version().unwrap();
-    eprintln!("library {:#x} caps {:#x} label {}", v.abi_version, v.capabilities, v.build_label);
+    eprintln!(
+        "library {:#x} caps {:#x} label {}",
+        v.abi_version, v.capabilities, v.build_label
+    );
     let store = Store::open(&files::store_file(&dir).expect("no .shaders")).unwrap();
     let info = store.info().unwrap();
-    eprintln!("store: {} records, {} modules", info.record_count, info.module_count);
+    eprintln!(
+        "store: {} records, {} modules",
+        info.record_count, info.module_count
+    );
     assert!(info.module_count > 0);
 
     // A module record with a plan: plan loads and round-trips.
@@ -66,7 +72,9 @@ fn store_read_translate_emit_identical() {
         if r.code.is_empty() || !r.input_info_usable {
             continue;
         }
-        let Ok(mi) = store.find_module(r.module_id) else { continue };
+        let Ok(mi) = store.find_module(r.module_id) else {
+            continue;
+        };
         let stored = store.load_module(mi).unwrap();
         let prog = r.translate(info.profile).unwrap();
         let m = prog.emit(r.specialization, r.window, info.profile).unwrap();
@@ -77,7 +85,10 @@ fn store_read_translate_emit_identical() {
         let s = Specialization::decode(r.specialization).unwrap();
         assert_eq!(s.encode(), r.specialization);
         let push = stored.info().unwrap().push_data_start_dword;
-        assert_eq!(r.key.module_id(push, r.specialization).unwrap(), r.module_id);
+        assert_eq!(
+            r.key.module_id(push, r.specialization).unwrap(),
+            r.module_id
+        );
         checked += 1;
         if checked == 3 {
             break;

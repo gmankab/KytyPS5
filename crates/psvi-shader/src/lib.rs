@@ -104,15 +104,27 @@ fn check(status: c_int, err: Option<&sys::kyty_shader_error>) -> Result<()> {
     }
     let message = err
         .map(|e| {
-            let bytes: Vec<u8> = e.message.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            let bytes: Vec<u8> = e
+                .message
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect();
             String::from_utf8_lossy(&bytes).into_owned()
         })
         .unwrap_or_default();
-    Err(Error::Library { status: Status::from_raw(status), message })
+    Err(Error::Library {
+        status: Status::from_raw(status),
+        message,
+    })
 }
 
 fn need_lib() -> Result<()> {
-    if sys::AVAILABLE { Ok(()) } else { Err(Error::Unavailable) }
+    if sys::AVAILABLE {
+        Ok(())
+    } else {
+        Err(Error::Unavailable)
+    }
 }
 
 /// Library version and capabilities.
@@ -146,12 +158,18 @@ pub fn version() -> Result<VersionInfo> {
         String::new()
     } else {
         // SAFETY: the header documents build_label as a static NUL-terminated string.
-        unsafe { CStr::from_ptr(v.build_label) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(v.build_label) }
+            .to_string_lossy()
+            .into_owned()
     };
     if v.abi_version >> 16 != sys::KYTY_SHADER_ABI_MAJOR {
         return Err(Error::Library {
             status: Status::Abi,
-            message: format!("library ABI {:#x}, bindings major {}", v.abi_version, sys::KYTY_SHADER_ABI_MAJOR),
+            message: format!(
+                "library ABI {:#x}, bindings major {}",
+                v.abi_version,
+                sys::KYTY_SHADER_ABI_MAJOR
+            ),
         });
     }
     Ok(VersionInfo {
@@ -197,7 +215,11 @@ impl Blob {
         let mut n = 0usize;
         // SAFETY: self.0 is a live blob; data lives as long as the blob.
         let p = unsafe { sys::kyty_shader_blob_data(self.0, &mut n) };
-        if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } }
+        if p.is_null() || n == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(p, n) }
+        }
     }
 }
 impl Drop for Blob {
@@ -225,7 +247,11 @@ impl ProgramKey {
             stage: self.stage,
             user_data_count: self.user_data_count,
             hash: self.hash,
-            static_state: if self.static_state.is_empty() { ptr::null() } else { self.static_state.as_ptr() },
+            static_state: if self.static_state.is_empty() {
+                ptr::null()
+            } else {
+                self.static_state.as_ptr()
+            },
             static_state_count: self.static_state.len() as u32,
             reserved: 0,
         }
@@ -238,9 +264,15 @@ impl ProgramKey {
             Vec::new()
         } else {
             // SAFETY: guaranteed by the caller.
-            unsafe { std::slice::from_raw_parts(k.static_state, k.static_state_count as usize) }.to_vec()
+            unsafe { std::slice::from_raw_parts(k.static_state, k.static_state_count as usize) }
+                .to_vec()
         };
-        Self { stage: k.stage, user_data_count: k.user_data_count, hash: k.hash, static_state }
+        Self {
+            stage: k.stage,
+            user_data_count: k.user_data_count,
+            hash: k.hash,
+            static_state,
+        }
     }
 
     /// The oracle's / emulator's program key hash: XXH3_64 over the packed little-endian
@@ -269,7 +301,10 @@ impl ProgramKey {
         let k = self.raw();
         let mut out = ptr::null_mut();
         // SAFETY: `k` valid for the call; `out` receives an owned blob on success.
-        check(unsafe { sys::kyty_shader_program_key_serialize(&k, &mut out) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_program_key_serialize(&k, &mut out) },
+            None,
+        )?;
         Ok(Blob(out))
     }
 
@@ -317,7 +352,11 @@ pub struct TranslateInput<'a> {
 }
 
 fn ptr_or_null<T>(s: &[T]) -> *const T {
-    if s.is_empty() { ptr::null() } else { s.as_ptr() }
+    if s.is_empty() {
+        ptr::null()
+    } else {
+        s.as_ptr()
+    }
 }
 
 /// Translates guest code to a program + resource plan. Thread-safe; reads only the given buffers.
@@ -359,6 +398,8 @@ fn translate_raw(raw: &sys::kyty_shader_translate_input, profile: HostProfile) -
 
 /// The fields of `ShaderComputeInputInfo` (library ABI 1.1).
 pub use sys::kyty_shader_compute_input_fields as ComputeInputFields;
+/// `kyty_shader_module_info.info_flags` bit: the module reaches guest memory through device addresses.
+pub const INFO_USES_DEVICE_ADDRESS: u64 = sys::KYTY_SHADER_INFO_USES_DEVICE_ADDRESS;
 
 /// This build's `ShaderComputeInputInfo` bytes (a translation's `input_info`) from its fields.
 pub fn compute_input_info(fields: &ComputeInputFields) -> Result<Vec<u8>> {
@@ -367,7 +408,16 @@ pub fn compute_input_info(fields: &ComputeInputFields) -> Result<Vec<u8>> {
     f.struct_size = std::mem::size_of::<ComputeInputFields>() as u32;
     let mut out = vec![0u8; v.compute_input_info_size as usize];
     // SAFETY: `f` valid; `out` holds `out.len()` writable bytes as declared.
-    check(unsafe { sys::kyty_shader_compute_input_info(&f, out.as_mut_ptr() as *mut c_void, out.len() as u32) }, None)?;
+    check(
+        unsafe {
+            sys::kyty_shader_compute_input_info(
+                &f,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+            )
+        },
+        None,
+    )?;
     Ok(out)
 }
 
@@ -393,14 +443,22 @@ impl CallProgram {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: `raw` points to buffers that outlive the call (copied by the library).
-        check(unsafe { sys::kyty_shader_call_program_create(&raw, profile, &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe { sys::kyty_shader_call_program_create(&raw, profile, &mut out, &mut err) },
+            Some(&err),
+        )?;
         Ok(Self(out))
     }
 
     /// Resolves the callees for these inputs and returns that link's plan.
     ///
     /// GUEST MEMORY: as [`WalkScratch::walk`] (the x86 walker reads the SRT at guest addresses).
-    pub fn link(&mut self, user_data: &[u32], shader_base: u64, memory: &dyn GuestReader) -> Result<CallLink> {
+    pub fn link(
+        &mut self,
+        user_data: &[u32],
+        shader_base: u64,
+        memory: &dyn GuestReader,
+    ) -> Result<CallLink> {
         let mem_ref: &dyn GuestReader = memory;
         // SAFETY: zeroed is a valid bit pattern (null pointers, zeros).
         let mut raw: sys::kyty_shader_walk_input = unsafe { std::mem::zeroed() };
@@ -417,13 +475,23 @@ impl CallProgram {
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: handle live and exclusively borrowed; `raw` and the reader reference on this
         // stack frame outlive the synchronous call; out pointers are writable.
-        let st = unsafe { sys::kyty_shader_call_program_link(self.0, &raw, &mut plan, &mut link, &mut code, &mut n, &mut err) };
+        let st = unsafe {
+            sys::kyty_shader_call_program_link(
+                self.0, &raw, &mut plan, &mut link, &mut code, &mut n, &mut err,
+            )
+        };
         check(st, Some(&err))?;
-        let function_code = if code.is_null() { Vec::new() } else {
+        let function_code = if code.is_null() {
+            Vec::new()
+        } else {
             // SAFETY: `n` dwords valid until the next link call (we copy now).
             unsafe { std::slice::from_raw_parts(code, n as usize) }.to_vec()
         };
-        Ok(CallLink { plan: Plan(plan), link_id: link, function_code })
+        Ok(CallLink {
+            plan: Plan(plan),
+            link_id: link,
+            function_code,
+        })
     }
 }
 
@@ -436,7 +504,12 @@ impl Drop for CallProgram {
 
 impl ProgramKey {
     /// Module id with the linked function code of a call program.
-    pub fn module_id_with_code(&self, push_data_start_dword: u32, specialization: &[u8], function_code: &[u32]) -> Result<u64> {
+    pub fn module_id_with_code(
+        &self,
+        push_data_start_dword: u32,
+        specialization: &[u8],
+        function_code: &[u32],
+    ) -> Result<u64> {
         let k = self.raw();
         let mut id = 0u64;
         let mut err = sys::kyty_shader_error::default();
@@ -469,18 +542,34 @@ impl Program {
     pub fn plan(&self) -> Result<Plan> {
         let mut out = ptr::null_mut();
         // SAFETY: self.0 live; out receives a new plan handle.
-        check(unsafe { sys::kyty_shader_program_get_plan(self.0, &mut out) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_program_get_plan(self.0, &mut out) },
+            None,
+        )?;
         Ok(Plan(out))
     }
 
     /// Emits SPIR-V for one specialization (a later emit re-translates first; see header).
-    pub fn emit(&self, specialization: &[u8], window: PushWindow, profile: HostProfile) -> Result<Module> {
+    pub fn emit(
+        &self,
+        specialization: &[u8],
+        window: PushWindow,
+        profile: HostProfile,
+    ) -> Result<Module> {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: the header allows concurrent emits on one program; the C side takes a non-const
         // pointer only to hand out its cached translation under its own lock.
         let st = unsafe {
-            sys::kyty_shader_emit(self.0, specialization.as_ptr(), specialization.len(), window, profile, &mut out, &mut err)
+            sys::kyty_shader_emit(
+                self.0,
+                specialization.as_ptr(),
+                specialization.len(),
+                window,
+                profile,
+                &mut out,
+                &mut err,
+            )
         };
         check(st, Some(&err))?;
         Ok(Module(out))
@@ -549,9 +638,15 @@ impl Plan {
     }
 
     pub fn info(&self) -> Result<PlanInfo> {
-        let mut i = PlanInfo { struct_size: std::mem::size_of::<PlanInfo>() as u32, ..Default::default() };
+        let mut i = PlanInfo {
+            struct_size: std::mem::size_of::<PlanInfo>() as u32,
+            ..Default::default()
+        };
         // SAFETY: self.0 live, `i` writable with struct_size set.
-        check(unsafe { sys::kyty_shader_plan_get_info(self.0, &mut i) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_plan_get_info(self.0, &mut i) },
+            None,
+        )?;
         Ok(i)
     }
 
@@ -559,7 +654,10 @@ impl Plan {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_plan_serialize(self.0, &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe { sys::kyty_shader_plan_serialize(self.0, &mut out, &mut err) },
+            Some(&err),
+        )?;
         Ok(Blob(out))
     }
 
@@ -569,7 +667,12 @@ impl Plan {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: bytes valid for the call.
-        check(unsafe { sys::kyty_shader_plan_deserialize(bytes.as_ptr(), bytes.len(), &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe {
+                sys::kyty_shader_plan_deserialize(bytes.as_ptr(), bytes.len(), &mut out, &mut err)
+            },
+            Some(&err),
+        )?;
         Ok(Plan(out))
     }
 }
@@ -587,7 +690,11 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 fn module_slice<T>(p: *const T, n: usize) -> &'static [T] {
-    if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } }
+    if p.is_null() || n == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p, n) }
+    }
 }
 
 impl Module {
@@ -603,7 +710,10 @@ impl Module {
         let mut i: ModuleInfo = unsafe { std::mem::zeroed() };
         i.struct_size = std::mem::size_of::<ModuleInfo>() as u32;
         // SAFETY: self.0 live, `i` writable.
-        check(unsafe { sys::kyty_shader_module_get_info(self.0, &mut i) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_module_get_info(self.0, &mut i) },
+            None,
+        )?;
         Ok(i)
     }
 
@@ -703,10 +813,16 @@ pub fn vertex_fetch_format(raw_format: u32) -> u32 {
 }
 
 pub const WALK_DIRECT_TABLE_READS: u32 = sys::KYTY_SHADER_WALK_DIRECT_TABLE_READS;
-pub const WALK_CAPTURE_SPECIALIZATION_READS: u32 = sys::KYTY_SHADER_WALK_CAPTURE_SPECIALIZATION_READS;
+pub const WALK_CAPTURE_SPECIALIZATION_READS: u32 =
+    sys::KYTY_SHADER_WALK_CAPTURE_SPECIALIZATION_READS;
 pub const WALK_SPECULATIVE: u32 = sys::KYTY_SHADER_WALK_SPECULATIVE;
 
-unsafe extern "C" fn read_tramp(user: *mut c_void, address: u64, values: *mut u32, count: u32) -> c_int {
+unsafe extern "C" fn read_tramp(
+    user: *mut c_void,
+    address: u64,
+    values: *mut u32,
+    count: u32,
+) -> c_int {
     if user.is_null() || values.is_null() {
         return 0;
     }
@@ -715,7 +831,8 @@ unsafe extern "C" fn read_tramp(user: *mut c_void, address: u64, values: *mut u3
     // `count` writable dwords per the header.
     let reader: &&dyn GuestReader = unsafe { &*(user as *const &dyn GuestReader) };
     let out = unsafe { std::slice::from_raw_parts_mut(values, count as usize) };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.read(address, out))).unwrap_or(false) as c_int
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.read(address, out)))
+        .unwrap_or(false) as c_int
 }
 
 unsafe extern "C" fn heap_tramp(
@@ -730,7 +847,9 @@ unsafe extern "C" fn heap_tramp(
     // returned `kinds` borrow that source, so they stay valid until the walk returns as required.
     let src: &&dyn ImageHeapSource = unsafe { &*(user as *const &dyn ImageHeapSource) };
     let req = unsafe { &*request };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.acquire(req))).ok().flatten();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.acquire(req)))
+        .ok()
+        .flatten();
     match r {
         Some(v) => {
             // SAFETY: `view` is writable per the header.
@@ -764,7 +883,12 @@ unsafe extern "C" fn rows_tramp(
     // out pointers are writable per the header; the rows slice borrows the source, which outlives
     // the walk call as required.
     let src: &&dyn HeapRowSource = unsafe { &*(user as *const &dyn HeapRowSource) };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.acquire(shader, source, count))).ok().flatten() {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        src.acquire(shader, source, count)
+    }))
+    .ok()
+    .flatten()
+    {
         Some((f, r)) => {
             unsafe {
                 *first = f;
@@ -794,10 +918,15 @@ unsafe extern "C" fn reject_tramp(
     let text = if reason.is_null() {
         String::new()
     } else {
-        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(reason as *const u8, reason_size) }).into_owned()
+        String::from_utf8_lossy(unsafe {
+            std::slice::from_raw_parts(reason as *const u8, reason_size)
+        })
+        .into_owned()
     };
     let v = unsafe { &*value };
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.reject(shader, source, row, v, &text)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        src.reject(shader, source, row, v, &text)
+    }));
 }
 
 /// Per-thread walk state. `Send` (may move between threads), not `Sync`.
@@ -814,8 +943,14 @@ impl WalkScratch {
         need_lib()?;
         let mut out = ptr::null_mut();
         // SAFETY: out receives a new scratch.
-        check(unsafe { sys::kyty_shader_walk_scratch_create(&mut out) }, None)?;
-        Ok(Self { raw: out, _not_sync: PhantomData })
+        check(
+            unsafe { sys::kyty_shader_walk_scratch_create(&mut out) },
+            None,
+        )?;
+        Ok(Self {
+            raw: out,
+            _not_sync: PhantomData,
+        })
     }
 
     /// Walks `plan` for one draw/dispatch.
@@ -836,17 +971,37 @@ impl WalkScratch {
             user_data_count: input.user_data.len() as u32,
             reserved0: 0,
             shader_base: input.shader_base,
-            memory_user: mem_ref.as_ref().map_or(ptr::null_mut(), |r| r as *const &dyn GuestReader as *mut c_void),
-            read_memory: if mem_ref.is_some() { Some(read_tramp) } else { None },
+            memory_user: mem_ref.as_ref().map_or(ptr::null_mut(), |r| {
+                r as *const &dyn GuestReader as *mut c_void
+            }),
+            read_memory: if mem_ref.is_some() {
+                Some(read_tramp)
+            } else {
+                None
+            },
             workgroup_counts: wg.as_ref().map_or(ptr::null(), |w| w.as_ptr()),
             indirect_args_address: input.indirect_args_address,
-            image_heap_user: heap_ref
-                .as_ref()
-                .map_or(ptr::null_mut(), |r| r as *const &dyn ImageHeapSource as *mut c_void),
-            image_heap: if heap_ref.is_some() { Some(heap_tramp) } else { None },
-            heap_rows_user: rows_ref.as_ref().map_or(ptr::null_mut(), |r| r as *const &dyn HeapRowSource as *mut c_void),
-            heap_rows: if rows_ref.is_some() { Some(rows_tramp) } else { None },
-            heap_row_reject: if rows_ref.is_some() { Some(reject_tramp) } else { None },
+            image_heap_user: heap_ref.as_ref().map_or(ptr::null_mut(), |r| {
+                r as *const &dyn ImageHeapSource as *mut c_void
+            }),
+            image_heap: if heap_ref.is_some() {
+                Some(heap_tramp)
+            } else {
+                None
+            },
+            heap_rows_user: rows_ref.as_ref().map_or(ptr::null_mut(), |r| {
+                r as *const &dyn HeapRowSource as *mut c_void
+            }),
+            heap_rows: if rows_ref.is_some() {
+                Some(rows_tramp)
+            } else {
+                None
+            },
+            heap_row_reject: if rows_ref.is_some() {
+                Some(reject_tramp)
+            } else {
+                None
+            },
         };
         // SAFETY: zeroed is a valid bit pattern for the output struct (null pointers, zeros).
         let mut out: sys::kyty_shader_walk_output = unsafe { std::mem::zeroed() };
@@ -856,7 +1011,10 @@ impl WalkScratch {
         // the guest-memory precondition is documented on this function and is the caller's.
         let st = unsafe { sys::kyty_shader_walk(plan.0, &raw_in, self.raw, &mut out, &mut err) };
         check(st, Some(&err))?;
-        Ok(WalkOutput { raw: out, _scratch: PhantomData })
+        Ok(WalkOutput {
+            raw: out,
+            _scratch: PhantomData,
+        })
     }
 }
 impl Drop for WalkScratch {
@@ -884,7 +1042,11 @@ pub struct WalkOutput<'s> {
 fn out_slice<'s, T>(p: *const T, n: u32) -> &'s [T] {
     // SAFETY: the header says these arrays are owned by the scratch and valid until its next walk
     // or release; the 's borrow of the scratch enforces exactly that.
-    if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n as usize) } }
+    if p.is_null() || n == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p, n as usize) }
+    }
 }
 
 impl<'s> WalkOutput<'s> {
@@ -913,7 +1075,10 @@ impl<'s> WalkOutput<'s> {
     }
     /// (address, bytes) pairs.
     pub fn specialization_reads(&self) -> &'s [u64] {
-        out_slice(self.raw.specialization_reads, self.raw.specialization_read_count.saturating_mul(2))
+        out_slice(
+            self.raw.specialization_reads,
+            self.raw.specialization_read_count.saturating_mul(2),
+        )
     }
     pub fn branch_union(&self) -> u32 {
         self.raw.branch_union
@@ -930,7 +1095,9 @@ impl<'s> WalkOutput<'s> {
             &[]
         } else {
             // SAFETY: as out_slice.
-            unsafe { std::slice::from_raw_parts(self.raw.specialization, self.raw.specialization_size) }
+            unsafe {
+                std::slice::from_raw_parts(self.raw.specialization, self.raw.specialization_size)
+            }
         }
     }
     pub fn specialization_hash(&self) -> u64 {
@@ -938,7 +1105,10 @@ impl<'s> WalkOutput<'s> {
     }
     /// Every walker load: (address, value) pairs flattened (value in the low 32 bits).
     pub fn walker_loads(&self) -> &'s [u64] {
-        out_slice(self.raw.walker_loads, self.raw.walker_load_count.saturating_mul(2))
+        out_slice(
+            self.raw.walker_loads,
+            self.raw.walker_load_count.saturating_mul(2),
+        )
     }
 }
 
@@ -982,7 +1152,8 @@ pub struct StoreInfo {
 }
 
 fn cpath(path: &Path) -> Result<CString> {
-    CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::Argument("path contains NUL".into()))
+    CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| Error::Argument("path contains NUL".into()))
 }
 
 /// Read-only shader store (`.shaders`).
@@ -998,7 +1169,10 @@ impl Store {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: c is a NUL-terminated path valid for the call.
-        check(unsafe { sys::kyty_shader_store_open(c.as_ptr(), &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe { sys::kyty_shader_store_open(c.as_ptr(), &mut out, &mut err) },
+            Some(&err),
+        )?;
         Ok(Store(out))
     }
 
@@ -1007,7 +1181,10 @@ impl Store {
         let mut i: sys::kyty_shader_store_info = unsafe { std::mem::zeroed() };
         i.struct_size = std::mem::size_of::<sys::kyty_shader_store_info>() as u32;
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_store_get_info(self.0, &mut i) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_store_get_info(self.0, &mut i) },
+            None,
+        )?;
         Ok(StoreInfo {
             max_compute_shared_memory: i.max_compute_shared_memory,
             keyed_stamp: i.keyed_stamp,
@@ -1026,7 +1203,10 @@ impl Store {
         // SAFETY: plain-data struct (null pointers valid).
         let mut r: sys::kyty_shader_store_record = unsafe { std::mem::zeroed() };
         // SAFETY: self.0 live, r writable.
-        check(unsafe { sys::kyty_shader_store_get_record(self.0, index, &mut r) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_store_get_record(self.0, index, &mut r) },
+            None,
+        )?;
         let kind = match r.type_ {
             sys::KYTY_SHADER_RECORD_MODULE => RecordKind::Module,
             sys::KYTY_SHADER_RECORD_GRAPHICS_PIPELINE => RecordKind::GraphicsPipeline,
@@ -1048,7 +1228,10 @@ impl Store {
     pub fn find_module(&self, module_id: u64) -> Result<u32> {
         let mut i = 0u32;
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_store_find_module(self.0, module_id, &mut i) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_store_find_module(self.0, module_id, &mut i) },
+            None,
+        )?;
         Ok(i)
     }
 
@@ -1056,7 +1239,10 @@ impl Store {
         let k = key.raw();
         let mut i = 0u32;
         // SAFETY: k borrows key for the call.
-        check(unsafe { sys::kyty_shader_store_find_program(self.0, &k, &mut i) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_store_find_program(self.0, &k, &mut i) },
+            None,
+        )?;
         Ok(i)
     }
 
@@ -1064,7 +1250,10 @@ impl Store {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_store_load_module(self.0, index, &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe { sys::kyty_shader_store_load_module(self.0, index, &mut out, &mut err) },
+            Some(&err),
+        )?;
         Ok(Module(out))
     }
 
@@ -1072,7 +1261,10 @@ impl Store {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_store_load_plan(self.0, index, &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe { sys::kyty_shader_store_load_plan(self.0, index, &mut out, &mut err) },
+            Some(&err),
+        )?;
         Ok(Plan(out))
     }
 }
@@ -1116,7 +1308,10 @@ impl Recipe<'_> {
         let mut ti: sys::kyty_shader_translate_input = unsafe { std::mem::zeroed() };
         ti.struct_size = std::mem::size_of::<sys::kyty_shader_translate_input>() as u32;
         // SAFETY: raw recipe pointers alias the open recipes handle borrowed by 'a.
-        check(unsafe { sys::kyty_shader_recipe_translate_input(&self.raw, &mut ti) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_recipe_translate_input(&self.raw, &mut ti) },
+            None,
+        )?;
         translate_raw(&ti, profile)
     }
 }
@@ -1137,7 +1332,10 @@ impl Recipes {
         let mut out = ptr::null_mut();
         let mut err = sys::kyty_shader_error::default();
         // SAFETY: c valid for the call.
-        check(unsafe { sys::kyty_shader_recipes_open(c.as_ptr(), &mut out, &mut err) }, Some(&err))?;
+        check(
+            unsafe { sys::kyty_shader_recipes_open(c.as_ptr(), &mut out, &mut err) },
+            Some(&err),
+        )?;
         Ok(Recipes(out))
     }
 
@@ -1147,7 +1345,10 @@ impl Recipes {
             ..Default::default()
         };
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_recipes_get_info(self.0, &mut i) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_recipes_get_info(self.0, &mut i) },
+            None,
+        )?;
         Ok(RecipesInfo {
             code_count: i.code_count,
             variant_count: i.variant_count,
@@ -1161,7 +1362,10 @@ impl Recipes {
         // SAFETY: plain-data struct.
         let mut r: sys::kyty_shader_recipe = unsafe { std::mem::zeroed() };
         // SAFETY: self.0 live.
-        check(unsafe { sys::kyty_shader_recipes_get(self.0, index, &mut r) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_recipes_get(self.0, index, &mut r) },
+            None,
+        )?;
         Ok(Recipe {
             // SAFETY: static_state owned by the recipes handle.
             key: unsafe { ProgramKey::from_raw(&r.key) },
@@ -1183,7 +1387,10 @@ impl Recipes {
         let mut p: *const u8 = ptr::null();
         let mut n = 0u32;
         // SAFETY: self.0 live; the key bytes live as long as the handle.
-        check(unsafe { sys::kyty_shader_recipes_get_pipeline(self.0, index, &mut p, &mut n) }, None)?;
+        check(
+            unsafe { sys::kyty_shader_recipes_get_pipeline(self.0, index, &mut p, &mut n) },
+            None,
+        )?;
         Ok(module_slice(p, n as usize))
     }
 }
@@ -1199,7 +1406,12 @@ pub fn store_variant() -> Result<String> {
     need_lib()?;
     let mut buf = [0 as c_char; 64];
     // SAFETY: buf writable with the given capacity.
-    check(unsafe { sys::kyty_shader_store_variant(buf.as_mut_ptr(), buf.len()) }, None)?;
+    check(
+        unsafe { sys::kyty_shader_store_variant(buf.as_mut_ptr(), buf.len()) },
+        None,
+    )?;
     // SAFETY: the library NUL-terminates within the capacity.
-    Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned())
 }

@@ -7,6 +7,11 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = ["plan"]
+# Adapter from the resolve output to psvi-plan's input model.
+plan = ["dep:psvi-plan"]
+
 [dependencies]
 psvi-capture.workspace = true
 psvi-pm4.workspace = true
@@ -14,6 +19,7 @@ psvi-title.workspace = true
 psvi-ir.workspace = true
 psvi-scan.workspace = true
 psvi-desc.workspace = true
+psvi-plan = { path = "../psvi-plan", optional = true }
 psvi-shader = { path = "../psvi-shader" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 thiserror.workspace = true

@@ -17,7 +17,13 @@ fn env_path(k: &str) -> Option<PathBuf> {
 }
 
 fn print_frame(f: u32, s: &FrameStats) {
-    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    let pct = |a: usize, b: usize| {
+        if b == 0 {
+            0.0
+        } else {
+            100.0 * a as f64 / b as f64
+        }
+    };
     println!(
         "  frame {f}: scan ops {}, resolved {}, zero-work skipped {}; oracle ops {}: compared {}, exact {} ({:.2}%); stages compared {}, exact {} ({:.2}%); heap stages {} exact {}; keys exact {}, user data exact {}",
         s.scan_ops,
@@ -45,9 +51,16 @@ fn print_frame(f: u32, s: &FrameStats) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let arg = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let (Some(cap_dir), Some(store_dir)) = (env_path("PSVI_CAPTURE"), env_path("PSVI_SHADER_STORE")) else {
+    let (Some(cap_dir), Some(store_dir)) =
+        (env_path("PSVI_CAPTURE"), env_path("PSVI_SHADER_STORE"))
+    else {
         eprintln!("set PSVI_CAPTURE and PSVI_SHADER_STORE (PSVI_ORACLE optional)");
         return ExitCode::from(2);
     };
@@ -94,7 +107,10 @@ fn main() -> ExitCode {
         for (a, b) in o.ops.iter().zip(&o2.ops) {
             let differs = a.status != b.status
                 || a.pipeline_key_hash != b.pipeline_key_hash
-                || a.slots.iter().zip(&b.slots).any(|(x, y)| x.snapshot_hash != y.snapshot_hash || x.module_id != y.module_id);
+                || a.slots
+                    .iter()
+                    .zip(&b.slots)
+                    .any(|(x, y)| x.snapshot_hash != y.snapshot_hash || x.module_id != y.module_id);
             if differs {
                 unstable.insert(a.ordinal);
             }
@@ -111,14 +127,18 @@ fn main() -> ExitCode {
     let cfg = RunConfig {
         max_frames: arg("--frames").and_then(|v| v.parse().ok()),
         max_ops: arg("--max-ops").and_then(|v| v.parse().ok()).unwrap_or(0),
-        timing_threads: arg("--threads").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default(),
+        timing_threads: arg("--threads")
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_default(),
         timing_repeats: arg("--repeats").and_then(|v| v.parse().ok()).unwrap_or(3),
         timing_frame: arg("--timing-frame").and_then(|v| v.parse().ok()),
         census: flag("--census"),
         unstable,
         examples_per_class: arg("--examples").and_then(|v| v.parse().ok()).unwrap_or(4),
         late_memory: !flag("--no-late-memory"),
-        late_slack: arg("--late-slack").and_then(|v| v.parse().ok()).unwrap_or(0),
+        late_slack: arg("--late-slack")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
         cp_writes: !flag("--no-cp-writes"),
         full_heap_refresh: flag("--full-heap-refresh"),
         alt: alt_map,

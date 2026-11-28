@@ -30,7 +30,13 @@ impl GpuDirty {
         let mut s = start;
         let mut e = start.saturating_add(bytes);
         // Merge with every range that touches [s, e].
-        let touching: Vec<(u64, u64)> = self.ranges.range(..=e).rev().take_while(|(_, re)| **re >= s).map(|(&a, &b)| (a, b)).collect();
+        let touching: Vec<(u64, u64)> = self
+            .ranges
+            .range(..=e)
+            .rev()
+            .take_while(|(_, re)| **re >= s)
+            .map(|(&a, &b)| (a, b))
+            .collect();
         for (a, b) in touching {
             self.ranges.remove(&a);
             s = s.min(a);
@@ -45,7 +51,13 @@ impl GpuDirty {
             return;
         }
         let end = start.saturating_add(bytes);
-        let hit: Vec<(u64, u64)> = self.ranges.range(..end).rev().take_while(|(_, re)| **re > start).map(|(&a, &b)| (a, b)).collect();
+        let hit: Vec<(u64, u64)> = self
+            .ranges
+            .range(..end)
+            .rev()
+            .take_while(|(_, re)| **re > start)
+            .map(|(&a, &b)| (a, b))
+            .collect();
         for (a, b) in hit {
             self.ranges.remove(&a);
             if a < start {
@@ -70,7 +82,10 @@ impl GpuDirty {
     /// Any byte of `[start, start + bytes)` GPU-written?
     pub fn overlaps(&self, start: u64, bytes: u64) -> bool {
         let end = start.saturating_add(bytes);
-        self.ranges.range(..end).next_back().is_some_and(|(_, &re)| re > start)
+        self.ranges
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, &re)| re > start)
     }
 }
 

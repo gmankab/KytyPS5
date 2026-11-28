@@ -3,7 +3,7 @@
 //! translating its recipe. Plans are loaded once and shared (`Plan` is `Sync`).
 
 use crate::{Error, Result};
-use psvi_shader::{HostProfile, Plan, ProgramKey, RecordKind, Recipes, Store, files};
+use psvi_shader::{HostProfile, Plan, ProgramKey, Recipes, RecordKind, Store, files};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,18 @@ pub struct Programs {
     /// (program key hash, XXH3 of the serialized specialization) -> compiled module ids.
     modules: HashMap<(u64, u64), Vec<u64>>,
     /// Module id -> (push-data start, shader-data dwords) from the store's module info.
-    layouts: Mutex<HashMap<u64, Option<(u32, u32)>>>,
+    layouts: Mutex<HashMap<u64, Option<ModuleFacts>>>,
+}
+
+/// What the resolve output needs of a compiled module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModuleFacts {
+    pub push_start: u32,
+    pub shader_data_dwords: u32,
+    /// Reaches guest memory through the address page table.
+    pub device_address: bool,
+    /// Stores through device addresses.
+    pub address_writes: bool,
 }
 
 /// A program ready to walk.
@@ -39,14 +50,17 @@ pub struct ProgramRef {
 impl Programs {
     /// `dir`: a pipeline-cache directory (or a .shaders file next to the .recipes file).
     pub fn open(dir: &Path) -> Result<Self> {
-        let sp = files::store_file(dir).ok_or_else(|| Error::Input(format!("no .shaders under {}", dir.display())))?;
+        let sp = files::store_file(dir)
+            .ok_or_else(|| Error::Input(format!("no .shaders under {}", dir.display())))?;
         let store = Store::open(&sp)?;
         let info = store.info()?;
         let mut by_hash = HashMap::new();
         for i in 0..info.record_count {
             let r = store.record(i)?;
             if r.kind == RecordKind::Module && r.plan_size > 0 {
-                by_hash.entry(r.key.packed_hash()).or_insert((r.key, Source::Store(i)));
+                by_hash
+                    .entry(r.key.packed_hash())
+                    .or_insert((r.key, Source::Store(i)));
             }
         }
         let recipes = files::recipes_file(dir).and_then(|p| Recipes::open(&p).ok());
@@ -55,14 +69,21 @@ impl Programs {
             let ri = rc.info()?;
             for i in 0..ri.variant_count {
                 let r = rc.get(i)?;
-                let ids: &mut Vec<u64> = modules.entry((r.key.packed_hash(), xxhash_rust::xxh3::xxh3_64(r.specialization))).or_default();
+                let ids: &mut Vec<u64> = modules
+                    .entry((
+                        r.key.packed_hash(),
+                        xxhash_rust::xxh3::xxh3_64(r.specialization),
+                    ))
+                    .or_default();
                 if !ids.contains(&r.module_id) {
                     ids.push(r.module_id);
                 }
                 if r.code.is_empty() || !r.input_info_usable {
                     continue;
                 }
-                by_hash.entry(r.key.packed_hash()).or_insert((r.key.clone(), Source::Recipe(i)));
+                by_hash
+                    .entry(r.key.packed_hash())
+                    .or_insert((r.key.clone(), Source::Recipe(i)));
             }
         }
         Ok(Self {
@@ -100,7 +121,11 @@ impl Programs {
     pub fn get(&self, key_hash: u64) -> Option<ProgramRef> {
         let (key, src) = self.by_hash.get(&key_hash)?;
         if let Some(p) = self.plans.lock().unwrap().get(&key_hash) {
-            return p.clone().map(|plan| ProgramRef { key: key.clone(), plan, from_recipe: matches!(src, Source::Recipe(_)) });
+            return p.clone().map(|plan| ProgramRef {
+                key: key.clone(),
+                plan,
+                from_recipe: matches!(src, Source::Recipe(_)),
+            });
         }
         let plan = match *src {
             Source::Store(i) => self.store.load_plan(i).ok(),
@@ -113,7 +138,11 @@ impl Programs {
         }
         .map(Arc::new);
         self.plans.lock().unwrap().insert(key_hash, plan.clone());
-        plan.map(|plan| ProgramRef { key: key.clone(), plan, from_recipe: matches!(src, Source::Recipe(_)) })
+        plan.map(|plan| ProgramRef {
+            key: key.clone(),
+            plan,
+            from_recipe: matches!(src, Source::Recipe(_)),
+        })
     }
 
     /// The module the old renderer's `FindModule` selects for this program, specialization and
@@ -121,10 +150,20 @@ impl Programs {
     /// push-data start equals `Window::StartFor(its shader-data size, stage)`. `None` when it
     /// would compile one. The pixel stage is bound first and takes the window's end; the vertex
     /// stage gets the window the pixel module left.
-    pub fn module_for(&self, key_hash: u64, stage: u32, window: (u32, u32), specialization: &[u8]) -> Option<u64> {
-        let ids = self.modules.get(&(key_hash, xxhash_rust::xxh3::xxh3_64(specialization)))?;
+    pub fn module_for(
+        &self,
+        key_hash: u64,
+        stage: u32,
+        window: (u32, u32),
+        specialization: &[u8],
+    ) -> Option<u64> {
+        let ids = self
+            .modules
+            .get(&(key_hash, xxhash_rust::xxh3::xxh3_64(specialization)))?;
         ids.iter().copied().find(|&id| {
-            let Some((start, size)) = self.layout(id) else { return false };
+            let Some((start, size)) = self.layout(id) else {
+                return false;
+            };
             let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
                 u32::MAX
             } else if stage == 2 {
@@ -138,6 +177,12 @@ impl Programs {
 
     /// (push-data start, shader-data dwords) of a stored module.
     pub fn layout(&self, module_id: u64) -> Option<(u32, u32)> {
+        self.facts(module_id)
+            .map(|f| (f.push_start, f.shader_data_dwords))
+    }
+
+    /// Facts of a stored module (from its compiled info; loaded once).
+    pub fn facts(&self, module_id: u64) -> Option<ModuleFacts> {
         if let Some(v) = self.layouts.lock().unwrap().get(&module_id) {
             return *v;
         }
@@ -147,7 +192,12 @@ impl Programs {
             .ok()
             .and_then(|i| self.store.load_module(i).ok())
             .and_then(|m| m.info().ok())
-            .map(|i| (i.push_data_start_dword, i.shader_data_dwords));
+            .map(|i| ModuleFacts {
+                push_start: i.push_data_start_dword,
+                shader_data_dwords: i.shader_data_dwords,
+                device_address: i.info_flags & psvi_shader::INFO_USES_DEVICE_ADDRESS != 0,
+                address_writes: i.has_address_writes != 0,
+            });
         self.layouts.lock().unwrap().insert(module_id, v);
         v
     }

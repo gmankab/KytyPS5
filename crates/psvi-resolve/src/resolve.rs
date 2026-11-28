@@ -3,7 +3,9 @@
 
 use crate::heap::HeapRows;
 use psvi_guestmap::GuestMap;
-use psvi_shader::{Descriptor, GuestReader, Plan, ProgramKey, Specialization, WalkInput, WalkScratch};
+use psvi_shader::{
+    Descriptor, GuestReader, Plan, ProgramKey, Specialization, WalkInput, WalkScratch,
+};
 use serde::{Deserialize, Serialize};
 
 /// Reads for the materializer's tables go through the guest map (populating pages).
@@ -57,6 +59,12 @@ pub struct ResolvedStage {
     pub walker_loads: u32,
     /// Guest byte range of every bound buffer (V# base, size) with what the shader does to it.
     pub buffer_ranges: Vec<BufferRange>,
+    pub buffers: Vec<[u32; 4]>,
+    /// T# and its dword count.
+    pub images: Vec<([u32; 8], u32)>,
+    pub image_access: Vec<psvi_shader::Access>,
+    pub samplers: Vec<[u32; 4]>,
+    pub flat_srt: Vec<u32>,
 }
 
 /// One bound buffer's guest range and access.
@@ -72,7 +80,14 @@ pub fn vsharp_range(d: &[u32; 8]) -> (u64, u64) {
     let base = (u64::from(d[0]) | (u64::from(d[1]) << 32)) & 0xffff_ffff_ffff;
     let stride = u64::from((d[1] >> 16) & 0x3fff);
     let records = u64::from(d[2]);
-    (base, if stride == 0 { records } else { stride * records })
+    (
+        base,
+        if stride == 0 {
+            records
+        } else {
+            stride * records
+        },
+    )
 }
 
 fn push_desc(o: &mut Vec<u8>, d: &Descriptor) {
@@ -99,6 +114,7 @@ pub fn resolve_stage(
     rows: Option<&HeapRows>,
     req: &StageRequest<'_>,
     record_loads: Option<&mut Vec<u64>>,
+    oracle_bytes: bool,
 ) -> psvi_shader::Result<ResolvedStage> {
     let input = WalkInput {
         flags,
@@ -111,35 +127,55 @@ pub fn resolve_stage(
         heap_rows: rows.map(|h| h as &dyn psvi_shader::HeapRowSource),
     };
     let out = scratch.walk(plan, &input)?;
-    let mut core = Vec::new();
-    let (b, i, s, f) = (out.buffers(), out.images(), out.samplers(), out.flattened_srt());
-    for n in [b.len(), i.len(), s.len(), f.len()] {
-        u(&mut core, n as u32);
-    }
-    for d in b.iter().chain(i).chain(s) {
-        push_desc(&mut core, d);
-    }
-    for w in f {
-        u(&mut core, *w);
-    }
-    let tables = out.indirect_tables();
-    let mut it = Vec::new();
-    u(&mut it, tables.len() as u32);
-    for t in &tables {
-        for v in [t.root_resource, t.header_word, t.entries.len() as u32, t.class_index.len() as u32] {
-            u(&mut it, v);
+    let (b, i, s, f) = (
+        out.buffers(),
+        out.images(),
+        out.samplers(),
+        out.flattened_srt(),
+    );
+    let (mut core, mut it, mut misc) = (Vec::new(), Vec::new(), Vec::new());
+    if oracle_bytes {
+        for n in [b.len(), i.len(), s.len(), f.len()] {
+            u(&mut core, n as u32);
         }
-        for e in t.entries {
-            push_desc(&mut it, e);
+        for d in b.iter().chain(i).chain(s) {
+            push_desc(&mut core, d);
         }
-        for c in t.class_index {
-            u(&mut it, *c);
+        for w in f {
+            u(&mut core, *w);
         }
-    }
-    let uf = out.uniform_fill();
-    let mut misc = Vec::new();
-    for v in [out.branch_union(), uf.kind, uf.resource, uf.group_stride[0], uf.group_stride[1], uf.group_stride[2], uf.words, uf.value, uf.bounded_elements] {
-        u(&mut misc, v);
+        let tables = out.indirect_tables();
+        u(&mut it, tables.len() as u32);
+        for t in &tables {
+            for v in [
+                t.root_resource,
+                t.header_word,
+                t.entries.len() as u32,
+                t.class_index.len() as u32,
+            ] {
+                u(&mut it, v);
+            }
+            for e in t.entries {
+                push_desc(&mut it, e);
+            }
+            for c in t.class_index {
+                u(&mut it, *c);
+            }
+        }
+        let uf = out.uniform_fill();
+        for v in [
+            out.branch_union(),
+            uf.kind,
+            uf.resource,
+            uf.group_stride[0],
+            uf.group_stride[1],
+            uf.group_stride[2],
+            uf.words,
+            uf.value,
+            uf.bounded_elements,
+        ] {
+            u(&mut misc, v);
+        }
     }
     let spec = out.specialization().to_vec();
     let loads = out.walker_loads();
@@ -147,15 +183,51 @@ pub fn resolve_stage(
         rec.extend(loads.chunks_exact(2).map(|c| c[0]));
     }
     let decoded = Specialization::decode(&spec).ok();
-    let specialization_oracle = decoded.as_ref().map(|s| s.to_oracle_bytes()).unwrap_or_default();
+    let specialization_oracle = if oracle_bytes {
+        decoded
+            .as_ref()
+            .map(|s| s.to_oracle_bytes())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let access = plan.buffer_access();
+    let iacc = plan.image_access();
+    let image_access = (0..i.len())
+        .map(|k| {
+            let root = if k < iacc.len() {
+                k
+            } else {
+                decoded
+                    .as_ref()
+                    .and_then(|s| s.images.get(k))
+                    .map_or(usize::MAX, |s| s.indirect_root as usize)
+            };
+            iacc.get(root).copied().unwrap_or(psvi_shader::Access {
+                read: true,
+                written: false,
+                atomic: false,
+            })
+        })
+        .collect();
     let buffer_ranges = b
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            let root = if i < access.len() { i } else { decoded.as_ref().and_then(|s| s.buffers.get(i)).map_or(usize::MAX, |s| s.indirect_root as usize) };
+            let root = if i < access.len() {
+                i
+            } else {
+                decoded
+                    .as_ref()
+                    .and_then(|s| s.buffers.get(i))
+                    .map_or(usize::MAX, |s| s.indirect_root as usize)
+            };
             let (address, bytes) = vsharp_range(&d.dwords);
-            BufferRange { address, bytes, access: access.get(root).copied().unwrap_or_default() }
+            BufferRange {
+                address,
+                bytes,
+                access: access.get(root).copied().unwrap_or_default(),
+            }
         })
         .collect();
     let module_id = push_start.and_then(|p| key.module_id(p, &spec).ok());
@@ -168,5 +240,16 @@ pub fn resolve_stage(
         module_id,
         walker_loads: (loads.len() / 2) as u32,
         buffer_ranges,
+        buffers: b
+            .iter()
+            .map(|d| [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]])
+            .collect(),
+        images: i.iter().map(|d| (d.dwords, d.dword_count)).collect(),
+        image_access,
+        samplers: s
+            .iter()
+            .map(|d| [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]])
+            .collect(),
+        flat_srt: f.to_vec(),
     })
 }
