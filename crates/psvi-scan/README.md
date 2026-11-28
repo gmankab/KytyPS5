@@ -26,7 +26,7 @@ by `WAIT_REG_MEM == v` on the same address; only AGC markers and NOPs may sit in
 
 - (a) Register-file hashes after every segment (`hash_segments`, on by default) and at every
   draw / dispatch (`hash_every_op`). `Scanner::register_file(queue)` gives the full file for dumps.
-- (b) Self-containment: `verify.read_before_write`. These are consumed registers that an op read
+- (b) Self-containment (`self_containment`, on by default): `verify.read_before_write`. These are consumed registers that an op read
   before any packet of the same segment wrote them, and that an earlier segment had written.
   "Consumed" follows `psvi_ir::Consumed`. It leaves out colour-slot registers disabled by
   CB_TARGET_MASK, and user-data words beyond the bound shader's PGM_RSRC2.USER_SGPR count (K3 §3).
@@ -57,7 +57,10 @@ second one. The `verify` module reads it.
   on that REWIND. A kind-2 record (submission end, addr = submission start) matches the segment that
   ended the walk of that submission.
 
-On the first mismatching op, `verify_capture` runs the scan again and captures its register file
+`verify::Verifier` does the comparison incrementally from the segments the scan emits, so any
+event source works: `verify_capture` (a capture), `verify_events` (any events + memory), and the
+backend's in-loop verification over a PSVI trace (`psvi-replay verify <trace> --oracle <dir>`).
+On the first mismatching op, a second scan pass (`rerun_for_diff`) captures its register file
 at that op and at the op before it on the same queue. It then lists the registers that changed in
 between, restricted to the files whose hash differs, with the oracle's value where a full boundary
 dump exists. A boundary mismatch with full arrays gives a direct scan-vs-oracle diff.
