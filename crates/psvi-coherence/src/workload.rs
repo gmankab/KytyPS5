@@ -106,6 +106,8 @@ pub struct Config {
     pub duration: Duration,
     pub verify: bool,
     pub seed: u64,
+    /// Register neighbouring ranges as one span when the gap is at most this (bytes).
+    pub coalesce_gap: u64,
 }
 
 impl Default for Config {
@@ -124,6 +126,7 @@ impl Default for Config {
             duration: Duration::from_millis(500),
             verify: true,
             seed: 1,
+            coalesce_gap: 0,
         }
     }
 }
@@ -435,6 +438,13 @@ fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> Writ
 pub fn run(cfg: &Config) -> Result<Report> {
     let map = Mapping::new(cfg.total_bytes, cfg.backing)?;
     let lay = layout(cfg, map.base);
+    let mut reg_ranges: Vec<Range<u64>> = Vec::new();
+    for r in &lay.ranges {
+        match reg_ranges.last_mut() {
+            Some(l) if cfg.coalesce_gap > 0 && r.start - l.end <= cfg.coalesce_gap => l.end = r.end,
+            _ => reg_ranges.push(r.clone()),
+        }
+    }
     let mut rep = Report {
         ranges: lay.ranges.len(),
         ..Default::default()
@@ -452,7 +462,7 @@ pub fn run(cfg: &Config) -> Result<Report> {
     // Register.
     let t0 = Instant::now();
     if let Some(t) = tracker.as_mut() {
-        for r in &lay.ranges {
+        for r in &reg_ranges {
             // SAFETY: ranges inside our own mapping, nobody else changes their protection.
             unsafe { t.register(r.clone())? };
         }
@@ -579,7 +589,7 @@ pub fn run(cfg: &Config) -> Result<Report> {
             reports.push(v);
         }
         // Unregister everything before the mapping goes away.
-        for r in &lay.ranges {
+        for r in &reg_ranges {
             t.unregister(r.clone())?;
         }
     }

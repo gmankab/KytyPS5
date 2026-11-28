@@ -14,6 +14,7 @@ fn adapter_follows_epochs() {
     let mut d = FrameDriver::new(Config {
         window: m.base..m.base + m.len,
         b_mechanism: BMechanism::UffdAsync,
+        coalesce_gap: 256 << 10,
     })
     .unwrap();
     let c: Arc<dyn CacheTrait> = Arc::new(CacheCoherence(d.coherence()));

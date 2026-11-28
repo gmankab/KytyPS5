@@ -327,6 +327,22 @@ pub struct Config {
     /// Guest address window covered by the page table.
     pub window: Range<u64>,
     pub b_mechanism: BMechanism,
+    /// Gaps up to this many bytes between a new class B range and an already tracked one are
+    /// tracked too (if their pages are still unclassified), so registrations do not split the
+    /// mapping into many VMAs: the write-protect scan costs ~1 us per VMA but only ~1 ms per
+    /// GiB of pages (measured), so fewer, larger ranges are much cheaper. 0 disables.
+    pub coalesce_gap: u64,
+}
+
+impl Config {
+    /// Defaults: [`BMechanism::Auto`], 256 KiB coalescing.
+    pub fn new(window: Range<u64>) -> Self {
+        Self {
+            window,
+            b_mechanism: BMechanism::Auto,
+            coalesce_gap: 256 << 10,
+        }
+    }
 }
 
 /// One frame boundary's work.
@@ -370,6 +386,7 @@ pub struct FrameDriver {
     #[cfg(unix)]
     gpu: Option<GpuOwned>,
     runs: Vec<Range<u64>>,
+    coalesce_gap: u64,
 }
 
 impl FrameDriver {
@@ -412,6 +429,7 @@ impl FrameDriver {
             #[cfg(unix)]
             gpu: None,
             runs: Vec::new(),
+            coalesce_gap: cfg.coalesce_gap,
         })
     }
 
@@ -470,7 +488,7 @@ impl FrameDriver {
         match class {
             Class::B => {
                 // SAFETY: forwarded contract.
-                unsafe { self.arm_b(r.clone())? };
+                unsafe { self.arm_b(r.clone(), stamp)? };
                 armed = r.end - r.start;
             }
             Class::BHot => {
@@ -580,7 +598,7 @@ impl FrameDriver {
                         // guest memory is owned by the host for the process lifetime unless
                         // `forget` says otherwise. A failing registration (unmapped, foreign
                         // mapping) leaves the pages "always changed" (class A semantics).
-                        match unsafe { self.arm_b(run.clone()) } {
+                        match unsafe { self.arm_b(run.clone(), new) } {
                             Ok(()) => {
                                 self.shared.set_state(s, p, S_B, new);
                                 rep.armed_bytes += run.end - run.start;
@@ -647,7 +665,37 @@ impl FrameDriver {
     ///
     /// # Safety
     /// As [`WriteTracker::register`].
-    unsafe fn arm_b(&mut self, r: Range<u64>) -> Result<()> {
+    unsafe fn arm_b(&mut self, r: Range<u64>, stamp: u64) -> Result<()> {
+        // Coalesce with a nearby range of the primary tracker across unclassified gap pages.
+        if self.coalesce_gap > 0 {
+            let set = &self.trackers[0].1;
+            let gap = self.coalesce_gap;
+            let mut ext = r.clone();
+            if let Some(prev) = set.ranges().iter().rev().find(|x| x.end <= r.start) {
+                if r.start - prev.end <= gap && self.gap_free(prev.end..r.start) {
+                    ext.start = prev.end;
+                }
+            }
+            if let Some(next) = set.ranges().iter().find(|x| x.start >= r.end) {
+                if next.start - r.end <= gap && self.gap_free(r.end..next.start) {
+                    ext.end = next.start;
+                }
+            }
+            if ext != r {
+                // SAFETY: forwarded contract; gap pages lie between tracked guest ranges and are
+                // only adopted when unclassified. On failure (gap not mapped) fall through.
+                if unsafe { self.trackers[0].0.register(ext.clone()) }.is_ok() {
+                    self.trackers[0].1.insert(ext.clone());
+                    for g in [ext.start..r.start, r.end..ext.end] {
+                        if let (Some(a), false) = (self.shared.idx(g.start), g.is_empty()) {
+                            self.shared
+                                .set_state(a, a + (g.end - g.start) / PAGE, S_B, stamp);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let mut last = None;
         for (t, set) in &mut self.trackers {
             // SAFETY: forwarded contract.
@@ -660,6 +708,18 @@ impl FrameDriver {
             }
         }
         Err(last.unwrap_or(Error::Unsupported("no class B tracker".into())))
+    }
+
+    /// True if every page of `g` is unclassified (unknown or only requested).
+    fn gap_free(&self, g: Range<u64>) -> bool {
+        let Some(a) = self.shared.idx(g.start) else {
+            return false;
+        };
+        let n = (g.end - g.start) / PAGE;
+        (a..a + n).all(|p| {
+            let st = self.shared.page[p as usize].load(Ordering::Acquire) >> 56;
+            st == S_UNKNOWN || st == S_REQUESTED
+        })
     }
 
     /// Removes `r` from every tracker and from hashing.

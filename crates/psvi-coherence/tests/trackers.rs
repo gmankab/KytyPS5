@@ -20,6 +20,7 @@ fn cfg(mech: Mech, backing: Backing) -> Config {
         duration: Duration::from_millis(700),
         verify: true,
         seed: 7,
+        coalesce_gap: 0,
     }
 }
 

@@ -19,6 +19,7 @@ fn driver(m: &Mapping, mech: BMechanism) -> (FrameDriver, Vec<signal::HookId>) {
     let d = FrameDriver::new(Config {
         window: m.base..m.base + m.len,
         b_mechanism: mech,
+        coalesce_gap: 256 << 10,
     })
     .unwrap();
     let mut ids = Vec::new();
@@ -252,6 +253,7 @@ fn gpu_owned_fetch_on_read() {
     let mut d = FrameDriver::new(Config {
         window: guest..guest + len as u64,
         b_mechanism: BMechanism::UffdAsync,
+        coalesce_gap: 256 << 10,
     })
     .unwrap();
     let fetch_calls = Arc::new(AtomicU64::new(0));
@@ -367,6 +369,7 @@ fn pfnmap_falls_back_to_faults() {
     let mut d = FrameDriver::new(Config {
         window: p..p + len as u64,
         b_mechanism: BMechanism::Auto,
+        coalesce_gap: 256 << 10,
     })
     .unwrap();
     let router = signal::install().unwrap();
@@ -426,5 +429,37 @@ fn descriptor_pool_cost() {
     );
     assert!(reported / 20 >= 250, "edits must be reported");
     assert!(!view.slot_changed(0, u64::MAX - 1));
+    unhook(ids);
+}
+
+/// Nearby class B ranges are tracked as one span (fewer VMAs for the scan); gap pages that
+/// already have a class are never adopted.
+#[test]
+fn coalescing() {
+    let m = Mapping::new(8 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::UffdAsync);
+    let c = d.coherence();
+    let k = |x: u64| m.base + x * 4096;
+    unsafe {
+        d.declare(k(100)..k(110), Class::B).unwrap();
+        d.declare(k(130)..k(140), Class::C).unwrap();
+        d.declare(k(120)..k(125), Class::B).unwrap(); // gap 110..120 adopted
+        d.declare(k(150)..k(160), Class::B).unwrap(); // gap 125..150 holds C: no coalescing
+    }
+    let f = d.begin_frame().unwrap();
+    assert_eq!(c.class_of(k(115)), Some(Class::B), "gap adopted");
+    assert_eq!(c.class_of(k(135)), Some(Class::C), "classified gap kept");
+    assert_eq!(
+        c.class_of(k(145)),
+        None,
+        "gap to the previous B range holds C: not adopted"
+    );
+    write(k(112), 1);
+    d.begin_frame().unwrap();
+    assert!(
+        c.changed(k(112)..k(113), f.epoch),
+        "writes in an adopted gap are tracked"
+    );
+    assert!(!c.changed(k(100)..k(110), f.epoch));
     unhook(ids);
 }

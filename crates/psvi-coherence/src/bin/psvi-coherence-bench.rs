@@ -54,6 +54,7 @@ fn main() {
                 continue;
             }
             "--label" => label = v,
+            "--coalesce-kib" => cfg.coalesce_gap = v.parse::<u64>().expect("kib") << 10,
             "--seed" => cfg.seed = v.parse().expect("seed"),
             a => panic!("unknown argument {a}"),
         }
