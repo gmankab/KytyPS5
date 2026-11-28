@@ -1,0 +1,16 @@
+[package]
+name = "psvi-capture"
+description = "Reader for KytyPS5 frame captures: memory-mapped, indexed, lazy guest memory views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+zstd.workspace = true
+serde_json.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]

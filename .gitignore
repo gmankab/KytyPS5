@@ -1,0 +1,9 @@
+/target/
+*.trace
+traces/
+/data/
+/captures/
+/cache/
+*.bin
+*.rgba
+*.idx

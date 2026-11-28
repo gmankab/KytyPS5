@@ -1,0 +1,17 @@
+PSVI
+Copyright (C) 2026 flo
+
+This program is free software; you can redistribute it and/or modify it under the terms of the
+GNU General Public License version 2 as published by the Free Software Foundation.
+
+PSVI contains knowledge ported from KytyPS5 (GPL-2.0), the PS5 emulator it is built to work with:
+
+- the frame capture format (header.json, ranges.bin, snapshot.bin, calls.bin: chunk, call, wait
+  and page record layouts and their semantics) follows KytyPS5's src/graphics/frameCapture.{h,cpp}
+  and docs/frame-capture.md, which in turn follow AnyPS5's frame capture (simnJS/AnyPS5, GPL-2.0);
+- the PM4 opcode list, packet layouts, register numbers and the AGC-specific encodings (driver
+  user-data tags, flip and wait-flip-done blocks, tagged draw/wait/semaphore brackets, context
+  state NOP codes) follow KytyPS5's src/graphics/guest_gpu (pm4.h, command_processor/) and
+  src/libs/agc.cpp.
+
+No code, game data, captures, guest memory or shader code is included in this repository.

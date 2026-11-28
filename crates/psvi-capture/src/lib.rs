@@ -1,0 +1,468 @@
+//! Reader for KytyPS5 frame captures (`KYTY_FRAME_CAPTURE=<dir>`): `header.json`, `ranges.bin`,
+//! `snapshot.bin`, `calls.bin`. See [`format`] for the layouts.
+//!
+//! [`Capture::open`] memory-maps the files and loads (or builds once and caches) an index of the
+//! snapshot chunks, the call records and every memory delta page, so opening takes milliseconds.
+//! [`Capture::memory_at`] gives a [`GuestMemory`] view of guest memory as of a call: snapshot plus
+//! the deltas up to that call, decompressed lazily into bounded LRU caches. Captures are never
+//! decompressed as a whole.
+//!
+//! The format is KytyPS5's (GPL-2.0); see NOTICE.
+
+pub mod format;
+mod calls;
+mod index;
+mod lru;
+mod memory;
+pub mod synth;
+
+pub use calls::{Args, Call, CallRecord, ShaderMapping};
+pub use format::{CallKind, Header, PhysicalBlock, RangeInfo, RangeType, VideoOutKind, Wait, WaitKind};
+pub use memory::{GuestMemory, MemError};
+
+use index::Index;
+use lru::Lru;
+use memmap2::Mmap;
+use memory::RangeMap;
+use std::fmt;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub enum Error {
+    Io(PathBuf, std::io::Error),
+    Format(String),
+    Zstd(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(p, e) => write!(f, "{}: {e}", p.display()),
+            Self::Format(s) => write!(f, "bad capture: {s}"),
+            Self::Zstd(s) => write!(f, "zstd: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The default index cache directory: `$PSVI_CACHE_DIR`, else `target/psvi-cache` of this
+/// workspace (ignored by git; never the capture directory).
+pub fn default_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PSVI_CACHE_DIR") {
+        return PathBuf::from(dir);
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/psvi-cache")
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenOptions {
+    /// Where the index is cached; `None` disables caching.
+    pub cache_dir: Option<PathBuf>,
+    /// Ignore an existing cached index (it is rebuilt and rewritten).
+    pub rebuild_index: bool,
+    /// Byte budget of decompressed snapshot chunks kept (1 MiB each).
+    pub chunk_cache_bytes: usize,
+    /// Byte budget of decompressed memory-record blobs kept.
+    pub blob_cache_bytes: usize,
+    /// Threads used to build the index.
+    pub threads: usize,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            cache_dir: Some(default_cache_dir()),
+            rebuild_index: false,
+            chunk_cache_bytes: 512 << 20,
+            blob_cache_bytes: 768 << 20,
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexSource {
+    /// Loaded from the cache directory.
+    Cache,
+    /// Built by scanning the capture (and written to the cache if one is configured).
+    Built,
+}
+
+/// How the open went (for reporting).
+#[derive(Clone, Debug)]
+pub struct OpenReport {
+    pub source: IndexSource,
+    pub index_path: Option<PathBuf>,
+    /// Why the cache could not be written, if it could not.
+    pub cache_error: Option<String>,
+    pub total: Duration,
+    pub index_time: Duration,
+}
+
+/// A frame of the capture: from one suspend point (inclusive) to the next one or the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub index: u32,
+    /// Call index of the frame's first record.
+    pub first_call: u32,
+    /// Call index one past its last record.
+    pub end_call: u32,
+}
+
+/// How frames are delimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameBoundary {
+    /// By `SuspendPoint` records (the guest's frame end).
+    SuspendPoint,
+    /// By `FrameEnd` (flip) markers, for titles without suspend points.
+    FrameEnd,
+}
+
+/// Cache counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStats {
+    pub chunk_hits: u64,
+    pub chunk_misses: u64,
+    pub chunk_resident: usize,
+    pub blob_hits: u64,
+    pub blob_misses: u64,
+    pub blob_resident: usize,
+}
+
+/// An open frame capture. `Sync`: share it by reference between threads.
+pub struct Capture {
+    dir: PathBuf,
+    header: Header,
+    pub(crate) ranges: RangeMap,
+    physical: Vec<PhysicalBlock>,
+    snapshot: Mmap,
+    calls_map: Mmap,
+    pub(crate) index: Index,
+    frames: Vec<Frame>,
+    boundary: FrameBoundary,
+    chunk_cache: Lru,
+    blob_cache: Lru,
+    report: OpenReport,
+}
+
+fn map_file(path: &Path) -> Result<Mmap, Error> {
+    let file = File::open(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+    // SAFETY: the capture files are treated as immutable inputs; nothing in this process writes
+    // them, and a capture directory is never modified after the capture finished. If another
+    // process truncated or rewrote a file while mapped, reads could see changed bytes or fault;
+    // all parsing is bounds-checked, so changed bytes cannot cause out-of-bounds access.
+    unsafe { Mmap::map(&file) }.map_err(|e| Error::Io(path.to_path_buf(), e))
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, Error> {
+    std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e))
+}
+
+impl Capture {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with(dir, &OpenOptions::default())
+    }
+
+    pub fn open_with(dir: impl AsRef<Path>, options: &OpenOptions) -> Result<Self, Error> {
+        let started = Instant::now();
+        let dir = dir.as_ref().to_path_buf();
+        let header_text = String::from_utf8(read_file(&dir.join("header.json"))?)
+            .map_err(|_| Error::Format("header.json is not UTF-8".into()))?;
+        let header = Header::parse(&header_text)?;
+        let (range_list, physical) = format::parse_ranges(&read_file(&dir.join("ranges.bin"))?)?;
+        let ranges = RangeMap::new(&range_list);
+        let snapshot = map_file(&dir.join("snapshot.bin"))?;
+        let calls_map = map_file(&dir.join("calls.bin"))?;
+
+        let index_started = Instant::now();
+        let fingerprint = index::fingerprint(&dir)?;
+        let index_path = options.cache_dir.as_ref().map(|d| index::cache_path(d, fingerprint));
+        let cached = match (&index_path, options.rebuild_index) {
+            (Some(p), false) => std::fs::read(p)
+                .ok()
+                .and_then(|b| Index::deserialize(&b, fingerprint))
+                .filter(|i| {
+                    // Cheap consistency checks against the mapped files.
+                    i.calls.last().is_none_or(|c| (c.offset as usize) < calls_map.len())
+                        && i.chunks.last().is_none_or(|c| {
+                            c.data_offset as usize + c.packed as usize <= snapshot.len()
+                        })
+                }),
+            _ => None,
+        };
+        let (index, source, cache_error) = match cached {
+            Some(i) => (i, IndexSource::Cache, None),
+            None => {
+                let mut idx = Index {
+                    chunks: index::scan_snapshot(&snapshot)?,
+                    calls: index::scan_calls(&calls_map)?,
+                    ..Default::default()
+                };
+                let (deltas, bytes) =
+                    index::build_deltas(&calls_map, &idx.calls, &ranges, options.threads)?;
+                idx.aliased_delta_pages = {
+                    let mut n = 0u64;
+                    let mut last = None;
+                    for d in &deltas {
+                        if last != Some(d.key) {
+                            last = Some(d.key);
+                            if ranges.mappings(d.key) > 1 {
+                                n += 1;
+                            }
+                        }
+                    }
+                    n
+                };
+                idx.deltas = deltas;
+                idx.delta_bytes = bytes;
+                let err = index_path
+                    .as_ref()
+                    .and_then(|p| index::store(p, &idx.serialize(fingerprint)).err())
+                    .map(|e| e.to_string());
+                (idx, IndexSource::Built, err)
+            }
+        };
+        let index_time = index_started.elapsed();
+
+        let kinds: Vec<CallKind> = index.calls.iter().map(|c| CallKind::from_raw(c.kind)).collect();
+        let (frames, boundary) = compute_frames(&kinds);
+        let report = OpenReport {
+            source,
+            index_path,
+            cache_error,
+            total: started.elapsed(),
+            index_time,
+        };
+        Ok(Self {
+            dir,
+            header,
+            ranges,
+            physical,
+            snapshot,
+            calls_map,
+            index,
+            frames,
+            boundary,
+            chunk_cache: Lru::new(options.chunk_cache_bytes),
+            blob_cache: Lru::new(options.blob_cache_bytes),
+            report,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    pub fn open_report(&self) -> &OpenReport {
+        &self.report
+    }
+
+    /// Committed guest ranges at capture start, sorted by address.
+    pub fn ranges(&self) -> &[RangeInfo] {
+        &self.ranges.sorted
+    }
+
+    /// The range holding `addr`.
+    pub fn range_of(&self, addr: u64) -> Option<&RangeInfo> {
+        self.ranges.find(addr)
+    }
+
+    pub fn physical_blocks(&self) -> &[PhysicalBlock] {
+        &self.physical
+    }
+
+    pub fn snapshot_file_bytes(&self) -> u64 {
+        self.snapshot.len() as u64
+    }
+
+    pub fn calls_file_bytes(&self) -> u64 {
+        self.calls_map.len() as u64
+    }
+
+    /// Number of snapshot chunks, and how many of them are all zero (not stored).
+    pub fn snapshot_chunks(&self) -> (usize, usize) {
+        let zero = self.index.chunks.iter().filter(|c| c.packed == 0).count();
+        (self.index.chunks.len(), zero)
+    }
+
+    /// Guest bytes covered by snapshot chunks.
+    pub fn snapshot_guest_bytes(&self) -> u64 {
+        self.index.chunks.iter().map(|c| u64::from(c.raw)).sum()
+    }
+
+    /// Delta pieces (one per guest page per memory record), bytes they write, and distinct
+    /// physical pages written that more than one guest range maps.
+    pub fn delta_stats(&self) -> (usize, u64, u64) {
+        (self.index.deltas.len(), self.index.delta_bytes, self.index.aliased_delta_pages)
+    }
+
+    pub fn num_calls(&self) -> u32 {
+        self.index.calls.len() as u32
+    }
+
+    /// The kind of call `index` without parsing the record.
+    pub fn call_kind(&self, index: u32) -> Option<CallKind> {
+        self.index.calls.get(index as usize).map(|c| CallKind::from_raw(c.kind))
+    }
+
+    pub fn call(&self, index: u32) -> Result<CallRecord<'_>, Error> {
+        let entry = self
+            .index
+            .calls
+            .get(index as usize)
+            .ok_or_else(|| Error::Format(format!("no call {index}")))?;
+        CallRecord::parse(index, &self.calls_map[entry.offset as usize..])
+    }
+
+    /// All call records in order.
+    pub fn calls(&self) -> impl Iterator<Item = Result<CallRecord<'_>, Error>> + '_ {
+        (0..self.num_calls()).map(move |i| self.call(i))
+    }
+
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    pub fn frame_boundary(&self) -> FrameBoundary {
+        self.boundary
+    }
+
+    /// Guest memory as of call `index` (all memory records with index <= `index` applied).
+    pub fn memory_at(&self, index: u32) -> GuestMemory<'_> {
+        GuestMemory { cap: self, upto: Some(index) }
+    }
+
+    /// Guest memory at the capture start (snapshot only).
+    pub fn snapshot_memory(&self) -> GuestMemory<'_> {
+        GuestMemory { cap: self, upto: None }
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            chunk_hits: self.chunk_cache.hits.load(Ordering::Relaxed),
+            chunk_misses: self.chunk_cache.misses.load(Ordering::Relaxed),
+            chunk_resident: self.chunk_cache.resident_bytes(),
+            blob_hits: self.blob_cache.hits.load(Ordering::Relaxed),
+            blob_misses: self.blob_cache.misses.load(Ordering::Relaxed),
+            blob_resident: self.blob_cache.resident_bytes(),
+        }
+    }
+
+    /// The decompressed blob of memory record `call` (cached).
+    pub(crate) fn memory_blob(&self, call: u32) -> Result<Arc<[u8]>, Error> {
+        self.blob_cache.get_or_load(call, || {
+            let entry = self.index.calls[call as usize];
+            let (packed, raw) = index::record_blob(&self.calls_map, entry.offset)?;
+            index::decompress(packed, raw as usize)
+        })
+    }
+
+    /// Snapshot bytes at `addr` (baseline only).
+    pub(crate) fn read_snapshot(&self, addr: u64, dst: &mut [u8]) -> Result<(), MemError> {
+        let chunks = &self.index.chunks;
+        let mut done = 0usize;
+        while done < dst.len() {
+            let a = addr + done as u64;
+            let i = chunks.partition_point(|c| c.addr <= a);
+            let c = i
+                .checked_sub(1)
+                .map(|i| (i, chunks[i]))
+                .filter(|(_, c)| a < c.addr + u64::from(c.raw));
+            let Some((ci, c)) = c else {
+                return Err(MemError::Unmapped { addr: a });
+            };
+            let off = (a - c.addr) as usize;
+            let n = (c.raw as usize - off).min(dst.len() - done);
+            if c.packed == 0 {
+                dst[done..done + n].fill(0);
+            } else {
+                let data = self.chunk_cache.get_or_load(ci as u32, || {
+                    let s = c.data_offset as usize;
+                    index::decompress(&self.snapshot[s..s + c.packed as usize], c.raw as usize)
+                })?;
+                dst[done..done + n].copy_from_slice(&data[off..off + n]);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+fn compute_frames(kinds: &[CallKind]) -> (Vec<Frame>, FrameBoundary) {
+    let points: Vec<u32> = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k == CallKind::SuspendPoint)
+        .map(|(i, _)| i as u32)
+        .collect();
+    let end = kinds
+        .iter()
+        .rposition(|k| *k == CallKind::End)
+        .map_or(kinds.len() as u32, |i| i as u32);
+    if !points.is_empty() {
+        let frames = points
+            .iter()
+            .enumerate()
+            .map(|(n, &first)| Frame {
+                index: n as u32,
+                first_call: first,
+                end_call: points.get(n + 1).copied().unwrap_or(end),
+            })
+            .collect();
+        return (frames, FrameBoundary::SuspendPoint);
+    }
+    // No suspend points: frames end at flips, starting after the Start record.
+    let start = kinds.iter().position(|k| *k == CallKind::Start).map_or(0, |i| i as u32 + 1);
+    let mut frames = Vec::new();
+    let mut first = start;
+    for (i, k) in kinds.iter().enumerate() {
+        if *k == CallKind::FrameEnd && i as u32 >= start {
+            frames.push(Frame { index: frames.len() as u32, first_call: first, end_call: i as u32 + 1 });
+            first = i as u32 + 1;
+        }
+    }
+    if first < end {
+        frames.push(Frame { index: frames.len() as u32, first_call: first, end_call: end });
+    }
+    (frames, FrameBoundary::FrameEnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_is_send_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<Capture>();
+        check::<GuestMemory<'static>>();
+    }
+
+    #[test]
+    fn frames_by_suspend_points_and_flips() {
+        use CallKind::*;
+        let k = [Shader, Start, Memory, SuspendPoint, Submit, Memory, SuspendPoint, FrameEnd, End];
+        let (f, b) = compute_frames(&k);
+        assert_eq!(b, FrameBoundary::SuspendPoint);
+        assert_eq!(f, vec![
+            Frame { index: 0, first_call: 3, end_call: 6 },
+            Frame { index: 1, first_call: 6, end_call: 8 },
+        ]);
+        let k = [Start, Submit, FrameEnd, Submit, End];
+        let (f, b) = compute_frames(&k);
+        assert_eq!(b, FrameBoundary::FrameEnd);
+        assert_eq!(f, vec![
+            Frame { index: 0, first_call: 1, end_call: 3 },
+            Frame { index: 1, first_call: 3, end_call: 4 },
+        ]);
+    }
+}

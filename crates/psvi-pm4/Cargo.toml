@@ -1,0 +1,11 @@
+[package]
+name = "psvi-pm4"
+description = "Zero-copy PM4 packet decoder, command-chain walker and register shadow for KytyPS5/AGC streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+xxhash-rust.workspace = true
