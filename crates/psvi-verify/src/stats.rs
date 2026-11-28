@@ -31,64 +31,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-const OP_BYTES: usize = 0x400;
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    b.get(o..o + 4)
-        .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from(u32_at(b, o)) | (u64::from(u32_at(b, o + 4)) << 32)
-}
-
-/// The op fields used here.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OpInfo {
-    pub ordinal: u64,
-    pub frame: u32,
-    pub opcode: u8,
-    /// 1 draw, 2 dispatch.
-    pub kind: u8,
-    pub status: u32,
-    pub flags: u32,
-    pub indirect_args: u64,
-    pub count_addr: u64,
-}
-
-impl OpInfo {
-    pub fn is_draw(&self) -> bool {
-        self.kind == 1
-    }
-    pub fn is_dispatch(&self) -> bool {
-        self.kind == 2
-    }
-    /// Indirect draw / dispatch (opcode based: DISPATCH_INDIRECT, DRAW_INDIRECT,
-    /// DRAW_INDEX_INDIRECT, DRAW_INDIRECT_MULTI, DRAW_INDEX_INDIRECT_MULTI).
-    pub fn is_indirect(&self) -> bool {
-        matches!(self.opcode, 0x16 | 0x24 | 0x25 | 0x2C | 0x38)
-    }
-}
-
-/// Parses `ops.bin` (PSVIORACLE v1, 1024-byte records).
-pub fn parse_ops(b: &[u8]) -> Result<Vec<OpInfo>, Error> {
-    if b.len() % OP_BYTES != 0 {
-        return Err(Error::Invalid(
-            "ops.bin size is not a multiple of 1024".into(),
-        ));
-    }
-    Ok(b.chunks_exact(OP_BYTES)
-        .map(|r| OpInfo {
-            ordinal: u64_at(r, 0),
-            frame: u32_at(r, 8),
-            opcode: r[0x14],
-            kind: r[0x15],
-            status: u32_at(r, 0x18),
-            flags: u32_at(r, 0x1C),
-            indirect_args: u64_at(r, 0x360),
-            count_addr: u64_at(r, 0x368),
-        })
-        .collect())
-}
+/// The op record of the oracle dump (one reader for the format: psvi-oracle).
+pub type OpInfo = psvi_oracle::OpRecord;
 
 /// Resources an op binds over all its stages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,10 +46,11 @@ pub struct OpResources {
 /// Reads the per-op resources from `snapshots/snapshots.bin`.
 pub fn read_resources(oracle_dir: &Path) -> Result<HashMap<u64, OpResources>, Error> {
     let p = oracle_dir.join("snapshots/snapshots.bin");
-    let b = psvi_desc::oracle::read(&p).map_err(|e| Error::Invalid(e.to_string()))?;
+    let b = std::fs::read(&p).map_err(|e| Error::Invalid(format!("{}: {e}", p.display())))?;
     let mut out: HashMap<u64, OpResources> = HashMap::new();
-    psvi_desc::oracle::for_each_snapshot(&b, |c| {
-        let r = out.entry(c.op).or_default();
+    psvi_oracle::for_each_snapshot(&b, |s| {
+        let Ok(c) = s.decode_core() else { return };
+        let r = out.entry(s.op).or_default();
         for d in &c.images {
             let t = TextureDescriptor::decode(&d.words, d.dword_count);
             if !t.is_null() && t.base != 0 {
@@ -246,9 +191,9 @@ pub fn gold_stats(trace: &Trace, oracle_dir: &Path) -> Result<GoldStats, Error> 
     if gold.passes().is_empty() {
         return Err(Error::Invalid("the trace has no golden passes".into()));
     }
-    let opsb = psvi_desc::oracle::read(&oracle_dir.join("ops.bin"))
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    let ops = parse_ops(&opsb)?;
+    let opsb = std::fs::read(oracle_dir.join("ops.bin"))
+        .map_err(|e| Error::Invalid(format!("ops.bin: {e}")))?;
+    let ops = psvi_oracle::parse_ops(&opsb).map_err(|e| Error::Invalid(e.to_string()))?;
     let res = read_resources(oracle_dir)?;
     // Scene and display extents.
     let mut ext_count: BTreeMap<(u32, u32), u64> = BTreeMap::new();
@@ -295,7 +240,7 @@ pub fn gold_stats(trace: &Trace, oracle_dir: &Path) -> Result<GoldStats, Error> 
         let pops: Vec<OpInfo> = ops
             .iter()
             .filter(|o| r.contains(&o.ordinal))
-            .copied()
+            .cloned()
             .collect();
         let mut s = PassStats {
             pass: p.pass,
@@ -332,7 +277,7 @@ pub fn gold_stats(trace: &Trace, oracle_dir: &Path) -> Result<GoldStats, Error> 
             if o.status != 0 {
                 *s.not_executed.entry(o.status).or_default() += 1;
             }
-            for a in [o.indirect_args, o.count_addr] {
+            for a in [o.indirect_args_addr, o.index_or_count_addr] {
                 if o.is_indirect()
                     && a != u64::MAX
                     && a != 0
@@ -581,25 +526,5 @@ impl GoldStats {
             "dependency depth histogram (depth: passes): {depth:?}\n"
         ));
         s
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn op_parsing_and_kinds() {
-        let mut b = vec![0u8; OP_BYTES * 2];
-        b[0x14] = 0x2D;
-        b[0x15] = 1;
-        b[OP_BYTES..OP_BYTES + 8].copy_from_slice(&1u64.to_le_bytes());
-        b[OP_BYTES + 0x14] = 0x16;
-        b[OP_BYTES + 0x15] = 2;
-        b[OP_BYTES + 0x18] = 4;
-        let ops = parse_ops(&b).unwrap();
-        assert!(ops[0].is_draw() && !ops[0].is_indirect());
-        assert!(ops[1].is_dispatch() && ops[1].is_indirect() && ops[1].status == 4);
-        assert!(parse_ops(&b[..100]).is_err());
     }
 }

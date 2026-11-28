@@ -18,6 +18,7 @@ psvi-scan.workspace = true
 psvi-pm4.workspace = true
 psvi-host.workspace = true
 psvi-desc.workspace = true
+psvi-oracle.workspace = true
 
 [dev-dependencies]
 psvi-trace.workspace = true

@@ -38,6 +38,7 @@ arc-swap = "1"
 sha2 = "0.10"
 png = "0.17"
 psvi-verify = { path = "crates/psvi-verify" }
+psvi-oracle = { path = "crates/psvi-oracle" }
 psvi-cache = { path = "crates/psvi-cache" }
 psvi-coherence = { path = "crates/psvi-coherence" }
 

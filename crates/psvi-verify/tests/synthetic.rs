@@ -443,3 +443,83 @@ fn real_golden_against_itself_and_a_perturbed_copy() {
     eprintln!("{}", div.explanation);
     assert!(div.explanation.contains("first at (200,100)"));
 }
+
+/// The one oracle reader (psvi-oracle) agrees with the readers it replaces (psvi-scan's
+/// verify module, psvi-desc's oracle module) on the real dump.
+#[test]
+fn real_oracle_reader_parity() {
+    let Ok(dir) = std::env::var("PSVI_GOLD_ORACLE") else {
+        eprintln!("skipped: PSVI_GOLD_ORACLE not set");
+        return;
+    };
+    let one = psvi_oracle::OracleDump::open(&dir).unwrap();
+    let scan = psvi_scan::verify::OracleDump::open(&dir).unwrap();
+    assert_eq!(one.ops.len(), scan.ops.len());
+    for (a, b) in one.ops.iter().zip(&scan.ops) {
+        assert_eq!(
+            (
+                a.ordinal,
+                a.frame,
+                a.queue,
+                a.opcode,
+                a.kind,
+                a.status,
+                a.packet_addr
+            ),
+            (
+                b.ordinal, b.frame, b.queue, b.opcode, b.kind, b.status, b.packet
+            )
+        );
+        assert_eq!(
+            (a.hashes.cx, a.hashes.sh, a.hashes.uc, a.hashes.written),
+            (b.hashes.cx, b.hashes.sh, b.hashes.uc, b.hashes.written)
+        );
+    }
+    assert_eq!(one.segments.len(), scan.segments.len());
+    for (a, b) in one.segments.iter().zip(&scan.segments) {
+        assert_eq!(
+            (a.seq, a.next_op, a.kind, a.addr, a.full_at),
+            (b.seq, b.next_op, b.kind, b.addr, b.full_at)
+        );
+    }
+    let desc = psvi_desc::oracle::parse_ops(
+        &std::fs::read(std::path::Path::new(&dir).join("ops.bin")).unwrap(),
+    )
+    .unwrap();
+    for (a, b) in one.ops.iter().zip(&desc) {
+        let ca: Vec<(u64, u32, u32, u32)> = a
+            .color_targets()
+            .map(|c| (c.addr, c.vk_format, c.width, c.height))
+            .collect();
+        let cb: Vec<(u64, u32, u32, u32)> = b
+            .colors
+            .iter()
+            .map(|c| (c.addr, c.vk_format, c.width, c.height))
+            .collect();
+        assert_eq!(ca, cb, "op {}", a.ordinal);
+        assert_eq!(a.depth.present(), b.depth.is_some());
+    }
+    let snaps = one.snapshot_bytes().unwrap();
+    let mut mine = Vec::new();
+    psvi_oracle::for_each_snapshot(&snaps, |s| {
+        let c = s.decode_core().unwrap_or_default();
+        mine.push((
+            s.op,
+            s.slot,
+            c.buffers.len(),
+            c.images.iter().map(|d| d.words).collect::<Vec<_>>(),
+        ));
+    })
+    .unwrap();
+    let mut theirs = Vec::new();
+    psvi_desc::oracle::for_each_snapshot(&snaps, |c| {
+        theirs.push((
+            c.op,
+            c.slot,
+            c.buffers.len(),
+            c.images.iter().map(|d| d.words).collect::<Vec<_>>(),
+        ))
+    })
+    .unwrap();
+    assert_eq!(mine, theirs);
+}
