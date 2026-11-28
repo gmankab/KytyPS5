@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = ["convert"]
 # The KytyPS5 capture -> trace converter and the psvi-trace tool.
-convert = ["dep:psvi-capture", "dep:psvi-pm4"]
+convert = ["dep:psvi-capture", "dep:psvi-pm4", "dep:zstd", "dep:serde_json"]
 
 [[bin]]
 name = "psvi-trace"
@@ -23,3 +23,8 @@ xxhash-rust.workspace = true
 thiserror.workspace = true
 psvi-capture = { workspace = true, optional = true }
 psvi-pm4 = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+sha2.workspace = true

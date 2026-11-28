@@ -12,6 +12,7 @@
 //! | `deltas.idx` | 32-byte header, then 32-byte [`DeltaEntry`]s sorted by (page, seq). |
 //! | `deltas` | Page contents after CPU writes, each at a page-aligned offset. |
 //! | `gpu-state`, `golden` | Optional section containers ([`SECTION_MAGIC`]): a record table, payloads page-aligned. |
+//! | `gpu-state.dat`, `golden.dat` | Optional raw texel blobs the gold records point into (page-aligned, deduplicated; see [`crate::gold`]). |
 //!
 //! Memory as of event `seq`: for each page, the newest delta with `delta.seq <= seq`, else the
 //! baseline. Pages and deltas carry an xxh3-64 of their data in the index; the small files are
@@ -82,6 +83,14 @@ pub mod section_kind {
     pub const BUFFER: u32 = 2;
     /// `golden`: register shadow hash after an event (`a` = seq, payload = u64 hash).
     pub const REGISTER_HASH: u32 = 3;
+    /// `gpu-state`: one GPU-produced image (cache key, backing, subresources with data
+    /// references into `gpu-state.dat`); `a` = guest address. See [`crate::gold`].
+    pub const GPU_IMAGE: u32 = 4;
+    /// `golden`: one pass (op range, end, targets with data references into `golden.dat`);
+    /// `a` = pass number.
+    pub const GOLDEN_PASS: u32 = 5;
+    /// `golden`: which pass target is the presented frame; `a` = pass number.
+    pub const GOLDEN_FINAL: u32 = 6;
 }
 
 pub const IMAGE_FORMAT_RGBA8: u32 = 1;

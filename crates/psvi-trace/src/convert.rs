@@ -96,6 +96,8 @@ pub struct ConvertReport {
     pub walked_pages: u64,
     pub delta_groups: u64,
     pub golden: bool,
+    /// The capture's golden data (`gpu-state/`, `golden/`), when present and requested.
+    pub gold: Option<crate::gold_convert::GoldReport>,
     pub stats: WriteStats,
     pub t_events: Duration,
     pub t_walk: Duration,
@@ -341,8 +343,24 @@ fn key_targets(cap: &Capture, pages: impl Iterator<Item = u64>) -> HashMap<u64, 
     m
 }
 
-/// Converts `cap` into a new trace directory `out` (must not exist or be empty).
+/// Converts `cap` into a new trace directory `out` (must not exist or be empty). With
+/// `opts.golden`, the capture's reference image and its golden data (GPU-state images,
+/// golden passes; see [`crate::gold`]) are copied too.
 pub fn convert(cap: &Capture, out: &Path, opts: &ConvertOptions) -> Result<ConvertReport> {
+    let gold = opts.golden.then(|| crate::gold_convert::GoldOptions {
+        threads: opts.threads.max(1),
+    });
+    convert_with(cap, out, opts, gold.as_ref())
+}
+
+/// [`convert`] with the golden-data copy chosen separately (`None` = no gpu-state / golden
+/// passes even if the capture has them).
+pub fn convert_with(
+    cap: &Capture,
+    out: &Path,
+    opts: &ConvertOptions,
+    gold: Option<&crate::gold_convert::GoldOptions>,
+) -> Result<ConvertReport> {
     let mut rep = ConvertReport::default();
     let mut w = TraceWriter::create(out)?;
     w.set_source_kind(SOURCE_KYTY_CAPTURE);
@@ -557,6 +575,11 @@ pub fn convert(cap: &Capture, out: &Path, opts: &ConvertOptions) -> Result<Conve
         let last = frames.last().map_or(0, |f| f.index);
         w.add_golden(SectionInput::image(last, img.0, img.1, &img.2));
         rep.golden = true;
+    }
+    if let Some(g) = gold
+        && crate::gold_convert::has_gold(cap.dir())
+    {
+        rep.gold = Some(crate::gold_convert::add_gold(cap.dir(), &mut w, g)?);
     }
     w.set_notes(format!(
         "{{\"source\":\"kytyps5-capture\",\"capture_version\":{},\"start_flip\":{},\"pages\":\"{}\",\"walked_events\":{},\"packets\":{},\"orphan_releases\":{},\"incomplete_walks\":{},\"walk_read_faults\":{}}}",

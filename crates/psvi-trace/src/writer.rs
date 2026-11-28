@@ -1,9 +1,10 @@
 //! Writing a trace, and extending one with more pages later (`add-pages`).
 
 use crate::format::*;
+use crate::gold::{DataRef, GOLDEN_DATA_FILE, GPU_STATE_DATA_FILE};
 use crate::reader::{EventRecord, FileInfo, Header, Trace};
 use crate::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +103,68 @@ impl DataFile {
     }
 }
 
+/// A raw blob data file (`gpu-state.dat`, `golden.dat`): blobs at page-aligned offsets,
+/// identical blobs (same length and xxh3) stored once.
+struct BlobFile {
+    file: DataFile,
+    seen: HashMap<(u64, u64), u64>,
+    unique_bytes: u64,
+    referenced_bytes: u64,
+}
+
+impl BlobFile {
+    fn create(path: PathBuf) -> Result<Self> {
+        Ok(Self {
+            file: DataFile::create(path)?,
+            seen: HashMap::new(),
+            unique_bytes: 0,
+            referenced_bytes: 0,
+        })
+    }
+
+    fn put(&mut self, data: &[u8]) -> Result<DataRef> {
+        let h = hash(data);
+        let len = data.len() as u64;
+        self.referenced_bytes += len;
+        if let Some(&off) = self.seen.get(&(h, len)) {
+            return Ok(DataRef {
+                offset: off,
+                bytes: len,
+                hash: h,
+            });
+        }
+        let pad = self.file.len.next_multiple_of(PAGE_BYTES) - self.file.len;
+        if pad > 0 {
+            let zeros = [0u8; PAGE_BYTES as usize];
+            self.file
+                .out
+                .write_all(&zeros[..pad as usize])
+                .map_err(|e| Error::io(&self.file.path, e))?;
+            self.file.len += pad;
+        }
+        let off = self.file.put_page(data)?;
+        self.unique_bytes += len;
+        self.seen.insert((h, len), off);
+        Ok(DataRef {
+            offset: off,
+            bytes: len,
+            hash: h,
+        })
+    }
+}
+
+/// Sizes of the blob data files written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlobStats {
+    /// Blobs referenced (before deduplication) and their bytes.
+    pub referenced_bytes: u64,
+    /// Bytes stored (after deduplication).
+    pub unique_bytes: u64,
+    pub unique_blobs: u64,
+    /// File length (with alignment padding).
+    pub file_bytes: u64,
+}
+
 /// Builds a trace directory. Pages and deltas may be added in any order; indices are sorted
 /// at [`TraceWriter::finish`], which writes `trace.hdr` last (atomically by rename).
 pub struct TraceWriter {
@@ -121,6 +184,8 @@ pub struct TraceWriter {
     /// Existing section files kept as they are (append mode).
     kept_files: Vec<FileInfo>,
     zero_pages: u64,
+    gpu_blobs: Option<BlobFile>,
+    golden_blobs: Option<BlobFile>,
 }
 
 impl TraceWriter {
@@ -150,6 +215,8 @@ impl TraceWriter {
             gpu_state: Vec::new(),
             kept_files: Vec::new(),
             zero_pages: 0,
+            gpu_blobs: None,
+            golden_blobs: None,
         })
     }
 
@@ -168,7 +235,15 @@ impl TraceWriter {
         let kept_files = h
             .files
             .iter()
-            .filter(|f| f.name == GOLDEN_FILE || f.name == GPU_STATE_FILE)
+            .filter(|f| {
+                [
+                    GOLDEN_FILE,
+                    GPU_STATE_FILE,
+                    GOLDEN_DATA_FILE,
+                    GPU_STATE_DATA_FILE,
+                ]
+                .contains(&f.name.as_str())
+            })
             .cloned()
             .collect();
         let zero_pages = page_entries
@@ -192,6 +267,8 @@ impl TraceWriter {
             gpu_state: Vec::new(),
             kept_files,
             zero_pages,
+            gpu_blobs: None,
+            golden_blobs: None,
         })
     }
 
@@ -298,6 +375,41 @@ impl TraceWriter {
         self.gpu_state.push(s);
     }
 
+    /// Stores a texel blob in `gpu-state.dat` (deduplicated) and returns its reference.
+    pub fn put_gpu_state_blob(&mut self, data: &[u8]) -> Result<DataRef> {
+        if self.gpu_blobs.is_none() {
+            self.gpu_blobs = Some(BlobFile::create(self.dir.join(GPU_STATE_DATA_FILE))?);
+        }
+        self.gpu_blobs.as_mut().map_or_else(
+            || Err(Error::Format("gpu-state blob file".into())),
+            |b| b.put(data),
+        )
+    }
+
+    /// Stores a texel blob in `golden.dat` (deduplicated) and returns its reference.
+    pub fn put_golden_blob(&mut self, data: &[u8]) -> Result<DataRef> {
+        if self.golden_blobs.is_none() {
+            self.golden_blobs = Some(BlobFile::create(self.dir.join(GOLDEN_DATA_FILE))?);
+        }
+        self.golden_blobs.as_mut().map_or_else(
+            || Err(Error::Format("golden blob file".into())),
+            |b| b.put(data),
+        )
+    }
+
+    /// Blob statistics so far: (gpu-state, golden).
+    pub fn blob_stats(&self) -> (BlobStats, BlobStats) {
+        let st = |b: &Option<BlobFile>| {
+            b.as_ref().map_or(BlobStats::default(), |b| BlobStats {
+                referenced_bytes: b.referenced_bytes,
+                unique_bytes: b.unique_bytes,
+                unique_blobs: b.seen.len() as u64,
+                file_bytes: b.file.len,
+            })
+        };
+        (st(&self.gpu_blobs), st(&self.golden_blobs))
+    }
+
     pub fn finish(mut self) -> Result<WriteStats> {
         // Indices.
         self.page_entries.sort_by_key(|e| e.addr);
@@ -390,6 +502,19 @@ impl TraceWriter {
             size: deltas_len,
             hash: 0,
         });
+        for (name, blobs) in [
+            (GPU_STATE_DATA_FILE, self.gpu_blobs.take()),
+            (GOLDEN_DATA_FILE, self.golden_blobs.take()),
+        ] {
+            if let Some(b) = blobs {
+                let size = b.file.finish()?;
+                files.push(FileInfo {
+                    name: name.into(),
+                    size,
+                    hash: 0,
+                });
+            }
+        }
         for k in self.kept_files {
             if !files.iter().any(|f| f.name == k.name) {
                 files.push(k);

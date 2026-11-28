@@ -15,17 +15,24 @@
 #[cfg(feature = "convert")]
 pub mod convert;
 pub mod format;
+pub mod gold;
+#[cfg(feature = "convert")]
+pub mod gold_convert;
 mod reader;
 #[cfg(feature = "convert")]
 pub mod testing;
 mod writer;
 
 pub use format::{DeltaEntry, FrameEntry, PAGE_BYTES, PageEntry, SectionRecord};
+pub use gold::{
+    Aspect, DataRef, DataStatus, GoldIndex, GoldenPass, GoldenTarget, GpuImage, GpuSubresource,
+    ImageKey, ImageMatch, ImageQuery, PassEnd, PassKind, Role, TexelLayout,
+};
 pub use reader::{
     Event, EventRecord, FileInfo, Header, Image, NotRecorded, OpenOptions, Sections, Trace,
     TraceMemory,
 };
-pub use writer::{SectionInput, TraceWriter, WriteStats};
+pub use writer::{BlobStats, SectionInput, TraceWriter, WriteStats};
 
 use std::path::{Path, PathBuf};
 

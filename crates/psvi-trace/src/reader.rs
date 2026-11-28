@@ -2,6 +2,7 @@
 //! read guest memory as of any event through [`TraceMemory`].
 
 use crate::format::*;
+use crate::gold::{DataRef, GOLDEN_DATA_FILE, GPU_STATE_DATA_FILE, GoldIndex, check_blob};
 use crate::{Error, Result};
 use memmap2::Mmap;
 use std::borrow::Cow;
@@ -71,7 +72,8 @@ pub struct Header {
 }
 
 impl Header {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    /// Encodes the header (checksum included).
+    pub fn encode(&self) -> Vec<u8> {
         let mut h = Vec::new();
         h.extend_from_slice(HEADER_MAGIC);
         h.extend_from_slice(&self.version.to_le_bytes());
@@ -376,6 +378,9 @@ pub struct Trace {
     deltas: Bytes,
     golden: Option<Sections>,
     gpu_state: Option<Sections>,
+    gpu_state_data: Option<Bytes>,
+    golden_data: Option<Bytes>,
+    gold: GoldIndex,
     /// Page index ranges per 2 MiB guest region (`addr >> REGION_SHIFT`): page lookups binary
     /// search only within their region (at most 512 entries) instead of the whole index.
     regions: RegionIndex,
@@ -384,7 +389,8 @@ pub struct Trace {
 const REGION_SHIFT: u32 = 21;
 
 /// (first, end) page-index range per guest region, keyed by region number.
-type RegionIndex = std::collections::HashMap<u64, (u64, u64), std::hash::BuildHasherDefault<RegionHasher>>;
+type RegionIndex =
+    std::collections::HashMap<u64, (u64, u64), std::hash::BuildHasherDefault<RegionHasher>>;
 
 /// A multiplicative hasher for region numbers (well distributed integers; no DoS concern for
 /// an index built from a validated, sorted file).
@@ -488,6 +494,27 @@ impl Trace {
             )?),
             None => None,
         };
+        let gpu_state_data = match header.file(GPU_STATE_DATA_FILE) {
+            Some(_) => Some(load(GPU_STATE_DATA_FILE, false)?),
+            None => None,
+        };
+        let golden_data = match header.file(GOLDEN_DATA_FILE) {
+            Some(_) => Some(load(GOLDEN_DATA_FILE, false)?),
+            None => None,
+        };
+        fn recs(s: &Option<Sections>) -> Vec<(u32, &[u8])> {
+            s.as_ref().map_or(Vec::new(), |s| {
+                (0..s.records().len())
+                    .filter_map(|i| Some((s.records()[i].kind, s.payload(i)?)))
+                    .collect()
+            })
+        }
+        let gold = GoldIndex::build(
+            recs(&gpu_state).into_iter(),
+            recs(&golden).into_iter(),
+            gpu_state_data.as_ref().map_or(0, |b| b.len() as u64),
+            golden_data.as_ref().map_or(0, |b| b.len() as u64),
+        )?;
         let payload_start = validate_segments(&segments, header.event_count)?;
         validate_indices(&header, &pages_idx, &pages, &deltas_idx, &deltas)?;
         let regions = build_regions(&pages_idx, header.page_count);
@@ -502,6 +529,9 @@ impl Trace {
             deltas,
             golden,
             gpu_state,
+            gpu_state_data,
+            golden_data,
+            gold,
             regions,
         };
         if opts.verify_data {
@@ -540,6 +570,40 @@ impl Trace {
 
     pub fn gpu_state(&self) -> Option<&Sections> {
         self.gpu_state.as_ref()
+    }
+
+    /// The decoded GPU-state images and golden passes (empty when the trace has none).
+    pub fn gold(&self) -> &GoldIndex {
+        &self.gold
+    }
+
+    /// The bytes of a GPU-state blob (a borrowed view into the mapped `gpu-state.dat`).
+    pub fn gpu_state_bytes(&self, d: &DataRef) -> Option<&[u8]> {
+        blob(self.gpu_state_data.as_ref(), d)
+    }
+
+    /// The bytes of a golden blob (a borrowed view into the mapped `golden.dat`).
+    pub fn golden_bytes(&self, d: &DataRef) -> Option<&[u8]> {
+        blob(self.golden_data.as_ref(), d)
+    }
+
+    /// Hashes every gold blob once against its reference (seconds per GB).
+    pub fn verify_gold_data(&self) -> Result<u64> {
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0u64;
+        for (file, d) in self.gold.data_refs() {
+            if !seen.insert((file, d.offset, d.bytes, d.hash)) {
+                continue;
+            }
+            let (data, what) = if file == 0 {
+                (self.gpu_state_bytes(&d), "gpu-state")
+            } else {
+                (self.golden_bytes(&d), "golden")
+            };
+            check_blob(data, &d, what)?;
+            bytes += d.bytes;
+        }
+        Ok(bytes)
     }
 
     /// Total bytes of the trace files.
@@ -698,8 +762,18 @@ impl Trace {
         if let Some(g) = &self.gpu_state {
             g.verify()?;
         }
+        self.verify_gold_data()?;
         Ok(())
     }
+}
+
+fn blob<'a>(file: Option<&'a Bytes>, d: &DataRef) -> Option<&'a [u8]> {
+    if !d.is_some() {
+        return None;
+    }
+    let start = usize::try_from(d.offset).ok()?;
+    let end = start.checked_add(usize::try_from(d.bytes).ok()?)?;
+    file?.get(start..end)
 }
 
 fn validate_segments(seg: &[u8], event_count: u64) -> Result<usize> {

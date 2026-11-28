@@ -13,7 +13,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  psvi-trace convert --capture <capture dir> --out <new trace dir> [--pages walked|all-nonzero] [--threads N] [--no-golden]
+  psvi-trace convert --capture <capture dir> --out <new trace dir> [--pages walked|all-nonzero] [--threads N] [--no-golden] [--no-gold]
+  psvi-trace gold <trace dir> [--passes] [--images] [--lookup <guest addr> [--guest-format N] [--width N] [--height N] [--levels N] [--tile-mode N]]
   psvi-trace info <trace dir>
   psvi-trace events <trace dir> [--frame N] [--limit N]
   psvi-trace verify <trace dir>
@@ -71,7 +72,8 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let r = match cmd.as_str() {
-        "convert" => cmd_convert(&parse(&argv[1..], &["no-golden"])),
+        "convert" => cmd_convert(&parse(&argv[1..], &["no-golden", "no-gold"])),
+        "gold" => cmd_gold(&parse(&argv[1..], &["passes", "images"])),
         "info" => cmd_info(&parse(&argv[1..], &[])),
         "events" => cmd_events(&parse(&argv[1..], &[])),
         "verify" => cmd_verify(&parse(&argv[1..], &[])),
@@ -109,10 +111,13 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
         opts.threads = t.parse().map_err(|_| "--threads: a number")?;
     }
     opts.golden = !a.opts.contains_key("no-golden");
+    let gold = (!a.opts.contains_key("no-gold")).then(|| psvi_trace::gold_convert::GoldOptions {
+        threads: opts.threads.max(1),
+    });
     let t0 = Instant::now();
     let cap = open_capture(a)?;
     let t_open = t0.elapsed();
-    let rep = convert::convert(&cap, &out, &opts).map_err(|e| e.to_string())?;
+    let rep = convert::convert_with(&cap, &out, &opts, gold.as_ref()).map_err(|e| e.to_string())?;
     let total = t0.elapsed();
     println!(
         "converted in {:.2} s (capture open {:.2} s, events {:.2} s, walk {:.2} s, pages {:.2} s, deltas {:.2} s, finish {:.2} s)",
@@ -144,7 +149,134 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
         rep.golden,
         mib(rep.stats.bytes)
     );
+    if let Some(g) = &rep.gold {
+        println!(
+            "gpu-state: {} images, {} subresources ({} without data), {:.1} MiB referenced, {:.1} MiB stored in {} blobs, {:.2} s",
+            g.gpu_images,
+            g.gpu_subresources,
+            g.gpu_subresources_without_data,
+            mib(g.gpu.referenced_bytes),
+            mib(g.gpu.file_bytes),
+            g.gpu.unique_blobs,
+            g.t_gpu_state.as_secs_f64()
+        );
+        println!(
+            "golden: {} passes + {} flips, {} targets ({} without data), {:.1} MiB referenced, {:.1} MiB stored in {} blobs, final frame {}, {:.2} s",
+            g.passes,
+            g.flips,
+            g.targets,
+            g.targets_without_data,
+            mib(g.golden.referenced_bytes),
+            mib(g.golden.file_bytes),
+            g.golden.unique_blobs,
+            g.final_frame,
+            g.t_golden.as_secs_f64()
+        );
+    }
     Ok(())
+}
+
+fn cmd_gold(a: &Args) -> Result<(), String> {
+    let t0 = Instant::now();
+    let t = open_trace(a, false)?;
+    let g = t.gold();
+    println!(
+        "opened in {:.1} ms: {} gpu-state images, {} golden entries, final frame {}",
+        t0.elapsed().as_secs_f64() * 1e3,
+        g.gpu_images().len(),
+        g.passes().len(),
+        g.final_target()
+            .map_or("none".into(), |(p, _)| format!("pass {}", p.pass))
+    );
+    if a.opts.contains_key("images") {
+        for (i, img) in g.gpu_images().iter().enumerate() {
+            let k = &img.key;
+            println!(
+                "image {i:4} {:#014x}+{:#x} {}x{}x{} L{} A{} vk {} guest {} tile {} flags {:#x} subres {}",
+                k.address,
+                k.size,
+                k.width,
+                k.height,
+                k.depth,
+                k.levels,
+                k.layers,
+                img.backing.format,
+                k.guest_format,
+                k.tile_mode,
+                img.flags,
+                img.subresources.len()
+            );
+        }
+    }
+    if a.opts.contains_key("passes") {
+        for p in g.passes() {
+            let tg: Vec<String> = p
+                .targets
+                .iter()
+                .map(|x| {
+                    format!(
+                        "{}{}:{}x{}:vk{}:{}",
+                        &x.role.name()[..1],
+                        x.slot,
+                        x.layout.width,
+                        x.layout.height,
+                        x.format,
+                        x.status.name()
+                    )
+                })
+                .collect();
+            println!(
+                "pass {:4} f{} #{:<4} {:?} ops {}..{} end {} {}",
+                p.pass,
+                p.frame,
+                p.frame_pass,
+                p.kind,
+                p.first_op,
+                p.last_op,
+                p.end.name(),
+                tg.join(" ")
+            );
+        }
+    }
+    if let Some(addr) = a.get("lookup") {
+        let addr = parse_num(addr).ok_or("--lookup: an address")?;
+        let opt = |k: &str| a.get(k).and_then(parse_num).map(|v| v as u32);
+        let q = psvi_trace::ImageQuery {
+            guest_format: opt("guest-format"),
+            width: opt("width"),
+            height: opt("height"),
+            levels: opt("levels"),
+            tile_mode: opt("tile-mode"),
+            ..Default::default()
+        };
+        let m = g.lookup(addr, &q);
+        if m.is_empty() {
+            println!("no gpu-state image covers {addr:#x}");
+        }
+        for m in m {
+            let k = &g.gpu_images()[m.index].key;
+            println!(
+                "image {} at +{:#x}: {:#x}+{:#x} {}x{} guest format {} tile {} mismatching {:?}",
+                m.index,
+                m.offset,
+                k.address,
+                k.size,
+                k.width,
+                k.height,
+                k.guest_format,
+                k.tile_mode,
+                m.mismatches
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_num(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
 }
 
 fn open_trace(a: &Args, verify: bool) -> Result<Trace, String> {
@@ -214,21 +346,39 @@ fn cmd_info(a: &Args) -> Result<(), String> {
             f.source_index, f.first_seq, f.end_seq
         );
     }
-    if let Some(g) = t.golden() {
-        for (i, r) in g.records().iter().enumerate() {
-            println!(
-                "golden record {i}: kind {} frame {} {:.1} MiB",
-                r.kind,
-                r.frame,
-                mib(r.len)
-            );
+    for (name, sec) in [("golden", t.golden()), ("gpu-state", t.gpu_state())] {
+        let Some(sec) = sec else { continue };
+        let mut by_kind: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for r in sec.records() {
+            let e = by_kind.entry(r.kind).or_default();
+            e.0 += 1;
+            e.1 += r.len;
         }
+        for (k, (n, b)) in by_kind {
+            println!("{name} records of kind {k}: {n} ({:.2} MiB)", mib(b));
+        }
+    }
+    if let Some(g) = t.golden() {
         if let Some(img) = g.image(None) {
             println!(
                 "golden image {}x{} (frame {})",
                 img.width, img.height, img.frame
             );
         }
+    }
+    let g = t.gold();
+    if !g.is_empty() {
+        println!(
+            "gold: {} gpu-state images ({} subresources), {} golden entries ({} targets), final frame {}",
+            g.gpu_images().len(),
+            g.gpu_images()
+                .iter()
+                .map(|i| i.subresources.len())
+                .sum::<usize>(),
+            g.passes().len(),
+            g.passes().iter().map(|p| p.targets.len()).sum::<usize>(),
+            g.final_target().is_some()
+        );
     }
     println!("notes: {}", h.notes);
     Ok(())
@@ -276,9 +426,11 @@ fn cmd_verify(a: &Args) -> Result<(), String> {
     let t0 = Instant::now();
     let t = open_trace(a, true)?;
     println!(
-        "ok: {} pages, {} deltas, {:.1} MiB verified in {:.2} s",
+        "ok: {} pages, {} deltas, {} gpu-state images, {} golden entries, {:.1} MiB verified in {:.2} s",
         t.num_pages(),
         t.num_deltas(),
+        t.gold().gpu_images().len(),
+        t.gold().passes().len(),
         mib(t.file_bytes()),
         t0.elapsed().as_secs_f64()
     );
