@@ -58,6 +58,7 @@ pub struct FaultRouter {
 pub struct HookId(usize);
 
 /// The one process-global pointer (see the module documentation).
+#[cfg_attr(not(unix), allow(dead_code))]
 static ROUTER: AtomicPtr<Router> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Installs the process SIGSEGV router once and returns it (idempotent).

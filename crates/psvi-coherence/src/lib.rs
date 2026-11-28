@@ -10,15 +10,20 @@
 //! its contract. Every Linux-only mechanism is behind `cfg(target_os = "linux")`; other targets
 //! get the portable hashing tracker and, on Windows, the write-watch sketch.
 
+pub mod descriptor;
 pub mod hash;
 pub mod ranges;
+pub mod registry;
+pub mod signal;
 pub mod tracker;
 pub mod util;
 #[cfg(target_os = "linux")]
 pub mod workload;
 
 #[cfg(unix)]
-pub mod signal;
+pub mod gpu_owned;
+#[cfg(feature = "cache")]
+pub mod cache_adapter;
 #[cfg(target_os = "linux")]
 pub mod mprotect;
 #[cfg(target_os = "linux")]

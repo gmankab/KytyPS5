@@ -1,0 +1,302 @@
+//! Registry behaviour: classes, epochs, lazy tracking, descriptor slots, stress.
+#![cfg(target_os = "linux")]
+
+use psvi_coherence::registry::{BMechanism, Class, Config, FrameDriver};
+use psvi_coherence::workload::{Backing, Mapping};
+use psvi_coherence::{PAGE, signal};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+fn write(addr: u64, v: u64) {
+    unsafe { (*(addr as *const AtomicU64)).store(v, Ordering::Relaxed) };
+}
+
+fn read(addr: u64) -> u64 {
+    unsafe { (*(addr as *const AtomicU64)).load(Ordering::Relaxed) }
+}
+
+fn driver(m: &Mapping, mech: BMechanism) -> (FrameDriver, Vec<signal::HookId>) {
+    let d = FrameDriver::new(Config { window: m.base..m.base + m.len, b_mechanism: mech }).unwrap();
+    let mut ids = Vec::new();
+    let hooks = d.fault_hooks();
+    if !hooks.is_empty() {
+        let r = signal::install().unwrap();
+        for h in hooks {
+            ids.push(r.add(h).unwrap());
+        }
+    }
+    (d, ids)
+}
+
+fn unhook(ids: Vec<signal::HookId>) {
+    if let Ok(r) = signal::install() {
+        for i in ids {
+            r.remove(i);
+        }
+    }
+}
+
+fn lazy_tracking(mech: BMechanism) {
+    let m = Mapping::new(8 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, mech);
+    let c = d.coherence();
+    let tex = m.base + (2 << 20)..m.base + (6 << 20);
+    let e0 = c.epoch();
+    // First sighting: unknown -> changed, queued.
+    assert!(c.changed(tex.clone(), e0));
+    let f1 = d.begin_frame().unwrap();
+    assert_eq!(f1.armed_bytes, 4 << 20);
+    // Read in frame e0 happened before arming: must be re-read once.
+    assert!(c.changed(tex.clone(), e0));
+    // Read again in frame f1: clean now.
+    assert!(!c.changed(tex.clone(), f1.epoch));
+    let f2 = d.begin_frame().unwrap();
+    assert!(!c.changed(tex.clone(), f1.epoch));
+    // A write is visible at the next boundary, page-precise.
+    write(tex.start + 5 * PAGE + 8, 42);
+    assert!(!c.changed(tex.clone(), f2.epoch), "not before the boundary");
+    let f3 = d.begin_frame().unwrap();
+    assert!(f3.stamped_pages >= 1);
+    assert!(c.changed(tex.clone(), f2.epoch));
+    assert!(c.changed(tex.start + 5 * PAGE..tex.start + 6 * PAGE, f2.epoch));
+    assert!(!c.changed(tex.start + 6 * PAGE..tex.end, f2.epoch));
+    assert!(!c.changed(tex.clone(), f3.epoch));
+    // Large clean ranges are answered per 2 MiB block.
+    let q = c.query_counters();
+    assert!(q.blocks_skipped > 0, "{q:?}");
+    unhook(ids);
+}
+
+#[test]
+fn lazy_tracking_uffd() {
+    lazy_tracking(BMechanism::UffdAsync);
+}
+
+#[test]
+fn lazy_tracking_mprotect() {
+    lazy_tracking(BMechanism::Mprotect);
+}
+
+#[test]
+fn lazy_tracking_hash() {
+    lazy_tracking(BMechanism::Hash);
+}
+
+#[test]
+fn classes() {
+    let m = Mapping::new(4 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::Auto);
+    let c = d.coherence();
+    let r = |i: u64| m.base + i * (256 << 10)..m.base + (i + 1) * (256 << 10);
+    unsafe {
+        d.declare(r(0), Class::A).unwrap();
+        d.declare(r(1), Class::B).unwrap();
+        d.declare(r(2), Class::BHot).unwrap();
+        d.declare(r(3), Class::C).unwrap();
+        d.declare(r(4), Class::D).unwrap();
+    }
+    let f = d.begin_frame().unwrap();
+    let e = f.epoch;
+    assert!(c.changed(r(0), e), "A always changed");
+    assert!(!c.changed(r(1), e));
+    assert!(!c.changed(r(2), e));
+    assert!(!c.changed(r(3), e), "C: CPU never writes");
+    assert!(!c.changed(r(4), e), "D: complete stage writes");
+    for i in 0..5 {
+        write(r(i).start + 64, 7);
+    }
+    let f = d.begin_frame().unwrap();
+    assert!(c.changed(r(1), e), "B write detected");
+    assert!(c.changed(r(2), e), "hot write detected by hashing");
+    assert!(f.hashed.dirty_pages == 1, "{:?}", f.hashed);
+    assert_eq!(c.class_of(r(2).start), Some(Class::BHot));
+    // Re-declare B as A through the queue.
+    c.declare(r(1), Class::A);
+    let f = d.begin_frame().unwrap();
+    assert!(c.changed(r(1), f.epoch));
+    // Forget drops tracking: unknown again.
+    c.forget(r(2));
+    d.begin_frame().unwrap();
+    assert_eq!(c.class_of(r(2).start), None);
+    assert_eq!(d.tracked_bytes().1, 0);
+    // Outside the window: conservative.
+    assert!(c.changed(0x1000..0x2000, f.epoch));
+    unhook(ids);
+}
+
+#[test]
+fn descriptor_slots() {
+    let m = Mapping::new(8 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::Auto);
+    const SLOT: u64 = 36;
+    let base = m.base + (1 << 20) + 8; // not page-aligned on purpose
+    let (ti, view) = unsafe { d.register_table(base, SLOT as u32, 20_000).unwrap() };
+    let f0 = d.begin_frame().unwrap();
+    assert!(f0.table_changes.is_empty());
+    let slot_addr = |s: u64| base + s * SLOT;
+    // Slot 5: change one byte-word. Slot 500: rewrite the same bytes. Slot 19_999: change.
+    let a5 = slot_addr(5) & !7;
+    write(a5 + 8, read(a5 + 8) ^ 0xff00);
+    let a500 = slot_addr(500) & !7;
+    write(a500, read(a500));
+    let alast = (slot_addr(19_999) + 8) & !7;
+    write(alast, read(alast).wrapping_add(1));
+    let f1 = d.begin_frame().unwrap();
+    assert_eq!(f1.table_changes.len(), 1);
+    let (i, slots) = &f1.table_changes[0];
+    assert_eq!(*i, ti);
+    // The word at a5+8 may straddle slot 5/6; the last word straddles 19998/19999.
+    let s5 = ((a5 + 8 - base) / SLOT) as u32;
+    let slast = ((alast - base) / SLOT) as u32;
+    assert_eq!(slots, &vec![s5, slast]);
+    assert!(view.slot_changed(s5, f0.epoch));
+    assert!(!view.slot_changed(500, f0.epoch));
+    assert!(!view.slot_changed(s5, f1.epoch));
+    let f2 = d.begin_frame().unwrap();
+    assert!(f2.table_changes.is_empty());
+    unhook(ids);
+}
+
+/// End-to-end property under concurrent writers: a cache that re-reads every page whose
+/// `changed(page, read_epoch)` is true holds exactly the memory contents once writers stop.
+fn stress(mech: BMechanism) {
+    let m = Mapping::new(16 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, mech);
+    let c = d.coherence();
+    let pages = 1024u64; // 4 MiB tracked through lazy registration
+    let start = m.base + (4 << 20);
+    let mut cache: Vec<(u64, u64)> = (0..pages).map(|_| (0, 0)).collect();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for w in 0..4u64 {
+            let stop = &stop;
+            s.spawn(move || {
+                let mut x = 0x1234_5678u64 ^ (w << 40) | 1;
+                let mut v = w << 56;
+                while !stop.load(Ordering::Relaxed) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    v += 1;
+                    let p = x % pages;
+                    write(start + p * PAGE + (x >> 32) % 512 * 8, v);
+                }
+            });
+        }
+        for _frame in 0..60 {
+            let e = c.epoch();
+            for (p, (sum, ep)) in cache.iter_mut().enumerate() {
+                let a = start + p as u64 * PAGE;
+                if *ep == 0 || c.changed(a..a + PAGE, *ep) {
+                    *sum = (0..512).fold(0u64, |h, i| h.rotate_left(5) ^ read(a + i * 8));
+                    *ep = e;
+                }
+            }
+            d.begin_frame().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    // Writers stopped: one boundary picks up their last writes, then refresh.
+    let e_before = c.epoch();
+    d.begin_frame().unwrap();
+    let mut stale = 0;
+    for (p, (sum, ep)) in cache.iter_mut().enumerate() {
+        let a = start + p as u64 * PAGE;
+        let truth = (0..512).fold(0u64, |h, i| h.rotate_left(5) ^ read(a + i * 8));
+        let refreshed = c.changed(a..a + PAGE, *ep);
+        if !refreshed && *sum != truth {
+            stale += 1;
+        }
+        let _ = e_before;
+    }
+    assert_eq!(stale, 0, "{mech:?}: stale cache pages");
+    unhook(ids);
+}
+
+#[test]
+fn stress_uffd() {
+    stress(BMechanism::UffdAsync);
+}
+
+#[test]
+fn stress_mprotect() {
+    stress(BMechanism::Mprotect);
+}
+
+#[test]
+fn stress_hash() {
+    stress(BMechanism::Hash);
+}
+
+/// Class E: a CPU read of a GPU-owned range blocks on the fetch callback, which fills the bytes
+/// through the backing alias; the range then becomes class B.
+#[test]
+fn gpu_owned_fetch_on_read() {
+    // One memfd mapped twice: guest view and fault-free alias.
+    let len = 64 << 10;
+    let (guest, alias) = unsafe {
+        let fd = libc::memfd_create(c"psvi-e".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0);
+        assert_eq!(libc::ftruncate(fd, len as i64), 0);
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let g = libc::mmap(std::ptr::null_mut(), len, rw, libc::MAP_SHARED, fd, 0);
+        let a = libc::mmap(std::ptr::null_mut(), len, rw, libc::MAP_SHARED, fd, 0);
+        libc::close(fd);
+        assert!(g != libc::MAP_FAILED && a != libc::MAP_FAILED);
+        (g as u64, a as u64)
+    };
+    let mut d = FrameDriver::new(Config { window: guest..guest + len as u64, b_mechanism: BMechanism::UffdAsync })
+        .unwrap();
+    let fetch_calls = Arc::new(AtomicU64::new(0));
+    let fc = Arc::clone(&fetch_calls);
+    d.enable_gpu_owned(
+        alias as i64 - guest as i64,
+        Box::new(move |r, dst| {
+            fc.fetch_add(1, Ordering::Relaxed);
+            // "GPU data": word i = 0xE000 + i.
+            for i in 0..(r.end - r.start) / 8 {
+                unsafe { (*((dst + i * 8) as *const AtomicU64)).store(0xE000 + i, Ordering::Relaxed) };
+            }
+        }),
+    );
+    let router = signal::install().unwrap();
+    let ids: Vec<_> = d.fault_hooks().into_iter().map(|h| router.add(h).unwrap()).collect();
+    let c = d.coherence();
+    let r = guest + 4096..guest + 4096 + 16384;
+    unsafe { d.declare(r.clone(), Class::E).unwrap() };
+    let f0 = d.begin_frame().unwrap();
+    assert!(!c.changed(r.clone(), f0.epoch));
+    // Several readers at once: exactly one fetch, all see the GPU bytes.
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for k in 0..4u64 {
+            let r = r.clone();
+            s.spawn(move || {
+                let i = k * 100;
+                assert_eq!(read(r.start + i * 8), 0xE000 + i);
+            });
+        }
+    });
+    let dt = t0.elapsed();
+    assert_eq!(fetch_calls.load(Ordering::Relaxed), 1);
+    // Single-fetch latency, measured on a fresh range.
+    let r2 = guest + 32768..guest + 32768 + 4096;
+    unsafe { d.declare(r2.clone(), Class::E).unwrap() };
+    let t1 = std::time::Instant::now();
+    assert_eq!(read(r2.start), 0xE000);
+    let one = t1.elapsed();
+    eprintln!("class E: 4 concurrent readers {dt:?}, one fault+fetch(4 KiB)+mprotect {one:?}");
+    let f1 = d.begin_frame().unwrap();
+    assert_eq!(f1.fetched.len(), 2);
+    assert_eq!(c.class_of(r.start), Some(Class::B));
+    // Fetched ranges are stamped: caches re-read them.
+    assert!(c.changed(r.clone(), f0.epoch));
+    for i in ids {
+        router.remove(i);
+    }
+    drop(d);
+    unsafe {
+        libc::munmap(guest as *mut _, len);
+        libc::munmap(alias as *mut _, len);
+    }
+}
