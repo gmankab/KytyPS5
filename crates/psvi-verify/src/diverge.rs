@@ -90,6 +90,10 @@ pub struct Divergence {
     /// The golden pass containing it, and its frame.
     pub pass: Option<u32>,
     pub frame: Option<u32>,
+    /// Scan op identity of the first and last op (psvi-ir `OpId`: segment, op, queue, frame),
+    /// when an [`crate::regs::OpIdMap`] was given.
+    pub first_op_id: Option<psvi_ir::OpId>,
+    pub last_op_id: Option<psvi_ir::OpId>,
     pub explanation: String,
 }
 
@@ -100,6 +104,8 @@ pub struct Levels<'a> {
     pub bindings: Option<&'a BindingFinding>,
     /// Pass reports in pass order.
     pub images: Option<&'a [PassReport]>,
+    /// Oracle ordinal -> scan op identity, to name ops the way every stage does.
+    pub op_ids: Option<&'a crate::regs::OpIdMap>,
 }
 
 fn reg_name(space: &str, offset: u32) -> String {
@@ -171,6 +177,8 @@ pub fn first_divergence(gold: &GoldIndex, levels: &Levels<'_>) -> Option<Diverge
                 last_op: op,
                 pass: loc.map(|l| l.0),
                 frame: loc.map(|l| l.1),
+                first_op_id: None,
+                last_op_id: None,
                 explanation: s,
             },
         ));
@@ -204,6 +212,8 @@ pub fn first_divergence(gold: &GoldIndex, levels: &Levels<'_>) -> Option<Diverge
                 last_op: d.ordinal,
                 pass: loc.map(|l| l.0),
                 frame: loc.map(|l| l.1),
+                first_op_id: None,
+                last_op_id: None,
                 explanation: s,
             },
         ));
@@ -278,12 +288,27 @@ pub fn first_divergence(gold: &GoldIndex, levels: &Levels<'_>) -> Option<Diverge
                 last_op: last,
                 pass: Some(p.pass),
                 frame: Some(p.frame),
+                first_op_id: None,
+                last_op_id: None,
                 explanation: s,
             },
         ));
     }
     cands.sort_by_key(|c| (c.0, c.1));
-    cands.into_iter().next().map(|c| c.2)
+    cands.into_iter().next().map(|c| {
+        let mut d = c.2;
+        if let Some(m) = levels.op_ids {
+            d.first_op_id = m.get(d.first_op);
+            d.last_op_id = m.get(d.last_op);
+            if let Some(id) = d.first_op_id {
+                d.explanation.push_str(&format!(
+                    " [scan op: segment {} op {} queue {} frame {}]",
+                    id.segment, id.op, id.queue, id.frame
+                ));
+            }
+        }
+        d
+    })
 }
 
 #[cfg(test)]
@@ -381,9 +406,26 @@ mod tests {
             registers: Some(&regs),
             bindings: Some(&binds),
             images: Some(&imgs),
+            op_ids: None,
         };
         let d = first_divergence(&gold, &all).unwrap();
         assert_eq!((d.level, d.first_op), (Level::Bindings, 40));
+        // With an op-id map the report names the scan op.
+        let ids: Vec<psvi_ir::OpId> = (0..100).map(|i| psvi_ir::OpId::new(7, i, 0, 0)).collect();
+        let map = crate::regs::OpIdMap::pair(&[(0, ids)], &[0; 100]);
+        let d = first_divergence(
+            &gold,
+            &Levels {
+                op_ids: Some(&map),
+                ..all
+            },
+        )
+        .unwrap();
+        assert_eq!(d.first_op_id, Some(psvi_ir::OpId::new(7, 40, 0, 0)));
+        assert!(
+            d.explanation
+                .contains("[scan op: segment 7 op 40 queue 0 frame 0]")
+        );
         assert!(d.explanation.contains("image[2]"), "{}", d.explanation);
         // Without bindings: registers at 50 lie inside the differing pass (31..60): registers.
         let d = first_divergence(
@@ -412,6 +454,7 @@ mod tests {
                 registers: Some(&late),
                 bindings: None,
                 images: Some(&imgs),
+                op_ids: None,
             },
         )
         .unwrap();
@@ -436,6 +479,7 @@ mod tests {
                 registers: Some(&tie),
                 bindings: None,
                 images: Some(&imgs),
+                op_ids: None,
             },
         )
         .unwrap();

@@ -19,8 +19,8 @@ psvi-pm4.workspace = true
 psvi-host.workspace = true
 psvi-desc.workspace = true
 psvi-oracle.workspace = true
+psvi-ir.workspace = true
 
 [dev-dependencies]
 psvi-trace.workspace = true
 psvi-ffi = { path = "../psvi-ffi" }
-psvi-ir.workspace = true

@@ -523,3 +523,17 @@ fn real_oracle_reader_parity() {
     .unwrap();
     assert_eq!(mine, theirs);
 }
+
+#[test]
+fn real_op_ids_pair_with_oracle_ordinals() {
+    let Some((t, oracle)) = real() else { return };
+    let m = psvi_verify::regs::op_id_map(&t, &oracle).unwrap();
+    let o = psvi_oracle::OracleDump::open(&oracle).unwrap();
+    assert_eq!(m.len(), o.ops.len());
+    let ids: Vec<_> = (0..m.len() as u64)
+        .map(|i| m.get(i).expect("every oracle op has a scan op"))
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "publish order");
+    // The pass containing the frame's last op ends frame 0 (frames per the psvi-ir definition).
+    eprintln!("first {:?} last {:?}", ids[0], ids[ids.len() - 1]);
+}
