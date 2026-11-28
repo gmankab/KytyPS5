@@ -34,6 +34,7 @@ pub fn intake_event(e: &Event<'_>) -> IntakeEvent {
         queue: e.queue,
         flags: e.flags,
         frame: e.frame,
+        origin: e.source,
         addr: e.addr,
         dwords: e.dwords,
         aux: e.aux,

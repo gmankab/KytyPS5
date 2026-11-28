@@ -1,26 +1,12 @@
-//! Guest-memory adapters for the scan: a KytyPS5 capture view, and a record / replay pair that
-//! captures exactly the pages a scan reads per event so the scan can be timed without the
-//! capture's decompression and delta lookups.
+//! Guest-memory helpers for the scan: a record / replay pair that captures exactly the pages a
+//! scan reads per event so the scan can be timed without the capture's decompression and delta
+//! lookups. (A capture view, `psvi_capture::GuestMemory`, implements the walker's
+//! `CommandMemory` itself.)
 
 use crate::tables::IntMap;
-use psvi_capture::{GuestMemory, MemError};
 use psvi_pm4::walk::{CommandMemory, MemFault};
 use std::cell::RefCell;
 use std::sync::Arc;
-
-/// A capture's guest memory as of one call (psvi-capture does not depend on psvi-pm4, so the
-/// adapter lives here).
-#[derive(Clone, Copy, Debug)]
-pub struct CaptureMem<'a>(pub GuestMemory<'a>);
-
-impl CommandMemory for CaptureMem<'_> {
-    fn read_dwords(&self, addr: u64, out: &mut [u32]) -> Result<(), MemFault> {
-        self.0.read_dwords(addr, out).map_err(|e| match e {
-            MemError::Unmapped { addr } => MemFault { addr },
-            MemError::Corrupt(_) => MemFault { addr },
-        })
-    }
-}
 
 const PAGE_DW: usize = 1024;
 const PAGE: u64 = 4096;

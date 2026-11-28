@@ -4,7 +4,7 @@
 //! against docs/evidence E3.
 
 use crate::counters::{C, Counters};
-use crate::mem::{CaptureMem, PageStore, Recorder, Replay};
+use crate::mem::{PageStore, Recorder, Replay};
 use crate::scan::{ScanConfig, ScanError, Scanner};
 use psvi_capture::{Call, Capture};
 use psvi_ir::state::{Group, GroupId, SnapshotId, regs as irregs};
@@ -18,14 +18,14 @@ pub fn intake_events(cap: &Capture) -> Result<Vec<IntakeEvent>, ScanError> {
     let mut out = Vec::new();
     for rec in cap.calls() {
         let rec = rec.map_err(|e| ScanError::Capture(e.to_string()))?;
-        let origin = u64::from(rec.index);
+        let origin = rec.index;
         let seq = out.len() as u64;
         let kind = match rec.call() {
             Call::Submit {
                 queue,
                 address,
                 dwords,
-            } => IntakeEvent::submit(seq, origin, queue, address, dwords).kind,
+            } => IntakeEvent::submit(seq, origin, queue, address, dwords).intake_kind(),
             Call::ReleaseRewind { rewind } => IntakeKind::Release { rewind },
             Call::SuspendPoint => IntakeKind::SuspendPoint,
             Call::FrameEnd { flip } => IntakeKind::Flip { flip },
@@ -171,7 +171,7 @@ pub fn run_capture(
     let mut frame: Option<u32> = None;
     let mut cut = events.len();
     for (i, e) in events.iter().enumerate() {
-        if e.kind == IntakeKind::SuspendPoint {
+        if e.intake_kind() == IntakeKind::SuspendPoint {
             let next = frame.map_or(0, |f| f + 1);
             if opts.max_frames.is_some_and(|m| next >= m) {
                 cut = i;
@@ -214,10 +214,10 @@ pub fn run_capture(
             on_segment(f, out);
         };
         if opts.measure {
-            let mem = Recorder::new(CaptureMem(cap.memory_at(ev.origin as u32)), ev.seq, &store);
+            let mem = Recorder::new(cap.memory_at(ev.origin), ev.seq, &store);
             scanner.on_event(ev, &mem, &mut sink)?;
         } else {
-            let mem = CaptureMem(cap.memory_at(ev.origin as u32));
+            let mem = cap.memory_at(ev.origin);
             scanner.on_event(ev, &mem, &mut sink)?;
         }
         let dt = t.elapsed();

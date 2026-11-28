@@ -6,7 +6,7 @@ use crate::{Capture, Error};
 use std::fmt;
 
 /// Tag of a physical page key (guest virtual addresses stay far below bit 63).
-pub(crate) const PHYS_TAG: u64 = 1 << 63;
+pub const PHYS_TAG: u64 = 1 << 63;
 
 /// The committed guest ranges sorted by address, with the physical aliasing of direct memory.
 #[derive(Debug, Default)]
@@ -69,6 +69,59 @@ impl RangeMap {
         let phys = key & !PHYS_TAG;
         let i = self.phys_cover.partition_point(|(s, _)| *s <= phys);
         i.checked_sub(1).map_or(0, |i| self.phys_cover[i].1)
+    }
+}
+
+/// Physical ranges sorted by offset, with prefix-max of their ends, to find every guest page
+/// that maps a physical page (the inverse of [`crate::Capture::page_key`]).
+#[derive(Clone, Debug, Default)]
+pub struct AliasIndex {
+    /// (offset, end offset, guest start)
+    ranges: Vec<(u64, u64, u64)>,
+    max_end: Vec<u64>,
+}
+
+impl AliasIndex {
+    pub fn new(ranges: &[RangeInfo]) -> Self {
+        let mut ranges: Vec<(u64, u64, u64)> = ranges
+            .iter()
+            .filter(|r| r.kind.is_physical() && r.size > 0)
+            .map(|r| (r.offset, r.offset.saturating_add(r.size), r.start))
+            .collect();
+        ranges.sort_unstable();
+        let mut m = 0;
+        let max_end = ranges
+            .iter()
+            .map(|r| {
+                m = m.max(r.1);
+                m
+            })
+            .collect();
+        Self { ranges, max_end }
+    }
+
+    /// Guest pages that map the page behind `key` (just `key` for a non-physical key), sorted,
+    /// without duplicates, into `out` (cleared first).
+    pub fn guests(&self, key: u64, out: &mut Vec<u64>) {
+        out.clear();
+        if key & PHYS_TAG == 0 {
+            out.push(key);
+            return;
+        }
+        let phys = key & !PHYS_TAG;
+        let mut i = self.ranges.partition_point(|r| r.0 <= phys);
+        while i > 0 {
+            i -= 1;
+            if self.max_end[i] <= phys {
+                break;
+            }
+            let (o, e, s) = self.ranges[i];
+            if phys < e {
+                out.push(s + (phys - o));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
     }
 }
 
@@ -229,5 +282,17 @@ impl<'a> GuestMemory<'a> {
             return Ok(());
         }
         self.cap.read_snapshot(page + lo as u64, &mut dst[lo - base..hi - base])
+    }
+}
+
+/// The PM4 walker reads a capture view directly (no adapter needed in the tools).
+impl psvi_pm4::CommandMemory for GuestMemory<'_> {
+    fn read_dwords(&self, addr: u64, out: &mut [u32]) -> Result<(), psvi_pm4::MemFault> {
+        GuestMemory::read_dwords(self, addr, out).map_err(|e| psvi_pm4::MemFault {
+            addr: match e {
+                MemError::Unmapped { addr } => addr,
+                MemError::Corrupt(_) => addr,
+            },
+        })
     }
 }

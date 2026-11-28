@@ -10,12 +10,11 @@
 //! boundary dump lies in between.
 
 use crate::capture::intake_events;
-use crate::mem::CaptureMem;
 use crate::regfile::RegFile;
 use crate::scan::{ScanConfig, ScanError, Scanner};
 use psvi_capture::Capture;
 use psvi_ir::{
-    DispatchKind, DrawKind, IntakeKind, Op, RegHashes, SegmentEnd, SegmentOutput, SegmentStart,
+    DispatchKind, DrawKind, Op, RegHashes, SegmentEnd, SegmentOutput, SegmentStart,
 };
 use psvi_pm4::regs::RegSpace;
 use std::collections::{HashMap, VecDeque};
@@ -400,7 +399,7 @@ pub fn verify_capture(
     // Start address of each queue's current submission (SUBMISSION_END records carry it).
     let mut submission: HashMap<u32, u64> = HashMap::new();
     for ev in &events {
-        let mem = CaptureMem(cap.memory_at(ev.origin as u32));
+        let mem = cap.memory_at(ev.origin);
         let mut sink = |out: &SegmentOutput| {
             let q = out.segment.queue;
             if matches!(
@@ -552,15 +551,10 @@ pub fn verify_capture(
             s.capture_at(m.queue, m.nth - 1);
         }
         for ev in &events {
-            if !matches!(
-                ev.kind,
-                IntakeKind::Submit { .. }
-                    | IntakeKind::Release { .. }
-                    | IntakeKind::ComputeSubmit { .. }
-            ) {
+            if !ev.exposes_commands() {
                 continue;
             }
-            let mem = CaptureMem(cap.memory_at(ev.origin as u32));
+            let mem = cap.memory_at(ev.origin);
             s.on_event(ev, &mem, &mut |_: &SegmentOutput| {})?;
             if s.captured(m.queue, m.nth).is_some() {
                 break;

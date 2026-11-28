@@ -60,7 +60,7 @@ pub mod header_flags {
     pub const PAGES_EXTENDED: u32 = 4;
 }
 
-/// Event kind numbers (shared with `psvi-host`'s `EventKind`).
+/// Event kind numbers (shared with `psvi-ir`'s `EventKind`, the one intake event definition).
 pub mod kind {
     pub const SUBMIT: u16 = 1;
     pub const COMPUTE_SUBMIT: u16 = 2;

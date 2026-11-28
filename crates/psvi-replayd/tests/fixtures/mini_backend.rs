@@ -1,4 +1,4 @@
-//! A tiny backend implementing the psvi_host::abi (version 1) by hand, compiled by the reload
+//! A tiny backend implementing the psvi_host::abi (version 2) by hand, compiled by the reload
 //! test with `rustc` in two variants (`--cfg variant_b`). It reads one dword per walk event
 //! through the host's memory callback, so the vtable path is exercised too.
 #![allow(clippy::missing_safety_doc)]
@@ -33,7 +33,7 @@ struct Ctx {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psvi_backend_abi_version() -> u32 {
-    1
+    2
 }
 
 #[unsafe(no_mangle)]

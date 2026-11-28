@@ -73,7 +73,7 @@ fn release_mem(address: u64, data: u64, data_sel: u32) -> Packet<'static> {
 fn run(scanner: &mut Scanner, events: &[(IntakeKind, &FlatMemory)]) -> Vec<SegmentOutput> {
     let mut outs = Vec::new();
     for (i, (kind, m)) in events.iter().enumerate() {
-        let ev = IntakeEvent::new(i as u64, i as u64, *kind);
+        let ev = IntakeEvent::new(i as u64, i as u32, *kind);
         scanner
             .on_event(&ev, *m, &mut |o: &SegmentOutput| {
                 o.validate().unwrap();

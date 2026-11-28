@@ -10,7 +10,9 @@ use serde::de::DeserializeOwned;
 use std::io::{Read, Write};
 
 pub const MAGIC: &[u8; 6] = b"PSVIIR";
-pub const VERSION: u16 = 1;
+/// 2: `IntakeEvent` became the flat event (kind number, queue, flags, frame, origin, addr,
+/// dwords, aux); version-1 streams are rejected.
+pub const VERSION: u16 = 2;
 /// Records larger than this are rejected when reading (untrusted input).
 pub const MAX_RECORD: u32 = 256 << 20;
 
@@ -212,7 +214,8 @@ mod tests {
                 while let Ok(Some(_)) = r.read::<IntakeEvent>() {}
             }
         }
-        assert!(StreamReader::new(&b"PSVIIR\x02\x00"[..]).is_err());
+        assert!(StreamReader::new(&b"PSVIIR\x01\x00"[..]).is_err());
+        assert!(StreamReader::new(&b"PSVIIR\x03\x00"[..]).is_err());
     }
 
     #[test]

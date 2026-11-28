@@ -423,7 +423,8 @@ impl Scanner {
         sink: &mut F,
     ) -> Result<(), ScanError> {
         self.counters.inc(C::Events);
-        match ev.kind {
+        let kind = ev.intake_kind();
+        match kind {
             IntakeKind::Submit {
                 queue,
                 addr,
@@ -435,7 +436,7 @@ impl Scanner {
                 dwords,
             } => {
                 self.counters
-                    .inc(if matches!(ev.kind, IntakeKind::Submit { .. }) {
+                    .inc(if matches!(kind, IntakeKind::Submit { .. }) {
                         C::EvSubmit
                     } else {
                         C::EvComputeSubmit
@@ -499,6 +500,7 @@ impl Scanner {
             IntakeKind::Flip { .. } => self.counters.inc(C::EvFlip),
             IntakeKind::SuspendPoint => self.counters.inc(C::EvSuspendPoint),
             IntakeKind::ShaderRegistered { .. } => self.counters.inc(C::EvShader),
+            IntakeKind::Other(_) => {}
         }
         Ok(())
     }

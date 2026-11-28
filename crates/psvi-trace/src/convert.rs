@@ -43,8 +43,6 @@ pub mod flags {
 /// Source kind recorded in the header.
 pub const SOURCE_KYTY_CAPTURE: u32 = 1;
 
-const PHYS_TAG: u64 = 1 << 63;
-
 /// Which pages go into the trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageMode {
@@ -264,72 +262,6 @@ fn walk_once(
     }
 }
 
-/// The capture's page key: physical pages are identified by physical offset (aliases share
-/// writes), others by guest address. Mirrors psvi-capture's internal key.
-fn page_key(cap: &Capture, page: u64) -> u64 {
-    if let Some(r) = cap.range_of(page)
-        && r.kind.is_physical()
-    {
-        let phys = r.offset.wrapping_add(page - r.start);
-        if phys % PAGE_BYTES == 0 && phys < PHYS_TAG {
-            return PHYS_TAG | phys;
-        }
-    }
-    page
-}
-
-/// Physical ranges sorted by offset, with prefix-max of their ends, to find every guest page
-/// mapping a physical page.
-struct AliasIndex {
-    /// (offset, end offset, guest start)
-    ranges: Vec<(u64, u64, u64)>,
-    max_end: Vec<u64>,
-}
-
-impl AliasIndex {
-    fn new(cap: &Capture) -> Self {
-        let mut ranges: Vec<(u64, u64, u64)> = cap
-            .ranges()
-            .iter()
-            .filter(|r| r.kind.is_physical() && r.size > 0)
-            .map(|r| (r.offset, r.offset.saturating_add(r.size), r.start))
-            .collect();
-        ranges.sort_unstable();
-        let mut m = 0;
-        let max_end = ranges
-            .iter()
-            .map(|r| {
-                m = m.max(r.1);
-                m
-            })
-            .collect();
-        Self { ranges, max_end }
-    }
-
-    /// Guest pages that map the page behind `key` (just `key` for non-physical keys).
-    fn guests(&self, key: u64, out: &mut Vec<u64>) {
-        out.clear();
-        if key & PHYS_TAG == 0 {
-            out.push(key);
-            return;
-        }
-        let phys = key & !PHYS_TAG;
-        let mut i = self.ranges.partition_point(|r| r.0 <= phys);
-        while i > 0 {
-            i -= 1;
-            if self.max_end[i] <= phys {
-                break;
-            }
-            let (o, e, s) = self.ranges[i];
-            if phys < e {
-                out.push(s + (phys - o));
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-    }
-}
-
 /// Memory records grouped by the event they precede: (seq, calls).
 fn delta_groups(cap: &Capture, call_seq: &dyn Fn(u32) -> u64) -> Vec<(u64, Vec<u32>)> {
     let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
@@ -360,7 +292,7 @@ fn written_keys(cap: &Capture, calls: &[u32]) -> Result<BTreeSet<u64>> {
             let end = p.address.saturating_add(p.data.len() as u64);
             let mut pg = p.address & !(PAGE_BYTES - 1);
             while pg < end {
-                keys.insert(page_key(cap, pg));
+                keys.insert(cap.page_key(pg));
                 pg += PAGE_BYTES;
             }
         }
@@ -404,7 +336,7 @@ fn emit_deltas(
 fn key_targets(cap: &Capture, pages: impl Iterator<Item = u64>) -> HashMap<u64, Vec<u64>> {
     let mut m: HashMap<u64, Vec<u64>> = HashMap::new();
     for p in pages {
-        m.entry(page_key(cap, p)).or_default().push(p);
+        m.entry(cap.page_key(p)).or_default().push(p);
     }
     m
 }
@@ -585,7 +517,7 @@ pub fn convert(cap: &Capture, out: &Path, opts: &ConvertOptions) -> Result<Conve
         PageMode::AllNonzero => {
             scan_nonzero(cap, opts.threads.max(1), &mut w)?;
             // Pages the CPU writes (and their aliases), and walked pages, even if zero now.
-            let alias = AliasIndex::new(cap);
+            let alias = cap.alias_index();
             let mut extra: BTreeSet<u64> = pages.iter().copied().collect();
             let mut g = Vec::new();
             for (_, calls) in &groups {

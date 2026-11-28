@@ -197,6 +197,27 @@ fn physical_aliases_see_writes() {
     assert_eq!(m.read_u32(0x20_0000_0000).unwrap(), 0x0101_0101);
     assert_eq!(m.read_u32(0x30_0000_1000).unwrap(), 0x0202_0202);
     assert_eq!(cap.delta_stats().2, 1);
+
+    // Page keys: aliases share one physical key; the alias index maps it back to both.
+    let k = cap.page_key(0x10_0000_1000);
+    assert_eq!(k, psvi_capture::PHYS_TAG | 0x5000);
+    assert_eq!(cap.page_key(0x20_0000_1000), k);
+    assert_ne!(cap.page_key(0x30_0000_1000), k);
+    assert_eq!(cap.page_key(0x40_0000_0000), 0x40_0000_0000, "unmapped: guest address");
+    let idx = cap.alias_index();
+    let mut g = Vec::new();
+    idx.guests(k, &mut g);
+    assert_eq!(g, vec![0x10_0000_1000, 0x20_0000_1000]);
+    idx.guests(0x40_0000_0000, &mut g);
+    assert_eq!(g, vec![0x40_0000_0000]);
+
+    // The PM4 walker's memory trait reads the same bytes and reports the faulting address.
+    use psvi_pm4::CommandMemory;
+    let mut d = [0u32; 2];
+    CommandMemory::read_dwords(&m, 0x20_0000_0ffc, &mut d).unwrap();
+    assert_eq!(d, [0x0101_0101, 0x0909_0909]);
+    let f = CommandMemory::read_dwords(&m, 0x30_0000_1ffc, &mut d).unwrap_err();
+    assert_eq!(f.addr, 0x30_0000_2000);
 }
 
 #[test]

@@ -4,7 +4,9 @@
 //! refer to, and validation.
 //!
 //! - [`intake`]: the events the intake stage queues (submit, release, compute submit, flip,
-//!   suspend point, shader registration), with a global sequence number.
+//!   suspend point, shader registration), with a global sequence number. The one definition of
+//!   an intake event: `psvi-host` re-exports it, its 48-byte encoding crosses the backend's C
+//!   interface, and its kind numbers are the trace format's.
 //! - [`segment`]: identity of a released command range.
 //! - [`state`]: the register-group layout and immutable, independently versioned state groups;
 //!   a [`state::StateSnapshot`] is a set of group handles, so consecutive draws share groups.
@@ -21,7 +23,7 @@ pub mod output;
 pub mod segment;
 pub mod state;
 
-pub use intake::{IntakeEvent, IntakeKind};
+pub use intake::{EventKind, INTAKE_EVENT_BYTES, IntakeEvent, IntakeKind, event_flags};
 pub use ops::{
     DataSource, DispatchKind, DispatchRecord, DrawKind, DrawRecord, Op, UnsupportedReason,
     UserDataRef,

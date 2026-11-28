@@ -24,7 +24,9 @@
 use std::ffi::c_void;
 
 /// Bumped on any change of this module's layouts or of the exported functions.
-pub const ABI_VERSION: u32 = 1;
+/// 2: intake events carry `origin` in bytes 20..24 (reserved in 1); results JSON of the scan
+/// pipeline.
+pub const ABI_VERSION: u32 = 2;
 
 /// Status codes (`i32` results).
 pub mod status {

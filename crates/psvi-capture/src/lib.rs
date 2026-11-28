@@ -18,7 +18,7 @@ pub mod synth;
 
 pub use calls::{Args, Call, CallRecord, ShaderMapping};
 pub use format::{CallKind, Header, PhysicalBlock, RangeInfo, RangeType, VideoOutKind, Wait, WaitKind};
-pub use memory::{GuestMemory, MemError};
+pub use memory::{AliasIndex, GuestMemory, MemError, PHYS_TAG};
 
 use index::Index;
 use lru::Lru;
@@ -274,6 +274,20 @@ impl Capture {
     /// The range holding `addr`.
     pub fn range_of(&self, addr: u64) -> Option<&RangeInfo> {
         self.ranges.find(addr)
+    }
+
+    /// The key that identifies the page at `page_addr` (page-aligned) across aliases: pages of
+    /// physical (direct-memory) ranges are keyed by [`PHYS_TAG`] | physical offset, so writes
+    /// through one mapping are seen through every alias; other pages by their guest address.
+    /// Memory deltas are indexed by this key.
+    pub fn page_key(&self, page_addr: u64) -> u64 {
+        self.ranges.page_key(page_addr)
+    }
+
+    /// The inverse of [`Self::page_key`]: an index from physical keys to every guest page that
+    /// maps them.
+    pub fn alias_index(&self) -> AliasIndex {
+        AliasIndex::new(&self.ranges.sorted)
     }
 
     pub fn physical_blocks(&self) -> &[PhysicalBlock] {

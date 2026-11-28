@@ -13,6 +13,7 @@ default = ["trace"]
 trace = ["dep:psvi-trace"]
 
 [dependencies]
+psvi-ir.workspace = true
 psvi-pm4.workspace = true
 psvi-trace = { workspace = true, optional = true, default-features = false }
 thiserror.workspace = true

@@ -2,24 +2,15 @@
 //! command buffer, each ReleaseRewind resumes at the released REWIND, with guest memory as of
 //! that call. One persistent register shadow per queue carries state across walks.
 
-use psvi_capture::{Call, Capture, GuestMemory, MemError};
+use psvi_capture::{Call, Capture, GuestMemory};
 use psvi_pm4::{
-    ApplyStats, CommandMemory, DecodeOptions, Decoded, Flow, MemFault, PacketCtx, Packet,
+    ApplyStats, CommandMemory, DecodeOptions, Decoded, Flow, PacketCtx, Packet,
     RegisterShadow, Visitor, WalkEnd, WalkSummary, Walker,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Guest memory as the walker sees it.
-pub struct Mem<'a>(pub GuestMemory<'a>);
-
-impl CommandMemory for Mem<'_> {
-    fn read_dwords(&self, addr: u64, out: &mut [u32]) -> Result<(), MemFault> {
-        self.0.read_dwords(addr, out).map_err(|e| match e {
-            MemError::Unmapped { addr } => MemFault { addr },
-            MemError::Corrupt(_) => MemFault { addr },
-        })
-    }
-}
+/// Guest memory as the walker sees it (psvi-capture implements the walker's memory trait).
+pub type Mem<'a> = GuestMemory<'a>;
 
 /// Which frame a call belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -174,7 +165,7 @@ pub fn drive<S: Sink>(cap: &Capture, end_call: u32, sink: &mut S) -> Result<Driv
             _ => continue,
         };
         let seg = Segment { slot, kind, call: i, queue, start };
-        let mem = Mem(cap.memory_at(i));
+        let mem = cap.memory_at(i);
         let compute = queue != 0;
         let walker = walkers
             .entry(compute)

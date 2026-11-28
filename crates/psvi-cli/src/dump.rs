@@ -67,7 +67,7 @@ impl<W: Write> Sink for DumpSink<W> {
             }
             Packet::SetRegIndirect { space, table, count } => {
                 let mut pairs = vec![0u32; (count.min(6) * 2) as usize];
-                let shown = match mem.read_dwords(table, &mut pairs) {
+                let shown = match CommandMemory::read_dwords(mem, table, &mut pairs) {
                     Ok(()) => pairs
                         .chunks(2)
                         .map(|p| format!("{:#x}={:08x}", p[0], p[1]))
