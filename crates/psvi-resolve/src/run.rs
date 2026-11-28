@@ -384,13 +384,18 @@ pub struct CensusInput {
 }
 
 fn walk_job(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRows) -> bool {
+    walk_job_mode(s, j, map, rows, false)
+}
+
+/// `direct`: memory is resident and unguarded: table reads dereference guest addresses directly.
+fn walk_job_mode(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRows, direct: bool) -> bool {
     let reader = MapReader(map);
     let hs = ImageHeap::new(&j.kinds);
     let input = WalkInput {
-        flags: 0,
+        flags: if direct { psvi_shader::WALK_DIRECT_TABLE_READS } else { 0 },
         user_data: &j.user_data,
         shader_base: j.shader_base,
-        memory: Some(&reader),
+        memory: if direct { None } else { Some(&reader) },
         workgroup_counts: j.workgroup_counts,
         indirect_args_address: j.indirect_args_address,
         image_heap: Some(&hs),
@@ -417,71 +422,81 @@ fn timing(jobs: &[Job], map: &GuestMap<'_>, rows: &HeapRows, cfg: &RunConfig) ->
     }
     let warm = warm.elapsed();
     println!("TIMING ({} stage walks over {} ops; memory resident after a warm pass of {:.1} ms)", jobs.len(), ops.len(), warm.as_secs_f64() * 1e3);
-    // Single thread, per-walk timing by class.
-    let mut best: Vec<u64> = vec![u64::MAX; jobs.len()];
-    let mut fails = 0;
-    for _ in 0..cfg.timing_repeats.max(1) {
-        for (k, j) in jobs.iter().enumerate() {
-            let t = Instant::now();
-            if !walk_job(&mut s, j, map, rows) {
-                fails += 1;
-            }
-            best[k] = best[k].min(t.elapsed().as_nanos() as u64);
+    let mut g = Some(g);
+    for direct in [false, true] {
+        if direct {
+            // Every page the walks read is populated now: drop the guard, read tables directly.
+            drop(g.take());
+            println!("  -- resident, unguarded, direct table reads --");
+        } else {
+            println!("  -- through the walker guard and the read callback --");
         }
-    }
-    let mut cls = [ClassTime::default(); 2];
-    for (k, j) in jobs.iter().enumerate() {
-        let c = &mut cls[usize::from(j.heap)];
-        c.walks += 1;
-        c.ns += best[k];
-    }
-    let total_ns: u64 = cls.iter().map(|c| c.ns).sum();
-    println!(
-        "  1 thread (best of {}): {:.2} us/op, {:.2} us/stage walk; failed walks {}",
-        cfg.timing_repeats.max(1),
-        total_ns as f64 / 1e3 / ops.len() as f64,
-        total_ns as f64 / 1e3 / jobs.len() as f64,
-        fails / cfg.timing_repeats.max(1)
-    );
-    for (i, name) in ["non-heap", "heap"].iter().enumerate() {
-        let c = cls[i];
-        if c.walks > 0 {
+        // Single thread, per-walk timing by class.
+        let mut best: Vec<u64> = vec![u64::MAX; jobs.len()];
+        let mut fails = 0;
+        for _ in 0..cfg.timing_repeats.max(1) {
+            for (k, j) in jobs.iter().enumerate() {
+                let t = Instant::now();
+                if !walk_job_mode(&mut s, j, map, rows, direct) {
+                    fails += 1;
+                }
+                best[k] = best[k].min(t.elapsed().as_nanos() as u64);
+            }
+        }
+        let mut cls = [ClassTime::default(); 2];
+        for (k, j) in jobs.iter().enumerate() {
+            let c = &mut cls[usize::from(j.heap)];
+            c.walks += 1;
+            c.ns += best[k];
+        }
+        let total_ns: u64 = cls.iter().map(|c| c.ns).sum();
+        println!(
+            "  1 thread (best of {}): {:.2} us/op, {:.2} us/stage walk; failed walks {}",
+            cfg.timing_repeats.max(1),
+            total_ns as f64 / 1e3 / ops.len() as f64,
+            total_ns as f64 / 1e3 / jobs.len() as f64,
+            fails / cfg.timing_repeats.max(1)
+        );
+        for (i, name) in ["non-heap", "heap"].iter().enumerate() {
+            let c = cls[i];
+            if c.walks > 0 {
+                println!(
+                    "    {name:>8}: {:>6} walks, {:>7.2} us/walk, {:>5.1}% of walks, {:>5.1}% of walk time",
+                    c.walks,
+                    c.ns as f64 / 1e3 / c.walks as f64,
+                    100.0 * c.walks as f64 / jobs.len() as f64,
+                    100.0 * c.ns as f64 / total_ns.max(1) as f64
+                );
+            }
+        }
+        let mut sorted = best.clone();
+        sorted.sort_unstable();
+        let pct = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p) as usize] as f64 / 1e3;
+        println!("    per-walk us: p50 {:.2} p90 {:.2} p99 {:.2} max {:.2}", pct(0.5), pct(0.9), pct(0.99), pct(1.0));
+        // Single-thread wall over the frame, then N threads over the same frame.
+        for &n in &cfg.timing_threads {
+            let mut best_wall = Duration::MAX;
+            for _ in 0..cfg.timing_repeats.max(1) {
+                let t = Instant::now();
+                std::thread::scope(|sc| {
+                    for w in 0..n {
+                        sc.spawn(move || {
+                            let mut s = WalkScratch::new().expect("scratch");
+                            for j in jobs.iter().skip(w).step_by(n) {
+                                walk_job_mode(&mut s, j, map, rows, direct);
+                            }
+                        });
+                    }
+                });
+                best_wall = best_wall.min(t.elapsed());
+            }
             println!(
-                "    {name:>8}: {:>6} walks, {:>7.2} us/walk, {:>5.1}% of walks, {:>5.1}% of walk time",
-                c.walks,
-                c.ns as f64 / 1e3 / c.walks as f64,
-                100.0 * c.walks as f64 / jobs.len() as f64,
-                100.0 * c.ns as f64 / total_ns.max(1) as f64
+                "  {n} thread(s): frame wall {:.2} ms -> {:.2} us/op effective ({:.2} us/op per thread)",
+                best_wall.as_secs_f64() * 1e3,
+                best_wall.as_secs_f64() * 1e6 / ops.len() as f64,
+                best_wall.as_secs_f64() * 1e6 * n as f64 / ops.len() as f64
             );
         }
-    }
-    let mut sorted = best.clone();
-    sorted.sort_unstable();
-    let pct = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p) as usize] as f64 / 1e3;
-    println!("    per-walk us: p50 {:.2} p90 {:.2} p99 {:.2} max {:.2}", pct(0.5), pct(0.9), pct(0.99), pct(1.0));
-    // Single-thread wall over the frame, then N threads over the same frame.
-    for &n in &cfg.timing_threads {
-        let mut best_wall = Duration::MAX;
-        for _ in 0..cfg.timing_repeats.max(1) {
-            let t = Instant::now();
-            std::thread::scope(|sc| {
-                for w in 0..n {
-                    sc.spawn(move || {
-                        let mut s = WalkScratch::new().expect("scratch");
-                        for j in jobs.iter().skip(w).step_by(n) {
-                            walk_job(&mut s, j, map, rows);
-                        }
-                    });
-                }
-            });
-            best_wall = best_wall.min(t.elapsed());
-        }
-        println!(
-            "  {n} thread(s): frame wall {:.2} ms -> {:.2} us/op effective ({:.2} us/op per thread)",
-            best_wall.as_secs_f64() * 1e3,
-            best_wall.as_secs_f64() * 1e6 / ops.len() as f64,
-            best_wall.as_secs_f64() * 1e6 * n as f64 / ops.len() as f64
-        );
     }
     drop(g);
     Ok(())
