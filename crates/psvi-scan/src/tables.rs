@@ -9,34 +9,8 @@
 //! filtering and the set of state groups the table touches.
 
 use psvi_pm4::regs::{self, RegSpace};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-
-/// A small multiplicative hasher for integer keys (deterministic).
-#[derive(Default, Clone, Copy)]
-pub struct IntHasher(u64);
-
-impl Hasher for IntHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(u64::from(v));
-    }
-}
-
-pub type IntMap<K, V> = HashMap<K, V, BuildHasherDefault<IntHasher>>;
+/// Integer-keyed map with the workspace's hot-path hasher (`rustc-hash`, deterministic).
+pub type IntMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
 /// One decoded table: `len` (offset, value) writes from `start` in the pair arena.
 #[derive(Clone, Copy, Debug)]

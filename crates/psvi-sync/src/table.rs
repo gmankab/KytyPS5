@@ -7,7 +7,8 @@
 //! (coalescing per address where the guest predicate permits), then wakes the waiters parked on
 //! those addresses. Nothing polls.
 
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap as HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::SyncError;
@@ -150,14 +151,14 @@ impl LabelTable {
             sched: Mutex::new(Sched {
                 pending: VecDeque::new(),
                 last_completion: 0,
-                last_value: HashMap::new(),
+                last_value: HashMap::default(),
                 shutdown: false,
                 stats: LabelStats::default(),
             }),
             sched_cv: Condvar::new(),
             waits: Mutex::new(Waits {
-                values: HashMap::new(),
-                parked: HashMap::new(),
+                values: HashMap::default(),
+                parked: HashMap::default(),
                 completed: 0,
                 end: None,
             }),
@@ -244,7 +245,8 @@ impl LabelTable {
             let n = batch.len();
             if self.config.coalesce && n > 1 {
                 // Keep the last write per address, at the position of its last occurrence.
-                let mut seen: HashMap<u64, ()> = HashMap::with_capacity(n);
+                let mut seen: HashMap<u64, ()> =
+                    HashMap::with_capacity_and_hasher(n, Default::default());
                 let mut keep = vec![false; n];
                 for i in (0..n).rev() {
                     if seen.insert(batch[i].address, ()).is_none() {

@@ -41,6 +41,7 @@ psvi-verify = { path = "crates/psvi-verify" }
 psvi-oracle = { path = "crates/psvi-oracle" }
 psvi-cache = { path = "crates/psvi-cache" }
 psvi-coherence = { path = "crates/psvi-coherence" }
+rustc-hash = "2"
 
 [profile.release]
 debug = 1

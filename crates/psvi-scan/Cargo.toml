@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustc-hash.workspace = true
 psvi-ir.workspace = true
 psvi-title.workspace = true
 psvi-pm4.workspace = true

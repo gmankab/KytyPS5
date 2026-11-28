@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustc-hash.workspace = true
 psvi-host = { workspace = true, default-features = false }
 psvi-ir.workspace = true
 thiserror.workspace = true
