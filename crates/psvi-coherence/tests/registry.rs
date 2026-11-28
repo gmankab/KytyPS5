@@ -313,3 +313,82 @@ fn gpu_owned_fetch_on_read() {
         libc::munmap(alias as *mut _, len);
     }
 }
+
+/// A `VM_PFNMAP` mapping (a dma-buf; here from /dev/udmabuf, like an exported Vulkan allocation)
+/// cannot be registered with userfaultfd; `Auto` falls back to protection faults for it.
+#[test]
+fn pfnmap_falls_back_to_faults() {
+    const UDMABUF_CREATE: libc::c_ulong = 0x4018_7542;
+    #[repr(C)]
+    struct Create {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+    let len = 1usize << 20;
+    let p = unsafe {
+        let dev = libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if dev < 0 {
+            eprintln!("skipped: /dev/udmabuf not accessible");
+            return;
+        }
+        let mfd = libc::memfd_create(
+            c"psvi-pfn".as_ptr(),
+            libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+        );
+        assert_eq!(libc::ftruncate(mfd, len as i64), 0);
+        assert_eq!(libc::fcntl(mfd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
+        let c = Create {
+            memfd: mfd as u32,
+            flags: 1,
+            offset: 0,
+            size: len as u64,
+        };
+        let buf = libc::ioctl(dev, UDMABUF_CREATE, &c);
+        libc::close(dev);
+        libc::close(mfd);
+        if buf < 0 {
+            eprintln!("skipped: UDMABUF_CREATE failed");
+            return;
+        }
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            buf,
+            0,
+        );
+        libc::close(buf);
+        assert!(p != libc::MAP_FAILED);
+        p as u64
+    };
+    let mut d = FrameDriver::new(Config {
+        window: p..p + len as u64,
+        b_mechanism: BMechanism::Auto,
+    })
+    .unwrap();
+    let router = signal::install().unwrap();
+    let ids: Vec<_> = d
+        .fault_hooks()
+        .into_iter()
+        .map(|h| router.add(h).unwrap())
+        .collect();
+    let c = d.coherence();
+    unsafe { d.declare(p..p + len as u64, Class::B).unwrap() };
+    let kinds = d.tracked_by_kind();
+    eprintln!("tracked by kind: {kinds:?}");
+    assert_eq!(kinds[0].1, 0, "uffd must refuse a PFNMAP mapping");
+    assert_eq!(kinds[1].1, len as u64);
+    let f = d.begin_frame().unwrap();
+    write(p + 3 * PAGE, 9);
+    d.begin_frame().unwrap();
+    assert!(c.changed(p + 3 * PAGE..p + 4 * PAGE, f.epoch));
+    assert!(!c.changed(p + 4 * PAGE..p + len as u64, f.epoch));
+    for i in ids {
+        router.remove(i);
+    }
+    drop(d);
+    unsafe { libc::munmap(p as *mut _, len) };
+}

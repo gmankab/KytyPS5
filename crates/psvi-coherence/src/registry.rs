@@ -357,10 +357,12 @@ pub struct FrameReport {
 pub struct FrameDriver {
     shared: Arc<Coherence>,
     rx: Receiver<Msg>,
-    tracker: Box<dyn WriteTracker>,
+    /// Class B trackers in order of preference: a range goes to the first that accepts it
+    /// (e.g. async write-protect refuses `VM_PFNMAP` mappings such as an exported dma-buf;
+    /// those fall back to protection faults).
+    trackers: Vec<(Box<dyn WriteTracker>, RangeSet)>,
     hot: HashTracker,
     hooks: Vec<Arc<dyn crate::signal::FaultHook>>,
-    tracked: RangeSet,
     hot_set: RangeSet,
     tables: Vec<DescriptorTable>,
     #[cfg(unix)]
@@ -395,14 +397,14 @@ impl FrameDriver {
             requests: AtomicU64::new(0),
         });
         let window = base..base + pages * PAGE;
-        let (tracker, hooks) = make_tracker(cfg.b_mechanism, window)?;
+        let (trackers, hooks) = make_tracker(cfg.b_mechanism, window)?;
+        let trackers = trackers.into_iter().map(|t| (t, RangeSet::new())).collect();
         Ok(Self {
             shared,
             rx,
-            tracker,
+            trackers,
             hot: HashTracker::new(),
             hooks,
-            tracked: RangeSet::new(),
             hot_set: RangeSet::new(),
             tables: Vec::new(),
             #[cfg(unix)]
@@ -416,7 +418,8 @@ impl FrameDriver {
         Arc::clone(&self.shared)
     }
 
-    /// Fault hooks the host's SIGSEGV handler must call (empty with write-protect scanning).
+    /// Fault hooks the host's SIGSEGV handler must call: the protection-fault fallback
+    /// tracker (only ever faults on ranges the write-protect scan refused) and class E.
     pub fn fault_hooks(&self) -> Vec<Arc<dyn crate::signal::FaultHook>> {
         #[allow(unused_mut)]
         let mut v = self.hooks.clone();
@@ -428,7 +431,7 @@ impl FrameDriver {
     }
 
     pub fn tracker_kind(&self) -> TrackerKind {
-        self.tracker.kind()
+        self.trackers[0].0.kind()
     }
 
     /// Enables class E with the host's fetch callback (see [`crate::gpu_owned`]). Call before
@@ -460,18 +463,12 @@ impl FrameDriver {
         };
         let end = first + (r.end - r.start) / PAGE;
         // Leave the previous mechanism.
-        for part in self.tracked.remove(r.clone()) {
-            self.tracker.unregister(part)?;
-        }
-        for part in self.hot_set.remove(r.clone()) {
-            self.hot.unregister(part)?;
-        }
+        self.disarm(r.clone());
         let mut armed = 0;
         match class {
             Class::B => {
                 // SAFETY: forwarded contract.
-                unsafe { self.tracker.register(r.clone())? };
-                self.tracked.insert(r.clone());
+                unsafe { self.arm_b(r.clone())? };
                 armed = r.end - r.start;
             }
             Class::BHot => {
@@ -528,7 +525,7 @@ impl FrameDriver {
         let new = self.shared.epoch() + 1;
         let mut rep = FrameReport {
             epoch: new,
-            tracker: Some(self.tracker.kind()),
+            tracker: Some(self.trackers[0].0.kind()),
             ..Default::default()
         };
         // Class E ranges the CPU fetched become class B (stamped: CPU may write them now).
@@ -581,9 +578,8 @@ impl FrameDriver {
                         // guest memory is owned by the host for the process lifetime unless
                         // `forget` says otherwise. A failing registration (unmapped, foreign
                         // mapping) leaves the pages "always changed" (class A semantics).
-                        match unsafe { self.tracker.register(run.clone()) } {
+                        match unsafe { self.arm_b(run.clone()) } {
                             Ok(()) => {
-                                self.tracked.insert(run.clone());
                                 self.shared.set_state(s, p, S_B, new);
                                 rep.armed_bytes += run.end - run.start;
                             }
@@ -596,12 +592,7 @@ impl FrameDriver {
                 }
                 Msg::Forget(r) => {
                     let r = page_align(r);
-                    for part in self.tracked.remove(r.clone()) {
-                        let _ = self.tracker.unregister(part);
-                    }
-                    for part in self.hot_set.remove(r.clone()) {
-                        let _ = self.hot.unregister(part);
-                    }
+                    self.disarm(r.clone());
                     if let Some(first) = self.shared.idx(r.start) {
                         let end = (first + (r.end - r.start) / PAGE).min(self.shared.pages);
                         self.shared.set_state(first, end, S_UNKNOWN, 0);
@@ -611,7 +602,9 @@ impl FrameDriver {
         }
         // Collect.
         self.runs.clear();
-        rep.collect = self.tracker.collect(&mut self.runs)?;
+        for (t, _) in &mut self.trackers {
+            rep.collect += t.collect(&mut self.runs)?;
+        }
         rep.hashed = self.hot.collect(&mut self.runs)?;
         for r in &self.runs {
             let Some(first) = self.shared.idx(r.start) else {
@@ -628,52 +621,101 @@ impl FrameDriver {
                 rep.table_changes.push((i, slots));
             }
         }
-        rep.signal_faults_total = self.tracker.signal_faults();
+        rep.signal_faults_total = self.trackers.iter().map(|(t, _)| t.signal_faults()).sum();
         self.shared.epoch.store(new, Ordering::Release);
         rep.cpu_ns = thread_cpu_ns() - c0;
         Ok(rep)
     }
 
-    /// Bytes tracked by the write tracker and by hashing.
+    /// Bytes tracked by the write trackers and by hashing.
     pub fn tracked_bytes(&self) -> (u64, u64) {
-        (self.tracked.len_bytes(), self.hot_set.len_bytes())
+        let b = self.trackers.iter().map(|(_, s)| s.len_bytes()).sum();
+        (b, self.hot_set.len_bytes())
+    }
+
+    /// Bytes per class B tracker kind.
+    pub fn tracked_by_kind(&self) -> Vec<(TrackerKind, u64)> {
+        self.trackers
+            .iter()
+            .map(|(t, s)| (t.kind(), s.len_bytes()))
+            .collect()
+    }
+
+    /// Registers `r` with the first tracker that accepts it.
+    ///
+    /// # Safety
+    /// As [`WriteTracker::register`].
+    unsafe fn arm_b(&mut self, r: Range<u64>) -> Result<()> {
+        let mut last = None;
+        for (t, set) in &mut self.trackers {
+            // SAFETY: forwarded contract.
+            match unsafe { t.register(r.clone()) } {
+                Ok(()) => {
+                    set.insert(r);
+                    return Ok(());
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or(Error::Unsupported("no class B tracker".into())))
+    }
+
+    /// Removes `r` from every tracker and from hashing.
+    fn disarm(&mut self, r: Range<u64>) {
+        for (t, set) in &mut self.trackers {
+            for part in set.remove(r.clone()) {
+                let _ = t.unregister(part);
+            }
+        }
+        for part in self.hot_set.remove(r) {
+            let _ = self.hot.unregister(part);
+        }
     }
 }
 
 impl Drop for FrameDriver {
     fn drop(&mut self) {
-        for r in self.tracked.ranges().to_vec() {
-            let _ = self.tracker.unregister(r);
+        for (t, set) in &mut self.trackers {
+            for r in set.ranges().to_vec() {
+                let _ = t.unregister(r);
+            }
         }
     }
 }
 
 type Hooks = Vec<Arc<dyn crate::signal::FaultHook>>;
+type Trackers = Vec<Box<dyn WriteTracker>>;
 
 #[cfg(target_os = "linux")]
-fn make_tracker(m: BMechanism, window: Range<u64>) -> Result<(Box<dyn WriteTracker>, Hooks)> {
+fn make_tracker(m: BMechanism, window: Range<u64>) -> Result<(Trackers, Hooks)> {
     use crate::mprotect::MprotectTracker;
     use crate::uffd::UffdTracker;
     let mp = |window| {
         let t = MprotectTracker::new(window);
         let h: Arc<dyn crate::signal::FaultHook> = t.hook();
-        (Box::new(t) as Box<dyn WriteTracker>, vec![h])
+        (Box::new(t) as Box<dyn WriteTracker>, h)
     };
     Ok(match m {
-        BMechanism::Auto => match UffdTracker::new() {
-            Ok(t) => (Box::new(t), Vec::new()),
-            Err(_) => mp(window),
-        },
-        BMechanism::UffdAsync => (Box::new(UffdTracker::new()?), Vec::new()),
-        BMechanism::Mprotect => mp(window),
-        BMechanism::Hash => (Box::new(HashTracker::new()), Vec::new()),
+        BMechanism::Auto => {
+            let (fb, h) = mp(window);
+            match UffdTracker::new() {
+                Ok(t) => (vec![Box::new(t), fb], vec![h]),
+                Err(_) => (vec![fb], vec![h]),
+            }
+        }
+        BMechanism::UffdAsync => (vec![Box::new(UffdTracker::new()?)], Vec::new()),
+        BMechanism::Mprotect => {
+            let (t, h) = mp(window);
+            (vec![t], vec![h])
+        }
+        BMechanism::Hash => (vec![Box::new(HashTracker::new())], Vec::new()),
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn make_tracker(m: BMechanism, _window: Range<u64>) -> Result<(Box<dyn WriteTracker>, Hooks)> {
+fn make_tracker(m: BMechanism, _window: Range<u64>) -> Result<(Trackers, Hooks)> {
     match m {
-        BMechanism::Auto | BMechanism::Hash => Ok((Box::new(HashTracker::new()), Vec::new())),
+        BMechanism::Auto | BMechanism::Hash => Ok((vec![Box::new(HashTracker::new())], Vec::new())),
         _ => Err(Error::Unsupported("mechanism needs Linux".into())),
     }
 }
