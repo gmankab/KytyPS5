@@ -216,100 +216,139 @@ impl Drop for DescriptorSetLayout {
     }
 }
 
-/// What a descriptor points at.
+/// Storage of one descriptor's info: buffer and image infos are both 24 bytes.
+#[repr(C)]
 #[derive(Clone, Copy)]
-pub enum DescriptorResource<'a> {
-    UniformBuffer {
-        buffer: &'a Buffer,
-        offset: u64,
-        range: u64,
-    },
-    StorageBuffer {
-        buffer: &'a Buffer,
-        offset: u64,
-        range: u64,
-    },
-    SampledImage {
-        view: &'a ImageView,
-        layout: vk::ImageLayout,
-    },
-    StorageImage {
-        view: &'a ImageView,
-        layout: vk::ImageLayout,
-    },
-    Sampler(&'a Sampler),
-    CombinedImageSampler {
-        view: &'a ImageView,
-        layout: vk::ImageLayout,
-        sampler: &'a Sampler,
-    },
+pub(crate) union InfoSlot {
+    pub(crate) buffer: vk::DescriptorBufferInfo,
+    pub(crate) image: vk::DescriptorImageInfo,
 }
 
-/// One descriptor write: binding, array element, resource.
+/// One descriptor write: binding, array element and the object, already in the form the
+/// write needs (constructors are `#[inline]` and do the per-type work at the call site, so a
+/// push of N descriptors is a straight copy plus an O(1) range check per buffer).
+///
+/// It borrows the object it names (`'a`): a descriptor can only be written or pushed while
+/// the object is alive, and deferred destruction keeps it alive until the GPU is done.
 #[derive(Clone, Copy)]
 pub struct Descriptor<'a> {
-    pub binding: u32,
-    pub array_element: u32,
-    pub resource: DescriptorResource<'a>,
+    pub(crate) binding: u32,
+    pub(crate) array_element: u32,
+    pub(crate) ty: vk::DescriptorType,
+    pub(crate) is_buffer: bool,
+    /// Buffer size for the range check (buffer descriptors).
+    pub(crate) buffer_size: u64,
+    pub(crate) info: InfoSlot,
+    _borrow: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> Descriptor<'a> {
+    #[inline(always)]
+    fn buffer(
+        binding: u32,
+        ty: vk::DescriptorType,
+        b: &'a Buffer,
+        offset: u64,
+        range: u64,
+    ) -> Self {
+        Self {
+            binding,
+            array_element: 0,
+            ty,
+            is_buffer: true,
+            buffer_size: b.size(),
+            info: InfoSlot {
+                buffer: vk::DescriptorBufferInfo {
+                    buffer: b.raw(),
+                    offset,
+                    range,
+                },
+            },
+            _borrow: std::marker::PhantomData,
+        }
+    }
+    #[inline(always)]
+    fn image(
+        binding: u32,
+        ty: vk::DescriptorType,
+        sampler: vk::Sampler,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) -> Self {
+        Self {
+            binding,
+            array_element: 0,
+            ty,
+            is_buffer: false,
+            buffer_size: 0,
+            info: InfoSlot {
+                image: vk::DescriptorImageInfo {
+                    sampler,
+                    image_view: view,
+                    image_layout: layout,
+                },
+            },
+            _borrow: std::marker::PhantomData,
+        }
+    }
     /// A uniform buffer range (`range` may be `vk::WHOLE_SIZE`).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn uniform(binding: u32, buffer: &'a Buffer, offset: u64, range: u64) -> Self {
-        Self {
+        Self::buffer(
             binding,
-            array_element: 0,
-            resource: DescriptorResource::UniformBuffer {
-                buffer,
-                offset,
-                range,
-            },
-        }
+            vk::DescriptorType::UNIFORM_BUFFER,
+            buffer,
+            offset,
+            range,
+        )
     }
     /// A storage buffer range.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn storage(binding: u32, buffer: &'a Buffer, offset: u64, range: u64) -> Self {
-        Self {
+        Self::buffer(
             binding,
-            array_element: 0,
-            resource: DescriptorResource::StorageBuffer {
-                buffer,
-                offset,
-                range,
-            },
-        }
+            vk::DescriptorType::STORAGE_BUFFER,
+            buffer,
+            offset,
+            range,
+        )
     }
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn sampled(binding: u32, view: &'a ImageView, layout: vk::ImageLayout) -> Self {
-        Self {
+        Self::image(
             binding,
-            array_element: 0,
-            resource: DescriptorResource::SampledImage { view, layout },
-        }
+            vk::DescriptorType::SAMPLED_IMAGE,
+            vk::Sampler::null(),
+            view.raw(),
+            layout,
+        )
     }
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn storage_image(binding: u32, view: &'a ImageView, layout: vk::ImageLayout) -> Self {
-        Self {
+        Self::image(
             binding,
-            array_element: 0,
-            resource: DescriptorResource::StorageImage { view, layout },
-        }
+            vk::DescriptorType::STORAGE_IMAGE,
+            vk::Sampler::null(),
+            view.raw(),
+            layout,
+        )
     }
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn sampler(binding: u32, sampler: &'a Sampler) -> Self {
-        Self {
+        Self::image(
             binding,
-            array_element: 0,
-            resource: DescriptorResource::Sampler(sampler),
-        }
+            vk::DescriptorType::SAMPLER,
+            sampler.raw(),
+            vk::ImageView::null(),
+            vk::ImageLayout::UNDEFINED,
+        )
     }
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn combined(
         binding: u32,
@@ -317,155 +356,106 @@ impl<'a> Descriptor<'a> {
         layout: vk::ImageLayout,
         sampler: &'a Sampler,
     ) -> Self {
-        Self {
+        Self::image(
             binding,
-            array_element: 0,
-            resource: DescriptorResource::CombinedImageSampler {
-                view,
-                layout,
-                sampler,
-            },
-        }
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            sampler.raw(),
+            view.raw(),
+            layout,
+        )
     }
     /// Array element (bindless heaps).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn at(mut self, element: u32) -> Self {
         self.array_element = element;
         self
     }
 
-    #[inline]
-    pub(crate) fn ty(&self) -> vk::DescriptorType {
-        match self.resource {
-            DescriptorResource::UniformBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
-            DescriptorResource::StorageBuffer { .. } => vk::DescriptorType::STORAGE_BUFFER,
-            DescriptorResource::SampledImage { .. } => vk::DescriptorType::SAMPLED_IMAGE,
-            DescriptorResource::StorageImage { .. } => vk::DescriptorType::STORAGE_IMAGE,
-            DescriptorResource::Sampler(_) => vk::DescriptorType::SAMPLER,
-            DescriptorResource::CombinedImageSampler { .. } => {
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
-            }
-        }
+    /// The descriptor type.
+    #[must_use]
+    pub fn ty(&self) -> vk::DescriptorType {
+        self.ty
     }
 
-    /// Buffer range check (bounds and offset alignment); O(1).
-    #[inline]
-    pub(crate) fn check(&self, c: &Capabilities) -> Result<(), VkError> {
-        let (buffer, offset, range, align) = match self.resource {
-            DescriptorResource::UniformBuffer {
-                buffer,
-                offset,
-                range,
-            } => (
-                buffer,
-                offset,
-                range,
-                c.limits.min_uniform_buffer_offset_alignment,
-            ),
-            DescriptorResource::StorageBuffer {
-                buffer,
-                offset,
-                range,
-            } => (
-                buffer,
-                offset,
-                range,
-                c.limits.min_storage_buffer_offset_alignment,
-            ),
-            _ => return Ok(()),
-        };
-        let len = if range == vk::WHOLE_SIZE {
-            buffer.size().saturating_sub(offset).max(1)
+    /// Range and alignment check of buffer descriptors (no division: offset alignments are
+    /// powers of two by the spec). O(1).
+    #[inline(always)]
+    pub(crate) fn check_with(&self, ubo_align: u64, ssbo_align: u64) -> Result<(), VkError> {
+        if !self.is_buffer {
+            return Ok(());
+        }
+        // SAFETY: buffer descriptors always store the buffer variant.
+        let b = unsafe { self.info.buffer };
+        let size = self.buffer_size;
+        let align = if self.ty == vk::DescriptorType::UNIFORM_BUFFER {
+            ubo_align
         } else {
-            range
+            ssbo_align
         };
-        if range == 0
-            || offset.checked_add(len).is_none_or(|e| e > buffer.size())
-            || offset % align.max(1) != 0
-        {
+        let ok = if b.range == vk::WHOLE_SIZE {
+            b.offset < size
+        } else {
+            b.range != 0 && b.offset <= size && b.range <= size - b.offset
+        };
+        if !ok || b.offset & (align.max(1) - 1) != 0 {
             return Err(VkError::OutOfBounds {
                 what: "descriptor buffer range",
-                offset,
-                len,
-                size: buffer.size(),
+                offset: b.offset,
+                len: b.range,
+                size,
             });
         }
         Ok(())
     }
 
-    #[inline]
-    pub(crate) fn buffer_info(&self) -> vk::DescriptorBufferInfo {
-        match self.resource {
-            DescriptorResource::UniformBuffer {
-                buffer,
-                offset,
-                range,
-            }
-            | DescriptorResource::StorageBuffer {
-                buffer,
-                offset,
-                range,
-            } => vk::DescriptorBufferInfo {
-                buffer: buffer.raw(),
-                offset,
-                range,
-            },
-            _ => vk::DescriptorBufferInfo::default(),
-        }
+    /// [`Descriptor::check_with`] as a plain bool (no error value built on the hot path).
+    #[inline(always)]
+    pub(crate) fn ok_with(&self, ubo_align: u64, ssbo_align: u64) -> bool {
+        // SAFETY: the buffer variant is read only for buffer descriptors.
+        let b = unsafe { self.info.buffer };
+        let align = if self.ty == vk::DescriptorType::UNIFORM_BUFFER {
+            ubo_align
+        } else {
+            ssbo_align
+        };
+        let size = self.buffer_size;
+        let in_range = if b.range == vk::WHOLE_SIZE {
+            b.offset < size
+        } else {
+            b.range != 0 && b.offset <= size && b.range <= size - b.offset
+        };
+        !self.is_buffer || (in_range & (b.offset & (align.max(1) - 1) == 0))
     }
 
     #[inline]
-    pub(crate) fn image_info(&self) -> vk::DescriptorImageInfo {
-        match self.resource {
-            DescriptorResource::SampledImage { view, layout }
-            | DescriptorResource::StorageImage { view, layout } => vk::DescriptorImageInfo {
-                sampler: vk::Sampler::null(),
-                image_view: view.raw(),
-                image_layout: layout,
-            },
-            DescriptorResource::Sampler(s) => vk::DescriptorImageInfo {
-                sampler: s.raw(),
-                image_view: vk::ImageView::null(),
-                image_layout: vk::ImageLayout::UNDEFINED,
-            },
-            DescriptorResource::CombinedImageSampler {
-                view,
-                layout,
-                sampler,
-            } => vk::DescriptorImageInfo {
-                sampler: sampler.raw(),
-                image_view: view.raw(),
-                image_layout: layout,
-            },
-            _ => vk::DescriptorImageInfo::default(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_buffer(&self) -> bool {
-        matches!(
-            self.resource,
-            DescriptorResource::UniformBuffer { .. } | DescriptorResource::StorageBuffer { .. }
+    pub(crate) fn check(&self, c: &Capabilities) -> Result<(), VkError> {
+        self.check_with(
+            c.limits.min_uniform_buffer_offset_alignment,
+            c.limits.min_storage_buffer_offset_alignment,
         )
     }
-}
 
-/// Builds the write structs for `d` into caller-provided info slots (one per descriptor).
-#[inline]
-pub(crate) fn make_write<'a>(
-    d: &Descriptor<'_>,
-    bi: &'a vk::DescriptorBufferInfo,
-    ii: &'a vk::DescriptorImageInfo,
-) -> vk::WriteDescriptorSet<'a> {
-    let w = vk::WriteDescriptorSet::default()
-        .dst_binding(d.binding)
-        .dst_array_element(d.array_element)
-        .descriptor_type(d.ty());
-    if d.is_buffer() {
-        w.buffer_info(std::slice::from_ref(bi))
-    } else {
-        w.image_info(std::slice::from_ref(ii))
+    /// The write for this descriptor, pointing at `slot` (which must hold `self.info`).
+    #[inline(always)]
+    pub(crate) fn write_for(&self, slot: *const InfoSlot) -> vk::WriteDescriptorSet<'static> {
+        vk::WriteDescriptorSet {
+            dst_binding: self.binding,
+            dst_array_element: self.array_element,
+            descriptor_count: 1,
+            descriptor_type: self.ty,
+            p_image_info: if self.is_buffer {
+                std::ptr::null()
+            } else {
+                slot.cast()
+            },
+            p_buffer_info: if self.is_buffer {
+                slot.cast()
+            } else {
+                std::ptr::null()
+            },
+            ..vk::WriteDescriptorSet::default()
+        }
     }
 }
 
@@ -609,12 +599,11 @@ impl DescriptorSet {
                 ));
             }
         }
-        let bis: Vec<vk::DescriptorBufferInfo> = ds.iter().map(Descriptor::buffer_info).collect();
-        let iis: Vec<vk::DescriptorImageInfo> = ds.iter().map(Descriptor::image_info).collect();
+        let slots: Vec<InfoSlot> = ds.iter().map(|d| d.info).collect();
         let writes: Vec<vk::WriteDescriptorSet<'_>> = ds
             .iter()
-            .zip(bis.iter().zip(iis.iter()))
-            .map(|(d, (bi, ii))| make_write(d, bi, ii).dst_set(self.raw))
+            .zip(slots.iter())
+            .map(|(d, slot)| d.write_for(slot).dst_set(self.raw))
             .collect();
         // SAFETY: the set and every object the descriptors name are alive (borrowed); types,
         // elements and buffer ranges were checked against the layout and the limits.

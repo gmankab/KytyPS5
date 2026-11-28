@@ -71,6 +71,26 @@ pub struct Features {
     pub pipeline_executable_properties: bool,
     /// `VK_KHR_swapchain` (enabled when the context was created with surface support).
     pub swapchain: bool,
+    pub separate_depth_stencil_layouts: bool,
+    pub depth_clamp: bool,
+    pub depth_clip_control: bool,
+    pub depth_clip_enable: bool,
+    pub provoking_vertex_last: bool,
+    pub image_view_min_lod: bool,
+    pub image_int64_atomics: bool,
+    pub workgroup_memory_explicit_layout: bool,
+    pub compute_shader_derivatives: bool,
+    pub shader_clock: bool,
+    pub fragment_shader_barycentric: bool,
+    /// `VK_EXT_mesh_shader` meshShader (direct and indirect mesh draws).
+    pub mesh_shader: bool,
+    /// taskShader. Reported separately: task+mesh INDIRECT draws have hung RADV before; the
+    /// wrapper's tests never exercise them.
+    pub task_shader: bool,
+    pub attachment_feedback_loop_layout: bool,
+    pub attachment_feedback_loop_dynamic_state: bool,
+    pub maintenance5: bool,
+    pub maintenance8: bool,
 }
 
 /// One entry of the feature table.
@@ -303,6 +323,71 @@ pub const FEATURES: &[FeatureSpec] = &[
         "compiler statistics of pipelines (compile-only study)"
     ),
     spec!(swapchain, false, "presentation (with surface support)"),
+    spec!(
+        separate_depth_stencil_layouts,
+        false,
+        "depth and stencil aspects in different layouts"
+    ),
+    spec!(depth_clamp, false, "guest depth clamp"),
+    spec!(depth_clip_control, false, "guest [-1,1] clip-space depth"),
+    spec!(depth_clip_enable, false, "guest depth clip disable"),
+    spec!(
+        provoking_vertex_last,
+        false,
+        "guest provoking vertex convention"
+    ),
+    spec!(image_view_min_lod, false, "guest min LOD clamp on views"),
+    spec!(
+        image_int64_atomics,
+        false,
+        "64-bit image atomics in translated shaders"
+    ),
+    spec!(
+        workgroup_memory_explicit_layout,
+        false,
+        "LDS aliasing in translated compute"
+    ),
+    spec!(
+        compute_shader_derivatives,
+        false,
+        "derivatives in translated compute"
+    ),
+    spec!(shader_clock, false, "guest clock reads"),
+    spec!(
+        fragment_shader_barycentric,
+        false,
+        "guest barycentric inputs"
+    ),
+    spec!(
+        mesh_shader,
+        false,
+        "primitive-shader draws run as mesh shaders (no fallback: required for them)"
+    ),
+    spec!(
+        task_shader,
+        false,
+        "task stage; task+mesh indirect draws have hung RADV, not exercised in tests"
+    ),
+    spec!(
+        attachment_feedback_loop_layout,
+        false,
+        "sampling a bound render target"
+    ),
+    spec!(
+        attachment_feedback_loop_dynamic_state,
+        false,
+        "feedback loops as dynamic state"
+    ),
+    spec!(
+        maintenance5,
+        false,
+        "translated SPIR-V parity with the renderer"
+    ),
+    spec!(
+        maintenance8,
+        false,
+        "translated SPIR-V parity with the renderer"
+    ),
 ];
 
 /// Limits the wrapper and its guards use.
@@ -467,6 +552,7 @@ pub(crate) const EXT_SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
 pub(crate) struct Probe {
     pub caps: Capabilities,
     pub extensions: Vec<String>,
+    pub ext_features: Vec<crate::extfeat::ExtProbe>,
 }
 
 pub(crate) fn device_type_name(t: vk::PhysicalDeviceType) -> &'static str {
@@ -624,7 +710,37 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
             pipeline_executable_properties: has(EXT_PIPELINE_EXEC)
                 && b(fexec.pipeline_executable_info),
             swapchain: has(EXT_SWAPCHAIN),
+            separate_depth_stencil_layouts: b(f12.separate_depth_stencil_layouts),
+            depth_clamp: b(f10.depth_clamp),
+            ..Features::default()
         };
+        let ext_features = crate::extfeat::probe(instance, pd, &has);
+        let mut available = available;
+        let get = |n: &str| {
+            crate::extfeat::EXT_FEATURES
+                .iter()
+                .position(|s| s.name == n)
+                .and_then(|i| ext_features.get(i))
+        };
+        let on = |n: &str| get(n).is_some_and(crate::extfeat::ExtProbe::available);
+        available.depth_clip_control = on("depth_clip_control");
+        available.depth_clip_enable = on("depth_clip_enable");
+        available.provoking_vertex_last = on("provoking_vertex_last");
+        available.image_view_min_lod = on("image_view_min_lod");
+        available.image_int64_atomics = on("image_int64_atomics");
+        available.workgroup_memory_explicit_layout = on("workgroup_memory_explicit_layout");
+        available.compute_shader_derivatives = on("compute_shader_derivatives");
+        available.shader_clock = on("shader_clock");
+        available.fragment_shader_barycentric = on("fragment_shader_barycentric");
+        // EXT_mesh_shader members: taskShader (0), meshShader (1).
+        let mesh = get("mesh_shader");
+        available.task_shader = mesh.is_some_and(|m| m.ext.is_some() && m.offered[0] == vk::TRUE);
+        available.mesh_shader = mesh.is_some_and(|m| m.ext.is_some() && m.offered[1] == vk::TRUE);
+        available.attachment_feedback_loop_layout = on("attachment_feedback_loop_layout");
+        available.attachment_feedback_loop_dynamic_state =
+            on("attachment_feedback_loop_dynamic_state");
+        available.maintenance5 = on("maintenance5");
+        available.maintenance8 = on("maintenance8");
         let mem = instance.get_physical_device_memory_properties(pd);
         let heaps: Vec<HeapInfo> = mem
             .memory_heaps_as_slice()
@@ -713,7 +829,11 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
             },
             heaps,
         };
-        Probe { caps, extensions }
+        Probe {
+            caps,
+            extensions,
+            ext_features,
+        }
     }
 }
 

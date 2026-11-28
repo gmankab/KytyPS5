@@ -31,6 +31,7 @@ mod context;
 mod debug;
 mod descriptor;
 mod error;
+mod extfeat;
 pub mod format;
 mod image;
 pub mod indirect;
@@ -56,8 +57,7 @@ pub use context::{
 };
 pub use debug::{BreadcrumbState, Breadcrumbs};
 pub use descriptor::{
-    BindingDesc, Descriptor, DescriptorPool, DescriptorResource, DescriptorSet,
-    DescriptorSetLayout, SetLayoutKind,
+    BindingDesc, Descriptor, DescriptorPool, DescriptorSet, DescriptorSetLayout, SetLayoutKind,
 };
 pub use error::VkError;
 pub use format::{FormatSupport, ImageFormatLimits};

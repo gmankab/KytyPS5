@@ -8,7 +8,7 @@
 use ash::vk;
 
 use crate::commands::{Level, MemoryDependency, Recorder};
-use crate::descriptor::{Descriptor, DescriptorSet, make_write};
+use crate::descriptor::{Descriptor, DescriptorSet, InfoSlot};
 use crate::error::VkError;
 use crate::format;
 use crate::image::{Image, ImageView};
@@ -762,7 +762,7 @@ impl Recorder<'_> {
     /// Pushes `N` descriptors into the layout's push-descriptor set `set`. Builds the write
     /// structs on the stack (exactly `N`), checks buffer ranges and alignment: O(N), no
     /// allocation.
-    #[inline]
+    #[inline(always)]
     pub fn push_descriptors<const N: usize>(
         &mut self,
         bind_point: vk::PipelineBindPoint,
@@ -775,15 +775,34 @@ impl Recorder<'_> {
                 "set is not the layout's push-descriptor set",
             ));
         }
-        let caps = self.caps();
+        let lim = &self.caps().limits;
+        let (ua, sa) = (
+            lim.min_uniform_buffer_offset_alignment,
+            lim.min_storage_buffer_offset_alignment,
+        );
+        // The writes point straight at the infos inside `ds` (borrowed for the whole call)
+        // and are built in place without zero-initialisation, checking as they go.
+        let mut writes: [std::mem::MaybeUninit<vk::WriteDescriptorSet<'_>>; N] =
+            [const { std::mem::MaybeUninit::uninit() }; N];
+        let mut good = true;
         for d in ds {
-            d.check(caps)?;
+            good &= d.ok_with(ua, sa);
         }
-        let bi: [vk::DescriptorBufferInfo; N] = std::array::from_fn(|i| ds[i].buffer_info());
-        let ii: [vk::DescriptorImageInfo; N] = std::array::from_fn(|i| ds[i].image_info());
-        let w: [vk::WriteDescriptorSet<'_>; N] =
-            std::array::from_fn(|i| make_write(&ds[i], &bi[i], &ii[i]));
-        self.push_writes(bind_point, layout, set, &w)
+        if !good {
+            for d in ds {
+                d.check_with(ua, sa)?;
+            }
+        }
+        let infos: [InfoSlot; N] = std::array::from_fn(|i| ds[i].info);
+        for i in 0..N {
+            writes[i].write(ds[i].write_for(&infos[i]));
+        }
+        // SAFETY: the loop initialised all N writes (an error returns before this point);
+        // MaybeUninit<T> has T's layout. The infos they point at are in `ds`, borrowed until
+        // after the call below.
+        let w: &[vk::WriteDescriptorSet<'_>] =
+            unsafe { std::slice::from_raw_parts(writes.as_ptr().cast(), N) };
+        self.push_writes(bind_point, layout, set, w)
     }
 
     /// As [`Recorder::push_descriptors`] for a runtime count (at most [`MAX_PUSH_SLICE`]).
@@ -806,23 +825,20 @@ impl Recorder<'_> {
         for d in ds {
             d.check(caps)?;
         }
-        let mut bi = [vk::DescriptorBufferInfo::default(); MAX_PUSH_SLICE];
-        let mut ii = [vk::DescriptorImageInfo::default(); MAX_PUSH_SLICE];
-        for (i, d) in ds.iter().enumerate() {
-            bi[i] = d.buffer_info();
-            ii[i] = d.image_info();
+        let mut infos = [InfoSlot {
+            buffer: vk::DescriptorBufferInfo::default(),
+        }; MAX_PUSH_SLICE];
+        for (s, d) in infos.iter_mut().zip(ds) {
+            *s = d.info;
         }
         let w: [vk::WriteDescriptorSet<'_>; MAX_PUSH_SLICE] = std::array::from_fn(|i| {
-            if i < ds.len() {
-                make_write(&ds[i], &bi[i], &ii[i])
-            } else {
-                vk::WriteDescriptorSet::default()
-            }
+            ds.get(i)
+                .map_or_else(vk::WriteDescriptorSet::default, |d| d.write_for(&infos[i]))
         });
         self.push_writes(bind_point, layout, set, &w[..ds.len()])
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_writes(
         &mut self,
         bind_point: vk::PipelineBindPoint,

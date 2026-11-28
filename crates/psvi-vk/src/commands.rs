@@ -273,7 +273,9 @@ impl CommandPool {
         // SAFETY: pool is owned by this thread (`&mut self`).
         let mut cbs = unsafe { self.shared.device.allocate_command_buffers(&ai) }
             .ctx("vkAllocateCommandBuffers")?;
-        for (i, cb) in cbs.iter().enumerate() {
+        // Names are debug-only: skipped (no formatting) when debug markers are off.
+        let named = self.shared.debug_device.is_some();
+        for (i, cb) in cbs.iter().enumerate().filter(|_| named) {
             let lv = if level == Level::Primary { "p" } else { "s" };
             self.shared.name(
                 *cb,

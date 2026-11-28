@@ -756,6 +756,9 @@ fn finish(
     let qci = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(caps.queue_family)
         .queue_priorities(&prio)];
+    let mut ext_blocks = Vec::new();
+    let ext_idx =
+        crate::extfeat::enable_blocks(&probe.ext_features, &mut ext_blocks, &mut dev_exts);
     let mut dci = vk::DeviceCreateInfo::default()
         .queue_create_infos(&qci)
         .enabled_extension_names(&dev_exts)
@@ -772,6 +775,9 @@ fn finish(
     if en.pipeline_executable_properties {
         dci = dci.push_next(&mut fexec);
     }
+    // The blocks go in front of the chain built above; they live in `ext_blocks` (not moved)
+    // until the device is created.
+    crate::extfeat::chain(&mut ext_blocks, &ext_idx, &mut dci.p_next);
     // SAFETY: physical comes from this instance; all chained structs are locals alive for
     // the call; only features the device reported as available are enabled.
     let device = unsafe { instance.create_device(physical, &dci, None) }.ctx("vkCreateDevice")?;
