@@ -1,7 +1,7 @@
 //! Resolving one stage of one op: the walk over guest memory, and its output in the oracle's
 //! byte layouts so it can be compared section by section.
 
-use crate::heap::{HeapRows, ImageHeap};
+use crate::heap::HeapRows;
 use psvi_guestmap::GuestMap;
 use psvi_shader::{Descriptor, GuestReader, Plan, ProgramKey, Specialization, WalkInput, WalkScratch};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,21 @@ pub struct MapReader<'a, 'c>(pub &'a GuestMap<'c>);
 impl GuestReader for MapReader<'_, '_> {
     fn read(&self, address: u64, out: &mut [u32]) -> bool {
         self.0.read_dwords(address, out)
+    }
+}
+
+impl crate::heap::TableReader for MapReader<'_, '_> {
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        self.0.read_dwords(address, out)
+    }
+    fn mapped(&self, address: u64, bytes: u64) -> bool {
+        bytes == 0 || (self.0.contains(address) && self.0.contains(address + bytes - 1))
+    }
+}
+
+impl crate::derive::GuestBytes for MapReader<'_, '_> {
+    fn read(&self, address: u64, out: &mut [u8]) -> bool {
+        self.0.read(address, out)
     }
 }
 
@@ -40,6 +55,24 @@ pub struct ResolvedStage {
     pub misc: Vec<u8>,
     pub module_id: Option<u64>,
     pub walker_loads: u32,
+    /// Guest byte range of every bound buffer (V# base, size) with what the shader does to it.
+    pub buffer_ranges: Vec<BufferRange>,
+}
+
+/// One bound buffer's guest range and access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferRange {
+    pub address: u64,
+    pub bytes: u64,
+    pub access: psvi_shader::Access,
+}
+
+/// `ShaderBufferResource::Base48 / GetSize` of a V#.
+pub fn vsharp_range(d: &[u32; 8]) -> (u64, u64) {
+    let base = (u64::from(d[0]) | (u64::from(d[1]) << 32)) & 0xffff_ffff_ffff;
+    let stride = u64::from((d[1] >> 16) & 0x3fff);
+    let records = u64::from(d[2]);
+    (base, if stride == 0 { records } else { stride * records })
 }
 
 fn push_desc(o: &mut Vec<u8>, d: &Descriptor) {
@@ -60,21 +93,21 @@ pub fn resolve_stage(
     plan: &Plan,
     key: &ProgramKey,
     push_start: Option<u32>,
-    map: &GuestMap<'_>,
-    heap: Option<&ImageHeap<'_, '_>>,
+    reader: Option<&dyn GuestReader>,
+    flags: u32,
+    heap: Option<&dyn psvi_shader::ImageHeapSource>,
     rows: Option<&HeapRows>,
     req: &StageRequest<'_>,
     record_loads: Option<&mut Vec<u64>>,
 ) -> psvi_shader::Result<ResolvedStage> {
-    let reader = MapReader(map);
     let input = WalkInput {
-        flags: 0,
+        flags,
         user_data: req.user_data,
         shader_base: req.shader_base,
-        memory: Some(&reader),
+        memory: reader,
         workgroup_counts: req.workgroup_counts,
         indirect_args_address: req.indirect_args_address,
-        image_heap: heap.map(|h| h as &dyn psvi_shader::ImageHeapSource),
+        image_heap: heap,
         heap_rows: rows.map(|h| h as &dyn psvi_shader::HeapRowSource),
     };
     let out = scratch.walk(plan, &input)?;
@@ -113,7 +146,18 @@ pub fn resolve_stage(
     if let Some(rec) = record_loads {
         rec.extend(loads.chunks_exact(2).map(|c| c[0]));
     }
-    let specialization_oracle = Specialization::decode(&spec).map(|s| s.to_oracle_bytes()).unwrap_or_default();
+    let decoded = Specialization::decode(&spec).ok();
+    let specialization_oracle = decoded.as_ref().map(|s| s.to_oracle_bytes()).unwrap_or_default();
+    let access = plan.buffer_access();
+    let buffer_ranges = b
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let root = if i < access.len() { i } else { decoded.as_ref().and_then(|s| s.buffers.get(i)).map_or(usize::MAX, |s| s.indirect_root as usize) };
+            let (address, bytes) = vsharp_range(&d.dwords);
+            BufferRange { address, bytes, access: access.get(root).copied().unwrap_or_default() }
+        })
+        .collect();
     let module_id = push_start.and_then(|p| key.module_id(p, &spec).ok());
     Ok(ResolvedStage {
         specialization: spec,
@@ -123,5 +167,6 @@ pub fn resolve_stage(
         misc,
         module_id,
         walker_loads: (loads.len() / 2) as u32,
+        buffer_ranges,
     })
 }

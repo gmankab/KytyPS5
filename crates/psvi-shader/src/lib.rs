@@ -394,7 +394,55 @@ pub struct Plan(*mut sys::kyty_shader_plan);
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 
+/// What a plan's resource root is accessed for (library ABI 1.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Access {
+    pub read: bool,
+    pub written: bool,
+    pub atomic: bool,
+}
+
 impl Plan {
+    /// Access of each buffer root as translated, in walk index order (library ABI 1.1; empty in
+    /// stub builds). Walk-appended buffers take their `indirect_root`'s access.
+    pub fn buffer_access(&self) -> Vec<Access> {
+        let mut n = 0u32;
+        // SAFETY: plan live; the returned array lives as long as the plan and `n` entries are
+        // readable per the header (null when empty).
+        let p = unsafe { sys::kyty_shader_plan_buffers(self.0, &mut n) };
+        if p.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: see above.
+        let s = unsafe { std::slice::from_raw_parts(p, n as usize) };
+        s.iter()
+            .map(|b| Access {
+                read: b.flags & sys::KYTY_SHADER_BUFFER_READ != 0,
+                written: b.flags & sys::KYTY_SHADER_BUFFER_WRITTEN != 0,
+                atomic: b.flags & sys::KYTY_SHADER_BUFFER_ATOMIC != 0,
+            })
+            .collect()
+    }
+
+    /// Access of each image root as translated (see [`Plan::buffer_access`]).
+    pub fn image_access(&self) -> Vec<Access> {
+        let mut n = 0u32;
+        // SAFETY: as buffer_access.
+        let p = unsafe { sys::kyty_shader_plan_images(self.0, &mut n) };
+        if p.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: as buffer_access.
+        let s = unsafe { std::slice::from_raw_parts(p, n as usize) };
+        s.iter()
+            .map(|m| Access {
+                read: m.flags & sys::KYTY_SHADER_IMAGE_READ != 0,
+                written: m.flags & sys::KYTY_SHADER_IMAGE_WRITTEN != 0,
+                atomic: m.flags & sys::KYTY_SHADER_IMAGE_ATOMIC != 0,
+            })
+            .collect()
+    }
+
     pub fn info(&self) -> Result<PlanInfo> {
         let mut i = PlanInfo { struct_size: std::mem::size_of::<PlanInfo>() as u32, ..Default::default() };
         // SAFETY: self.0 live, `i` writable with struct_size set.
@@ -527,6 +575,26 @@ pub struct WalkInput<'a> {
     pub indirect_args_address: u64,
     pub image_heap: Option<&'a dyn ImageHeapSource>,
     pub heap_rows: Option<&'a dyn HeapRowSource>,
+}
+
+/// Bit 31 of [`ImageHeapRequest::root_key`]: the key is valid (library ABI 1.1).
+pub const HEAP_ROOT_VALID: u32 = sys::KYTY_SHADER_HEAP_ROOT_VALID;
+
+/// The translator's classification of one image-heap table entry for a heap root
+/// (`IR::ImageHeapKind`): 0 = reads as null (`value` is then zeroed, as the host heap does), else
+/// `1 + 2 * numeric class + cube`. `root_key` comes from [`ImageHeapRequest::root_key`]. Pure;
+/// returns 0 in stub builds and for an invalid key.
+pub fn image_heap_kind(root_key: u32, value: &mut Descriptor) -> u32 {
+    // SAFETY: `value` is a valid, writable descriptor for the duration of the call; the function
+    // touches nothing else (pure, thread-safe per the header).
+    unsafe { sys::kyty_shader_image_heap_kind(root_key, value) }
+}
+
+/// What a vertex module depends on of a raw buffer format (the program key's per-attribute format
+/// word): `component count | component type << 3` (library ABI 1.1). 0 in stub builds.
+pub fn vertex_fetch_format(raw_format: u32) -> u32 {
+    // SAFETY: pure function of its argument.
+    unsafe { sys::kyty_shader_vertex_fetch_format(raw_format) }
 }
 
 pub const WALK_DIRECT_TABLE_READS: u32 = sys::KYTY_SHADER_WALK_DIRECT_TABLE_READS;

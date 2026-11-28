@@ -11,6 +11,9 @@ publish.workspace = true
 psvi-capture.workspace = true
 psvi-pm4.workspace = true
 psvi-title.workspace = true
+psvi-ir.workspace = true
+psvi-scan.workspace = true
+psvi-desc.workspace = true
 psvi-shader = { path = "../psvi-shader" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 thiserror.workspace = true

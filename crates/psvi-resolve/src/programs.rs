@@ -22,6 +22,8 @@ pub struct Programs {
     by_hash: HashMap<u64, (ProgramKey, Source)>,
     plans: Mutex<HashMap<u64, Option<Arc<Plan>>>>,
     push: Mutex<HashMap<u64, Option<u32>>>,
+    /// (program key hash, XXH3 of the serialized specialization, window start) -> module id.
+    modules: HashMap<(u64, u64, u32), u64>,
 }
 
 /// A program ready to walk.
@@ -46,10 +48,13 @@ impl Programs {
             }
         }
         let recipes = files::recipes_file(dir).and_then(|p| Recipes::open(&p).ok());
+        let mut modules = HashMap::new();
         if let Some(rc) = &recipes {
             let ri = rc.info()?;
             for i in 0..ri.variant_count {
                 let r = rc.get(i)?;
+                let start = if r.key.stage == 2 { r.window.end } else { r.window.begin };
+                modules.insert((r.key.packed_hash(), xxhash_rust::xxh3::xxh3_64(r.specialization), start), r.module_id);
                 if r.code.is_empty() || !r.input_info_usable {
                     continue;
                 }
@@ -63,11 +68,22 @@ impl Programs {
             by_hash,
             plans: Mutex::new(HashMap::new()),
             push: Mutex::new(HashMap::new()),
+            modules,
         })
     }
 
     pub fn known_programs(&self) -> usize {
         self.by_hash.len()
+    }
+
+    /// Every known program key (store and recipes).
+    pub fn keys(&self) -> impl Iterator<Item = &ProgramKey> + '_ {
+        self.by_hash.values().map(|(k, _)| k)
+    }
+
+    /// The key with this packed hash, if known.
+    pub fn get_key(&self, key_hash: u64) -> Option<&ProgramKey> {
+        self.by_hash.get(&key_hash).map(|(k, _)| k)
     }
 
     pub fn store(&self) -> &Store {
@@ -93,6 +109,15 @@ impl Programs {
         .map(Arc::new);
         self.plans.lock().unwrap().insert(key_hash, plan.clone());
         plan.map(|plan| ProgramRef { key: key.clone(), plan, from_recipe: matches!(src, Source::Recipe(_)) })
+    }
+
+    /// The module the old renderer's `FindModule` selects for this program and specialization
+    /// (the compiled modules are known from the recipes), or `None` when it would compile one.
+    /// `window` = the push-data window the stage is bound with (the pixel stage takes its end,
+    /// the others its beginning).
+    pub fn module_for(&self, key_hash: u64, stage: u32, window: (u32, u32), specialization: &[u8]) -> Option<u64> {
+        let start = if stage == 2 { window.1 } else { window.0 };
+        self.modules.get(&(key_hash, xxhash_rust::xxh3::xxh3_64(specialization), start)).copied()
     }
 
     /// Push-data start of the stored module with this id (needed for module ids).

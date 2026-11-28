@@ -8,9 +8,12 @@
 
 pub mod census;
 pub mod chain;
+pub mod derive;
+pub mod dirty;
 pub mod heap;
 pub mod oracle;
 pub mod programs;
+pub mod regs;
 pub mod resolve;
 pub mod run;
 pub mod verify;

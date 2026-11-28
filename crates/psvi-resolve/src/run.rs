@@ -1,49 +1,79 @@
-//! Drives one oracle frame: parity pass (walk every executed op's stages in order, with guest
-//! memory advanced to the op's call), then optional timing passes over the same frame with
-//! memory resident, and the memory census.
+//! The parity and timing harness: drives the resolve stage over a capture from PSVI's own scan
+//! output and compares every resolved stage with the oracle.
+//!
+//! Inputs, all from PSVI: `psvi-scan` over the capture (ops in publish order, state snapshots,
+//! user data), the capture's shader registrations, guest memory through `psvi-guestmap`, the
+//! shader store / recipes for programs. The oracle is only the comparison target (matched to
+//! our ops by packet address and occurrence order).
+//!
+//! Guest-memory timing is a capture-replay concern, not a resolve input: the command-chain walk
+//! in [`crate::chain`] counts the packets the old renderer's replay executed before each op, and
+//! the late-memory policy applies every memory record whose GPU-progress wait that count passes
+//! (the replay's pacing), plus the command processor's own memory writes in stream order.
 
-use crate::chain::{self, OpRegs};
-use crate::heap::{HeapRows, ImageHeap};
+use crate::chain::{self, CpWrite};
+use crate::derive::{self, GuestBytes, HostConfig, OpKind, ShaderLookup, ShaderMapping, StageDesc};
+use crate::heap::{HeapRows, HeapState, HeapWalk};
 use crate::oracle::{Oracle, STATUS_EXECUTED};
 use crate::programs::Programs;
+use crate::regs::SnapshotStore;
 use crate::resolve::{MapReader, StageRequest, resolve_stage};
 use crate::verify::{Diff, compare};
 use crate::{Error, Result};
-use psvi_capture::Capture;
+use psvi_capture::{Call, Capture};
 use psvi_guestmap::GuestMap;
-use psvi_shader::{Descriptor, Plan, WalkInput, WalkScratch, WalkerGuard};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
+use psvi_ir::{DispatchKind, DrawKind, Op, SnapshotId, UdStage, UserDataRef};
+use psvi_shader::{Descriptor, Plan, ProgramKey, WalkScratch, WalkerGuard};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct RunConfig {
-    pub frame: u32,
-    /// Stop after this many ops (0 = all).
+    /// Frames to scan and resolve (counted by the scan's suspend points; `None` = all).
+    pub max_frames: Option<u32>,
+    /// Stop after this many resolved ops (0 = all).
     pub max_ops: usize,
     pub timing_threads: Vec<usize>,
     pub timing_repeats: usize,
+    /// Frame whose resolved stages are kept for timing (and the census).
+    pub timing_frame: Option<u32>,
     pub census: bool,
-    /// Ops whose oracle record differs between two oracle runs (unstable in the old renderer).
+    /// Oracle ops whose record differs between two oracle runs (unstable in the old renderer).
     pub unstable: HashSet<u64>,
     pub examples_per_class: usize,
-    /// Guest memory for an op: `false` = as of the call that released its segment; `true` = as
-    /// late as the capture's pacing allows (every memory record whose GPU-progress wait the op
-    /// does not block).
     pub late_memory: bool,
-    /// Packets added to an op's count before the late-memory lookup (calibration of this
-    /// walker's packet count against the capture's).
     pub late_slack: u64,
-    /// Debug: for these op ordinals, walk at every memory-record ordinal from the release call
-    /// to the end and print where the result equals the oracle's.
-    pub probe_ops: Vec<u64>,
-    /// Apply the command processor's memory writes (WRITE_DATA, DMA/COPY_DATA, RELEASE_MEM data)
-    /// to the guest map in stream order.
     pub cp_writes: bool,
+    pub host: HostConfig,
+    /// Image heap: re-read whole tables per draw (the old renderer's refresh) instead of the
+    /// written-page mirror.
+    pub full_heap_refresh: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            max_frames: None,
+            max_ops: 0,
+            timing_threads: Vec::new(),
+            timing_repeats: 3,
+            timing_frame: None,
+            census: false,
+            unstable: HashSet::new(),
+            examples_per_class: 4,
+            late_memory: true,
+            late_slack: 0,
+            cp_writes: true,
+            host: HostConfig::default(),
+            full_heap_refresh: false,
+        }
+    }
 }
 
 /// The latest call whose memory the GPU may already see at an op: the call before the first
-/// memory record (after `call`) whose wait needs more than `packets` executed packets on queue 0.
+/// memory record (after `call`) whose wait needs more than `packets` executed packets.
 pub fn late_ordinal(cap: &Capture, waits: &[(u32, u64)], call: u32, packets: u64) -> u32 {
     let i = waits.partition_point(|&(c, _)| c <= call);
     for &(c, n) in &waits[i..] {
@@ -54,344 +84,586 @@ pub fn late_ordinal(cap: &Capture, waits: &[(u32, u64)], call: u32, packets: u64
     cap.num_calls().saturating_sub(1)
 }
 
-/// (call, queue-0 packets completed) of every memory record.
-pub fn memory_waits(cap: &Capture) -> Vec<(u32, u64)> {
-    let mut v = Vec::new();
+/// (call, packets completed) of every memory record, per pacing queue (0 graphics, 1.. compute).
+pub fn memory_waits(cap: &Capture) -> HashMap<u32, Vec<(u32, u64)>> {
+    let mut v: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
     for i in 0..cap.num_calls() {
         if cap.call_kind(i) != Some(psvi_capture::CallKind::Memory) {
             continue;
         }
-        if let Ok(rec) = cap.call(i)
-            && let Some(w) = rec.waits().find(|w| w.queue == 0 && w.kind == psvi_capture::WaitKind::Packets)
-        {
-            v.push((i, w.completed));
+        if let Ok(rec) = cap.call(i) {
+            for w in rec.waits().filter(|w| w.kind == psvi_capture::WaitKind::Packets) {
+                v.entry(w.queue).or_default().push((i, w.completed));
+            }
         }
     }
     v
 }
 
+/// One draw/dispatch as the scan emitted it.
+#[derive(Clone, Debug)]
+pub struct ScanOp {
+    /// Suspend points the scan passed before the op's segment (`None`: before the first).
+    pub frame: Option<u32>,
+    pub queue: u32,
+    /// Call that published the op's segment.
+    pub call: u32,
+    pub op: Op,
+    pub snapshot: SnapshotId,
+    /// User-data words (`ud` range) and per-stage counts.
+    pub ud_start: usize,
+    pub ud: UserDataRef,
+}
+
+impl ScanOp {
+    pub fn packet(&self) -> u64 {
+        self.op.packet()
+    }
+    fn user<'a>(&self, all: &'a [u32], s: UdStage) -> &'a [u32] {
+        let r = UserDataRef { start: self.ud_start as u32, ..self.ud }.range(s);
+        all.get(r).unwrap_or(&[])
+    }
+}
+
+/// Shader registrations of the capture and code hashes from guest memory (computed once per
+/// shader, from the memory of its first use).
+#[derive(Default)]
+pub struct Registry {
+    maps: HashMap<u64, ShaderMapping>,
+    hashes: RefCell<HashMap<u64, Option<u64>>>,
+}
+
+impl Registry {
+    pub fn from_capture(cap: &Capture) -> Self {
+        let mut maps = HashMap::new();
+        for rec in cap.calls().flatten() {
+            if let Call::Shader(s) = rec.call() {
+                maps.insert(
+                    s.address,
+                    ShaderMapping {
+                        address: s.address,
+                        binary_type: s.shader_type,
+                        user_data: s.user_data,
+                        input_semantics: s.input_semantics,
+                        num_input_semantics: s.num_input_semantics,
+                        code_size_bytes: s.code_size_bytes,
+                        scratch_size_dwords: s.scratch_size_dwords,
+                    },
+                );
+            }
+        }
+        Self { maps, hashes: RefCell::new(HashMap::new()) }
+    }
+    pub fn len(&self) -> usize {
+        self.maps.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+    /// A lookup reading code through `mem`.
+    pub fn with<'a>(&'a self, mem: &'a dyn GuestBytes) -> RegistryView<'a> {
+        RegistryView { reg: self, mem }
+    }
+}
+
+/// [`Registry`] with the guest memory to hash code from.
+pub struct RegistryView<'a> {
+    reg: &'a Registry,
+    mem: &'a dyn GuestBytes,
+}
+
+impl ShaderLookup for RegistryView<'_> {
+    fn mapping(&self, address: u64) -> Option<ShaderMapping> {
+        self.reg.maps.get(&address).copied()
+    }
+    fn code_hash(&self, address: u64) -> Option<u64> {
+        if let Some(h) = self.reg.hashes.borrow().get(&address) {
+            return *h;
+        }
+        let h = self.reg.maps.get(&address).and_then(|m| derive::compute_code_hash(m, self.mem));
+        self.reg.hashes.borrow_mut().insert(address, h);
+        h
+    }
+}
+
+/// Mismatch classes: count, count in unstable ops, examples.
+pub type Classes = BTreeMap<&'static str, (usize, usize, Vec<String>)>;
+
+/// Per-frame parity.
+#[derive(Clone, Debug, Default)]
+pub struct FrameStats {
+    pub scan_ops: usize,
+    pub resolved_ops: usize,
+    pub skipped_zero_work: usize,
+    /// Oracle ops (executed, with stages) of the frame.
+    pub oracle_ops: usize,
+    pub ops_compared: usize,
+    pub ops_exact: usize,
+    pub stages_compared: usize,
+    pub stages_exact: usize,
+    pub heap_stages: usize,
+    pub heap_exact: usize,
+    pub keys_exact: usize,
+    pub user_data_exact: usize,
+    pub classes: Classes,
+}
+
+impl FrameStats {
+    fn note(&mut self, class: &'static str, unstable: bool, example: impl FnOnce() -> String, max: usize) {
+        let e = self.classes.entry(class).or_default();
+        e.0 += 1;
+        if unstable {
+            e.1 += 1;
+        }
+        if e.2.len() < max {
+            e.2.push(example());
+        }
+    }
+}
+
+/// A recorded image-heap answer (for timing replays without the table work).
+pub type HeapAnswer = (u32, Arc<[Descriptor]>);
+
 /// One stage walk prepared for re-running (timing, census).
 #[derive(Clone)]
 pub struct Job {
-    pub op: u64,
+    pub op: usize,
     pub plan: Arc<Plan>,
     pub user_data: Vec<u32>,
     pub shader_base: u64,
     pub workgroup_counts: Option<[u32; 3]>,
     pub indirect_args_address: u64,
-    pub kinds: Vec<Descriptor>,
-    pub heap: bool,
+    pub heap: Vec<HeapAnswer>,
 }
 
 #[derive(Default)]
 pub struct Report {
-    pub ops_in_frame: usize,
-    pub ops_skipped_status: usize,
-    pub ops_without_stages: usize,
-    pub ops_unmatched: usize,
-    pub ops_compared: usize,
-    pub ops_exact: usize,
-    pub stages_compared: usize,
-    pub stages_exact: usize,
-    pub stages_no_snapshot: usize,
-    pub stages_no_program: usize,
-    pub stages_from_recipe: usize,
-    pub stages_walk_failed: usize,
-    pub stages_heap: usize,
-    pub stages_heap_exact: usize,
-    /// class -> (count, count in unstable ops, examples)
-    pub classes: BTreeMap<&'static str, (usize, usize, Vec<String>)>,
-    pub user_data_reg_mismatch: usize,
-    pub user_data_reg_examples: Vec<String>,
+    pub frames: BTreeMap<u32, FrameStats>,
+    pub scan_time: Duration,
+    pub resolve_time: Duration,
+    pub heap_time: Duration,
+    pub heap: crate::heap::HeapCounters,
+    pub shaders_registered: usize,
+    pub oracle_unmatched_ops: usize,
+    pub frame_offset_mismatches: usize,
     pub jobs: Vec<Job>,
-    pub parity_time: Duration,
+    pub timing_ops: usize,
     pub map_populated_bytes: u64,
     pub chain_problems: Vec<String>,
-    pub census_lines: Vec<String>,
 }
 
-fn regs_for(stage_type: u32, r: &OpRegs) -> &[u32] {
-    match stage_type {
-        2 => &r.ps,
-        3 => &r.cs,
-        6 => &r.hs,
-        _ => &r.gs,
-    }
-}
-
-/// Runs the parity pass of `cfg.frame`.
-pub fn run_frame(cap: &Capture, oracle: &Oracle, programs: &Programs, cfg: &RunConfig) -> Result<(Report, Option<CensusInput>)> {
-    let mut rep = Report::default();
-    let started = Instant::now();
-    let frame_ops: Vec<usize> = oracle.ops.iter().enumerate().filter(|(_, o)| o.frame == cfg.frame).map(|(i, _)| i).collect();
-    rep.ops_in_frame = frame_ops.len();
-    let scan = chain::scan(cap, cap.num_calls(), None).map_err(|e| Error::Capture(e.to_string()))?;
-    rep.chain_problems = scan.problems.clone();
-    // Match every oracle op (all frames, in order) to its site.
-    let mut by_addr = scan.by_address();
-    let mut site_of: Vec<Option<usize>> = vec![None; oracle.ops.len()];
-    for (i, o) in oracle.ops.iter().enumerate() {
-        site_of[i] = by_addr.get_mut(&o.packet_addr).and_then(|q| q.pop_front());
-    }
-    if std::env::var_os("PSVI_RESOLVE_DEBUG").is_some() {
-        let mut prev: Option<(usize, u64)> = None;
-        let mut inv = 0;
-        for (i, o) in oracle.ops.iter().enumerate() {
-            if o.queue != 0 {
-                continue;
-            }
-            if let Some(si) = site_of[i] {
-                if let Some((p, pk)) = prev
-                    && si < p
-                {
-                    inv += 1;
-                    if inv < 6 {
-                        eprintln!("order: oracle op {} site {} (k {}) after site {} (k {})", o.ordinal, si, scan.sites[si].packets_before, p, pk);
-                    }
+fn apply_cp(map: &GuestMap<'_>, heap: &mut HeapState, w: &CpWrite) {
+    match w {
+        CpWrite::Data { address, bytes } => {
+            map.write(*address, bytes);
+            heap.note_range(*address, bytes.len() as u64);
+        }
+        CpWrite::Fill { dst, value, bytes } => {
+            let b: Vec<u8> = (0..*bytes as usize).map(|i| value.to_le_bytes()[i % 4]).collect();
+            map.write(*dst, &b);
+            heap.note_range(*dst, u64::from(*bytes));
+        }
+        CpWrite::Copy { dst, src, bytes } => {
+            if *bytes <= 64 << 20 {
+                let mut b = vec![0u8; *bytes as usize];
+                if map.read(*src, &mut b) {
+                    map.write(*dst, &b);
+                    heap.note_range(*dst, u64::from(*bytes));
                 }
-                prev = Some((si, scan.sites[si].packets_before));
             }
         }
-        eprintln!("order inversions (queue 0): {inv}");
     }
-    let first_call = frame_ops.iter().filter_map(|&i| site_of[i]).map(|s| scan.sites[s].call).min().unwrap_or(0);
-    let last_call = frame_ops.iter().filter_map(|&i| site_of[i]).map(|s| scan.sites[s].call).max().unwrap_or(0);
-    // Heap rows are allocated in first-acquisition order from the start of the run, so frames
-    // after the first see different `first` bits than a run started at that frame.
-    let rows = HeapRows::default();
+}
+
+const SH_NOP: u16 = 0x280;
+const SH_USER_DATA_GS_0: u16 = 0x8C;
+
+/// `IndirectDrawOffsets`: the GS user-data slots an indirect draw patches, or `None` when the
+/// draw needs the CPU path (index offset or draw index patched, or a slot out of range).
+fn indirect_offsets(vertex: u16, instance: u16, index: Option<u16>) -> Option<(u8, u8)> {
+    if index.is_some_and(|i| i != SH_NOP) {
+        return None;
+    }
+    let mut out = (0xffu8, 0xffu8);
+    for (loc, slot) in [(vertex, &mut out.0), (instance, &mut out.1)] {
+        if loc == SH_NOP {
+            continue;
+        }
+        let i = loc.wrapping_sub(SH_USER_DATA_GS_0);
+        if i >= 32 {
+            return None;
+        }
+        *slot = i as u8;
+    }
+    Some(out)
+}
+
+/// Runs the scan, then resolves every draw/dispatch in publish order.
+pub fn run(cap: &Capture, oracle: Option<&Oracle>, programs: &Programs, cfg: &RunConfig) -> Result<Report> {
+    let mut rep = Report::default();
+    // ---- 1. scan ----
+    let t = Instant::now();
+    let events = psvi_scan::capture::intake_events(cap).map_err(|e| Error::Capture(e.to_string()))?;
+    let mut store = SnapshotStore::default();
+    let mut ops: Vec<ScanOp> = Vec::new();
+    let mut ud: Vec<u32> = Vec::new();
+    let opts = psvi_scan::capture::RunOptions {
+        scan: psvi_scan::ScanConfig { hash_segments: false, self_containment: false, ..Default::default() },
+        max_frames: cfg.max_frames,
+        measure: false,
+        replay_repeat: 1,
+    };
+    psvi_scan::capture::run_capture(cap, &opts, |frame, out| {
+        store.add_segment(out);
+        let call = events.get(out.segment.event_seq as usize).map_or(0, |e| e.origin);
+        for op in &out.ops {
+            let (snapshot, r) = match op {
+                Op::Draw(d) => (d.snapshot, d.user_data),
+                Op::Dispatch(d) => (d.snapshot, d.user_data),
+                _ => continue,
+            };
+            let start = ud.len();
+            let s = r.start as usize;
+            ud.extend_from_slice(out.user_data.get(s..s + r.total() as usize).unwrap_or(&[]));
+            ops.push(ScanOp { frame, queue: out.segment.queue, call, op: *op, snapshot, ud_start: start, ud: r });
+        }
+    })
+    .map_err(|e| Error::Capture(e.to_string()))?;
+    rep.scan_time = t.elapsed();
+
+    // ---- 2. memory pacing (capture replay model) ----
+    let chain = chain::scan(cap, cap.num_calls(), None).map_err(|e| Error::Capture(e.to_string()))?;
+    rep.chain_problems = chain.problems.clone();
+    let mut by_addr = chain.by_address();
+    let site_of: Vec<Option<usize>> = ops.iter().map(|o| by_addr.get_mut(&o.packet()).and_then(|q| q.pop_front())).collect();
     let waits = memory_waits(cap);
-    let _ = &waits;
-    if !cfg.probe_ops.is_empty() {
-        let _ = psvi_shader::install_walker_fault_handler();
-        for (i, o) in oracle.ops.iter().enumerate() {
-            if cfg.probe_ops.contains(&o.ordinal)
-                && let Some(si) = site_of[i]
-            {
-                probe(cap, oracle, programs, o, &scan.sites[si], &waits, &rows)?;
+    let no_waits = Vec::new();
+
+    // ---- 3. oracle matching (comparison only) ----
+    let mut oracle_of: Vec<Option<usize>> = vec![None; ops.len()];
+    if let Some(o) = oracle {
+        let mut q: HashMap<u64, VecDeque<usize>> = HashMap::new();
+        for (i, r) in o.ops.iter().enumerate() {
+            q.entry(r.packet_addr).or_default().push_back(i);
+        }
+        for (i, op) in ops.iter().enumerate() {
+            oracle_of[i] = q.get_mut(&op.packet()).and_then(|v| v.pop_front());
+        }
+        let matched: HashSet<usize> = oracle_of.iter().flatten().copied().collect();
+        rep.oracle_unmatched_ops = (0..o.ops.len()).filter(|i| !matched.contains(i)).count();
+        for (i, op) in o.ops.iter().enumerate() {
+            if op.status == STATUS_EXECUTED && op.flags & 8 != 0 {
+                let _ = i;
+                rep.frames.entry(op.frame).or_default().oracle_ops += 1;
             }
         }
-        return Ok((rep, None));
     }
+
+    // ---- 4. resolve ----
+    let t = Instant::now();
+    let registry = Registry::from_capture(cap);
+    rep.shaders_registered = registry.len();
+    let first_call = ops.first().map_or(0, |o| o.call);
     let mut map = GuestMap::new(cap, first_call)?;
     let _ = psvi_shader::install_walker_fault_handler();
     let mut scratch = WalkScratch::new()?;
-    let mut done = 0usize;
+    let heap = Mutex::new(HeapState::new());
+    let mut dirty = crate::dirty::GpuDirty::default();
+    heap.lock().unwrap().full_refresh = cfg.full_heap_refresh;
+    let rows = HeapRows::default();
     let mut next_cp = 0usize;
-    for &oi in &frame_ops {
-        let op = &oracle.ops[oi];
-        if op.status != STATUS_EXECUTED {
-            rep.ops_skipped_status += 1;
-            continue;
-        }
-        if op.flags & 8 == 0 {
-            rep.ops_without_stages += 1;
-            continue;
-        }
-        let Some(si) = site_of[oi] else {
-            rep.ops_unmatched += 1;
-            continue;
-        };
+    let mut cur_frame: Option<u32> = ops.first().and_then(|o| o.frame);
+    let mut done = 0usize;
+    let mut heap_ns = 0u64;
+    let ex = cfg.examples_per_class;
+    for (i, op) in ops.iter().enumerate() {
         if cfg.max_ops != 0 && done >= cfg.max_ops {
             break;
         }
-        done += 1;
-        let site = &scan.sites[si];
-        if std::env::var_os("PSVI_RESOLVE_DEBUG").is_some() && op.ordinal % 500 == 0 {
-            let i = waits.partition_point(|&(c, _)| c <= site.call);
-            eprintln!("dbg op {} call {} q{} packets_before {} next waits {:?}", op.ordinal, site.call, site.queue, site.packets_before, &waits[i..(i + 3).min(waits.len())]);
+        // Frame boundary: the GPU thread's suspend point ages the heap tables.
+        if op.frame != cur_frame {
+            let steps = op.frame.unwrap_or(0).saturating_sub(cur_frame.unwrap_or(0)).max(1);
+            for _ in 0..steps {
+                heap.lock().unwrap().suspend_point();
+            }
+            cur_frame = op.frame;
         }
-        let want = if cfg.late_memory && site.queue == 0 { late_ordinal(cap, &waits, site.call, site.packets_before + cfg.late_slack) } else { site.call };
+        let frame = op.frame.unwrap_or(0);
+        let orec = oracle_of[i].and_then(|k| oracle.map(|o| &o.ops[k]));
+        let unstable = orec.is_some_and(|r| cfg.unstable.contains(&r.ordinal));
+        let fs_frame = orec.map_or(frame, |r| r.frame);
+        if orec.is_some_and(|r| r.frame != frame) {
+            rep.frame_offset_mismatches += 1;
+        }
+        let oracle_executed = orec.is_some_and(|r| r.status == STATUS_EXECUTED && r.flags & 8 != 0);
+        // Memory as of the op.
+        let site = site_of[i].map(|s| &chain.sites[s]);
+        let want = match site {
+            Some(s) if cfg.late_memory => {
+                let q = if s.queue == 0 { 0 } else { s.queue.saturating_sub(0x20) + 1 };
+                late_ordinal(cap, waits.get(&q).unwrap_or(&no_waits), s.call, s.packets_before + cfg.late_slack)
+            }
+            Some(s) => s.call,
+            None => op.call,
+        };
         if want > map.ordinal() {
-            map.advance(want)?;
+            let pages = map.advance(want)?;
+            heap.lock().unwrap().note_written(&pages);
+            dirty.cpu_wrote_pages(&pages);
         }
-        if cfg.cp_writes {
-            while next_cp < scan.cp_writes.len() && scan.cp_writes[next_cp].before_site <= si {
-                apply_cp(&map, &scan.cp_writes[next_cp].write);
+        if cfg.cp_writes
+            && let Some(si) = site_of[i]
+        {
+            let mut h = heap.lock().unwrap();
+            while next_cp < chain.cp_writes.len() && chain.cp_writes[next_cp].before_site <= si {
+                apply_cp(&map, &mut h, &chain.cp_writes[next_cp].write);
                 next_cp += 1;
             }
         }
+        let fstats = rep.frames.entry(fs_frame).or_default();
+        fstats.scan_ops += 1;
+        let Some(regs) = store.file(op.snapshot) else {
+            fstats.note("no_snapshot", unstable, || format!("op {i}"), ex);
+            continue;
+        };
+        let reader = MapReader(&map);
+        // Op kind; zero-work ops are not resolved (the old renderer returns before the lookup).
+        let kind = match op.op {
+            Op::Dispatch(d) => {
+                let (groups, args) = match d.kind {
+                    DispatchKind::Direct { x, y, z } => ([x, y, z], 0u64),
+                    DispatchKind::Indirect { base, offset } => ([0; 3], base.wrapping_add(u64::from(offset))),
+                    DispatchKind::IndirectAddress { address } => ([0; 3], address),
+                };
+                let mut g = groups;
+                let mut indirect_args = args;
+                if args != 0 {
+                    let mut a = [0u32; 3];
+                    let ok = crate::heap::TableReader::read_dwords(&reader, args, &mut a);
+                    if d.initiator & (1 << 5) != 0 {
+                        g = a; // the command processor reads the args and dispatches directly
+                        indirect_args = 0;
+                    } else if ok && !dirty.overlaps(args, 12) && a.contains(&0) {
+                        g = [0; 3]; // arguments the CPU wrote: zero work
+                        indirect_args = 0;
+                    }
+                }
+                if g.contains(&0) && indirect_args == 0 {
+                    fstats.skipped_zero_work += 1;
+                    if oracle_executed {
+                        fstats.note("skipped_but_oracle_executed", unstable, || format!("op {i} packet {:#x}", op.packet()), ex);
+                    }
+                    continue;
+                }
+                OpKind::Dispatch { initiator: d.initiator, groups: g, indirect_args }
+            }
+            Op::Draw(d) => {
+                let (indirect, offsets) = match d.kind {
+                    DrawKind::Indirect { vertex_offset_reg, instance_offset_reg, .. } => {
+                        indirect_offsets(vertex_offset_reg, instance_offset_reg, None).map_or((false, (0xff, 0xff)), |o| (true, o))
+                    }
+                    DrawKind::IndexIndirect { vertex_offset_reg, instance_offset_reg, index_offset_reg, .. } => {
+                        indirect_offsets(vertex_offset_reg, instance_offset_reg, index_offset_reg).map_or((false, (0xff, 0xff)), |o| (true, o))
+                    }
+                    _ => (false, (0xff, 0xff)),
+                };
+                OpKind::Draw { indirect, offsets }
+            }
+            _ => continue,
+        };
+        heap.lock().unwrap().begin_draw();
+        done += 1;
+        fstats.resolved_ops += 1;
+        let lookup = registry.with(&reader);
+        let stages = match kind {
+            OpKind::Dispatch { .. } => derive::derive_compute(&regs, op.user(&ud, UdStage::Cs), kind, &cfg.host, &lookup).map(|s| vec![s]),
+            OpKind::Draw { .. } => derive::derive_graphics(&regs, op.user(&ud, UdStage::Gs), op.user(&ud, UdStage::Ps), kind, &cfg.host, &lookup, &reader).map(|g| g.stages),
+        };
+        let stages = match stages {
+            Ok(s) => s,
+            Err(e) => {
+                if oracle_executed {
+                    fstats.ops_compared += 1;
+                    fstats.note("derive_failed", unstable, || format!("op {i} packet {:#x}: {e:?}", op.packet()), ex);
+                }
+                continue;
+            }
+        };
+        let keep_job = cfg.timing_frame == Some(frame);
         let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
-        let unstable = cfg.unstable.contains(&op.ordinal);
         let mut op_exact = true;
-        let mut any_stage = false;
-        for (slot_i, slot) in op.slots.iter().enumerate() {
-            if !slot.present() {
-                continue;
-            }
-            any_stage = true;
-            let Some(snap) = oracle.snaps.get(&(op.ordinal, slot_i as u32)) else {
-                rep.stages_no_snapshot += 1;
-                op_exact = false;
-                continue;
-            };
-            let Some(prog) = programs.get(slot.program_key_hash) else {
-                rep.stages_no_program += 1;
-                op_exact = false;
-                continue;
-            };
-            if prog.from_recipe {
-                rep.stages_from_recipe += 1;
-            }
-            // User data from the raw register state vs the oracle's snapshot user data.
-            let regs = regs_for(slot.stage_type, &site.regs);
-            let n = snap.user_data.len().min(regs.len());
-            if regs[..n] != snap.user_data[..n] {
-                rep.user_data_reg_mismatch += 1;
-                if rep.user_data_reg_examples.len() < 4 {
-                    let k = (0..n).find(|&k| regs[k] != snap.user_data[k]).unwrap_or(0);
-                    rep.user_data_reg_examples.push(format!(
-                        "op {} slot {} stage {}: user[{k}] regs {:08x} oracle {:08x}",
-                        op.ordinal, slot_i, slot.stage_type, regs[k], snap.user_data[k]
-                    ));
+        let mut compared = false;
+        if let (Some(r), true) = (orec, oracle_executed) {
+            // Stages the oracle has that we did not derive.
+            for (slot_i, slot) in r.slots.iter().enumerate() {
+                if slot.present() && !stages.iter().any(|s| usize::from(s.slot) == slot_i) {
+                    op_exact = false;
+                    compared = true;
+                    fstats.stages_compared += 1;
+                    fstats.note("stage_missing", unstable, || format!("op {} slot {slot_i} stage {}", r.ordinal, slot.stage_type), ex);
                 }
             }
-            let _ = prog.plan.info()?;
-            let wg = if op.is_dispatch() {
-                if op.opcode == 0x15 {
-                    let mut c = [op.params[0], op.params[1], op.params[2]];
-                    if op.params[3] & (1 << 5) != 0 {
-                        for (k, v) in c.iter_mut().enumerate() {
-                            let size = site.regs.num_thread[k].max(1);
-                            *v = v.div_ceil(size);
+        }
+        for sd in &stages {
+            let key = ProgramKey { stage: sd.stage, user_data_count: sd.user_data.len() as u32, hash: sd.code_hash, static_state: sd.static_state.clone() };
+            let key_hash = key.packed_hash();
+            let oslot = orec.filter(|_| oracle_executed).map(|r| (&r.slots[usize::from(sd.slot)], r.ordinal));
+            let osnap = oslot.and_then(|(_, ord)| oracle.and_then(|o| o.snaps.get(&(ord, u32::from(sd.slot)))));
+            let mut diffs: Vec<Diff> = Vec::new();
+            if let Some((slot, ord)) = oslot {
+                compared = true;
+                fstats.stages_compared += 1;
+                if !slot.present() {
+                    diffs.push(Diff { class: "stage_extra", detail: format!("op {ord} slot {} stage {}", sd.slot, sd.stage) });
+                } else {
+                    if slot.program_key_hash == key_hash {
+                        fstats.keys_exact += 1;
+                    } else {
+                        let theirs = programs.get_key(slot.program_key_hash);
+                        diffs.push(Diff { class: "program_key", detail: key_diff(&key, theirs, slot.code_hash, slot.user_data_count) });
+                    }
+                    if let Some(sn) = osnap {
+                        if sn.user_data == sd.user_data {
+                            fstats.user_data_exact += 1;
+                        } else {
+                            let k = sn.user_data.iter().zip(&sd.user_data).position(|(a, b)| a != b).unwrap_or(sn.user_data.len().min(sd.user_data.len()));
+                            diffs.push(Diff { class: "user_data", detail: format!("len ours {} oracle {}, first diff [{k}]", sd.user_data.len(), sn.user_data.len()) });
                         }
                     }
-                    Some(c)
-                } else {
-                    Some([0, 0, 0])
                 }
-            } else {
-                None
-            };
-            let ind = if op.is_dispatch() && op.opcode == 0x16 && op.indirect_args_addr != u64::MAX { op.indirect_args_addr } else { 0 };
-            let req = StageRequest { user_data: &snap.user_data, shader_base: slot.code_addr, workgroup_counts: wg, indirect_args_address: ind };
-            let push = programs.push_start(slot.module_id);
-            rep.stages_compared += 1;
-            // Pass 1 without heap kinds; if the stage acquired an image heap, the oracle's images
-            // past our own become the kinds (see heap.rs) and the stage is walked again.
-            let hs0 = ImageHeap::new(&[]);
-            let r0 = resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, Some(&hs0), Some(&rows), &req, None);
-            let heap = !hs0.requests.lock().unwrap().is_empty();
-            let mut kinds: Vec<Descriptor> = Vec::new();
-            let result = match r0 {
-                Ok(r) if heap => {
-                    let m0 = crate::oracle::Core::decode(&r.core).map_or(0, |c| c.images.len());
-                    kinds = crate::oracle::Core::decode(&snap.core)
-                        .map(|c| {
-                            c.images
-                                .iter()
-                                .skip(m0)
-                                .map(|w| {
-                                    let mut dw = [0u32; 8];
-                                    dw.copy_from_slice(&w[1..9]);
-                                    Descriptor { dwords: dw, dword_count: w[0] }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let hs = ImageHeap::new(&kinds);
-                    resolve_stage(&mut scratch, &prog.plan, &prog.key, push, &map, Some(&hs), Some(&rows), &req, None)
-                }
-                other => other,
-            };
-            let diffs: Vec<Diff> = match result {
-                Ok(r) => compare(&r, snap, slot.module_id),
-                Err(e) => {
-                    rep.stages_walk_failed += 1;
-                    vec![Diff { class: "walk_failed", detail: e.to_string() }]
-                }
-            };
-            if heap {
-                rep.stages_heap += 1;
             }
-            if diffs.is_empty() {
-                rep.stages_exact += 1;
-                if heap {
-                    rep.stages_heap_exact += 1;
+            // Program lookup by our key.
+            let Some(prog) = programs.get(key_hash) else {
+                if oslot.is_some_and(|(s, _)| s.present()) {
+                    diffs.push(Diff { class: "no_program", detail: format!("stage {} code {:016x} key {key_hash:016x}", sd.stage, sd.code_hash) });
                 }
-            } else {
-                op_exact = false;
-                let mut seen = HashSet::new();
-                for df in diffs {
-                    if !seen.insert(df.class) {
-                        continue;
-                    }
-                    let e = rep.classes.entry(df.class).or_default();
-                    e.0 += 1;
-                    if unstable {
-                        e.1 += 1;
-                    }
-                    if e.2.len() < cfg.examples_per_class {
-                        e.2.push(format!(
-                            "op {} q{} opc {:#x} slot {} (stage {} key {:#x} call {} lo {}): {}",
-                            op.ordinal, op.queue, op.opcode, slot_i, slot.stage_type, slot.program_key_hash, map.ordinal(), site.call, df.detail
-                        ));
+                finish_stage(fstats, &diffs, unstable, false, ex, orec.map_or(0, |r| r.ordinal), sd);
+                op_exact &= diffs.is_empty() || oslot.is_none();
+                continue;
+            };
+            let req = StageRequest { user_data: &sd.user_data, shader_base: sd.code_addr, workgroup_counts: sd.workgroup_counts, indirect_args_address: sd.indirect_args };
+            let hw = HeapWalk::new(&heap, &reader);
+            let th = Instant::now();
+            let result = resolve_stage(&mut scratch, &prog.plan, &prog.key, None, Some(&reader), 0, Some(&hw), Some(&rows), &req, None);
+            let acquired = hw.acquired.load(std::sync::atomic::Ordering::Relaxed) > 0;
+            if acquired {
+                heap_ns += th.elapsed().as_nanos() as u64;
+            }
+            let answers = hw.answers();
+            if let Ok(r) = &result {
+                for br in &r.buffer_ranges {
+                    if (br.access.written || br.access.atomic) && br.address != 0 && br.bytes <= 1 << 32 {
+                        dirty.add(br.address, br.bytes);
                     }
                 }
             }
-            rep.jobs.push(Job {
-                op: op.ordinal,
-                plan: prog.plan.clone(),
-                user_data: snap.user_data.clone(),
-                shader_base: slot.code_addr,
-                workgroup_counts: wg,
-                indirect_args_address: ind,
-                kinds,
-                heap,
-            });
+            if let Some((slot, _)) = oslot.filter(|(s, _)| s.present()) {
+                match &result {
+                    Ok(r) => {
+                        let mut r = r.clone();
+                        r.module_id = programs.module_for(key_hash, sd.stage, sd.push_window, &r.specialization);
+                        if let Some(sn) = osnap {
+                            for d in compare(&r, sn, slot.module_id) {
+                                diffs.push(d);
+                            }
+                        } else {
+                            diffs.push(Diff { class: "no_oracle_snapshot", detail: String::new() });
+                        }
+                    }
+                    Err(e) => diffs.push(Diff { class: "walk_failed", detail: e.to_string() }),
+                }
+            }
+            if keep_job {
+                rep.jobs.push(Job {
+                    op: i,
+                    plan: prog.plan.clone(),
+                    user_data: sd.user_data.clone(),
+                    shader_base: sd.code_addr,
+                    workgroup_counts: sd.workgroup_counts,
+                    indirect_args_address: sd.indirect_args,
+                    heap: answers,
+                });
+            }
+            if oslot.is_some() {
+                finish_stage(fstats, &diffs, unstable, acquired, ex, orec.map_or(0, |r| r.ordinal), sd);
+                op_exact &= diffs.is_empty();
+            }
         }
         drop(g);
-        if any_stage {
-            rep.ops_compared += 1;
+        if compared {
+            fstats.ops_compared += 1;
             if op_exact {
-                rep.ops_exact += 1;
+                fstats.ops_exact += 1;
             }
         }
+        if keep_job {
+            rep.timing_ops += 1;
+        }
     }
-    rep.parity_time = started.elapsed();
+    rep.resolve_time = t.elapsed();
+    rep.heap_time = Duration::from_nanos(heap_ns);
+    rep.heap = heap.lock().unwrap().counters;
     rep.map_populated_bytes = map.populated_bytes();
-    let census = cfg.census.then(|| CensusInput { first_call, last_call, ..Default::default() });
-    // Timing and census need the map: run them here while it lives.
-    let mut census_out = None;
-    if let Some(mut ci) = census {
-        // Chain reads of the frame's calls.
-        let sc = chain::scan(cap, last_call + 1, Some(first_call..last_call + 1)).map_err(|e| Error::Capture(e.to_string()))?;
-        ci.chain_pages = sc.read_pages;
-        map.invalidate_all();
-        {
-            let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
-            let mut s = WalkScratch::new()?;
-            for j in &rep.jobs {
-                let _ = walk_job(&mut s, j, &map, &rows);
-            }
-            drop(g);
+    if !cfg.timing_threads.is_empty() && !rep.jobs.is_empty() {
+        timing(&rep.jobs, rep.timing_ops, &map, &rows, cfg)?;
+    }
+    Ok(rep)
+}
+
+fn finish_stage(fs: &mut FrameStats, diffs: &[Diff], unstable: bool, heap: bool, ex: usize, ord: u64, sd: &StageDesc) {
+    if heap {
+        fs.heap_stages += 1;
+    }
+    if diffs.is_empty() {
+        fs.stages_exact += 1;
+        if heap {
+            fs.heap_exact += 1;
         }
-        ci.walk_pages = map.populated_pages().into_iter().collect();
-        census_out = Some(ci);
+        return;
     }
-    if !cfg.timing_threads.is_empty() {
-        timing(&rep.jobs, &map, &rows, cfg)?;
+    let mut seen = HashSet::new();
+    for d in diffs {
+        if seen.insert(d.class) {
+            fs.note(d.class, unstable, || format!("op {ord} slot {} stage {} code {:016x}: {}", sd.slot, sd.stage, sd.code_hash, d.detail), ex);
+        }
     }
-    Ok((rep, census_out))
 }
 
-/// Census input gathered by [`run_frame`].
-#[derive(Debug, Default)]
-pub struct CensusInput {
-    pub first_call: u32,
-    pub last_call: u32,
-    pub chain_pages: BTreeSet<u64>,
-    pub walk_pages: BTreeSet<u64>,
+fn key_diff(ours: &ProgramKey, theirs: Option<&ProgramKey>, code_hash: u64, udc: u32) -> String {
+    let Some(t) = theirs else {
+        return format!("oracle key unknown to store/recipes (code ours {:016x} oracle {code_hash:016x}, udc ours {} oracle {udc})", ours.hash, ours.user_data_count);
+    };
+    if t.stage != ours.stage || t.hash != ours.hash || t.user_data_count != ours.user_data_count {
+        return format!("stage {}/{} code {:016x}/{:016x} udc {}/{}", ours.stage, t.stage, ours.hash, t.hash, ours.user_data_count, t.user_data_count);
+    }
+    let n = ours.static_state.len().max(t.static_state.len());
+    let words: Vec<String> = (0..n)
+        .filter(|&k| ours.static_state.get(k) != t.static_state.get(k))
+        .take(6)
+        .map(|k| format!("[{k}] {:x?}/{:x?}", ours.static_state.get(k), t.static_state.get(k)))
+        .collect();
+    format!("static (ours/oracle, len {}/{}): {}", ours.static_state.len(), t.static_state.len(), words.join(" "))
 }
 
-fn walk_job(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRows) -> bool {
-    walk_job_mode(s, j, map, rows, false)
+/// Replays recorded image-heap answers in order (timing without the table work).
+struct RecordedHeap<'a> {
+    answers: &'a [HeapAnswer],
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl psvi_shader::ImageHeapSource for RecordedHeap<'_> {
+    fn acquire(&self, _request: &psvi_shader::ImageHeapRequest) -> Option<psvi_shader::ImageHeapView<'_>> {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (n, k) = self.answers.get(i)?;
+        Some(psvi_shader::ImageHeapView { slots: crate::heap::FAKE_SLOTS, slot_count: *n, kinds: k })
+    }
 }
 
 /// `direct`: memory is resident and unguarded: table reads dereference guest addresses directly.
-fn walk_job_mode(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRows, direct: bool) -> bool {
+fn walk_job(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRows, direct: bool) -> bool {
     let reader = MapReader(map);
-    let hs = ImageHeap::new(&j.kinds);
-    let input = WalkInput {
+    let hs = RecordedHeap { answers: &j.heap, next: Default::default() };
+    let input = psvi_shader::WalkInput {
         flags: if direct { psvi_shader::WALK_DIRECT_TABLE_READS } else { 0 },
         user_data: &j.user_data,
         shader_base: j.shader_base,
@@ -404,167 +676,79 @@ fn walk_job_mode(s: &mut WalkScratch, j: &Job, map: &GuestMap<'_>, rows: &HeapRo
     s.walk(&j.plan, &input).is_ok()
 }
 
-/// Per-class timing summary.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ClassTime {
-    pub walks: u64,
-    pub ns: u64,
-}
-
-fn timing(jobs: &[Job], map: &GuestMap<'_>, rows: &HeapRows, cfg: &RunConfig) -> Result<()> {
-    let ops: HashSet<u64> = jobs.iter().map(|j| j.op).collect();
+fn timing(jobs: &[Job], ops: usize, map: &GuestMap<'_>, rows: &HeapRows, cfg: &RunConfig) -> Result<()> {
     let g = WalkerGuard::install(map.guard_counts(), Box::new(|a| map.guard_load(a)))?;
-    // Warm pass: populates every page the walks read (page-in cost separated out).
     let warm = Instant::now();
     let mut s = WalkScratch::new()?;
     for j in jobs {
-        walk_job(&mut s, j, map, rows);
+        walk_job(&mut s, j, map, rows, false);
     }
     let warm = warm.elapsed();
-    println!("TIMING ({} stage walks over {} ops; memory resident after a warm pass of {:.1} ms)", jobs.len(), ops.len(), warm.as_secs_f64() * 1e3);
-    let mut g = Some(g);
-    for direct in [false, true] {
-        if direct {
-            // Every page the walks read is populated now: drop the guard, read tables directly.
-            drop(g.take());
-            println!("  -- resident, unguarded, direct table reads --");
-        } else {
-            println!("  -- through the walker guard and the read callback --");
-        }
-        // Single thread, per-walk timing by class.
-        let mut best: Vec<u64> = vec![u64::MAX; jobs.len()];
-        let mut fails = 0;
-        for _ in 0..cfg.timing_repeats.max(1) {
-            for (k, j) in jobs.iter().enumerate() {
-                let t = Instant::now();
-                if !walk_job_mode(&mut s, j, map, rows, direct) {
-                    fails += 1;
-                }
-                best[k] = best[k].min(t.elapsed().as_nanos() as u64);
-            }
-        }
-        let mut cls = [ClassTime::default(); 2];
+    println!("TIMING ({} stage walks over {ops} ops; memory resident after a warm pass of {:.1} ms)", jobs.len(), warm.as_secs_f64() * 1e3);
+    drop(g);
+    println!("  -- resident, unguarded, direct table reads; image-heap answers replayed (mirror steady state) --");
+    let reps = cfg.timing_repeats.max(1);
+    let mut best: Vec<u64> = vec![u64::MAX; jobs.len()];
+    let mut fails = 0;
+    for _ in 0..reps {
         for (k, j) in jobs.iter().enumerate() {
-            let c = &mut cls[usize::from(j.heap)];
-            c.walks += 1;
-            c.ns += best[k];
-        }
-        let total_ns: u64 = cls.iter().map(|c| c.ns).sum();
-        println!(
-            "  1 thread (best of {}): {:.2} us/op, {:.2} us/stage walk; failed walks {}",
-            cfg.timing_repeats.max(1),
-            total_ns as f64 / 1e3 / ops.len() as f64,
-            total_ns as f64 / 1e3 / jobs.len() as f64,
-            fails / cfg.timing_repeats.max(1)
-        );
-        for (i, name) in ["non-heap", "heap"].iter().enumerate() {
-            let c = cls[i];
-            if c.walks > 0 {
-                println!(
-                    "    {name:>8}: {:>6} walks, {:>7.2} us/walk, {:>5.1}% of walks, {:>5.1}% of walk time",
-                    c.walks,
-                    c.ns as f64 / 1e3 / c.walks as f64,
-                    100.0 * c.walks as f64 / jobs.len() as f64,
-                    100.0 * c.ns as f64 / total_ns.max(1) as f64
-                );
+            let t = Instant::now();
+            if !walk_job(&mut s, j, map, rows, true) {
+                fails += 1;
             }
+            best[k] = best[k].min(t.elapsed().as_nanos() as u64);
         }
-        let mut sorted = best.clone();
-        sorted.sort_unstable();
-        let pct = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p) as usize] as f64 / 1e3;
-        println!("    per-walk us: p50 {:.2} p90 {:.2} p99 {:.2} max {:.2}", pct(0.5), pct(0.9), pct(0.99), pct(1.0));
-        // Single-thread wall over the frame, then N threads over the same frame.
-        for &n in &cfg.timing_threads {
-            let mut best_wall = Duration::MAX;
-            for _ in 0..cfg.timing_repeats.max(1) {
-                let t = Instant::now();
-                std::thread::scope(|sc| {
-                    for w in 0..n {
-                        sc.spawn(move || {
-                            let mut s = WalkScratch::new().expect("scratch");
-                            for j in jobs.iter().skip(w).step_by(n) {
-                                walk_job_mode(&mut s, j, map, rows, direct);
-                            }
-                        });
-                    }
-                });
-                best_wall = best_wall.min(t.elapsed());
-            }
+    }
+    let mut cls = [(0u64, 0u64); 2];
+    for (k, j) in jobs.iter().enumerate() {
+        let c = &mut cls[usize::from(!j.heap.is_empty())];
+        c.0 += 1;
+        c.1 += best[k];
+    }
+    let total: u64 = cls.iter().map(|c| c.1).sum();
+    println!(
+        "  1 thread (best of {reps}): {:.2} us/op, {:.2} us/stage walk; failed walks {}",
+        total as f64 / 1e3 / ops.max(1) as f64,
+        total as f64 / 1e3 / jobs.len() as f64,
+        fails / reps
+    );
+    for (i, name) in ["non-heap", "heap"].iter().enumerate() {
+        let (n, ns) = cls[i];
+        if n > 0 {
             println!(
-                "  {n} thread(s): frame wall {:.2} ms -> {:.2} us/op effective ({:.2} us/op per thread)",
-                best_wall.as_secs_f64() * 1e3,
-                best_wall.as_secs_f64() * 1e6 / ops.len() as f64,
-                best_wall.as_secs_f64() * 1e6 * n as f64 / ops.len() as f64
+                "    {name:>8}: {n:>6} walks, {:>7.2} us/walk, {:>5.1}% of walks, {:>5.1}% of walk time",
+                ns as f64 / 1e3 / n as f64,
+                100.0 * n as f64 / jobs.len() as f64,
+                100.0 * ns as f64 / total.max(1) as f64
             );
         }
     }
-    drop(g);
-    Ok(())
-}
-
-fn probe(
-    cap: &Capture,
-    oracle: &Oracle,
-    programs: &Programs,
-    op: &crate::oracle::OpRecord,
-    site: &chain::OpSite,
-    waits: &[(u32, u64)],
-    rows: &HeapRows,
-) -> Result<()> {
-    let mut m = GuestMap::new(cap, site.call)?;
-    let mut s = WalkScratch::new()?;
-    let mut line = String::new();
-    let mut ords: Vec<u32> = vec![site.call];
-    ords.extend(waits.iter().filter(|w| w.0 > site.call).map(|w| w.0));
-    ords.push(cap.num_calls() - 1);
-    let mut last: Option<bool> = None;
-    for &o in &ords {
-        if o > m.ordinal() {
-            m.advance(o)?;
-        }
-        let g = WalkerGuard::install(m.guard_counts(), Box::new(|a| m.guard_load(a)))?;
-        let mut all = true;
-        for (slot_i, slot) in op.slots.iter().enumerate() {
-            if !slot.present() {
-                continue;
-            }
-            let (Some(snap), Some(prog)) = (oracle.snaps.get(&(op.ordinal, slot_i as u32)), programs.get(slot.program_key_hash)) else { continue };
-            let req = StageRequest { user_data: &snap.user_data, shader_base: slot.code_addr, workgroup_counts: None, indirect_args_address: 0 };
-            let wg = if op.is_dispatch() { Some([op.params[0], op.params[1], op.params[2]]) } else { None };
-            let req = StageRequest { workgroup_counts: wg, ..req };
-            let hs = ImageHeap::new(&[]);
-            let ok = resolve_stage(&mut s, &prog.plan, &prog.key, programs.push_start(slot.module_id), &m, Some(&hs), Some(rows), &req, None)
-                .map(|r| r.core == snap.core)
-                .unwrap_or(false);
-            all &= ok;
-        }
-        drop(g);
-        if last != Some(all) {
-            let n = waits.iter().find(|w| w.0 == o).map_or(0, |w| w.1);
-            line.push_str(&format!(" [{o} N={n}: {}]", if all { "MATCH" } else { "differ" }));
-            last = Some(all);
-        }
-    }
-    eprintln!("probe op {} call {} k {}:{line}", op.ordinal, site.call, site.packets_before);
-    Ok(())
-}
-
-fn apply_cp(map: &GuestMap<'_>, w: &chain::CpWrite) {
-    match w {
-        chain::CpWrite::Data { address, bytes } => {
-            map.write(*address, bytes);
-        }
-        chain::CpWrite::Fill { dst, value, bytes } => {
-            let b: Vec<u8> = (0..*bytes as usize).map(|i| value.to_le_bytes()[i % 4]).collect();
-            map.write(*dst, &b);
-        }
-        chain::CpWrite::Copy { dst, src, bytes } => {
-            if *bytes <= 64 << 20 {
-                let mut b = vec![0u8; *bytes as usize];
-                if map.read(*src, &mut b) {
-                    map.write(*dst, &b);
+    let mut sorted = best.clone();
+    sorted.sort_unstable();
+    let pct = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p) as usize] as f64 / 1e3;
+    println!("    per-walk us: p50 {:.2} p90 {:.2} p99 {:.2} max {:.2}", pct(0.5), pct(0.9), pct(0.99), pct(1.0));
+    for &n in &cfg.timing_threads {
+        let mut best_wall = Duration::MAX;
+        for _ in 0..reps {
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for w in 0..n {
+                    sc.spawn(move || {
+                        let mut s = WalkScratch::new().expect("scratch");
+                        for j in jobs.iter().skip(w).step_by(n) {
+                            walk_job(&mut s, j, map, rows, true);
+                        }
+                    });
                 }
-            }
+            });
+            best_wall = best_wall.min(t.elapsed());
         }
+        println!(
+            "  {n} thread(s): frame wall {:.2} ms -> {:.2} us/op effective ({:.2} us/op per thread)",
+            best_wall.as_secs_f64() * 1e3,
+            best_wall.as_secs_f64() * 1e6 / ops.max(1) as f64,
+            best_wall.as_secs_f64() * 1e6 * n as f64 / ops.max(1) as f64
+        );
     }
+    Ok(())
 }

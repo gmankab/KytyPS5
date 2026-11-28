@@ -372,7 +372,7 @@ impl<'c> GuestMap<'c> {
 
     /// Moves to call ordinal `to` (>= current): every populated page a memory record in
     /// (current, to] wrote, and its physical aliases, is refilled lazily. Returns the distinct
-    /// guest pages those records wrote (without aliases), sorted.
+    /// guest pages those records wrote and their physical aliases, sorted.
     pub fn advance(&mut self, to: u32) -> Result<Vec<u64>> {
         if to < self.ordinal {
             return Err(Error::Backwards { from: self.ordinal, to });
@@ -412,14 +412,20 @@ impl<'c> GuestMap<'c> {
                 overlay.remove(p);
             }
         }
+        let mut all = written.clone();
         for &p in &written {
             self.aliases.of(cap, p, &mut al);
             for &a in &al {
                 self.invalidate_page(a);
+                if a != p {
+                    all.push(a);
+                }
             }
         }
+        all.sort_unstable();
+        all.dedup();
         self.ordinal = to;
-        Ok(written)
+        Ok(all)
     }
 
     /// Marks every page unpopulated and releases its memory (for a fresh read census).

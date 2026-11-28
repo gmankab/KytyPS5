@@ -1,0 +1,907 @@
+//! Stage derivation: from one draw/dispatch's register files and user data to the stages the old
+//! renderer runs, each with its code address, code hash, user data (with the per-stage register
+//! mapping), the program key's static state and the walk inputs.
+//!
+//! This re-implements, in Rust, what KytyPS5 does before the program lookup:
+//! `graphics/shader/shader.cpp` (`PrepareProgram` for VS/mesh, PS and CS, `GetShaderParams`,
+//! `ShaderGetStaticInputInfoPS/CS`, `ShaderGetStaticVertexInputInfo`, `BuildStageStaticKey`),
+//! `PipelineCache::PrepareGraphicsStages` (pixel activity, export mappings, parameter mode, blend
+//! sources, clip space, mesh indirect records), `PipelineCache::GetProgramImpl` (user-data base,
+//! wave size) and `RenderExecutor::DispatchDirect/Indirect` (thread dimensions, workgroup counts).
+//! Why Rust and not a C-interface function: `shader.cpp` is stamped and entangled with the
+//! renderer (HW::Context, renderContext, kernel memory), and the graphics part lives in
+//! `pipelineCache.cpp` (Vulkan device properties, texture formats); none of it can be linked into
+//! the translator library without changing stamped files. The derivation is checked per op
+//! against the program-key hash the oracle recorded (`key_exact` in the reports).
+
+use crate::regs::RegFile;
+use psvi_desc::target::ColorTarget;
+
+/// KytyPS5 `ShaderType`.
+pub mod stage {
+    pub const VERTEX: u32 = 1;
+    pub const PIXEL: u32 = 2;
+    pub const COMPUTE: u32 = 3;
+    pub const MESH: u32 = 4;
+}
+
+/// KytyPS5 `ShaderBinaryType` (shader registration).
+pub mod binary {
+    pub const CS: u32 = 0;
+    pub const PS: u32 = 1;
+    pub const GS: u32 = 2;
+    pub const GS_FRONT: u32 = 4;
+}
+
+/// Register offsets (PM4 numbering inside each file).
+pub mod reg {
+    // SH
+    pub const PGM_LO_PS: u32 = 0x08;
+    pub const RSRC1_PS: u32 = 0x0A;
+    pub const RSRC2_PS: u32 = 0x0B;
+    pub const USER_DATA_ADDR_LO_GS: u32 = 0x82;
+    pub const PGM_LO_GS: u32 = 0x88;
+    pub const RSRC1_GS: u32 = 0x8A;
+    pub const RSRC2_GS: u32 = 0x8B;
+    pub const PGM_LO_ES: u32 = 0xC8;
+    pub const COMPUTE_NUM_THREAD_X: u32 = 0x207;
+    pub const COMPUTE_PGM_LO: u32 = 0x20C;
+    pub const COMPUTE_PGM_RSRC1: u32 = 0x212;
+    pub const COMPUTE_PGM_RSRC2: u32 = 0x213;
+    // Context
+    pub const CB_TARGET_MASK: u32 = 0x8E;
+    pub const CB_SHADER_MASK: u32 = 0x8F;
+    pub const PA_CL_VPORT_XSCALE: u32 = 0x10F;
+    pub const SPI_PS_INPUT_CNTL_0: u32 = 0x191;
+    pub const SPI_PS_INPUT_ENA: u32 = 0x1B3;
+    pub const SPI_PS_INPUT_ADDR: u32 = 0x1B4;
+    pub const SPI_PS_IN_CONTROL: u32 = 0x1B6;
+    pub const SPI_BARYC_CNTL: u32 = 0x1B8;
+    pub const SPI_SHADER_COL_FORMAT: u32 = 0x1C5;
+    pub const CB_BLEND0_CONTROL: u32 = 0x1E0;
+    pub const GE_MAX_OUTPUT_PER_SUBGROUP: u32 = 0x1FF;
+    pub const DB_SHADER_CONTROL: u32 = 0x203;
+    pub const PA_CL_CLIP_CNTL: u32 = 0x204;
+    pub const PA_SU_SC_MODE_CNTL: u32 = 0x205;
+    pub const PA_CL_VS_OUT_CNTL: u32 = 0x207;
+    pub const VGT_GS_OUT_PRIM_TYPE: u32 = 0x29B;
+    pub const VGT_PRIMITIVEID_EN: u32 = 0x2A1;
+    pub const VGT_DRAW_PAYLOAD_CNTL: u32 = 0x2A6;
+    pub const VGT_GS_MAX_VERT_OUT: u32 = 0x2CE;
+    pub const GE_NGG_SUBGRP_CNTL: u32 = 0x2D3;
+    pub const VGT_SHADER_STAGES_EN: u32 = 0x2D5;
+    pub const DB_ALPHA_TO_MASK: u32 = 0x2DC;
+    // User config
+    pub const VGT_PRIMITIVE_TYPE: u32 = 0x242;
+    pub const GE_CNTL: u32 = 0x25B;
+}
+
+/// Primitive types (Prospero::PrimitiveType).
+mod prim {
+    pub const POINT_LIST: u32 = 1;
+    pub const LINE_LIST: u32 = 2;
+    pub const TRI_LIST: u32 = 4;
+    pub const TRI_FAN: u32 = 5;
+    pub const TRI_STRIP: u32 = 6;
+    pub const RECT_LIST: u32 = 7;
+    pub const PATCH: u32 = 9;
+    pub const RECT_LIST_LEGACY: u32 = 17;
+}
+
+/// What the old renderer knows about the host device (constant per run). Defaults: the values
+/// the oracle's run used (RADV on the RX 7800 XT: subgroup 64, 16384 viewport dimensions, AMD,
+/// so indirect mesh records go through the GPU parameter block).
+#[derive(Clone, Copy, Debug)]
+pub struct HostConfig {
+    pub compute_subgroup_size: u32,
+    pub graphics_subgroup_size: u32,
+    pub max_compute_shared_memory: u32,
+    pub max_viewport_dimensions: [u32; 2],
+    /// Task shaders usable (non-AMD vendors).
+    pub task_shader_usable: bool,
+    /// KYTY_MESH_INDIRECT_GPU (on unless 0).
+    pub mesh_indirect_gpu: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            compute_subgroup_size: 64,
+            graphics_subgroup_size: 64,
+            max_compute_shared_memory: 65536,
+            max_viewport_dimensions: [16384, 16384],
+            task_shader_usable: false,
+            mesh_indirect_gpu: true,
+        }
+    }
+}
+
+/// A registered shader binary (`ShaderMappedData`, from the guest's shader registration).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderMapping {
+    pub address: u64,
+    pub binary_type: u32,
+    /// Guest pointer to the `ShaderUserData` header (0 = none).
+    pub user_data: u64,
+    pub input_semantics: u64,
+    pub num_input_semantics: u32,
+    pub code_size_bytes: u32,
+    pub scratch_size_dwords: u32,
+}
+
+/// Guest memory for the derivation (shader code, headers, vertex tables).
+pub trait GuestBytes {
+    fn read(&self, address: u64, out: &mut [u8]) -> bool;
+}
+
+/// Shader registrations and the code hashes computed from guest memory (once per shader).
+pub trait ShaderLookup {
+    fn mapping(&self, address: u64) -> Option<ShaderMapping>;
+    /// XXH3 of the code the hash covers (`ShaderCodeHash`), `None` when unreadable.
+    fn code_hash(&self, address: u64) -> Option<u64>;
+}
+
+/// `ShaderProgramSize`: code + literal buffer as sized by the 0x30-byte footer, else `size`.
+pub fn program_size(binary_tail: &[u8; 0x30], size: u32) -> u32 {
+    if size < 0x30 {
+        return size;
+    }
+    let w = |i: usize| u32::from_le_bytes(binary_tail[i * 4..i * 4 + 4].try_into().unwrap());
+    let end = (u64::from(w(5)) + 15) / 16 * 16 + u64::from(w(6));
+    if &binary_tail[..8] != b"barefoot" || w(4) != 1 || w(5) == 0 || end % 4 != 0 || end > u64::from(size - 0x30) {
+        return size;
+    }
+    end as u32
+}
+
+/// The code hash of a registered shader, read from guest memory.
+pub fn compute_code_hash(m: &ShaderMapping, mem: &dyn GuestBytes) -> Option<u64> {
+    let size = m.code_size_bytes;
+    if size == 0 || size % 4 != 0 || size > 64 << 20 {
+        return None;
+    }
+    let mut tail = [0u8; 0x30];
+    let n = if size >= 0x30 {
+        if !mem.read(m.address + u64::from(size) - 0x30, &mut tail) {
+            return None;
+        }
+        program_size(&tail, size)
+    } else {
+        size
+    };
+    let mut code = vec![0u8; n as usize];
+    if !mem.read(m.address, &mut code) {
+        return None;
+    }
+    Some(xxhash_rust::xxh3::xxh3_64(&code))
+}
+
+/// Why a stage could not be derived (the old renderer would fail or skip it too, or we lack data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeriveError {
+    NoShaderMapping(u64),
+    UnreadableCode(u64),
+    Unsupported(&'static str),
+}
+
+/// The op kind as the derivation needs it.
+#[derive(Clone, Copy, Debug)]
+pub enum OpKind {
+    /// `indirect`: the draw's records are read by the GPU path (indirect draw packets whose
+    /// offsets the vertex prolog can patch); `offsets` = (vertex, instance) GS user-data slots.
+    Draw { indirect: bool, offsets: (u8, u8) },
+    /// `initiator` = DISPATCH_INITIATOR; `groups` = direct group counts or, for an indirect
+    /// dispatch the command processor resolves on the CPU (thread dimensions), the counts read
+    /// from memory; `indirect_args` = args address for a GPU-indirect dispatch (0 otherwise).
+    Dispatch { initiator: u32, groups: [u32; 3], indirect_args: u64 },
+}
+
+/// One stage ready for the program lookup and the walk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageDesc {
+    /// Oracle slot numbering: 0 VS/mesh/CS, 3 PS.
+    pub slot: u8,
+    pub stage: u32,
+    pub code_addr: u64,
+    /// GS back half of a split NGG program.
+    pub back_addr: u64,
+    pub code_hash: u64,
+    /// The walk's user data (`ShaderParams::user_data[..user_data_count]`).
+    pub user_data: Vec<u32>,
+    pub static_state: Vec<u32>,
+    pub wave_size: u32,
+    pub workgroup_counts: Option<[u32; 3]>,
+    pub indirect_args: u64,
+    /// Vertex fetch resources (V#s after attribute patching) of a vertex stage.
+    pub vertex_resources: Vec<[u32; 4]>,
+    /// The push-data window the stage's module is selected with (`PushData::Window` before the
+    /// stage takes its part: graphics `GraphicsWindow(mesh, object id, clip planes)`, compute
+    /// the whole block).
+    pub push_window: (u32, u32),
+}
+
+/// `PushData::GraphicsWindow`.
+pub fn graphics_window(mesh: bool, object_id: bool, user_clip_planes: u32) -> (u32, u32) {
+    let mut w = (if mesh { 5 } else { 0 }, if object_id { 31 } else { 32 });
+    if user_clip_planes != 0 {
+        w.0 = 5 + 4 * (32 - user_clip_planes.leading_zeros());
+    }
+    w
+}
+
+fn pgm(f: &RegFile, lo: u32) -> u64 {
+    (u64::from(f.sh(lo)) << 8) | (u64::from(f.sh(lo + 1) & 0xff) << 40)
+}
+
+fn flush_f16(float_mode: u32) -> u32 {
+    u32::from(float_mode & 0x40 == 0)
+}
+
+/// `ShaderPixelExportTarget`.
+pub fn export_target(shader_mask: u32, mut export_index: u32) -> u32 {
+    for target in 0..8u32 {
+        if (shader_mask >> (target * 4)) & 0xf == 0 {
+            continue;
+        }
+        if export_index == 0 {
+            return target;
+        }
+        export_index -= 1;
+    }
+    u32::MAX
+}
+
+fn mask_slot(mask: u32, slot: u32) -> u32 {
+    if slot >= 8 { 0 } else { (mask >> (slot * 4)) & 0xf }
+}
+
+/// Derives a dispatch's compute stage.
+pub fn derive_compute(f: &RegFile, user_data: &[u32], kind: OpKind, host: &HostConfig, shaders: &dyn ShaderLookup) -> Result<StageDesc, DeriveError> {
+    let OpKind::Dispatch { initiator, groups, indirect_args } = kind else {
+        return Err(DeriveError::Unsupported("not a dispatch"));
+    };
+    let addr = pgm(f, reg::COMPUTE_PGM_LO);
+    let map = shaders.mapping(addr).ok_or(DeriveError::NoShaderMapping(addr))?;
+    let hash = shaders.code_hash(addr).ok_or(DeriveError::UnreadableCode(addr))?;
+    let rsrc1 = f.sh(reg::COMPUTE_PGM_RSRC1);
+    let rsrc2 = f.sh(reg::COMPUTE_PGM_RSRC2);
+    let user_sgpr = (rsrc2 >> 1) & 0x1f;
+    let float_mode = (rsrc1 >> 12) & 0xff;
+    let wave = if (initiator >> 15) & 1 != 0 { 32 } else { 64 };
+    let threads = [f.sh(reg::COMPUTE_NUM_THREAD_X), f.sh(reg::COMPUTE_NUM_THREAD_X + 1), f.sh(reg::COMPUTE_NUM_THREAD_X + 2)];
+    let tgid = [(rsrc2 >> 7) & 1, (rsrc2 >> 8) & 1, (rsrc2 >> 9) & 1];
+    let tg_size_en = (rsrc2 >> 10) & 1;
+    let tidig = (rsrc2 >> 11) & 3;
+    let lds_dwords = ((rsrc2 >> 15) & 0x1ff) * 128;
+    let gpu_indirect = indirect_args != 0;
+    let dims = !gpu_indirect && initiator & (1 << 5) != 0;
+    let mut counts = if gpu_indirect { [0; 3] } else { groups };
+    if dims {
+        for a in 0..3 {
+            let size = threads[a].max(1);
+            counts[a] = counts[a] / size + u32::from(counts[a] % size != 0);
+        }
+    }
+    let lds_storage = lds_dwords * 4 > host.max_compute_shared_memory;
+    let mut key = vec![user_sgpr, wave | (float_mode << 8), host.compute_subgroup_size, tidig + 1, lds_dwords, map.scratch_size_dwords, u32::from(dims)];
+    for a in 0..3 {
+        key.push(threads[a]);
+        key.push(tgid[a]);
+    }
+    key.push(tg_size_en);
+    key.push(u32::from(lds_storage));
+    let n = (user_sgpr as usize).min(user_data.len());
+    Ok(StageDesc {
+        slot: 0,
+        stage: stage::COMPUTE,
+        code_addr: addr,
+        back_addr: 0,
+        code_hash: hash,
+        user_data: user_data[..n].to_vec(),
+        static_state: key,
+        wave_size: wave,
+        workgroup_counts: Some(counts),
+        indirect_args,
+        vertex_resources: Vec::new(),
+        push_window: (0, 32),
+    })
+}
+
+/// Mesh input-primitive helpers (`ShaderMeshInputInfo`).
+fn prim_size(p: u32) -> u32 {
+    match p {
+        prim::POINT_LIST => 1,
+        prim::LINE_LIST => 2,
+        _ => 3,
+    }
+}
+fn prim_step(p: u32) -> u32 {
+    match p {
+        prim::TRI_FAN | prim::TRI_STRIP => 1,
+        _ => prim_size(p),
+    }
+}
+fn prim_count(p: u32, vertices: u32) -> u32 {
+    let s = prim_size(p);
+    if vertices < s { 0 } else { (vertices - s) / prim_step(p) + 1 }
+}
+fn vertex_count(p: u32, prims: u32) -> u32 {
+    if prims == 0 { 0 } else { (prims - 1) * prim_step(p) + prim_size(p) }
+}
+
+/// The ShaderVertexInputInfo fields the static key and the walk need.
+#[derive(Default)]
+struct VertexInfo {
+    logical_mesh: bool,
+    has_dynamic_vertex_fetch: bool,
+    fetch_attrib_reg: u32,
+    fetch_buffer_reg: u32,
+    /// (registers_num, attr_id, resource V#).
+    resources: Vec<(u32, u32, [u32; 4])>,
+    wave_size: u32,
+    float_mode: u32,
+    scratch: u32,
+    lds: u32,
+    pa_cl_vs_out_cntl: u32,
+    user_clip_planes: u32,
+    indirect_vertex: u8,
+    indirect_instance: u8,
+    indirect_draw: bool,
+    clip: Option<[f32; 6]>,
+    mesh: [u32; 15], // threads_num[0], then the 14 key words
+    mesh_indirect_buffer: bool,
+}
+
+fn vertex_key(v: &VertexInfo) -> Vec<u32> {
+    let mut k = vec![
+        u32::from(v.has_dynamic_vertex_fetch),
+        v.fetch_attrib_reg,
+        v.fetch_buffer_reg,
+        v.resources.len() as u32,
+        v.wave_size | (flush_f16(v.float_mode) << 8),
+        v.scratch,
+        v.lds,
+        v.pa_cl_vs_out_cntl,
+        v.user_clip_planes,
+        u32::from(v.indirect_vertex) | (u32::from(v.indirect_instance) << 8) | (u32::from(v.indirect_draw) << 16) | (u32::from(v.indirect_draw && v.mesh_indirect_buffer) << 17),
+        u32::from(v.clip.is_some()),
+    ];
+    if let Some(c) = v.clip {
+        k.extend(c.iter().map(|x| x.to_bits()));
+    }
+    k.push(v.mesh[0]);
+    if v.mesh[0] != 0 {
+        k.extend_from_slice(&v.mesh[1..]);
+    }
+    for (regs, attr, r) in &v.resources {
+        k.push(*regs);
+        k.push(*attr);
+        k.push((r[3] & 0xfff) | (psvi_shader::vertex_fetch_format((r[3] >> 12) & 0x7f) << 12));
+    }
+    k
+}
+
+/// What the graphics derivation produced.
+pub struct GraphicsStages {
+    pub stages: Vec<StageDesc>,
+    /// Pixel stage inactive (no colour output, no depth/coverage side effects).
+    pub pixel_active: bool,
+}
+
+/// Derives a draw's stages (slot 0 VS/mesh, slot 3 PS). `gs_user` / `ps_user`: the user-data
+/// words of the GS and PS hardware stages (up to their USER_SGPR counts).
+#[allow(clippy::too_many_arguments)]
+pub fn derive_graphics(
+    f: &RegFile,
+    gs_user: &[u32],
+    ps_user: &[u32],
+    kind: OpKind,
+    host: &HostConfig,
+    shaders: &dyn ShaderLookup,
+    mem: &dyn GuestBytes,
+) -> Result<GraphicsStages, DeriveError> {
+    let OpKind::Draw { indirect, offsets } = kind else {
+        return Err(DeriveError::Unsupported("not a draw"));
+    };
+    let stages_en = f.cx(reg::VGT_SHADER_STAGES_EN);
+    let prim_type = f.uc(reg::VGT_PRIMITIVE_TYPE) & 0x3f;
+    if prim_type == prim::PATCH {
+        return Err(DeriveError::Unsupported("tessellation"));
+    }
+    let target_mask = f.cx(reg::CB_TARGET_MASK);
+    let shader_mask = f.cx(reg::CB_SHADER_MASK);
+    let col_format = f.cx(reg::SPI_SHADER_COL_FORMAT);
+    let output_mode = |i: u32| (col_format >> (i * 4)) & 0xf;
+    let payload = f.cx(reg::VGT_DRAW_PAYLOAD_CNTL);
+    let object_primitive_id = payload & 1 != 0 && target_mask & 0xf000_0000 != 0;
+    let write_mask = target_mask & shader_mask;
+    let mut color_output_mask = if object_primitive_id { 1u32 << 7 } else { 0 };
+    for index in 0..8 {
+        let slot = export_target(shader_mask, index);
+        if slot >= 8 {
+            break;
+        }
+        if output_mode(index) != 0 && mask_slot(write_mask, slot) != 0 {
+            color_output_mask |= 1 << slot;
+        }
+    }
+    let db = f.cx(reg::DB_SHADER_CONTROL);
+    let db_z_export = db & 1 != 0;
+    let db_z_order = (db >> 4) & 3;
+    let db_kill = (db >> 6) & 1 != 0;
+    let db_mask_export = (db >> 8) & 1 != 0;
+    let db_dual_export = (db >> 9) & 1 != 0;
+    let db_exec_noop = (db >> 10) & 1 != 0;
+    let db_a2m_disable = (db >> 11) & 1 != 0;
+    let db_depth_before = (db >> 12) & 1 != 0;
+    let alpha_to_mask = f.cx(reg::DB_ALPHA_TO_MASK) & 1 != 0 && !db_a2m_disable;
+    let ps_addr = pgm(f, reg::PGM_LO_PS);
+    let pixel_active = ps_addr != 0 && (color_output_mask != 0 || db_kill || db_z_export || db_mask_export || db_dual_export || db_exec_noop || alpha_to_mask);
+
+    // ---- vertex / mesh stage (PrepareProgram(VertexShaderInfo)) ----
+    let es_addr = pgm(f, reg::PGM_LO_ES);
+    let map = shaders.mapping(es_addr).ok_or(DeriveError::NoShaderMapping(es_addr))?;
+    let mut hash = shaders.code_hash(es_addr).ok_or(DeriveError::UnreadableCode(es_addr))?;
+    let gs_rsrc1 = f.sh(reg::RSRC1_GS);
+    let gs_rsrc2 = f.sh(reg::RSRC2_GS);
+    let gs_lds = (gs_rsrc2 >> 19) & 0xff;
+    let merged = stages_en & 0x20 != 0;
+    let native_ngg = !merged && map.binary_type == binary::GS && gs_lds != 0;
+    let base = if merged || native_ngg { 8usize } else { 0 };
+    let mut user = vec![0u32; base];
+    user.extend_from_slice(gs_user);
+    let mut v = VertexInfo { wave_size: 64, float_mode: (gs_rsrc1 >> 12) & 0xff, indirect_vertex: 0xff, indirect_instance: 0xff, ..Default::default() };
+    let mut back_addr = 0u64;
+    let vertex_wave;
+    if !merged && !native_ngg {
+        static_vertex_info(&mut v, &map, gs_user, mem)?;
+        v.scratch = map.scratch_size_dwords;
+        v.pa_cl_vs_out_cntl = f.cx(reg::PA_CL_VS_OUT_CNTL);
+        v.wave_size = if stages_en & 0x0040_0000 != 0 { 32 } else { 64 };
+        vertex_wave = v.wave_size;
+        v.lds = gs_lds * 128;
+        v.indirect_vertex = offsets.0;
+        v.indirect_instance = offsets.1;
+        v.indirect_draw = indirect;
+    } else {
+        v.logical_mesh = true;
+        v.pa_cl_vs_out_cntl = f.cx(reg::PA_CL_VS_OUT_CNTL);
+        let input_primitive = prim_type;
+        let input_primitive_id = f.cx(reg::VGT_PRIMITIVEID_EN) & 1 != 0 && (gs_rsrc1 >> 29) & 3 >= 2;
+        let wave = if stages_en & 0x0040_0000 != 0 { 32 } else { 64 };
+        vertex_wave = wave;
+        let max_vertices = f.cx(reg::GE_MAX_OUTPUT_PER_SUBGROUP);
+        let lds = gs_lds * 128;
+        let mut scratch = map.scratch_size_dwords;
+        let out_prim = f.cx(reg::VGT_GS_OUT_PRIM_TYPE);
+        let output_primitive_size = out_prim.wrapping_add(1);
+        let provoking = if (f.cx(reg::PA_SU_SC_MODE_CNTL) >> 19) & 1 != 0 { output_primitive_size.wrapping_sub(1) } else { 0 };
+        let fast = (stages_en >> 19) & 3;
+        if fast > 1 {
+            return Err(DeriveError::Unsupported("fast launch mode"));
+        }
+        let fast_launch = fast != 0;
+        if map.binary_type == binary::GS_FRONT {
+            back_addr = pgm(f, reg::PGM_LO_GS);
+            if back_addr == 0 {
+                return Err(DeriveError::Unsupported("GS front without back half"));
+            }
+            let back = shaders.mapping(back_addr).ok_or(DeriveError::NoShaderMapping(back_addr))?;
+            let back_hash = shaders.code_hash(back_addr).ok_or(DeriveError::UnreadableCode(back_addr))?;
+            user[0] = f.sh(reg::USER_DATA_ADDR_LO_GS);
+            user[1] = f.sh(reg::USER_DATA_ADDR_LO_GS + 1);
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&hash.to_le_bytes());
+            b[8..].copy_from_slice(&back_hash.to_le_bytes());
+            hash = xxhash_rust::xxh3::xxh3_64(&b);
+            scratch = scratch.max(back.scratch_size_dwords);
+        }
+        let ge = f.uc(reg::GE_CNTL);
+        let prim_grp = ge & 0x1ff;
+        let vert_grp = (ge >> 9) & 0x1ff;
+        let gs_max_vert_out = f.cx(reg::VGT_GS_MAX_VERT_OUT);
+        let supported_prim = matches!(input_primitive, prim::POINT_LIST | prim::LINE_LIST | prim::TRI_FAN | prim::TRI_STRIP | prim::TRI_LIST);
+        if !supported_prim || out_prim > 2 || (!native_ngg && gs_max_vert_out < output_primitive_size) || vert_grp < prim_size(input_primitive) || max_vertices == 0 {
+            return Err(DeriveError::Unsupported("GS assembly"));
+        }
+        let third = if native_ngg { prim_count(input_primitive, max_vertices) } else { max_vertices / gs_max_vert_out.max(1) };
+        let ppg = prim_grp.min(prim_count(input_primitive, vert_grp)).min(third);
+        if ppg == 0 {
+            return Err(DeriveError::Unsupported("zero primitives per group"));
+        }
+        let vpg = vertex_count(input_primitive, ppg);
+        let max_primitives = ppg * (f.cx(reg::GE_NGG_SUBGRP_CNTL) & 0x1ff);
+        let threads = (if native_ngg && !fast_launch { vpg } else { max_vertices }).max(max_primitives);
+        let threads_num = threads.div_ceil(wave) * wave;
+        v.mesh = [
+            threads_num,
+            wave,
+            host.graphics_subgroup_size,
+            lds,
+            scratch,
+            input_primitive,
+            output_primitive_size,
+            ppg,
+            vpg,
+            max_vertices,
+            max_primitives,
+            provoking,
+            u32::from(fast_launch),
+            u32::from(input_primitive_id),
+            u32::from(object_primitive_id),
+        ];
+        if indirect && !host.task_shader_usable && host.mesh_indirect_gpu {
+            v.indirect_vertex = offsets.0;
+            v.indirect_instance = offsets.1;
+            v.indirect_draw = true;
+            v.mesh_indirect_buffer = true;
+        }
+        // (task-shader hosts: indirect only when the payload fits; not modelled, AMD only.)
+    }
+    // Clip space / user clip planes on the last pre-rasterization stage.
+    let clip = f.cx(reg::PA_CL_CLIP_CNTL);
+    if (clip >> 16) & 1 != 0 {
+        let vp = |i: u32| f32::from_bits(f.cx(reg::PA_CL_VPORT_XSCALE + i));
+        let he = |i: usize| (host.max_viewport_dimensions[i].min(16384) as f32) * 0.5;
+        v.clip = Some([vp(0), vp(2), vp(1), vp(3), he(0), he(1)]);
+    } else if clip & 0x3f != 0 {
+        v.user_clip_planes = clip & 0x3f;
+    }
+    let vertex_key = vertex_key(&v);
+    let mut out = vec![StageDesc {
+        slot: 0,
+        stage: if v.logical_mesh { stage::MESH } else { stage::VERTEX },
+        code_addr: es_addr,
+        back_addr,
+        code_hash: hash,
+        user_data: user,
+        static_state: vertex_key,
+        wave_size: vertex_wave,
+        workgroup_counts: None,
+        indirect_args: 0,
+        vertex_resources: v.resources.iter().map(|r| r.2).collect(),
+        push_window: graphics_window(v.logical_mesh, object_primitive_id, v.user_clip_planes),
+    }];
+    let _ = db_z_order;
+
+    // ---- pixel stage ----
+    if pixel_active {
+        let ps_map = shaders.mapping(ps_addr).ok_or(DeriveError::NoShaderMapping(ps_addr))?;
+        let ps_hash = shaders.code_hash(ps_addr).ok_or(DeriveError::UnreadableCode(ps_addr))?;
+        let rsrc1 = f.sh(reg::RSRC1_PS);
+        let rsrc2 = f.sh(reg::RSRC2_PS);
+        let ps_user_sgpr = ((rsrc2 >> 1) & 0x1f) | (((rsrc2 >> 27) & 1) << 5);
+        let float_mode = (rsrc1 >> 12) & 0xff;
+        let lds = ((rsrc2 >> 8) & 0xff) * 128;
+        let in_control = f.cx(reg::SPI_PS_IN_CONTROL);
+        let input_num = in_control & 0x3f;
+        if input_num > 32 {
+            return Err(DeriveError::Unsupported("PS input count"));
+        }
+        let wave = if in_control & 0x8000 != 0 { 32 } else { 64 };
+        let ena = f.cx(reg::SPI_PS_INPUT_ENA);
+        let addr = f.cx(reg::SPI_PS_INPUT_ADDR);
+        if ena & !0xffff != 0 || addr & !0xffff != 0 || ena != addr {
+            return Err(DeriveError::Unsupported("PS input bits"));
+        }
+        let mut sys_base = 0;
+        for (bit, n) in [(1u32, 2u32), (2, 2), (4, 2), (8, 3), (0x10, 2), (0x20, 2), (0x40, 2), (0x80, 1)] {
+            if addr & bit != 0 {
+                sys_base += n;
+            }
+        }
+        let active = ena & addr;
+        let sample_vgpr = if active & 1 != 0 { 0 } else { u32::MAX };
+        let center_vgpr = if active & 2 != 0 { if active & 1 != 0 { 2 } else { 0 } } else { u32::MAX };
+        let centroid_vgpr = if active & 4 != 0 { 2 * (active & 3).count_ones() } else { u32::MAX };
+        let mut custom_mask = 0u32;
+        if ps_map.input_semantics != 0 {
+            let n = ps_map.num_input_semantics.min(input_num).min(32);
+            let mut b = vec![0u8; n as usize * 4];
+            if n > 0 && mem.read(ps_map.input_semantics, &mut b) {
+                for i in 0..n as usize {
+                    let s = u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+                    let is_f16 = (s >> 20) & 3;
+                    let is_custom = (s >> 24) & 1;
+                    if is_custom != 0 && is_f16 == 0 {
+                        custom_mask |= 1 << i;
+                    }
+                }
+            }
+        }
+        let front_face_all_bits = f.cx(reg::SPI_BARYC_CNTL) & 0x0100_0000 != 0;
+        let early_z = db_depth_before || (db_z_order == 1 && !db_kill && !db_z_export && !db_mask_export && !alpha_to_mask);
+        let mut out_mode = [0u32; 8];
+        // ColorComponentMapping{} is the identity (0xe4).
+        let mut export_map = [0xe4u8; 8];
+        let mut uint_mask = 0u32;
+        let mut sint_mask = 0u32;
+        let mut packed_unorm = 0u32;
+        let mut round_mode = 0u32;
+        let targets: Vec<Option<ColorTarget>> = (0..8).map(|s| ColorTarget::decode(&f.cx, s)).collect();
+        let slot_mapping = |slot: u32| -> u8 {
+            let Some(Some(t)) = targets.get(slot as usize) else { return 0xe4 };
+            if color_output_mask & (1 << slot) == 0 || t.base == 0 {
+                return 0xe4;
+            }
+            t.format(true).map_or(0xe4, |(h, _)| h.host_to_storage.0)
+        };
+        for i in 0..8u32 {
+            let slot = export_target(shader_mask, i);
+            out_mode[i as usize] = output_mode(i);
+            export_map[i as usize] = if output_mode(i) != 0 && slot < 8 { slot_mapping(slot) } else { 0xe4 };
+        }
+        for i in 0..8u32 {
+            let slot = export_target(shader_mask, i);
+            if slot >= 8 || out_mode[i as usize] == 0 {
+                continue;
+            }
+            let Some(Some(t)) = targets.get(slot as usize) else { continue };
+            if t.base == 0 || mask_slot(target_mask, slot) == 0 {
+                continue;
+            }
+            match t.ty.0 {
+                4 => uint_mask |= 1 << i,
+                5 => sint_mask |= 1 << i,
+                _ => {}
+            }
+            if t.format(true).is_some_and(|(_, g)| g == psvi_desc::format::BufferFormat::F11_11_10_UNORM) {
+                packed_unorm |= 1 << i;
+                round_mode |= u32::from(t.round_mode) << i;
+            }
+        }
+        let rect = !v.logical_mesh && matches!(prim_type, prim::RECT_LIST | prim::RECT_LIST_LEGACY);
+        let parameter_mode = if rect {
+            2
+        } else if (f.cx(reg::PA_SU_SC_MODE_CNTL) >> 19) & 1 != 0 {
+            1
+        } else {
+            0
+        };
+        let blend = f.cx(reg::CB_BLEND0_CONTROL);
+        let b_src = blend & 0x1f;
+        let b_fcn = (blend >> 5) & 7;
+        let b_dst = (blend >> 8) & 0x1f;
+        let a_src = (blend >> 16) & 0x1f;
+        let a_fcn = (blend >> 21) & 7;
+        let a_dst = (blend >> 24) & 0x1f;
+        let separate = (blend >> 29) & 1 != 0;
+        let b_enable = (blend >> 30) & 1 != 0;
+        let bypass0 = targets[0].is_some_and(|t| t.blend_bypass);
+        let dual = |x: u32| (0x0f..=0x12).contains(&x);
+        let mut dual_source = b_enable && !bypass0 && (dual(b_src) || dual(b_dst) || (separate && (dual(a_src) || dual(a_dst))));
+        let mut alpha_blend_source = 0u32;
+        if dual_source {
+            out_mode[1] = out_mode[0];
+            export_map[1] = export_map[0];
+            uint_mask &= !2;
+            sint_mask &= !2;
+        } else if b_enable && !bypass0 && out_mode[0] != 0 && out_mode[0] != 7 && out_mode[1..].iter().all(|&m| m == 0) {
+            alpha_blend_source = classify_blend(b_src, b_fcn, b_dst, a_src, a_fcn, a_dst, separate, export_map[0]);
+            if alpha_blend_source != 0 {
+                dual_source = true;
+                out_mode[1] = out_mode[0];
+                export_map[1] = 0xe4;
+            }
+        }
+        let mut key = vec![
+            ps_map.scratch_size_dwords,
+            lds,
+            input_num,
+            wave | (flush_f16(float_mode) << 8),
+            sys_base,
+            custom_mask,
+            center_vgpr,
+            sample_vgpr,
+            centroid_vgpr,
+            u32::from(active & 0x100 != 0),
+            u32::from(active & 0x200 != 0),
+            u32::from(active & 0x400 != 0),
+            u32::from(active & 0x800 != 0),
+            u32::from(active & 0x1000 != 0),
+            u32::from(front_face_all_bits),
+            u32::from(active & 0x2000 != 0),
+            u32::from(ena & addr & 0x20 != 0),
+            parameter_mode,
+            u32::from(db_z_export),
+            u32::from(db_mask_export),
+            u32::from(early_z),
+            u32::from(dual_source),
+            u32::from(object_primitive_id),
+            alpha_blend_source,
+        ];
+        key.extend_from_slice(&out_mode);
+        key.push(packed_unorm | (round_mode << 8) | (uint_mask << 16) | (sint_mask << 24));
+        key.push((shader_mask | (shader_mask >> 1) | (shader_mask >> 2) | (shader_mask >> 3)) & 0x1111_1111);
+        for b in 0..2 {
+            let mut p = 0u32;
+            for i in 0..4 {
+                p |= u32::from(export_map[b * 4 + i]) << (i * 8);
+            }
+            key.push(p);
+        }
+        for i in 0..input_num {
+            key.push(f.cx(reg::SPI_PS_INPUT_CNTL_0 + i));
+        }
+        let n = (ps_user_sgpr as usize).min(ps_user.len());
+        out.push(StageDesc {
+            slot: 3,
+            stage: stage::PIXEL,
+            code_addr: ps_addr,
+            back_addr: 0,
+            code_hash: ps_hash,
+            user_data: ps_user[..n].to_vec(),
+            static_state: key,
+            wave_size: wave,
+            workgroup_counts: None,
+            indirect_args: 0,
+            vertex_resources: Vec::new(),
+            push_window: graphics_window(v.logical_mesh, object_primitive_id, v.user_clip_planes),
+        });
+    }
+    Ok(GraphicsStages { stages: out, pixel_active })
+}
+
+/// `ClassifyBlendMapping` result as `ShaderAlphaBlendSource` (0 None, 1 SourceAlpha,
+/// 2 SourceAlphaOne, 3 SourceAlphaZero).
+#[allow(clippy::too_many_arguments)]
+fn classify_blend(c_src: u32, c_fcn: u32, c_dst: u32, a_src: u32, a_fcn: u32, a_dst: u32, separate: bool, mapping: u8) -> u32 {
+    let map3 = (u32::from(mapping) >> 6) & 3;
+    let constant = |x: u32| x == 0x0d || x == 0x0e;
+    if mapping != 0xe4 && (constant(c_src) || constant(c_dst)) {
+        return 0; // Unsupported
+    }
+    if map3 == 3 {
+        return 0; // Direct
+    }
+    if separate && c_src == 4 && c_dst == 5 && a_dst == c_dst && c_fcn == 0 && a_fcn == c_fcn {
+        match a_src {
+            0 => return 3,
+            1 => return 2,
+            _ => {}
+        }
+    }
+    if separate && (a_src != c_src || a_dst != c_dst || a_fcn != c_fcn) {
+        return 0;
+    }
+    let mut support = 0;
+    for x in [c_src, c_dst] {
+        if (0x0f..=0x12).contains(&x) {
+            return 0;
+        }
+        match x {
+            4 | 5 => support = 1,
+            6 | 7 | 0x0a => return 0,
+            _ => {}
+        }
+    }
+    support
+}
+
+/// `ShaderGetStaticVertexInputInfo` (+ `ShaderApplyAttribSemantics`): dynamic vertex fetch.
+fn static_vertex_info(v: &mut VertexInfo, map: &ShaderMapping, user: &[u32], mem: &dyn GuestBytes) -> Result<(), DeriveError> {
+    // ShaderReadVertexMetadata over the ShaderUserData header.
+    if map.user_data == 0 {
+        return Err(DeriveError::Unsupported("vertex shader without user-data header"));
+    }
+    let mut hdr = [0u8; 56];
+    if !mem.read(map.user_data, &mut hdr) {
+        return Err(DeriveError::Unsupported("unreadable user-data header"));
+    }
+    let direct_ptr = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let direct_count = u16::from_le_bytes(hdr[44..46].try_into().unwrap()) as usize;
+    if direct_count > 11 {
+        return Err(DeriveError::Unsupported("direct-resource count"));
+    }
+    let mut offs = [0xffffu16; 11];
+    if direct_count != 0 {
+        if direct_ptr == 0 {
+            return Err(DeriveError::Unsupported("missing direct-resource offsets"));
+        }
+        let mut b = vec![0u8; direct_count * 2];
+        if !mem.read(direct_ptr, &mut b) {
+            return Err(DeriveError::Unsupported("unreadable direct-resource offsets"));
+        }
+        for i in 0..direct_count {
+            offs[i] = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+        }
+    }
+    let buffer_reg = if direct_count > 8 && offs[8] != 0xffff { i32::from(offs[8]) } else { -1 };
+    let attrib_reg = if direct_count > 10 && offs[10] != 0xffff { i32::from(offs[10]) } else { -1 };
+    if attrib_reg >= 0 && buffer_reg < 0 {
+        return Err(DeriveError::Unsupported("attribute table without buffer table"));
+    }
+    if buffer_reg < 0 || attrib_reg < 0 {
+        return Ok(());
+    }
+    if buffer_reg as u32 + 1 >= 32 || attrib_reg as u32 + 1 >= 32 {
+        return Err(DeriveError::Unsupported("vertex table register"));
+    }
+    let n = map.num_input_semantics;
+    if n == 0 || n > 32 || map.input_semantics == 0 {
+        return Err(DeriveError::Unsupported("vertex semantics"));
+    }
+    v.has_dynamic_vertex_fetch = true;
+    v.fetch_attrib_reg = attrib_reg as u32;
+    v.fetch_buffer_reg = buffer_reg as u32;
+    let u = |r: i32| -> u64 {
+        let r = r as usize;
+        u64::from(user.get(r).copied().unwrap_or(0)) | (u64::from(user.get(r + 1).copied().unwrap_or(0)) << 32)
+    };
+    let attrib = u(attrib_reg);
+    let buffer = u(buffer_reg);
+    if attrib == 0 || buffer == 0 {
+        return Err(DeriveError::Unsupported("null vertex table pointer"));
+    }
+    let mut sem = vec![0u8; n as usize * 4];
+    if !mem.read(map.input_semantics, &mut sem) {
+        return Err(DeriveError::Unsupported("unreadable vertex semantics"));
+    }
+    for i in 0..n as usize {
+        let s = u32::from_le_bytes(sem[i * 4..i * 4 + 4].try_into().unwrap());
+        let semantic = s & 0xff;
+        let size = (s >> 16) & 0xf;
+        let mut a = [0u8; 4];
+        if !mem.read(attrib + u64::from(semantic) * 4, &mut a) {
+            return Err(DeriveError::Unsupported("unreadable attribute"));
+        }
+        let a = u32::from_le_bytes(a);
+        let index = a & 0x1f;
+        let format = (a >> 5) & 0x1ff;
+        let offset = (a >> 14) & 0xfff;
+        let mut rb = [0u8; 16];
+        if !mem.read(buffer + u64::from(index) * 16, &mut rb) {
+            return Err(DeriveError::Unsupported("unreadable vertex buffer descriptor"));
+        }
+        let mut r = [0u32; 4];
+        for k in 0..4 {
+            r[k] = u32::from_le_bytes(rb[k * 4..k * 4 + 4].try_into().unwrap());
+        }
+        if format != 0 {
+            let bf = format >> 2;
+            let ch = (format & 3) + 1;
+            let dst = 4 | (if ch > 1 { 5 } else { 0 } << 3) | (if ch > 2 { 6 } else { 0 } << 6) | (if ch > 3 { 7 } else { 1 } << 9);
+            r[3] = (r[3] & !((0x7f << 12) | 0xfff)) | (bf << 12) | dst;
+        }
+        if offset != 0 {
+            let b = ((u64::from(r[0]) | (u64::from(r[1]) << 32)) & 0xffff_ffff_ffff) + u64::from(offset);
+            r[0] = b as u32;
+            r[1] = (r[1] & 0xffff_0000) | ((b >> 32) as u32 & 0xffff);
+        }
+        v.resources.push((size, semantic, r));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_size_reads_the_footer() {
+        let mut t = [0u8; 0x30];
+        t[..8].copy_from_slice(b"barefoot");
+        t[16..20].copy_from_slice(&1u32.to_le_bytes());
+        t[20..24].copy_from_slice(&100u32.to_le_bytes());
+        t[24..28].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(program_size(&t, 0x1000), 112 + 8);
+        assert_eq!(program_size(&t, 0x40), 0x40); // footer claims more than fits
+        t[0] = b'x';
+        assert_eq!(program_size(&t, 0x1000), 0x1000);
+    }
+
+    #[test]
+    fn export_targets_skip_masked_slots() {
+        assert_eq!(export_target(0xf0f, 0), 0);
+        assert_eq!(export_target(0xf0f, 1), 2);
+        assert_eq!(export_target(0xf0f, 2), u32::MAX);
+    }
+
+    #[test]
+    fn mesh_group_math() {
+        assert_eq!(prim_count(prim::TRI_LIST, 128), 42);
+        assert_eq!(prim_count(prim::TRI_STRIP, 10), 8);
+        assert_eq!(vertex_count(prim::TRI_LIST, 2), 6);
+        assert_eq!(vertex_count(prim::POINT_LIST, 0), 0);
+    }
+}

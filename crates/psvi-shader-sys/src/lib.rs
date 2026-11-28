@@ -27,7 +27,9 @@ pub const AVAILABLE: bool = true;
 pub const AVAILABLE: bool = false;
 
 pub const KYTY_SHADER_ABI_MAJOR: u32 = 1;
-pub const KYTY_SHADER_ABI_MINOR: u32 = 0;
+pub const KYTY_SHADER_ABI_MINOR: u32 = 1;
+/// Bit 31 of `kyty_shader_image_heap_request::root_key`: the key is valid (ABI 1.1).
+pub const KYTY_SHADER_HEAP_ROOT_VALID: u32 = 1 << 31;
 pub const KYTY_SHADER_ABI_VERSION: u32 = (KYTY_SHADER_ABI_MAJOR << 16) | KYTY_SHADER_ABI_MINOR;
 
 /// `kyty_shader_status` (C enum, int-sized).
@@ -222,7 +224,8 @@ pub struct kyty_shader_image_heap_request {
     pub first: u64,
     pub count: u64,
     pub root_image: u32,
-    pub reserved: u32,
+    /// ABI 1.1: the root as heap views key it (see `KYTY_SHADER_HEAP_ROOT_VALID`).
+    pub root_key: u32,
 }
 
 #[repr(C)]
@@ -712,6 +715,8 @@ ffi! {
     ) -> kyty_shader_status;
     pub fn kyty_shader_set_walker_guard(counts: *const u16, slot_count: u64, load: kyty_shader_guard_load_fn, enabled: u8) -> kyty_shader_status;
     pub fn kyty_shader_walker_fault_load_length(rip: u64) -> u32;
+    pub fn kyty_shader_image_heap_kind(root_key: u32, value: *mut kyty_shader_descriptor) -> u32;
+    pub fn kyty_shader_vertex_fetch_format(raw_format: u32) -> u32;
     pub fn kyty_shader_install_walker_fault_handler() -> kyty_shader_status;
 
     pub fn kyty_shader_emit(
@@ -727,6 +732,8 @@ ffi! {
     pub fn kyty_shader_module_spirv(module: *const kyty_shader_module, word_count: *mut usize) -> *const u32;
     pub fn kyty_shader_module_get_info(module: *const kyty_shader_module, out: *mut kyty_shader_module_info) -> kyty_shader_status;
     pub fn kyty_shader_module_buffers(module: *const kyty_shader_module, count: *mut u32) -> *const kyty_shader_buffer_resource;
+    pub fn kyty_shader_plan_buffers(plan: *const kyty_shader_plan, count: *mut u32) -> *const kyty_shader_buffer_resource;
+    pub fn kyty_shader_plan_images(plan: *const kyty_shader_plan, count: *mut u32) -> *const kyty_shader_image_resource;
     pub fn kyty_shader_module_images(module: *const kyty_shader_module, count: *mut u32) -> *const kyty_shader_image_resource;
     pub fn kyty_shader_module_samplers(module: *const kyty_shader_module, count: *mut u32) -> *const kyty_shader_sampler_resource;
     pub fn kyty_shader_module_sampled_pairs(module: *const kyty_shader_module, count: *mut u32) -> *const kyty_shader_sampled_pair;
