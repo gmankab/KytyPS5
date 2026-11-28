@@ -37,6 +37,7 @@ psvi-detile = { path = "crates/psvi-detile" }
 arc-swap = "1"
 sha2 = "0.10"
 png = "0.17"
+psvi-verify = { path = "crates/psvi-verify" }
 psvi-cache = { path = "crates/psvi-cache" }
 psvi-coherence = { path = "crates/psvi-coherence" }
 
