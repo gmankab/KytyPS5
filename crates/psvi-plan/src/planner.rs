@@ -1,0 +1,1714 @@
+//! The planner: one serial forward pass over the ops.
+//!
+//! State per tracked range (resource, plane, interval): current layout, the last write (stage,
+//! access, node) with the (stage -> access) pairs it is already visible to, and the reads since
+//! that write with the stages each is already ordered before. An op either joins the open node
+//! (pass with the same target set, or a compute/transfer group) or closes it and opens a new
+//! one. It may join only if none of its hazards has its source inside the open node: then every
+//! barrier it needs can be hoisted to the node's single pre-barrier set. That is what merges
+//! barriers per pass and batches independent dispatches.
+//!
+//! Wildcard accesses (unknown addresses through the page table) are not range-tracked. With
+//! `WildcardOrdering::TitleSyncPoints` the title is trusted to be race-free between its own
+//! barrier packets, so a wildcard hazard needs a barrier only across a title sync point; it is
+//! then resolved by one full barrier. `Strict` puts a sync point after every op.
+
+use crate::fxmap::FxMap;
+use crate::model::*;
+use crate::plan::*;
+use crate::PlanError;
+use serde::{Deserialize, Serialize};
+
+const NO_NODE: u64 = u64::MAX;
+const BUFFER_PLANE: u8 = 255;
+const NO_IDX: u32 = u32::MAX;
+
+/// How wildcard (page-table) accesses are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WildcardOrdering {
+    /// Hazards involving a wildcard access need a barrier only across a title barrier packet
+    /// (drain, partial flush, cache action, PFP sync, wait).
+    TitleSyncPoints,
+    /// Every op boundary counts as a sync point.
+    Strict,
+}
+
+/// How the title's barrier packets are used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HintPolicy {
+    /// Barriers are derived from access sets; hints only delimit wildcard epochs and are
+    /// counted.
+    Derive,
+    /// Every hint group becomes a full barrier before the next GPU op (debug / bisect switch).
+    Force,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub wildcard: WildcardOrdering,
+    pub hints: HintPolicy,
+    /// Cut a batch at a label once this many GPU ops are in it and no pass is open.
+    pub cut_label_min_ops: u32,
+    /// ... or at a label even inside a pass once this many GPU ops are in it.
+    pub cut_force_ops: u32,
+    /// Cut at the next node boundary without a label once this many GPU ops are in it.
+    pub max_batch_ops: u32,
+    /// Fold clears directly preceding a pass into its load ops.
+    pub fold_clears: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            wildcard: WildcardOrdering::TitleSyncPoints,
+            hints: HintPolicy::Derive,
+            cut_label_min_ops: 500,
+            cut_force_ops: 2000,
+            max_batch_ops: 4000,
+            fold_clears: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seg {
+    lo: u64,
+    hi: u64,
+    w_node: u64,
+    r_node: u64,
+    trans_node: u64,
+    vis: [u16; stage::COUNT],
+    r_ord: [u16; stage::COUNT],
+    trans: u32,
+    w_stage: u16,
+    w_access: u16,
+    r_stage: u16,
+    layout: Layout,
+    written: bool,
+    w_attach: bool,
+    w_pre: bool,
+}
+
+impl Seg {
+    fn fresh(layout: Layout, written: bool) -> Seg {
+        Seg {
+            lo: 0,
+            hi: u64::MAX,
+            w_node: NO_NODE,
+            r_node: NO_NODE,
+            trans_node: NO_NODE,
+            vis: [0; stage::COUNT],
+            r_ord: [0; stage::COUNT],
+            trans: NO_IDX,
+            w_stage: 0,
+            w_access: 0,
+            r_stage: 0,
+            layout,
+            written,
+            w_attach: false,
+            w_pre: false,
+        }
+    }
+    fn same_state(&self, o: &Seg) -> bool {
+        let (mut a, mut b) = (*self, *o);
+        a.lo = 0;
+        a.hi = 0;
+        b.lo = 0;
+        b.hi = 0;
+        a == b
+    }
+    /// Apply a full barrier that sits at the start of node `full`.
+    #[inline]
+    fn norm(&mut self, full: u64) {
+        if self.w_node != NO_NODE && self.w_node < full && self.vis != [access::ALL; stage::COUNT] {
+            self.vis = [access::ALL; stage::COUNT];
+        }
+        if self.r_stage != 0 && self.r_node < full {
+            self.r_ord = [stage::ALL; stage::COUNT];
+        }
+    }
+}
+
+#[inline]
+fn covered(vis: &[u16; stage::COUNT], st: u16, acc: u16) -> bool {
+    stage_indices(st).all(|s| vis[s] & acc == acc)
+}
+
+struct Track {
+    res: ResourceId,
+    plane: u8,
+    image: bool,
+    live: bool,
+    dirty: bool,
+    segs: Vec<Seg>,
+}
+
+struct ResEntry {
+    planes: Vec<(u8, u32)>,
+    layout: Layout,
+    init: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sub {
+    track: u32,
+    res: ResourceId,
+    lo: u64,
+    hi: u64,
+    stage: u16,
+    access: u16,
+    read: bool,
+    write: bool,
+    layout: Layout,
+    image: bool,
+    attach: bool,
+    feedback_ok: bool,
+    discard: bool,
+    heap: bool,
+    usage: Usage,
+    aspect: u8,
+    mip: u8,
+}
+
+#[derive(Default, Clone, Copy)]
+struct OpInfo {
+    wild_r: u16,
+    wild_w: u16,
+    buf_r: u16,
+    buf_w: u16,
+    heap: u16,
+    image_write: bool,
+    invalid: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PassState {
+    target: u32,
+    /// (res, aspect bit, mip, layer lo, layer hi, layout) of each attachment.
+    att: [(ResourceId, u8, u8, u64, u64, Layout); 18],
+    n: usize,
+    depth_layout: Option<Layout>,
+}
+
+struct NodeBuild {
+    kind: NodeKind,
+    start: u32,
+    gpu_ops: u32,
+    pass: u32,
+    safe: Option<SafeReason>,
+    g: MemBarrier,
+    full: bool,
+    hint: bool,
+}
+
+#[derive(Default)]
+struct Wild {
+    cur_bw: u16,
+    cur_br: u16,
+    cur_ww: u16,
+    cur_wr: u16,
+    set_bw: u16,
+    set_br: u16,
+    set_ww: u16,
+    set_wr: u16,
+    cur_max: u64,
+    set_max: u64,
+    any_set: bool,
+}
+
+impl Wild {
+    fn settle(&mut self) {
+        self.set_bw |= self.cur_bw;
+        self.set_br |= self.cur_br;
+        self.set_ww |= self.cur_ww;
+        self.set_wr |= self.cur_wr;
+        if self.cur_bw | self.cur_br | self.cur_ww | self.cur_wr != 0 {
+            self.set_max = if self.any_set { self.set_max.max(self.cur_max) } else { self.cur_max };
+            self.any_set = true;
+        }
+        self.cur_bw = 0;
+        self.cur_br = 0;
+        self.cur_ww = 0;
+        self.cur_wr = 0;
+    }
+    fn need_full(&self, i: &OpInfo) -> bool {
+        let wild = i.wild_r | i.wild_w != 0;
+        let mut need = false;
+        if wild {
+            need |= self.set_bw | self.set_ww != 0;
+            need |= i.wild_w != 0 && self.set_br | self.set_wr != 0;
+        }
+        if i.buf_r | i.buf_w != 0 {
+            need |= self.set_ww != 0;
+            need |= i.buf_w != 0 && self.set_wr != 0;
+        }
+        need
+    }
+    fn full_at(&mut self, node: u64) {
+        self.set_bw = 0;
+        self.set_br = 0;
+        self.set_ww = 0;
+        self.set_wr = 0;
+        self.any_set = false;
+        if self.cur_max < node {
+            self.cur_bw = 0;
+            self.cur_br = 0;
+            self.cur_ww = 0;
+            self.cur_wr = 0;
+        }
+    }
+}
+
+/// The planner context. Keeps tracking state across `plan` calls (layouts carry over frames).
+pub struct Planner {
+    cfg: Config,
+    res_map: FxMap<ResourceId, u32>,
+    res: Vec<ResEntry>,
+    free_res: Vec<u32>,
+    tracks: Vec<Track>,
+    free_tracks: Vec<u32>,
+    track_map: FxMap<u64, u32>,
+    heap_dirty: Vec<u32>,
+    heap_scratch: Vec<u32>,
+    heap_r_stage: u16,
+    heap_r_node: u64,
+    heap_r_ord: [u16; stage::COUNT],
+    wild: Wild,
+    full_node: u64,
+    node_base: u64,
+    // per-plan state
+    open: Option<NodeBuild>,
+    pass: Option<PassState>,
+    pending_start: u32,
+    trans: Vec<ImageBarrier>,
+    subs: Vec<Sub>,
+    target_ok: Vec<bool>,
+    force_full: bool,
+    hint_open: bool,
+    batch_node_start: u32,
+    batch_wait: Option<u32>,
+    batch_labels_start: u32,
+    ops_since_cut: u32,
+}
+
+impl Planner {
+    pub fn new(cfg: Config) -> Self {
+        Planner {
+            cfg,
+            res_map: FxMap::default(),
+            res: Vec::new(),
+            free_res: Vec::new(),
+            tracks: Vec::new(),
+            free_tracks: Vec::new(),
+            track_map: FxMap::default(),
+            heap_dirty: Vec::new(),
+            heap_scratch: Vec::new(),
+            heap_r_stage: 0,
+            heap_r_node: NO_NODE,
+            heap_r_ord: [0; stage::COUNT],
+            wild: Wild::default(),
+            full_node: 0,
+            node_base: 0,
+            open: None,
+            pass: None,
+            pending_start: 0,
+            trans: Vec::new(),
+            subs: Vec::new(),
+            target_ok: Vec::new(),
+            force_full: false,
+            hint_open: false,
+            batch_node_start: 0,
+            batch_wait: None,
+            batch_labels_start: 0,
+            ops_since_cut: 0,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Number of live tracked ranges (diagnostics).
+    pub fn tracked_segments(&self) -> usize {
+        self.tracks.iter().filter(|t| t.live).map(|t| t.segs.len()).sum()
+    }
+
+    /// Plan one input stream. `out` is cleared and reused (its capacity is kept).
+    pub fn plan(&mut self, input: &PlanInput, out: &mut Plan) -> Result<(), PlanError> {
+        input.validate()?;
+        out.clear();
+        self.target_ok.clear();
+        self.target_ok.extend(input.targets.iter().map(|t| t.is_valid()));
+        self.pending_start = 0;
+        self.batch_node_start = 0;
+        self.batch_wait = None;
+        self.batch_labels_start = 0;
+        self.ops_since_cut = 0;
+        self.open = None;
+        self.pass = None;
+        self.trans.clear();
+        for i in 0..input.ops.len() {
+            self.step(input, i as u32, out);
+        }
+        let n = input.ops.len() as u32;
+        if self.open.is_some() {
+            self.close(n, out);
+        } else if self.pending_start < n {
+            self.push_empty(n, out);
+        }
+        self.cut(out);
+        self.node_base += out.nodes.len() as u64;
+        out.stats.ops = n;
+        out.count_barriers();
+        Ok(())
+    }
+
+    fn cur_id(&self, out: &Plan) -> u64 {
+        self.node_base + out.nodes.len() as u64
+    }
+
+    // ------------------------------------------------------------------ resources and tracks
+
+    fn res_entry(&mut self, res: ResourceId) -> u32 {
+        if let Some(&r) = self.res_map.get(&res) {
+            return r;
+        }
+        let e = ResEntry { planes: Vec::new(), layout: Layout::Undefined, init: false };
+        let idx = if let Some(i) = self.free_res.pop() {
+            self.res[i as usize] = e;
+            i
+        } else {
+            self.res.push(e);
+            (self.res.len() - 1) as u32
+        };
+        self.res_map.insert(res, idx);
+        idx
+    }
+
+    fn track(&mut self, res: ResourceId, plane: u8, image: bool) -> u32 {
+        let key = ((res as u64) << 8) | plane as u64;
+        if let Some(&t) = self.track_map.get(&key) {
+            return t;
+        }
+        let r = self.res_entry(res);
+        let (layout, init) = {
+            let e = &self.res[r as usize];
+            (if image { e.layout } else { Layout::Undefined }, e.init)
+        };
+        let dirty = image && !sampleable(layout, aspect_bit_of_plane(plane));
+        let t = Track { res, plane, image, live: true, dirty, segs: vec![Seg::fresh(layout, init)] };
+        let idx = if let Some(i) = self.free_tracks.pop() {
+            self.tracks[i as usize] = t;
+            i
+        } else {
+            self.tracks.push(t);
+            (self.tracks.len() - 1) as u32
+        };
+        if dirty {
+            self.heap_dirty.push(idx);
+        }
+        self.res[r as usize].planes.push((plane, idx));
+        self.track_map.insert(key, idx);
+        idx
+    }
+
+    /// A lifetime event inside an open node closes it: barriers of later accesses to the
+    /// same id must not be hoisted above the event.
+    fn close_if_touched(&mut self, _res: ResourceId, i: u32, out: &mut Plan) {
+        if self.open.is_some() {
+            out.stats.split_change += 1;
+            self.close(i, out);
+        }
+    }
+
+    fn define(&mut self, res: ResourceId, layout: Layout, init: bool) {
+        let r = self.res_entry(res);
+        self.res[r as usize].layout = layout;
+        self.res[r as usize].init = init;
+        for k in 0..self.res[r as usize].planes.len() {
+            let t = self.res[r as usize].planes[k].1 as usize;
+            let tr = &mut self.tracks[t];
+            let l = if tr.image { layout } else { Layout::Undefined };
+            tr.segs.clear();
+            tr.segs.push(Seg::fresh(l, init));
+            if tr.image && !sampleable(l, aspect_bit_of_plane(tr.plane)) && !tr.dirty {
+                tr.dirty = true;
+                self.heap_dirty.push(t as u32);
+            }
+        }
+    }
+
+    fn retire(&mut self, res: ResourceId) {
+        let Some(r) = self.res_map.remove(&res) else { return };
+        let planes = std::mem::take(&mut self.res[r as usize].planes);
+        for &(plane, t) in &planes {
+            self.track_map.remove(&(((res as u64) << 8) | plane as u64));
+            let tr = &mut self.tracks[t as usize];
+            tr.live = false;
+            tr.segs.clear();
+            if tr.dirty {
+                tr.dirty = false;
+                self.heap_dirty.retain(|&x| x != t);
+            }
+            self.free_tracks.push(t);
+        }
+        self.res[r as usize].planes = planes;
+        self.res[r as usize].planes.clear();
+        self.free_res.push(r);
+    }
+
+    // ------------------------------------------------------------------ op dispatch
+
+    fn step(&mut self, input: &PlanInput, i: u32, out: &mut Plan) {
+        let op = input.ops[i as usize];
+        match op.kind {
+            OpKind::Sync(k) => self.sync(i, k, out),
+            OpKind::Define { res, layout, init } => {
+                self.close_if_touched(res, i, out);
+                self.define(res, layout, init)
+            }
+            OpKind::Retire { res } => {
+                self.close_if_touched(res, i, out);
+                self.retire(res)
+            }
+            _ => {
+                match op.kind {
+                    OpKind::Draw { .. } => out.stats.draws += 1,
+                    OpKind::Dispatch { .. } => out.stats.dispatches += 1,
+                    OpKind::Copy => out.stats.copies += 1,
+                    OpKind::Clear { .. } => out.stats.clears += 1,
+                    _ => {}
+                }
+                self.ops_since_cut += 1;
+                self.gpu_op(input, i, op, out);
+                self.hint_open = false;
+            }
+        }
+        if self.cfg.wildcard == WildcardOrdering::Strict {
+            self.wild.settle();
+        }
+    }
+
+    fn sync(&mut self, i: u32, k: SyncKind, out: &mut Plan) {
+        if k.is_title_barrier() {
+            if !self.hint_open {
+                out.stats.hints += 1;
+            }
+            self.hint_open = true;
+            self.wild.settle();
+            if self.cfg.hints == HintPolicy::Force {
+                self.force_full = true;
+            }
+        }
+        if let Some(_v) = k.label() {
+            out.labels.push(i);
+            let pass_open = self.open.as_ref().is_some_and(|n| n.kind == NodeKind::Pass);
+            if self.ops_since_cut >= self.cfg.cut_label_min_ops
+                && (!pass_open || self.ops_since_cut >= self.cfg.cut_force_ops)
+            {
+                if self.open.is_some() {
+                    self.close(i + 1, out);
+                } else {
+                    self.push_empty(i + 1, out);
+                }
+                out.stats.split_cut += 1;
+                self.cut(out);
+            }
+        }
+        if let SyncKind::Wait { .. } = k {
+            if self.open.is_some() {
+                self.close(i, out);
+                out.stats.split_cut += 1;
+            } else if self.pending_start < i {
+                self.push_empty(i, out);
+            }
+            self.cut(out);
+            self.batch_wait = Some(i);
+        }
+    }
+
+    fn gpu_op(&mut self, input: &PlanInput, i: u32, op: Op, out: &mut Plan) {
+        let mut info = self.rebuild(input, &op);
+        let mut safe = op.safe;
+        if safe.is_none() && info.invalid {
+            safe = Some(SafeReason::InvalidAccess);
+        }
+        if let OpKind::Draw { target, .. } = op.kind {
+            if !self.target_ok[target as usize] {
+                safe = Some(SafeReason::InvalidTarget);
+            }
+        }
+        if safe == Some(SafeReason::UnknownAccess) {
+            info.wild_r |= stage::ALL;
+            info.wild_w |= stage::ALL;
+        }
+        if let Some(reason) = safe {
+            self.safe_op(input, i, op, reason, info, out);
+            return;
+        }
+        match op.kind {
+            OpKind::Draw { target, depth } => self.draw(input, i, op, target, depth, info, out),
+            OpKind::Clear { .. } => self.clear(input, i, op, info, out),
+            OpKind::Present => {
+                if self.open.is_some() {
+                    out.stats.split_change += 1;
+                    self.close(i, out);
+                }
+                self.maybe_size_cut(out);
+                self.open_node(NodeKind::Present, None, out);
+                let need = self.need_full(&info);
+                self.apply(i, &op, info, need, out);
+                self.close(i + 1, out);
+                self.cut(out);
+            }
+            _ => self.group_op(i, &op, info, out),
+        }
+    }
+
+    fn need_full(&self, info: &OpInfo) -> bool {
+        self.force_full || self.wild.need_full(info)
+    }
+
+    /// Whether a needed full barrier can be hoisted to the open node's start.
+    fn full_hoistable(&self, out: &Plan) -> bool {
+        let cur = self.cur_id(out);
+        let gpu = self.open.as_ref().map_or(0, |n| n.gpu_ops);
+        if self.force_full && gpu > 0 {
+            return false;
+        }
+        !(self.wild.any_set && self.wild.set_max >= cur)
+    }
+
+    fn group_op(&mut self, i: u32, op: &Op, info: OpInfo, out: &mut Plan) {
+        let need = self.need_full(&info);
+        if let Some(n) = &self.open {
+            if n.kind == NodeKind::Group && n.safe.is_none() {
+                if need && !self.full_hoistable(out) {
+                    out.stats.split_full += 1;
+                } else if self.probe(out) {
+                    out.stats.split_hazard += 1;
+                } else {
+                    self.apply(i, op, info, need, out);
+                    return;
+                }
+                self.close(i, out);
+            } else {
+                out.stats.split_change += 1;
+                self.close(i, out);
+            }
+        }
+        self.maybe_size_cut(out);
+        self.open_node(NodeKind::Group, None, out);
+        self.apply(i, op, info, need, out);
+    }
+
+    // ------------------------------------------------------------------ draws and clears
+
+    fn same_target(input: &PlanInput, a: u32, b: u32) -> bool {
+        a == b || input.targets[a as usize] == input.targets[b as usize]
+    }
+
+    /// Adjust draw subs that overlap attachments of `ps` to the attachment's layout, then make
+    /// overlapping subs agree (FeedbackLoop wins over General). False if incompatible.
+    fn fit_subs_to_pass(subs: &mut [Sub], ps: &PassState, feedback: bool) -> bool {
+        for s in subs.iter_mut() {
+            if !s.image || s.attach || s.heap {
+                continue;
+            }
+            for a in &ps.att[..ps.n] {
+                if a.1 == s.aspect && a.2 == s.mip && s.lo < a.4 && a.3 < s.hi && a.0 == s_res(s) {
+                    if a.5 == Layout::FeedbackLoop && feedback {
+                        s.layout = Layout::FeedbackLoop;
+                        s.feedback_ok = true;
+                    } else if a.5 == Layout::DepthReadOnly && s.usage == Usage::Sampled {
+                        s.layout = Layout::DepthReadOnly;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+        let n = subs.len();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for x in 0..n {
+                for y in x + 1..n {
+                    let (a, b) = (subs[x], subs[y]);
+                    if !a.image || !b.image || a.attach || b.attach || a.track != b.track || a.layout == b.layout || a.hi <= b.lo || b.hi <= a.lo {
+                        continue;
+                    }
+                    if a.layout == Layout::DepthReadOnly || b.layout == Layout::DepthReadOnly {
+                        return false;
+                    }
+                    let l = if a.layout == Layout::FeedbackLoop || b.layout == Layout::FeedbackLoop {
+                        if !feedback {
+                            return false;
+                        }
+                        Layout::FeedbackLoop
+                    } else {
+                        Layout::General
+                    };
+                    for k in [x, y] {
+                        subs[k].layout = l;
+                        subs[k].feedback_ok |= l == Layout::FeedbackLoop;
+                    }
+                    changed = true;
+                }
+            }
+        }
+        true
+    }
+
+    /// Rebuild the op's sub-accesses (op accesses, heap wildcard expansion, op-level layouts).
+    fn rebuild(&mut self, input: &PlanInput, op: &Op) -> OpInfo {
+        self.subs.clear();
+        let info = self.build_subs(input, op);
+        if info.heap != 0 {
+            let target = match op.kind {
+                OpKind::Draw { target, .. } => input.targets.get(target as usize).copied(),
+                _ => None,
+            };
+            self.add_heap_subs(target.as_ref());
+        }
+        self.resolve_op_layouts();
+        info
+    }
+
+    /// Image-heap wildcard: every dirty image (not an attachment of the op) becomes a sampled
+    /// read of the whole plane by every shader stage.
+    fn add_heap_subs(&mut self, ts: Option<&TargetSet>) {
+        // Dirty tracks, plus the images this op touches itself (its own transitions must be
+        // visible to its heap read).
+        let mut cand = std::mem::take(&mut self.heap_scratch);
+        cand.clear();
+        cand.extend_from_slice(&self.heap_dirty);
+        for s in &self.subs {
+            if s.image && !s.attach && !cand.contains(&s.track) {
+                cand.push(s.track);
+            }
+        }
+        for &t in &cand {
+            let tr = &self.tracks[t as usize];
+            if !tr.live {
+                continue;
+            }
+            let ab = aspect_bit_of_plane(tr.plane);
+            let mip = tr.plane % MAX_MIPS;
+            let own = ts.is_some_and(|ts| {
+                ts.color.iter().flatten().chain(ts.depth.iter()).any(|a| {
+                    let hit = |res: ResourceId, r: &ImageRange| res == tr.res && r.aspects & ab != 0 && r.mip_base == mip;
+                    hit(a.res, &a.range) || a.resolve.is_some_and(|(rr, rg)| hit(rr, &rg))
+                })
+            });
+            if own {
+                continue;
+            }
+            for g in &tr.segs {
+                if g.lo >= MAX_LAYERS as u64 || untouched(g) {
+                    continue;
+                }
+                self.subs.push(Sub {
+                track: t,
+                res: tr.res,
+                lo: g.lo,
+                hi: g.hi.min(MAX_LAYERS as u64),
+                stage: stage::SHADERS,
+                access: access::SAMPLED_READ,
+                read: true,
+                write: false,
+                layout: preferred_layout(Usage::Sampled, ab),
+                image: true,
+                attach: false,
+                feedback_ok: false,
+                discard: false,
+                heap: true,
+                usage: Usage::Sampled,
+                aspect: ab,
+                mip,
+            });
+            }
+        }
+        self.heap_scratch = cand;
+    }
+
+    fn draw(&mut self, input: &PlanInput, i: u32, op: Op, target: u32, depth: DepthUse, info: OpInfo, out: &mut Plan) {
+        let feedback = op.flags & op_flags::FEEDBACK != 0;
+        let need = self.need_full(&info);
+        let joinable = match (&self.open, &self.pass) {
+            (Some(n), Some(ps)) if n.kind == NodeKind::Pass && n.safe.is_none() => Some(*ps),
+            _ => None,
+        };
+        if let Some(ps) = joinable {
+            let depth_ok = !(depth == DepthUse::ReadWrite && ps.depth_layout == Some(Layout::DepthReadOnly));
+            if Self::same_target(input, ps.target, target) && depth_ok && Self::fit_subs_to_pass(&mut self.subs, &ps, feedback) {
+                if need && !self.full_hoistable(out) {
+                    out.stats.split_full += 1;
+                } else if self.probe(out) {
+                    out.stats.split_hazard += 1;
+                } else {
+                    self.apply(i, &op, info, need, out);
+                    return;
+                }
+            } else {
+                out.stats.split_change += 1;
+            }
+            self.rebuild(input, &op);
+            self.close(i, out);
+        } else if self.open.is_some() {
+            out.stats.split_change += 1;
+            self.close(i, out);
+        }
+        self.maybe_size_cut(out);
+        let ps = match self.pass_layouts(input, target, depth, feedback, false, &[]) {
+            Ok(ps) => {
+                let mut trial = std::mem::take(&mut self.subs);
+                let ok = Self::fit_subs_to_pass(&mut trial, &ps, feedback);
+                self.subs = trial;
+                if ok { Some(ps) } else { None }
+            }
+            Err(()) => None,
+        };
+        let Some(ps) = ps else {
+            self.rebuild(input, &op);
+            self.safe_op(input, i, op, SafeReason::ImplicitFeedback, info, out);
+            return;
+        };
+        self.open_pass(input, ps, None, out);
+        let need = self.need_full(&info);
+        self.apply(i, &op, info, need, out);
+    }
+
+    /// Decide attachment layouts for a pass opened by a draw. `Err` when the draw needs a
+    /// feedback loop and `allow_feedback` is false.
+    fn pass_layouts(
+        &self,
+        input: &PlanInput,
+        target: u32,
+        depth: DepthUse,
+        allow_feedback: bool,
+        force_feedback: bool,
+        clears: &[(ResourceId, ImageRange)],
+    ) -> Result<PassState, ()> {
+        let ts = &input.targets[target as usize];
+        let mut ps = PassState { target, att: [(0, 0, 0, 0, 0, Layout::Undefined); 18], n: 0, depth_layout: None };
+        let overlaps = |res: ResourceId, r: &ImageRange, any_write: &mut bool| -> bool {
+            let mut hit = false;
+            for s in &self.subs {
+                if s.image && !s.heap && s_res(s) == res && r.aspects & s.aspect != 0 && s.mip == r.mip_base {
+                    if s.lo < r.layer_end() && (r.layer_base as u64) < s.hi {
+                        hit = true;
+                        if s.usage != Usage::Sampled {
+                            *any_write = true;
+                        }
+                    }
+                }
+            }
+            hit
+        };
+        let resolve_layout = |res: ResourceId, r: &ImageRange, normal: Layout| -> Result<Layout, ()> {
+            let mut w = false;
+            if overlaps(res, r, &mut w) {
+                if allow_feedback { Ok(Layout::FeedbackLoop) } else { Err(()) }
+            } else {
+                Ok(normal)
+            }
+        };
+        for a in ts.color.iter().flatten() {
+            let layout = resolve_layout(a.res, &a.range, Layout::ColorAttachment)?;
+            push_att(&mut ps, a.res, &a.range, layout);
+            if let Some((rr, rg)) = a.resolve {
+                push_att(&mut ps, rr, &rg, resolve_layout(rr, &rg, Layout::ColorAttachment)?);
+            }
+        }
+        if let Some(a) = ts.depth {
+            let mut w = false;
+            let cleared = clears.iter().any(|c| c.0 == a.res && c.1 == a.range);
+            let hit = overlaps(a.res, &a.range, &mut w);
+            let layout = if hit {
+                if depth != DepthUse::ReadWrite && !w && !cleared && !force_feedback {
+                    Layout::DepthReadOnly
+                } else if allow_feedback {
+                    Layout::FeedbackLoop
+                } else {
+                    return Err(());
+                }
+            } else if depth == DepthUse::ReadOnly && !cleared {
+                Layout::DepthReadOnly
+            } else {
+                Layout::DepthAttachment
+            };
+            ps.depth_layout = Some(layout);
+            push_att(&mut ps, a.res, &a.range, layout);
+            if let Some((rr, rg)) = a.resolve {
+                push_att(&mut ps, rr, &rg, resolve_layout(rr, &rg, Layout::DepthAttachment)?);
+            }
+        }
+        Ok(ps)
+    }
+
+    /// Open a pass node and register its attachment accesses (load ops decided here).
+    fn open_pass(&mut self, input: &PlanInput, ps: PassState, clears: Option<(&[(ResourceId, ImageRange)], u32)>, out: &mut Plan) {
+        let ts = input.targets[ps.target as usize];
+        self.open_node(NodeKind::Pass, None, out);
+        let pass_idx = out.passes.len() as u32;
+        self.open.as_mut().map(|n| n.pass = pass_idx);
+        let mut info = PassInfo { target: ps.target, color: [None; 8], depth: None };
+        let mut att_subs: [Option<Sub>; 64] = [None; 64];
+        let mut na = 0usize;
+        let mut mk = |this: &mut Self, a: &Attachment, layout: Layout, role: AttachRole, out: &mut Plan| -> AttachmentPlan {
+            let clear_op = clears.and_then(|(c, first)| {
+                c.iter().position(|x| x.0 == a.res && x.1 == a.range).map(|k| first + k as u32)
+            });
+            let written = this.range_written(a.res, &a.range);
+            let load = if let Some(op) = clear_op {
+                out.stats.folded_clears += 1;
+                LoadOp::Clear { op }
+            } else if !written && role != AttachRole::Resolve {
+                out.stats.load_dont_care += 1;
+                LoadOp::DontCare
+            } else {
+                LoadOp::Load
+            };
+            let store = if role == AttachRole::DepthRo { StoreOp::None } else { StoreOp::Store };
+            let mut sem = attach_sem(role);
+            if layout == Layout::FeedbackLoop {
+                // Draws in the pass may sample or write it from shaders: the pass-start barrier
+                // must already cover those stages.
+                sem.stage |= stage::PRE_RASTER | stage::FRAGMENT;
+                sem.access |= access::SAMPLED_READ | access::STORAGE_READ | access::STORAGE_WRITE;
+            }
+            let discard = !matches!(load, LoadOp::Load) && role != AttachRole::Resolve;
+            for ab in aspect_bits(a.range.aspects) {
+                let t = this.track(a.res, plane(aspect_index(ab), a.range.mip_base), true);
+                if na < att_subs.len() {
+                    att_subs[na] = Some(Sub {
+                        track: t,
+                        res: a.res,
+                        lo: a.range.layer_base as u64,
+                        hi: a.range.layer_end(),
+                        stage: sem.stage,
+                        access: sem.access,
+                        read: sem.read,
+                        write: sem.write,
+                        layout,
+                        image: true,
+                        attach: true,
+                        feedback_ok: false,
+                        discard,
+                        heap: false,
+                        usage: Usage::Storage,
+                        aspect: ab,
+                        mip: a.range.mip_base,
+                    });
+                    na += 1;
+                }
+            }
+            AttachmentPlan { res: a.res, range: a.range, layout, load, store, resolve: a.resolve, resolve_layout: Layout::Undefined }
+        };
+        let mut k = 0usize;
+        for (slot, a) in ts.color.iter().enumerate() {
+            if let Some(a) = a {
+                let layout = ps.att[k].5;
+                k += 1;
+                let mut ap = mk(self, a, layout, AttachRole::Color, out);
+                if let Some((rr, rg)) = a.resolve {
+                    let ra = Attachment { res: rr, range: rg, resolve: None };
+                    let rl = ps.att[k].5;
+                    let _ = mk(self, &ra, rl, AttachRole::Resolve, out);
+                    k += 1;
+                    ap.resolve = Some((rr, rg));
+                    ap.resolve_layout = rl;
+                }
+                info.color[slot] = Some(ap);
+            }
+        }
+        if let Some(a) = ts.depth {
+            let layout = ps.depth_layout.unwrap_or(Layout::DepthAttachment);
+            let role = if layout == Layout::DepthReadOnly { AttachRole::DepthRo } else { AttachRole::DepthRw };
+            let mut ap = mk(self, &a, layout, role, out);
+            if let Some((rr, rg)) = a.resolve {
+                let ra = Attachment { res: rr, range: rg, resolve: None };
+                // The depth resolve entries follow the depth entries in `ps.att`.
+                let rl = ps.att[..ps.n].iter().rev().find(|x| x.0 == rr).map_or(Layout::DepthAttachment, |x| x.5);
+                let _ = mk(self, &ra, rl, AttachRole::Resolve, out);
+                ap.resolve = Some((rr, rg));
+                ap.resolve_layout = rl;
+            }
+            info.depth = Some(ap);
+        }
+        out.passes.push(info);
+        self.pass = Some(ps);
+        // Attachment subs go first so op subs see their layouts.
+        let base = self.subs.len();
+        for s in att_subs[..na].iter().flatten() {
+            self.subs.push(*s);
+        }
+        self.subs.rotate_left(base);
+        let _ = base;
+    }
+
+    fn range_written(&mut self, res: ResourceId, r: &ImageRange) -> bool {
+        for ab in aspect_bits(r.aspects) {
+            let t = self.track(res, plane(aspect_index(ab), r.mip_base), true) as usize;
+            let segs = &self.tracks[t].segs;
+            let lo = r.layer_base as u64;
+            let hi = r.layer_end();
+            let a = segs.partition_point(|s| s.hi <= lo);
+            for s in &segs[a..] {
+                if s.lo >= hi {
+                    break;
+                }
+                if s.written {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self, input: &PlanInput, i: u32, op: Op, info: OpInfo, out: &mut Plan) {
+        let acc = input.op_accesses(&op);
+        let img = match (acc.len(), acc.first()) {
+            (1, Some(a)) => match a.range {
+                Range::Image(r) if a.usage == Usage::TransferDst => Some((a.res, r)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((res, r)) = img {
+            // In-pass clear of a current attachment.
+            if let (Some(n), Some(ps)) = (&self.open, &self.pass) {
+                if n.kind == NodeKind::Pass && n.safe.is_none() {
+                    let ts = &input.targets[ps.target as usize];
+                    let hit_color = ts.color.iter().flatten().any(|a| a.res == res && a.range == r);
+                    let hit_depth = ts.depth.is_some_and(|a| a.res == res && a.range == r)
+                        && ps.depth_layout != Some(Layout::DepthReadOnly);
+                    if (hit_color || hit_depth) && !self.need_full(&info) {
+                        if let Some(n) = self.open.as_mut() {
+                            n.gpu_ops += 1;
+                        }
+                        out.stats.in_pass_clears += 1;
+                        return;
+                    }
+                }
+            }
+            // Fold into the next pass's load op.
+            if self.cfg.fold_clears {
+                if let Some((j, target, depth)) = self.fold_lookahead(input, i) {
+                    let mut clears: [(ResourceId, ImageRange); 8] = [(0, ImageRange::color(0, 1)); 8];
+                    let nc = (j - i) as usize;
+                    for k in 0..nc {
+                        let o = input.ops[(i as usize) + k];
+                        let a = input.op_accesses(&o)[0];
+                        if let Range::Image(r) = a.range {
+                            clears[k] = (a.res, r);
+                        }
+                    }
+                    // Layouts come from the draw that follows; build its subs to detect overlaps.
+                    let draw = input.ops[j as usize];
+                    self.rebuild(input, &draw);
+                    if let Ok(ps) = self.pass_layouts(input, target, depth, draw.flags & op_flags::FEEDBACK != 0, false, &clears[..nc]) {
+                        if self.open.is_some() {
+                            out.stats.split_change += 1;
+                            self.close(i, out);
+                        }
+                        self.maybe_size_cut(out);
+                        self.subs.clear();
+                        self.open_pass(input, ps, Some((&clears[..nc], i)), out);
+                        let need = self.need_full(&info);
+                        // Only the attachment subs: the clear itself is the load op.
+                        self.apply(i, &op, OpInfo::default(), need, out);
+                        return;
+                    }
+                    self.rebuild(input, &op);
+                }
+            }
+        }
+        self.group_op(i, &op, info, out);
+    }
+
+    /// Clears `i..j` all target attachments of the draw at `j` (which opens a new pass).
+    fn fold_lookahead(&self, input: &PlanInput, i: u32) -> Option<(u32, u32, DepthUse)> {
+        let n = input.ops.len() as u32;
+        let mut j = i;
+        while j < n && j - i < 8 {
+            let o = &input.ops[j as usize];
+            if !matches!(o.kind, OpKind::Clear { .. }) || o.safe.is_some() {
+                break;
+            }
+            j += 1;
+        }
+        if j >= n || j == i {
+            return None;
+        }
+        let d = &input.ops[j as usize];
+        let OpKind::Draw { target, depth } = d.kind else { return None };
+        if d.safe.is_some() || !self.target_ok[target as usize] {
+            return None;
+        }
+        if let Some(ps) = &self.pass {
+            if self.open.as_ref().is_some_and(|n| n.kind == NodeKind::Pass) && Self::same_target(input, ps.target, target) {
+                return None;
+            }
+        }
+        let ts = &input.targets[target as usize];
+        for k in i..j {
+            let o = &input.ops[k as usize];
+            let acc = input.op_accesses(o);
+            if acc.len() != 1 || acc[0].usage != Usage::TransferDst {
+                return None;
+            }
+            let Range::Image(r) = acc[0].range else { return None };
+            let res = acc[0].res;
+            let hit = ts.color.iter().flatten().any(|a| a.res == res && a.range == r)
+                || ts.depth.is_some_and(|a| a.res == res && a.range == r);
+            if !hit {
+                return None;
+            }
+            // No two clears of the same attachment.
+            for m in i..k {
+                let a2 = input.op_accesses(&input.ops[m as usize])[0];
+                if a2.res == res && a2.range == acc[0].range {
+                    return None;
+                }
+            }
+        }
+        Some((j, target, depth))
+    }
+
+    // ------------------------------------------------------------------ safe lane
+
+    fn safe_op(&mut self, input: &PlanInput, i: u32, op: Op, reason: SafeReason, info: OpInfo, out: &mut Plan) {
+        out.stats.safe_lane += 1;
+        if let Some(c) = out.stats.safe_by_reason.get_mut(reason.index()) {
+            *c += 1;
+        }
+        if self.open.is_some() {
+            out.stats.split_full += 1;
+            self.close(i, out);
+        }
+        self.maybe_size_cut(out);
+        match op.kind {
+            OpKind::Draw { target, depth } if reason != SafeReason::InvalidTarget => {
+                let ps = self.pass_layouts(input, target, depth, true, true, &[]).unwrap_or_else(|_| unreachable_ps(target));
+                self.open_pass(input, ps, None, out);
+                let _ = Self::fit_subs_to_pass(&mut self.subs, &ps, true);
+            }
+            OpKind::Draw { .. } => {
+                self.subs.clear();
+                self.open_node(NodeKind::Empty, None, out);
+            }
+            OpKind::Present => self.open_node(NodeKind::Present, None, out),
+            _ => self.open_node(NodeKind::Group, None, out),
+        }
+        if let Some(n) = self.open.as_mut() {
+            n.safe = Some(reason);
+        }
+        self.apply(i, &op, info, true, out);
+        self.close_safe(i + 1, out);
+        if op.kind == OpKind::Present {
+            self.cut(out);
+        }
+    }
+
+    // ------------------------------------------------------------------ sub-accesses
+
+    fn build_subs(&mut self, input: &PlanInput, op: &Op) -> OpInfo {
+        let mut info = OpInfo::default();
+        for a in input.op_accesses(op) {
+            let Some(sem) = access_sem(&op.kind, a) else {
+                info.invalid = true;
+                continue;
+            };
+            match a.range {
+                Range::Memory => {
+                    if sem.read {
+                        info.wild_r |= sem.stage;
+                    }
+                    if sem.write {
+                        info.wild_w |= sem.stage;
+                    }
+                }
+                Range::ImageHeap => info.heap |= sem.stage,
+                _ if a.flags & access_flags::CPU_ONLY != 0 && !sem.write => {}
+                Range::Buffer { offset, len } => {
+                    let t = self.track(a.res, BUFFER_PLANE, false);
+                    let res = a.res;
+                    if sem.read {
+                        info.buf_r |= sem.stage;
+                    }
+                    if sem.write {
+                        info.buf_w |= sem.stage;
+                    }
+                    self.subs.push(Sub {
+                        track: t,
+                        res,
+                        lo: offset,
+                        hi: offset.saturating_add(len),
+                        stage: sem.stage,
+                        access: sem.access,
+                        read: sem.read,
+                        write: sem.write,
+                        layout: Layout::Undefined,
+                        image: false,
+                        attach: false,
+                        feedback_ok: false,
+                        discard: false,
+                        heap: false,
+                        usage: a.usage,
+                        aspect: 0,
+                        mip: 0,
+                    });
+                }
+                Range::Image(r) => {
+                    if sem.write {
+                        info.image_write = true;
+                    }
+                    for ab in aspect_bits(r.aspects) {
+                        for mip in r.mip_base..r.mip_base + r.mip_count {
+                            let t = self.track(a.res, plane(aspect_index(ab), mip), true);
+                            self.subs.push(Sub {
+                                track: t,
+                                res: a.res,
+                                lo: r.layer_base as u64,
+                                hi: r.layer_end(),
+                                stage: sem.stage,
+                                access: sem.access,
+                                read: sem.read,
+                                write: sem.write,
+                                layout: preferred_layout(a.usage, ab),
+                                image: true,
+                                attach: false,
+                                feedback_ok: false,
+                                discard: false,
+                                heap: false,
+                                usage: a.usage,
+                                aspect: ab,
+                                mip,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        info
+    }
+
+    /// Two accesses of one op on overlapping image ranges with different layouts: General.
+    fn resolve_op_layouts(&mut self) {
+        let n = self.subs.len();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for x in 0..n {
+                if !self.subs[x].image || self.subs[x].attach {
+                    continue;
+                }
+                for y in x + 1..n {
+                    let (a, b) = (self.subs[x], self.subs[y]);
+                    if b.image && !b.attach && a.track == b.track && a.lo < b.hi && b.lo < a.hi && a.layout != b.layout {
+                        self.subs[x].layout = Layout::General;
+                        self.subs[y].layout = Layout::General;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ probe and apply
+
+    /// True if some sub conflicts with an access inside the open node.
+    fn probe(&self, out: &Plan) -> bool {
+        let cur = self.cur_id(out);
+        for s in &self.subs {
+            let segs = &self.tracks[s.track as usize].segs;
+            let a = segs.partition_point(|g| g.hi <= s.lo);
+            for g in &segs[a..] {
+                if g.lo >= s.hi {
+                    break;
+                }
+                let w_exists = g.w_node != NO_NODE;
+                let w_in = w_exists && g.w_node == cur && !g.w_pre;
+                let r_in = g.r_stage != 0 && g.r_node == cur;
+                let need_trans = s.image && g.layout != s.layout;
+                if need_trans {
+                    let heap_in = self.heap_r_stage != 0 && self.heap_r_node == cur;
+                    if w_in || r_in || heap_in || (g.w_pre && g.trans_node == cur) {
+                        return true;
+                    }
+                    continue;
+                }
+                if w_in && !(s.feedback_ok && g.w_attach) {
+                    return true;
+                }
+                if s.write && r_in {
+                    return true;
+                }
+            }
+            if s.image && s.write && self.heap_r_stage != 0 && self.heap_r_node == cur {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply(&mut self, i: u32, op: &Op, info: OpInfo, need_full: bool, out: &mut Plan) {
+        if let Some(n) = self.open.as_mut() {
+            n.gpu_ops += 1;
+        }
+        self.apply_inner(info, need_full, out);
+        let _ = (i, op);
+    }
+
+    /// Phase A (barriers against the pre-op state), then phase B (state update).
+    fn apply_inner(&mut self, info: OpInfo, need_full: bool, out: &mut Plan) {
+        let cur = self.cur_id(out);
+        if need_full {
+            if let Some(n) = self.open.as_mut() {
+                n.full = true;
+            }
+            self.full_node = cur;
+            self.wild.full_at(cur);
+            self.force_full = false;
+        }
+        if info.wild_r | info.wild_w != 0 {
+            out.stats.wildcard_ops += 1;
+        }
+        if info.heap != 0 {
+            out.stats.heap_read_ops += 1;
+        }
+        let full = self.full_node;
+        let mut g = MemBarrier::default();
+        // Phase A.
+        for si in 0..self.subs.len() {
+            let s = self.subs[si];
+            let tr = &mut self.tracks[s.track as usize];
+            let (res, pl) = (tr.res, tr.plane);
+            let (a, b) = split_range(&mut tr.segs, s.lo, s.hi);
+            for gi in a..b {
+                let seg = &mut tr.segs[gi];
+                seg.norm(full);
+                let w_exists = seg.w_node != NO_NODE;
+                if s.image && seg.layout != s.layout {
+                    let old = if !seg.written || s.discard { Layout::Undefined } else { seg.layout };
+                    let mut src_stage = (if w_exists { seg.w_stage } else { 0 }) | seg.r_stage;
+                    // A transition is a write: it must also follow image-heap reads.
+                    if self.heap_r_stage != 0 {
+                        src_stage |= self.heap_r_stage;
+                    }
+                    let src_access = if w_exists { seg.w_access & access::WRITES } else { 0 };
+                    self.trans.push(ImageBarrier {
+                        res,
+                        aspect: aspect_bit_of_plane(pl),
+                        layer_base: seg.lo as u16,
+                        layer_count: (seg.hi.min(MAX_LAYERS as u64) - seg.lo) as u16,
+                        old,
+                        new: s.layout,
+                        mip_base: pl % MAX_MIPS,
+                        mip_count: 1,
+                        src_stage,
+                        src_access,
+                        dst_stage: s.stage,
+                        dst_access: s.access,
+                    });
+                    seg.trans = (self.trans.len() - 1) as u32;
+                    seg.trans_node = cur;
+                    seg.layout = s.layout;
+                    seg.w_node = cur;
+                    seg.w_pre = true;
+                    seg.w_attach = false;
+                    seg.w_stage = s.stage;
+                    seg.w_access = 0;
+                    seg.vis = [0; stage::COUNT];
+                    for st in stage_indices(s.stage) {
+                        seg.vis[st] = s.access;
+                    }
+                    seg.r_stage = 0;
+                    seg.r_ord = [0; stage::COUNT];
+                    // Its visibility is limited to this op's stages: heap reads must re-check.
+                    if !tr.dirty {
+                        tr.dirty = true;
+                        self.heap_dirty.push(s.track);
+                    }
+                    continue;
+                }
+                let w_in = w_exists && seg.w_node == cur && !seg.w_pre;
+                if w_exists && !(w_in && s.feedback_ok && seg.w_attach) && !covered(&seg.vis, s.stage, s.access) {
+                    if seg.w_pre && seg.trans_node == cur {
+                        let e = &mut self.trans[seg.trans as usize];
+                        e.dst_stage |= s.stage;
+                        e.dst_access |= s.access;
+                    } else {
+                        g.src_stage |= seg.w_stage;
+                        g.src_access |= seg.w_access & access::WRITES;
+                        g.dst_stage |= s.stage;
+                        g.dst_access |= s.access;
+                    }
+                    for st in stage_indices(s.stage) {
+                        seg.vis[st] |= s.access;
+                    }
+                }
+                if s.write && seg.r_stage != 0 {
+                    let mut un = 0;
+                    for r in stage_indices(seg.r_stage) {
+                        if seg.r_ord[r] & s.stage != s.stage {
+                            un |= 1 << r;
+                            seg.r_ord[r] |= s.stage;
+                        }
+                    }
+                    if un != 0 {
+                        g.src_stage |= un;
+                        g.dst_stage |= s.stage;
+                    }
+                }
+            }
+            if s.image && s.write && self.heap_r_stage != 0 {
+                if self.heap_r_node < full {
+                    self.heap_r_ord = [stage::ALL; stage::COUNT];
+                }
+                let mut un = 0;
+                for r in stage_indices(self.heap_r_stage) {
+                    if self.heap_r_ord[r] & s.stage != s.stage {
+                        un |= 1 << r;
+                        self.heap_r_ord[r] |= s.stage;
+                    }
+                }
+                if un != 0 {
+                    g.src_stage |= un;
+                    g.dst_stage |= s.stage;
+                }
+            }
+        }
+        if info.heap != 0 {
+            // Heap-read tracks are clean now (sampleable, visible to every shader stage).
+            let subs = &self.subs;
+            let tracks = &mut self.tracks;
+            self.heap_dirty.retain(|&t| {
+                let cleaned = subs.iter().any(|s| s.heap && s.track == t);
+                if cleaned {
+                    tracks[t as usize].dirty = false;
+                }
+                !cleaned
+            });
+        }
+        // Phase B: writes, then reads.
+        for pass_writes in [true, false] {
+            for si in 0..self.subs.len() {
+                let s = self.subs[si];
+                if s.write != pass_writes || (!s.write && !s.read) {
+                    continue;
+                }
+                let t = s.track as usize;
+                let tr = &mut self.tracks[t];
+                let (a, b) = split_range(&mut tr.segs, s.lo, s.hi);
+                for seg in &mut tr.segs[a..b] {
+                    if s.write && s.feedback_ok && seg.w_attach && seg.w_node == cur && !seg.w_pre {
+                        // Feedback write onto an attachment of this pass: the attachment write
+                        // (and the store at pass end) stays the last write; widen it.
+                        seg.w_stage |= s.stage;
+                        seg.w_access |= s.access & access::WRITES;
+                        continue;
+                    }
+                    if s.write {
+                        seg.w_node = cur;
+                        seg.w_pre = false;
+                        seg.w_attach = s.attach;
+                        seg.w_stage = s.stage;
+                        seg.w_access = s.access & access::WRITES;
+                        seg.vis = [0; stage::COUNT];
+                        seg.r_stage = 0;
+                        seg.r_ord = [0; stage::COUNT];
+                        seg.written = true;
+                        seg.trans_node = NO_NODE;
+                        seg.trans = NO_IDX;
+                    } else {
+                        seg.r_stage |= s.stage;
+                        seg.r_node = cur;
+                        for st in stage_indices(s.stage) {
+                            seg.r_ord[st] = 0;
+                        }
+                    }
+                }
+                merge_around(&mut tr.segs, a, b);
+                if tr.image && !tr.dirty {
+                    let ab = aspect_bit_of_plane(tr.plane);
+                    if s.write || !tr.segs.iter().all(|g| g.lo >= MAX_LAYERS as u64 || untouched(g) || sampleable(g.layout, ab)) {
+                        tr.dirty = true;
+                        self.heap_dirty.push(t as u32);
+                    }
+                }
+            }
+        }
+        // Transitions without a write (layout changes for reads) can also make a track dirty.
+        for si in 0..self.subs.len() {
+            let s = self.subs[si];
+            if s.image && !s.write && !sampleable(s.layout, s.aspect) {
+                let t = s.track as usize;
+                if !self.tracks[t].dirty {
+                    self.tracks[t].dirty = true;
+                    self.heap_dirty.push(t as u32);
+                }
+            }
+        }
+        if info.heap != 0 {
+            self.heap_r_stage |= info.heap;
+            self.heap_r_node = cur;
+            for st in stage_indices(info.heap) {
+                self.heap_r_ord[st] = 0;
+            }
+        }
+        // Wildcard bookkeeping.
+        let w = &mut self.wild;
+        w.cur_bw |= info.buf_w;
+        w.cur_br |= info.buf_r;
+        w.cur_ww |= info.wild_w;
+        w.cur_wr |= info.wild_r;
+        if info.buf_w | info.buf_r | info.wild_w | info.wild_r != 0 {
+            w.cur_max = cur;
+        }
+        if let Some(n) = self.open.as_mut() {
+            n.g.src_stage |= g.src_stage;
+            n.g.src_access |= g.src_access;
+            n.g.dst_stage |= g.dst_stage;
+            n.g.dst_access |= g.dst_access;
+        }
+    }
+
+    // ------------------------------------------------------------------ nodes and batches
+
+    fn open_node(&mut self, kind: NodeKind, safe: Option<SafeReason>, _out: &mut Plan) {
+        debug_assert!(self.open.is_none());
+        self.trans.clear();
+        if kind != NodeKind::Pass {
+            self.pass = None;
+        }
+        self.open = Some(NodeBuild {
+            kind,
+            start: self.pending_start,
+            gpu_ops: 0,
+            pass: NONE,
+            safe,
+            g: MemBarrier::default(),
+            full: false,
+            hint: self.hint_open,
+        });
+    }
+
+    fn finish_barriers(&mut self, out: &mut Plan, full: bool, g: MemBarrier) -> BarrierSet {
+        let img_start = out.image_barriers.len() as u32;
+        // Merge transitions of adjacent mips with the same (res, aspect, layers, layouts).
+        self.trans.sort_unstable_by_key(|b| (b.res, b.aspect, b.layer_base, b.layer_count, b.old, b.new, b.mip_base));
+        let mut k = 0;
+        while k < self.trans.len() {
+            let mut b = self.trans[k];
+            let mut j = k + 1;
+            while j < self.trans.len() {
+                let c = self.trans[j];
+                if (c.res, c.aspect, c.layer_base, c.layer_count, c.old, c.new) == (b.res, b.aspect, b.layer_base, b.layer_count, b.old, b.new)
+                    && c.mip_base == b.mip_base + b.mip_count
+                {
+                    b.mip_count += 1;
+                    b.src_stage |= c.src_stage;
+                    b.src_access |= c.src_access;
+                    b.dst_stage |= c.dst_stage;
+                    b.dst_access |= c.dst_access;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            out.image_barriers.push(b);
+            k = j;
+        }
+        self.trans.clear();
+        let global = if full {
+            Some(MemBarrier { src_stage: stage::ALL, src_access: access::ALL, dst_stage: stage::ALL, dst_access: access::ALL })
+        } else if g.is_empty() {
+            None
+        } else {
+            Some(g)
+        };
+        BarrierSet { global, img_start, img_len: out.image_barriers.len() as u32 - img_start }
+    }
+
+    fn close(&mut self, end: u32, out: &mut Plan) {
+        let Some(n) = self.open.take() else { return };
+        let end = end.max(n.start);
+        let pre = self.finish_barriers(out, n.full, n.g);
+        self.count_hint(&pre, n.hint, out);
+        self.push_node(n, end, pre, BarrierSet { img_start: out.image_barriers.len() as u32, ..Default::default() }, out);
+    }
+
+    fn close_safe(&mut self, end: u32, out: &mut Plan) {
+        let Some(n) = self.open.take() else { return };
+        let pre = self.finish_barriers(out, true, n.g);
+        self.count_hint(&pre, n.hint, out);
+        let post = BarrierSet {
+            global: Some(MemBarrier { src_stage: stage::ALL, src_access: access::ALL, dst_stage: stage::ALL, dst_access: access::ALL }),
+            img_start: out.image_barriers.len() as u32,
+            img_len: 0,
+        };
+        let id = self.cur_id(out);
+        self.push_node(n, end, pre, post, out);
+        self.full_node = id + 1;
+        self.wild.full_at(id + 1);
+        self.wild.cur_bw = 0;
+        self.wild.cur_br = 0;
+        self.wild.cur_ww = 0;
+        self.wild.cur_wr = 0;
+    }
+
+    fn count_hint(&self, pre: &BarrierSet, hint: bool, out: &mut Plan) {
+        if !pre.is_empty() {
+            if hint {
+                out.stats.hints_with_barrier += 1;
+            } else {
+                out.stats.barriers_without_hint += 1;
+            }
+        }
+    }
+
+    fn push_node(&mut self, n: NodeBuild, end: u32, pre: BarrierSet, post: BarrierSet, out: &mut Plan) {
+        match n.kind {
+            NodeKind::Pass => out.stats.passes += 1,
+            NodeKind::Group => out.stats.groups += 1,
+            NodeKind::Empty => out.stats.empty_nodes += 1,
+            NodeKind::Present => {}
+        }
+        out.nodes.push(Node {
+            kind: n.kind,
+            ops_start: n.start,
+            ops_end: end,
+            gpu_ops: n.gpu_ops,
+            pre,
+            post,
+            pass: n.pass,
+            safe: n.safe,
+        });
+        self.pending_start = end;
+        if n.kind != NodeKind::Pass {
+            self.pass = None;
+        }
+    }
+
+    fn push_empty(&mut self, end: u32, out: &mut Plan) {
+        if self.pending_start >= end {
+            return;
+        }
+        let img_start = out.image_barriers.len() as u32;
+        out.stats.empty_nodes += 1;
+        out.nodes.push(Node {
+            kind: NodeKind::Empty,
+            ops_start: self.pending_start,
+            ops_end: end,
+            gpu_ops: 0,
+            pre: BarrierSet { img_start, ..Default::default() },
+            post: BarrierSet { img_start, ..Default::default() },
+            pass: NONE,
+            safe: None,
+        });
+        self.pending_start = end;
+    }
+
+    fn maybe_size_cut(&mut self, out: &mut Plan) {
+        if self.ops_since_cut >= self.cfg.max_batch_ops && self.open.is_none() {
+            out.stats.split_cut += 1;
+            self.cut(out);
+        }
+    }
+
+    fn cut(&mut self, out: &mut Plan) {
+        debug_assert!(self.open.is_none());
+        let node_end = out.nodes.len() as u32;
+        let labels_end = out.labels.len() as u32;
+        // Labels after the last node's end belong to the next batch.
+        let last_op = out.nodes.last().map_or(0, |n| n.ops_end);
+        let mut le = self.batch_labels_start;
+        while le < labels_end && out.labels[le as usize] < last_op {
+            le += 1;
+        }
+        if node_end == self.batch_node_start {
+            return;
+        }
+        out.batches.push(Batch {
+            node_start: self.batch_node_start,
+            node_end,
+            wait: self.batch_wait.take(),
+            labels_start: self.batch_labels_start,
+            labels_len: le - self.batch_labels_start,
+        });
+        out.stats.batches += 1;
+        self.batch_node_start = node_end;
+        self.batch_labels_start = le;
+        self.ops_since_cut = 0;
+    }
+}
+
+fn s_res(s: &Sub) -> ResourceId {
+    s.res
+}
+
+/// Never accessed: no layout, no contents (image layers beyond the real extent look like this).
+fn untouched(g: &Seg) -> bool {
+    g.layout == Layout::Undefined && !g.written && g.w_node == NO_NODE && g.r_stage == 0
+}
+
+fn aspect_bit_of_plane(plane: u8) -> u8 {
+    match plane / MAX_MIPS {
+        0 => aspect::COLOR,
+        1 => aspect::DEPTH,
+        _ => aspect::STENCIL,
+    }
+}
+
+fn push_att(ps: &mut PassState, res: ResourceId, r: &ImageRange, layout: Layout) {
+    for ab in aspect_bits(r.aspects) {
+        if ps.n < ps.att.len() {
+            ps.att[ps.n] = (res, ab, r.mip_base, r.layer_base as u64, r.layer_end(), layout);
+            ps.n += 1;
+        }
+    }
+}
+
+fn unreachable_ps(target: u32) -> PassState {
+    PassState { target, att: [(0, 0, 0, 0, 0, Layout::Undefined); 18], n: 0, depth_layout: None }
+}
+
+/// Split segments so that `[lo, hi)` is covered exactly by `segs[a..b]`.
+fn split_range(segs: &mut Vec<Seg>, lo: u64, hi: u64) -> (usize, usize) {
+    let mut a = segs.partition_point(|s| s.hi <= lo);
+    if segs[a].lo < lo {
+        let mut s2 = segs[a];
+        s2.lo = lo;
+        segs[a].hi = lo;
+        segs.insert(a + 1, s2);
+        a += 1;
+    }
+    let mut b = a;
+    while b < segs.len() && segs[b].lo < hi {
+        b += 1;
+    }
+    if segs[b - 1].hi > hi {
+        let mut s2 = segs[b - 1];
+        s2.lo = hi;
+        segs[b - 1].hi = hi;
+        segs.insert(b, s2);
+    }
+    (a, b)
+}
+
+fn merge_around(segs: &mut Vec<Seg>, a: usize, b: usize) {
+    let mut i = a.saturating_sub(1);
+    let mut end = (b + 1).min(segs.len());
+    while i + 1 < end {
+        if segs[i].same_state(&segs[i + 1]) {
+            segs[i].hi = segs[i + 1].hi;
+            segs.remove(i + 1);
+            end -= 1;
+        } else {
+            i += 1;
+        }
+    }
+}
