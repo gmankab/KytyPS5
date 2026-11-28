@@ -4,24 +4,27 @@
 //! What is written:
 //! - every intake event the pipeline was fed, in order (including the resync submits the
 //!   observer synthesises), with the fields exactly as fed, so the replay feeds identical events;
-//! - every guest page the pipeline read, copied **at the moment of the read** on the scan
-//!   thread: the first read of a page in an event takes a whole-page copy through the host's
-//!   read callback; the pipeline is then served from that copy for the rest of the event. A
-//!   page first seen becomes a baseline page; a later copy that differs from the last recorded
-//!   version becomes a delta at that event;
+//! - every guest page the pipeline read, as of the event that read it: each read is served
+//!   with fresh host bytes ("now", exactly what the normal live path reads), and those bytes
+//!   are kept in a per-event copy of the page (the first touch copies the whole page). At the
+//!   end of the event each touched page is recorded: a page seen for the first time becomes a
+//!   baseline page, a page that differs from its last recorded version a delta at that event;
 //! - one frame per graphics submit (the title submits once per frame).
 //!
 //! Consistency, stated plainly:
-//! - GUARANTEED: the replay sees byte for byte what the live pipeline saw, per page and per
-//!   event, because the live pipeline itself read the recorded copies. Op counts, register
-//!   writes and register hashes of a replay must therefore be identical; any difference is a
-//!   determinism bug in the pipeline or the trace plumbing.
-//! - NOT GUARANTEED: that what the live pipeline saw is the state the GPU would have seen at
-//!   release time. The scan lags the release by ~2 ms, game threads keep writing, and a page
-//!   copy is not atomic against a concurrent writer (a torn page is recorded torn, and replayed
-//!   torn). Released command bytes are final by the title's protocol, so this matters only for
-//!   bytes read beyond the released range (the walk reading a not-yet-patched REWIND) and for
-//!   tables a game thread rewrites after release.
+//! - The live pipeline sees what it always sees (fresh bytes), so recording does not change
+//!   the live result. (A first version served the whole event from the first page copy; a
+//!   walk then mixed stale and fresh pages and hit ~5 decode errors per recording.)
+//! - The replay sees, per page and event, the NEWEST bytes the live pipeline read in that
+//!   event. It differs from live only where the same bytes were read twice in one event and
+//!   changed in between (counted: `refreshed_reads`); a page copy is not atomic against a
+//!   concurrent writer either (a torn page is recorded torn and replayed torn). Identity of the
+//!   replay's op counts, register writes and segment hashes with live is therefore a real
+//!   check, not true by construction.
+//! - NOT GUARANTEED: that the bytes the live pipeline read are the state the GPU would see at
+//!   release time: the scan lags the release by ~2 ms and game threads keep writing. Released
+//!   command bytes are final by the title's protocol; bytes beyond the released range (a walk
+//!   reading a REWIND not yet released) and tables a game thread rewrites after release are not.
 //! - Pages the pipeline did not read are not in the trace; a later stage that reads more needs
 //!   a new recording (or `psvi-trace add-pages` from another source).
 //!
@@ -45,6 +48,11 @@ pub struct RecStats {
     pub deltas: u64,
     pub page_copies: u64,
     pub unreadable_pages: u64,
+    /// Reads whose bytes changed since the page was first copied in the same event (the
+    /// trace keeps the newest; an earlier read of those bytes in that event saw older ones).
+    pub refreshed_reads: u64,
+    /// Pages only partly readable (the rest recorded as zeros).
+    pub partial_pages: u64,
 }
 
 pub struct Recorder {
@@ -92,7 +100,7 @@ impl Recorder {
     /// Appends the event as fed to the pipeline and makes it current; returns its trace seq
     /// (the caller feeds the pipeline the event with this seq).
     pub fn begin_event(&mut self, ev: &IntakeEvent, time_ns: u64) -> u64 {
-        self.event_pages.clear();
+        self.flush();
         self.host_seq = ev.seq;
         let Some(w) = self.writer.as_mut() else {
             return self.cur;
@@ -148,17 +156,13 @@ impl Recorder {
         }
     }
 
-    /// The copy of `page` for the current event (taken and recorded on first use).
-    fn page(&mut self, mem: &LiveMemory, page: u64) -> Result<&[u8], MemError> {
-        if !self.event_pages.contains_key(&page) {
-            let mut buf = vec![0u8; PAGE_BYTES as usize].into_boxed_slice();
-            if let Err(e) = mem.host_page(self.host_seq, page, &mut buf) {
-                self.stats.unreadable_pages += 1;
-                return Err(e);
-            }
-            self.stats.page_copies += 1;
+    /// Records the current event's page versions (the newest bytes the pipeline saw in it):
+    /// a page seen for the first time becomes a baseline page, a changed one a delta.
+    fn flush(&mut self) {
+        let cur = self.cur;
+        let pages: Vec<(u64, Box<[u8]>)> = self.event_pages.drain().collect();
+        for (page, buf) in pages {
             let h = psvi_trace::format::hash(&buf);
-            let cur = self.cur;
             let r = match (self.writer.as_mut(), self.last.get(&page)) {
                 (Some(w), None) => {
                     self.stats.pages += 1;
@@ -174,16 +178,13 @@ impl Recorder {
                 self.fail(e.to_string());
             }
             self.last.insert(page, h);
-            self.event_pages.insert(page, buf);
-        }
-        match self.event_pages.get(&page) {
-            Some(b) => Ok(b),
-            None => Err(MemError::Unmapped { addr: page }),
         }
     }
 
-    /// Serves a read from the current event's copies.
-    /// (`_seq` is the pipeline's seq, the trace seq; the host is asked with the event's own.)
+    /// Serves a read with fresh host bytes ("now", as the normal live path sees them) and
+    /// keeps them in the event's copy of the page; the first touch of a page in an event
+    /// copies the whole page. (`_seq` is the pipeline's seq, the trace seq; the host is asked
+    /// with the event's own.)
     pub fn read(
         &mut self,
         mem: &LiveMemory,
@@ -195,19 +196,37 @@ impl Recorder {
             return Err(MemError::Unmapped { addr });
         }
         for (page, off, at, n) in page_pieces(addr, out.len()) {
-            let b = self.page(mem, page).map_err(|e| match e {
-                MemError::Unmapped { .. } | MemError::NotRecorded { .. } => MemError::Unmapped {
-                    addr: page.max(addr),
-                },
-                other => other,
-            })?;
-            out[at..at + n].copy_from_slice(&b[off..off + n]);
+            let piece = &mut out[at..at + n];
+            if let Err(e) = mem.host_page(self.host_seq, page + off as u64, piece) {
+                self.stats.unreadable_pages += 1;
+                return Err(e);
+            }
+            if let Some(b) = self.event_pages.get_mut(&page) {
+                if b[off..off + n] != *piece {
+                    self.stats.refreshed_reads += 1;
+                    b[off..off + n].copy_from_slice(piece);
+                }
+            } else {
+                let mut buf = vec![0u8; PAGE_BYTES as usize].into_boxed_slice();
+                if mem.host_page(self.host_seq, page, &mut buf).is_ok() {
+                    self.stats.page_copies += 1;
+                    // The bytes served win over the page copy taken a moment later.
+                    buf[off..off + n].copy_from_slice(piece);
+                    self.event_pages.insert(page, buf);
+                } else {
+                    // Part of the page is unreadable: keep what was read, zeros elsewhere.
+                    buf[off..off + n].copy_from_slice(piece);
+                    self.stats.partial_pages += 1;
+                    self.event_pages.insert(page, buf);
+                }
+            }
         }
         Ok(())
     }
 
     /// Writes the frame table and `trace.hdr`.
     pub fn finish(&mut self) -> Result<psvi_trace::WriteStats, String> {
+        self.flush();
         let mut w = self.writer.take().ok_or("already finished")?;
         for f in &self.frames {
             w.add_frame(*f);
