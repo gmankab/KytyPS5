@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/psvi-capture", "crates/psvi-pm4", "crates/psvi-cli"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,8 +16,16 @@ memmap2 = "0.9"
 zstd = { version = "0.13", default-features = false }
 serde_json = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+psvi-host = { path = "crates/psvi-host" }
+psvi-trace = { path = "crates/psvi-trace" }
+libloading = "0.8"
+libc = "0.2"
 psvi-sync = { path = "crates/psvi-sync" }
+psvi-vk = { path = "crates/psvi-vk" }
+ash = "0.38"
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }
 loom = "0.7"
 
 [profile.release]
