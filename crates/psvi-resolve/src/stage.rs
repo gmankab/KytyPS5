@@ -170,6 +170,8 @@ pub struct ResolveStage<'p> {
     pub counters: StageCounters,
     /// Nanoseconds in the parallel phase and in the post-pass (cumulative).
     pub phase_ns: [u64; 2],
+    /// Frame of the last committed op (image-heap ageing by `OpId::frame`).
+    last_frame: Option<psvi_ir::FrameIndex>,
 }
 
 impl<'p> ResolveStage<'p> {
@@ -191,6 +193,7 @@ impl<'p> ResolveStage<'p> {
             threads: 1,
             counters: StageCounters::default(),
             phase_ns: [0; 2],
+            last_frame: None,
         })
     }
 
@@ -231,6 +234,17 @@ impl<'p> ResolveStage<'p> {
     /// A range the command processor wrote (CP writes are not GPU-shader writes).
     pub fn cp_wrote(&mut self, address: u64, bytes: u64) {
         self.heap_state().note_range(address, bytes);
+    }
+
+    /// Keep every snapshot (ignore the segments' retirement watermarks): for harnesses that
+    /// resolve old ops again.
+    pub fn keep_snapshots(&mut self, keep: bool) {
+        self.snapshots.keep_all = keep;
+    }
+
+    /// (group versions, snapshots, register files) held.
+    pub fn snapshot_counts(&self) -> (usize, usize, usize) {
+        self.snapshots.len()
     }
 
     /// The register file of a snapshot (pre-pass; built once per snapshot).
@@ -420,6 +434,21 @@ impl<'p> ResolveStage<'p> {
         results
     }
 
+    /// Image-heap ageing at frame boundaries (`OpId::frame`, the scan's flip-based frame):
+    /// one `suspend_point` per frame passed since the last op.
+    fn age_to(&mut self, frame: psvi_ir::FrameIndex) {
+        match self.last_frame {
+            Some(l) if frame > l => {
+                for _ in 0..(frame - l).min(64) {
+                    self.heap_state().suspend_point();
+                }
+                self.last_frame = Some(frame);
+            }
+            None => self.last_frame = Some(frame),
+            _ => {}
+        }
+    }
+
     /// Post-pass of one op: decisions in op order, replay of order-dependent answers, output.
     #[allow(clippy::too_many_arguments)]
     fn commit(
@@ -434,6 +463,7 @@ impl<'p> ResolveStage<'p> {
         legacy: Option<&mut Vec<old::GuestAccess>>,
     ) -> OpResult {
         let mut res = OpResult::default();
+        self.age_to(it.id.frame);
         let serial_w = threads; // the worker kept for serial redos
         if wi >= threads {
             // Not produced (cannot happen unless a worker failed): resolve serially.

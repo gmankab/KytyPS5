@@ -184,6 +184,10 @@ fn main() -> ExitCode {
         h.memories_moved,
         h.memories_dropped
     );
+    println!(
+        "  snapshot store after the pass: {} group versions, {} snapshots, {} register files",
+        rep.snapshots_held.0, rep.snapshots_held.1, rep.snapshots_held.2
+    );
     for p in &rep.chain_problems {
         println!("  chain: {p}");
     }

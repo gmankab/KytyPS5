@@ -67,11 +67,22 @@ pub struct SnapshotStore {
     groups: HashMap<GroupId, (Group, Arc<[u32]>)>,
     snaps: HashMap<SnapshotId, [GroupId; GROUP_COUNT]>,
     files: HashMap<SnapshotId, Arc<RegFile>>,
+    /// The previous segment's watermark, applied when the next segment arrives (so the ops of
+    /// the segment that carried it are resolved first).
+    pending: Option<psvi_ir::RetireWatermark>,
+    /// Ignore watermarks (a harness that revisits old ops).
+    pub keep_all: bool,
 }
 
 impl SnapshotStore {
     /// Takes the versions and snapshots a segment created.
     pub fn add_segment(&mut self, out: &SegmentOutput) {
+        if let Some(w) = self.pending.take() {
+            self.retire(&w);
+        }
+        if !self.keep_all && out.retire != psvi_ir::RetireWatermark::default() {
+            self.pending = Some(out.retire);
+        }
         for v in &out.groups {
             self.add_version(v, out.group_values(v));
         }
@@ -99,6 +110,22 @@ impl SnapshotStore {
         let f = Arc::new(f);
         self.files.insert(id, f.clone());
         Some(f)
+    }
+
+    /// Frees the versions, snapshots and register files no later op references.
+    pub fn retire(&mut self, w: &psvi_ir::RetireWatermark) {
+        self.groups.retain(|id, (g, _)| !w.group_dead(*g, *id));
+        self.snaps.retain(|id, _| !w.snapshot_dead(*id));
+        self.files.retain(|id, _| !w.snapshot_dead(*id));
+    }
+
+    /// Entries held: (group versions, snapshots, register files).
+    pub fn len(&self) -> (usize, usize, usize) {
+        (self.groups.len(), self.snaps.len(), self.files.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.snaps.is_empty()
     }
 
     /// Forgets the cached files (keeps versions and snapshots).

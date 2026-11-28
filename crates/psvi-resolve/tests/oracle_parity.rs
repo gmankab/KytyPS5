@@ -26,10 +26,14 @@ fn first_ops_match_the_oracle() {
     let cap = psvi_capture::Capture::open(&c).unwrap();
     let oracle = Oracle::open(&o).unwrap();
     let programs = Programs::open(&s).unwrap();
+    // Whole first frame: parity ratchet (14460 of 14469 stages on the reference capture), then
+    // the batched stage on 1 and 4 threads must give byte-identical output.
     let cfg = RunConfig {
         max_frames: Some(1),
-        max_ops: 500,
         examples_per_class: 2,
+        timing_frame: Some(0),
+        scale_threads: vec![1, 4],
+        timing_repeats: 1,
         ..Default::default()
     };
     let rep = run(&cap, Some(&oracle), &programs, &cfg).unwrap();
@@ -41,5 +45,11 @@ fn first_ops_match_the_oracle() {
     }
     eprintln!("stages {compared} exact {exact}");
     assert!(compared > 0);
-    assert!(exact * 1000 >= compared * 995, "{exact} of {compared}");
+    // 99.93%: the measured level (99.94%) minus one stage of slack per ~1500.
+    assert!(exact * 10000 >= compared * 9993, "{exact} of {compared}");
+    assert_eq!(
+        rep.scale_identical,
+        Some(true),
+        "parallel output differs from serial"
+    );
 }

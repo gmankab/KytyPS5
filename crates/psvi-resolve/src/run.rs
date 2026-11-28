@@ -283,6 +283,10 @@ pub struct Report {
     pub map_populated_bytes: u64,
     pub chain_problems: Vec<String>,
     pub counters: crate::stage::StageCounters,
+    /// (group versions, snapshots, register files) the stage held after the parity pass.
+    pub snapshots_held: (usize, usize, usize),
+    /// Scaling passes: every thread count's output equal to the 1-thread output.
+    pub scale_identical: Option<bool>,
     /// Accesses and upload ranges of the timing frame's ops.
     pub access_count: usize,
     pub upload_count: usize,
@@ -411,6 +415,8 @@ pub fn run(
     rep.shaders_registered = registry.len();
     let mut stage = ResolveStage::new(programs, cfg.host)?;
     stage.verify = oracle.is_some();
+    // Timing passes resolve the timing frame's ops again: keep their snapshots.
+    stage.keep_snapshots(cfg.timing_frame.is_some());
     stage.heap.lock().unwrap().full_refresh = cfg.full_heap_refresh;
     for m in registry.maps.values() {
         stage.register_shader(*m);
@@ -668,6 +674,7 @@ pub fn run(
         }
     }
     rep.resolve_time = t.elapsed();
+    rep.snapshots_held = stage.snapshot_counts();
     // Whole-stage timing: the timing frame's ops again, memory resident (populated by the
     // parity pass), no verification bytes, single thread.
     if let Some(tf) = cfg.timing_frame
@@ -729,7 +736,7 @@ pub fn run(
     if let Some(tf) = cfg.timing_frame
         && !cfg.scale_threads.is_empty()
     {
-        scale(&mut stage, &ops, &ud, tf, &map, cfg)?;
+        rep.scale_identical = Some(scale(&mut stage, &ops, &ud, tf, &map, cfg)?);
     }
     rep.heap_time = Duration::from_nanos(heap_ns);
     rep.heap = stage.heap.lock().unwrap().counters;
@@ -820,9 +827,10 @@ fn scale(
     tf: u32,
     map: &GuestMap<'_>,
     cfg: &RunConfig,
-) -> Result<()> {
+) -> Result<bool> {
     stage.verify = false;
     stage.direct_reads = cfg.direct_stage_timing;
+    let mut all_same = true;
     let reader = MapReader(map);
     let idx: Vec<usize> = (0..ops.len())
         .filter(|&i| ops[i].frame.unwrap_or(0) == tf)
@@ -911,6 +919,7 @@ fn scale(
                 perf_ctl("disable");
             }
             same &= out == reference;
+            all_same &= same;
             if e < best {
                 best = e;
                 best_pre = pre;
@@ -932,7 +941,7 @@ fn scale(
         );
     }
     stage.threads = 1;
-    Ok(())
+    Ok(all_same && !reference.ops.is_empty())
 }
 
 /// Enables/disables an outside `perf stat --control fifo:CTL,ACK -D -1` around a measured section
