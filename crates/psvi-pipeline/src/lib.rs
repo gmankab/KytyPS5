@@ -18,6 +18,7 @@
 pub mod device;
 pub mod key;
 pub mod layout;
+pub mod rect_list;
 pub mod vk;
 
 pub use ash;

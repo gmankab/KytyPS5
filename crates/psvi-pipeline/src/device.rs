@@ -62,7 +62,7 @@ impl ValidationLog {
     pub fn warning_count(&self) -> u64 {
         self.warnings.load(Ordering::Relaxed)
     }
-    /// The first messages (bounded).
+    /// The first messages (bounded), each prefixed `E: ` (validation error) or `W: `.
     #[must_use]
     pub fn messages(&self) -> Vec<String> {
         self.messages.lock().map(|g| g.clone()).unwrap_or_default()
@@ -83,7 +83,7 @@ impl ValidationLog {
         if let Ok(mut g) = self.messages.lock()
             && g.len() < Self::KEEP
         {
-            g.push(text);
+            g.push(format!("{}{text}", if error { "E: " } else { "W: " }));
         }
     }
 }

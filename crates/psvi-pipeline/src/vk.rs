@@ -14,6 +14,7 @@ use crate::Error;
 use crate::device::{PipelineDevice, vkerr};
 use crate::key::{COLOR_ATTACHMENTS, GraphicsPipelineKey};
 use crate::layout::{DescriptorClass, ModuleFacts, PipelineLayoutDesc, Stage};
+use crate::rect_list::{RectListParameter, build_rect_list_shaders};
 
 fn descriptor_type(c: DescriptorClass) -> vk::DescriptorType {
     match c {
@@ -163,6 +164,28 @@ impl ShaderModule {
 impl Drop for ShaderModule {
     fn drop(&mut self) {
         // SAFETY: modules may be destroyed once pipelines exist.
+        unsafe { self.dev.raw.destroy_shader_module(self.raw, None) };
+    }
+}
+
+/// A module without translator facts (generated stages), destroyed on drop.
+struct RawModule {
+    dev: Arc<PipelineDevice>,
+    raw: vk::ShaderModule,
+}
+
+impl RawModule {
+    fn new(dev: &Arc<PipelineDevice>, spirv: &[u32]) -> Result<Self, Error> {
+        let ci = vk::ShaderModuleCreateInfo::default().code(spirv);
+        // SAFETY: valid device; generated SPIR-V.
+        let raw = unsafe { dev.raw.create_shader_module(&ci, None) }.map_err(vkerr("vkCreateShaderModule(rect)"))?;
+        Ok(Self { dev: Arc::clone(dev), raw })
+    }
+}
+
+impl Drop for RawModule {
+    fn drop(&mut self) {
+        // SAFETY: only used during pipeline creation.
         unsafe { self.dev.raw.destroy_shader_module(self.raw, None) };
     }
 }
@@ -371,15 +394,16 @@ pub fn graphics_dynamic_states(info: &crate::device::DeviceInfo) -> Vec<vk::Dyna
 
 /// `CreateHostPipeline(key, stages)`: a graphics pipeline for dynamic rendering.
 ///
-/// `stages` follows `key.stage_ids`: VS/LS/mesh, HS, TES, PS. Rectangle lists (generated
-/// tessellation stages) and mesh task stages need SPIR-V that the translator library does not
-/// export yet and return [`Error::Unsupported`].
+/// `stages` follows `key.stage_ids`: VS/LS/mesh, HS, TES, PS. Rectangle lists get generated
+/// tessellation stages from `rect_parameters` (the pixel module's stored rect parameters).
+/// Mesh task stages need the renderer's task SPIR-V and return [`Error::Unsupported`].
 #[allow(clippy::too_many_lines)]
 pub fn create_graphics(
     dev: &Arc<PipelineDevice>,
     layout: &Arc<Layout>,
     key: &GraphicsPipelineKey,
     stages: [Option<&ShaderModule>; 4],
+    rect_parameters: &[RectListParameter],
     cache: vk::PipelineCache,
     optimize: bool,
 ) -> Result<(Pipeline, CreateTiming), Error> {
@@ -398,9 +422,14 @@ pub fn create_graphics(
     if vertex.facts.mesh_task {
         return Err(Error::Unsupported("mesh task stage (indirect mesh draws) needs the renderer's task SPIR-V".into()));
     }
-    if key.is_rect_list() {
-        return Err(Error::Unsupported("rectangle list: generated tessellation stages not exported".into()));
-    }
+    let rect = if key.is_rect_list() {
+        let sh = build_rect_list_shaders(rect_parameters, vertex.facts.param_export_mask);
+        let tc = RawModule::new(dev, &sh.control)?;
+        let te = RawModule::new(dev, &sh.evaluation)?;
+        Some((tc, te))
+    } else {
+        None
+    };
     let s = &key.static_params;
     let r = &key.rendering;
     let color_count = (r.color_count as usize).min(COLOR_ATTACHMENTS);
@@ -424,6 +453,11 @@ pub fn create_graphics(
             ci = ci.push_next(sz);
         }
         cis.push(ci);
+    }
+    if let Some((tc, te)) = &rect {
+        for (bit, m) in [(vk::ShaderStageFlags::TESSELLATION_CONTROL, tc), (vk::ShaderStageFlags::TESSELLATION_EVALUATION, te)] {
+            cis.push(vk::PipelineShaderStageCreateInfo::default().stage(bit).module(m.raw).name(c"main"));
+        }
     }
 
     let vi = &key.vertex_input;
