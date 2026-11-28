@@ -1,7 +1,8 @@
 //! Runs the scan over a KytyPS5 capture and prints per-frame figures next to the E3 evidence.
 //!
 //! `cargo run --release -p psvi-scan --example scan_capture -- <capture dir> [--frames N] [--hash]
-//! [--no-measure]` (the capture dir may also come from `PSVI_CAPTURE`).
+//! [--no-measure] [--no-seg-hash] [--repeat N]` (the capture dir may also come from
+//! `PSVI_CAPTURE`).
 
 use psvi_capture::Capture;
 use psvi_ir::UnsupportedReason;
@@ -19,6 +20,7 @@ fn main() {
         match a.as_str() {
             "--frames" => opts.max_frames = args.next().and_then(|v| v.parse().ok()),
             "--hash" => opts.scan.hash_every_op = true,
+            "--no-seg-hash" => opts.scan.hash_segments = false,
             "--no-measure" => opts.measure = false,
             "--repeat" => {
                 opts.replay_repeat = args.next().and_then(|v| v.parse().ok()).unwrap_or(3)
@@ -35,9 +37,18 @@ fn main() {
         std::process::exit(1)
     });
     let mut segs_with_rbw = 0u64;
+    let mut rbw: std::collections::BTreeMap<(String, u16), u64> = Default::default();
+    let mut rbw_queue: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
     let rep = run_capture(&cap, &opts, |_, out| {
+        let e = rbw_queue.entry(out.segment.queue).or_default();
+        e.0 += 1;
         if !out.verify.read_before_write.is_empty() {
             segs_with_rbw += 1;
+            e.1 += 1;
+        }
+        for r in &out.verify.read_before_write {
+            *rbw.entry((r.space.name().to_string(), r.offset))
+                .or_default() += 1;
         }
     })
     .unwrap_or_else(|e| {
@@ -110,6 +121,15 @@ fn main() {
         rep.events, rep.table_cache_entries, rep.recorded_pages
     );
     println!("segments with read-before-write registers: {segs_with_rbw}");
+    for (q, (n, w)) in &rbw_queue {
+        println!("  queue {q:#x}: {w} of {n} segments");
+    }
+    let mut top: Vec<_> = rbw.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    println!("most frequent read-before-write registers (segments):");
+    for ((space, off), n) in top.iter().take(24) {
+        println!("  {space} {off:#05x}: {n}");
+    }
     println!("unsupported by reason:");
     for r in UnsupportedReason::ALL {
         let n = rep.total.reason(r);

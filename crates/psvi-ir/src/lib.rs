@@ -26,7 +26,7 @@ pub use ops::{
     DataSource, DispatchKind, DispatchRecord, DrawKind, DrawRecord, Op, UnsupportedReason,
     UserDataRef,
 };
-pub use output::{OpHash, SegmentOutput, SegmentVerify};
+pub use output::{OpHash, RegHashes, SegmentOutput, SegmentVerify};
 pub use segment::{EopLabel, Segment, SegmentEnd, SegmentStart, Span};
 pub use state::{
     Consumed, Group, GroupId, GroupVersion, RegRange, RegRef, RegSpace, SnapshotId, StateSnapshot,

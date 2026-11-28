@@ -31,7 +31,9 @@ type Page = Arc<[u32]>;
 /// one entry to the next.
 #[derive(Default)]
 pub struct PageStore {
-    pages: IntMap<u64, Vec<(u64, Page)>>,
+    /// Per page: (first event, index into `all`).
+    pages: IntMap<u64, Vec<(u64, u32)>>,
+    all: Vec<Page>,
     bytes: usize,
 }
 
@@ -45,22 +47,27 @@ impl PageStore {
         (self.pages.values().map(|v| v.len()).sum(), self.bytes)
     }
 
-    fn version(&self, page: u64, event: u64) -> Option<&Page> {
+    /// Index (into `all`) of the version of `page` current at `event`, and the event range
+    /// [from, until) for which it stays current.
+    fn version(&self, page: u64, event: u64) -> Option<(u32, u64, u64)> {
         let v = self.pages.get(&page)?;
         let i = v.partition_point(|(e, _)| *e <= event);
-        v.get(i.checked_sub(1)?).map(|(_, p)| p)
+        let (from, idx) = *v.get(i.checked_sub(1)?)?;
+        let until = v.get(i).map_or(u64::MAX, |(e, _)| *e);
+        Some((idx, from, until))
     }
 
     fn record(&mut self, page: u64, event: u64, data: &[u32]) -> Page {
         let v = self.pages.entry(page).or_default();
-        if let Some((_, last)) = v.last()
-            && **last == *data
+        if let Some(&(_, last)) = v.last()
+            && *self.all[last as usize] == *data
         {
-            return last.clone();
+            return self.all[last as usize].clone();
         }
         let p: Page = Arc::from(data);
         self.bytes += data.len() * 4;
-        v.push((event, p.clone()));
+        v.push((event, self.all.len() as u32));
+        self.all.push(p.clone());
         p
     }
 }
@@ -125,11 +132,21 @@ impl<M: CommandMemory> CommandMemory for Recorder<'_, M> {
     }
 }
 
-/// Serves reads from a [`PageStore`] as of `event`.
-#[derive(Clone, Copy)]
+/// Serves reads from a [`PageStore`] as of `event` (with a one-page lookup cache).
 pub struct Replay<'s> {
     pub store: &'s PageStore,
     pub event: u64,
+    last: std::cell::Cell<(u64, u32)>,
+}
+
+impl<'s> Replay<'s> {
+    pub fn new(store: &'s PageStore, event: u64) -> Self {
+        Self {
+            store,
+            event,
+            last: std::cell::Cell::new((u64::MAX, 0)),
+        }
+    }
 }
 
 impl CommandMemory for Replay<'_> {
@@ -143,10 +160,18 @@ impl CommandMemory for Replay<'_> {
             let page = a & !(PAGE - 1);
             let off = ((a - page) / 4) as usize;
             let n = (PAGE_DW - off).min(out.len() - done);
-            let p = self
-                .store
-                .version(page, self.event)
-                .ok_or(MemFault { addr: page })?;
+            let (cached, ci) = self.last.get();
+            let idx = if cached == page {
+                ci
+            } else {
+                let (i, _, _) = self
+                    .store
+                    .version(page, self.event)
+                    .ok_or(MemFault { addr: page })?;
+                self.last.set((page, i));
+                i
+            };
+            let p = &self.store.all[idx as usize];
             out[done..done + n].copy_from_slice(&p[off..off + n]);
             done += n;
         }
@@ -177,28 +202,15 @@ mod tests {
             .unwrap();
         let store = store.into_inner();
         let mut x = vec![0u32; 1500];
-        Replay {
-            store: &store,
-            event: 3,
-        }
-        .read_dwords(0x10000 + 4 * 100, &mut x)
-        .unwrap();
+        Replay::new(&store, 3)
+            .read_dwords(0x10000 + 4 * 100, &mut x)
+            .unwrap();
         assert_eq!(x, a);
-        Replay {
-            store: &store,
-            event: 5,
-        }
-        .read_dwords(0x10000 + 4 * 100, &mut x)
-        .unwrap();
+        Replay::new(&store, 5)
+            .read_dwords(0x10000 + 4 * 100, &mut x)
+            .unwrap();
         assert_eq!(x, b);
-        assert!(
-            Replay {
-                store: &store,
-                event: 0
-            }
-            .read_dwords(0x10000, &mut x)
-            .is_err()
-        );
+        assert!(Replay::new(&store, 0).read_dwords(0x10000, &mut x).is_err());
         assert_eq!(store.stats().0, 3); // two pages at event 1, one changed page at event 5
     }
 }

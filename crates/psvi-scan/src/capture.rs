@@ -246,10 +246,7 @@ pub fn run_capture(
                     fi += 1;
                     idx = frame_of[i];
                 }
-                let mem = Replay {
-                    store: &store,
-                    event: ev.seq,
-                };
+                let mem = Replay::new(&store, ev.seq);
                 let t = Instant::now();
                 scanner.on_event(ev, &mem, &mut |_: &SegmentOutput| {})?;
                 let dt = t.elapsed();

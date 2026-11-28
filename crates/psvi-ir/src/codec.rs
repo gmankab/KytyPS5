@@ -176,7 +176,12 @@ mod tests {
         });
         o.verify.op_hashes.push(OpHash {
             op: 0,
-            hash: 0xdead,
+            hashes: RegHashes {
+                cx: 1,
+                sh: 2,
+                uc: 3,
+                written: 4,
+            },
         });
         o.verify.read_before_write.push(RegRef {
             space: RegSpace::Sh,

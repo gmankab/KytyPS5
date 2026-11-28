@@ -6,20 +6,31 @@ use crate::segment::Segment;
 use crate::state::{GroupVersion, RegRef, StateSnapshot};
 use serde::{Deserialize, Serialize};
 
-/// Register-file hash at one draw or dispatch (after the register writes before it).
+/// Hashes of a queue's raw register files, in the oracle dump's definition (KytyPS5
+/// PSVIORACLE format v1, §1.1): XXH3-64 (seed 0) of the full context (0x400 dwords), SH
+/// (0x300) and user-config (0x4000) arrays as little-endian bytes, and of the "written" flag
+/// bytes (0/1 per register, context then SH then user config, 18,176 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegHashes {
+    pub cx: u64,
+    pub sh: u64,
+    pub uc: u64,
+    pub written: u64,
+}
+
+/// Register-file hashes at one draw or dispatch (after the register writes before it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpHash {
     /// Index into the segment's `ops`.
     pub op: u32,
-    pub hash: u64,
+    pub hashes: RegHashes,
 }
 
 /// Verification data of a segment (ARCHITECTURE §12).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentVerify {
-    /// Hash of the queue's register file after the segment (see the scan README for the exact
-    /// definition).
-    pub reg_hash_after: u64,
+    /// Hashes of the queue's register files after the segment.
+    pub reg_hashes_after: RegHashes,
     /// Per draw / dispatch hashes (empty unless enabled).
     pub op_hashes: Vec<OpHash>,
     /// Self-containment: consumed registers read by an op of this segment before any packet of
@@ -61,7 +72,7 @@ impl SegmentOutput {
         self.payload.clear();
         self.verify.op_hashes.clear();
         self.verify.read_before_write.clear();
-        self.verify.reg_hash_after = 0;
+        self.verify.reg_hashes_after = RegHashes::default();
     }
 
     pub fn draws(&self) -> usize {

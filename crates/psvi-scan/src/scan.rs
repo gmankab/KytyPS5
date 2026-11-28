@@ -67,8 +67,15 @@ impl Default for Budgets {
 pub struct ScanConfig {
     pub profile: ScanProfile,
     pub budgets: Budgets,
-    /// Hash the register file at every draw / dispatch (verify mode; costs ~1 µs per op).
+    /// Hash the register files at every draw / dispatch (verify mode; costs a few µs per op
+    /// when registers changed).
     pub hash_every_op: bool,
+    /// Hash the register files after every segment (verify output; off in production).
+    pub hash_segments: bool,
+    /// Apply CLEAR_STATE / context-state / queue-reset packets to the register file (reset to
+    /// zero, forget written bits, push / pop the context file). Off by default: the oracle's
+    /// raw shadow never resets (PSVIORACLE §1.1); the packets are always emitted as ops.
+    pub apply_resets: bool,
 }
 
 impl Default for ScanConfig {
@@ -77,6 +84,8 @@ impl Default for ScanConfig {
             profile: ScanProfile::title(),
             budgets: Budgets::default(),
             hash_every_op: false,
+            hash_segments: true,
+            apply_resets: false,
         }
     }
 }
@@ -272,6 +281,8 @@ struct QueueState {
     checked_dispatch: Option<[u8; 4]>,
     /// Released REWINDs a walk passed without parking (a later release of them is a no-op).
     passed: Vec<u64>,
+    /// Draws and dispatches seen on this queue.
+    ops_seen: u64,
 }
 
 impl QueueState {
@@ -296,6 +307,7 @@ impl QueueState {
                 sh: vec![0; WORDS[1]],
             },
             passed: Vec::new(),
+            ops_seen: 0,
             checked_draw: None,
             checked_dispatch: None,
         }
@@ -328,6 +340,8 @@ pub struct Scanner {
     out: SegmentOutput,
     counters: Counters,
     stack: Vec<(u64, u32)>,
+    /// Register files to capture at (queue, n-th draw / dispatch of that queue), for verify.
+    capture: Vec<((u32, u64), Option<RegFile>)>,
 }
 
 impl Scanner {
@@ -351,6 +365,7 @@ impl Scanner {
             out: SegmentOutput::default(),
             counters: Counters::default(),
             stack: Vec::with_capacity(16),
+            capture: Vec::new(),
             cfg,
         }
     }
@@ -374,6 +389,20 @@ impl Scanner {
     }
 
     /// Queues seen so far.
+    /// Requests a copy of the register file of `queue` at its `nth` draw / dispatch (0-based,
+    /// after the register writes before it). Collect it with [`Self::captured`].
+    pub fn capture_at(&mut self, queue: u32, nth: u64) {
+        self.capture.push(((queue, nth), None));
+    }
+
+    /// The register file captured for (queue, nth), if that op was reached.
+    pub fn captured(&self, queue: u32, nth: u64) -> Option<&RegFile> {
+        self.capture
+            .iter()
+            .find(|(k, _)| *k == (queue, nth))
+            .and_then(|(_, r)| r.as_ref())
+    }
+
     pub fn queues(&self) -> Vec<u32> {
         self.queues.iter().map(|q| q.id).collect()
     }
@@ -524,7 +553,7 @@ impl Scanner {
             out,
             counters,
             stack,
-            ..
+            capture,
         } = self;
         let q = &mut queues[qi];
         out.clear();
@@ -561,6 +590,7 @@ impl Scanner {
             pending_release: None,
             tail: None,
             stopped: None,
+            capture,
         };
         let summary = walker.walk(mem, start, dwords, &mut pass);
         let Pass {
@@ -633,6 +663,8 @@ impl Scanner {
             counters.inc(C::EmptyResumes);
             return;
         }
+        counters.add(C::Packets, u64::from(out.segment.packets));
+        counters.add(C::Dwords, u64::from(out.segment.dwords));
         match end {
             SegmentEnd::Suspended { .. } => counters.inc(C::SegSuspended),
             SegmentEnd::Done => counters.inc(C::SegDone),
@@ -655,7 +687,9 @@ impl Scanner {
         out.segment.end = Some(end);
         out.segment.seq = ids.segment;
         ids.segment += 1;
-        out.verify.reg_hash_after = q.regs.hash();
+        if cfg.hash_segments {
+            out.verify.reg_hashes_after = q.regs.hashes();
+        }
         counters.inc(C::Segments);
         if out.ops.iter().any(|o| o.is_draw_or_dispatch()) {
             counters.inc(C::SegmentsWithOps);
@@ -720,6 +754,7 @@ struct Pass<'a, M: CommandMemory> {
     /// data_sel.
     tail: Option<(EopLabel, (u32, u32))>,
     stopped: Option<UnsupportedReason>,
+    capture: &'a mut Vec<((u32, u64), Option<RegFile>)>,
 }
 
 impl<M: CommandMemory> Pass<'_, M> {
@@ -952,12 +987,20 @@ impl<M: CommandMemory> Pass<'_, M> {
     }
 
     fn op_hash(&mut self) {
+        let nth = self.q.ops_seen;
+        self.q.ops_seen += 1;
+        if !self.capture.is_empty() {
+            let key = (self.q.id, nth);
+            for (k, slot) in self.capture.iter_mut() {
+                if *k == key {
+                    *slot = Some(self.q.regs.clone());
+                }
+            }
+        }
         if self.cfg.hash_every_op {
             let op = self.out.ops.len() as u32 - 1;
-            self.out.verify.op_hashes.push(OpHash {
-                op,
-                hash: self.q.regs.hash(),
-            });
+            let hashes = self.q.regs.hashes();
+            self.out.verify.op_hashes.push(OpHash { op, hashes });
         }
     }
 
@@ -1078,8 +1121,10 @@ impl<M: CommandMemory> Pass<'_, M> {
 
     /// A packet that resets register files.
     fn state_reset(&mut self, packet: &Packet<'_>) {
-        self.q.regs.apply_reset(packet);
-        self.q.after_reset();
+        if self.cfg.apply_resets {
+            self.q.regs.apply_reset(packet);
+            self.q.after_reset();
+        }
     }
 }
 
@@ -1115,8 +1160,6 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
         }
         seg.packets += 1;
         seg.dwords += size;
-        self.counters.inc(C::Packets);
-        self.counters.add(C::Dwords, u64::from(size));
         let k = kinds::index(&d.packet);
         self.counters.packet_kinds[k] += 1;
         if self.tables.expected_absent[k] {

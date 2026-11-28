@@ -723,7 +723,7 @@ fn random_stream(rng: &mut Rng) -> (FlatMemory, Builder) {
 struct Reference<'m> {
     shadow: RegisterShadow,
     mem: &'m FlatMemory,
-    hashes: Vec<u64>,
+    hashes: Vec<psvi_ir::RegHashes>,
 }
 
 impl Visitor for Reference<'_> {
@@ -731,7 +731,8 @@ impl Visitor for Reference<'_> {
         self.shadow
             .apply(&d.packet, Some(self.mem as &dyn CommandMemory));
         if d.packet.is_draw() || d.packet.is_dispatch() {
-            self.hashes.push(self.shadow.hash());
+            self.hashes
+                .push(psvi_scan::regfile::oracle_hashes(&self.shadow));
         }
         Flow::Continue
     }
@@ -744,15 +745,17 @@ fn register_state_matches_the_pm4_shadow_on_random_streams() {
         let (mut m, mut b) = random_stream(&mut rng);
         b.push(draw()); // so the last group versions describe the final register file
         put(&mut m, 0, &b.dw);
+        // psvi-pm4's shadow applies resets.
         let cfg = ScanConfig {
             hash_every_op: true,
+            apply_resets: true,
             ..Default::default()
         };
         let mut s = Scanner::new(cfg);
         let outs = run(&mut s, &[(submit(&b, 0), &m)]);
-        let mine: Vec<u64> = outs
+        let mine: Vec<psvi_ir::RegHashes> = outs
             .iter()
-            .flat_map(|o| o.verify.op_hashes.iter().map(|h| h.hash))
+            .flat_map(|o| o.verify.op_hashes.iter().map(|h| h.hashes))
             .collect();
         let mut r = Reference {
             shadow: RegisterShadow::new(),
@@ -817,8 +820,8 @@ fn register_state_matches_the_pm4_shadow_on_random_streams() {
             );
         }
         assert_eq!(
-            outs.last().unwrap().verify.reg_hash_after,
-            r.shadow.hash(),
+            outs.last().unwrap().verify.reg_hashes_after,
+            psvi_scan::regfile::oracle_hashes(&r.shadow),
             "seed {seed}"
         );
         // Group versions reproduce the register file at each op.
@@ -1062,4 +1065,31 @@ fn queued_submits_and_release_bookkeeping() {
     );
     let seqs: Vec<u32> = outs.iter().map(|o| o.segment.seq).collect();
     assert_eq!(seqs, [0, 1, 2, 3]);
+}
+
+#[test]
+fn state_resets_are_ops_and_optional() {
+    let mut b = Builder::new();
+    b.push(cx(0x200, &[5]));
+    b.push(Packet::ContextState {
+        op: 0,
+        payload: &[0, 0],
+    });
+    b.push(Packet::ClearState { value: 0 });
+    b.push(draw());
+    let mut m = mem();
+    put(&mut m, 0, &b.dw);
+    for apply in [false, true] {
+        let mut s = Scanner::new(ScanConfig {
+            apply_resets: apply,
+            ..Default::default()
+        });
+        let outs = run(&mut s, &[(submit(&b, 0), &m)]);
+        let names: Vec<&str> = outs[0].ops.iter().map(|o| o.name()).collect();
+        assert_eq!(names, ["context-state", "context-state", "draw"]);
+        let rf = s.register_file(0).unwrap();
+        assert_eq!(rf.get(RegSpace::Context, 0x200), if apply { 0 } else { 5 });
+        assert_eq!(rf.is_written(RegSpace::Context, 0x200), !apply);
+        assert_eq!(rf.hashes_uncached(), outs[0].verify.reg_hashes_after);
+    }
 }

@@ -11,6 +11,7 @@ pub mod mem;
 pub mod regfile;
 pub mod scan;
 pub mod tables;
+pub mod verify;
 
 pub use counters::{C, Counters};
 pub use scan::{Budgets, ScanConfig, ScanError, Scanner};
