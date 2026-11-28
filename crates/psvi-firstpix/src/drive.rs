@@ -50,6 +50,8 @@ pub struct PassOp {
     pub derive_error: Option<String>,
     /// Per stage: (slot, walk error) for stages whose walk failed or had no program.
     pub stage_errors: Vec<(u8, String)>,
+    /// CPU time of `resolve_op` for this op (walks included), ns.
+    pub resolve_ns: u64,
 }
 
 /// What the drive produced.
@@ -236,8 +238,10 @@ pub fn drive<'c>(
             user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
             counts: op.ud.counts,
         };
+        let t_op = std::time::Instant::now();
         let out = WalkerGuard::scoped(map.guard_counts(), &load, || stage.resolve_op(&reader, &inp))
             .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
+        let resolve_ns = t_op.elapsed().as_nanos() as u64;
         let Some(ordinal) = target else {
             resolved_before += 1;
             continue;
@@ -258,6 +262,7 @@ pub fn drive<'c>(
             resolved: out.op,
             derive_error: out.derive_error.map(|e| format!("{e:?}")),
             stage_errors,
+            resolve_ns,
         });
     }
     out_ops.sort_by_key(|o| o.ordinal);

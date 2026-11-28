@@ -65,6 +65,18 @@ pub fn check_dispatch(op: u64, g: &[u32; 3]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The current shader clock of the first DRM card that reports one (sysfs `pp_dpm_sclk`, the
+/// line marked `*`).
+pub fn gpu_sclk() -> Option<String> {
+    for i in 0..4 {
+        let p = format!("/sys/class/drm/card{i}/device/pp_dpm_sclk");
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            return t.lines().find(|l| l.contains('*')).map(|l| l.trim().to_string());
+        }
+    }
+    None
+}
+
 /// Makes transfer writes visible to the host (one barrier batch, waited for).
 pub fn host_visibility(ctx: &Context) -> Result<(), Error> {
     let e = |w: &str, x: psvi_vk::VkError| Error::Stage(format!("{w}: {x}"));

@@ -44,6 +44,9 @@ pub struct RunConfig {
     /// pass's targets), so inputs written by ops that leave no golden image (storage writes of
     /// dispatches, copies) are produced by PSVI instead of taken from the window-start state.
     pub from: Option<u32>,
+    /// Timing runs after the verified run (0 = none): the frame is submitted again this many
+    /// times with per-node GPU timestamps; the first is dropped, the median reported.
+    pub repeat: usize,
 }
 
 /// What a run produced.
@@ -222,6 +225,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         compute: bool,
         /// Index of the op's pass in the chain.
         chain: usize,
+        /// Program hash (PS, else VS; CS), as the reference's GPU timing keys regions.
+        program: u64,
+        resolve_ns: u64,
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
@@ -253,6 +259,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let mut stage_ids = [0u64; 4];
         let mut rect = Vec::new();
         let mut views = Vec::new();
+        let mut program = 0u64;
         for sb in &r.stages {
             let Some(mid) = sb.module_id else {
                 return Err(Error::Stage(format!("op {} slot {}: no module in the store (needs a live translation)", po.ordinal, sb.slot)));
@@ -267,6 +274,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             if sb.slot == 3 {
                 rect = m.rect.clone();
+            }
+            if sb.slot == 3 || program == 0 {
+                program = m.info.shader_hash;
             }
             let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
             for n in &sd.notes {
@@ -405,7 +415,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
             ));
         }
-        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect });
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns });
     }
     // GPU safety: CPU-side caps of every guest-derived count.
     for p in &preps {
@@ -706,7 +716,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     &mut ri,
                     OpKind::Draw { target: target_idx, depth },
                     &acc,
-                    RecOp::Draw(Draw { pipeline: slot, state: sidx, descs, push, push_offset: 0, vertex, index: p.index, args: p.draw_args.expect("args"), program: p.ordinal }),
+                    RecOp::Draw(Draw { pipeline: slot, state: sidx, descs, push, push_offset: 0, vertex, index: p.index, args: p.draw_args.expect("args"), program: p.program }),
                 );
             } else {
                 let [x, y, z] = p.dispatch.expect("grid");
@@ -724,7 +734,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             Some(offset) => DispatchArgs::Indirect { res: ARENA, offset },
                             None => DispatchArgs::Direct { x, y, z },
                         },
-                        program: p.ordinal,
+                        program: p.program,
                     }),
                 );
             }
@@ -757,7 +767,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
         let mut planner = Planner::new(PlanConfig::default());
         let mut plan = Plan::default();
+        let t_plan = Instant::now();
         planner.plan(&pi, &mut plan).map_err(|e| Error::Stage(format!("plan: {e}")))?;
+        let plan_ns = t_plan.elapsed().as_nanos() as u64;
         let mut stage = RecordStage::new(&ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: false, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
         let src = Fixed(bound);
         let fr = stage
@@ -781,6 +793,63 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             fr.ops.rejected
         ));
         drop(stage);
+        // ---- metrics ----
+        let n_ops = preps.len().max(1) as f64;
+        let resolve_us: Vec<String> = preps.iter().map(|p| format!("{}:{:.1}", p.ordinal, p.resolve_ns as f64 / 1e3)).collect();
+        rep.line(format!(
+            "CPU: resolve per op [op:us] {}; plan {:.1} us for {} plan ops ({:.2} us per pass op); record workers {:.1} us ({:.2} us per pass op), record+submit wall {:.1} us",
+            resolve_us.join(" "),
+            plan_ns as f64 / 1e3,
+            pi.ops.len(),
+            plan_ns as f64 / 1e3 / n_ops,
+            fr.worker_ns as f64 / 1e3,
+            fr.worker_ns as f64 / 1e3 / n_ops,
+            fr.wall_ns as f64 / 1e3
+        ));
+        if cfg.repeat > 0 {
+            let mut tstage = RecordStage::new(&ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: true, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
+            let nodes = RecordStage::timing_nodes(&ri, &pi, &plan);
+            let period = f64::from(ctx.caps().limits.timestamp_period_ns);
+            let mut per_node: Vec<Vec<f64>> = vec![Vec::new(); nodes.len()];
+            let mut freq = None;
+            for run in 0..=cfg.repeat {
+                let pool = tstage.timing_pool(&plan).map_err(|e| Error::Stage(format!("timing pool: {e}")))?;
+                let r = tstage
+                    .run(&FrameIn { plan_input: &pi, plan: &plan, input: &ri, resources: &res, source: &src, host: None, labels: None }, Some(&pool))
+                    .map_err(|e| Error::Stage(format!("record (timing): {e}")))?;
+                if run == cfg.repeat / 2 {
+                    freq = safety::gpu_sclk();
+                }
+                if let Some(&v) = r.batch_values.last() {
+                    ctx.queue().wait(v, Some(Duration::from_secs(20))).map_err(|e| Error::Stage(format!("GPU wait (timing): {e}")))?;
+                }
+                let ft = psvi_record::stage::FrameTiming { pool, nodes: nodes.clone() };
+                let times = ft.read(period).map_err(|e| Error::Stage(format!("timestamps: {e}")))?;
+                if run == 0 {
+                    continue;
+                }
+                for (i, t) in times.iter().enumerate() {
+                    if let Some((_, _, ns)) = t {
+                        per_node[i].push(*ns);
+                    }
+                }
+            }
+            rep.line(format!(
+                "GPU timing: {} runs (first dropped), validation {}, breadcrumbs on (a full barrier per node), GPU clock mid-run: {}",
+                cfg.repeat,
+                if cfg.validation { "ON (timings not representative)" } else { "off" },
+                freq.unwrap_or_else(|| "unknown".into())
+            ));
+            for (i, (cat, hash)) in nodes.iter().enumerate() {
+                let v = &mut per_node[i];
+                if v.is_empty() || !matches!(cat, psvi_gputime::Category::GuestDraw | psvi_gputime::Category::GuestDispatch) {
+                    continue;
+                }
+                v.sort_by(f64::total_cmp);
+                let med = v[v.len() / 2];
+                rep.line(format!("  node {i} {cat:?} program {hash:016x}: median {:.1} us (min {:.1}, max {:.1})", med / 1e3, v[0] / 1e3, v[v.len() - 1] / 1e3));
+            }
+        }
         // Compare.
         for (i, t) in targets.iter().enumerate() {
             let got = readbacks[i].read(0, t.layout.total_bytes()).map_err(|e| Error::Stage(format!("readback read: {e}")))?;

@@ -27,6 +27,7 @@ psvi-compile = { path = "../psvi-compile" }
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-plan = { path = "../psvi-plan" }
 psvi-record = { path = "../psvi-record" }
+psvi-gputime = { path = "../psvi-gputime" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
