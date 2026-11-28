@@ -12,3 +12,5 @@ psvi-trace = { workspace = true, default-features = false }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+png.workspace = true
+xxhash-rust.workspace = true
