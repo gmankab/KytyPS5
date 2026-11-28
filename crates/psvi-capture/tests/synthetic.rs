@@ -15,9 +15,9 @@ fn tmp(name: &str) -> PathBuf {
     p
 }
 
-fn opts(cache: &PathBuf) -> OpenOptions {
+fn opts(cache: &std::path::Path) -> OpenOptions {
     OpenOptions {
-        cache_dir: Some(cache.clone()),
+        cache_dir: Some(cache.to_path_buf()),
         chunk_cache_bytes: 3 * 4096, // tiny: forces evictions
         blob_cache_bytes: 2 * 4096,
         threads: 3,
