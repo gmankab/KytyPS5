@@ -1,0 +1,569 @@
+//! One golden pass through PSVI: drive (scan + resolve) -> modules -> descriptors -> pipelines
+//! -> plan -> record -> submit -> readback -> compare.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use psvi_capture::Capture;
+use psvi_ir::{DispatchKind, DrawKind, Op};
+use psvi_plan::model::{Access, AccessKind, Attachment, DepthUse, ImageRange, Layout, OpKind, Range, TargetSet, Usage, access_flags, aspect, shader};
+use psvi_plan::{Config as PlanConfig, Plan, PlanInput, Planner};
+use psvi_record::device::{ScopeEnd, device_info, with_pipeline_device};
+use psvi_record::input::{Copy, CopyRegion, Dispatch, DispatchArgs, Draw, DrawArgs, RecOp, RecordInput, Span};
+use psvi_record::pipelines::{BoundPipeline, PipelineSource, Slot, bound_from_built};
+use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView};
+use psvi_record::{FrameIn, RecordConfig, RecordStage};
+use psvi_resolve::output::OpClass;
+use psvi_resolve::programs::Programs;
+use psvi_trace::Trace;
+use psvi_trace::gold::{Aspect, Role};
+use psvi_vk::{Buffer, BufferDesc, Context, ContextConfig, DevicePolicy, Image, ImageDesc, ImageView, MemoryClass, ViewDesc};
+
+use crate::bind::{self, ARENA, Arena, GuestRead};
+use crate::gold::{self, StartSource};
+use crate::modules::Modules;
+use crate::pipes::{self, Pipes};
+use crate::report::{self, TargetResult};
+use crate::{Error, safety, state};
+
+/// Run settings.
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub pass: u32,
+    pub out: Option<PathBuf>,
+    pub real_gpu: bool,
+    pub validation: bool,
+    /// Resolve every earlier op of the frame too (resolve's persistent state sees them).
+    pub resolve_prefix: bool,
+    /// Tolerance preset name (psvi-verify), `None` = per format class.
+    pub tolerance: Option<String>,
+}
+
+/// What a run produced.
+#[derive(Default)]
+pub struct RunReport {
+    pub lines: Vec<String>,
+    pub assisted: Vec<String>,
+    pub targets: Vec<TargetResult>,
+    pub validation_errors: u64,
+    pub executed_ops: usize,
+    pub rejected_ops: u32,
+}
+
+impl RunReport {
+    fn line(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        println!("{s}");
+        self.lines.push(s);
+    }
+    fn assist(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if !self.assisted.contains(&s) {
+            self.assisted.push(s);
+        }
+    }
+}
+
+struct MapRead<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
+impl GuestRead for MapRead<'_, '_> {
+    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+        self.0.read(addr, out)
+    }
+}
+
+/// Fixed pipeline table for the frame: slot k = `built[k]`.
+struct Fixed(Vec<BoundPipeline>);
+impl PipelineSource for Fixed {
+    fn resolve(&self, key: u64) -> (Slot, Option<Arc<dyn std::any::Any + Send + Sync>>) {
+        match self.0.get(key as usize) {
+            Some(b) => (Slot::Ready(*b), None),
+            None => (Slot::SafeLane, None),
+        }
+    }
+}
+
+fn vk_aspect(a: Aspect) -> u8 {
+    match a {
+        Aspect::Depth => aspect::DEPTH,
+        Aspect::Stencil => aspect::STENCIL,
+        _ => aspect::COLOR,
+    }
+}
+
+fn format_aspects(f: vk::Format) -> u8 {
+    match f {
+        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => aspect::DEPTH,
+        vk::Format::S8_UINT => aspect::STENCIL,
+        vk::Format::D16_UNORM_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => aspect::DEPTH | aspect::STENCIL,
+        _ => aspect::COLOR,
+    }
+}
+
+/// One device image standing for a guest target.
+struct TargetImage {
+    id: u32,
+    _image: Arc<Image>,
+    _view: ImageView,
+    aspects: u8,
+}
+
+const TARGET_ID0: u32 = 100;
+const STAGING_ID0: u32 = 1000;
+const READBACK_ID0: u32 = 2000;
+
+/// Runs one pass.
+pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, programs: &Programs, cfg: &RunConfig) -> Result<RunReport, Error> {
+    let mut rep = RunReport::default();
+    let pass = gold::pass(trace, cfg.pass).ok_or_else(|| Error::Input(format!("no golden pass {}", cfg.pass)))?.clone();
+    let targets = gold::targets(&pass);
+    rep.line(format!("pass {} (frame {}, frame pass {}): oracle ops {}..{} ({} ops), end {}", pass.pass, pass.frame, pass.frame_pass, pass.first_op, pass.last_op, pass.op_count(), pass.end.name()));
+    if targets.is_empty() {
+        return Err(Error::Input("pass has no readable targets".into()));
+    }
+
+    // ---- scan + resolve ----
+    let t = Instant::now();
+    let driven = crate::drive::drive(cap, &oracle.ops, pass.ops(), programs, cfg.resolve_prefix)?;
+    rep.line(format!(
+        "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
+        t.elapsed().as_secs_f64(),
+        driven.scan_ops,
+        driven.ops.len(),
+        driven.resolved_before
+    ));
+    for n in &driven.notes {
+        rep.line(format!("  note: {n}"));
+    }
+    let mem = MapRead(&driven.map);
+
+    // ---- start and expected images ----
+    let mut starts = Vec::new();
+    for t in &targets {
+        let (src, tex) = gold::start(trace, cfg.pass, t);
+        rep.line(format!(
+            "  target {}{} {} fmt {} (view {}) {}x{} @ {:#x}: start {}",
+            t.role.name(),
+            t.slot,
+            t.aspect.name(),
+            t.format,
+            t.view_format,
+            t.layout.width,
+            t.layout.height,
+            t.guest_address,
+            match &src {
+                StartSource::Pass(p) => format!("golden pass {p}"),
+                StartSource::GpuState { address } => format!("gpu-state image {address:#x}"),
+                StartSource::Undefined => "undefined (zero)".into(),
+            }
+        ));
+        starts.push(tex);
+    }
+
+    // ---- CPU-side per-op preparation (no device yet): modules, descriptors, state, checks ----
+    let align = 256u64;
+    let mut arena = Arena::new(align);
+    let mut modules = Modules::default();
+    let keys = pipes::store_keys(programs.store())?;
+    struct Prep {
+        ordinal: u64,
+        req: psvi_compile::store::PipelineRequest,
+        descs: Vec<psvi_record::input::Desc>,
+        push: Vec<u32>,
+        is_draw: bool,
+        draw_args: Option<DrawArgs>,
+        dispatch: Option<[u32; 3]>,
+        state: Option<state::Decoded>,
+        buffers: Vec<bind::BoundBuffer>,
+        vertex: Vec<u64>,
+        compute: bool,
+    }
+    let mut preps: Vec<Prep> = Vec::new();
+    let has_depth = targets.iter().any(|t| t.role != Role::Color);
+    for po in &driven.ops {
+        let orec = &oracle.ops[po.ordinal as usize];
+        let Some(r) = &po.resolved else {
+            rep.line(format!("  op {}: zero-work (resolve skipped it)", po.ordinal));
+            continue;
+        };
+        if let Some(e) = &po.derive_error {
+            return Err(Error::Stage(format!("op {}: derive failed: {e}", po.ordinal)));
+        }
+        if !po.stage_errors.is_empty() || !r.unresolved.is_empty() {
+            return Err(Error::Stage(format!("op {}: unresolved {:?} {:?}", po.ordinal, po.stage_errors, r.unresolved)));
+        }
+        let compute = matches!(r.class, OpClass::Dispatch { .. });
+        let mut descs = Vec::new();
+        let mut push = vec![0u32; 32];
+        let mut any_push = false;
+        let mut buffers = Vec::new();
+        let mut stage_ids = [0u64; 4];
+        let mut rect = Vec::new();
+        for sb in &r.stages {
+            let Some(mid) = sb.module_id else {
+                return Err(Error::Stage(format!("op {} slot {}: no module in the store (needs a live translation)", po.ordinal, sb.slot)));
+            };
+            stage_ids[sb.slot as usize] = mid;
+            let m = modules.get(programs.store(), mid)?.clone();
+            if sb.slot == 3 {
+                rect = m.rect.clone();
+            }
+            let sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
+            for n in &sd.notes {
+                rep.line(format!("  op {} {n}", po.ordinal));
+            }
+            if !sd.images.is_empty() || !sd.samplers.is_empty() {
+                return Err(Error::Stage(format!("op {} slot {}: {} images / {} samplers: texture binding not wired yet", po.ordinal, sb.slot, sd.images.len(), sd.samplers.len())));
+            }
+            if let Some((off, words)) = &sd.push {
+                let off = *off as usize;
+                if off + words.len() > 32 {
+                    return Err(Error::Input(format!("op {} slot {}: push data {}+{} > 32 dwords", po.ordinal, sb.slot, off, words.len())));
+                }
+                push[off..off + words.len()].copy_from_slice(words);
+                any_push = true;
+            }
+            descs.extend(sd.descs);
+            buffers.extend(sd.buffers);
+        }
+        if !any_push {
+            push.clear();
+        }
+        let (req, is_draw, draw_args, dispatch, st);
+        let mut vertex = Vec::new();
+        match &po.op {
+            Op::Draw(d) => {
+                is_draw = true;
+                let Some(key) = keys.get(&orec.pipeline_key_hash).copied() else {
+                    return Err(Error::Stage(format!("op {}: oracle key {:016x} not in the store", po.ordinal, orec.pipeline_key_hash)));
+                };
+                rep.assist("graphics pipeline key taken from the store by the oracle's key hash (draw-state decode S6 missing)");
+                if key.stage_ids != stage_ids {
+                    return Err(Error::Stage(format!("op {}: store key stage ids {:x?} != resolved module ids {:x?}", po.ordinal, key.stage_ids, stage_ids)));
+                }
+                let vs = r.stages.iter().find(|s| s.slot == 0).map_or(&[][..], |s| &s.vertex_resources[..]);
+                for (off, b) in bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)? {
+                    vertex.push(off);
+                    buffers.push(b);
+                }
+                let regs = po.regs.as_ref().ok_or_else(|| Error::Stage(format!("op {}: no register snapshot", po.ordinal)))?;
+                let dec = state::decode(regs, orec, has_depth, key.is_rect_list());
+                rep.assist("scissor taken from the oracle record (calc_final_scissor not ported)");
+                for n in &dec.notes {
+                    rep.line(format!("  op {} state: {n}", po.ordinal));
+                }
+                let instances = d.instances.max(1);
+                draw_args = Some(match d.kind {
+                    DrawKind::IndexAuto { vertex_count } => {
+                        DrawArgs::Direct { vertex_count, instance_count: instances, first_vertex: 0, first_instance: 0 }
+                    }
+                    k => return Err(Error::Stage(format!("op {}: draw kind {k:?} not wired yet", po.ordinal))),
+                });
+                dispatch = None;
+                req = pipes::graphics_request(key, &rect);
+                st = Some(dec);
+            }
+            Op::Dispatch(d) => {
+                is_draw = false;
+                draw_args = None;
+                st = None;
+                dispatch = Some(match d.kind {
+                    DispatchKind::Direct { x, y, z } => [x, y, z],
+                    k => return Err(Error::Stage(format!("op {}: dispatch kind {k:?} not wired yet", po.ordinal))),
+                });
+                req = pipes::compute_request(stage_ids[0]);
+            }
+            _ => continue,
+        }
+        preps.push(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, compute });
+    }
+    // GPU safety: CPU-side caps of every guest-derived count.
+    for p in &preps {
+        if let Some(a) = &p.draw_args {
+            safety::check_draw(p.ordinal, a)?;
+        }
+        if let Some(g) = &p.dispatch {
+            safety::check_dispatch(p.ordinal, g)?;
+        }
+    }
+    rep.line(format!("prepared {} ops; upload arena {} KiB", preps.len(), arena.bytes.len() / 1024));
+
+    // ---- device ----
+    if cfg.real_gpu {
+        let h = safety::kernel_hits();
+        if !h.is_empty() {
+            return Err(Error::Stage(format!("kernel log reports GPU trouble before the run, not starting: {h:?}")));
+        }
+    }
+    let ctx = Context::new(&ContextConfig {
+        app_name: "psvi-firstpix".into(),
+        policy: if cfg.real_gpu { DevicePolicy::RealGpuIfAllowed } else { DevicePolicy::CpuOnly },
+        validation: cfg.validation,
+        print_validation: true,
+        sync_validation: false,
+    })
+    .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
+    rep.line(format!("device: {} ({}), validation {}", ctx.caps().device_name, ctx.caps().driver_name, cfg.validation));
+    if cfg.real_gpu && ctx.caps().is_cpu {
+        return Err(Error::Stage("real GPU requested but a CPU device was selected (PSVI_ALLOW_REAL_GPU=1?)".into()));
+    }
+    let store_path = psvi_shader::files::store_file(&programs_dir()?).ok_or_else(|| Error::Input("no .shaders file".into()))?;
+    let store2 = psvi_shader::Store::open(&store_path).map_err(|e| Error::Stage(format!("store: {e}")))?;
+    let heap_cap = store2.info().map(|i| i.profile.image_heap_capacity).unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
+    let info = device_info(&ctx, heap_cap);
+
+    let (res, end) = with_pipeline_device(&ctx, info, |pdev| -> Result<(), Error> {
+        let mut pipes = Pipes::new(Arc::clone(pdev), store2)?;
+        // Pipelines (slot per distinct request).
+        let mut slots: Vec<psvi_compile::store::PipelineRequest> = Vec::new();
+        let mut built = Vec::new();
+        let mut bound = Vec::new();
+        for p in &preps {
+            if !slots.contains(&p.req) {
+                let t = Instant::now();
+                let b = pipes.get(p.req.clone())?;
+                rep.line(format!("  pipeline for op {} ({}): built in {:.1} ms", p.ordinal, if p.compute { "compute" } else { "graphics" }, t.elapsed().as_secs_f64() * 1e3));
+                bound.push(bound_from_built(&b));
+                built.push(b);
+                slots.push(p.req.clone());
+            }
+        }
+
+        let mut res = ResourceTable::new();
+        let mut keep_bufs: Vec<Buffer> = Vec::new();
+        let mut pi = PlanInput::default();
+        let mut ri = RecordInput::default();
+        let push_op = |pi: &mut PlanInput, ri: &mut RecordInput, k: OpKind, a: &[Access], r: RecOp| {
+            pi.push(k, 0, None, a);
+            ri.ops.push(r);
+        };
+
+        // Upload arena.
+        let arena_size = (arena.bytes.len() as u64).max(256);
+        let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload })
+            .map_err(|e| Error::Stage(format!("arena: {e}")))?;
+        if !arena.bytes.is_empty() {
+            ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
+        }
+        res.set_buffer(ARENA, BufferEntry { raw: ab.raw(), size: arena_size, host_readable: true });
+        keep_bufs.push(ab);
+
+        // Targets: one image per (guest address, format); depth and stencil share one image.
+        let mut timgs: Vec<(u64, u32, TargetImage)> = Vec::new();
+        let mut tset = TargetSet::default();
+        for t in &targets {
+            let key_addr = t.guest_address;
+            let fmt_raw = if t.role == Role::Color { t.format } else { t.view_format };
+            if !timgs.iter().any(|x| x.0 == key_addr && (x.1 == fmt_raw || t.role != Role::Color)) {
+                let fmt = vk::Format::from_raw(fmt_raw as i32);
+                let asp = format_aspects(fmt);
+                let usage = vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | if asp == aspect::COLOR { vk::ImageUsageFlags::COLOR_ATTACHMENT } else { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT };
+                let mut d = ImageDesc::new_2d("target", fmt, t.layout.width, t.layout.height, usage);
+                if t.role == Role::Color && t.view_format != t.format {
+                    d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+                }
+                let im = Arc::new(Image::new(&ctx, &d).map_err(|e| Error::Stage(format!("target image {fmt:?}: {e}")))?);
+                let vd = ViewDesc {
+                    format: Some(vk::Format::from_raw(if t.role == Role::Color { t.view_format } else { fmt_raw } as i32)),
+                    range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)), base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }),
+                    ..Default::default()
+                };
+                let view = ImageView::new(&ctx, &im, &vd).map_err(|e| Error::Stage(format!("target view: {e}")))?;
+                let id = TARGET_ID0 + timgs.len() as u32;
+                res.set_image(id, ImageEntry {
+                    raw: im.raw(),
+                    format: fmt,
+                    extent: vk::Extent3D { width: t.layout.width, height: t.layout.height, depth: 1 },
+                    mips: 1,
+                    layers: 1,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    aspects: asp,
+                    views: vec![SubView { mip: 0, layer_base: 0, layer_count: 1, view: view.raw() }],
+                });
+                push_op(&mut pi, &mut ri, OpKind::Define { res: id, layout: Layout::Undefined, init: false }, &[], RecOp::None);
+                timgs.push((key_addr, fmt_raw, TargetImage { id, _image: im, _view: view, aspects: asp }));
+            }
+            let ti = &timgs.iter().find(|x| x.0 == key_addr && (x.1 == fmt_raw || t.role != Role::Color)).expect("just added").2;
+            let att = Attachment { res: ti.id, range: ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 }, resolve: None };
+            match t.role {
+                Role::Color => tset.color[t.slot as usize & 7] = Some(att),
+                _ => tset.depth = Some(att),
+            }
+        }
+        // Start contents.
+        for (i, t) in targets.iter().enumerate() {
+            let fmt_raw = if t.role == Role::Color { t.format } else { t.view_format };
+            let ti = &timgs.iter().find(|x| x.0 == t.guest_address && (x.1 == fmt_raw || t.role != Role::Color)).expect("target").2;
+            let range = ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+            let data: Vec<u8> = match &starts[i] {
+                Some(s) => s.bytes.to_vec(),
+                None => vec![0u8; t.layout.total_bytes() as usize],
+            };
+            let size = data.len() as u64;
+            let mut st = Buffer::new(&ctx, &BufferDesc { name: "staging", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("staging: {e}")))?;
+            st.write(0, &data).map_err(|e| Error::Stage(format!("staging write: {e}")))?;
+            let sid = STAGING_ID0 + i as u32;
+            res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true });
+            keep_bufs.push(st);
+            push_op(
+                &mut pi,
+                &mut ri,
+                OpKind::Copy,
+                &[
+                    Access { res: sid, range: Range::Buffer { offset: 0, len: size }, kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: access_flags::CPU_ONLY },
+                    Access { res: ti.id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                ],
+                RecOp::Copy(Copy { src: sid, dst: ti.id, region: CopyRegion::BufferToImage { buffer_offset: 0, row_length: 0, aspect: vk_aspect(t.aspect), mip: 0, layer: 0, layers: 1, offset: [0; 3], extent: [t.layout.width, t.layout.height, 1] } }),
+            );
+        }
+        let target_idx = pi.targets.len() as u32;
+        pi.targets.push(tset);
+
+        // The pass's ops.
+        for p in &preps {
+            let slot = slots.iter().position(|s| *s == p.req).expect("slot") as u32;
+            let dstart = ri.descs.len() as u32;
+            ri.descs.extend_from_slice(&p.descs);
+            let descs = Span { start: dstart, len: p.descs.len() as u32 };
+            let pstart = ri.push.len() as u32;
+            ri.push.extend_from_slice(&p.push);
+            let push = Span { start: pstart, len: p.push.len() as u32 };
+            let sh = if p.compute { shader::COMPUTE } else { shader::PRE_RASTER | shader::FRAGMENT };
+            let mut acc: Vec<Access> = Vec::new();
+            // Arena: one read access over the whole arena for host-written words, plus exact
+            // read/write accesses for written guest buffers.
+            acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Storage, shader: sh, flags: access_flags::CPU_ONLY });
+            for b in p.buffers.iter().filter(|b| b.written) {
+                acc.push(Access { res: ARENA, range: Range::Buffer { offset: b.arena_offset, len: b.bytes }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: sh, flags: 0 });
+            }
+            if acc.len() > 1 {
+                // A written range inside the arena: the arena is not CPU-only for this frame.
+                acc[0].flags = 0;
+            }
+            if p.is_draw {
+                let dec = p.state.as_ref().expect("draw state");
+                let vstart = ri.viewports.len() as u32;
+                ri.viewports.push(dec.viewport);
+                ri.scissors.push(dec.scissor);
+                let mut s = dec.state;
+                s.viewports = Span { start: vstart, len: 1 };
+                let sidx = ri.states.len() as u32;
+                ri.states.push(s);
+                let vstart = ri.vertex_buffers.len() as u32;
+                ri.vertex_buffers.extend(p.vertex.iter().map(|&offset| psvi_record::input::VertexBuffer { res: ARENA, offset }));
+                let vertex = Span { start: vstart, len: p.vertex.len() as u32 };
+                if !p.vertex.is_empty() {
+                    acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Vertex, shader: 0, flags: acc[0].flags });
+                }
+                let depth = if tset.depth.is_some() { if s.depth_write { DepthUse::ReadWrite } else { DepthUse::ReadOnly } } else { DepthUse::None };
+                push_op(
+                    &mut pi,
+                    &mut ri,
+                    OpKind::Draw { target: target_idx, depth },
+                    &acc,
+                    RecOp::Draw(Draw { pipeline: slot, state: sidx, descs, push, push_offset: 0, vertex, index: None, args: p.draw_args.expect("args"), program: p.ordinal }),
+                );
+            } else {
+                let [x, y, z] = p.dispatch.expect("grid");
+                push_op(
+                    &mut pi,
+                    &mut ri,
+                    OpKind::Dispatch { indirect: false },
+                    &acc,
+                    RecOp::Dispatch(Dispatch { pipeline: slot, descs, push, push_offset: 0, args: DispatchArgs::Direct { x, y, z }, program: p.ordinal }),
+                );
+            }
+        }
+        ri.pipelines = (0..slots.len() as u64).collect();
+
+        // Readbacks.
+        let mut readbacks = Vec::new();
+        for (i, t) in targets.iter().enumerate() {
+            let fmt_raw = if t.role == Role::Color { t.format } else { t.view_format };
+            let ti = &timgs.iter().find(|x| x.0 == t.guest_address && (x.1 == fmt_raw || t.role != Role::Color)).expect("target").2;
+            let range = ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+            let size = t.layout.total_bytes();
+            let rb = Buffer::new(&ctx, &BufferDesc { name: "readback", size, usage: vk::BufferUsageFlags::TRANSFER_DST, class: MemoryClass::Readback }).map_err(|e| Error::Stage(format!("readback: {e}")))?;
+            let rid = READBACK_ID0 + i as u32;
+            res.set_buffer(rid, BufferEntry { raw: rb.raw(), size, host_readable: false });
+            push_op(
+                &mut pi,
+                &mut ri,
+                OpKind::Copy,
+                &[
+                    Access { res: ti.id, range: Range::Image(range), kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: 0 },
+                    Access { res: rid, range: Range::Buffer { offset: 0, len: size }, kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                ],
+                RecOp::Copy(Copy { src: ti.id, dst: rid, region: CopyRegion::ImageToBuffer { buffer_offset: 0, row_length: 0, aspect: vk_aspect(t.aspect), mip: 0, layer: 0, layers: 1, offset: [0; 3], extent: [t.layout.width, t.layout.height, 1] } }),
+            );
+            readbacks.push(rb);
+        }
+        ri.validate(pi.ops.len()).map_err(|e| Error::Stage(format!("record input: {e}")))?;
+
+        let mut planner = Planner::new(PlanConfig::default());
+        let mut plan = Plan::default();
+        planner.plan(&pi, &mut plan).map_err(|e| Error::Stage(format!("plan: {e}")))?;
+        let mut stage = RecordStage::new(&ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: false, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
+        let src = Fixed(bound);
+        let fr = stage
+            .run(&FrameIn { plan_input: &pi, plan: &plan, input: &ri, resources: &res, source: &src, host: None, labels: None }, None)
+            .map_err(|e| Error::Stage(format!("record: {e}")))?;
+        rep.rejected_ops = fr.ops.rejected_total();
+        rep.executed_ops = (fr.ops.draws + fr.ops.dispatches) as usize;
+        if let Some(&v) = fr.batch_values.last()
+            && let Err(e) = ctx.queue().wait(v, Some(Duration::from_secs(20)))
+        {
+            return Err(Error::Stage(format!("GPU wait failed: {e}; breadcrumbs: {:?}", stage.breadcrumbs().map(|b| b.read()))));
+        }
+        safety::host_visibility(&ctx)?;
+        rep.line(format!(
+            "record: {} nodes, {} batches, {} draws, {} dispatches, rejected {} ({:?})",
+            fr.nodes,
+            fr.batch_values.len(),
+            fr.ops.draws,
+            fr.ops.dispatches,
+            fr.ops.rejected_total(),
+            fr.ops.rejected
+        ));
+        drop(stage);
+        // Compare.
+        for (i, t) in targets.iter().enumerate() {
+            let got = readbacks[i].read(0, t.layout.total_bytes()).map_err(|e| Error::Stage(format!("readback read: {e}")))?;
+            let want = gold::expected(trace, t).ok_or_else(|| Error::Input("golden image missing".into()))?;
+            let start = starts[i].as_ref().map(|s| s.bytes);
+            let r = report::compare_target(cfg, t, &got, &want, start)?;
+            for l in &r.lines {
+                rep.line(l.clone());
+            }
+            rep.targets.push(r);
+        }
+        drop(built);
+        drop(pipes);
+        drop(keep_bufs);
+        drop(readbacks);
+        drop(timgs);
+        Ok(())
+    });
+    res?;
+    if end == ScopeEnd::Leaked {
+        rep.line("note: pipeline device wrapper leaked (an object outlived the scope)");
+    }
+    rep.validation_errors = ctx.validation().error_count();
+    rep.line(format!("validation errors: {}", rep.validation_errors));
+    drop(ctx);
+    if cfg.real_gpu {
+        let h = safety::kernel_hits();
+        if !h.is_empty() {
+            return Err(Error::Stage(format!("kernel log reports GPU trouble after the run (pass {} in flight): {h:?}", cfg.pass)));
+        }
+        rep.line("kernel log clean");
+    }
+    Ok(rep)
+}
+
+fn programs_dir() -> Result<PathBuf, Error> {
+    std::env::var_os("PSVI_SHADER_STORE").map(PathBuf::from).ok_or_else(|| Error::Input("PSVI_SHADER_STORE not set".into()))
+}

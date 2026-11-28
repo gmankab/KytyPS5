@@ -1,0 +1,82 @@
+//! GPU safety: CPU-side caps of guest-derived counts, the kernel-log watch, host visibility of
+//! readbacks.
+
+use std::process::Command;
+use std::time::Duration;
+
+use ash::vk;
+use psvi_record::input::DrawArgs;
+use psvi_vk::Context;
+
+use crate::Error;
+
+/// Largest vertex/index count of one draw accepted for submission.
+pub const MAX_VERTICES: u32 = 1 << 24;
+/// Largest instance count.
+pub const MAX_INSTANCES: u32 = 1 << 16;
+/// Largest workgroup count per dimension.
+pub const MAX_GROUPS: u32 = 65_535;
+/// Largest total workgroups of one dispatch.
+pub const MAX_TOTAL_GROUPS: u64 = 1 << 22;
+
+/// Kernel-log lines that report a ring timeout, GPU reset or wedged GPU in the last 2 minutes.
+pub fn kernel_hits() -> Vec<String> {
+    let Ok(out) = Command::new("journalctl").args(["-k", "--since", "-2 min", "--no-pager"]).output() else {
+        return vec!["journalctl could not run".into()];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| {
+            let l = l.to_ascii_lowercase();
+            (l.contains("ring") && l.contains("timeout")) || l.contains("gpu reset") || l.contains("wedged")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
+    let bad = |w: String| Err(Error::Input(format!("op {op}: refused before submission: {w}")));
+    match *a {
+        DrawArgs::Direct { vertex_count: v, instance_count: i, .. } | DrawArgs::Quads { vertex_count: v, instance_count: i, .. } => {
+            if v > MAX_VERTICES || i > MAX_INSTANCES {
+                return bad(format!("vertex count {v} / instances {i} over the cap"));
+            }
+        }
+        DrawArgs::Indexed { index_count: v, instance_count: i, .. } => {
+            if v > MAX_VERTICES || i > MAX_INSTANCES {
+                return bad(format!("index count {v} / instances {i} over the cap"));
+            }
+        }
+        DrawArgs::Mesh { x, y, z } => {
+            if u64::from(x) * u64::from(y) * u64::from(z) > MAX_TOTAL_GROUPS {
+                return bad(format!("mesh groups {x}x{y}x{z} over the cap"));
+            }
+        }
+        DrawArgs::Indirect { .. } | DrawArgs::IndirectCount { .. } => return bad("indirect draws are not wired".into()),
+    }
+    Ok(())
+}
+
+pub fn check_dispatch(op: u64, g: &[u32; 3]) -> Result<(), Error> {
+    let total = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
+    if g.iter().any(|&v| v > MAX_GROUPS) || total > MAX_TOTAL_GROUPS {
+        return Err(Error::Input(format!("op {op}: refused before submission: dispatch {g:?} over the cap")));
+    }
+    Ok(())
+}
+
+/// Makes transfer writes visible to the host (one barrier batch, waited for).
+pub fn host_visibility(ctx: &Context) -> Result<(), Error> {
+    let e = |w: &str, x: psvi_vk::VkError| Error::Stage(format!("{w}: {x}"));
+    let mut pool = psvi_vk::CommandPool::new(ctx, "host").map_err(|x| e("pool", x))?;
+    let mut r = pool.begin_primary().map_err(|x| e("begin", x))?;
+    r.memory_barrier(psvi_vk::MemoryDependency {
+        src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_stage: vk::PipelineStageFlags2::HOST,
+        dst_access: vk::AccessFlags2::HOST_READ,
+    });
+    let v = ctx.queue().submit(psvi_vk::Batch::new().with(r.finish().map_err(|x| e("finish", x))?)).map_err(|x| e("submit", x))?;
+    ctx.queue().wait(v, Some(Duration::from_secs(20))).map_err(|x| e("wait", x))?;
+    Ok(())
+}

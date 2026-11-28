@@ -3,9 +3,24 @@
 //! stages on the device and compares the result with the golden pass image.
 //!
 //! - [`drive`]: scan + resolve up to the pass (adapter to psvi-scan / psvi-resolve).
+//! - [`modules`]: compiled-module facts from the store (adapter to psvi-shader).
+//! - [`bind`]: descriptor materialisation of a resolved stage (descriptors.cpp semantics).
+//! - [`pipes`]: pipelines through psvi-compile's store compiler.
+//! - [`state`]: dynamic state from the register snapshot.
+//! - [`gold`]: golden pass, expected and start images (adapter to psvi-trace).
+//! - [`frame`]: the run: plan -> record -> submit -> readback -> compare.
+//! - [`report`], [`safety`]: comparison/PNGs; CPU caps, kernel-log watch.
 #![forbid(unsafe_code)]
 
+pub mod bind;
 pub mod drive;
+pub mod frame;
+pub mod gold;
+pub mod modules;
+pub mod pipes;
+pub mod report;
+pub mod safety;
+pub mod state;
 
 /// The crate's error type.
 #[derive(Debug, thiserror::Error)]

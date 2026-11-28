@@ -38,7 +38,8 @@ pub fn device_info(ctx: &Context, heap_capacity: u32) -> DeviceInfo {
         compute_subgroup_size_control: false,
         fragment_subgroup_size_control: false,
         provoking_vertex_last: e.provoking_vertex_last,
-        attachment_feedback_loop: e.attachment_feedback_loop_layout,
+        // The record stage does not set the feedback-loop dynamic state (no feedback layouts yet).
+        attachment_feedback_loop: false,
         depth_clip_control: e.depth_clip_control,
         depth_clip_enable: e.depth_clip_enable,
         depth_clamp: e.depth_clamp,

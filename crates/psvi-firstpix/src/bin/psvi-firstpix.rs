@@ -1,40 +1,121 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>]
-//! [--device real|lavapipe] [--list]`
+//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--list]`
+//!
+//! Runs golden pass N of the trace through PSVI's own stages (scan, resolve, pipelines from the
+//! shader store, descriptors, plan, record) on the device and compares every target with the
+//! golden image. `--capture` defaults to the oracle directory's parent (the capture the trace
+//! was converted from: resolve walks its guest memory). The shader store comes from
+//! `PSVI_SHADER_STORE`. `--device real` needs `PSVI_ALLOW_REAL_GPU=1`.
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use psvi_firstpix::frame::{RunConfig, run};
+
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--list]";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
-    let Some(oracle_dir) = arg("--oracle").map(PathBuf::from) else {
-        eprintln!("--oracle required");
+    let flag = |n: &str| args.iter().any(|a| a == n);
+    let (Some(trace_dir), Some(oracle_dir)) = (arg("--trace").map(PathBuf::from), arg("--oracle").map(PathBuf::from)) else {
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let cap_dir = arg("--capture").map(PathBuf::from).or_else(|| oracle_dir.parent().map(PathBuf::from)).unwrap();
-    let store = std::env::var_os("PSVI_SHADER_STORE").map(PathBuf::from).expect("PSVI_SHADER_STORE");
-    let pass_first: u64 = arg("--first").and_then(|v| v.parse().ok()).unwrap();
-    let pass_last: u64 = arg("--last").and_then(|v| v.parse().ok()).unwrap();
-    psvi_shader::init(false, true).expect("translator");
-    let cap = psvi_capture::Capture::open(&cap_dir).expect("capture");
-    let oracle = psvi_oracle::OracleDump::open(&oracle_dir).expect("oracle");
-    let programs = psvi_resolve::programs::Programs::open(&store).expect("programs");
-    let t = std::time::Instant::now();
-    let d = psvi_firstpix::drive::drive(&cap, &oracle.ops, pass_first..pass_last + 1, &programs, args.iter().any(|a| a == "--prefix")).expect("drive");
-    println!("drive {:.1} s, scan ops {}, resolved before {}", t.elapsed().as_secs_f64(), d.scan_ops, d.resolved_before);
-    for n in &d.notes { println!("note: {n}"); }
-    for o in &d.ops {
-        let or = &oracle.ops[o.ordinal as usize];
-        println!("op {} scan {} derive {:?} errs {:?}", o.ordinal, o.scan_index, o.derive_error, o.stage_errors);
-        if let Some(r) = &o.resolved {
-            for s in &r.stages {
-                let os = &or.slots[s.slot as usize];
-                println!("  slot {} module {:x?} oracle {:x} key {:x}/{:x} ud {} srt {} b/i/s {}/{}/{} pt {:?} push {:?}", s.slot, s.module_id, os.module_id, s.program_key_hash, os.program_key_hash, s.user_data.len(), s.flat_srt.len(), s.buffers.len(), s.images.len(), s.samplers.len(), s.page_table, s.push_window);
+    let trace = match psvi_trace::Trace::open(&trace_dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("trace: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if flag("--list") {
+        for p in trace.gold().passes() {
+            let t: Vec<String> = p
+                .targets
+                .iter()
+                .map(|t| format!("{}{} vk{} {}x{} {}", t.role.name(), t.slot, t.format, t.layout.width, t.layout.height, t.status.name()))
+                .collect();
+            println!("pass {:3} frame {} ops {:5}..{:5} ({:4}) | {}", p.pass, p.frame, p.first_op, p.last_op, p.op_count(), t.join(", "));
+        }
+        return ExitCode::SUCCESS;
+    }
+    let Some(pass) = arg("--pass").and_then(|v| v.parse().ok()) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let cap_dir = arg("--capture").map(PathBuf::from).or_else(|| oracle_dir.parent().map(PathBuf::from));
+    let Some(cap_dir) = cap_dir else {
+        eprintln!("--capture needed");
+        return ExitCode::from(2);
+    };
+    let Some(store) = std::env::var_os("PSVI_SHADER_STORE").map(PathBuf::from) else {
+        eprintln!("set PSVI_SHADER_STORE (pipeline-cache dir of the translator's store)");
+        return ExitCode::from(2);
+    };
+    let real = match arg("--device").as_deref() {
+        None | Some("real") => true,
+        Some("lavapipe") => false,
+        Some(o) => {
+            eprintln!("--device {o}: real|lavapipe");
+            return ExitCode::from(2);
+        }
+    };
+    if !psvi_shader::available() {
+        eprintln!("psvi-shader built against the stub: set KYTY_SHADER_LIB_DIR at build time");
+        return ExitCode::from(2);
+    }
+    let _ = psvi_shader::init(false, true);
+    let cap = match psvi_capture::Capture::open(&cap_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("capture: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let oracle = match psvi_oracle::OracleDump::open(&oracle_dir) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("oracle: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let programs = match psvi_resolve::programs::Programs::open(&store) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("store: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = RunConfig {
+        pass,
+        out: arg("--out").map(PathBuf::from),
+        real_gpu: real,
+        validation: !flag("--no-validation"),
+        resolve_prefix: flag("--prefix"),
+        tolerance: arg("--tolerance"),
+    };
+    match run(&trace, &oracle, &cap, &programs, &cfg) {
+        Ok(rep) => {
+            println!("ORACLE-ASSISTED in this run ({}):", rep.assisted.len());
+            for a in &rep.assisted {
+                println!("  - {a}");
             }
-            println!("  accesses {} uploads {} unresolved {:?}", r.accesses.len(), r.uploads.len(), r.unresolved);
+            let verdict = if rep.targets.iter().all(|t| t.result.identical()) {
+                "IDENTICAL"
+            } else if rep.targets.iter().all(|t| t.result.within_tolerance()) {
+                "WITHIN TOLERANCE"
+            } else {
+                "DIFFERS"
+            };
+            println!("VERDICT pass {pass}: {verdict} ({} ops executed, {} rejected, {} validation errors)", rep.executed_ops, rep.rejected_ops, rep.validation_errors);
+            if verdict == "DIFFERS" || rep.validation_errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+        }
+        Err(e) => {
+            eprintln!("FAILED pass {pass}: {e}");
+            ExitCode::FAILURE
         }
     }
-    ExitCode::SUCCESS
 }

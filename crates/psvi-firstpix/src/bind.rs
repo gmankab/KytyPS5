@@ -1,0 +1,316 @@
+//! Descriptor materialisation of one resolved stage: the resolve output (walk-resource order:
+//! V#/T#/S#, flattened SRT, user data) placed into the module's set-0 bindings and push block,
+//! following the reference renderer's descriptors.cpp (`PrepareBindings`, `FindBuffers`,
+//! `RebindBuffers`, `CommitBindings`) and the translator's `PackBufferRuntimeStrides` /
+//! `BufferBindingSize`.
+//!
+//! Buffer contents, the flattened SRT and the shader-data words go into one per-frame upload
+//! arena (a host-visible storage buffer written before submission). Guest buffers are copied
+//! from guest memory as of the op (GPU-written ranges of the start boundary are already in it:
+//! the capture's write-back). Textures are a separate step ([`crate::tex`]).
+
+use psvi_pipeline::layout::{
+    self as pl, KIND_BDA_PAGETABLE, KIND_BUFFERS, KIND_FAULT_BUFFER, KIND_FIRST_IMAGE, KIND_FLATTENED_SRT, KIND_GDS,
+    KIND_SAMPLERS, KIND_SHADER_DATA, KIND_SHARED_MEMORY, PUSH_NO_START, Stage,
+};
+use psvi_record::input::{Desc, DescKind, ImageUseLayout};
+use psvi_resolve::output::StageBinding;
+
+use crate::Error;
+use crate::modules::ModFacts;
+
+/// Largest guest buffer copied into the arena (the reference clamps unbounded V#s to 256 MiB).
+pub const MAX_BUFFER: u64 = 64 << 20;
+const RUNTIME_STRIDE: u32 = 1 << 31;
+
+/// Plan-visible id of the upload arena.
+pub const ARENA: u32 = 50;
+
+/// The per-frame upload arena.
+pub struct Arena {
+    pub bytes: Vec<u8>,
+    pub align: u64,
+}
+
+impl Arena {
+    pub fn new(align: u64) -> Self {
+        Self { bytes: Vec::new(), align: align.max(16) }
+    }
+    /// Appends `data` at an aligned offset (at least 16 bytes reserved); returns (offset, range).
+    pub fn put(&mut self, data: &[u8]) -> (u64, u64) {
+        let off = (self.bytes.len() as u64).next_multiple_of(self.align);
+        let range = (data.len() as u64).max(16);
+        self.bytes.resize((off + range) as usize, 0);
+        self.bytes[off as usize..off as usize + data.len()].copy_from_slice(data);
+        (off, range)
+    }
+    pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.put(&b)
+    }
+}
+
+/// A guest buffer an op reads/writes, for the access set and the report.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundBuffer {
+    pub guest: u64,
+    pub bytes: u64,
+    pub arena_offset: u64,
+    pub written: bool,
+}
+
+/// An image binding to be materialised by the texture step.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageReq {
+    /// Index into `descs` of the placeholder descriptor.
+    pub desc: usize,
+    pub tsharp: [u32; 8],
+    pub dword_count: u32,
+    pub storage: bool,
+    pub mip: u32,
+    pub resource: crate::modules::Img,
+}
+
+/// A sampler binding to be materialised.
+#[derive(Clone, Copy, Debug)]
+pub struct SamplerReq {
+    pub desc: usize,
+    pub ssharp: [u32; 4],
+    pub flags: u32,
+}
+
+/// Result for one stage.
+#[derive(Default)]
+pub struct StageDescs {
+    pub descs: Vec<Desc>,
+    /// (push dword offset, words).
+    pub push: Option<(u32, Vec<u32>)>,
+    pub buffers: Vec<BoundBuffer>,
+    pub images: Vec<ImageReq>,
+    pub samplers: Vec<SamplerReq>,
+    pub notes: Vec<String>,
+}
+
+/// Reads guest memory (the guest map as of the op).
+pub trait GuestRead {
+    fn read(&self, addr: u64, out: &mut [u8]) -> bool;
+}
+
+fn stage_of(raw: u32) -> Result<Stage, Error> {
+    Stage::from_raw(raw).ok_or_else(|| Error::Input(format!("unknown stage type {raw}")))
+}
+
+/// `BufferBindingSize` + the clamps of `FindBuffers` (unbounded V#s, unreadable memory).
+fn binding_size(b: &crate::modules::Buf, v: &[u32; 4], raw_size: u64, mem: &dyn GuestRead, addr: u64) -> u64 {
+    let stride = (v[1] >> 16) & 0x3fff;
+    let oob = (v[3] >> 28) & 3;
+    let scalar = b.flags & psvi_shader::BUFFER_SCALAR != 0;
+    let written = b.flags & psvi_shader::BUFFER_WRITTEN != 0;
+    if b.packed_stride & RUNTIME_STRIDE != 0 && b.indirect_root == u32::MAX && !scalar && !written && stride == 0 && oob == 0 {
+        return 0;
+    }
+    let mut size = raw_size;
+    if !scalar && size != 0 && stride == 0 && oob == 2 {
+        size = size.max(u64::from(b.max_byte_extent));
+    }
+    size = size.min(MAX_BUFFER);
+    // Clamp to readable guest memory (page granular).
+    let mut ok = 0u64;
+    let mut probe = [0u8; 1];
+    while ok < size {
+        if !mem.read(addr + ok, &mut probe) {
+            break;
+        }
+        ok = ((addr + ok) & !0xfff) + 0x1000 - addr;
+    }
+    size.min(ok)
+}
+
+/// Materialises one stage.
+pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn GuestRead) -> Result<StageDescs, Error> {
+    let stage = stage_of(m.info.stage)?;
+    let info = &m.info;
+    let counts = &info.descriptor_counts;
+    let nbuf = counts[KIND_BUFFERS as usize];
+    let mut out = StageDescs::default();
+
+    // ---- shader data (PrepareBindings) ----
+    let base = info.user_data_base;
+    let mut shader_data: Vec<u32> = m
+        .user_data_registers
+        .iter()
+        .map(|&r| sb.user_data.get(r.wrapping_sub(base) as usize).copied().unwrap_or(0))
+        .collect();
+    shader_data.resize(info.shader_data_dwords as usize, 0);
+    let mem_off = info.memory_offset_dword as usize;
+    let mem_size = mem_off + (nbuf as usize).div_ceil(4);
+    let stride_dw = mem_size + nbuf as usize;
+    for w in shader_data.iter_mut().skip(mem_off) {
+        *w = 0;
+    }
+
+    // ---- buffers (FindBuffers / RebindBuffers) ----
+    let mut buf_desc: Vec<Option<(u64, u64)>> = vec![None; nbuf as usize];
+    if sb.buffers.len() < m.buffers.len() {
+        out.notes.push(format!("slot {}: resolve gave {} buffers, module has {}", sb.slot, sb.buffers.len(), m.buffers.len()));
+    }
+    for (i, b) in m.buffers.iter().enumerate() {
+        let idx = b.descriptor_index;
+        if idx == u32::MAX {
+            continue;
+        }
+        if idx >= nbuf {
+            return Err(Error::Input(format!("buffer {i} descriptor index {idx} >= {nbuf}")));
+        }
+        let Some(bb) = sb.buffers.get(i) else { continue };
+        let size = if bb.range.address == 0 { 0 } else { binding_size(b, &bb.vsharp, bb.range.bytes, mem, bb.range.address) };
+        if size == 0 {
+            // Null binding: reads zero, drops writes (size word 0).
+            continue;
+        }
+        let mut data = vec![0u8; size as usize];
+        if !mem.read(bb.range.address, &mut data) {
+            out.notes.push(format!("slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable", sb.slot, bb.range.address));
+        }
+        let (off, range) = arena.put(&data);
+        buf_desc[idx as usize] = Some((off, range));
+        out.buffers.push(BoundBuffer { guest: bb.range.address, bytes: size, arena_offset: off, written: b.flags & psvi_shader::BUFFER_WRITTEN != 0 });
+        if let Some(w) = shader_data.get_mut(mem_size + idx as usize) {
+            *w = size as u32;
+        }
+        // Runtime strides (PackBufferRuntimeStrides).
+        if b.packed_stride & RUNTIME_STRIDE != 0 {
+            let dw = stride_dw + idx as usize / 2;
+            if let Some(w) = shader_data.get_mut(dw) {
+                let s = (bb.vsharp[1] >> 16) & 0x3fff;
+                let shift = (idx % 2) * 16;
+                *w = (*w & !(0xffff << shift)) | (s << shift);
+            }
+        }
+    }
+
+    // ---- set-0 writes (CommitBindings) ----
+    let mut mask = info.descriptor_mask;
+    while mask != 0 {
+        let kind = mask.trailing_zeros();
+        mask &= mask - 1;
+        let binding = pl::native_binding(stage, kind) as u16;
+        let count = counts[kind as usize];
+        match kind {
+            KIND_BUFFERS => {
+                for e in 0..count {
+                    let (offset, range) = match buf_desc.get(e as usize).copied().flatten() {
+                        Some(r) => r,
+                        None => arena.put(&[0u8; 16]),
+                    };
+                    out.descs.push(Desc { binding, element: e as u16, kind: DescKind::Buffer { res: ARENA, offset, range } });
+                }
+            }
+            KIND_FLATTENED_SRT => {
+                let (offset, range) = arena.put_words(&sb.flat_srt);
+                out.descs.push(Desc { binding, element: 0, kind: DescKind::Buffer { res: ARENA, offset, range } });
+            }
+            KIND_SHADER_DATA => {
+                // Filled after the loop (shader data is final only then); placeholder index.
+                out.descs.push(Desc { binding, element: 0, kind: DescKind::Buffer { res: ARENA, offset: u64::MAX, range: 0 } });
+            }
+            KIND_SAMPLERS => {
+                for (e, s) in m.samplers.iter().enumerate().take(count as usize) {
+                    let ssharp = sb.samplers.get(s.snapshot_index as usize).copied().unwrap_or([0; 4]);
+                    out.samplers.push(SamplerReq { desc: out.descs.len(), ssharp, flags: s.flags });
+                    out.descs.push(Desc { binding, element: e as u16, kind: DescKind::Sampler { sampler: u32::MAX } });
+                }
+            }
+            KIND_GDS | KIND_SHARED_MEMORY | KIND_BDA_PAGETABLE | KIND_FAULT_BUFFER => {
+                return Err(Error::Input(format!("slot {}: binding kind {} not wired yet", sb.slot, pl::kind_name(kind))));
+            }
+            k if (KIND_FIRST_IMAGE..KIND_SAMPLERS).contains(&k) => {
+                let storage = pl::descriptor_class(k) == Some(pl::DescriptorClass::StorageImage);
+                // Elements: images whose binding kind is k, at descriptor_index + mip.
+                let mut placed = vec![false; count as usize];
+                for (ri, r) in m.images.iter().enumerate() {
+                    if r.binding_kind != k || r.flags & psvi_shader::IMAGE_HEAP != 0 {
+                        continue;
+                    }
+                    let Some(ib) = sb.images.get(ri) else {
+                        return Err(Error::Input(format!("slot {}: image {ri} missing in resolve output", sb.slot)));
+                    };
+                    for mip in 0..r.mip_count.max(1) {
+                        let e = r.descriptor_index + mip;
+                        if (e as usize) < placed.len() {
+                            placed[e as usize] = true;
+                            out.images.push(ImageReq { desc: out.descs.len(), tsharp: ib.tsharp, dword_count: ib.dword_count, storage, mip, resource: *r });
+                            let kind = if storage { DescKind::StorageImage { view: u32::MAX } } else { DescKind::SampledImage { view: u32::MAX, layout: ImageUseLayout::ShaderReadOnly } };
+                            out.descs.push(Desc { binding, element: e as u16, kind });
+                        }
+                    }
+                }
+                if placed.iter().any(|p| !p) {
+                    out.notes.push(format!("slot {}: image binding kind {k} has unplaced elements", sb.slot));
+                }
+            }
+            _ => return Err(Error::Input(format!("slot {}: binding kind {kind} unknown", sb.slot))),
+        }
+    }
+    if let Some(d) = out.descs.iter_mut().find(|d| matches!(d.kind, DescKind::Buffer { offset: u64::MAX, .. })) {
+        let (offset, range) = arena.put_words(&shader_data);
+        d.kind = DescKind::Buffer { res: ARENA, offset, range };
+    }
+    if info.push_data_start_dword != PUSH_NO_START {
+        out.push = Some((info.push_data_start_dword, shader_data));
+    }
+    Ok(out)
+}
+
+/// Vertex buffers of a draw (renderDraw.cpp `AcquireVertexBuffers`, shader.cpp
+/// `ShaderDetectBuffers`): the pipeline key's vertex input says which binding each fetch
+/// resource (V#) belongs to and its offset in the binding; a binding's base is the resource base
+/// minus that offset, its size `VertexBufferDescriptorSize`. Returns per binding the arena
+/// (offset, bytes) and the guest range.
+pub fn vertex_buffers(
+    resources: &[[u32; 4]],
+    vi: &psvi_pipeline::key::VertexInputState,
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+) -> Result<Vec<(u64, BoundBuffer)>, Error> {
+    let nb = vi.binding_count as usize;
+    let na = (vi.attribute_count as usize).min(resources.len());
+    if (vi.attribute_count as usize) > resources.len() {
+        return Err(Error::Input(format!("vertex input has {} attributes, resolve gave {} fetch resources", vi.attribute_count, resources.len())));
+    }
+    let mut out = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let mut base: Option<u64> = None;
+        let mut size = 0u64;
+        for (ri, r) in resources.iter().enumerate().take(na) {
+            let a = vi.attributes[ri];
+            if a.binding as usize != b {
+                continue;
+            }
+            let rbase = (u64::from(r[0]) | (u64::from(r[1]) << 32)) & 0xffff_ffff_ffff;
+            let stride = u64::from((r[1] >> 16) & 0x3fff);
+            let records = u64::from(r[2]);
+            let bb = rbase.wrapping_sub(u64::from(a.offset));
+            base = Some(base.map_or(bb, |x: u64| x.min(bb)));
+            let s = if stride != 0 || records == 0 { stride * records } else { records.max(u64::from(a.offset) + 16) };
+            size = size.max(s);
+        }
+        let size = size.min(MAX_BUFFER);
+        let (off, bytes, guest) = match base {
+            Some(g) if g != 0 && size != 0 => {
+                let mut data = vec![0u8; size as usize];
+                if !mem.read(g, &mut data) {
+                    return Err(Error::Input(format!("vertex binding {b}: guest range {g:#x}+{size:#x} unreadable")));
+                }
+                let (o, n) = arena.put(&data);
+                (o, n, g)
+            }
+            _ => {
+                let (o, n) = arena.put(&[0u8; 16]);
+                (o, n, 0)
+            }
+        };
+        out.push((off, BoundBuffer { guest, bytes, arena_offset: off, written: false }));
+    }
+    Ok(out)
+}
