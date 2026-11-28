@@ -1,0 +1,11 @@
+[package]
+name = "psvi-present"
+description = "Presentation: display-buffer scaling and format conversion to the window image, swapchain management behind a Surface abstraction, flip bookkeeping and frame pacing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true

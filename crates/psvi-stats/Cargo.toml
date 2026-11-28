@@ -1,0 +1,11 @@
+[package]
+name = "psvi-stats"
+description = "Per-stage counters and histograms, per-frame aggregation, PerfSummary-compatible report lines and a runtime-toggles reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true

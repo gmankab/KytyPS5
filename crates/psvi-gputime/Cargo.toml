@@ -1,0 +1,11 @@
+[package]
+name = "psvi-gputime"
+description = "Per-region GPU timing on top of psvi-vk timestamp queries: categories, per-program attribution, per-frame and window aggregation, gpu-time report lines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
