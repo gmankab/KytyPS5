@@ -128,7 +128,7 @@ impl Worker {
             "PSVI t={now_s:.1} dt={:.1} on={on} frames={frames} ev={} rel/f={:.1} seg/f={:.1} draws/f={:.0} disp/f={:.0} \
              lbl/f={:.1} eop/f={:.1} drains/f={:.1} waits/f={:.1} unsup={} unk_op={} absent={} cond_exec={} csub={} \
              rel_unmatched={} rel_other={} rel_walked={} seg_err={} placeholder={} tail_mism={} resync={} drop={} \
-             qmax={} lag_us_p50={} p99={} max_interval={} scan_cpu_ms/f={:.3} busy_ms/f={:.3} scan_ns/op={:.0} hook_ns={:.0} rbw_seg/f={:.1}",
+             qmax={} lag_us_p50={} p99={} max_interval={} scan_cpu_ms={:.1} scan_cpu_ms/f={:.3} busy_ms/f={:.3} scan_ns/op={:.0} hook_ns={:.0} rbw_seg/f={:.1}",
             now_s - r.last.at_s,
             d.processed,
             per(c.get(C::EvRelease), frames),
@@ -156,6 +156,7 @@ impl Worker {
             lag.quantile(0.5),
             lag.quantile(0.99),
             r.engine.take_lag_max(),
+            dcpu as f64 / 1e6,
             per(dcpu, frames) / 1e6,
             per(d.busy_ns, frames) / 1e6,
             if ops == 0 {
@@ -231,7 +232,14 @@ impl Worker {
             .into_iter()
             .map(|(reg, n)| (format!("{:?}", reg.space), reg.offset, n))
             .collect();
+        let (fault_pages, fault_top) = self.mem.fault_pages(32);
+        let fault_top: Vec<(String, u64)> = fault_top
+            .into_iter()
+            .map(|(p, n)| (format!("{p:#x}"), n))
+            .collect();
         let v = serde_json::json!({
+            "read_fault_pages": fault_pages,
+            "read_fault_top": fault_top,
             "t": r.start.elapsed().as_secs_f64(),
             "final": last,
             "enabled": self.intake.enabled.load(Relaxed),

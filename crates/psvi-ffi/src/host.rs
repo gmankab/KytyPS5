@@ -12,16 +12,19 @@
 use crate::abi::{LogFn, ReadFn};
 use psvi_host::{GuestMemory, MemError, MemoryTimeline};
 use psvi_pm4::walk::{CommandMemory, MemFault};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 #[cfg(target_endian = "big")]
 compile_error!("psvi-ffi reads guest dwords as host-endian bytes: little-endian hosts only");
 
-/// Guest memory through the host's read callback.
-#[derive(Clone, Copy)]
+/// Guest memory through the host's read callback. Failed reads are recorded per 4 KiB page
+/// (the failure path only; the scan thread is the only reader).
 pub struct HostMemory {
     read: ReadFn,
     ctx: *const c_void,
+    faults: Mutex<BTreeMap<u64, u64>>,
 }
 
 // SAFETY: the interface contract (include/psvi_ffi.h) requires `read` to be callable from any
@@ -33,7 +36,30 @@ unsafe impl Sync for HostMemory {}
 
 impl HostMemory {
     pub fn new(read: ReadFn, ctx: *const c_void) -> Self {
-        Self { read, ctx }
+        Self {
+            read,
+            ctx,
+            faults: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn note_fault(&self, addr: u64) {
+        if let Ok(mut f) = self.faults.lock()
+            && (f.len() < 4096 || f.contains_key(&(addr & !0xfff)))
+        {
+            *f.entry(addr & !0xfff).or_default() += 1;
+        }
+    }
+
+    /// Pages whose reads failed, most frequent first: (page, failed reads).
+    pub fn fault_pages(&self, max: usize) -> (usize, Vec<(u64, u64)>) {
+        let Ok(f) = self.faults.lock() else {
+            return (0, Vec::new());
+        };
+        let mut v: Vec<(u64, u64)> = f.iter().map(|(p, n)| (*p, *n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(max);
+        (f.len(), v)
     }
 
     /// Fills `len` bytes at `out` from guest `addr`.
@@ -49,7 +75,11 @@ impl HostMemory {
         }
         // SAFETY: caller guarantees `out`/`len`; the host contract guarantees the callback
         // writes at most `len` bytes and never faults.
-        unsafe { (self.read)(self.ctx, addr, out, len) == 0 }
+        let ok = unsafe { (self.read)(self.ctx, addr, out, len) == 0 };
+        if !ok {
+            self.note_fault(addr);
+        }
+        ok
     }
 }
 

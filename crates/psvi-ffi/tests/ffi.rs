@@ -264,3 +264,26 @@ fn full_queue_drops_instead_of_blocking() {
         psvi_ffi_destroy(ctx);
     }
 }
+
+#[test]
+fn unreadable_guest_memory_is_counted_per_page() {
+    let g = Guest::new();
+    let ctx = create(&g, r#"{"report_seconds": 60}"#);
+    assert!(!ctx.is_null());
+    // SAFETY: live ctx.
+    unsafe {
+        psvi_ffi_submit(ctx, 0, 0x7000_1234_5000, 16);
+        psvi_ffi_shutdown(ctx);
+        let mut needed = 0usize;
+        let mut buf = vec![0u8; 1 << 20];
+        assert_eq!(
+            psvi_ffi_report(ctx, buf.as_mut_ptr(), buf.len(), &mut needed),
+            0
+        );
+        let v: serde_json::Value = serde_json::from_slice(&buf[..needed]).unwrap();
+        assert_eq!(v["read_fault_pages"], 1);
+        assert_eq!(v["read_fault_top"][0][0], "0x700012345000");
+        assert_eq!(counters(ctx).segment_errors, 1);
+        psvi_ffi_destroy(ctx);
+    }
+}
