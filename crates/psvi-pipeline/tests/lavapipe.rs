@@ -101,3 +101,42 @@ fn layouts_compute_and_cache() {
     let v = dev.validation();
     assert_eq!(v.error_count(), 0, "{:?}", v.messages());
 }
+
+#[test]
+fn adopted_device_defers_destruction() {
+    // The compile device destroys at once (cannot submit); an adopted device defers pipelines and
+    // layouts until sealed with a timeline value the GPU has passed.
+    let Some(dev) = device() else { return };
+    // SAFETY (test): adopt the compile device's own handle; `dev` outlives `ext`, and no GPU work
+    // exists.
+    let ext = unsafe { PipelineDevice::from_external_for_test(&dev) };
+    let cs = facts(Stage::Compute, &[(0, 1)], 0);
+    let layout = Arc::new(
+        Layout::new(
+            &ext,
+            PipelineLayoutDesc::build(&[&cs], &ext.info().limits).unwrap(),
+        )
+        .unwrap(),
+    );
+    let m = ShaderModule::new(&ext, EMPTY_COMPUTE, cs).unwrap();
+    let (p, _) = create_compute(&ext, &layout, &m, ash::vk::PipelineCache::null(), true).unwrap();
+    drop((p, m, layout));
+    assert_eq!(ext.retired_pending(), (3, 0));
+    assert_eq!(
+        ext.retire_before(100),
+        0,
+        "unsealed objects are never released"
+    );
+    ext.seal_retired(5);
+    assert_eq!(ext.retired_pending(), (0, 3));
+    assert_eq!(ext.retire_before(4), 0);
+    assert_eq!(ext.retire_before(5), 3);
+    assert_eq!(ext.retired_pending(), (0, 0));
+    drop(ext);
+    assert_eq!(
+        dev.validation().error_count(),
+        0,
+        "{:?}",
+        dev.validation().messages()
+    );
+}

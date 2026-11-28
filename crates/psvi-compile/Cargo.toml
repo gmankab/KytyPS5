@@ -11,7 +11,7 @@ publish.workspace = true
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-shader = { path = "../psvi-shader" }
 thiserror.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 xxhash-rust.workspace = true
 

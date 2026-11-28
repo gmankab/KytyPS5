@@ -28,16 +28,23 @@ use serde::{Deserialize, Serialize};
 use crate::facts::module_facts;
 use crate::service::{BuildMode, Compiler, SafeLaneReason};
 use crate::sync::lock;
+use crate::translate::{ModuleTranslator, TranslateRequest};
 
 /// What to build.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PipelineRequest {
-    /// A compute pipeline (the renderer keys these by the CS module id).
-    Compute { module_id: u64 },
-    /// A graphics pipeline; `rect` are the pixel module's rect-list parameters (rect lists only).
+    /// A compute pipeline (the renderer keys these by the CS module id). `translate` carries
+    /// the translate request when the module is a new variant not in the store.
+    Compute {
+        module_id: u64,
+        translate: Option<Arc<TranslateRequest>>,
+    },
+    /// A graphics pipeline; `rect` are the pixel module's rect-list parameters (rect lists only);
+    /// `translate` holds translate requests for stage modules that are not in the store.
     Graphics {
         key: Box<GraphicsPipelineKey>,
         rect: Vec<RectListParameter>,
+        translate: Vec<Arc<TranslateRequest>>,
     },
 }
 
@@ -76,6 +83,7 @@ pub struct StoreCompiler {
     cache: DriverCache,
     cache_config: DriverCacheConfig,
     gpl: Mutex<HashMap<GraphicsPipelineKey, Arc<GplLibraries>>>,
+    translator: Option<Box<dyn ModuleTranslator>>,
 }
 
 impl StoreCompiler {
@@ -112,7 +120,26 @@ impl StoreCompiler {
             cache,
             cache_config,
             gpl: Mutex::new(HashMap::new()),
+            translator: None,
         })
+    }
+
+    /// Sets the translator for new variants (requests carrying a [`TranslateRequest`]).
+    #[must_use]
+    pub fn with_translator(mut self, t: Box<dyn ModuleTranslator>) -> Self {
+        self.translator = Some(t);
+        self
+    }
+
+    /// Seals pipelines/layouts dropped so far with `timeline_value` (see
+    /// [`PipelineDevice::seal_retired`]); call from the submit side.
+    pub fn seal_retired(&self, timeline_value: u64) {
+        self.dev.seal_retired(timeline_value);
+    }
+
+    /// Destroys retired objects the GPU is done with (`completed` timeline value).
+    pub fn retire_before(&self, completed: u64) -> usize {
+        self.dev.retire_before(completed)
     }
 
     /// Whether the device could fast-link graphics pipeline libraries.
@@ -142,20 +169,39 @@ impl StoreCompiler {
             .map_err(|e| e.to_string())
     }
 
+    /// Test helper: treat a stored module as absent (exercises the translate path).
+    #[doc(hidden)]
+    pub fn forget_stored_module(&mut self, id: u64) {
+        self.index.remove(&id);
+    }
+
     /// Whether a module id is in the store.
     #[must_use]
     pub fn has_module(&self, id: u64) -> bool {
         self.index.contains_key(&id)
     }
 
-    fn module(&self, id: u64) -> Result<Arc<ShaderModule>, SafeLaneReason> {
+    fn module(
+        &self,
+        id: u64,
+        translate: &[Arc<TranslateRequest>],
+    ) -> Result<Arc<ShaderModule>, SafeLaneReason> {
         if let Some(m) = lock(&self.modules).get(&id) {
             return Ok(Arc::clone(m));
         }
-        let &idx = self
-            .index
-            .get(&id)
-            .ok_or_else(|| SafeLaneReason::MissingModule(format!("{id:016x}")))?;
+        let Some(&idx) = self.index.get(&id) else {
+            // A new variant: translate + emit here, on the compile worker.
+            let req = translate
+                .iter()
+                .find(|t| t.module_id == id)
+                .ok_or_else(|| SafeLaneReason::MissingModule(format!("{id:016x}")))?;
+            let tr = self.translator.as_ref().ok_or_else(|| {
+                SafeLaneReason::MissingModule(format!("{id:016x} (no translator)"))
+            })?;
+            let t = tr.translate_emit(req)?;
+            let sm = Arc::new(ShaderModule::new(&self.dev, &t.spirv, t.facts).map_err(map_err)?);
+            return Ok(Arc::clone(lock(&self.modules).entry(id).or_insert(sm)));
+        };
         let m = self
             .store
             .load_module(idx)
@@ -209,8 +255,11 @@ impl Compiler for StoreCompiler {
     ) -> Result<BuiltPipeline, SafeLaneReason> {
         let optimize = mode == BuildMode::Optimized;
         match req {
-            PipelineRequest::Compute { module_id } => {
-                let m = self.module(*module_id)?;
+            PipelineRequest::Compute {
+                module_id,
+                translate,
+            } => {
+                let m = self.module(*module_id, translate.as_slice())?;
                 if m.facts.stage != Stage::Compute {
                     return Err(SafeLaneReason::Unsupported("not a compute module".into()));
                 }
@@ -223,11 +272,15 @@ impl Compiler for StoreCompiler {
                     driver_ns: t.driver_ns,
                 })
             }
-            PipelineRequest::Graphics { key, rect } => {
+            PipelineRequest::Graphics {
+                key,
+                rect,
+                translate,
+            } => {
                 let mut mods: [Option<Arc<ShaderModule>>; 4] = Default::default();
                 for (i, &id) in key.stage_ids.iter().enumerate() {
                     if id != 0 {
-                        mods[i] = Some(self.module(id)?);
+                        mods[i] = Some(self.module(id, translate)?);
                     }
                 }
                 let facts: Vec<_> = mods.iter().flatten().map(|m| &m.facts).collect();

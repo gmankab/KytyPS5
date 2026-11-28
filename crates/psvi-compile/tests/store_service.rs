@@ -87,14 +87,20 @@ fn service_over_store() {
         // Background requests first (as from registration / recipes), then the frame path.
         for &id in &cs {
             let _ = svc.request(
-                PipelineRequest::Compute { module_id: id },
+                PipelineRequest::Compute {
+                    module_id: id,
+                    translate: None,
+                },
                 Priority::Registered,
             );
         }
         let mut used = 0;
         let mut safe = 0;
         for &id in &cs {
-            match svc.for_draw(PipelineRequest::Compute { module_id: id }) {
+            match svc.for_draw(PipelineRequest::Compute {
+                module_id: id,
+                translate: None,
+            }) {
                 DrawDecision::Use(p) => {
                     assert_eq!(p.modules[0].facts.module_id, id);
                     used += 1;
@@ -110,6 +116,7 @@ fn service_over_store() {
             let req = PipelineRequest::Graphics {
                 key: Box::new(*k),
                 rect: vec![],
+                translate: vec![],
             };
             let h = svc.request(req.clone(), Priority::NeededNow);
             match h.wait_final() {
@@ -137,7 +144,10 @@ fn service_over_store() {
     use psvi_compile::service::{BuildMode, Compiler};
     let _ = compiler
         .compile(
-            &PipelineRequest::Compute { module_id: cs[0] },
+            &PipelineRequest::Compute {
+                module_id: cs[0],
+                translate: None,
+            },
             BuildMode::Optimized,
         )
         .unwrap();
@@ -158,4 +168,71 @@ fn service_over_store() {
             "unexpected validation error: {m}"
         );
     }
+}
+
+#[test]
+fn new_variant_is_translated_on_the_worker() {
+    use psvi_compile::service::{BuildMode, Compiler};
+    use psvi_compile::translate::{LibraryTranslator, TranslateRequest};
+    let Some((dev, path)) = setup() else { return };
+    let store = Store::open(&path).unwrap();
+    let profile = store.info().unwrap().profile;
+    let recipes = psvi_shader::Recipes::open(
+        &psvi_shader::files::recipes_file(path.parent().unwrap()).unwrap(),
+    )
+    .unwrap();
+    // A compute recipe with a stored module, small enough to translate quickly.
+    let ri = recipes.info().unwrap();
+    let mut req = None;
+    for i in 0..ri.variant_count {
+        let r = recipes.get(i).unwrap();
+        if r.key.stage != 3 || !r.input_info_usable || r.code.is_empty() || r.code.len() > 4000 {
+            continue;
+        }
+        if store.find_module(r.module_id).is_err() {
+            continue;
+        }
+        req = Some(Arc::new(TranslateRequest {
+            module_id: r.module_id,
+            key: r.key.clone(),
+            code: r.code.to_vec(),
+            back_code: r.back_code.to_vec(),
+            input_info: r.input_info.to_vec(),
+            user_data: r.user_data.to_vec(),
+            user_data_base: r.user_data_base,
+            wave_size: r.wave_size,
+            specialization: r.specialization.to_vec(),
+            window: (r.window.begin, r.window.end),
+        }));
+        break;
+    }
+    let req = req.expect("no small compute recipe");
+    let id = req.module_id;
+    let mut c = StoreCompiler::new(Arc::clone(&dev), store, DriverCacheConfig::default())
+        .unwrap()
+        .with_translator(Box::new(LibraryTranslator { profile }));
+    c.forget_stored_module(id);
+    assert!(!c.has_module(id));
+    // Without the translate request: safe lane (missing module).
+    assert!(
+        c.compile(
+            &PipelineRequest::Compute {
+                module_id: id,
+                translate: None
+            },
+            BuildMode::Optimized
+        )
+        .is_err()
+    );
+    // With it: translated, emitted and compiled on the calling (worker) thread.
+    let p = c
+        .compile(
+            &PipelineRequest::Compute {
+                module_id: id,
+                translate: Some(req),
+            },
+            BuildMode::Optimized,
+        )
+        .unwrap();
+    assert_eq!(p.modules[0].facts.module_id, id);
 }

@@ -24,3 +24,5 @@ pub mod service;
 pub mod stats;
 #[cfg(not(loom))]
 pub mod store;
+#[cfg(not(loom))]
+pub mod translate;

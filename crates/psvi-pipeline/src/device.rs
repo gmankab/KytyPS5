@@ -173,6 +173,7 @@ pub struct PipelineDevice {
     log: Arc<ValidationLog>,
     owned: Option<Owned>,
     pub(crate) heap_layout: Mutex<Option<vk::DescriptorSetLayout>>,
+    graveyard: Mutex<Graveyard>,
 }
 
 /// How to create the compile-only device.
@@ -296,6 +297,7 @@ impl PipelineDevice {
                 log,
                 owned: Some(owned),
                 heap_layout: Mutex::new(None),
+                graveyard: Mutex::new(Graveyard::default()),
             })),
             Err(e) => {
                 // SAFETY: nothing else uses these objects.
@@ -814,17 +816,35 @@ impl PipelineDevice {
     ///
     /// # Safety
     /// `raw` must stay valid (not destroyed) for the lifetime of the returned value and every
-    /// object created through it, and must have been created from `physical` with the features
+    /// object created through it; the GPU must be idle when the last reference is dropped
+    /// (retired objects are destroyed then). Pipelines and layouts dropped earlier are deferred
+    /// until [`Self::seal_retired`] + [`Self::retire_before`] release them, and must have been created from `physical` with the features
     /// in [`REQUIRED_FEATURES_NOTE`] that the SPIR-V uses. `info` must describe that device.
     pub unsafe fn from_external(raw: ash::Device, info: DeviceInfo) -> Arc<Self> {
-        Arc::new(Self {
+        let s = Self {
             raw,
             info,
             push_descriptor_flag_ok: true,
             log: Arc::new(ValidationLog::default()),
             owned: None,
             heap_layout: Mutex::new(None),
-        })
+            graveyard: Mutex::new(Graveyard {
+                deferred: true,
+                ..Graveyard::default()
+            }),
+        };
+        Arc::new(s)
+    }
+
+    /// Test helper: adopts `owner`'s device handle with deferred destruction.
+    ///
+    /// # Safety
+    /// `owner` must outlive the result, and the result's objects must be gone (or released)
+    /// before `owner` is dropped.
+    #[doc(hidden)]
+    pub unsafe fn from_external_for_test(owner: &Arc<Self>) -> Arc<Self> {
+        // SAFETY: forwarded caller contract.
+        unsafe { Self::from_external(owner.raw.clone(), owner.info.clone()) }
     }
 
     /// Device facts.
@@ -840,10 +860,131 @@ impl PipelineDevice {
     }
 }
 
+/// A retired Vulkan object waiting until the GPU is done with it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Retired {
+    Pipeline(vk::Pipeline),
+    PipelineLayout(vk::PipelineLayout),
+    SetLayout(vk::DescriptorSetLayout),
+}
+
+/// Deferred destruction (review B2). Objects dropped while command lists may still reference
+/// them wait here; the submit side seals them with a timeline value and releases them once the
+/// GPU has passed it. On the compile-only device (which cannot submit) nothing is deferred.
+#[derive(Default)]
+struct Graveyard {
+    deferred: bool,
+    /// Dropped since the last seal.
+    unsealed: Vec<Retired>,
+    /// (timeline value, objects), ascending.
+    sealed: std::collections::VecDeque<(u64, Vec<Retired>)>,
+}
+
+impl PipelineDevice {
+    pub(crate) fn retire(&self, r: Retired) {
+        let mut g = self
+            .graveyard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.deferred {
+            g.unsealed.push(r);
+        } else {
+            drop(g);
+            // SAFETY: compile-only device: no command buffer can exist, so nothing uses `r`.
+            unsafe { self.destroy_retired(r) };
+        }
+    }
+
+    /// # Safety
+    /// The GPU must be done with the object; it is destroyed exactly once.
+    unsafe fn destroy_retired(&self, r: Retired) {
+        // SAFETY: caller contract.
+        unsafe {
+            match r {
+                Retired::Pipeline(p) => self.raw.destroy_pipeline(p, None),
+                Retired::PipelineLayout(l) => self.raw.destroy_pipeline_layout(l, None),
+                Retired::SetLayout(l) => self.raw.destroy_descriptor_set_layout(l, None),
+            }
+        }
+    }
+
+    /// Seals every object dropped so far with `timeline_value`: the value of the last batch that
+    /// contains, or will contain, any command list begun before this call. Call it from the
+    /// submit side (e.g. right after submitting, with the value of that submit, when no
+    /// recorded-but-unsubmitted list from before remains, or with the value those lists will
+    /// get). Values must not decrease.
+    pub fn seal_retired(&self, timeline_value: u64) {
+        let mut g = self
+            .graveyard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.unsealed.is_empty() {
+            return;
+        }
+        let objs = std::mem::take(&mut g.unsealed);
+        match g.sealed.back_mut() {
+            Some((v, list)) if *v >= timeline_value => list.extend(objs),
+            _ => g.sealed.push_back((timeline_value, objs)),
+        }
+    }
+
+    /// Destroys sealed objects whose value the GPU has completed (`completed >= value`).
+    /// Returns how many were destroyed.
+    pub fn retire_before(&self, completed: u64) -> usize {
+        let ready: Vec<Retired> = {
+            let mut g = self
+                .graveyard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut out = Vec::new();
+            while g.sealed.front().is_some_and(|(v, _)| *v <= completed) {
+                if let Some((_, l)) = g.sealed.pop_front() {
+                    out.extend(l);
+                }
+            }
+            out
+        };
+        for r in &ready {
+            // SAFETY: sealed with a value the GPU has completed; no later list can reference a
+            // dropped object (wrappers are borrowed while recording).
+            unsafe { self.destroy_retired(*r) };
+        }
+        ready.len()
+    }
+
+    /// Objects waiting (unsealed, sealed).
+    #[must_use]
+    pub fn retired_pending(&self) -> (usize, usize) {
+        let g = self
+            .graveyard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            g.unsealed.len(),
+            g.sealed.iter().map(|(_, l)| l.len()).sum(),
+        )
+    }
+}
+
 impl Drop for PipelineDevice {
     fn drop(&mut self) {
         // SAFETY: all objects created through this device hold an Arc to it, so they are gone.
+        // Retired objects: an adopted device's owner must have waited for the GPU to go idle
+        // before dropping the last reference (documented on `from_external`).
         unsafe {
+            let g = std::mem::take(
+                &mut *self
+                    .graveyard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for r in g
+                .unsealed
+                .into_iter()
+                .chain(g.sealed.into_iter().flat_map(|(_, l)| l))
+            {
+                self.destroy_retired(r);
+            }
             if let Ok(mut g) = self.heap_layout.lock()
                 && let Some(l) = g.take()
             {

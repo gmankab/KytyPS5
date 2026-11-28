@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::Error;
-use crate::device::{PipelineDevice, vkerr};
+use crate::device::{PipelineDevice, Retired, vkerr};
 use crate::key::{COLOR_ATTACHMENTS, GraphicsPipelineKey};
 use crate::layout::{DescriptorClass, ModuleFacts, PipelineLayoutDesc, Stage};
 use crate::rect_list::{RectListParameter, build_rect_list_shaders};
@@ -138,11 +138,9 @@ impl Layout {
 
 impl Drop for Layout {
     fn drop(&mut self) {
-        // SAFETY: pipelines using this layout hold an Arc to it; no pending use (caller contract).
-        unsafe {
-            self.dev.raw.destroy_pipeline_layout(self.raw, None);
-            self.dev.raw.destroy_descriptor_set_layout(self.set0, None);
-        }
+        // Deferred until the GPU has passed every batch that may use it (review B2).
+        self.dev.retire(Retired::PipelineLayout(self.raw));
+        self.dev.retire(Retired::SetLayout(self.set0));
     }
 }
 
@@ -181,7 +179,8 @@ impl ShaderModule {
 
 impl Drop for ShaderModule {
     fn drop(&mut self) {
-        // SAFETY: modules may be destroyed once pipelines exist.
+        // SAFETY: a shader module may be destroyed once its pipelines exist; pipelines and
+        // command buffers never reference the module (Vulkan spec, vkDestroyShaderModule).
         unsafe { self.dev.raw.destroy_shader_module(self.raw, None) };
     }
 }
@@ -231,8 +230,8 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        // SAFETY: caller contract: no pending command buffer uses the pipeline.
-        unsafe { self.dev.raw.destroy_pipeline(self.raw, None) };
+        // Deferred until the GPU has passed every batch that may use it (review B2).
+        self.dev.retire(Retired::Pipeline(self.raw));
     }
 }
 
@@ -767,8 +766,8 @@ pub struct GplLibraries {
 impl Drop for GplLibraries {
     fn drop(&mut self) {
         for p in &self.parts {
-            // SAFETY: linked pipelines do not reference their libraries after creation.
-            unsafe { self.dev.raw.destroy_pipeline(*p, None) };
+            // Libraries are never bound; deferred like every pipeline anyway.
+            self.dev.retire(Retired::Pipeline(*p));
         }
     }
 }
