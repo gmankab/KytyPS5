@@ -14,4 +14,18 @@ PSVI contains knowledge ported from KytyPS5 (GPL-2.0), the PS5 emulator it is bu
   state NOP codes) follow KytyPS5's src/graphics/guest_gpu (pm4.h, command_processor/) and
   src/libs/agc.cpp.
 
-No code, game data, captures, guest memory or shader code is included in this repository.
+- descriptor, format and sampler decoding and their mapping to Vulkan (crates psvi-desc, psvi-present),
+  the tiling address computation (psvi-detile), the fixed descriptor binding scheme and pipeline key
+  of the translated shaders (psvi-pipeline), and the presentation scaling and conversion logic
+  (psvi-present) follow KytyPS5's src/graphics (guest_gpu/gpu_format.*, host_gpu/renderer/,
+  graphics/shader/ir/ShaderIR.h, graphics/presentation/).
+
+PSVI includes source files copied from KytyPS5 (GPL-2.0, copyright the KytyPS5 authors):
+
+- crates/psvi-cache/shaders/: the GLSL detiling and conversion compute shaders from KytyPS5's
+  src/graphics/host_gpu/shaders/ (gpu_tiler_*), unchanged apart from comments.
+
+PSVI can link the KytyPS5 shader translator as a separate library (GPL-2.0); it is not part of this
+repository.
+
+No game data, captures, guest memory or game shader code is included in this repository.
