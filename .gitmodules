@@ -1,0 +1,4 @@
+[submodule "kyty"]
+	path = kyty
+	url = git@git.disroot.org:flo/kyty.git
+	branch = main
