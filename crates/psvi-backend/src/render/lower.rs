@@ -46,6 +46,9 @@ pub const MAX_TARGETS: u32 = 900;
 /// Unit-local staging buffers (target start contents) and readback buffers.
 pub const STAGING_ID0: u32 = 1000;
 pub const READBACK_ID0: u32 = 2000;
+/// Shared heap textures (`TexSource::Heap`; persistent, like targets): `HEAP_SHARED_ID0 +
+/// slot`, below [`TEX_IMG0`] (readbacks of a unit stay below it).
+pub const HEAP_SHARED_ID0: u32 = TEX_IMG0 - super::heap::MAX_SHARED as u32;
 /// First texture image resource id (frame-local).
 pub const TEX_IMG0: u32 = 3000;
 /// First view id of the persistent texture cache (frame views stay below it).
@@ -864,6 +867,34 @@ impl Lowering {
             // must not grow in the CPU table (tex.rs materialise).
             h.tex.frozen = h.tex.frozen.max(h.images_made);
             h.admit(keys, mem, &trefs, seeds);
+            self.textures.heap_shared = h.shared_shapes();
+        }
+    }
+
+    /// Surfaces some op binds as a storage image (T# words, dword count), before
+    /// [`Self::heap_admit`]: their heap textures are shared with the direct bindings, so heap
+    /// elements see what those ops write.
+    /// Diagnostic: a T#'s decode (image identity, view) as text.
+    #[must_use]
+    pub fn describe_tsharp(t: &[u32; 8], n: u32) -> String {
+        let d = psvi_desc::texture::TextureDescriptor::decode(t, n);
+        match d.binding(psvi_desc::texture::TextureUsage::default()) {
+            Ok(b) => format!("{:?} view {:?}", b.image, b.view),
+            Err(e) => format!("decode error {e:?}"),
+        }
+    }
+
+    pub fn heap_hint_storage<'t>(&mut self, tsharps: impl IntoIterator<Item = (&'t [u32; 8], u32)>) {
+        if let Some(h) = self.heap.as_mut() {
+            for (t, n) in tsharps {
+                let d = psvi_desc::texture::TextureDescriptor::decode(t, n);
+                if d.is_null() {
+                    continue;
+                }
+                if let Ok(b) = d.binding(psvi_desc::texture::TextureUsage::default()) {
+                    h.storage_hint.insert((b.image.address, b.image.width, b.image.height));
+                }
+            }
         }
     }
 
@@ -974,7 +1005,7 @@ impl Lowering {
             .filter(|&i| {
                 !matches!(
                     self.textures.images[i as usize].source,
-                    TexSource::Target(_)
+                    TexSource::Target(_) | TexSource::Heap(_)
                 )
             })
             .map(|i| TEX_IMG0 + i)
@@ -1327,7 +1358,9 @@ impl Lowering {
                         f,
                         true,
                     )?;
-                    tset.color[usize::from(c.slot.min(7))] = Some(i);
+                    if color_bound(seg, u32::from(c.slot), w.state.as_ref()) {
+                        tset.color[usize::from(c.slot.min(7))] = Some(i);
+                    }
                 }
                 if let Some(d) = rt.depth.as_ref().filter(|d| depth_bound(d, w.state.as_ref())) {
                     let f = vk::Format::from_raw(d.view_format);
@@ -1455,6 +1488,23 @@ impl Lowering {
                         .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
                     self.cache_stats.created += (self.cache.images.len() - n) as u64;
                     let depth = self.cache.images[self.cache.views[v].image].aspect != aspect::COLOR;
+                    if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
+                        let tv = &self.cache.views[v];
+                        eprintln!(
+                            "[desc] op {} slot {} binding {} element {} kind {} numeric {} flags {:#x} cached T# {:08x?} -> view {:?} image {} {:?}",
+                            op.tag,
+                            sb.slot,
+                            sd.descs[ir.desc].binding,
+                            sd.descs[ir.desc].element,
+                            ir.resource.binding_kind,
+                            ir.resource.numeric_class,
+                            ir.resource.flags,
+                            ir.tsharp,
+                            tv.format,
+                            tv.image,
+                            self.cache.images[tv.image].format
+                        );
+                    }
                     sd.descs[ir.desc].kind = DescKind::SampledImage {
                         view: CACHE_VIEW0 + v as u32,
                         layout: if depth {
@@ -1471,6 +1521,29 @@ impl Lowering {
                     .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
                 let depth =
                     self.textures.images[self.textures.views[v].image].aspect != aspect::COLOR;
+                // Diagnostic `PSVI_RENDER_DESC_LOG=1`: each direct image binding (op, binding,
+                // the module's resource facts, the T#, the view and image it resolved to).
+                if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
+                    let tv = &self.textures.views[v];
+                    let ti = &self.textures.images[tv.image];
+                    eprintln!(
+                        "[desc] op {} slot {} binding {} element {} kind {} numeric {} flags {:#x} storage {} T# {:08x?} -> view {:?} image {} {:?} aspect {} source {:?}",
+                        op.tag,
+                        sb.slot,
+                        sd.descs[ir.desc].binding,
+                        sd.descs[ir.desc].element,
+                        ir.resource.binding_kind,
+                        ir.resource.numeric_class,
+                        ir.resource.flags,
+                        ir.storage,
+                        ir.tsharp,
+                        tv.format,
+                        tv.image,
+                        ti.format,
+                        ti.aspect,
+                        ti.source
+                    );
+                }
                 sd.descs[ir.desc].kind = if ir.storage {
                     DescKind::StorageImage { view: v as u32 }
                 } else {
@@ -2295,6 +2368,28 @@ impl Lowering {
             if matches!(t.source, TexSource::Target(_)) {
                 continue;
             }
+            if let TexSource::Heap(slot) = t.source {
+                // A shared heap texture: uploaded by the heap (read-only layout, contents
+                // valid), defined once and tracked across frames like a target.
+                if let Some(h) = self.heap.as_mut()
+                    && let Some(d) = h.shared_defined.get_mut(slot as usize)
+                    && !*d
+                {
+                    *d = true;
+                    push_op(
+                        pi,
+                        ri,
+                        OpKind::Define {
+                            res: HEAP_SHARED_ID0 + slot,
+                            layout: Layout::ShaderReadOnly,
+                            init: true,
+                        },
+                        &[],
+                        RecOp::None,
+                    );
+                }
+                continue;
+            }
             let id = TEX_IMG0 + i as u32;
             push_op(
                 pi,
@@ -2465,6 +2560,7 @@ impl Lowering {
             .source
         {
             TexSource::Target(ti) => target_id(targets, ti).unwrap_or(0),
+            TexSource::Heap(slot) => HEAP_SHARED_ID0 + slot,
             _ => TEX_IMG0 + img as u32,
         };
 
@@ -2754,6 +2850,22 @@ impl Lowering {
             .into_iter()
             .filter_map(|(ti, a)| target_id(&self.targets, ti).map(|id| (id, a, ti)))
             .collect();
+        // Shared heap textures with a plan resource: (slot, mips, layers).
+        let heap_shared: Vec<(u32, u8, u16)> = self
+            .heap
+            .as_ref()
+            .map(|h| {
+                h.shared
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| h.shared_defined.get(*k).copied().unwrap_or(false))
+                    .map(|(k, &ii)| {
+                        let t = &h.tex.images[ii];
+                        (k as u32, t.levels.min(255) as u8, t.layers.min(u32::from(u16::MAX)) as u16)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         for (pidx, p) in preps.iter().enumerate() {
             while next_copy < arena_copies.len() && arena_copies[next_copy].0 <= pidx {
                 emit_copy(pi, ri, &arena_copies[next_copy].1);
@@ -3207,6 +3319,30 @@ impl Lowering {
                         flags: 0,
                     });
                 }
+                // Shared heap textures (defined ones), unless the op stores to them itself.
+                for &(slot, mips, layers) in &heap_shared {
+                    let stores_here = p.views.iter().any(|(w, _)| {
+                        let tv = &self.textures.views[*w];
+                        tv.storage && self.textures.images[tv.image].source == TexSource::Heap(slot)
+                    });
+                    if stores_here {
+                        continue;
+                    }
+                    acc.push(Access {
+                        res: HEAP_SHARED_ID0 + slot,
+                        range: Range::Image(ImageRange {
+                            aspects: aspect::COLOR,
+                            mip_base: 0,
+                            mip_count: mips,
+                            layer_base: 0,
+                            layer_count: layers,
+                        }),
+                        kind: AccessKind::Read,
+                        usage: Usage::Sampled,
+                        shader: sh,
+                        flags: 0,
+                    });
+                }
             }
             let depth_att = p
                 .targets
@@ -3383,6 +3519,13 @@ impl Lowering {
             .unwrap_or(4);
             let size = u64::from(t.width) * u64::from(t.height) * u64::from(tb);
             let rid = READBACK_ID0 + k as u32;
+            if rid >= HEAP_SHARED_ID0 {
+                self.textures.notes.push(format!(
+                    "readback {k} of target {ti} dropped: a unit holds at most {} readbacks",
+                    HEAP_SHARED_ID0 - READBACK_ID0
+                ));
+                continue;
+            }
             needs.readbacks.push((rid, ti, a, size));
             let range = ImageRange {
                 aspects: t.aspects,
@@ -3465,6 +3608,18 @@ fn depth_bound(d: &psvi_ir::resolved::DepthAttachment, st: Option<&psvi_ir::reso
         && st
             .and_then(|s| s.depth)
             .is_some_and(|k| k.view_format != 0 && (k.has_depth_aspect || k.has_stencil_aspect))
+}
+
+/// Whether a draw's colour target in `slot` is bound as a colour attachment of the render pass.
+/// The pipeline key carries a colour state only for the slots the reference resolves
+/// (`ResolveRenderColorTarget` over the pixel shader's MRT mask and `CB_TARGET_MASK`), while
+/// `RenderTargets::color` describes every target the CB registers enable: a slot the shader
+/// does not export (gold run-06 op 2331: targets 0, 3, 4, 5, shader mask 0xffff, key slots 0
+/// and 3) is not written and not attached, so pipeline and render pass agree on the colour
+/// attachment count and formats (VUID-vkCmdDrawMeshTasksEXT-colorAttachmentCount-06179).
+/// Without a draw state (nothing to compare against) every target stays bound.
+fn color_bound(seg: &psvi_ir::resolved::ResolvedSegment, slot: u32, st: Option<&psvi_ir::resolved::DrawState>) -> bool {
+    st.is_none_or(|s| s.colors.get(&seg.color_states).iter().any(|k| k.slot == slot && k.view_format != 0))
 }
 
 #[cfg(test)]

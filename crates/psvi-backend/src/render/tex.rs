@@ -30,6 +30,11 @@ pub enum TexSource {
     Target(u32),
     /// A copy of a render target taken before the op that samples it while rendering into it.
     TargetCopy(u32),
+    /// The image-heap texture of a surface some op binds as a storage image (index into
+    /// `HeapCpu::shared`): direct bindings and heap elements are one image, as the reference's
+    /// texture cache holds one image per guest surface for both (imageHeap.cpp:877-883,
+    /// 1158-1185 resolve elements through it), so GPU writes reach the heap's readers.
+    Heap(u32),
 }
 
 /// A render target, for textures that sample it.
@@ -176,6 +181,9 @@ pub struct Textures {
     pub images: Vec<TexImage>,
     pub views: Vec<TexView>,
     pub samplers: Vec<vk::SamplerCreateInfo<'static>>,
+    /// Each sampler's S# FILTER_MODE reduction (1 min, 2 max; `None` weighted average),
+    /// applied as `VkSamplerReductionModeCreateInfo` (reference samplerCache.cpp:151-157).
+    pub sampler_reduction: Vec<Option<u8>>,
     image_by_key: HashMap<ImageIdentity, usize>,
     view_by_key: HashMap<ViewIdentity, usize>,
     sampler_by_words: HashMap<([u32; 4], u32), usize>,
@@ -202,6 +210,36 @@ pub struct Textures {
     pub frozen_storage: Vec<bool>,
     /// (address, width, height) of every image key inserted (`has_surface`).
     surfaces: std::collections::HashSet<(u64, u32, u32)>,
+    /// Heap table: images created with storage usage (shared with direct storage bindings).
+    pub storage_form: std::collections::HashSet<usize>,
+    /// Frame table: surfaces whose image is a shared heap texture, (address, width, height) ->
+    /// (shared slot, the heap image's shape). Kept across frames (the owner refreshes it).
+    pub heap_shared: HashMap<(u64, u32, u32), (u32, TexImage)>,
+}
+
+/// The depth format a depth-compare binding of a colour texture of `f` is held in: the
+/// reference's `SampledDepthCompareFormat` (imageInfo.h:199-246: 16_UNORM -> D16, 32_FLOAT ->
+/// D32F), so the comparison has a depth format on every vendor (R32_SFLOAT has no
+/// SAMPLED_IMAGE_DEPTH_COMPARISON on NVIDIA).
+fn depth_compare_format(f: vk::Format) -> Option<vk::Format> {
+    match f {
+        vk::Format::R32_SFLOAT => Some(vk::Format::D32_SFLOAT),
+        vk::Format::R16_UNORM => Some(vk::Format::D16_UNORM),
+        _ => None,
+    }
+}
+
+/// Bytes of a depth format's depth plane as its colour equivalent holds it (`view_for`'s
+/// storage form: D32 -> R32_SFLOAT, D24 -> R32_UINT, D16 -> R16_UNORM).
+fn depth_plane_bytes(f: vk::Format) -> Option<u32> {
+    match f {
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some(2),
+        vk::Format::X8_D24_UNORM_PACK32
+        | vk::Format::D24_UNORM_S8_UINT
+        | vk::Format::D32_SFLOAT
+        | vk::Format::D32_SFLOAT_S8_UINT => Some(4),
+        _ => None,
+    }
 }
 
 fn aspect_of(f: vk::Format) -> u8 {
@@ -313,7 +351,7 @@ impl Textures {
             && image < self.frozen
             && !matches!(
                 self.images[image].source,
-                TexSource::Target(_) | TexSource::TargetCopy(_)
+                TexSource::Target(_) | TexSource::TargetCopy(_) | TexSource::Heap(_)
             )
             && (!self.frozen_storage.get(image).copied().unwrap_or(false)
                 || self.images[image].aspect != aspect::COLOR)
@@ -334,7 +372,7 @@ impl Textures {
             && self.images[image].aspect != aspect::COLOR
             && !matches!(
                 self.images[image].source,
-                TexSource::Target(_) | TexSource::TargetCopy(_)
+                TexSource::Target(_) | TexSource::TargetCopy(_) | TexSource::Heap(_)
             )
         {
             let img = &mut self.images[image];
@@ -424,6 +462,7 @@ impl Textures {
     /// Whether this table holds an image for a guest surface (any T# range).
     pub fn has_surface(&self, address: u64, width: u32, height: u32) -> bool {
         self.surfaces.contains(&(address, width, height))
+            || self.heap_shared.contains_key(&(address, width, height))
     }
 
     /// Forgets the images whose guest bytes overlap `[lo, hi)` (their memory changed): the next
@@ -481,6 +520,7 @@ impl Textures {
             _ => {}
         }
         let dyn_mip = usage.dynamic_mip.then_some(req.mip);
+        let compare = !req.storage && req.resource.flags & image_flags::DEPTH_COMPARE != 0;
         self.materialise(
             &b,
             usage,
@@ -493,6 +533,7 @@ impl Textures {
             rendering,
             seeds,
             false,
+            compare,
         )
     }
 
@@ -553,6 +594,7 @@ impl Textures {
             &[],
             seeds,
             true,
+            false,
         )?;
         let ii = self.views[v].image;
         let depth = self.images[ii].aspect != aspect::COLOR;
@@ -653,14 +695,47 @@ impl Textures {
         rendering: &[u32],
         seeds: &dyn Seeds,
         defer: bool,
+        compare: bool,
     ) -> Result<usize, String> {
         let k = b.image;
-        let ikey = (k.address, 0, k.width, k.height, k.levels, k.layers);
+        // `compare`: a depth-compare binding; a texture of its own is a separate image in the
+        // depth format (the reference's texture key carries the sampled pixel format, which
+        // SampledDepthCompareFormat makes a depth format: descriptors.cpp:527).
+        let ikey = (k.address, if compare { 2 } else { 0 }, k.width, k.height, k.levels, k.layers);
+        let want = texel_bytes(vk::Format::from_raw(b.view.format));
         if let Some(&i) = self.image_by_key.get(&ikey)
             && !(storage
                 && matches!(self.images[i].source, TexSource::Target(_))
                 && self.images[i].aspect != aspect::COLOR)
+            // A depth texture of its own bound as storage through a T# of another texel size is
+            // recreated in the T#'s format (see the seed rule below); the new image replaces it.
+            && !(storage
+                && matches!(self.images[i].source, TexSource::Seed | TexSource::Guest)
+                && self.images[i].aspect != aspect::COLOR
+                && want.is_some()
+                && depth_plane_bytes(self.images[i].format) != want)
         {
+            return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
+        }
+        // Frame table: a surface held by a shared heap texture binds that image (its levels and
+        // layers cover the T#'s), whatever the binding.
+        if !defer
+            && !compare
+            && let Some((slot, shape)) = self.heap_shared.get(&(k.address, k.width, k.height))
+            && shape.levels >= k.levels
+            && shape.layers >= k.layers
+        {
+            let img = TexImage {
+                regions: Vec::new(),
+                source: TexSource::Heap(*slot),
+                deferred: None,
+                ..shape.clone()
+            };
+            let i = self.images.len();
+            self.images.push(img);
+            self.image_by_key.insert(ikey, i);
+            self.surfaces.insert((ikey.0, ikey.2, ikey.3));
+            self.image_log.push((ikey, i));
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
         // Heap textures: one image per guest surface whatever layer/level range a T# shows
@@ -775,8 +850,49 @@ impl Textures {
         self.image_log.push((ikey2, i));
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
-        // 1. A seed image (GPU-written texture not rendered by this run).
-        let ti = if let Some(s) = seeds.texture(k.address, k.width, k.height) {
+        // 1. A seed image (GPU-written texture not rendered by this run). A colour seed whose
+        // texel size differs from the T#'s is another surface over the same memory, not this
+        // texture: the reference reuses a cached image only with the same bytes per element
+        // (textureCache.cpp:172-206 SameBacking); the texture is read from guest memory then.
+        // A depth seed bound as storage is held in a colour format of its depth plane's bytes
+        // (`view_for`); the reference recreates a depth image bound as storage in the T#'s
+        // format (textureCache.cpp:915 `Storage: recreate |= IsDepth()`, :939 `info =
+        // requested`), so a T# of another texel size (a 16_UNORM T# over a Z16 surface held as
+        // D24S8) is not that seed either.
+        let seed = seeds.texture(k.address, k.width, k.height).filter(|s| {
+            let have = if aspect_of(s.format) == aspect::COLOR {
+                texel_bytes(s.format)
+            } else if storage {
+                depth_plane_bytes(s.format)
+            } else {
+                want
+            };
+            let ok = want.is_none() || have == want;
+            if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
+                eprintln!(
+                    "[seed] texture {:#x} {}x{}: seed {:?} for T# view {:?} (format key {:?}): {}",
+                    k.address,
+                    k.width,
+                    k.height,
+                    s.format,
+                    vk::Format::from_raw(b.view.format),
+                    k.format,
+                    if ok { "taken" } else { "refused (texel size)" }
+                );
+            }
+            if !ok {
+                self.notes.push(format!(
+                    "texture {:#x} {}x{}: seed {:?} has another texel size than the T# view {:?}: read from guest memory",
+                    k.address,
+                    k.width,
+                    k.height,
+                    s.format,
+                    vk::Format::from_raw(b.view.format)
+                ));
+            }
+            ok
+        });
+        let ti = if let Some(s) = seed {
             let keep = defer || self.stage_seeds;
             let mut regions = Vec::new();
             let mut blobs = Vec::new();
@@ -816,6 +932,19 @@ impl Textures {
                 defer,
             )?
         };
+        let mut ti = ti;
+        if compare && ti.aspect == aspect::COLOR {
+            match depth_compare_format(ti.format) {
+                Some(f) => {
+                    ti.format = f;
+                    ti.aspect = aspect::DEPTH;
+                }
+                None => self.notes.push(format!(
+                    "texture {:#x}: depth-compare binding of a {:?} texture (no depth format of that size)",
+                    k.address, ti.format
+                )),
+            }
+        }
         let i = self.images.len();
         self.images.push(ti);
         self.image_by_key.insert(ikey, i);
@@ -830,6 +959,10 @@ impl Textures {
         let compare = (22..29).contains(&k);
         let format = if compare {
             vk::Format::D32_SFLOAT
+        } else if let Some(f) = atomic_view_format(k) {
+            // An atomic binding's view is R32_UINT / R64_UINT whatever the T# says (reference
+            // descriptors.cpp:373-381 StorageViewFormat), a null one too.
+            f
         } else {
             let class = if k < 22 {
                 k.saturating_sub(1) / 7
@@ -1043,11 +1176,9 @@ impl Textures {
             integer_border: req.flags & sampler_flags::INTEGER_BORDER != 0,
         };
         let p = d.params(usage, max_lod_bias);
-        if p.reduction.is_some() {
-            self.notes.push("sampler reduction mode not applied".into());
-        }
         let i = self.samplers.len();
         self.samplers.push(p.to_vk());
+        self.sampler_reduction.push(p.reduction);
         self.sampler_by_words.insert(key, i);
         i
     }

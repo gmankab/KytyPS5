@@ -516,6 +516,7 @@ impl Image {
         // SAFETY: raw was just created on this device.
         let mut req = unsafe { shared.device.get_image_memory_requirements(raw) };
         let linear = d.tiling == vk::ImageTiling::LINEAR;
+        let bits0 = req.memory_type_bits;
         let location = if linear {
             MemoryLocation::CpuToGpu
         } else if host {
@@ -538,6 +539,15 @@ impl Image {
                 return Err(VkError::Allocation(err.to_string()));
             }
         };
+        if host && !linear && std::env::var("PSVI_VK_HOST_IMAGE_LOG").as_deref() == Ok("1") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                eprintln!(
+                    "[psvi-vk] host image {:?} {}x{} {} bytes: type bits {bits0:#b}, {:#b} after restriction, location {location:?}, memory {:?}",
+                    d.format, e.width, e.height, req.size, req.memory_type_bits, alloc.memory_properties()
+                );
+            }
+        }
         // SAFETY: the allocation satisfies `req`; memory and offset come from the allocator.
         let bound = unsafe {
             shared

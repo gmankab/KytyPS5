@@ -12,7 +12,7 @@
 
 use ash::vk;
 use psvi_ir::plan::input::PlanInput;
-use psvi_ir::plan::input::{Layout, Usage, aspect};
+use psvi_ir::plan::input::{Layout, ResourceId, Usage, aspect};
 use psvi_ir::plan::output::{
     AttachmentPlan, BarrierSet, LoadOp, NodeKind, PassInfo, Plan, StoreOp,
 };
@@ -60,6 +60,9 @@ pub struct OpStats {
     /// Indirect calls reading guard slots (GPU-written records clamped by the indirect guard).
     pub indirect_gpu_written: u32,
     pub barriers: u32,
+    /// Sampled descriptors that name the current pass's attachment layout (feedback / general)
+    /// instead of the lowered one (`attached_layout`).
+    pub sampled_layout_from_pass: u32,
 }
 
 impl OpStats {
@@ -82,6 +85,7 @@ impl OpStats {
         self.indirect_host_validated += o.indirect_host_validated;
         self.indirect_gpu_written += o.indirect_gpu_written;
         self.barriers += o.barriers;
+        self.sampled_layout_from_pass += o.sampled_layout_from_pass;
     }
     pub fn rejected_total(&self) -> u32 {
         self.rejected.iter().sum()
@@ -279,16 +283,42 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         }
         self.cmd.begin_rendering(&info);
         self.pass = Some((pass, extent));
+        self.b.descs = Bound::new().descs;
         Some(extent)
     }
 
     pub(crate) fn set_pass(&mut self, pass: &'f PassInfo, extent: vk::Extent2D) {
         self.pass = Some((pass, extent));
+        self.b.descs = Bound::new().descs;
     }
 
     pub(crate) fn end_pass(&mut self) {
         self.cmd.end_rendering();
         self.pass = None;
+        self.b.descs = Bound::new().descs;
+    }
+
+    /// The layout a sampled descriptor of `image` must name inside the current pass: an image
+    /// attached whole (all mips and layers) in `FeedbackLoop` / `General` is in that layout for
+    /// every subresource a view can reach; the planner gives such a sampled access the
+    /// attachment's layout (psvi-plan planner.rs `fit_subs_to_pass`). `None`: not attached
+    /// (whole) or the attachment is in a layout the lowered descriptor already names.
+    fn attached_layout(&self, image: ResourceId) -> Option<Layout> {
+        let (pass, _) = self.pass?;
+        let img = self.f.res.image(image)?;
+        pass.color
+            .iter()
+            .flatten()
+            .chain(pass.depth.iter())
+            .find(|a| {
+                a.res == image
+                    && matches!(a.layout, Layout::FeedbackLoop | Layout::General)
+                    && a.range.mip_base == 0
+                    && a.range.mip_count >= img.mips
+                    && a.range.layer_base == 0
+                    && a.range.layer_count >= img.layers
+            })
+            .map(|a| a.layout)
     }
 
     // ------------------------------------------------------------------ ops
@@ -436,6 +466,13 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                         ImageUseLayout::DepthReadOnly => Layout::DepthReadOnly,
                         ImageUseLayout::General => Layout::General,
                         ImageUseLayout::FeedbackLoop => Layout::FeedbackLoop,
+                    };
+                    let l = match self.attached_layout(v.image) {
+                        Some(a) if a != l => {
+                            self.stats.sampled_layout_from_pass += 1;
+                            a
+                        }
+                        _ => l,
                     };
                     ii[k] = vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),

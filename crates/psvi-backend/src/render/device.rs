@@ -730,6 +730,24 @@ impl<'c> DeviceHalf<'c> {
             );
             keep.push(st);
         }
+        // ---- image heap: heap textures (before the frame table: shared heap textures are
+        // bound directly too), the host's descriptors and slot words follow below ----
+        if let Some(h) = low.heap.as_mut() {
+            let targets = &self.targets;
+            let tgt = |ti: u32| {
+                targets
+                    .get(ti as usize)
+                    .and_then(|x| x.as_ref())
+                    .map(|x| Arc::clone(&x.image))
+            };
+            let none = NoMem;
+            let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
+            let log = &self.log;
+            let note = |l: &str| note_to(log, l);
+            self.heap
+                .sync(self.ctx, h, m, &tgt, &note)
+                .map_err(DeviceError::Other)?;
+        }
         // ---- textures ----
         for &id in &unit.needs.retired_images {
             self.res.remove(id);
@@ -753,6 +771,36 @@ impl<'c> DeviceHalf<'c> {
                     .and_then(|x| x.as_ref())
                     .map(|x| Arc::clone(&x.image));
                 self.tex_images.push(img);
+                continue;
+            }
+            if let TexSource::Heap(slot) = t.source {
+                // The heap's image (created above), a persistent plan resource.
+                let hi = low.heap.as_ref().and_then(|h| h.shared.get(slot as usize).copied());
+                let img = hi.and_then(|hi| self.heap.images.get(hi).cloned().flatten());
+                let Some(im) = img else {
+                    return Err(DeviceError::Other(format!(
+                        "texture {i} ({:#x}): shared heap texture {slot} has no device image",
+                        t.address
+                    )));
+                };
+                self.res.set_image(
+                    super::lower::HEAP_SHARED_ID0 + slot,
+                    ImageEntry {
+                        raw: im.raw(),
+                        format: t.format,
+                        extent: vk::Extent3D {
+                            width: t.extent[0],
+                            height: t.extent[1],
+                            depth: t.extent[2],
+                        },
+                        mips: t.levels as u8,
+                        layers: t.layers as u16,
+                        samples: vk::SampleCountFlags::TYPE_1,
+                        aspects: t.aspect,
+                        views: Vec::new(),
+                    },
+                );
+                self.tex_images.push(Some(im));
                 continue;
             }
             let host = self.tex_vram_budget > 0 && self.tex_vram_bytes + t.bytes() > self.tex_vram_budget;
@@ -800,6 +848,7 @@ impl<'c> DeviceHalf<'c> {
             })?;
             let res_id = match t.source {
                 TexSource::Target(ti) => low.targets.get(ti as usize).map_or(0, |x| x.id),
+                TexSource::Heap(slot) => super::lower::HEAP_SHARED_ID0 + slot,
                 _ => TEX_IMG0 + v.image as u32,
             };
             self.res.set_view(
@@ -827,29 +876,24 @@ impl<'c> DeviceHalf<'c> {
                 max_lod: ci.max_lod,
                 border_color: ci.border_color,
                 unnormalized_coordinates: ci.unnormalized_coordinates != 0,
-                reduction: None,
+                reduction: low
+                    .textures
+                    .sampler_reduction
+                    .get(si)
+                    .copied()
+                    .flatten()
+                    .map(|r| vk::SamplerReductionMode::from_raw(i32::from(r))),
             };
-            let (d, _) = d.adapt(&self.ctx.caps().enabled, &self.ctx.caps().limits);
+            let (d, fb) = d.adapt(&self.ctx.caps().enabled, &self.ctx.caps().limits);
+            if fb.reduction_dropped {
+                note_to(
+                    &self.log,
+                    &format!("sampler {si}: min/max reduction dropped (device lacks samplerFilterMinmax)"),
+                );
+            }
             let s = psvi_vk::Sampler::new(self.ctx, "sampler", &d)?;
             self.res.set_sampler(si as u32, s.raw());
             self.samplers.push(s);
-        }
-        // ---- image heap: heap textures, then the host's descriptors and slot words ----
-        if let Some(h) = low.heap.as_mut() {
-            let targets = &self.targets;
-            let tgt = |ti: u32| {
-                targets
-                    .get(ti as usize)
-                    .and_then(|x| x.as_ref())
-                    .map(|x| Arc::clone(&x.image))
-            };
-            let none = NoMem;
-            let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
-            let log = &self.log;
-            let note = |l: &str| note_to(log, l);
-            self.heap
-                .sync(self.ctx, h, m, &tgt, &note)
-                .map_err(DeviceError::Other)?;
         }
         // ---- texture cache: new images (uploaded outside the plan, read-only layouts) ----
         {
