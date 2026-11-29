@@ -246,6 +246,8 @@ pub struct ProtectTable {
     /// Fault window in pages (power of two): a write fault unprotects the armed pages around it
     /// inside the aligned window, so sequential writes do not fault every 4 KiB.
     window_pages: u64,
+    /// Pages `[lo, hi)` with their own (wider) fault window: (lo, hi, window pages).
+    wide: (u64, u64, u64),
     known: Box<[AtomicU64]>,
     armed: Box<[AtomicU64]>,
     exec: Box<[AtomicU64]>,
@@ -269,6 +271,7 @@ impl ProtectTable {
             base,
             pages,
             window_pages: (fault_window / PAGE).max(1).next_power_of_two(),
+            wide: (0, 0, 1),
             known: zeroed_u64(words),
             armed: zeroed_u64(words),
             exec: zeroed_u64(words),
@@ -341,8 +344,13 @@ impl FaultHook for ProtectTable {
             return FaultAction::NotMine;
         }
         let e = bit(&self.exec, p);
-        let lo = p & !(self.window_pages - 1);
-        let hi = (lo + self.window_pages).min(self.pages);
+        let (lo, hi) = if self.wide.0 <= p && p < self.wide.1 {
+            let lo = p & !(self.wide.2 - 1);
+            (lo.max(self.wide.0), (lo + self.wide.2).min(self.wide.1))
+        } else {
+            let lo = p & !(self.window_pages - 1);
+            (lo, (lo + self.window_pages).min(self.pages))
+        };
         let mut first = p;
         while first > lo && bit(&self.armed, first - 1) && bit(&self.exec, first - 1) == e {
             first -= 1;
@@ -455,6 +463,17 @@ impl ProtectTracker {
     fn add_volatile(&mut self, r: Range<u64>) {
         self.volatile.insert(r);
         self.stats.volatile_now = self.volatile.len_bytes() / PAGE;
+    }
+
+    /// Gives `range` its own fault window (before the hook is shared): for memory where a report
+    /// of unwritten neighbours is harmless (CPU-only data) and writes are sequential, so fewer
+    /// faults. Faults inside never unprotect pages outside it.
+    pub fn with_wide_window(mut self, range: Range<u64>, fault_window: u64) -> Self {
+        let t = Arc::get_mut(&mut self.table).expect("with_wide_window before hook()");
+        if let Some((first, last)) = t.span(&range) {
+            t.wide = (first, last, (fault_window / PAGE).max(1).next_power_of_two());
+        }
+        self
     }
 
     /// The fault hook (lock-free); also answers [`ProtectTable::all_known`].

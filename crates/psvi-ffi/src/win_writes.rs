@@ -19,9 +19,19 @@
 //!   writable that the tracker thinks is protected (missed writes). 1-3 (unmap, streamed data,
 //!   AMM) and the emulator's file reads (2) mark the range written.
 //!
+//! The command-chunk pool (0x104ae00000 + 27 MiB: command chunks, and the 64-byte per-instance
+//! records the game writes downward from each chunk's end, which shaders read through device
+//! addresses from the flattened SRT) is write-protected like any other direct memory PSVI read:
+//! the arena's extents over it are refreshed after each CPU write (fault window 64 KiB there: CPU-only data, so a wider report is harmless). This does not depend on the
+//! emulator's own write watchers (they do not run in drive mode, and with KYTY_CHUNK_SNAPSHOT
+//! they never covered the pool).
+//!
 //! Environment: `PSVI_WRITE_TRACK=0` (off), `PSVI_WRITE_TRACK_WINDOW_KIB` (fault window, default
-//! 64 like the emulator's), `PSVI_WRITE_TRACK_POOL=reread` (the command-chunk pool is re-read at
-//! every segment instead of write-protected).
+//! 4: a report is exactly the pages written. The emulator's watchers use 64 KiB, which costs
+//! fewer faults but reports up to 15 unwritten neighbours per fault, and a reported page is
+//! re-read from guest memory by the arena and no longer GPU-written for resolve: wrong next to
+//! GPU-written data), `PSVI_WRITE_TRACK_POOL=reread` (the pool is re-read at every segment
+//! instead of write-protected: 27 MiB of re-reads per segment, diagnostics only).
 
 // OS interface module: unsafe allowed for arming guest pages (ProtectTracker::sight) and the test's exception handler; each block states its contract.
 #![allow(unsafe_code)]
@@ -37,6 +47,9 @@ use std::time::{Duration, Instant};
 /// Guest range the tracker covers (as the Linux audit's window): the title's direct memory, the
 /// heap tables and the command-chunk pool. Reads outside are counted (`outside_reads`).
 pub const WINDOW: std::ops::Range<u64> = 0x2_0000_0000..0x40_0000_0000;
+
+/// Fault window inside the command-chunk pool.
+pub const POOL_FAULT_WINDOW: u64 = 64 << 10;
 
 /// Mem event kinds handled here (psvi_ffi.h).
 pub mod kind {
@@ -86,7 +99,7 @@ pub fn start(mem: &LiveMemory, log: HostLog) -> Option<Arc<WinWrites>> {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|k| (4..=1024).contains(k))
-        .unwrap_or(64);
+        .unwrap_or(4);
     let pool_reread = std::env::var("PSVI_WRITE_TRACK_POOL").is_ok_and(|v| v == "reread");
     let w = Arc::new(WinWrites::new(WINDOW, kib << 10, pool_reread, log));
     let s = Arc::clone(&w);
@@ -95,8 +108,9 @@ pub fn start(mem: &LiveMemory, log: HostLog) -> Option<Arc<WinWrites>> {
     mem.set_write_source(Box::new(move |_, _, out| s.collect(out)));
     log.line(&format!(
         "PSVI: CPU-write source: virtual-protect (Windows page protection of what PSVI reads, \
-         fault window {kib} KiB, window {:#x}..{:#x}, command-chunk pool {}); arming starts when \
+         fault window {kib} KiB ({} KiB in the pool), window {:#x}..{:#x}, command-chunk pool {}); arming starts when \
          the emulator announces its mapping changes (mem event 6)",
+        POOL_FAULT_WINDOW >> 10,
         WINDOW.start,
         WINDOW.end,
         if pool_reread { "re-read every segment" } else { "write-protected" }
@@ -106,10 +120,13 @@ pub fn start(mem: &LiveMemory, log: HostLog) -> Option<Arc<WinWrites>> {
 
 impl WinWrites {
     pub fn new(window: std::ops::Range<u64>, fault_window: u64, pool_reread: bool, log: HostLog) -> Self {
-        let mut t = ProtectTracker::new(window, fault_window);
+        use psvi_title::observed::{POOL_BYTES, POOL_GUEST_BASE};
+        let pool = POOL_GUEST_BASE..POOL_GUEST_BASE + POOL_BYTES;
+        // The pool is CPU-only data (resolve's cpu_only) written in sequential records: a 64 KiB
+        // window there (2 faults per 128 KiB chunk instead of 32) reports only CPU data.
+        let mut t = ProtectTracker::new(window, fault_window).with_wide_window(pool.clone(), POOL_FAULT_WINDOW);
         if pool_reread {
-            use psvi_title::observed::{POOL_BYTES, POOL_GUEST_BASE};
-            t.exclude(POOL_GUEST_BASE..POOL_GUEST_BASE + POOL_BYTES);
+            t.exclude(pool);
         }
         Self {
             table: t.hook(),

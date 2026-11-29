@@ -455,6 +455,79 @@ fn large_ranges() {
 }
 
 #[test]
+fn wide_window_only_inside_its_range() {
+    let s = Section::new(512 << 10, false);
+    let b = s.base();
+    let mut t = ProtectTracker::new(b..b + (512 << 10), PAGE)
+        .with_wide_window(b + (128 << 10)..b + (256 << 10), KIB64);
+    let _i = install(&t);
+    unsafe { t.sight(b..b + (512 << 10)) };
+    write_u64(b + (128 << 10) + 5 * PAGE, 1); // inside: its 64 KiB window
+    write_u64(b + (256 << 10) - 8, 2); // last page inside: stops at the range's end
+    write_u64(b + (256 << 10), 3); // just outside: one page
+    write_u64(b + 3 * PAGE, 4);
+    assert_eq!(prot(b + 4 * PAGE), PAGE_READONLY, "outside: exact window");
+    assert_eq!(prot(b + 31 * PAGE), PAGE_READONLY);
+    assert_eq!(prot(b + 47 * PAGE), PAGE_READWRITE);
+    assert_eq!(prot(b + 65 * PAGE), PAGE_READONLY, "the wide window stops at its range");
+    assert_eq!(t.signal_faults(), 4);
+    assert_eq!(collect(&mut t), vec![pages(b, 3..4), pages(b, 32..65)]);
+}
+
+/// Cost of the exact (4 KiB) fault window on committed, touched pages: one fault per written
+/// page, and the collect's re-protection of scattered pages (one call per run).
+#[test]
+fn fault_and_reprotect_cost() {
+    const LEN: u64 = 64 << 20;
+    let s = Section::new(LEN, false);
+    let b = s.base();
+    for p in 0..LEN / PAGE {
+        write_u64(b + p * PAGE, 0); // demand-zero faults before tracking
+    }
+    let mut t = ProtectTracker::new(b..b + LEN, PAGE);
+    let _i = install(&t);
+    unsafe { t.sight(b..b + LEN) };
+    let n = LEN / PAGE;
+    let t0 = Instant::now();
+    for p in 0..n {
+        write_u64(b + p * PAGE + 64, p);
+    }
+    let seq = t0.elapsed();
+    let t0 = Instant::now();
+    assert_eq!(collect(&mut t), vec![b..b + LEN]);
+    let one_run = t0.elapsed();
+    let t0 = Instant::now();
+    for p in (0..n).step_by(2) {
+        write_u64(b + p * PAGE + 64, p);
+    }
+    let scattered = t0.elapsed();
+    let t0 = Instant::now();
+    assert_eq!(collect(&mut t).len() as u64, n / 2);
+    let runs = t0.elapsed();
+    // 64-byte records written downward from the end of 128 KiB chunks (the command-chunk pool's
+    // per-instance data): one fault per 4 KiB page.
+    let t0 = Instant::now();
+    for c in 0..64u64 {
+        let end = b + (c + 1) * (128 << 10);
+        for r in 1..=2048u64 {
+            write_u64(end - r * 64, r);
+        }
+    }
+    let records = t0.elapsed();
+    let (faults, _, left) = t.hook().fault_counts();
+    assert_eq!(left, 0);
+    eprintln!(
+        "exact window: {n} sequential page faults {seq:?} ({:.2} us each), collect one run {one_run:?}; \
+         {} scattered faults {scattered:?}, collect {} runs {runs:?} ({:.2} us per run); \
+         64 chunks x 2048 records {records:?}; faults {faults}",
+        seq.as_secs_f64() * 1e6 / n as f64,
+        n / 2,
+        n / 2,
+        runs.as_secs_f64() * 1e6 / (n / 2) as f64
+    );
+}
+
+#[test]
 fn runs_across_adjacent_views_are_split() {
     let s = Section::adjacent(3, KIB64);
     let b = s.base();
