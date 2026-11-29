@@ -311,6 +311,8 @@ pub struct UnitNeeds {
     pub retired_images: Vec<u32>,
     /// Guard slots used by the unit and their jobs (device addresses filled at device time).
     pub guard: Vec<GuardUse>,
+    /// First arena word of the guard's source binding (job source words are relative to it).
+    pub guard_source_word: u32,
     /// Ops reading through the page table: the device half keeps the table current.
     pub page_table: bool,
     /// (op index in the unit's plan input, arena offset of the 6-dword block, index offset)
@@ -2539,19 +2541,34 @@ impl Lowering {
         let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
         let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
         needs.guard = self.preps.iter().filter_map(|p| p.guard).collect();
+        // The source binding covers only the unit's records (a whole-arena binding of 2 GiB
+        // or more breaks the guard's bounds check on NVIDIA: guard::MAX_SOURCE_BINDING).
+        let jobs: Vec<psvi_record::guard::GuardJob> = needs.guard.iter().map(|g| g.job).collect();
+        let (src_off, src_len) = if jobs.is_empty() {
+            (0, arena_size.min(psvi_record::guard::MAX_SOURCE_BINDING))
+        } else {
+            // Records spanning 2 GiB or more (not seen): the window from the lowest record;
+            // records past it are launched zeroed and counted out of range by the guard.
+            psvi_record::guard::source_window(&jobs, self.storage_align).unwrap_or_else(|| {
+                let lo = jobs.iter().map(|j| u64::from(j.source_word()) * 4).min().unwrap_or(0);
+                let base = lo - lo % self.storage_align.max(4);
+                (base, psvi_record::guard::MAX_SOURCE_BINDING.min(arena_size - base))
+            })
+        };
+        needs.guard_source_word = (src_off / 4) as u32;
         let guard_op = |pi: &mut PlanInput, ri: &mut RecordInput, first: u32, count: u32| {
             let dstart = ri.descs.len() as u32;
-            for (binding, res_id, range) in [
-                (psvi_record::guard::BINDING_SOURCE, ARENA, arena_size),
-                (psvi_record::guard::BINDING_JOBS, GUARD_JOBS, jobs_bytes),
-                (psvi_record::guard::BINDING_SLOTS, GUARD, guard_bytes),
+            for (binding, res_id, offset, range) in [
+                (psvi_record::guard::BINDING_SOURCE, ARENA, src_off, src_len),
+                (psvi_record::guard::BINDING_JOBS, GUARD_JOBS, 0, jobs_bytes),
+                (psvi_record::guard::BINDING_SLOTS, GUARD, 0, guard_bytes),
             ] {
                 ri.descs.push(psvi_record::input::Desc {
                     binding,
                     element: 0,
                     kind: DescKind::Buffer {
                         res: res_id,
-                        offset: 0,
+                        offset,
                         range,
                     },
                 });

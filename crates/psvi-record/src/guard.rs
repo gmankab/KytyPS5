@@ -163,6 +163,38 @@ impl GuardJob {
             _ => 5,
         }
     }
+
+    /// The job with its source word relative to a source binding that starts `base_word`
+    /// words into the arena ([`source_window`]).
+    #[must_use]
+    pub fn rebased(mut self, base_word: u32) -> Self {
+        match &mut self {
+            Self::Dispatch { source_word, .. }
+            | Self::Draw { source_word, .. }
+            | Self::Mesh { source_word, .. } => *source_word -= base_word.min(*source_word),
+        }
+        self
+    }
+}
+
+/// Largest source binding of the guard: NVIDIA (RTX 5060 Ti, measured) answers
+/// `src.length()` wrongly for a storage binding of 2^31 bytes or more, and every record then
+/// fails the bounds check (out of range: launched zeroed, nothing drawn or dispatched).
+pub const MAX_SOURCE_BINDING: u64 = (1 << 31) - 4;
+
+/// The arena window the guard's source binding covers for `jobs`: (byte offset, byte length),
+/// the offset a multiple of `align` (the device's storage-buffer offset alignment), covering
+/// every job's record. `None` when the records span [`MAX_SOURCE_BINDING`] or more.
+#[must_use]
+pub fn source_window(jobs: &[GuardJob], align: u64) -> Option<(u64, u64)> {
+    let lo = jobs.iter().map(|j| u64::from(j.source_word()) * 4).min()?;
+    let hi = jobs
+        .iter()
+        .map(|j| (u64::from(j.source_word()) + u64::from(j.record_words())) * 4)
+        .max()?;
+    let base = lo - lo % align.max(4);
+    let len = hi - base;
+    (len <= MAX_SOURCE_BINDING).then_some((base, len))
 }
 
 /// Budgets of ONE unit's guarded records, shared out over the unit's records of each kind:
@@ -410,6 +442,25 @@ impl IndirectGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_window_covers_the_records_and_rebases_them() {
+        let d = |w: u32| GuardJob::Dispatch {
+            source_word: w,
+            max: [1, 1, 1],
+            max_total: 1,
+        };
+        // Records near 3.2 GiB of a 4 GiB arena: a small window there, 16-byte aligned.
+        let jobs = [d(0x3200_0001), d(0x3200_0040)];
+        let (base, len) = source_window(&jobs, 16).unwrap();
+        assert_eq!(base % 16, 0);
+        assert!(base <= 0x3200_0001 * 4 && len >= (0x40 + 3) * 4 && len < 1024);
+        let r = jobs[1].rebased((base / 4) as u32);
+        assert_eq!(u64::from(r.source_word()) * 4 + base, 0x3200_0040 * 4);
+        // Records 2 GiB or more apart do not fit one binding.
+        assert!(source_window(&[d(0), d(0x2000_0000)], 16).is_none());
+        assert!(source_window(&[], 16).is_none());
+    }
+
     use super::*;
 
     #[test]

@@ -563,7 +563,11 @@ impl<'c> DeviceHalf<'c> {
             let mut words = vec![0u32; n_slots as usize * psvi_record::guard::JOB_WORDS];
             // The unit's budgets shared out over its records (Lowering::guard_caps).
             let mut jobs: Vec<psvi_record::guard::GuardJob> =
-                unit.needs.guard.iter().map(|g| g.job_at(arena_address)).collect();
+                unit.needs
+                    .guard
+                    .iter()
+                    .map(|g| g.job_at(arena_address).rebased(unit.needs.guard_source_word))
+                    .collect();
             let lowered = psvi_record::guard::apply_unit_caps(&mut jobs, &low.guard_caps);
             for (g, job) in unit.needs.guard.iter().zip(&jobs) {
                 let w = job.encode(g.slot);
