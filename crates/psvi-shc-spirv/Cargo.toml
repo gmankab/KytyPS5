@@ -8,9 +8,9 @@ publish.workspace = true
 
 [dependencies]
 psvi-shc-ir = { path = "../psvi-shc-ir" }
-psvi-shc-decode = { path = "../psvi-shc-decode" }
 serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+psvi-shc-decode = { path = "../psvi-shc-decode" }
 psvi-shc-translate = { path = "../psvi-shc-translate" }

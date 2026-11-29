@@ -218,8 +218,8 @@ pub fn plan(ir: &IrProgram) -> (Vec<Result<ImageSlot, NoSlot>>, BTreeMap<u32, u3
 }
 
 /// The decoder's dimension as the reference numbers it.
-pub fn ref_dimension(d: psvi_shc_decode::ImageDimension) -> u32 {
-    use psvi_shc_decode::ImageDimension as D;
+pub fn ref_dimension(d: psvi_shc_ir::ImageDimension) -> u32 {
+    use psvi_shc_ir::ImageDimension as D;
     match d {
         D::Unknown => 0,
         D::Dim1D => dim::D1,

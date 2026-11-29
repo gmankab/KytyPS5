@@ -285,6 +285,58 @@ The default is the reference's. `shc-modes` (corpus census): no program writes M
 (only hwregs 20/21 in 7 compute and 25 in 5 pixel programs), no S_DENORM_MODE / S_ROUND_MODE, and
 every compute and pixel input info has float_mode 0xc0.
 
+## Binding layout and stage interfaces (SHCBIND)
+
+Goal: modules the existing backend can bind with the stored module's layout. What the emitter now
+declares (reference = the C++ translator, file:line in the code):
+
+- **Images**: one array per reference binding kind (DescriptorBindingForImage, ShaderIR.h:592-660:
+  float/uint/sint/depth-compare sampled, float/uint storage, uint atomic; base + dimension slot),
+  element type from the first image of the kind (ImageType, spirvEmitterAnalysis.cpp:109-143: 1D
+  as host 2D one texel high, Depth = compare, Sampled 1/2, Unknown format except R32ui atomics),
+  length = sum of mip counts, elements in resource order (DefineDescriptors,
+  spirvEmitterModule.cpp:248-268). Numeric class, dimension, mip count, cube and heap come from the
+  specialization. Code: `psvi-shc-spirv/src/images.rs`; test `tests/image_tests.rs` (every kind,
+  spirv-val). Heap images (set 1) are not declared: their operations read 0 (gap).
+- **Samplers**: one array at kind 51, element = sampler index.
+- **Buffers**: elements only for live buffers (a buffer operation accesses them;
+  ShaderInfoCollection.cpp:296-315) that are not runtime-table roots; scalar reads of scalar-empty
+  tables read 0 (ResourceMaterialization.cpp:2414-2426); shader-data offsets, sizes and strides
+  per element. Only the u32 alias is declared (allowed by BINDABLE).
+- **Vertex**: Position in a gl_PerVertex block plus the zero-position clip distance
+  (spirvEmitterFlow.cpp:662-684); signed vertex/instance index.
+- **Pixel** (`psvi-shc-ir/src/pixel.rs`, `IrProgram::pixel`, the 232-byte input info): every listed
+  parameter as vec4 at ShaderPixelParameterLocation, aliases share a variable, Flat /
+  NoPerspective; FragCoord / FrontFacing as the info says; MRT at ShaderPixelExportTarget with the
+  target's class (uint/sint/packed UNorm); depth only when enabled; EarlyFragmentTests.
+- **Compute**: the built-ins the reference declares from the input info (CollectComputeInputs).
+- **Image operations** (`psvi-shc-translate/src/image.rs`, test `tests/image_address.rs`): address
+  operands as the reference lays them out (offset, bias, compare, derivatives, coordinates per
+  dimension, LOD, clamp; A16 halves; mip / fragment index of loads and stores); typed fetch, read,
+  write, atomics, sample (implicit LOD in the pixel stage, Lod/Bias/Grad/ConstOffset/Offset),
+  depth compare, gather (offsets), resinfo, get_lod, for 1D/2D/2D array/cube (as 2D array with the
+  reference's face mapping)/3D/MSAA and float/uint/sint. **None of these results is verified on a
+  GPU**: every module with an image operation carries the gap "image operation (results not
+  verified against the reference without a GPU)". Further gaps: heap images, dynamic-mip selection
+  (mip 0), format conversion/swizzle/sRGB decode, D16 data, LOD clamp/adjust/horizontal gather,
+  float image atomics, depth compare on 3D images, gathers with nonzero LOD.
+
+`shc-meter` additions: `--modules <file>` (a fixed sample), binding kinds kept in bindable reasons,
+`discovery_only` column (not bindable only because of array lengths: more buffers/images found or
+live than the reference has), image-operation classes per module.
+
+Meter (bindable; whole corpus): before (main d919972) compute 846, pixel 66, vertex 0, mesh 62;
+after (m3, one commit before the final head): compute 1711, pixel 471, vertex 213, mesh 66
+(interface equal 1 -> 1188). The closing whole-corpus run was stopped from outside (SIGTERM); on the fixed 600-module sample (150 per
+stage, every k-th module id) the head gives bindable compute 51/150, pixel 15/150, vertex 109/150,
+mesh 18/150 (main d919972 on the same sample: 27, 4, 0, 6); not bindable only because of array
+lengths: compute 41, pixel 107, vertex 22, mesh 121.
+
+Remaining not-bindable, by owner: buffer arrays longer than the reference's (kind 0): resource
+discovery / live buffers (SHC4); "workgroup size differs" (SHC4's F1 check, 32-lane halves);
+vertex modules whose fetch the reference turns into vertex attributes (embedded fetch,
+ShaderRecompiler.cpp DetectEmbeddedVertexFetch; this worker, open); heap images (open).
+
 ## Known semantic gaps (open)
 
 Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet the reference's semantics):
@@ -292,7 +344,7 @@ Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet t
   registers), Boolean->integer as `select(b, 0xFFFFFFFF, 0)` and integer->Boolean as `x != 0`. Lane
   masks written by the translator no longer go through this path (words + per-lane Booleans, level A);
   other implicit Boolean->integer conversions by the legalizer are not audited against the reference.
-- A storage image that is also sampled/gathered (one binding, one type) returns zero from the sample.
+- A storage image that is also sampled/gathered returns zero from the sample (the reference registers two resources; ours one).
 - Non-compute LDS is a per-invocation array of 1024 dwords (the reference sizes it from the input info).
 
 From the review:

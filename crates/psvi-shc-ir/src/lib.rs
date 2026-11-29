@@ -30,3 +30,4 @@ pub use types::{
     LayoutVersion, ModeSemantics, SafeReason, SamplerId, Stage, Uniformity, ValueId,
 };
 pub use mesh::MeshInputInfo; // mesh stage (SHCMESH)
+pub use psvi_shc_decode::ImageDimension; // SHCBIND: the emitter names image dimensions
