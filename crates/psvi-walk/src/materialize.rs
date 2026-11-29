@@ -121,7 +121,7 @@ impl Specialization {
     /// The reference's serialization (ir/Serialize.h: u32 counts, fields in order, bools as one
     /// byte, little endian).
     pub fn encode_into(&self, o: &mut Vec<u8>) {
-        let n = 12 + 31 * self.buffers.len() + 41 * self.images.len() + 12 * self.samplers.len();
+        let n = 12 + 27 * self.buffers.len() + 41 * self.images.len() + 12 * self.samplers.len();
         o.clear();
         o.resize(n, 0);
         let mut w = Wr { o, at: 0 };
@@ -162,6 +162,7 @@ impl Specialization {
             w.u(s.indirect_mapping_offset);
             w.u(s.indirect_search_iterations);
         }
+        debug_assert_eq!(w.at, n);
     }
 }
 
@@ -1164,5 +1165,12 @@ mod tests {
         let mut b = Vec::new();
         Specialization::default().encode_into(&mut b);
         assert_eq!(b, [0u8; 12]);
+        let s = Specialization {
+            buffers: vec![BufferSpec::default(); 2],
+            images: vec![ImageSpec::default()],
+            samplers: vec![SamplerSpec::default()],
+        };
+        s.encode_into(&mut b);
+        assert_eq!(b.len(), 12 + 2 * 27 + 41 + 12);
     }
 }
