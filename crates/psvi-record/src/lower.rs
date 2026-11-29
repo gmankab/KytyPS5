@@ -507,6 +507,16 @@ pub fn draw_guard(
     })
 }
 
+/// Input vertices one mesh work group consumes (renderDraw.cpp MeshTaskParams::group_step:
+/// `primitives_per_group * InputPrimitiveStep()`). The guard computes a record's groups as
+/// `(vertices - primitive_size) / group_step + 1`, which equals [`mesh::groups`].
+#[must_use]
+pub fn mesh_group_step(ml: &MeshLaunch) -> u32 {
+    ml.primitives_per_group
+        .saturating_mul(mesh::input_primitive_step(ml))
+        .max(1)
+}
+
 /// An indirect mesh record of an indirect-buffer mesh module: launch and parameters from the
 /// guard (task-less prepass). `index`: (index base, index buffer size in indices, index bytes);
 /// the whole index buffer goes into the arena.
@@ -518,6 +528,10 @@ pub fn mesh_guard(
     index: Option<(u64, u32, u32)>,
     slots: &mut u32,
 ) -> Result<GuardUse, LowerError> {
+    if ml.primitives_per_group == 0 {
+        // renderDraw.cpp ExecutePreparedDraw: "unsupported mesh draw" (the reference exits).
+        return Err(cap("indirect mesh draw without primitives per group".into()));
+    }
     let len = if index.is_some() { 20 } else { 16 };
     let off = indirect_source(arena, mem, address, len)?;
     let (index_limit, index_size, index_arena) = match index {
@@ -536,7 +550,7 @@ pub fn mesh_guard(
             index_limit,
             index_size,
             primitive_size: mesh::input_primitive_size(ml),
-            group_step: mesh::input_primitive_step(ml),
+            group_step: mesh_group_step(ml),
             max_groups: MAX_GROUPS,
             max_instances: MAX_GROUPS,
             max_total: MAX_TOTAL_GROUPS as u32,
@@ -710,6 +724,40 @@ mod tests {
         let p = MeshParams::from_record(&ml, &[300, 1, 250, 4, 5], true, 256);
         assert_eq!(p.vertices, 6);
         assert_eq!((p.base, p.first_instance), (4, 5));
+    }
+
+    #[test]
+    fn mesh_guard_group_step_matches_cpu_groups() {
+        // The guard's formula (indirect_guard.comp / gpu_mesh_indirect_prepass.comp) with the job's
+        // group step must launch exactly the groups the CPU path launches.
+        let guard_groups = |ml: &MeshLaunch, v: u32| {
+            let size = mesh::input_primitive_size(ml);
+            if v < size { 0 } else { (v - size) / mesh_group_step(ml) + 1 }
+        };
+        for (prim, ppg) in [(4u32, 64u32), (4, 1), (6, 32), (5, 7), (2, 128), (1, 64)] {
+            let ml = MeshLaunch {
+                input_primitive: prim,
+                primitives_per_group: ppg,
+                ..Default::default()
+            };
+            for v in [0u32, 1, 2, 3, 4, 63, 64, 191, 192, 193, 1000, 65_536, 1 << 24] {
+                assert_eq!(guard_groups(&ml, v), mesh::groups(&ml, v), "prim {prim} ppg {ppg} v {v}");
+            }
+        }
+        let mut a = Arena::new(16);
+        let mut slots = 0;
+        let ml = MeshLaunch {
+            input_primitive: 4,
+            primitives_per_group: 64,
+            ..Default::default()
+        };
+        let g = mesh_guard(&mut a, &Mem, &ml, 0x1000, None, &mut slots).unwrap();
+        assert!(matches!(g.job, GuardJob::Mesh { group_step: 192, primitive_size: 3, .. }));
+        let none = MeshLaunch {
+            primitives_per_group: 0,
+            ..ml
+        };
+        assert!(mesh_guard(&mut a, &Mem, &none, 0x1000, None, &mut slots).is_err());
     }
 
     #[test]
