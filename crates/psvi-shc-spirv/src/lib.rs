@@ -1340,7 +1340,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     );
                     id
                 }
-                IrOp::UnpackHalf2x16Lo(a) | IrOp::UnpackHalf2x16Hi(a) => {
+                IrOp::UnpackHalf2x16Lo(a) | IrOp::UnpackHalf2x16Hi(a) | IrOp::F16ToF32(a) => {
                     let v2 = b.alloc_id();
                     SpirvBuilder::emit_into(
                         &mut b.functions,
