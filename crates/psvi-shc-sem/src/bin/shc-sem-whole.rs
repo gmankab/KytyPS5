@@ -8,7 +8,7 @@
 // no undefined value reaching a store; (3) determinism: two runs give identical writes, and the
 // writes of lanes 0..31 do not change when only 32 host lanes are launched (programs with
 // subgroup ops reported separately); (4) EXEC: with EXEC preset to a partial mask (two s_mov_b32
-// prepended to the guest code), no lane disabled by it performs a memory write.
+// prepended to the guest code), every memory write in the IR is predicated (PredBegin/PredEnd).
 //
 // `features <recipes> <hashes file>`: counts operand features (clamp, omod, DPP, SDWA, idxen,
 // offen, s_load soffset, readfirstlane) over the listed programs, for weighting bug reports.
@@ -16,7 +16,7 @@
 use psvi_shc_decode::{OperandKind, decode_program};
 use psvi_shc_ir::{ComputeMeta, IrOp, IrProgram, Stage};
 use psvi_shc_sem::harness::Rng;
-use psvi_shc_sem::interp::{Env, Space, Wave, Write};
+use psvi_shc_sem::interp::{Env, Wave, Write};
 use psvi_shc_translate::{TranslateConfig, translate_program};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -95,7 +95,7 @@ fn whole(recipes: &Path, count: usize, skip: usize) {
         progs.push((p.instructions.len(), r.key.hash, r.code.to_vec(), r.key.user_data_count, wave, compute));
     }
     progs.sort_by_key(|p| (p.0, p.1));
-    println!("| program | insts | wave | translate | trap | faults | undefined->store | deterministic | lanes 0-31 same with 32 launched | writes by EXEC-off lanes |");
+    println!("| program | insts | wave | translate | trap | faults | undefined->store | deterministic | lanes 0-31 same with 32 launched | memory writes not predicated under partial EXEC |");
     println!("|---|---|---|---|---|---|---|---|---|---|");
     let mut done = 0;
     let mut skipped = 0;
@@ -150,23 +150,36 @@ fn whole(recipes: &Path, count: usize, skip: usize) {
         let mut pre = vec![0xbefe_03ffu32, elo, 0xbeff_03ffu32, ehi];
         pre.extend_from_slice(&code);
         let exec_mask = u64::from(elo) | (u64::from(ehi) << 32);
-        // a program that sets EXEC from a constant or inverts it re-enables lanes on its own
-        let sets_exec = prog.instructions.iter().any(|i| {
-            matches!(i.dst.kind, OperandKind::ExecLo | OperandKind::ExecHi)
-                && (matches!(i.src0.kind, OperandKind::IntegerInlineConstant | OperandKind::LiteralConstant)
-                    || format!("{:?}", i.opcode).starts_with("SNot")
-                    || format!("{:?}", i.opcode).starts_with("SXor"))
-        });
+        // EXEC preset to a partial mask: the translator must predicate every memory write it emits
+        // (the guest program itself may legitimately widen EXEC again, e.g. s_nor_b64 exec, so a
+        // dynamic per-lane check is not meaningful; this is the structural invariant)
         let exec_res = match decode_program(&pre).ok().and_then(|p| translate_program(&p, &cfg).ok()) {
-            Some(_) if sets_exec => "n/a (program sets EXEC itself)".to_string(),
             Some(ir2) => {
-                let r = run(&ir2, mk(hash));
-                let bad: Vec<&Write> = r.writes.iter().filter(|w| w.space != Space::Export && exec_mask >> w.lane & 1 == 0).collect();
-                if bad.is_empty() {
-                    format!("0 of {}", r.writes.len())
-                } else {
-                    format!("{} of {} (e.g. lane {} {:?})", bad.len(), r.writes.len(), bad[0].lane, bad[0].space)
+                let (mut total, mut bare) = (0usize, 0usize);
+                for blk in &ir2.blocks {
+                    let mut in_pred = false;
+                    for i in &blk.insts {
+                        match i.op {
+                            IrOp::PredBegin(_) => in_pred = true,
+                            IrOp::PredEnd => in_pred = false,
+                            IrOp::BufferStore { .. }
+                            | IrOp::BufferAtomic { .. }
+                            | IrOp::DeviceAddrStore { .. }
+                            | IrOp::SharedStore { .. }
+                            | IrOp::SharedAtomic { .. }
+                            | IrOp::ImageStore { .. }
+                            | IrOp::ImageAtomic { .. } => {
+                                total += 1;
+                                if !in_pred {
+                                    bare += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                let _ = exec_mask;
+                format!("{bare} of {total} unpredicated")
             }
             None => "prefix not translatable".into(),
         };
