@@ -102,3 +102,5 @@ that and have NOT run on the GPU; neither has the contract path itself beyond pa
 - `--repeat`: the readback and staging buffers of the last batch are kept until the repeats
   finished (they were freed before: GPU fault at address 0 in "repeat timing run 2"); a split
   last pass is not repeated.
+- `--frame F --pass N`: the frame's passes up to N only. `PSVI_FP_EXCLUDE_PASSES=a,b` (frame
+  mode): passes kept off the GPU (one that hung the ring); their dependants are upstream-missing.

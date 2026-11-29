@@ -2052,6 +2052,18 @@ pub fn run(
             refused.push((p.chain, e.to_string()));
         }
     }
+    // `PSVI_FP_EXCLUDE_PASSES=a,b,...` (frame mode): passes kept off the GPU (e.g. one that hung
+    // the ring); their dependants become upstream-missing like those of a refused pass.
+    if cfg.frame.is_some()
+        && let Ok(v) = std::env::var("PSVI_FP_EXCLUDE_PASSES")
+    {
+        let ex: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        for (ci, c) in chain.iter().enumerate() {
+            if ex.contains(&c.pass) {
+                refused.push((ci, "excluded (PSVI_FP_EXCLUDE_PASSES)".to_string()));
+            }
+        }
+    }
     for (ci, e) in refused {
         if skipped[ci].is_none() {
             rep.line(format!("  pass {} skipped (assisted): {e}", chain[ci].pass));

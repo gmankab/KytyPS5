@@ -84,7 +84,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             from = Some(a);
-            b
+            // `--frame F --pass N`: the frame's passes up to N only.
+            arg("--pass")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map_or(b, |n| n.clamp(a, b))
         }
         None => match arg("--pass").and_then(|v| v.parse().ok()) {
             Some(p) => p,
