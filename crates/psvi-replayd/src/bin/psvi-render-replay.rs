@@ -1194,6 +1194,20 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Diagnostic `PSVI_RR_READABLE=addr:len,..` (hex): readable prefix and mapped pages.
+    if let Ok(spec) = std::env::var("PSVI_RR_READABLE") {
+        let m = Mem(&driven.map);
+        for item in spec.split(',') {
+            let v: Vec<u64> = item.split(':').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect();
+            if let [a, n] = v[..] {
+                let pages = (a..a + n).step_by(4096).filter(|p| driven.map.contains(*p)).count();
+                println!("readable {a:#x}+{n:#x}: readable prefix {:#x}, {pages} of {} pages mapped", m.readable_len(a, n), n.div_ceil(4096));
+                for (s0, sn) in driven.map.regions().filter(|(s0, sn)| *s0 < a + n && a < s0 + sn) {
+                    println!("  region {s0:#x}+{sn:#x}");
+                }
+            }
+        }
+    }
     // Diagnostic `--writers <hex address>`: every op of the window whose write accesses or
     // render targets cover the address.
     if let Some(addr) = arg("--writers").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
@@ -2102,6 +2116,44 @@ fn main() -> ExitCode {
                     return Err(format!(
                         "kernel log reports GPU trouble after {label}: {h:?}"
                     ));
+                }
+                // Diagnostic `PSVI_RR_DUMP_GUEST=pass:addr:len` (hex addr/len): the arena's bytes
+                // of the range after that pass, as a histogram of its dwords.
+                if let Ok(spec) = std::env::var("PSVI_RR_DUMP_GUEST") {
+                    for item in spec.split(',') {
+                        let v: Vec<&str> = item.split(':').collect();
+                        let hex = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok();
+                        if let [p, a, n] = v[..]
+                            && p.parse::<u32>().ok() == Some(chain[ci].pass)
+                            && let (Some(a), Some(n)) = (hex(a), hex(n))
+                        {
+                            match r.read_back_guest(a, n).map(|v| v.concat()) {
+                                Some(b) => {
+                                    let mut h: HashMap<u32, u64> = HashMap::new();
+                                    for w in b.chunks_exact(4) {
+                                        *h.entry(u32::from_le_bytes([w[0], w[1], w[2], w[3]])).or_default() += 1;
+                                    }
+                                    let mut top: Vec<(u32, u64)> = h.into_iter().collect();
+                                    top.sort_by(|x, y| y.1.cmp(&x.1));
+                                    top.truncate(6);
+                                    println!("    guest {a:#x}+{n:#x} after pass {p}: top dwords {top:x?}");
+                                }
+                                None => {
+                                    let ov: Vec<String> = r
+                                        .lower
+                                        .arena
+                                        .guest_copies()
+                                        .iter()
+                                        .filter(|e| e.0 < a + n && a < e.0 + e.1)
+                                        .map(|e| format!("{:#x}+{:#x}", e.0, e.1))
+                                        .collect();
+                                    let mut cv = Vec::new();
+                                    amap.canonical(a, n, &mut cv);
+                                    println!("    guest {a:#x}+{n:#x} after pass {p}: not in the arena (overlapping copies {ov:?}; canonical {cv:x?}, may alias {})", amap.may_alias(a, n))
+                                }
+                            }
+                        }
+                    }
                 }
                 // GPU-written buffer ranges the capture recorded at the end of this pass
                 // (golden/buffers), against the arena's bytes after the pass.
