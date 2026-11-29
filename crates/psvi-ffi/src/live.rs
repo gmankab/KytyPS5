@@ -12,6 +12,10 @@
 //!   (pipelines only: the store compiler never translates; a module not in the store is refused),
 //!   compiles start at lowering time, a pipeline not ready at record time skips the draw (never a
 //!   stall) and the op's side-effect writes are tainted at lowering (upstream-missing);
+//!   with `PSVI_RENDER_PIPELINE_WAIT` = `producers` (default) / `all` every pipeline of a
+//!   segment is requested once the segment is resolved, and at lowering the ops whose loss
+//!   would outlive the frame (`psvi_backend::render::producer`) / all ops wait for their
+//!   compile (bounded per op and per frame; past the bound they are refused as before);
 //! - presentation from the rendering device: at a flip the display buffer (drive table v2
 //!   `flip_buffer`) is looked up among the renderer's targets, copied in the same unit into a
 //!   presenter slot on the device and presented by psvi-window from there (GPU path,
@@ -44,7 +48,8 @@ use crate::memory::LiveMemory;
 use crate::render::RenderConfig;
 use psvi_backend::render::{
     DeviceConfig, DeviceHalf, GpuDependentPolicy, LowerConfig, ModuleSource, NoSeeds, OpIn,
-    PipelineDesc, PipelineRequests, RegFacts, Renderer,
+    PipelineDesc, PipelineRequests, RegFacts, Renderer, WaitBudget, WaitClass, WaitEnd, WaitMode,
+    WaitStats,
 };
 use psvi_compile::service::{
     FirstSeenPolicy, Handle, Outcome, Priority, Service, ServiceConfig,
@@ -205,18 +210,33 @@ pub struct PipeStats {
     pub safe_lane: u64,
     /// Compiles that ended without a pipeline.
     pub failed: u64,
+    /// Producer waits (`PSVI_RENDER_PIPELINE_WAIT`), cumulative.
+    pub waits: WaitStats,
+}
+
+/// Whether the op being lowered waits for its pipeline / call-program module, until when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OpWait {
+    /// Not a waiting op (its class or the mode): skipped while compiling.
+    #[default]
+    No,
+    Until(Instant),
+    /// A waiting op, but the frame's wait budget is spent: refused as without waiting.
+    Spent,
 }
 
 /// The pipeline source on the rendering device: descriptions interned to keys, every new one
 /// compiled at once by the service's workers (from the store only: requests carry no translate
-/// inputs); at record time a pipeline that is not ready is skipped, never waited for.
+/// inputs); at record time a pipeline that is not ready is skipped. At lowering an op whose
+/// class waits under [`WaitMode`] waits for its compile (bounded by [`WaitBudget`]).
 struct LivePipes<'s> {
     service: &'s Service<StoreCompiler>,
     /// Call-program modules emitted live: compute requests for them carry this request (the
     /// store compiler's translator hook hands out the emitted SPIR-V).
     call_requests: Arc<Mutex<HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>>>,
-    /// Wait for each compile at lowering (`PSVI_RENDER_PIPELINE_WAIT=1`).
-    wait: bool,
+    /// Which ops wait at lowering (`PSVI_RENDER_PIPELINE_WAIT`); `Off`: none (and no up-front
+    /// requests: the former behaviour exactly).
+    mode: WaitMode,
     state: Mutex<PipeState>,
     /// Set by `request` during one op's lowering when a pipeline was not ready.
     unready: AtomicBool,
@@ -229,8 +249,79 @@ struct LivePipes<'s> {
 struct PipeState {
     keys: HashMap<PipelineRequest, u64>,
     handles: Vec<Handle<BuiltPipeline>>,
+    /// Per key: requested as needed now (an up-front request of a skippable op is not).
+    needed_now: Vec<bool>,
     not_ready_at_lower: u64,
     failed_seen: std::collections::HashSet<u64>,
+    budget: WaitBudget,
+    /// The op being lowered.
+    op_wait: OpWait,
+    waits: WaitStats,
+    /// Wait events logged once (bits) and the lines not logged yet.
+    logged: u8,
+    notes: Vec<String>,
+}
+
+impl PipeState {
+    /// The key of `req`, its compile requested (`now`: needed now, moving a pending up-front
+    /// request forward); new keys are counted up front unless `now`.
+    fn intern(&mut self, service: &Service<StoreCompiler>, req: PipelineRequest, now: bool) -> u64 {
+        let prio = if now { Priority::NeededNow } else { Priority::Registered };
+        match self.keys.get(&req) {
+            Some(&k) => {
+                let i = k as usize;
+                if now && !self.needed_now[i] && !self.handles[i].is_ready() {
+                    // Same handle (de-duplicated), higher priority.
+                    let _ = service.request(req, prio);
+                }
+                self.needed_now[i] |= now;
+                k
+            }
+            None => {
+                let h = service.request(req.clone(), prio);
+                let k = self.handles.len() as u64;
+                self.handles.push(h);
+                self.needed_now.push(now);
+                self.keys.insert(req, k);
+                k
+            }
+        }
+    }
+
+    /// Counts a wait's end, charges it to the frame's budget and notes the first of its kind.
+    fn note_wait(&mut self, what: &str, e: WaitEnd) {
+        self.waits.note(e);
+        let (bit, line) = match e {
+            WaitEnd::Ready => return,
+            WaitEnd::Waited(d) => {
+                self.budget.charge(d);
+                (1, format!("first {what} wait: {:.1} ms", d.as_secs_f64() * 1e3))
+            }
+            WaitEnd::TimedOut(d) => {
+                self.budget.charge(d);
+                (2, format!("first {what} wait timeout after {:.1} ms (the op is refused, outputs tainted)", d.as_secs_f64() * 1e3))
+            }
+            WaitEnd::NoBudget => (4, format!("first {what} not waited for: the frame's wait budget is spent (refused, outputs tainted)")),
+        };
+        self.note_once(bit, line);
+    }
+
+    fn note_once(&mut self, bit: u8, line: String) {
+        if self.logged & bit == 0 {
+            self.logged |= bit;
+            self.notes.push(line);
+        }
+    }
+}
+
+/// Waits for `h` until `deadline`.
+fn wait_until(h: &Handle<BuiltPipeline>, deadline: Instant) -> WaitEnd {
+    let t = Instant::now();
+    if h.is_ready() {
+        return WaitEnd::Ready;
+    }
+    let got = h.wait_timeout(deadline.saturating_duration_since(t)).is_some();
+    if got { WaitEnd::Waited(t.elapsed()) } else { WaitEnd::TimedOut(t.elapsed()) }
 }
 
 fn request_of(
@@ -274,7 +365,7 @@ impl<'s> LivePipes<'s> {
         Self {
             service,
             call_requests,
-            wait: false,
+            mode: WaitMode::Off,
             state: Mutex::new(PipeState::default()),
             unready: AtomicBool::new(false),
             ready: AtomicU64::new(0),
@@ -283,12 +374,69 @@ impl<'s> LivePipes<'s> {
         }
     }
 
-    fn begin_op(&self) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PipeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts one op's lowering: `wait` says whether (until when) it waits for its pipeline.
+    fn begin_op(&self, wait: OpWait) {
         self.unready.store(false, Relaxed);
+        self.lock().op_wait = wait;
+    }
+
+    /// Ends the op's lowering (later requests outside an op never wait).
+    fn end_op(&self) {
+        self.lock().op_wait = OpWait::No;
     }
 
     fn op_unready(&self) -> bool {
         self.unready.load(Relaxed)
+    }
+
+    /// The wait of an op of class `class` in frame `frame` under the mode.
+    fn op_wait(&self, class: Option<WaitClass>, frame: u64) -> OpWait {
+        match class {
+            Some(c) if self.mode.waits(c) => match self.lock().budget.deadline(frame, Instant::now()) {
+                Some(d) => OpWait::Until(d),
+                None => OpWait::Spent,
+            },
+            _ => OpWait::No,
+        }
+    }
+
+    /// The current op's wait (call-program emissions wait the same way).
+    fn current_wait(&self) -> OpWait {
+        self.lock().op_wait
+    }
+
+    /// Notes a call-program wait's end (counted with the pipeline waits).
+    fn note_call_wait(&self, e: WaitEnd) {
+        self.lock().note_wait("call-program", e);
+    }
+
+    /// Requests `d` before lowering (the segment was resolved): `now` for an op that will wait.
+    /// Interned like a lowering request, so lowering finds the same compile.
+    fn request_upfront(&self, d: &PipelineDesc, now: bool) {
+        let req = request_of(d, &self.call_requests);
+        let mut st = self.lock();
+        let before = st.handles.len();
+        st.intern(self.service, req, now);
+        if st.handles.len() > before {
+            st.waits.upfront += 1;
+            st.note_once(8, "first pipeline requested up front (when its segment was resolved)".into());
+        }
+    }
+
+    /// Whether `d` has a pipeline already (a known, finished compile).
+    fn is_ready(&self, d: &PipelineDesc) -> bool {
+        let req = request_of(d, &self.call_requests);
+        let st = self.lock();
+        st.keys.get(&req).is_some_and(|&k| st.handles[k as usize].is_ready())
+    }
+
+    /// Wait events not logged yet.
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().notes)
     }
 
     fn stats(&self) -> PipeStats {
@@ -308,6 +456,7 @@ impl<'s> LivePipes<'s> {
             skipped: self.skipped.load(Relaxed),
             safe_lane: self.safe_lane.load(Relaxed),
             failed,
+            waits: st.waits,
         }
     }
 
@@ -321,27 +470,29 @@ impl<'s> LivePipes<'s> {
 impl PipelineRequests for LivePipes<'_> {
     fn request(&self, d: &PipelineDesc) -> u64 {
         let req = request_of(d, &self.call_requests);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = match st.keys.get(&req) {
-            Some(&k) => k,
-            None => {
-                let h = self.service.request(req.clone(), Priority::NeededNow);
-                let k = st.handles.len() as u64;
-                st.handles.push(h);
-                st.keys.insert(req, k);
-                k
+        let mut st = self.lock();
+        let key = st.intern(self.service, req, true);
+        let h = st.handles[key as usize].clone();
+        let ow = st.op_wait;
+        let ready = match (h.try_get(), ow) {
+            (Some(o), OpWait::No) => matches!(o, Outcome::Ready(_)),
+            (Some(o), _) => {
+                st.note_wait("pipeline", WaitEnd::Ready);
+                matches!(o, Outcome::Ready(_))
             }
-        };
-        let h = st.handles.get(key as usize).cloned();
-        let ready = match h {
-            Some(h) if self.wait => {
+            (None, OpWait::Until(deadline)) => {
+                // The scan thread waits (later ops are not lowered meanwhile: none overtakes it).
                 drop(st);
-                let r = matches!(h.wait_final(), Outcome::Ready(_));
-                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                r
+                let e = wait_until(&h, deadline);
+                st = self.lock();
+                st.note_wait("pipeline", e);
+                matches!(h.try_get(), Some(Outcome::Ready(_)))
             }
-            Some(h) => matches!(h.try_get(), Some(Outcome::Ready(_))),
-            None => false,
+            (None, OpWait::Spent) => {
+                st.note_wait("pipeline", WaitEnd::NoBudget);
+                false
+            }
+            (None, OpWait::No) => false,
         };
         if !ready {
             self.unready.store(true, Relaxed);
@@ -1938,25 +2089,11 @@ impl<'s> LiveRender<'s> {
             self.stats.ops_fill += 1;
         }
         // Modules that need host data PSVI does not write (ray query) are refused.
-        for sb in w.stages.get(&seg.stages) {
-            let Some(id) = sb.module.module_id else { continue };
-            match self.resolve.programs().live_module(id) {
-                Some(lm) => {
-                    if let Some(why) = lm.module.info().ok().as_ref().and_then(unsupported_module) {
-                        self.facts.unsupported.borrow_mut().insert(id, why);
-                    }
-                }
-                None => {
-                    let _ = self.facts.facts(id);
-                }
-            }
-            let why = self.facts.unsupported.borrow().get(&id).copied();
-            if let Some(why) = why {
-                self.stats.ops_unsupported_module += 1;
-                let _ = self.renderer.lower.refuse_host(&inp, format!("module {id:016x}: {why}"));
-                self.note_writes(seg, op, false);
-                return;
-            }
+        if let Some((id, why)) = self.unsupported_stage(seg, &w) {
+            self.stats.ops_unsupported_module += 1;
+            let _ = self.renderer.lower.refuse_host(&inp, format!("module {id:016x}: {why}"));
+            self.note_writes(seg, op, false);
+            return;
         }
         // Offline guard: modules, flattened-SRT pointer words and buffer bases equal the
         // reference's (PSVI_RENDER_ORACLE).
@@ -1971,27 +2108,20 @@ impl<'s> LiveRender<'s> {
         // Live translation (resolve): modules resolve emitted for programs the store lacks or
         // for known programs under a new specialization are served to the store compiler by id
         // (like call programs); a failed module refuses the op.
-        for sb in w.stages.get(&seg.stages).iter().filter(|sb| sb.call_link == 0) {
-            let Some(id) = sb.module.module_id else { continue };
-            let Some(lm) = self.resolve.programs().live_module(id) else { continue };
-            match self.calls.serve_live(&lm) {
-                Ok(Some(f)) => {
-                    self.stats.live_modules += 1;
-                    self.facts.extra.borrow_mut().insert(id, Arc::new(f));
-                }
-                Ok(None) => {}
-                Err(why) => {
-                    let _ = self
-                        .renderer
-                        .lower
-                        .refuse_host(&inp, format!("live translation {id:016x}: {why}"));
-                    self.note_writes(seg, op, false);
-                    return;
-                }
-            }
+        if let Err(why) = self.serve_live_modules(seg, &w) {
+            let _ = self.renderer.lower.refuse_host(&inp, why);
+            self.note_writes(seg, op, false);
+            return;
         }
+        // Producer waits (PSVI_RENDER_PIPELINE_WAIT): an op whose loss outlives the frame waits
+        // for its pipeline (and call-program module) here, bounded by the wait budget; the scan
+        // thread lowers ops in stream order, so no later op overtakes a waiting one.
+        let class = psvi_backend::render::producer::classify(seg, op, sop, regs.prim_type);
+        let wait = self.pipes.op_wait(class, u64::from(op.id.frame));
+        self.pipes.begin_op(wait);
         // Call programs are linked and compiled live by the reference, never stored: emitted
-        // here (feature call-link-emit), the op waits (refused) until its module is ready.
+        // here (feature call-link-emit); the op is refused while its module is being emitted
+        // unless it waits (above).
         if w
             .stages
             .get(&seg.stages)
@@ -2000,6 +2130,8 @@ impl<'s> LiveRender<'s> {
         {
             self.stats.ops_call_program += 1;
             if let Err(why) = self.call_ready(rd, scan, sop, snapshot, seg, &w) {
+                self.pipes.end_op();
+                self.log_pipe_notes();
                 let _ = self
                     .renderer
                     .lower
@@ -2011,8 +2143,20 @@ impl<'s> LiveRender<'s> {
         if matches!(op.kind, ResolvedKind::Draw(_)) {
             self.renderer.lower.hint_depth_block(&regs.db);
         }
-        self.pipes.begin_op();
+        // Before a wait the open unit (ops before this one) goes to the GPU, which works
+        // meanwhile.
+        if matches!(wait, OpWait::Until(_))
+            && self.renderer.pending() > 0
+            && let Some(d) = psvi_backend::render::producer::pipeline_desc(seg, op, &self.facts)
+            && !self.pipes.is_ready(&d)
+        {
+            self.submit("pipeline wait");
+            // The deadline counts from now (the submit may have waited for the GPU).
+            self.pipes.begin_op(self.pipes.op_wait(class, u64::from(op.id.frame)));
+        }
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
+        self.pipes.end_op();
+        self.log_pipe_notes();
         self.log_carry_examples();
         if let Err(psvi_backend::render::Refusal::NoModule(slot)) = &pushed
             && self.stats.no_module_examples.len() < 16
@@ -2105,7 +2249,10 @@ impl<'s> LiveRender<'s> {
     }
 
     /// Whether every call-program module of the op is emitted; on first sight queues the
-    /// emissions (Err while pending or after a failure, with the reason).
+    /// emissions (Err while pending or after a failure, with the reason). An op that waits
+    /// ([`OpWait::Until`]) waits for pending emissions, its first sight's included: the first
+    /// sight is not an observe-first step, only the emission (per-op resolve on this thread,
+    /// then translation and spirv-val on the emission workers) not being done yet.
     #[allow(clippy::too_many_arguments)]
     fn call_ready(
         &mut self,
@@ -2121,6 +2268,7 @@ impl<'s> LiveRender<'s> {
             self.facts.extra.borrow_mut().insert(id, Arc::new(f));
         }
         let mut need: Vec<(u8, u64)> = Vec::new();
+        let mut pending = false;
         for sb in w.stages.get(&seg.stages) {
             if sb.call_link == 0 {
                 continue;
@@ -2128,10 +2276,7 @@ impl<'s> LiveRender<'s> {
             let id = sb.module.module_id.ok_or("no module id")?;
             match self.calls.state.get(&id) {
                 Some(CallState::Ready) => {}
-                Some(CallState::Pending) => {
-                    self.calls.stats.ops_pending += 1;
-                    return Err("module being emitted".into());
-                }
+                Some(CallState::Pending) => pending = true,
                 Some(CallState::Failed(e)) => {
                     self.calls.stats.ops_failed += 1;
                     return Err(e.clone());
@@ -2139,94 +2284,206 @@ impl<'s> LiveRender<'s> {
                 None => need.push((sb.slot, id)),
             }
         }
-        if need.is_empty() {
+        if need.is_empty() && !pending {
             self.calls.stats.ops_ready += 1;
             return Ok(());
         }
-        if !cfg!(feature = "call-link-emit") || !self.cfg.call_programs {
-            return Err(
-                "linked live, not in the store (needs feature call-link-emit and \
-                 PSVI_RENDER_CALL_PROGRAMS=1)"
-                    .into(),
-            );
+        let wait = self.pipes.current_wait();
+        if pending && !matches!(wait, OpWait::Until(_)) {
+            // Not waiting: refused while emitting (as without wait modes).
+            if wait == OpWait::Spent {
+                self.pipes.note_call_wait(WaitEnd::NoBudget);
+            }
+            self.calls.stats.ops_pending += 1;
+            return Err("module being emitted".into());
         }
-        // First sight: the stage inputs through the per-op resolve over the same memory.
-        let t = Instant::now();
-        self.calls.stats.first_sights += 1;
-        let ud = match sop {
-            Op::Draw(d) => d.user_data,
-            Op::Dispatch(d) => d.user_data,
-            _ => return Err("not a draw/dispatch".into()),
-        };
-        let s = ud.start as usize;
-        let words = scan.user_data.get(s..s + ud.total() as usize).unwrap_or(&[]);
-        self.heap_begin();
-        let outcome = self.resolve.resolve_op(
-            rd,
-            &psvi_resolve::stage::OpInput {
-                index: 0,
-                queue: scan.segment.queue,
-                op: sop,
-                snapshot,
-                user_data: words,
-                counts: ud.counts,
-            },
-        );
-        self.heap_end(rd);
-        for (slot, id) in need {
-            let job = outcome
-                .stages
-                .iter()
-                .find(|st| st.desc.slot == slot && st.live_call)
-                .ok_or_else(|| "per-op resolve has no live call stage".to_string())
-                .and_then(|st| {
-                    crate::callprog::prepare(
-                        st,
-                        id,
-                        self.shader_maps.get(&st.desc.code_addr),
-                        rd,
-                        rd,
-                        self.profile,
-                    )
-                });
-            match job {
-                Ok(j) => self.calls.submit(j),
-                Err(e) => {
-                    if self.calls.stats.examples.len() < 12 {
-                        self.calls.stats.examples.push(format!("{id:016x}: {e}"));
+        let first_sight = !need.is_empty();
+        if first_sight {
+            if !cfg!(feature = "call-link-emit") || !self.cfg.call_programs {
+                return Err(
+                    "linked live, not in the store (needs feature call-link-emit and \
+                     PSVI_RENDER_CALL_PROGRAMS=1)"
+                        .into(),
+                );
+            }
+            // First sight: the stage inputs through the per-op resolve over the same memory.
+            let t = Instant::now();
+            self.calls.stats.first_sights += 1;
+            let ud = match sop {
+                Op::Draw(d) => d.user_data,
+                Op::Dispatch(d) => d.user_data,
+                _ => return Err("not a draw/dispatch".into()),
+            };
+            let s = ud.start as usize;
+            let words = scan.user_data.get(s..s + ud.total() as usize).unwrap_or(&[]);
+            self.heap_begin();
+            let outcome = self.resolve.resolve_op(
+                rd,
+                &psvi_resolve::stage::OpInput {
+                    index: 0,
+                    queue: scan.segment.queue,
+                    op: sop,
+                    snapshot,
+                    user_data: words,
+                    counts: ud.counts,
+                },
+            );
+            self.heap_end(rd);
+            for (slot, id) in need {
+                let job = outcome
+                    .stages
+                    .iter()
+                    .find(|st| st.desc.slot == slot && st.live_call)
+                    .ok_or_else(|| "per-op resolve has no live call stage".to_string())
+                    .and_then(|st| {
+                        crate::callprog::prepare(
+                            st,
+                            id,
+                            self.shader_maps.get(&st.desc.code_addr),
+                            rd,
+                            rd,
+                            self.profile,
+                        )
+                    });
+                match job {
+                    Ok(j) => self.calls.submit(j),
+                    Err(e) => {
+                        if self.calls.stats.examples.len() < 12 {
+                            self.calls.stats.examples.push(format!("{id:016x}: {e}"));
+                        }
+                        self.calls.state.insert(id, CallState::Failed(e));
                     }
-                    self.calls.state.insert(id, CallState::Failed(e));
                 }
             }
+            self.calls.stats.prepare_ns += t.elapsed().as_nanos() as u64;
         }
-        self.calls.stats.prepare_ns += t.elapsed().as_nanos() as u64;
-        if self.pipes.wait {
-            // Like the pipelines with PSVI_RENDER_PIPELINE_WAIT=1: wait for the emission.
-            let until = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < until {
-                for (id, f) in self.calls.poll() {
+        match wait {
+            OpWait::Until(deadline) => {
+                // Like the pipelines of a waiting op: wait for the emissions until the deadline.
+                let t = Instant::now();
+                loop {
+                    for (id, f) in self.calls.poll() {
+                        self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+                    }
+                    let mut pending = false;
+                    for sb in w.stages.get(&seg.stages) {
+                        if sb.call_link == 0 {
+                            continue;
+                        }
+                        match sb.module.module_id.and_then(|id| self.calls.state.get(&id)) {
+                            Some(CallState::Ready) => {}
+                            Some(CallState::Pending) => pending = true,
+                            Some(CallState::Failed(e)) => {
+                                let e = e.clone();
+                                self.pipes.note_call_wait(WaitEnd::Waited(t.elapsed()));
+                                return Err(e);
+                            }
+                            None => return Err("no module id".into()),
+                        }
+                    }
+                    if !pending {
+                        self.pipes.note_call_wait(WaitEnd::Waited(t.elapsed()));
+                        self.calls.stats.ops_ready += 1;
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        self.pipes.note_call_wait(WaitEnd::TimedOut(t.elapsed()));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            OpWait::Spent => self.pipes.note_call_wait(WaitEnd::NoBudget),
+            OpWait::No => {}
+        }
+        if first_sight {
+            Err("module being emitted (first sight)".into())
+        } else {
+            self.calls.stats.ops_pending += 1;
+            Err("module being emitted".into())
+        }
+    }
+
+    /// The first stage of the op whose module needs host data PSVI does not write (ray query).
+    fn unsupported_stage(&mut self, seg: &ResolvedSegment, w: &ShaderWork) -> Option<(u64, &'static str)> {
+        for sb in w.stages.get(&seg.stages) {
+            let Some(id) = sb.module.module_id else { continue };
+            match self.resolve.programs().live_module(id) {
+                Some(lm) => {
+                    if let Some(why) = lm.module.info().ok().as_ref().and_then(unsupported_module) {
+                        self.facts.unsupported.borrow_mut().insert(id, why);
+                    }
+                }
+                None => {
+                    let _ = self.facts.facts(id);
+                }
+            }
+            let why = self.facts.unsupported.borrow().get(&id).copied();
+            if let Some(why) = why {
+                return Some((id, why));
+            }
+        }
+        None
+    }
+
+    /// Serves the op's live-translated modules to the store compiler (idempotent); Err (the
+    /// refusal reason) for a failed module.
+    fn serve_live_modules(&mut self, seg: &ResolvedSegment, w: &ShaderWork) -> Result<(), String> {
+        for sb in w.stages.get(&seg.stages).iter().filter(|sb| sb.call_link == 0) {
+            let Some(id) = sb.module.module_id else { continue };
+            let Some(lm) = self.resolve.programs().live_module(id) else { continue };
+            match self.calls.serve_live(&lm) {
+                Ok(Some(f)) => {
+                    self.stats.live_modules += 1;
                     self.facts.extra.borrow_mut().insert(id, Arc::new(f));
                 }
-                let mut pending = false;
-                for sb in w.stages.get(&seg.stages) {
-                    if sb.call_link == 0 {
-                        continue;
-                    }
-                    match sb.module.module_id.and_then(|id| self.calls.state.get(&id)) {
-                        Some(CallState::Ready) => {}
-                        Some(CallState::Pending) => pending = true,
-                        Some(CallState::Failed(e)) => return Err(e.clone()),
-                        None => return Err("no module id".into()),
-                    }
-                }
-                if !pending {
-                    self.calls.stats.ops_ready += 1;
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(1));
+                Ok(None) => {}
+                Err(why) => return Err(format!("live translation {id:016x}: {why}")),
             }
         }
-        Err("module being emitted (first sight)".into())
+        Ok(())
+    }
+
+    /// Requests the pipelines of every draw/dispatch of a resolved segment before any is
+    /// lowered (any wait mode but off), so the compile threads build them in parallel and a
+    /// waiting op waits for the longest compile, not for the sum. Ops that will wait are
+    /// requested as needed now, the others behind them. Ops lowering will refuse anyway
+    /// (resolve's safe lane, GPU-dependent walks, unsupported modules), call programs (their
+    /// request needs the emitted module) and ops whose description cannot be known yet (a
+    /// module still translating) are left to lowering.
+    fn request_upfront(&mut self, scan: &SegmentOutput, seg: &ResolvedSegment) {
+        use psvi_backend::render::producer::{classify, pipeline_desc};
+        for op in &seg.ops {
+            let Some(w) = op.kind.shader_work().copied() else { continue };
+            if op.safe.is_some() || w.gpu_dependent {
+                continue;
+            }
+            if w.stages.get(&seg.stages).iter().any(|sb| sb.call_link != 0) {
+                continue;
+            }
+            if self.unsupported_stage(seg, &w).is_some() || self.serve_live_modules(seg, &w).is_err() {
+                continue;
+            }
+            let Some(sop) = scan.ops.get(op.id.op as usize) else { continue };
+            let snapshot = match sop {
+                Op::Draw(d) => d.snapshot,
+                Op::Dispatch(d) => d.snapshot,
+                _ => continue,
+            };
+            let prim = self.resolve.regs(snapshot).map_or(0, |f| f.uc(0x242) & 0x3f);
+            let now = classify(seg, op, sop, prim).is_some_and(|c| self.pipes.mode.waits(c));
+            if let Some(d) = pipeline_desc(seg, op, &self.facts) {
+                self.pipes.request_upfront(&d, now);
+            }
+        }
+        self.log_pipe_notes();
+    }
+
+    /// Logs the producer-wait events seen for the first time (`PSVI-RENDER: pipeline wait`).
+    fn log_pipe_notes(&mut self) {
+        for n in self.pipes.take_notes() {
+            self.log.line(&format!("PSVI-RENDER: pipeline wait ({}): {n}", self.pipes.mode.name()));
+        }
     }
 
     /// The report line's carried-taint part (`Lowering::taint_carry`): the carried taint at the
@@ -2868,6 +3125,10 @@ impl RenderSide for LiveRender<'_> {
         } else {
             resolved.begin(scan);
         }
+        if !barrier_only && self.pipes.mode != WaitMode::Off {
+            // Every pipeline of the segment compiles from now on, in parallel.
+            self.request_upfront(scan, &resolved);
+        }
         let t = Instant::now();
         let mut wk = 0usize;
         let mut alts: Vec<Alt> = Vec::new();
@@ -3274,6 +3535,23 @@ impl RenderSide for LiveRender<'_> {
             )
         };
         let line = self.taint_carry_report(line);
+        let line = if self.pipes.mode == WaitMode::Off {
+            line
+        } else {
+            // Producer waits in the interval (max: cumulative).
+            let (w, l) = (&p.waits, &lp.waits);
+            format!(
+                "{line} | pipe_wait mode={} upfront={} waited={} wait_ms={:.1} max_ms={:.1} timeouts={} no_budget={} ready={}",
+                self.pipes.mode.name(),
+                w.upfront - l.upfront,
+                w.waited - l.waited,
+                (w.wait_ns - l.wait_ns) as f64 / 1e6,
+                w.max_wait_ns as f64 / 1e6,
+                w.timeouts - l.timeouts,
+                w.no_budget - l.no_budget,
+                w.ready - l.ready,
+            )
+        };
 
         let line = match self.renderer.device.as_ref() {
             // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
@@ -3565,7 +3843,21 @@ pub fn with_live<R>(
             },
         );
         let mut pipes = LivePipes::new(&service, Arc::clone(&calls.requests));
-        pipes.wait = rc.pipeline_wait;
+        pipes.mode = match rc.pipeline_wait {
+            crate::render::PipelineWait::Off => WaitMode::Off,
+            crate::render::PipelineWait::Producers => WaitMode::Producers,
+            crate::render::PipelineWait::All => WaitMode::All,
+        };
+        pipes.lock().budget = WaitBudget::new(
+            Duration::from_millis(rc.pipeline_wait_op_ms),
+            Duration::from_millis(rc.pipeline_wait_frame_ms),
+        );
+        log.line(&format!(
+            "PSVI-RENDER: pipeline wait mode={} per_op_ms={} per_frame_ms={} (0 = unbounded; off: never wait, no up-front requests)",
+            pipes.mode.name(),
+            rc.pipeline_wait_op_ms,
+            rc.pipeline_wait_frame_ms
+        ));
         // Every walker load goes through the guard (counts all non-zero): guest pages are read
         // through the host callback, so a stale pointer in guest memory can never fault here.
         let counts: Arc<[AtomicU16]> = (0..psvi_shader::GUARD_SLOTS)

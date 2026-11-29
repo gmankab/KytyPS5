@@ -3982,6 +3982,36 @@ mod tests {
         assert_eq!(reqs.0.lock().unwrap().len(), 1);
     }
 
+    /// The up-front description (`producer::pipeline_desc`) is the one lowering requests, and the
+    /// producer classification's side effects are exactly what a refusal taints.
+    #[test]
+    fn producer_desc_and_side_effects_match_lowering() {
+        use super::super::producer::{pipeline_desc, side_effect_writes};
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let reqs = Reqs::default();
+        let (s, op) = dispatch_segment(false, false);
+        let up = pipeline_desc(&s, &s.ops[0], &Facts).unwrap();
+        l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds)
+            .unwrap();
+        assert_eq!(reqs.0.lock().unwrap().as_slice(), &[up]);
+        for (write, usage, tainted) in [
+            (true, psvi_ir::resolved::AccessUsage::StorageBuffer, true),
+            (true, psvi_ir::resolved::AccessUsage::StorageImage, true),
+            (false, psvi_ir::resolved::AccessUsage::StorageBuffer, false),
+            (true, psvi_ir::resolved::AccessUsage::ImageHeap, false),
+        ] {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.begin_frame(0);
+            let (mut s, op) = dispatch_segment(false, false);
+            s.accesses[0].write = write;
+            s.accesses[0].usage = usage;
+            assert_eq!(side_effect_writes(&s, &s.ops[0]), tainted, "{usage:?} {write}");
+            let _ = l.refuse_host(&op_in(&s, &op), "test".into());
+            assert_eq!(l.tainted(0x2000, 0x2100).is_some(), tainted, "{usage:?} {write}");
+        }
+    }
+
     #[test]
     fn gpu_dependent_ops_are_refused_and_taint_their_readers() {
         let mut l = Lowering::new(LowerConfig::default());
