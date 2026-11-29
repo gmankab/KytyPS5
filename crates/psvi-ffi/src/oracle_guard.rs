@@ -42,6 +42,9 @@ pub struct OracleStats {
     pub deferred_equal: u64,
     /// Of those: every flattened-SRT word equal (heap slot words excluded), not only pointers.
     pub deferred_all_words_equal: u64,
+    /// Re-resolved stages: pointers / V# bases that differ from the reference's but are valid
+    /// GPU-built descriptors of this run (counted, not refused).
+    pub deferred_gpu_layout: u64,
     pub examples: Vec<String>,
 }
 
@@ -57,6 +60,8 @@ pub struct OracleGuard {
     /// Scan op index of the current segment -> oracle ordinal.
     seg: HashMap<u32, u64>,
     pub stats: OracleStats,
+    /// `PSVI_RENDER_ORACLE_GPU_LAYOUT` (default 1): see [`OracleGuard::check`].
+    gpu_layout_lenient: bool,
 }
 
 impl OracleGuard {
@@ -104,6 +109,7 @@ impl OracleGuard {
             snaps,
             seg: HashMap::new(),
             stats: OracleStats::default(),
+            gpu_layout_lenient: std::env::var("PSVI_RENDER_ORACLE_GPU_LAYOUT").as_deref() != Ok("0"),
         })
     }
 
@@ -188,7 +194,36 @@ impl OracleGuard {
                     .zip(&s.flat)
                     .enumerate()
                     .all(|(k, (a, b))| a == b || s.masked.contains(&k));
-            if let Some(k) = srt_pointer_mismatch(flat, &s.flat, &s.masked, mapped) {
+            // Re-resolved walks read descriptors the GPU built in this run: allocations of a
+            // GPU-side allocator (atomics) may land at other offsets than the reference's while
+            // the descriptors are equally valid. There a pointer that differs but is a mapped
+            // guest pointer on both sides, and a V# whose words other than the base are equal,
+            // are counted (gpu_layout) instead of refused. Garbage (unmapped / non-pointer words,
+            // other sizes or formats) is still refused.
+            let lenient = deferred && self.gpu_layout_lenient;
+            let srt_bad = if lenient {
+                let mut masked = s.masked.clone();
+                let mut k0 = None;
+                while let Some(k) = srt_pointer_mismatch(flat, &s.flat, &masked, mapped) {
+                    let both = |v: &[u32]| {
+                        match (v.get(k), v.get(k + 1)) {
+                            (Some(&l), Some(&h)) => psvi_backend::render::assist::guest_pointer(l, h).is_some_and(mapped),
+                            _ => false,
+                        }
+                    };
+                    if both(flat) && both(&s.flat) {
+                        self.stats.deferred_gpu_layout += 1;
+                        masked.extend([k, k + 1]);
+                        continue;
+                    }
+                    k0 = Some(k);
+                    break;
+                }
+                k0
+            } else {
+                srt_pointer_mismatch(flat, &s.flat, &s.masked, mapped)
+            };
+            if let Some(k) = srt_bad {
                 self.stats.refused_srt += 1;
                 why = Some(format!(
                     "oracle op {ord} slot {}: flat SRT pointer word {k} differs (ours {:x?}, reference {:x?})",
@@ -199,7 +234,27 @@ impl OracleGuard {
                 break;
             }
             let ours: Vec<[u32; 4]> = sb.buffers.get(&seg.buffers).iter().map(|b| b.vsharp).collect();
-            if let Some(k) = buffer_base_mismatch(&ours, &s.buffers) {
+            let buf_bad = if lenient {
+                ours.iter().zip(&s.buffers).position(|(a, b)| {
+                    let base_differs = psvi_backend::render::assist::vsharp_base(a)
+                        != psvi_backend::render::assist::vsharp_base(b);
+                    if !base_differs {
+                        return false;
+                    }
+                    // Word 3 (format / out-of-bounds bits) may differ too: the reference's own
+                    // walk read the block before its GPU wrote it (oracle op 1586 of gold-1b:
+                    // the capture's write-back holds PSVI's words, not the snapshot's).
+                    let same_shape = a[1] >> 16 == b[1] >> 16 && a[2] == b[2];
+                    if same_shape && mapped(psvi_backend::render::assist::vsharp_base(a)) {
+                        self.stats.deferred_gpu_layout += 1;
+                        return false;
+                    }
+                    true
+                })
+            } else {
+                buffer_base_mismatch(&ours, &s.buffers)
+            };
+            if let Some(k) = buf_bad {
                 self.stats.refused_buffer += 1;
                 why = Some(format!(
                     "oracle op {ord} slot {}: buffer {k} base differs (ours {:08x?}, reference {:08x?})",

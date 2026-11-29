@@ -53,6 +53,13 @@ impl TraceHost {
             .or(self.sources.last())
             .copied()
             .unwrap_or(0);
+        // PSVI_FFI_REPLAY_CAPTURE_LIMIT=<call> (diagnostics): never read the capture past this
+        // call (e.g. the first GPU write-back call of a frame: its records are GPU results, not
+        // CPU memory at release).
+        let src = match std::env::var("PSVI_FFI_REPLAY_CAPTURE_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(l) => src.min(l),
+            None => src,
+        };
         let ok = c.memory_at(src).read(addr, out).is_ok();
         if ok {
             self.capture_reads

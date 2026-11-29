@@ -705,6 +705,8 @@ pub struct LiveRender<'s> {
     capture_assist: Option<(psvi_capture::Capture, Vec<u32>)>,
     /// Ranges the capture assist supplied in this frame.
     assist_frame: Vec<(u64, u64)>,
+    /// With PSVI_RENDER_TRACE_ORD: rendered writes of the frame with (tag, oracle ordinal).
+    writer_log: Vec<(u64, u64, u64, Option<u64>)>,
     /// Guard refusals in the open unit: (descriptor guard, oracle guard) totals at its start.
     unit_guard_base: (u64, u64),
 }
@@ -995,6 +997,7 @@ impl<'s> LiveRender<'s> {
             },
             unit_guard_base: (0, 0),
             assist_frame: Vec::new(),
+            writer_log: Vec::new(),
         })
     }
 
@@ -1730,6 +1733,14 @@ impl<'s> LiveRender<'s> {
                 );
             }
         }
+        if rendered && std::env::var_os("PSVI_RENDER_TRACE_ORD").is_some() {
+            let mut r = Vec::new();
+            op_writes(seg, w, &mut r);
+            let ord = self.oracle.as_ref().and_then(|g| g.ordinal(op.id.op));
+            for (a, b) in r {
+                self.writer_log.push((a, b, self.tag, ord));
+            }
+        }
         if rendered {
             op_writes(seg, w, &mut self.rendered_writes);
             self.write_seq += 1;
@@ -2094,6 +2105,23 @@ impl<'s> LiveRender<'s> {
                 if !dep {
                     continue;
                 }
+                let tr = self.oracle.as_ref().and_then(|g| g.ordinal(*t)).filter(|o| {
+                    std::env::var("PSVI_RENDER_TRACE_ORD")
+                        .is_ok_and(|v| v.split(',').any(|x| x.trim().parse::<u64>().ok() == Some(*o)))
+                });
+                if let Some(o) = tr {
+                    eprintln!("[trace-ord {o}] batched into the deferral of scan op {s}: check {:?}", self.check_loads(l));
+                    for r in l {
+                        let ws: Vec<String> = self
+                            .writer_log
+                            .iter()
+                            .filter(|(a, b, _, _)| *a < r.address + r.bytes && r.address < *b)
+                            .map(|(a, b, tag, ord)| format!("tag {tag} oracle {ord:?} {a:#x}..{b:#x}"))
+                            .collect();
+                        eprintln!("[trace-ord {o}]   load {:#x}+{:#x} writers {ws:?}", r.address, r.bytes);
+                    }
+                    dump(rd, "batched, before", o, l);
+                }
                 if let Ok(p) = self.check_loads(l) {
                     pieces.extend(p);
                     ids.push(*t);
@@ -2295,6 +2323,7 @@ impl RenderSide for LiveRender<'_> {
                         self.unrendered.clear();
                         self.unrendered_all = false;
                         self.assist_frame.clear();
+                        self.writer_log.clear();
                         self.rendered_writes.clear();
                         self.rendered_seq.clear();
                         self.cp_frame.clear();
@@ -2634,7 +2663,7 @@ impl RenderSide for LiveRender<'_> {
             Some(o) => {
                 let g = &o.stats;
                 format!(
-                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{} (all words {})",
+                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{} (all words {}) gpu_layout={}",
                     g.matched,
                     g.unmatched,
                     g.stages_compared,
@@ -2645,7 +2674,8 @@ impl RenderSide for LiveRender<'_> {
                     g.callprog_module_differs,
                     g.deferred_equal,
                     g.deferred_compared,
-                    g.deferred_all_words_equal
+                    g.deferred_all_words_equal,
+                    g.deferred_gpu_layout
                 )
             }
             None => line,
