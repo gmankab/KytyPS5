@@ -41,7 +41,7 @@ pub mod synth;
 pub use check::{Checker, Violation};
 pub use model::PlanInput;
 pub use plan::Plan;
-pub use planner::{Config, HintPolicy, KnownOrdering, Planner, WildcardOrdering};
+pub use planner::{Config, Footprint, HintPolicy, KnownOrdering, Planner, WildcardOrdering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {

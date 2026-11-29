@@ -44,6 +44,7 @@ fn shader_stages(op: &OpKind, mask: u8) -> Option<u16> {
 /// The stage/access semantics of an access, or `None` when the access is malformed for its
 /// op (such ops go to the safe lane with `InvalidAccess`). This is the specification shared by
 /// planner, reference and checker.
+#[inline]
 pub fn access_sem(op: &OpKind, a: &Access) -> Option<Sem> {
     let (r, w) = (a.kind.reads(), a.kind.writes());
     let read_only = |stage: u16, acc: u16| {

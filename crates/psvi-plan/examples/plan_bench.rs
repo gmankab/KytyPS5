@@ -234,6 +234,115 @@ fn compare(name: &str, fi: usize, f: &PlanInput, r: &mut &[u8], enc: &[u8], plan
     }
 }
 
+/// `--buf-causes`: for every barrier command whose primary cause (first non-transition part,
+/// as `--explain` counts them) is a buffer RAW or WAW, the declared ranges of the access and of
+/// the latest earlier write overlapping the hazard range, and whether a title barrier packet
+/// lies between the two ops. Classes: same range, one inside the other, partial overlap;
+/// "unbounded" when either range is >= 256 MiB (descriptor without a real size).
+fn buf_causes(name: &str, fi: usize, f: &PlanInput, plan: &Plan, e: &psvi_plan::explain::Explain) {
+    use psvi_plan::explain::HazardKind;
+    use psvi_plan::model::{OpKind, Range, access_flags};
+    use std::collections::BTreeMap;
+    let mut first: BTreeMap<u32, psvi_plan::explain::BarrierPart> = BTreeMap::new();
+    for p in &e.parts {
+        if !p.full && !p.transition {
+            first.entry(p.node).or_insert(*p);
+        }
+    }
+    let mut classes: BTreeMap<String, u32> = BTreeMap::new();
+    let mut overlap_hist: BTreeMap<String, u32> = BTreeMap::new();
+    for (ni, n) in plan.nodes.iter().enumerate() {
+        if n.pre.is_empty() {
+            continue;
+        }
+        // Primary: the first non-transition part unless the node only has transitions.
+        let Some(p) = first.get(&(ni as u32)) else {
+            continue;
+        };
+        let h = p.hazard;
+        if h.image || !matches!(h.kind, HazardKind::Raw | HazardKind::Waw) {
+            continue;
+        }
+        let want_write = h.kind == HazardKind::Waw;
+        let ov = |a: &psvi_plan::model::Access| match a.range {
+            Range::Buffer { offset, len } => {
+                a.res == h.res
+                    && a.flags & access_flags::CPU_ONLY == 0
+                    && offset < h.hi
+                    && h.lo < offset.saturating_add(len)
+            }
+            _ => false,
+        };
+        let mut dst = None;
+        for o in n.ops_start..n.ops_end {
+            let op = &f.ops[o as usize];
+            if let Some(a) = f
+                .op_accesses(op)
+                .iter()
+                .find(|a| ov(a) && a.kind.writes() == want_write || (want_write && ov(a) && a.kind.writes()))
+            {
+                dst = Some((o, *a));
+                break;
+            }
+        }
+        let Some((dop, da)) = dst else {
+            *classes.entry("dst not found".into()).or_default() += 1;
+            continue;
+        };
+        let mut src = None;
+        let mut title = 0u32;
+        for o in (0..n.ops_start).rev() {
+            let op = &f.ops[o as usize];
+            if let OpKind::Sync(k) = op.kind
+                && k.is_title_barrier()
+            {
+                title += 1;
+            }
+            if let Some(a) = f.op_accesses(op).iter().find(|a| ov(a) && a.kind.writes()) {
+                src = Some((o, *a));
+                break;
+            }
+        }
+        let rng = |a: &psvi_plan::model::Access| match a.range {
+            Range::Buffer { offset, len } => (offset, offset.saturating_add(len)),
+            _ => (0, 0),
+        };
+        let (dl, dh) = rng(&da);
+        let kind = if want_write { "WAW" } else { "RAW" };
+        let Some((sop, sa)) = src else {
+            *classes.entry(format!("{kind} src in an earlier input")).or_default() += 1;
+            continue;
+        };
+        let (sl, sh) = rng(&sa);
+        let big = 1u64 << 28;
+        let cls = if dh - dl >= big || sh - sl >= big {
+            "unbounded (>= 256 MiB) range"
+        } else if (dl, dh) == (sl, sh) {
+            "same range"
+        } else if sl <= dl && dh <= sh {
+            "access inside the write"
+        } else if dl <= sl && sh <= dh {
+            "write inside the access"
+        } else {
+            "partial overlap"
+        };
+        let tb = if title > 0 { "title barrier between" } else { "NO title barrier between" };
+        *classes.entry(format!("{kind}: {cls}; {tb}")).or_default() += 1;
+        let olen = dh.min(sh) - dl.max(sl);
+        let frac = olen as f64 / (dh - dl).max(1) as f64;
+        let b = if frac >= 0.999 { "100%" } else if frac >= 0.5 { ">=50%" } else if frac >= 0.1 { "10-50%" } else { "<10%" };
+        *overlap_hist.entry(format!("{kind}: overlap {b} of the access")).or_default() += 1;
+        let _ = (dop, sop);
+    }
+    println!("{name} frame {fi}: buffer RAW/WAW barrier commands by range relation:");
+    for (k, v) in &classes {
+        println!("  {v:6}  {k}");
+    }
+    for (k, v) in &overlap_hist {
+        println!("  {v:6}  {k}");
+    }
+}
+
 thread_local! {
     static EQUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
@@ -358,6 +467,8 @@ fn main() {
             planner.set_explain(explain);
             let mut checker = Checker::with_known(WildcardOrdering::TitleSyncPoints, known);
             let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut tot = [0u32; 6];
+            let mut nviol = 0usize;
             for (fi, f) in frames.iter().enumerate() {
                 let t0 = Instant::now();
                 planner.plan(f, &mut plan).expect("plan");
@@ -367,6 +478,9 @@ fn main() {
                 if let Some(e) = planner.take_explain()
                     && f.ops.len() > 1000
                 {
+                    if a.iter().any(|x| x == "--buf-causes") {
+                        buf_causes(name, fi, f, &plan, &e);
+                    }
                     let fe = psvi_chainprobe::explain::classify(f, &plan, &e);
                     psvi_chainprobe::explain::print(fi as u32, &fe, 12);
                 }
@@ -383,12 +497,25 @@ fn main() {
                     let chk = if check {
                         match checker.check(f, &plan) {
                             Ok(_) => "SAFE".to_string(),
-                            Err(v) => format!("VIOLATIONS {} {:?}", v.len(), &v[..v.len().min(2)]),
+                            Err(v) => {
+                                nviol += v.len();
+                                format!("VIOLATIONS {} {:?}", v.len(), &v[..v.len().min(2)])
+                            }
                         }
                     } else {
                         "unchecked".into()
                     };
                     let s = &plan.stats;
+                    for (t, v) in tot.iter_mut().zip([
+                        s.passes,
+                        s.groups,
+                        s.barrier_cmds,
+                        s.image_barriers,
+                        s.full_barriers,
+                        s.batches,
+                    ]) {
+                        *t += v;
+                    }
                     if batch.is_none() || f.ops.len() > 1000 {
                         println!(
                             "{name} frame {fi}: {} ops ({} draws, {} dispatches): passes {} groups {} barrier cmds {} (global {}, image {}, full {}) batches {}; splits hazard {} change {} cut {} full {} [{chk}]",
@@ -423,6 +550,17 @@ fn main() {
                 }
             }
             if rep == 0 {
+                println!(
+                    "{name}: totals over {} inputs: passes {} groups {} barrier cmds {} image barriers {} full {} batches {}{}",
+                    frames.len(),
+                    tot[0],
+                    tot[1],
+                    tot[2],
+                    tot[3],
+                    tot[4],
+                    tot[5],
+                    if check { format!("; violations {nviol}") } else { String::new() }
+                );
                 println!("{name}: plan hash {h:016x}");
                 fnv(&mut total_hash, &h.to_le_bytes());
             }

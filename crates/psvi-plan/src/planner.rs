@@ -363,6 +363,24 @@ impl Wild {
     }
 }
 
+/// Sizes of a planner's carried state ([`Planner::footprint`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    /// Live resources and allocated resource entries (retired entries are reused).
+    pub resources: usize,
+    pub resource_slots: usize,
+    /// Length of the dense id table (ids below `DENSE_IDS`).
+    pub dense_ids: usize,
+    /// Live tracks (resource planes) and allocated track entries.
+    pub tracks: usize,
+    pub track_slots: usize,
+    /// Segments of the live tracks.
+    pub segments: usize,
+    /// Free segment chunks kept for reuse.
+    pub pooled_chunks: usize,
+    pub heap_dirty: usize,
+}
+
 /// The planner context. Keeps tracking state across `plan` calls (layouts carry over frames).
 pub struct Planner {
     cfg: Config,
@@ -555,6 +573,21 @@ impl Planner {
             .filter(|t| t.live)
             .map(|t| t.segs.len())
             .sum()
+    }
+
+    /// Sizes of the state carried across calls (diagnostics for long-lived planners).
+    pub fn footprint(&self) -> Footprint {
+        let live = self.tracks.iter().filter(|t| t.live);
+        Footprint {
+            resources: self.res.len() - self.free_res.len(),
+            resource_slots: self.res.len(),
+            dense_ids: self.res_dense.len(),
+            tracks: live.clone().count(),
+            track_slots: self.tracks.len(),
+            segments: live.map(|t| t.segs.len()).sum(),
+            pooled_chunks: self.seg_pool.len(),
+            heap_dirty: self.heap_dirty.len(),
+        }
     }
 
     /// Plan one input stream. `out` is cleared and reused (its capacity is kept).
@@ -1972,6 +2005,7 @@ impl Planner {
         let mut skip_buf = partial;
         let mut skip_img = partial;
         let mut att: [ResourceId; 18] = [NO_IDX; 18];
+        let mut natt = 0usize;
         let mut bw: [(ResourceId, u64, u64); 8] = [(0, 0, 0); 8];
         let mut nbw = 0usize;
         if partial {
@@ -2017,6 +2051,7 @@ impl Planner {
                                 n += 1;
                             }
                         }
+                        natt = n;
                     }
                     None => skip_img = false,
                 }
@@ -2088,7 +2123,7 @@ impl Planner {
                 Range::Image(r)
                     if skip_img
                         && !sem.write
-                        && !att.contains(&a.res)
+                        && !att[..natt].contains(&a.res)
                         && self.image_read_noop(a, &sem, &r, heap_op, cur) =>
                 {
                     self.subs_partial = true;
@@ -3328,22 +3363,6 @@ impl SegList {
             .take_while(move |s| s.lo < hi)
     }
 
-    /// Split the segment containing `x` (if `x` lies strictly inside it); the position of the
-    /// segment starting at `x` (or of the first one with `hi > x`).
-    fn split_at(&mut self, x: u64, pool: &mut Vec<Vec<Seg>>) -> Pos {
-        let (c, i) = self.seek(x);
-        let Some(seg) = self.view_mut().get_mut(c).and_then(|ch| ch.get_mut(i)) else {
-            return (c, i);
-        };
-        if seg.lo >= x {
-            return (c, i);
-        }
-        let mut s2 = *seg;
-        s2.lo = x;
-        seg.hi = x;
-        self.insert(c, i + 1, s2, pool)
-    }
-
     fn insert(&mut self, c: usize, i: usize, seg: Seg, pool: &mut Vec<Vec<Seg>>) -> Pos {
         if self.chunks.is_empty() {
             if self.small.len() < SEG_CHUNK {
@@ -3387,8 +3406,48 @@ impl SegList {
     /// Split segments so that `[lo, hi)` is covered exactly by whole segments; the position
     /// of the first of them.
     fn split_range(&mut self, lo: u64, hi: u64, pool: &mut Vec<Vec<Seg>>) -> Pos {
-        self.split_at(hi, pool);
-        self.split_at(lo, pool)
+        // One search: walk from the segment holding `lo` to the one holding `hi`.
+        let p = self.seek(lo);
+        let (mut c, mut i) = p;
+        {
+            let v = self.view();
+            while let Some(ch) = v.get(c) {
+                match ch.get(i) {
+                    None => {
+                        c += 1;
+                        i = 0;
+                    }
+                    Some(g) if g.hi < hi => i += 1,
+                    Some(_) => break,
+                }
+            }
+        }
+        let nchunks = self.chunks.len();
+        if let Some(seg) = self.view_mut().get_mut(c).and_then(|ch| ch.get_mut(i))
+            && seg.lo < hi
+            && hi < seg.hi
+        {
+            let mut s2 = *seg;
+            s2.lo = hi;
+            seg.hi = hi;
+            self.insert(c, i + 1, s2, pool);
+        }
+        // An insert after `p` leaves it valid unless chunks were created or split.
+        let (c, i) = if self.chunks.len() != nchunks {
+            self.seek(lo)
+        } else {
+            p
+        };
+        let Some(seg) = self.view_mut().get_mut(c).and_then(|ch| ch.get_mut(i)) else {
+            return (c, i);
+        };
+        if seg.lo >= lo {
+            return (c, i);
+        }
+        let mut s2 = *seg;
+        s2.lo = lo;
+        seg.hi = lo;
+        self.insert(c, i + 1, s2, pool)
     }
 
     /// Merge equal neighbours among the segments of `[lo, hi)` (whole segments starting at
