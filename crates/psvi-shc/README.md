@@ -1,39 +1,43 @@
 # `psvi-shc` — Pure-Rust Shader Compiler Pipeline for PSVI
 
-> **Status (2026-11-29): experimental, not usable for rendering, not used by any stage, off by default.**
+> **Status (2026-11-29, evening): experimental, not used by any stage. 462 compute modules are
+> READY (see below) and written as override files by `shc-override`; nothing else may replace a
+> stored module.**
 >
-> The meter is `shc-meter` (crate `psvi-shc-review`): for every stored reference module of the corpus it
-> compiles exactly the reference's recipe inputs and checks `spirv-val --target-env vulkan1.3` and
-> interface equality (descriptor set/binding/kind/array length, push-constant block, stage I/O) with the
-> stored module. Corpus: 10,781 stored modules of 3,209 programs (451 recipe module ids without a stored
-> module are skipped). Current table (see "Status log" below for history):
+> The meter is `shc-meter` (crate `psvi-shc-review`): for every stored reference module of the
+> corpus (10,785 stored modules of 3,211 programs in the measured snapshot) it compiles exactly the
+> reference's recipe inputs and checks `spirv-val --target-env vulkan1.3`, interface equality,
+> BINDABLE (`psvi_shc_review::bindable`: every descriptor we declare sits at a (set, binding) the
+> stored module declares, same type, array no longer, only the reference's aliases; a push block has
+> the reference's members; located stage I/O matches) and the resource lists. Since this round it
+> also checks what decides whether a module computes what the reference computes:
 >
-> Since 2026-11-29 the gate is BINDABLE, not equal (owner decision): every descriptor the module
-> declares sits at a (set, binding) the stored module declares, with the same descriptor type, an
-> array no longer than the reference's and only aliases the reference declares; a declared push
-> block has the reference's members at its offsets; located stage I/O matches; outputs the
-> reference writes are written (`psvi_shc_review::bindable`). Interface equality stays a column.
-> Corpus snapshot: 10,785 stored modules.
+> - **gaps**: places where the module knowingly does not compute what the reference does (image
+>   operations, device-address access through the page table, formats it does not convert,
+>   wave-level operations when the host subgroup size differs from the wave size, pixel input
+>   attributes, ...). The translator and emitter record them in `IrProgram::gaps` /
+>   `EmittedModule::gaps`; an IR op without a lowering is a compile error (never a silent 0).
+> - **layout**: the shader-data layout the backend fills for the stored module (push start, user-data
+>   and buffer-offset positions, dispatch-thread words, size) equals ours.
+> - **flattened SRT**: the stored plan is walked on the CPU on synthetic user data and memory (every
+>   dword a hash of its address, all loads served by the walker guard) and our slots, evaluated on
+>   the same inputs, must give the same words in the same order (up to eight seeds; a word the walker
+>   skips under a branch counts only once another seed verifies it).
+> - **READY** = compute, spirv-val clean, bindable, resource lists equal, no gaps, same layout, same
+>   flattened SRT. `shc-override` writes only READY modules (`--bindable-only` for the old gate).
 >
-> | stage | modules | compiled | spirv-val clean | interface equal | bindable | resource lists equal |
-> |---|---|---|---|---|---|---|
-> | compute | 5354 | 5352 | 5352 | 0 | 854 | 2337 (43.7%) |
-> | pixel | 3869 | 3869 | 3869 | 0 | 41 | 324 (8.4%) |
-> | vertex | 327 | 327 | 327 | 0 | 0 | 19 (5.8%) |
-> | mesh/primitive | 1235 | 0 | 0 | 0 | 0 | - |
+> | stage | modules | compiled | spirv-val clean | interface equal | bindable | resource lists equal | no gaps | READY |
+> |---|---|---|---|---|---|---|---|---|
+> | compute | 5354 | 5340 | 5340 | 0 | 846 | 2344 (43.9%) | 605 | 462 |
+> | pixel | 3869 | 3869 | 3869 | 1 | 66 | 324 (8.4%) | 11 | 0 |
+> | vertex | 327 | 327 | 327 | 0 | 0 | 19 (5.8%) | 201 | 0 |
+> | mesh/primitive | 1235 | 0 | 0 | 0 | 0 | - | - | 0 |
 >
-> "Resource lists equal": our buffers / images / samplers (count, order, sampled vs storage class,
-> dimension, read/written/atomic, depth compare), sampled pairs and the user-data registers read
-> as data, against the stored module's lists truncated to the reference's translated resources
-> (the specialization's appended indirect candidates removed). Before this round: 0.1% / 0.8% / 2.8%.
->
-> Proven: decoder instruction boundaries equal the reference decoder on every program (review);
-> every module that compiles passes `spirv-val` (structured control flow from a port of the reference's
-> goto-eliminating structurizer, plus a SPIR-V type-legalization pass).
-> Not proven / known wrong: semantics (validity is not correctness: see "Known semantic gaps") and
-> the interface. No module can replace a stored one yet.
-> No claims about speed are made. GPU execution tests are `#[ignore]`d (modules from this compiler
-> crashed the real driver during review); all verification is CPU-side.
+> Proven: decoder boundaries equal the reference decoder; every compiled module passes spirv-val;
+> the IR's instruction semantics pass the CPU suite `psvi-shc-sem` (1,404 of 1,412 cases, 8 cannot be
+> translated: v_frexp_*, v_perm_b32, v_mad_u64_u32); READY modules read the same flattened-SRT words
+> and shader data as the stored module. Not proven: whole-program results on a GPU (nothing here
+> runs on a GPU; READY is the strongest CPU-side statement) and instructions the suite does not cover.
 
 GPL-2.0-only, `#![forbid(unsafe_code)]`, MSRV 1.85.
 
@@ -72,7 +76,7 @@ cargo test -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc-p
 cargo run --release -p psvi-shc-review --bin shc-meter -- \
     --recipes "$PSVI_SHADER_STORE/<title>.recipes" --store "$PSVI_SHADER_STORE/<title>.shaders" --out <dir>/meter.tsv
 
-# 3. Per-module override files, gated by spirv-val and interface equality (writes nothing today)
+# 3. Per-module override files of READY modules (+ <id>.iface.txt sidecars, report.tsv, replaces.tsv)
 cargo run --release -p psvi-shc-review --bin shc-override -- --recipes R --store S --modules all --out D
 
 # 4. Lint and layer checks
@@ -93,6 +97,7 @@ cargo test -p psvi-xtask --test deps
 | A: EXEC-masked writes/stores, mask words + SGPR mask tags, wave-vote branches, loop-carried registers | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | R1: resource discovery after DCE, image identity, descriptor value equivalence, descriptor-table reads live (corpus 10,785) | 5352 / 5352 / 0 (bindable 854) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
+| SHC4: flattened SRT, buffer path, formats, compute inputs, semantic fixes 1-32 (READY 462 compute) | 5340 / 5340 / 0 (bindable 846) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
 length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
@@ -131,19 +136,15 @@ one texture merged), and descriptors by the structural equivalence of their dwor
 trivial Phis resolved (EquivalentValue, Program.cpp:97-136; was: the register's SRT origin, and
 descriptors built in SGPRs collapsed onto user data). Scalar loads into VCC/EXEC/M0 are written
 (were dropped). User-data registers read as data exclude registers used only as addresses of
-scalar (SRT) reads, through Phis (`shader_data_user_registers`; the emitter does NOT use it yet:
-it still places every live `GetUserData` in shader data, because SRT reads are not flattened-SRT
-reads yet). Descriptors read from a descriptor table by scalar buffer loads keep those loads live
+scalar (SRT) reads, through Phis (`shader_data_user_registers`, used by the emitter; planned scalar reads are flattened-SRT reads). Descriptors read from a descriptor table by scalar buffer loads keep those loads live
 (`IrOp::DescriptorUse`, emits nothing), so the table buffer is a resource as in the reference.
-Bindable is NOT a semantic check: a bindable module may still read SRT data through the page
-table instead of the flattened SRT, and image operations are still 2D/float only; no override
-files are produced from it yet. Remaining resource-list classes (shc-meter): compute buffer
+Bindable is NOT a semantic check; READY (above) is the gate for override files. Remaining resource-list classes (shc-meter): compute buffer
 count higher 2805; pixel image count higher 1699 (the reference merges images selected from a
 descriptor table into one indirect resource; we register one per load), buffer count higher
 1668; vertex user-data registers higher 178. Not-bindable: buffer/image arrays longer than the
 reference's (follows from the counts), images declared one variable each instead of per-kind
 arrays (array vs single descriptor), page-table binding where the reference has none. The
-specialization decoder exists (`psvi_shc_ir::spec`), not consumed yet.
+specialization (`psvi_shc_ir::spec`) is consumed for buffer strides, formats and swizzles.
 
 Level B (binding layout) status: started. Done: the shader-data placement rule (user-data registers the
 program reads + per-buffer offsets/sizes/strides; in the push block at `PushData::Window::StartFor` with the
@@ -155,6 +156,58 @@ u8/u16/u64 aliases, image kinds by numeric class/dimension (needs the specializa
 flattened-SRT binding and SRT reads at the reference's offsets, page table / fault buffer, LocalInvocationIndex.
 Also fixed: V_MAC_F32 / V_MAD_F32 / V_MADMK / V_MADAK round the product before the add (reference FPMad32,
 spirvEmitterAlu.cpp:207-220; was a fused FMA); FMA results carry NoContraction.
+
+## Memory path (this round; follows the reference emitter)
+
+- **Flattened SRT** (`psvi_shc_ir::srt`, ResourceTracking.cpp PlanScalarReads :1516-1698,
+  CollectScalarRead :1474-1514): after a dead-code elimination that keeps the descriptor dwords of
+  live resources, scalar reads are collected in the reference's order (per memory instruction in
+  block order: descriptor dwords, image then sampler, and a scalar read's address dwords, each
+  read after the reads it depends on; then every scalar read), walker-computable addresses
+  (user data, constants, earlier slots, integer ALU, invariant Phis) get slots, reads with the same
+  address, offset, component, GLC and soffset share one, and each planned read becomes
+  `IrOp::SrtRead { slot }`, a load from the flattened-SRT binding (kind 55, NonWritable/Restrict;
+  EmitReadConst spirvEmitterMemory.cpp:2190). `IrProgram::srt_slots` keeps each slot's address
+  (`SrtExpr`); scalar reads address 48-bit memory. s_load honours soffset and VCC/EXEC base pairs.
+- **Shader data** (`Bindings`, ShaderIR.h:672-700; spirvEmitterModule.cpp:279-296): the user-data
+  registers read as data, the dispatch-thread extent when used, per-buffer 8-bit binding offsets,
+  bound sizes in bytes and run-time strides; in the push window at `StartFor` or the shader-data
+  binding.
+- **Buffers** (spirvEmitterMemory.cpp:72-133, 314-342, 510-520, 2202-2237): MUBUF byte address
+  `index * stride + offset + soffset + imm` (stride: the specialization's static stride, or the
+  run-time one from shader data; swizzle/ADD_TID are gaps), plus the binding offset with a wrap
+  guard; every element is checked against the bound size (0 / no store / no atomic past it);
+  scalar buffer reads add the offset per dword. Formatted loads/stores (`BufferLoadFormat` /
+  `BufferStoreFormat`) decode the descriptor's (or TBUFFER's) format: uint/sint/unorm/snorm/
+  uscaled/sscaled, 32-bit float, packed bit-fields, dst_sel swizzle, whole-span bounds, raw dwords
+  for an invalid format (LoadFormattedPrepared :974-1033, BufferFormat.h); 16-bit/packed floats,
+  D16 and sub-dword formatted stores are gaps. Float and 64-bit buffer atomics are rejected.
+- **Compute inputs** (Translate.cpp:1146-1216): thread-id VGPRs, group-id SGPRs from the workgroup
+  register, the thread-group size word, the dispatch-thread extent (initial EXEC), from the recipe's
+  input info (`ComputeInputs`).
+- Not lowered (gaps): device addresses through the page table / fault buffer, images (kinds,
+  formats, arrays), BVH.
+
+## Mesh / primitive stage: plan (not started)
+
+What the reference does: the translator gives `ShaderType::Mesh` the NGG entry setup
+(Translate.cpp:1217-1300: draw parameters `MeshDrawParameter`, from a device-address block for
+indirect draws without a task shader; vertex/primitive counts per group from `mesh.primitives_per_group`
+/ `vertices_per_group` / `fast_launch`; vertex and instance ids in v5/v6, user SGPRs from s8);
+`s_sendmsg MSG_GS_ALLOC_REQ` becomes `MeshAllocate` (Control.cpp:197-204) whose counts the first
+invocation stores in workgroup memory (spirvEmitterMesh.cpp:132-150); exports go to per-lane private
+arrays (`DefineMeshOutputs` :45-110, `MeshOutputPointer` :112-130) and the generated entry point runs
+the guest function, a barrier, `SetMeshOutputsEXT` with the allocated counts, then copies the arrays to
+the mesh outputs and primitive indices (`EmitMeshEntryPoint` :152-254); the push block always exists
+for the mesh draw dwords (spirvEmitterModule.cpp:293, 657, 773; `PushData::MeshDrawDwordCount`).
+Work items: (1) stage plumbing (`Stage::Mesh`, execution model MeshEXT, output topology, local size
+from the mesh input info); (2) the entry setup above, with `ComputeInputs`-style decoding of
+`ShaderMeshInputInfo` (shader.h:85-); (3) `MeshAllocate` + export lowering to private arrays and the
+generated entry/copy function; (4) push block with the mesh dwords and the user-clip/object-id window;
+(5) meter columns for mesh outputs (interface: per-vertex/per-primitive built-ins, locations);
+(6) GPU rule: mesh modules hung the device once (2026-11-29): no mesh module may be written as an
+override before its interface and outputs equal the reference's.
+
 
 ## Known semantic gaps (open)
 
