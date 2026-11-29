@@ -444,6 +444,23 @@ pub fn to_rgba8(format: ash::vk::Format, w: u32, h: u32, bytes: &[u8]) -> Option
     }
 }
 
+/// Colour formats that make a viewable picture (RGB(A), not two-channel or single-channel
+/// targets such as motion vectors).
+fn display_like(f: ash::vk::Format) -> bool {
+    use ash::vk::Format as F;
+    matches!(
+        f,
+        F::R8G8B8A8_UNORM
+            | F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_UNORM
+            | F::B8G8R8A8_SRGB
+            | F::A2B10G10R10_UNORM_PACK32
+            | F::A2R10G10B10_UNORM_PACK32
+            | F::R16G16B16A16_SFLOAT
+            | F::B10G11R11_UFLOAT_PACK32
+    )
+}
+
 /// Writes an RGBA8 PNG.
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -1217,8 +1234,10 @@ impl<'s> LiveRender<'s> {
         }
         // PSVI_RENDER_FLIP_FALLBACK=1 (diagnostics): the flipped buffer was not rendered; the
         // largest defined colour target PSVI rendered in this frame is read back instead.
-        let fallback = (found.is_none()
-            && std::env::var("PSVI_RENDER_FLIP_FALLBACK").as_deref() == Ok("1"))
+        // Also when no complete frame was shown for a while (overdue): the owner sees the
+        // newest large target PSVI did render (PNG and counters marked "not-flipped").
+        let env_fallback = std::env::var("PSVI_RENDER_FLIP_FALLBACK").as_deref() == Ok("1");
+        let fallback = (found.is_none() && (env_fallback || overdue))
         .then(|| {
             let fr = self.frame.unwrap_or(0);
             self.renderer
@@ -1227,15 +1246,26 @@ impl<'s> LiveRender<'s> {
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| {
-                    t.alive && t.defined && t.aspects == psvi_record::aspect::COLOR && t.last_frame == fr
+                    t.alive
+                        && t.defined
+                        && t.aspects == psvi_record::aspect::COLOR
+                        && t.last_frame == fr
+                        && display_like(t.format)
                 })
                 .max_by_key(|(_, t)| u64::from(t.width) * u64::from(t.height))
                 .map(|(i, t)| (i as u32, t.format, t.width, t.height, t.address))
         })
         .flatten();
+        let mut partial = partial;
         let (ti, format, width, height, fb_addr) = match (found, fallback) {
             (Some((ti, format, _)), _) => (ti, format, fb.width, fb.height, None),
-            (None, Some((ti, f, w, h, a))) => (ti, f, w, h, Some(a)),
+            (None, Some((ti, f, w, h, a))) => {
+                if !env_fallback {
+                    partial = Some("not-flipped");
+                    self.stats.flips_incomplete_shown += 1;
+                }
+                (ti, f, w, h, Some(a))
+            }
             (None, None) => return false,
         };
         let shot = self.cfg.shot_seconds() > 0.0 && Instant::now() >= self.next_shot;
@@ -1307,7 +1337,12 @@ impl<'s> LiveRender<'s> {
                 r.err().map_or(String::new(), |e| format!(" FAILED: {e}"))
             ));
         }
-        if let Some(w) = self.host.window.get().filter(|_| pf.fallback.is_none()) {
+        if let Some(w) = self
+            .host
+            .window
+            .get()
+            .filter(|_| pf.fallback.is_none() || pf.partial.is_some())
+        {
             w.image(psvi_window::ImageFrame {
                 width: pf.width,
                 height: pf.height,
