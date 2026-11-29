@@ -2838,6 +2838,19 @@ impl Translator<'_> {
             }
 
             // Vector ALU (move, integer, float, conversions, compares)
+            // V_CVT_PK_U16_U32: D = sat_u16(S0) | sat_u16(S1) << 16 (unsigned saturation)
+            Opcode::VCvtPkU16U32 => {
+                let a = self.read_u32(&inst.src0);
+                let b = self.read_u32(&inst.src1);
+                let max16 = self.const_u32(0xffff);
+                let c16 = self.const_u32(16);
+                let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::UMin(a, max16));
+                let hs = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::UMin(b, max16));
+                let hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Shl(hs, c16));
+                let r = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitOr(lo, hi));
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
             Opcode::VMovB32 => {
                 let v = self.read_u32(&inst.src0);
                 self.write_operand(&inst.dst, v);
@@ -4105,6 +4118,10 @@ impl Translator<'_> {
             | Opcode::DsMinRtnU32
             | Opcode::DsMaxU32
             | Opcode::DsMaxRtnU32
+            | Opcode::DsMinI32
+            | Opcode::DsMinRtnI32
+            | Opcode::DsMaxI32
+            | Opcode::DsMaxRtnI32
             | Opcode::DsAndB32
             | Opcode::DsAndRtnB32
             | Opcode::DsOrB32
@@ -4123,6 +4140,8 @@ impl Translator<'_> {
                     Opcode::DsSubU32 | Opcode::DsSubRtnU32 => AtomicOp::Sub,
                     Opcode::DsMinU32 | Opcode::DsMinRtnU32 => AtomicOp::UMin,
                     Opcode::DsMaxU32 | Opcode::DsMaxRtnU32 => AtomicOp::UMax,
+                    Opcode::DsMinI32 | Opcode::DsMinRtnI32 => AtomicOp::SMin,
+                    Opcode::DsMaxI32 | Opcode::DsMaxRtnI32 => AtomicOp::SMax,
                     Opcode::DsAndB32 | Opcode::DsAndRtnB32 => AtomicOp::And,
                     Opcode::DsOrB32 | Opcode::DsOrRtnB32 => AtomicOp::Or,
                     _ => AtomicOp::Xor,
@@ -4144,6 +4163,8 @@ impl Translator<'_> {
                         | Opcode::DsSubRtnU32
                         | Opcode::DsMinRtnU32
                         | Opcode::DsMaxRtnU32
+                        | Opcode::DsMinRtnI32
+                        | Opcode::DsMaxRtnI32
                         | Opcode::DsAndRtnB32
                         | Opcode::DsOrRtnB32
                         | Opcode::DsXorRtnB32
