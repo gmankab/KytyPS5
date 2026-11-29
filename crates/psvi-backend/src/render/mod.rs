@@ -215,11 +215,37 @@ impl<'c> Renderer<'c> {
         let pieces = self.lower.arena.locate(address, bytes)?;
         let frame = u64::from(self.frame);
         let mut acc = self.device.as_mut()?.arena_access(frame)?;
-        let mut out = Vec::with_capacity(bytes as usize);
-        for (o, n) in pieces {
-            out.extend(lower::ArenaAccess::read(&mut acc, o, n)?);
+        let parts = lower::ArenaAccess::read_many(&mut acc, &pieces)?;
+        Some(vec![parts.concat()])
+    }
+
+    /// [`Self::read_back_guest`] for many guest ranges in one GPU copy and one wait (the
+    /// deferred resolve's batch). `None` for a range some byte of which is in no extent.
+    pub fn read_back_guest_many(&mut self, ranges: &[(u64, u64)]) -> Vec<Option<Vec<u8>>> {
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(ranges.len());
+        for &(a, n) in ranges {
+            match self.lower.arena.locate(a, n) {
+                Some(p) => {
+                    spans.push(Some((pieces.len(), p.len())));
+                    pieces.extend(p);
+                }
+                None => spans.push(None),
+            }
         }
-        Some(vec![out])
+        let frame = u64::from(self.frame);
+        let parts = self
+            .device
+            .as_mut()
+            .and_then(|d| d.arena_access(frame))
+            .and_then(|mut acc| lower::ArenaAccess::read_many(&mut acc, &pieces));
+        spans
+            .into_iter()
+            .map(|s| {
+                let (i, k) = s?;
+                parts.as_ref().map(|p| p[i..i + k].concat())
+            })
+            .collect()
     }
 
     /// Ops waiting in the open unit.

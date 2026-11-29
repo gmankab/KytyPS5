@@ -533,6 +533,8 @@ pub struct LiveStats {
     pub alias_maps: u64,
     /// Units submitted early because a segment's ranges merged or grew an arena extent.
     pub arena_merge_flushes: u64,
+    /// Ops refused for a module the store lacks: what they were.
+    pub no_module_examples: Vec<String>,
     /// Time waiting for each unit (PSVI_RENDER_SUBMIT_WAIT=1).
     pub submit_wait_ns: u64,
     /// CPU writes applied (arena refresh, cached textures, resolve's GPU-written set, heap
@@ -656,6 +658,8 @@ pub struct LiveRender<'s> {
     submit_wait: bool,
     /// CPU writes are applied up to this intake event.
     writes_seq: u64,
+    /// PSVI_RENDER_CPU_WRITES=0: the memory's CPU-write source is ignored (diagnostics).
+    cpu_writes_off: bool,
     rendered_writes: Vec<(u64, u64)>,
     /// Stream position (write sequence number) of each `rendered_writes` entry.
     rendered_seq: Vec<u64>,
@@ -788,7 +792,17 @@ impl<'s> LiveRender<'s> {
         calls: crate::callprog::CallPrograms,
         heap_cap: u32,
     ) -> Result<Self, String> {
-        let mut resolve = ResolveStage::new(programs, psvi_resolve::derive::HostConfig::default())
+        // Indirect thread-dimension dispatches as the reference renders them (its command
+        // processor reads the arguments and dispatches directly; only that direct variant
+        // exists in the store): resolve reads the arguments (GPU-written ones make the walk
+        // GPU-dependent: deferred), the renderer dispatches directly.
+        // PSVI_RENDER_THREAD_DIMS=gpu keeps them indirect (their variant needs a live translation).
+        let dims_cpu = std::env::var("PSVI_RENDER_THREAD_DIMS").as_deref() != Ok("gpu");
+        let host_cfg = psvi_resolve::derive::HostConfig {
+            cpu_reads_thread_dimension_args: dims_cpu,
+            ..Default::default()
+        };
+        let mut resolve = ResolveStage::new(programs, host_cfg)
             .map_err(|e| format!("resolve stage: {e}"))?;
         resolve.threads = cfg.resolve_threads.max(1);
         resolve.direct_reads = false;
@@ -831,6 +845,7 @@ impl<'s> LiveRender<'s> {
             },
             Some(device),
         );
+        renderer.lower.thread_dims_from_memory = dims_cpu;
         // Guest memory on the GPU at one place, kept across frames (GPU-written bytes stay;
         // CPU writes arrive through memory_changed).
         if cfg.arena_persist_mib > 0 {
@@ -872,6 +887,7 @@ impl<'s> LiveRender<'s> {
             from_gpu: false,
             submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() == Ok("1"),
             writes_seq: 0,
+            cpu_writes_off: std::env::var("PSVI_RENDER_CPU_WRITES").as_deref() == Ok("0"),
             rendered_writes: Vec::new(),
             rendered_seq: Vec::new(),
             write_seq: 0,
@@ -1201,7 +1217,7 @@ impl<'s> LiveRender<'s> {
     /// (GPU write-backs of a replay) under them are dropped, and resolve no longer treats them
     /// as GPU-written (heap tables over them are re-read).
     fn apply_cpu_writes(&mut self, seq: u64) {
-        if seq <= self.writes_seq {
+        if seq <= self.writes_seq || self.cpu_writes_off {
             return;
         }
         let mut w = Vec::new();
@@ -1284,6 +1300,41 @@ impl<'s> LiveRender<'s> {
         }
         self.pipes.begin_op();
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
+        if let Err(psvi_backend::render::Refusal::NoModule(slot)) = &pushed
+            && self.stats.no_module_examples.len() < 16
+        {
+            let st: Vec<String> = w
+                .stages
+                .get(&seg.stages)
+                .iter()
+                .map(|sb| {
+                    format!(
+                        "slot {} module {:?} key {:016x} call_link {}",
+                        sb.slot, sb.module.module_id, sb.module.program_key_hash, sb.call_link
+                    )
+                })
+                .collect();
+            let kind = match sop {
+                Op::Dispatch(d) => format!("dispatch initiator {:#x} {:?}", d.initiator, d.kind),
+                Op::Draw(d) => format!("draw {:?}", d.kind),
+                _ => "other".into(),
+            };
+            self.stats.no_module_examples.push(format!(
+                "op {} (segment {} op {}) slot {slot}: {kind}; safe {:?}; gpu_dependent {}; {}",
+                self.tag,
+                scan.segment.seq,
+                op.id.op,
+                op.safe,
+                w.gpu_dependent,
+                st.join("; ")
+            ));
+        }
+        if pushed.is_ok() && self.renderer.pending() >= self.cfg.unit_ops.max(1) {
+            // Units stay at most PSVI_RENDER_UNIT_OPS ops inside a segment too (the drive loop
+            // splits only between segments): with PSVI_RENDER_SUBMIT_WAIT a hang names its
+            // small op range in the pre-submit log.
+            self.submit("unit size");
+        }
         if pushed.is_ok() {
             self.stats.ops_lowered += 1;
             if self.pipes.op_unready() {

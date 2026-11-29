@@ -18,7 +18,7 @@ path = "src/bin/psvi-ffi-replay.rs"
 # Live rendering (PSVI_RENDER=1 in drive mode): resolve, the shared renderer, the compile service
 # and the translator library (a PIC bundle through KYTY_SHADER_LIB_DIR, else the stub: rendering
 # then refuses to start).
-default = ["render"]
+default = ["render", "call-link-emit"]
 render = [
     "psvi-backend/render",
     "dep:psvi-resolve",

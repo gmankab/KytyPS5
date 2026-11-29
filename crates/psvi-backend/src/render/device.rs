@@ -1083,4 +1083,64 @@ impl super::lower::ArenaAccess for DeviceArena<'_, '_> {
     fn fill(&mut self, offset: u64, bytes: u64, value: u8) {
         let _ = self.buf.write(offset, &vec![value; bytes as usize]);
     }
+
+    /// One queue-ordered copy of every range into a host-cached readback buffer (after all
+    /// submitted work), one wait, then CPU reads from system memory (reads from mapped VRAM run
+    /// at ~0.04 GB/s on this machine).
+    fn read_many(&mut self, ranges: &[(u64, u64)]) -> Option<Vec<Vec<u8>>> {
+        let total: u64 = ranges.iter().map(|r| r.1.next_multiple_of(16)).sum();
+        if total == 0 {
+            return Some(ranges.iter().map(|_| Vec::new()).collect());
+        }
+        let rb = Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name: "arena-readback",
+                size: total,
+                usage: vk::BufferUsageFlags::TRANSFER_DST,
+                class: MemoryClass::Readback,
+            },
+        )
+        .ok()?;
+        let mut regions = Vec::with_capacity(ranges.len());
+        let mut at = 0u64;
+        for &(o, n) in ranges {
+            if n > 0 {
+                regions.push(vk::BufferCopy {
+                    src_offset: o,
+                    dst_offset: at,
+                    size: n,
+                });
+            }
+            at += n.next_multiple_of(16);
+        }
+        let mut pool = psvi_vk::CommandPool::new(self.ctx, "arena-readback").ok()?;
+        let mut r = pool.begin_primary().ok()?;
+        let all = psvi_vk::MemoryDependency {
+            src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+            src_access: vk::AccessFlags2::MEMORY_WRITE,
+            dst_stage: vk::PipelineStageFlags2::COPY,
+            dst_access: vk::AccessFlags2::TRANSFER_READ,
+        };
+        r.barrier(&[all], &[], &[]).ok()?;
+        r.copy_buffer_regions(self.buf, &rb, &regions).ok()?;
+        let host = psvi_vk::MemoryDependency {
+            src_stage: vk::PipelineStageFlags2::COPY,
+            src_access: vk::AccessFlags2::TRANSFER_WRITE,
+            dst_stage: vk::PipelineStageFlags2::HOST,
+            dst_access: vk::AccessFlags2::HOST_READ,
+        };
+        r.barrier(&[host], &[], &[]).ok()?;
+        let list = r.finish().ok()?;
+        let v = self.ctx.queue().submit(psvi_vk::Batch::new().with(list)).ok()?;
+        self.ctx.queue().wait(v, Some(Duration::from_secs(20))).ok()?;
+        let bytes = rb.read(0, total).ok()?;
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut at = 0usize;
+        for &(_, n) in ranges {
+            out.push(bytes.get(at..at + n as usize)?.to_vec());
+            at += n.next_multiple_of(16) as usize;
+        }
+        Some(out)
+    }
 }

@@ -113,6 +113,11 @@ impl RegFacts {
 /// (DCC metadata keys): reads wait until the GPU completed everything submitted.
 pub trait ArenaAccess {
     fn read(&mut self, offset: u64, bytes: u64) -> Option<Vec<u8>>;
+    /// Several ranges at once (a device copies them into host-cached memory in one submit:
+    /// CPU reads from mapped VRAM are slow).
+    fn read_many(&mut self, ranges: &[(u64, u64)]) -> Option<Vec<Vec<u8>>> {
+        ranges.iter().map(|&(o, n)| self.read(o, n)).collect()
+    }
     fn fill(&mut self, offset: u64, bytes: u64, value: u8);
 }
 
@@ -501,6 +506,19 @@ pub struct Lowering {
     pub precise_arena_reads: bool,
     /// Caller tags of the ops rendered in the open frame (built units), in order.
     pub rendered_tags: Vec<u64>,
+    /// Indirect thread-dimension dispatches are dispatched directly with their arguments read
+    /// from guest memory (the reference's command processor; resolve configured with
+    /// `cpu_reads_thread_dimension_args`).
+    pub thread_dims_from_memory: bool,
+}
+
+/// Three dispatch argument dwords at `a` (guest memory).
+fn read_dims(mem: &dyn GuestRead, a: u64) -> Result<[u32; 3], Refusal> {
+    let mut b = [0u8; 12];
+    if a % 4 != 0 || !mem.read(a, &mut b) {
+        return Err(Refusal::Lower(format!("thread-dimension arguments at {a:#x} unreadable")));
+    }
+    Ok([0, 1, 2].map(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])))
 }
 
 /// Texture-cache counters.
@@ -567,6 +585,7 @@ impl Lowering {
             heap_wildcard: false,
             precise_arena_reads: false,
             rendered_tags: Vec::new(),
+            thread_dims_from_memory: false,
         }
     }
 
@@ -1065,9 +1084,20 @@ impl Lowering {
         let mut uses_heap = false;
         // DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS (bit 5) of a direct dispatch: the packet's
         // sizes are thread counts (the shader data carries them).
+        // With `thread_dims_from_memory` an INDIRECT dispatch with bit 5 is what the reference's
+        // command processor makes of it: the arguments read from guest memory (resolve read them
+        // too: its walk selected the direct variant from them; GPU-written arguments make the
+        // walk GPU-dependent, so the host brought the GPU's bytes back first) and dispatched
+        // directly.
         let thread_dims = match op.scan {
             Op::Dispatch(d) if d.initiator & (1 << 5) != 0 => match d.kind {
                 DispatchKind::Direct { x, y, z } => Some([x, y, z]),
+                DispatchKind::Indirect { base, offset } if self.thread_dims_from_memory => {
+                    Some(read_dims(mem, base.wrapping_add(u64::from(offset)))?)
+                }
+                DispatchKind::IndirectAddress { address } if self.thread_dims_from_memory => {
+                    Some(read_dims(mem, address)?)
+                }
                 _ => None,
             },
             _ => None,
@@ -1332,6 +1362,11 @@ impl Lowering {
             }
             Op::Dispatch(d) => {
                 p.dispatch = Some(match d.kind {
+                    _ if thread_dims.is_some() && d.initiator & (1 << 5) != 0 => {
+                        let dims = thread_dims.unwrap_or([0; 3]);
+                        rl::check_dispatch(&dims)?;
+                        dims
+                    }
                     DispatchKind::Direct { x, y, z } => {
                         rl::check_dispatch(&[x, y, z])?;
                         [x, y, z]
