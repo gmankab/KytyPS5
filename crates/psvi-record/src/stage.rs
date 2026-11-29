@@ -186,6 +186,7 @@ pub struct RecordStage<'c> {
     caps: LayoutCaps,
     storage_align: u64,
     draw_indirect_count: bool,
+    no_attachment_extent: ash::vk::Extent2D,
 }
 
 impl<'c> RecordStage<'c> {
@@ -216,6 +217,10 @@ impl<'c> RecordStage<'c> {
             },
             storage_align: caps.limits.min_storage_buffer_offset_alignment.max(1),
             draw_indirect_count: caps.enabled.draw_indirect_count,
+            no_attachment_extent: ash::vk::Extent2D {
+                width: caps.limits.max_framebuffer_width,
+                height: caps.limits.max_framebuffer_height,
+            },
         })
     }
 
@@ -262,6 +267,7 @@ impl<'c> RecordStage<'c> {
             caps: self.caps,
             storage_align: self.storage_align,
             draw_indirect_count: self.draw_indirect_count,
+            no_attachment_extent: self.no_attachment_extent,
             timer: if self.config.timing { timer } else { None },
             breadcrumbs: self.breadcrumbs.as_ref(),
             device: self.ctx.raw_device(),

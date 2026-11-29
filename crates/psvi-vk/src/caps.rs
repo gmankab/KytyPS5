@@ -426,6 +426,9 @@ pub struct Limits {
     pub max_image_array_layers: u32,
     pub max_color_attachments: u32,
     pub max_viewports: u32,
+    /// Render area bound of a render pass without attachments.
+    pub max_framebuffer_width: u32,
+    pub max_framebuffer_height: u32,
     pub framebuffer_color_sample_counts: u32,
     pub framebuffer_depth_sample_counts: u32,
     pub sampled_image_color_sample_counts: u32,
@@ -812,6 +815,8 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
                 max_image_array_layers: lim.max_image_array_layers,
                 max_color_attachments: lim.max_color_attachments,
                 max_viewports: lim.max_viewports,
+                max_framebuffer_width: lim.max_framebuffer_width,
+                max_framebuffer_height: lim.max_framebuffer_height,
                 framebuffer_color_sample_counts: lim.framebuffer_color_sample_counts.as_raw(),
                 framebuffer_depth_sample_counts: lim.framebuffer_depth_sample_counts.as_raw(),
                 sampled_image_color_sample_counts: lim.sampled_image_color_sample_counts.as_raw(),

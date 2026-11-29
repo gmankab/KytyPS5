@@ -107,6 +107,10 @@ pub struct FrameRefs<'a> {
     pub caps: LayoutCaps,
     pub storage_align: u64,
     pub draw_indirect_count: bool,
+    /// Render area of a pass without attachments (draws that only write storage images or
+    /// buffers): the device's `maxFramebufferWidth/Height`; each draw's viewports and scissors
+    /// bound what it rasterises.
+    pub no_attachment_extent: vk::Extent2D,
     /// Per-node GPU timestamps: slots `2n` and `2n + 1` of this pool.
     pub timer: Option<&'a TimestampPool>,
     pub breadcrumbs: Option<&'a Breadcrumbs>,
@@ -1454,7 +1458,13 @@ fn attachments(f: &FrameRefs<'_>, pass: &PassInfo) -> Option<Attachments> {
         depth = Some((info, asp & aspect::DEPTH != 0, asp & aspect::STENCIL != 0));
     }
     if extent.width == u32::MAX {
-        return None;
+        // No attachments: legal dynamic rendering (CB_TARGET_MASK 0, no depth; the draws
+        // write storage images or buffers). Without a device bound the pass is not recorded.
+        let e = f.no_attachment_extent;
+        if e.width == 0 || e.height == 0 {
+            return None;
+        }
+        return Some((colors, 0, None, e, 1));
     }
     Some((colors, n, depth, extent, layers.max(1)))
 }
