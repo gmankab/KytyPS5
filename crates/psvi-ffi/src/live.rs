@@ -630,6 +630,8 @@ struct PendingFlip {
     height: u32,
     flip_no: u64,
     shot: bool,
+    /// Not the flipped buffer: `PSVI_RENDER_FLIP_FALLBACK=1` read back another target.
+    fallback: Option<u64>,
 }
 
 /// The live renderer (one per drive-mode run, on the scan thread).
@@ -1102,14 +1104,33 @@ impl<'s> LiveRender<'s> {
             self.stats.flips_unknown_buffer += 1;
             return false;
         };
-        let Some((ti, format, defined)) = flip_target(&self.renderer, &fb) else {
+        let found = flip_target(&self.renderer, &fb).filter(|t| t.2);
+        if found.is_none() {
             self.stats.flips_not_rendered += 1;
-            return false;
-        };
-        if !defined {
-            self.stats.flips_not_rendered += 1;
-            return false;
         }
+        // PSVI_RENDER_FLIP_FALLBACK=1 (diagnostics): the flipped buffer was not rendered; the
+        // largest defined colour target PSVI rendered in this frame is read back instead.
+        let fallback = (found.is_none()
+            && std::env::var("PSVI_RENDER_FLIP_FALLBACK").as_deref() == Ok("1"))
+        .then(|| {
+            let fr = self.frame.unwrap_or(0);
+            self.renderer
+                .lower
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.alive && t.defined && t.aspects == psvi_record::aspect::COLOR && t.last_frame == fr
+                })
+                .max_by_key(|(_, t)| u64::from(t.width) * u64::from(t.height))
+                .map(|(i, t)| (i as u32, t.format, t.width, t.height, t.address))
+        })
+        .flatten();
+        let (ti, format, width, height, fb_addr) = match (found, fallback) {
+            (Some((ti, format, _)), _) => (ti, format, fb.width, fb.height, None),
+            (None, Some((ti, f, w, h, a))) => (ti, f, w, h, Some(a)),
+            (None, None) => return false,
+        };
         let shot = self.cfg.shot_seconds() > 0.0 && Instant::now() >= self.next_shot;
         if self.host.window.get().is_none() && !shot {
             return false;
@@ -1120,10 +1141,11 @@ impl<'s> LiveRender<'s> {
         self.pending_flip = Some(PendingFlip {
             target: ti,
             format,
-            width: fb.width,
-            height: fb.height,
+            width,
+            height,
             flip_no: self.stats.flips,
             shot,
+            fallback: fb_addr,
         });
         true
     }
@@ -1140,13 +1162,20 @@ impl<'s> LiveRender<'s> {
             self.next_shot = Instant::now() + Duration::from_secs_f64(self.cfg.shot_seconds());
             self.stats.screenshots += 1;
             let t = self.intake_seconds();
-            let stem = format!("psvi-own-output-flip{:06}-t{:05.1}", pf.flip_no, t);
+            let stem = match pf.fallback {
+                None => format!("psvi-own-output-flip{:06}-t{:05.1}", pf.flip_no, t),
+                Some(a) => format!(
+                    "psvi-own-output-flip{:06}-t{:05.1}-NOT-FLIPPED-largest-target-{a:x}",
+                    pf.flip_no, t
+                ),
+            };
             let png_path = self.cfg.out.join(format!("{stem}.png"));
             let json_path = self.cfg.out.join(format!("{stem}.counters.json"));
             let r = write_png(&png_path, pf.width, pf.height, &rgba);
             let counters = serde_json::json!({
                 "what": "PSVI's own rendered output: the display buffer the title flipped, read back from PSVI's rendering device (not a desktop screenshot)",
                 "flip": pf.flip_no,
+                "fallback_target_address": pf.fallback.map(|a| format!("{a:#x}")),
                 "format": format!("{:?}", pf.format),
                 "extent": [pf.width, pf.height],
                 "t_s": t,
@@ -1165,7 +1194,7 @@ impl<'s> LiveRender<'s> {
                 r.err().map_or(String::new(), |e| format!(" FAILED: {e}"))
             ));
         }
-        if let Some(w) = self.host.window.get() {
+        if let Some(w) = self.host.window.get().filter(|_| pf.fallback.is_none()) {
             w.image(psvi_window::ImageFrame {
                 width: pf.width,
                 height: pf.height,
