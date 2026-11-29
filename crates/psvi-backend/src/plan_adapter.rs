@@ -61,6 +61,9 @@ pub struct AdapterStats {
     pub defines: u64,
     pub retires: u64,
     pub target_sets: u64,
+    /// Guest-memory reads marked host-only by [`PlanAdapter::mark_host_only`] / left tracked.
+    pub host_only_reads: u64,
+    pub tracked_reads: u64,
 }
 
 /// The adapter (keep one per stream: it carries image identities across frames).
@@ -71,6 +74,8 @@ pub struct PlanAdapter {
     next: ResourceId,
     acc: Vec<Access>,
     pending: Vec<(OpKind, OpId)>,
+    /// Guest-memory ranges any GPU op has written (disjoint, merged; lo -> hi).
+    gpu_written: std::collections::BTreeMap<u64, u64>,
     pub stats: AdapterStats,
 }
 
@@ -127,6 +132,39 @@ impl PlanAdapter {
         Self {
             next: GUEST_MEMORY + 1,
             ..Default::default()
+        }
+    }
+
+    /// Marks guest-memory reads of `input` that no GPU op can have written as host-only
+    /// (`access_flags::CPU_ONLY`): the planner then does not track them, so per-frame constants,
+    /// chunk-pool data and other CPU-written data do not take part in planning. Call once per
+    /// planned input, before planning it. The decision is the plan side's (REVIEW-1 S12): a
+    /// range is GPU-written when any GPU write access of this input (look-ahead over the whole
+    /// input, so a later write in the same input keeps an earlier read tracked) or of any
+    /// earlier input overlaps it. The checker still tracks host-only reads and reports a GPU
+    /// write to one.
+    pub fn mark_host_only(&mut self, input: &mut PlanInput) {
+        for a in &input.accesses {
+            if a.res == GUEST_MEMORY
+                && a.kind.writes()
+                && let Range::Buffer { offset, len } = a.range
+            {
+                interval_insert(&mut self.gpu_written, offset, offset.saturating_add(len));
+            }
+        }
+        for a in &mut input.accesses {
+            if a.res != GUEST_MEMORY || a.kind.writes() {
+                continue;
+            }
+            let Range::Buffer { offset, len } = a.range else {
+                continue;
+            };
+            if interval_overlaps(&self.gpu_written, offset, offset.saturating_add(len)) {
+                self.stats.tracked_reads += 1;
+            } else {
+                a.flags |= pi::access_flags::CPU_ONLY;
+                self.stats.host_only_reads += 1;
+            }
         }
     }
 
@@ -422,6 +460,42 @@ impl PlanAdapter {
     }
 }
 
+/// Inserts `[lo, hi)` into a set of disjoint intervals, merging neighbours.
+fn interval_insert(set: &mut std::collections::BTreeMap<u64, u64>, mut lo: u64, mut hi: u64) {
+    if lo >= hi {
+        return;
+    }
+    // An interval starting at or before `lo` that reaches it.
+    if let Some((&l, &h)) = set.range(..=lo).next_back()
+        && h >= lo
+    {
+        if h >= hi {
+            return;
+        }
+        lo = l;
+        set.remove(&l);
+    }
+    // Intervals starting inside `[lo, hi]`.
+    while let Some((&l, &h)) = set.range(lo..=hi).next() {
+        hi = hi.max(h);
+        set.remove(&l);
+    }
+    set.insert(lo, hi);
+}
+
+/// Whether `[lo, hi)` overlaps the set.
+fn interval_overlaps(set: &std::collections::BTreeMap<u64, u64>, lo: u64, hi: u64) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    if let Some((_, &h)) = set.range(..=lo).next_back()
+        && h > lo
+    {
+        return true;
+    }
+    set.range(lo..hi).next().is_some()
+}
+
 fn kind_is_shader(k: &OpKind) -> bool {
     matches!(k, OpKind::Draw { .. } | OpKind::Dispatch { .. })
 }
@@ -435,6 +509,22 @@ fn single_mip(w: &ImageWindow, default_aspects: u8) -> ImageRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intervals_merge_and_overlap() {
+        let mut s = std::collections::BTreeMap::new();
+        interval_insert(&mut s, 10, 20);
+        interval_insert(&mut s, 30, 40);
+        assert!(interval_overlaps(&s, 15, 16));
+        assert!(!interval_overlaps(&s, 20, 30));
+        assert!(interval_overlaps(&s, 0, 11));
+        interval_insert(&mut s, 18, 32);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.get(&10), Some(&40));
+        interval_insert(&mut s, 40, 50);
+        assert_eq!(s.get(&10), Some(&50));
+        assert!(!interval_overlaps(&s, 50, 60));
+    }
     use psvi_ir::resolved::*;
     use psvi_ir::{SnapshotId, Span32};
 

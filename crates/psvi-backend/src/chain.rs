@@ -17,12 +17,12 @@
 //! not wait a frame for the next frame to start. [`Chain::finish`] plans what is left.
 
 use crate::Error;
+use crate::complete::{CompleteHost, CompleteStage};
 use crate::labels::{self, BatchActions};
 use crate::lane::{LaneOp, SafeLane, safe_lane};
 use crate::plan_adapter::{AdapterStats, PlanAdapter};
 use crate::stage::{Stage, StageCx};
 use crate::stages::{IntakeStage, ScanStage, ScanStageConfig};
-use crate::complete::{CompleteHost, CompleteStage};
 use psvi_host::IntakeEvent;
 use psvi_ir::plan::input::{HostAction, PlanInput};
 use psvi_ir::plan::output::{Plan, PlanStats};
@@ -87,12 +87,7 @@ impl ResolveSlot for NonDrawResolve {
             } else {
                 ResolvedKind::Dispatch(w)
             };
-            out.push_op(
-                id,
-                op.packet(),
-                kind,
-                &[SafeReason::UnknownAccess],
-            );
+            out.push_op(id, op.packet(), kind, &[SafeReason::UnknownAccess]);
         }
         Ok(())
     }
@@ -233,9 +228,12 @@ impl<'h> Chain<'h> {
             adapter: PlanAdapter::new(),
             planner: psvi_plan::Planner::new(psvi_plan::Config {
                 wildcard,
+                known: psvi_plan::KnownOrdering::TitleSyncPoints,
                 ..Default::default()
             }),
-            checker: cfg.check.then(|| psvi_plan::Checker::new(wildcard)),
+            checker: cfg.check.then(|| {
+                psvi_plan::Checker::with_known(wildcard, psvi_plan::KnownOrdering::TitleSyncPoints)
+            }),
             record: None,
             submit: None,
             retire: Vec::new(),
@@ -350,6 +348,7 @@ impl<'h> Chain<'h> {
             return Ok(());
         };
         let stage_err = |stage: &'static str, msg: String| Error::Stage { stage, msg };
+        self.adapter.mark_host_only(&mut self.input);
         self.planner
             .plan(&self.input, &mut self.plan)
             .map_err(|e| stage_err("plan", e.to_string()))?;
@@ -391,7 +390,12 @@ impl<'h> Chain<'h> {
             };
             last_value = last_value.max(v);
             let s0 = b.labels_start as usize;
-            for &op in self.plan.labels.get(s0..s0 + b.labels_len as usize).unwrap_or(&[]) {
+            for &op in self
+                .plan
+                .labels
+                .get(s0..s0 + b.labels_len as usize)
+                .unwrap_or(&[])
+            {
                 label_values.push((op, last_value));
             }
             let actions: BatchActions = labels::batch_actions(&self.input, &self.plan, b);
@@ -449,12 +453,19 @@ impl<'h> Chain<'h> {
     pub fn complete(&mut self, reached: u64, host: &dyn CompleteHost) -> usize {
         let mut n = 0;
         while self.due.front().is_some_and(|(v, _)| *v <= reached) {
-            let Some((_, h)) = self.due.pop_front() else { break };
-            if matches!(h.kind, ResolvedKind::Wait(_) | ResolvedKind::WaitFlipDone { .. }) {
+            let Some((_, h)) = self.due.pop_front() else {
+                break;
+            };
+            if matches!(
+                h.kind,
+                ResolvedKind::Wait(_) | ResolvedKind::WaitFlipDone { .. }
+            ) {
                 // GPU-side in a planned batch (the plan orders them); nothing to do here.
                 continue;
             }
-            let _ = self.complete.execute(host, h.queue, &h.words, h.packet, h.kind, h.op.as_ref());
+            let _ = self
+                .complete
+                .execute(host, h.queue, &h.words, h.packet, h.kind, h.op.as_ref());
             n += 1;
         }
         for h in &self.retire {
@@ -578,7 +589,11 @@ mod tests {
         c.complete(u64::MAX >> 1, &g);
         let mut b = [0u8; 8];
         crate::complete::CompleteHost::read(&g, 0xE000, &mut b).unwrap();
-        assert_eq!(u64::from_le_bytes(b), 2, "labels in op order, the newest last");
+        assert_eq!(
+            u64::from_le_bytes(b),
+            2,
+            "labels in op order, the newest last"
+        );
         assert_eq!(c.complete_stats().labels64, 2);
         assert_eq!(c.complete_stats().flips, 2);
         assert_eq!(hook.1.load(Ordering::Relaxed), u64::MAX >> 1);

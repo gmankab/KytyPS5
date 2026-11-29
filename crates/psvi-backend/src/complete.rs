@@ -192,7 +192,17 @@ impl CompleteStage {
         let queue = res.queue;
         for (i, op) in res.ops.iter().enumerate().skip(from) {
             let sop = scan.ops.get(op.id.op as usize);
-            if let Some(step) = self.exec(host, queue, res.segment, &res.words, i, from, op.packet, op.kind, sop) {
+            if let Some(step) = self.exec(
+                host,
+                queue,
+                res.segment,
+                &res.words,
+                i,
+                from,
+                op.packet,
+                op.kind,
+                sop,
+            ) {
                 return step;
             }
         }
@@ -201,7 +211,13 @@ impl CompleteStage {
 
     /// Performs one memory write of a completed batch (the chain's complete slot): `words` is
     /// the payload of a `Data` source (its span is ignored). No scan op: interrupt selector 0.
-    pub fn mem_write_now(&mut self, host: &dyn CompleteHost, queue: u32, m: MemWrite, words: &[u32]) {
+    pub fn mem_write_now(
+        &mut self,
+        host: &dyn CompleteHost,
+        queue: u32,
+        m: MemWrite,
+        words: &[u32],
+    ) {
         let mut m = m;
         if let MemWriteSource::Data(_) = m.source {
             m.source = MemWriteSource::Data(psvi_ir::Span32::new(0, words.len() as u32));
@@ -215,7 +231,8 @@ impl CompleteStage {
     pub fn run_scan(&mut self, host: &dyn CompleteHost, scan: &SegmentOutput, from: usize) -> Step {
         // One conversion per segment (resumes after a block reuse it); draws and dispatches
         // become empty work so resolved index == scan index.
-        if self.converted_seq != Some(scan.segment.seq) || self.converted.ops.len() != scan.ops.len()
+        if self.converted_seq != Some(scan.segment.seq)
+            || self.converted.ops.len() != scan.ops.len()
         {
             let mut c = std::mem::take(&mut self.converted);
             c.begin(scan);
@@ -585,7 +602,15 @@ impl CompleteStage {
 
     /// DMA_DATA (`graphicsRun.cpp:580-603` selector checks, `NullDmaData` 471-498): dst 2 =
     /// nowhere (needs src 3); 0/3 memory, 1 GDS (byte offsets); src 2 = immediate dword fill.
-    fn dma(&mut self, host: &dyn CompleteHost, dst_sel: u8, dst: u64, src_sel: u8, src: u64, n: u32) {
+    fn dma(
+        &mut self,
+        host: &dyn CompleteHost,
+        dst_sel: u8,
+        dst: u64,
+        src_sel: u8,
+        src: u64,
+        n: u32,
+    ) {
         if n == 0 {
             return;
         }
@@ -1091,7 +1116,10 @@ mod tests {
         assert!(matches!(wait, Blocker::Memory { value: 0, .. }));
         assert_eq!(h.u64_at(0x2000), 1, "nothing after the wait ran");
         // Still not satisfied.
-        assert!(matches!(st.run(&h, &s, &r, op), Step::Blocked { op: 1, .. }));
+        assert!(matches!(
+            st.run(&h, &s, &r, op),
+            Step::Blocked { op: 1, .. }
+        ));
         // The CPU writes the word; the retry passes and the rest runs.
         h.put(0x2100, &4u32.to_le_bytes());
         assert_eq!(st.run(&h, &s, &r, op), Step::Done);
@@ -1145,7 +1173,8 @@ mod tests {
             vec![],
         );
         let r = resolve(&s);
-        h.flip_busy.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.flip_busy
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(
             st.run(&h, &s, &r, 0),
             Step::Blocked {
@@ -1153,7 +1182,8 @@ mod tests {
                 wait: Blocker::Flip { buffer_index: 1 }
             }
         ));
-        h.flip_busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        h.flip_busy
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(st.run(&h, &s, &r, 0), Step::Done);
         let l = h.log();
         assert_eq!(l.last().unwrap(), "flip 1 77");
@@ -1227,7 +1257,10 @@ mod tests {
         assert!(label_reached(h.u64_at(0x2000), seen[0]));
         assert_eq!(st.stats.label_regressions, 0);
         // A real regression is counted.
-        let s = seg(vec![label(0x9900, 0x2000, DataSource::Imm64(seen[0]), 0)], vec![]);
+        let s = seg(
+            vec![label(0x9900, 0x2000, DataSource::Imm64(seen[0]), 0)],
+            vec![],
+        );
         run_all(&mut st, &h, &s);
         assert_eq!(st.stats.label_regressions, 1);
         let _ = Width::U64;
