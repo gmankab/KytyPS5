@@ -117,6 +117,40 @@ pub struct ImageFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// The caller's id for the image (the live renderer: its flip number); only traced.
+    pub tag: u64,
+}
+
+/// A log sink for the per-present trace ([`WindowPresenter::set_trace`]).
+pub type TraceSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What the last present attempt did (for the trace).
+#[derive(Clone, Copy, Debug, Default)]
+struct PresentNote {
+    /// Swapchain image index acquired, whether acquire said suboptimal.
+    image: Option<u32>,
+    suboptimal: bool,
+    acquire: &'static str,
+    present: &'static str,
+}
+
+fn presented_name(p: &Presented) -> &'static str {
+    match p {
+        Presented::Ok => "ok",
+        Presented::Suboptimal => "suboptimal",
+        Presented::OutOfDate => "out-of-date",
+        Presented::SurfaceLost => "surface-lost",
+    }
+}
+
+fn acquired_name(a: &Acquired) -> &'static str {
+    match a {
+        Acquired::Image(_) => "image",
+        Acquired::OutOfDate => "out-of-date",
+        Acquired::SurfaceLost => "surface-lost",
+        Acquired::Timeout => "timeout",
+        Acquired::Unknown(_) => "unknown",
+    }
 }
 
 /// What waits in the presenter's slot.
@@ -134,6 +168,8 @@ pub struct WindowPresenter {
     thread: Mutex<Option<JoinHandle<()>>>,
     pub stats: Arc<PresenterStats>,
     pub info: StartInfo,
+    /// Per-present trace sink (none: no trace).
+    trace: Arc<Mutex<Option<TraceSink>>>,
 }
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(2));
@@ -200,6 +236,8 @@ struct Gpu {
     frame_fresh: bool,
     frame_staging: Vec<(Buffer, u64)>,
     frame_slot: usize,
+    /// The last `present_image` attempt (trace).
+    note: PresentNote,
 }
 
 fn choose_desc(surface: &Surface, low_latency: bool, old: Option<&SwapchainDesc>) -> Result<SwapchainDesc, Error> {
@@ -311,6 +349,7 @@ impl Gpu {
             frame_fresh: true,
             frame_staging: Vec::new(),
             frame_slot: 0,
+            note: PresentNote::default(),
         })
     }
 
@@ -367,14 +406,23 @@ impl Gpu {
             buf.mapped_mut(0, bytes)?.copy_from_slice(&f.rgba);
             buf.flush_range(0, bytes)?;
         }
+        self.note = PresentNote {
+            acquire: "no-swapchain",
+            present: "-",
+            ..PresentNote::default()
+        };
         let Some(sc) = self.swapchain.as_mut() else {
             return Ok(false);
         };
-        let frame = match sc.acquire(WAIT)? {
+        let acquired = sc.acquire(WAIT)?;
+        self.note.acquire = acquired_name(&acquired);
+        let frame = match acquired {
             Acquired::Image(fr) => fr,
             Acquired::Timeout => return Ok(true),
             Acquired::OutOfDate | Acquired::SurfaceLost | Acquired::Unknown(_) => return Ok(false),
         };
+        self.note.image = Some(frame.index);
+        self.note.suboptimal = frame.suboptimal;
         let img = Arc::clone(&sc.images()[frame.index as usize]);
         let Some((fimg, _, _)) = self.frame_img.as_ref() else {
             return Ok(false);
@@ -471,6 +519,7 @@ impl Gpu {
         self.frame_fresh = false;
         self.frame_slot = (self.frame_slot + 1) % self.frame_staging.len();
         let p = self.ctx.queue().present(sc, frame)?;
+        self.note.present = presented_name(&p);
         Ok(matches!(p, Presented::Ok))
     }
 
@@ -620,9 +669,11 @@ impl WindowPresenter {
         let st = stats.clone();
         let pending: Arc<Mutex<Option<Pending>>> = Arc::default();
         let pend = pending.clone();
+        let trace: Arc<Mutex<Option<TraceSink>>> = Arc::default();
+        let tr = trace.clone();
         let thread = std::thread::Builder::new()
             .name("psvi-present".into())
-            .spawn(move || run(w, cfg, ctx, rx, itx, st, pend))
+            .spawn(move || run(w, cfg, ctx, rx, itx, st, pend, tr))
             .map_err(|e| Error::Setup(e.to_string()))?;
         match irx.recv() {
             Ok(Ok(info)) => Ok(Self {
@@ -631,6 +682,7 @@ impl WindowPresenter {
                 thread: Mutex::new(Some(thread)),
                 stats,
                 info,
+                trace,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -640,6 +692,15 @@ impl WindowPresenter {
                 let _ = thread.join();
                 Err(Error::Setup("presenter thread ended during setup".into()))
             }
+        }
+    }
+
+    /// Logs one line per rendered-image present attempt through `sink` (`None`: off): the
+    /// image's tag, the swapchain image index, acquire and present results, the window extent
+    /// and the drop / recreate counters.
+    pub fn set_trace(&self, sink: Option<TraceSink>) {
+        if let Ok(mut t) = self.trace.lock() {
+            *t = sink;
         }
     }
 
@@ -690,6 +751,7 @@ impl Drop for WindowPresenter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     w: NativeWindow,
     cfg: PresenterConfig,
@@ -698,6 +760,7 @@ fn run(
     info: std::sync::mpsc::Sender<Result<StartInfo, String>>,
     st: Arc<PresenterStats>,
     pending: Arc<Mutex<Option<Pending>>>,
+    trace: Arc<Mutex<Option<TraceSink>>>,
 ) {
     let made = match ctx {
         Some(c) => Gpu::on(c, w, &cfg),
@@ -724,11 +787,19 @@ fn run(
         st.width.store(u64::from(gpu.desc.extent.0), Relaxed);
         st.height.store(u64::from(gpu.desc.extent.1), Relaxed);
         let mut tries = 0;
+        let sink = match &f {
+            Pending::Image(_) => trace.lock().ok().and_then(|t| t.clone()),
+            Pending::Diag(_) => None,
+        };
         loop {
+            let t0 = std::time::Instant::now();
             let r = match &f {
                 Pending::Diag(d) => gpu.present(d),
                 Pending::Image(i) => gpu.present_image(i),
             };
+            if let (Some(s), Pending::Image(i)) = (&sink, &f) {
+                s(&trace_line(i, tries, &gpu.note, &r, gpu.desc.extent, &st, t0.elapsed()));
+            }
             match r {
                 Ok(true) => {
                     st.presented.fetch_add(1, Relaxed);
@@ -763,9 +834,66 @@ fn run(
     st.running.store(false, Relaxed);
 }
 
+/// One trace line for a rendered-image present attempt.
+fn trace_line(
+    i: &ImageFrame,
+    attempt: u32,
+    n: &PresentNote,
+    r: &Result<bool, Error>,
+    extent: (u32, u32),
+    st: &PresenterStats,
+    took: Duration,
+) -> String {
+    format!(
+        "PSVI-PRESENT-WIN: tag={} attempt={} result={} acquire={} sc_image={} suboptimal={} present={} src={}x{} window={}x{} us={} dropped={} recreated={} errors={}",
+        i.tag,
+        attempt,
+        match r {
+            Ok(true) => "presented".to_string(),
+            Ok(false) => "recreate".to_string(),
+            Err(e) => format!("error({e})"),
+        },
+        n.acquire,
+        n.image.map_or("-".to_string(), |x| x.to_string()),
+        n.suboptimal,
+        n.present,
+        i.width,
+        i.height,
+        extent.0,
+        extent.1,
+        took.as_micros(),
+        st.frames_dropped.load(Relaxed),
+        st.recreated.load(Relaxed),
+        st.errors.load(Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_line_names_the_outcome() {
+        let st = PresenterStats::default();
+        st.frames_dropped.store(3, Relaxed);
+        let f = ImageFrame {
+            width: 4,
+            height: 2,
+            rgba: vec![0; 32],
+            tag: 77,
+        };
+        let n = PresentNote {
+            image: Some(2),
+            suboptimal: false,
+            acquire: acquired_name(&Acquired::Timeout),
+            present: presented_name(&Presented::Suboptimal),
+        };
+        let s = trace_line(&f, 1, &n, &Ok(false), (1920, 1080), &st, Duration::from_micros(5));
+        assert!(s.starts_with("PSVI-PRESENT-WIN: tag=77 attempt=1 result=recreate acquire=timeout sc_image=2"), "{s}");
+        assert!(s.contains("present=suboptimal src=4x2 window=1920x1080 us=5 dropped=3"), "{s}");
+        let s = trace_line(&f, 0, &PresentNote::default(), &Ok(true), (1, 1), &st, Duration::ZERO);
+        assert!(s.contains("result=presented") && s.contains("sc_image=-"), "{s}");
+    }
 
     /// Headless end to end on lavapipe with validation: start, 30 frames, a resize-free
     /// recreate path, stop; no validation errors.

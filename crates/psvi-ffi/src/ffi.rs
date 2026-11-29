@@ -426,6 +426,12 @@ pub unsafe extern "C" fn psvi_ffi_attach_window(ctx: *const PsviFfi, w: *const P
         match started {
             Ok(p) => {
                 c.rt.log(&format!("PSVI: window attached: {:?}", p.info));
+                if crate::present_trace::enabled() {
+                    // PSVI_PRESENT_TRACE=1: one line per rendered-image present attempt.
+                    let log = c.rt.log;
+                    p.set_trace(Some(std::sync::Arc::new(move |s: &str| log.line(s))));
+                    c.rt.log("PSVI: PSVI_PRESENT_TRACE=1: per-flip present trace on (PSVI-PRESENT / PSVI-PRESENT-WIN lines)");
+                }
                 let _ = d.window.set(p);
                 status::OK
             }

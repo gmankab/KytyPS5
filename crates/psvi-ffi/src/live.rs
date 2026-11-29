@@ -402,6 +402,23 @@ pub fn to_rgba8(format: ash::vk::Format, w: u32, h: u32, bytes: &[u8]) -> Option
     let n = w as usize * h as usize;
     let unorm8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     match format {
+        // 8-bit unorm (the display buffers seen so far): bytes as stored, alpha opaque; the
+        // same result as the generic decode below without its f32 round trip.
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB => {
+            let mut out = bytes.get(..n * 4)?.to_vec();
+            for p in out.chunks_exact_mut(4) {
+                p[3] = 255;
+            }
+            Some(out)
+        }
+        F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => {
+            let mut out = bytes.get(..n * 4)?.to_vec();
+            for p in out.chunks_exact_mut(4) {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            Some(out)
+        }
         F::B10G11R11_UFLOAT_PACK32 => {
             let px = bytes.get(..n * 4)?;
             let f11 = |v: u32, mbits: u32| -> f32 {
@@ -629,6 +646,9 @@ struct PendingFlip {
     fallback: Option<u64>,
     /// Shown although not complete ("stale" / "incomplete"): no complete frame for a while.
     partial: Option<&'static str>,
+    /// The flipped display buffer: index and guest address (PSVI_PRESENT_TRACE).
+    buffer_index: i32,
+    buffer_address: u64,
 }
 
 /// The live renderer (one per drive-mode run, on the scan thread).
@@ -709,6 +729,8 @@ pub struct LiveRender<'s> {
     dcc_facts: bool,
     /// When the last complete display buffer was queued for presentation.
     last_complete: Instant,
+    /// PSVI_PRESENT_TRACE=1: one line per title flip (presented or not).
+    present_trace: Option<crate::present_trace::PresentTrace>,
     /// Resolve's command-processor overlay (PSVI_RESOLVE_CP_OVERLAY=1): (unit value, last
     /// segment seq of the unit) of flushed units; the segment seen complete at the previous
     /// segment call (retired one call later: the drive loop has applied its host writes by then).
@@ -1108,6 +1130,7 @@ impl<'s> LiveRender<'s> {
             unit_guard_base: (0, 0),
             dcc_facts: std::env::var("PSVI_RENDER_DCC_FACTS").as_deref() != Ok("0"),
             last_complete: Instant::now(),
+            present_trace: crate::present_trace::PresentTrace::from_env(),
             cp_retire: std::collections::VecDeque::new(),
             cp_retire_next: None,
             last_seg: 0,
@@ -1341,6 +1364,7 @@ impl<'s> LiveRender<'s> {
         self.stats.flips += 1;
         let Some(fb) = self.host.flip_buffer(f.handle, f.buffer_index) else {
             self.stats.flips_unknown_buffer += 1;
+            self.trace_skip(f.buffer_index, 0, "unknown-buffer");
             return false;
         };
         let found = flip_target(&self.renderer, &fb).filter(|t| t.2);
@@ -1380,6 +1404,7 @@ impl<'s> LiveRender<'s> {
             }
             f => f,
         };
+        let skip_why = partial;
         let partial = if found.is_some() { partial } else { None };
         if partial.is_some() {
             self.stats.flips_incomplete_shown += 1;
@@ -1420,7 +1445,12 @@ impl<'s> LiveRender<'s> {
                 }
                 (ti, f, w, h, Some(a))
             }
-            (None, None) => return false,
+            (None, None) => {
+                // The window keeps showing the previous image.
+                let why = skip_why.unwrap_or("not-rendered");
+                self.trace_skip(f.buffer_index, fb.address, why);
+                return false;
+            }
         };
         let shot = self.cfg.shot_seconds() > 0.0 && Instant::now() >= self.next_shot;
         if self.host.window.get().is_none() && !shot {
@@ -1438,8 +1468,58 @@ impl<'s> LiveRender<'s> {
             shot,
             fallback: fb_addr,
             partial,
+            buffer_index: f.buffer_index,
+            buffer_address: fb.address,
         });
         true
+    }
+
+    /// PSVI_PRESENT_TRACE: a title flip that hands nothing to the window.
+    fn trace_skip(&self, buffer_index: i32, address: u64, why: &str) {
+        if self.present_trace.is_some() {
+            self.log.line(&format!(
+                "PSVI-PRESENT: flip={} frame={} buf={buffer_index} addr={address:#x} SKIPPED={why} (window keeps the previous image)",
+                self.stats.flips,
+                self.frame.unwrap_or(0)
+            ));
+        }
+    }
+
+    /// PSVI_PRESENT_TRACE: the line of a flip handed to the window.
+    fn trace_present(&mut self, pf: &PendingFlip, rgba: &[u8], to_window: bool) {
+        let Some(mut tr) = self.present_trace.take() else {
+            return;
+        };
+        let t0 = Instant::now();
+        let hash = crate::present_trace::pixels_hash(rgba);
+        let luma = crate::present_trace::luma(rgba, pf.width, pf.height);
+        let (dt, period) = tr.note(hash);
+        let rd = LiveRead {
+            mem: &self.mem,
+            seq: self.seq(),
+        };
+        let probe = tr
+            .probe
+            .check(self.renderer.lower.arena.guest_copies(), |a, out| rd.bytes(a, out));
+        let arena = &self.renderer.lower.arena;
+        self.log.line(&format!(
+            "PSVI-PRESENT: flip={} frame={} buf={} addr={:#x} target={} fmt={:?} {}x{} hash={hash:016x} luma={luma:.2} period={} dt_ms={dt:.1} to_window={to_window}{}{} persist={} cpu_writes={} | {probe} | trace_us={}",
+            pf.flip_no,
+            self.frame.unwrap_or(0),
+            pf.buffer_index,
+            pf.buffer_address,
+            pf.target,
+            pf.format,
+            pf.width,
+            pf.height,
+            period.map_or("-".to_string(), |p| p.to_string()),
+            pf.partial.map_or(String::new(), |p| format!(" partial={p}")),
+            pf.fallback.map_or(String::new(), |a| format!(" fallback_target={a:#x}")),
+            arena.persistent(),
+            self.mem.has_write_source() && !self.cpu_writes_off,
+            t0.elapsed().as_micros()
+        ));
+        self.present_trace = Some(tr);
     }
 
     fn present(&mut self, pf: &PendingFlip, bytes: &[u8]) {
@@ -1491,16 +1571,14 @@ impl<'s> LiveRender<'s> {
                 r.err().map_or(String::new(), |e| format!(" FAILED: {e}"))
             ));
         }
-        if let Some(w) = self
-            .host
-            .window
-            .get()
-            .filter(|_| pf.fallback.is_none() || pf.partial.is_some())
-        {
+        let to_window = self.host.window.get().is_some() && (pf.fallback.is_none() || pf.partial.is_some());
+        self.trace_present(pf, &rgba, to_window);
+        if let Some(w) = self.host.window.get().filter(|_| to_window) {
             w.image(psvi_window::ImageFrame {
                 width: pf.width,
                 height: pf.height,
                 rgba,
+                tag: pf.flip_no,
             });
             self.stats.images_presented += 1;
         }
@@ -3425,6 +3503,59 @@ mod tests {
         let one = (15u32 << 6) | ((15u32 << 6) << 11) | ((15u32 << 5) << 22);
         let v = to_rgba8(F::B10G11R11_UFLOAT_PACK32, 1, 1, &one.to_le_bytes()).unwrap();
         assert_eq!(v, vec![255, 255, 255, 255]);
+    }
+
+    /// The 8-bit fast paths give exactly what the generic decode gives, for every byte value.
+    #[test]
+    fn rgba8_fast_path_matches_generic_decode() {
+        use ash::vk::Format as F;
+        let px: Vec<u8> = (0..256u32 * 4).map(|i| ((i * 7 + i / 4) & 0xff) as u8).collect();
+        let (w, h) = (256u32, 1u32);
+        let unorm8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        for f in [F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB] {
+            let img = psvi_present::oracle::CpuImage::new(f, w, h, px.clone()).unwrap();
+            let generic: Vec<u8> = img
+                .decode()
+                .iter()
+                .flat_map(|p| [unorm8(p[0]), unorm8(p[1]), unorm8(p[2]), 255])
+                .collect();
+            assert_eq!(to_rgba8(f, w, h, &px).unwrap(), generic, "{f:?}");
+        }
+        // Every value reaches every channel position.
+        let all: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, v]).collect();
+        let img = psvi_present::oracle::CpuImage::new(F::R8G8B8A8_UNORM, 256, 1, all.clone()).unwrap();
+        let generic: Vec<u8> = img
+            .decode()
+            .iter()
+            .flat_map(|p| [unorm8(p[0]), unorm8(p[1]), unorm8(p[2]), 255])
+            .collect();
+        assert_eq!(to_rgba8(F::R8G8B8A8_UNORM, 256, 1, &all).unwrap(), generic);
+    }
+
+    /// CPU cost of the display conversion at 3840x2160 (`--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn rgba8_conversion_timing_4k() {
+        use ash::vk::Format as F;
+        let (w, h) = (3840u32, 2160u32);
+        let px: Vec<u8> = (0..w as usize * h as usize * 4).map(|i| (i * 31) as u8).collect();
+        let unorm8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let t = Instant::now();
+        let img = psvi_present::oracle::CpuImage::new(F::R8G8B8A8_UNORM, w, h, px.clone()).unwrap();
+        let generic: Vec<u8> = img
+            .decode()
+            .iter()
+            .flat_map(|p| [unorm8(p[0]), unorm8(p[1]), unorm8(p[2]), 255])
+            .collect();
+        let tg = t.elapsed();
+        let t = Instant::now();
+        let fast = to_rgba8(F::R8G8B8A8_UNORM, w, h, &px).unwrap();
+        let tf = t.elapsed();
+        let t = Instant::now();
+        let hsh = crate::present_trace::pixels_hash(&fast);
+        let th = t.elapsed();
+        assert_eq!(fast, generic);
+        eprintln!("4k RGBA8: generic decode {tg:?}, fast path {tf:?}, trace hash {th:?} ({hsh:x})");
     }
 
     /// Guard (b), deferred resolve: a re-resolve happens only when every GPU-written range the

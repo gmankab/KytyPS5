@@ -56,6 +56,7 @@ pub mod host;
 pub mod intake;
 pub mod memory;
 pub mod perf;
+pub mod present_trace;
 pub mod record;
 pub mod trace_host;
 mod worker;
@@ -307,6 +308,25 @@ impl Runtime {
         {
             let sh = Arc::clone(&c.shared);
             mem.set_write_source(Box::new(move |_, _, out| out.extend(sh.take_written())));
+        }
+        // Without a CPU-write source the persistent arena never re-reads guest memory the title
+        // rewrites (per-frame constants, CPU-built vertex data): its GPU copies stay as first
+        // read. Windows has no source at all (the coherence thread is Linux-only); Linux only
+        // with coherence >= 2.
+        #[cfg(feature = "render")]
+        if let Some((rc, _)) = render_on.as_ref()
+            && rc.arena_persist_mib > 0
+            && !mem.has_write_source()
+        {
+            log.line(&format!(
+                "PSVI: WARNING: persistent upload arena ({} MiB) with no CPU-write source \
+                 (coherence {}, {}): guest memory the CPU rewrites after its first upload is NOT \
+                 refreshed on the GPU (stale per-frame data); PSVI_RENDER_ARENA_PERSIST_MIB=0 \
+                 re-reads every binding each frame",
+                rc.arena_persist_mib,
+                cfg.coherence,
+                std::env::consts::OS
+            ));
         }
         let cfg_drive = cfg.mode == Mode::Drive;
         let w = Worker {
