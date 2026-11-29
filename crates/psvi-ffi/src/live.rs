@@ -1716,6 +1716,20 @@ impl<'s> LiveRender<'s> {
         let Some(w) = op.kind.shader_work().copied() else {
             return;
         };
+        // PSVI_RENDER_STOP_TAG=<n> (diagnostics): rendering stops before op tag n (the open unit
+        // is submitted and waited for first), e.g. right before a unit that hung.
+        if let Some(n) = std::env::var("PSVI_RENDER_STOP_TAG").ok().and_then(|v| v.parse::<u64>().ok())
+            && self.tag + 1 >= n
+            && self.stopped.is_none()
+        {
+            self.submit("before the stop tag");
+            let _ = self.wait_idle();
+            if let Some(g) = self.renderer.device.as_mut().and_then(|d| d.guard_summary()) {
+                self.stats.guard_zeroed += u64::from(g.zeroed);
+            }
+            self.stop(format!("PSVI_RENDER_STOP_TAG {n} reached"), false);
+            return;
+        }
         let ord = self.oracle.as_ref().and_then(|g| g.ordinal(op.id.op));
         if self.pass_buffers.is_some() && ord.is_some() {
             self.pass_check(ord);
