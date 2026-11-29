@@ -373,10 +373,37 @@ fn fuzz(seconds: u64, seeds_dir: Option<PathBuf>) {
     }
 }
 
+/// `words <out.spv> <v0|v1> <stage> <udcount> <hex words...>`: compile hand-written code.
+fn words(a: &[String]) {
+    let layout = if a[1] == "v1" { LayoutVersion::V1 } else { LayoutVersion::V0 };
+    let stage = Stage::from_raw(a[2].parse().unwrap()).unwrap();
+    let code: Vec<u32> = a[4..]
+        .iter()
+        .map(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).unwrap())
+        .collect();
+    let input = TranslateInput {
+        stage,
+        code: &code,
+        user_data_base: 0,
+        user_data_count: a[3].parse().unwrap(),
+        wave_size: 64,
+        shader_hash: 1,
+        compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: 0 },
+    };
+    match ShaderCompiler::with_layout(layout).compile(&input) {
+        Ok((p, m)) => {
+            fs::write(&a[0], words_to_bytes(&m.spirv)).unwrap();
+            println!("ok: {} spirv insts, resources {:?}", spirv_inst_count(&m.spirv), p.ir().resources.buffers);
+        }
+        Err(e) => println!("error: {e}"),
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("corpus") => corpus(Path::new(&a[2]), Path::new(&a[3]), !a.iter().any(|x| x == "--no-ref")),
+        Some("words") => words(&a[2..]),
         Some("fuzz") => fuzz(a[2].parse().unwrap(), a.get(3).map(PathBuf::from)),
         _ => eprintln!("usage: psvi-shc-review corpus <recipes> <out> [--no-ref] | fuzz <seconds> [corpus_out]"),
     }

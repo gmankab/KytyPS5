@@ -546,6 +546,27 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         }
     }
 
+    // SPIR-V 1.4+: the entry point interface must list every module-scope variable it uses
+    // (storage buffers, push constants, images, samplers, workgroup memory), not only Input/Output.
+    // Listing all of them is legal; omitting one is rejected by spirv-val and crashes drivers.
+    {
+        let g = &b.types_globals;
+        let mut i = 0usize;
+        while i < g.len() {
+            let wc = (g[i] >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if (g[i] & 0xffff) == u32::from(op::VARIABLE) && wc >= 4 && i + 3 < g.len() {
+                let (var, class) = (g[i + 2], g[i + 3]);
+                if class != storage::FUNCTION && !interfaces.contains(&var) {
+                    interfaces.push(var);
+                }
+            }
+            i += wc;
+        }
+    }
+
     // Entry point & execution mode
     let fn_main = b.alloc_id();
     b.entry_point(model, fn_main, "main", &interfaces);
