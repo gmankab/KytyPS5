@@ -53,6 +53,7 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-present", 3),
     ("psvi-gputime", 3),
     ("psvi-stats", 3),
+    ("psvi-imageheap", 3),
     // 4. Assembly
     ("psvi-backend", 4),
     // 5. Hosts and tools
@@ -66,6 +67,9 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-guestmap", 5),
     ("psvi-gpustat", 5),
     ("psvi-xtask", 5),
+    ("psvi-chainprobe", 5),
+    ("psvi-firstpix", 5),
+    ("psvi-window", 5),
 ];
 
 /// Layers each layer may depend on.
@@ -153,6 +157,12 @@ pub const OPEN_VIOLATIONS: &[(&str, &str, &str, &str)] = &[
         "replace ModuleTranslator/LibraryTranslator by psvi_host::ShaderTranslator; the library implementation moves to the host (psvi-replayd / psvi-ffi)",
     ),
     (
+        "psvi-imageheap",
+        "psvi-shader",
+        "IMAGEHEAP",
+        "heap kinds through psvi_host::ShaderTranslator (host-implemented), like resolve",
+    ),
+    (
         "psvi-record",
         "psvi-compile",
         "RECORD",
@@ -179,25 +189,19 @@ pub const OPEN_VIOLATIONS: &[(&str, &str, &str, &str)] = &[
     (
         "psvi-resolve",
         "psvi-guestmap",
-        "RESOLVE2",
+        "RESOLVE4",
         "harness modules (run, chain, census, oracle, bin) to a host/tool crate; the stage reads guest memory through psvi_host::GuestMemory (GuestMapping::AtGuestAddress for the walker)",
     ),
     (
         "psvi-resolve",
-        "psvi-plan",
-        "RESOLVE2",
-        "drop plan_adapter (now psvi_backend::plan_adapter over psvi_ir::resolved)",
-    ),
-    (
-        "psvi-resolve",
         "psvi-scan",
-        "RESOLVE2",
+        "RESOLVE4",
         "harness-only: move with the harness to a tool crate",
     ),
     (
         "psvi-resolve",
         "psvi-shader",
-        "RESOLVE2",
+        "RESOLVE4",
         "call the translator through psvi_host::ShaderTranslator (host-implemented)",
     ),
 ];
