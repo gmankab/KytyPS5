@@ -305,7 +305,7 @@ fn fuzz(seconds: u64, seeds_dir: Option<PathBuf>) {
         let n = le_u32(&b, 0).unwrap() as usize;
         let mut off = 4;
         for _ in 0..n {
-            off += 12;
+            off += 16;
             let nd = le_u32(&b, off - 4).unwrap() as usize;
             let w: Vec<u32> = (0..nd).map(|i| le_u32(&b, off + 4 * i).unwrap()).collect();
             off += 4 * nd;
@@ -399,11 +399,188 @@ fn words(a: &[String]) {
     }
 }
 
+struct CapMem<'a>(psvi_capture::GuestMemory<'a>);
+impl psvi_shc::plan::GuestRead for CapMem<'_> {
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        self.0.read_dwords(address, out).is_ok()
+    }
+}
+
+/// `walk <recipes> <capture_dir> <oracle_dir> <max_records>`: drive the psvi-shc walk with the
+/// oracle's per-stage user data and the capture's guest memory (capture start), compare the
+/// resources found with the oracle's resolved snapshot.
+fn walk(a: &[String]) {
+    use psvi_shc::plan::WalkScratch;
+    let rec = psvi_shader::Recipes::open(Path::new(&a[0])).expect("recipes");
+    let info = rec.info().unwrap();
+    let mut first: std::collections::HashMap<(u32, u64), u32> = std::collections::HashMap::new();
+    for i in 0..info.variant_count {
+        if let Ok(r) = rec.get(i) {
+            first.entry((r.key.stage, r.key.hash)).or_insert(i);
+        }
+    }
+    let cap = psvi_capture::Capture::open(&a[1]).expect("capture");
+    let mem = CapMem(cap.snapshot_memory());
+    let odir = Path::new(&a[2]);
+    let max: usize = a[3].parse().unwrap();
+    let ops = fs::read(odir.join("ops.bin")).unwrap();
+    let snaps = fs::read(odir.join("snapshots/snapshots.bin")).unwrap();
+    let mut progs: std::collections::HashMap<(u32, u64), Option<psvi_shc::Program>> =
+        std::collections::HashMap::new();
+    let mut scratch = WalkScratch::new();
+    let mut c: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut walk_ns, mut walks) = (0u128, 0u64);
+    let (mut cached_ns, mut cached_n, mut loads_total) = (0u128, 0u64, 0u64);
+    let mut off = 0usize;
+    let mut n = 0usize;
+    let mut examples = 0;
+    while off + 8 <= snaps.len() && n < max {
+        let rb = le_u32(&snaps, off + 4).unwrap() as usize;
+        let r = &snaps[off + 8..off + 8 + rb];
+        off += 8 + rb;
+        n += 1;
+        let op = u64::from_le_bytes(r[0..8].try_into().unwrap());
+        let slot = le_u32(r, 8).unwrap() as usize;
+        let stage = le_u32(r, 12).unwrap();
+        let rec_off = op as usize * 1024;
+        let so = rec_off + 0xA0 + slot * 0x50;
+        let code_hash = u64::from_le_bytes(ops[so + 0x28..so + 0x30].try_into().unwrap());
+        // sections
+        let (mut core, mut ud, mut has_tables) = (None, None, false);
+        let mut p = 32usize;
+        while p + 8 <= r.len() {
+            let tag = le_u32(r, p).unwrap();
+            let len = le_u32(r, p + 4).unwrap() as usize;
+            let body = &r[p + 8..p + 8 + len];
+            match tag {
+                1 => core = Some(body),
+                2 => ud = Some((0..len / 4).map(|i| le_u32(body, 4 * i).unwrap()).collect::<Vec<u32>>()),
+                4 => has_tables = len >= 4 && le_u32(body, 0).unwrap() > 0,
+                _ => {}
+            }
+            p += 8 + len;
+        }
+        let (Some(core), Some(ud)) = (core, ud) else {
+            *c.entry("no core/user data".into()).or_default() += 1;
+            continue;
+        };
+        let nb = le_u32(core, 0).unwrap() as usize;
+        let ni = le_u32(core, 4).unwrap() as usize;
+        let ns = le_u32(core, 8).unwrap() as usize;
+        let desc = |i: usize, take: usize| -> Vec<u32> {
+            let b = 16 + i * 36;
+            (0..take).map(|k| le_u32(core, b + 4 + 4 * k).unwrap()).collect()
+        };
+        let mut ob: Vec<Vec<u32>> = (0..nb).map(|i| desc(i, 4)).collect();
+        let mut oi: Vec<Vec<u32>> = (nb..nb + ni).map(|i| desc(i, 8)).collect();
+        let mut os: Vec<Vec<u32>> = (nb + ni..nb + ni + ns).map(|i| desc(i, 4)).collect();
+        let key = (stage, code_hash);
+        let prog = progs.entry(key).or_insert_with(|| {
+            let idx = first.get(&key)?;
+            let rr = rec.get(*idx).ok()?;
+            let input = TranslateInput {
+                stage: Stage::from_raw(stage)?,
+                code: rr.code,
+                user_data_base: rr.user_data_base,
+                user_data_count: rr.key.user_data_count,
+                wave_size: 64,
+                shader_hash: code_hash,
+                compute: ComputeMeta::default(),
+            };
+            psvi_shc::translate(&input).ok()
+        });
+        let Some(prog) = prog else {
+            let why = if first.contains_key(&key) { "psvi-shc translate failed" } else { "no recipe for (stage, code hash)" };
+            *c.entry(format!("stage {stage}: {why}")).or_default() += 1;
+            continue;
+        };
+        let t = Instant::now();
+        let res = prog.plan().walk(&ud, Some(&mem), &mut scratch);
+        walk_ns += t.elapsed().as_nanos();
+        walks += 1;
+        let cls = if has_tables { "tables" } else { "plain" };
+        match res {
+            Err(e) => {
+                let e = e.to_string();
+                let e = e.split(" at ").next().unwrap_or(&e).split(':').next().unwrap().to_string();
+                *c.entry(format!("{cls}: walk error {e}")).or_default() += 1;
+                if examples < 8 {
+                    examples += 1;
+                    eprintln!("walk error op {op} stage {stage}: oracle user data {} words, plan ud_count {} base {}: {e}", ud.len(), prog.plan().user_data_count, prog.plan().user_data_base);
+                }
+            }
+            Ok(_) => {
+                // Re-time this walk against an in-memory copy of exactly the words it read.
+                let loads = scratch.walker_loads.clone();
+                let mut cache = std::collections::HashMap::new();
+                for &a in &loads {
+                    let mut w = [0u32; 8];
+                    let _ = mem.0.read_dwords(a, &mut w);
+                    cache.insert(a, w);
+                }
+                struct Cached(std::collections::HashMap<u64, [u32; 8]>);
+                impl psvi_shc::plan::GuestRead for Cached {
+                    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+                        match self.0.get(&address) {
+                            Some(w) => {
+                                let n = out.len().min(8);
+                                out[..n].copy_from_slice(&w[..n]);
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+                let cm = Cached(cache);
+                let mut s2 = WalkScratch::new();
+                let t2 = Instant::now();
+                for _ in 0..100 {
+                    let _ = prog.plan().walk(&ud, Some(&cm), &mut s2);
+                }
+                cached_ns += t2.elapsed().as_nanos() / 100;
+                cached_n += 1;
+                loads_total += loads.len() as u64;
+                let mut pb: Vec<Vec<u32>> = scratch.buffers.iter().map(|d| d.dwords[..4].to_vec()).collect();
+                let mut pi: Vec<Vec<u32>> = scratch.images.iter().map(|d| {
+                    let mut v = d.dwords.to_vec();
+                    if d.dword_count == 4 { v[4..].fill(0); }
+                    v
+                }).collect();
+                let mut ps: Vec<Vec<u32>> = scratch.samplers.iter().map(|d| d.dwords[..4].to_vec()).collect();
+                for v in [&mut pb, &mut pi, &mut ps, &mut ob, &mut oi, &mut os] {
+                    v.sort();
+                    v.dedup();
+                }
+                let bm = pb == ob;
+                let im = pi == oi;
+                let sm = ps == os;
+                *c.entry(format!("{cls}: buffers {}", if bm { "match" } else { "differ" })).or_default() += 1;
+                *c.entry(format!("{cls}: images {}", if im { "match" } else { "differ" })).or_default() += 1;
+                *c.entry(format!("{cls}: samplers {}", if sm { "match" } else { "differ" })).or_default() += 1;
+                *c.entry(format!("{cls}: ALL {}", if bm && im && sm { "match" } else { "differ" })).or_default() += 1;
+                if !(bm && im && sm) && examples < 4 {
+                    examples += 1;
+                    eprintln!(
+                        "example op {op} slot {slot} stage {stage}: pr b/i/s {}/{}/{} oracle {}/{}/{}; pr buf {:x?} oracle buf {:x?}",
+                        pb.len(), pi.len(), ps.len(), ob.len(), oi.len(), os.len(),
+                        pb.first().or(pi.first()), ob.first().or(oi.first())
+                    );
+                }
+            }
+        }
+    }
+    println!("records {n}, walks {walks}, mean walk {:.0} ns (capture reads); successful walks {cached_n}: mean {:.0} ns with cached memory, {:.2} guest loads per walk", walk_ns as f64 / walks.max(1) as f64, cached_ns as f64 / cached_n.max(1) as f64, loads_total as f64 / cached_n.max(1) as f64);
+    for (k, v) in c {
+        println!("  {v:7}  {k}");
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("corpus") => corpus(Path::new(&a[2]), Path::new(&a[3]), !a.iter().any(|x| x == "--no-ref")),
         Some("words") => words(&a[2..]),
+        Some("walk") => walk(&a[2..]),
         Some("fuzz") => fuzz(a[2].parse().unwrap(), a.get(3).map(PathBuf::from)),
         _ => eprintln!("usage: psvi-shc-review corpus <recipes> <out> [--no-ref] | fuzz <seconds> [corpus_out]"),
     }

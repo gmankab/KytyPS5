@@ -10,3 +10,4 @@ publish = false
 [dependencies]
 psvi-shader = { path = "../psvi-shader" }
 psvi-shc = { path = "../psvi-shc" }
+psvi-capture = { path = "../psvi-capture" }
