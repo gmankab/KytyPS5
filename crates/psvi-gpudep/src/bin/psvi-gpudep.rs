@@ -237,6 +237,7 @@ fn walk_error(e: String) {
     WALK_ERRORS.with(|n| *n.borrow_mut().entry(e).or_default() += 1);
 }
 
+#[cfg_attr(not(feature = "variants"), allow(dead_code))]
 fn xxh(b: &[u8]) -> u64 {
     // FNV-1a (file names only).
     b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100000001b3))
@@ -377,7 +378,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     let (Some(cp), Some(sp)) = (env_path("PSVI_CAPTURE"), env_path("PSVI_SHADER_STORE")) else {
         return Err("PSVI_CAPTURE / PSVI_SHADER_STORE unset".into());
     };
-    let _ = psvi_shader::init(false, true);
+    let _ = psvi_shader::init(false, std::env::var_os("PSVI_GPUDEP_LOG").is_none());
     let tags_on = tags::enable();
     eprintln!("walker load tags: {}", if tags_on { "on" } else { "off" });
     let cap = Capture::open(&cp).map_err(|e| e.to_string())?;
@@ -498,6 +499,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     {
         vstate.emit_max = a.emit_max;
     }
+    #[cfg_attr(not(feature = "variants"), allow(unused_mut))]
     let mut vrows: Vec<String> = Vec::new();
     #[cfg(feature = "variants")]
     let mut calls = match &a.call_cases {
@@ -605,6 +607,13 @@ fn analyse(a: &Args) -> Result<(), String> {
             let oracle_executed =
                 orec.is_some_and(|r| r.status == STATUS_EXECUTED && r.flags & 8 != 0);
             for st in &out.stages {
+                #[cfg(feature = "variants")]
+                if st.plan.is_none()
+                    && !st.live_call
+                    && let Some(cc) = calls.as_mut()
+                {
+                    cc.noprogram(&mut scratch, &map, &all, &st.key, &st.heap, &st.desc);
+                }
                 let (Some(Ok(r)), Some(plan)) = (&st.walk, &st.plan) else {
                     continue;
                 };
@@ -1209,8 +1218,11 @@ mod vcheck {
                     shader_hash: sd.code_hash,
                     static_state: &ctx.case.key.static_state,
                 };
+                // Call programs without the writes flag: a plan with source reads (callee code) and
+                // device-address writes is not walkable (the shader could rewrite what selected its
+                // callees; ExtractResourcePlan marks such plans incomplete).
                 Kind::Call {
-                    call: RawCall::new(&input, self.flags, self.profile)?,
+                    call: RawCall::new(&input, self.flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES, self.profile)?,
                     plans: HashMap::new(),
                 }
             } else {
@@ -1270,6 +1282,14 @@ mod vcheck {
                             p
                         }
                     };
+                    if let Ok(i) = plan.info()
+                        && (i.resource_tracking_complete == 0 || i.srt_plan_complete == 0 || i.has_walker == 0)
+                    {
+                        note(format!(
+                            "call variant plan incomplete: tracking {} srt {} walker {}",
+                            i.resource_tracking_complete, i.srt_plan_complete, i.has_walker
+                        ));
+                    }
                     let c = Case {
                         plan: &plan,
                         ..*ctx.case
@@ -1599,11 +1619,14 @@ mod ccase {
     use psvi_shader::{HostProfile, PushWindow};
     use std::path::Path;
 
+    /// A call program (flags 0), its code and input-info bytes.
+    type CallInputs = (RawCall, Vec<u32>, Vec<u8>);
+
     pub struct Cases {
         dir: PathBuf,
         profile: HostProfile,
         maps: HashMap<u64, ShaderMapping>,
-        calls: HashMap<u64, Option<(RawCall, Vec<u32>, Vec<u8>)>>,
+        calls: HashMap<u64, Option<CallInputs>>,
         seen: HashSet<(u64, u64)>,
         lines: Vec<String>,
         /// stages, links failed, emits failed, live == link_emit (id+SPIR-V), id == resolve's,
@@ -1611,6 +1634,8 @@ mod ccase {
         pub n: [u64; 8],
         /// Unstored modules: stages, not made, id == resolve's, id == oracle's, distinct.
         pub u: [u64; 5],
+        /// Stages without a stored program: stages, not made, made, id == key formula, distinct.
+        pub p: [u64; 5],
         fails: BTreeMap<String, usize>,
     }
 
@@ -1640,6 +1665,7 @@ mod ccase {
                 lines: Vec::new(),
                 n: [0; 8],
                 u: [0; 5],
+                p: [0; 5],
                 fails: BTreeMap::new(),
             })
         }
@@ -1666,7 +1692,7 @@ mod ccase {
             let profile = self.profile;
             let key = case.key.packed_hash();
             if !self.calls.contains_key(&key) {
-                let made = (|| -> Option<(RawCall, Vec<u32>, Vec<u8>)> {
+                let made = (|| -> Option<CallInputs> {
                     let cf = sd.compute?;
                     let m = self.maps.get(&sd.code_addr)?;
                     let code = derive::code_words(m, &MapReader(map))?;
@@ -1876,7 +1902,102 @@ mod ccase {
             }
         }
 
+        /// A stage without a stored program (e.g. an indirect dispatch whose thread dimensions stay
+        /// on the GPU: the key carries the argument address): kyty_shader_translate from the stage
+        /// inputs, walk of that plan, kyty_shader_emit; the emitted id must be the key's formula.
+        pub fn noprogram(
+            &mut self,
+            s: &mut WalkScratch,
+            map: &GuestMap<'_>,
+            all: &Arc<[AtomicU16]>,
+            key: &ProgramKey,
+            heap: &[HeapAnswer],
+            sd: &derive::StageDesc,
+        ) {
+            self.p[0] += 1;
+            let Some(cf) = sd.compute else {
+                self.p[1] += 1;
+                return;
+            };
+            let made = (|| -> Result<(u64, u64), String> {
+                let m = self.maps.get(&sd.code_addr).ok_or("no mapping")?;
+                let code = derive::code_words(m, &MapReader(map)).ok_or("code unreadable")?;
+                let fields = psvi_shader::ComputeInputFields {
+                    threads_num: cf.threads_num,
+                    lds_size_dwords: cf.lds_size_dwords,
+                    scratch_size_dwords: cf.scratch_size_dwords,
+                    host_subgroup_size: cf.host_subgroup_size,
+                    wave_size: cf.wave_size,
+                    workgroup_counts: cf.workgroup_counts,
+                    indirect_args_address: cf.indirect_args_address,
+                    thread_ids_num: cf.thread_ids_num as i32,
+                    workgroup_register: cf.workgroup_register as i32,
+                    float_mode: cf.float_mode as u8,
+                    group_id: cf.group_id.map(|g| g as u8),
+                    dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
+                    lds_storage: u8::from(cf.lds_storage),
+                    tg_size_en: u8::from(cf.tg_size_en),
+                    ..Default::default()
+                };
+                let info = psvi_shader::compute_input_info(&fields).map_err(|e| e.to_string())?;
+                let input = psvi_shader::TranslateInput {
+                    stage: sd.stage,
+                    code: &code,
+                    back_code: &[],
+                    input_info: &info,
+                    user_data: &sd.user_data,
+                    user_data_count: sd.user_data.len() as u32,
+                    user_data_base: 0,
+                    wave_size: sd.wave_size,
+                    shader_hash: sd.code_hash,
+                    static_state: &key.static_state,
+                };
+                let p = psvi_shader::translate(&input, self.profile).map_err(|e| e.to_string())?;
+                let plan = Arc::new(p.plan().map_err(|e| e.to_string())?);
+                let c = Case {
+                    plan: &plan,
+                    key,
+                    user_data: &sd.user_data,
+                    shader_base: sd.code_addr,
+                    workgroup_counts: sd.workgroup_counts,
+                    indirect_args: sd.indirect_args,
+                    heap,
+                };
+                let (w, _, _) = walk(s, map, all, &c).ok_or("walk failed")?;
+                let window = PushWindow {
+                    begin: sd.push_window.0,
+                    end: sd.push_window.1,
+                };
+                let m = p.emit(&w.specialization, window, self.profile).map_err(|e| e.to_string())?;
+                let info = m.info().map_err(|e| e.to_string())?;
+                let formula = key.module_id(info.push_data_start_dword, &w.specialization).map_err(|e| e.to_string())?;
+                if self.seen.insert((sd.code_hash, info.module_id)) {
+                    let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::write(self.dir.join(format!("p_{:016x}_{:016x}.spv", sd.code_hash, info.module_id)), &bytes);
+                    self.p[4] += 1;
+                }
+                Ok((info.module_id, formula))
+            })();
+            match made {
+                Ok((id, formula)) => {
+                    self.p[2] += 1;
+                    if id == formula {
+                        self.p[3] += 1;
+                    }
+                }
+                Err(e) => {
+                    self.p[1] += 1;
+                    self.fail(format!("no program: {e}"));
+                }
+            }
+        }
+
         pub fn finish(&self) -> std::io::Result<()> {
+            let p = &self.p;
+            eprintln!(
+                "stages without a stored program: {} (compute), {} not made, {} translated+walked+emitted, id == key formula {}, {} distinct modules",
+                p[0], p[1], p[2], p[3], p[4]
+            );
             let u = &self.u;
             eprintln!(
                 "unstored modules: {} stages, {} not made (graphics or error), id == resolve's {}, id == oracle's {}, {} distinct",
