@@ -74,6 +74,9 @@ pub struct DeviceConfig {
     /// The upload arena and the page table in system RAM: no VRAM for them, the GPU reads
     /// (and writes) the guest copies over the bus.
     pub arena_system_ram: bool,
+    /// Device-local use (bytes, `VK_EXT_memory_budget`) above which a unit is not submitted:
+    /// checked once the unit's resources exist (0: no check).
+    pub vram_stop: u64,
 }
 
 impl Default for DeviceConfig {
@@ -86,6 +89,7 @@ impl Default for DeviceConfig {
             presubmit_ops: false,
             staging_system_ram: false,
             arena_system_ram: false,
+            vram_stop: 0,
         }
     }
 }
@@ -873,6 +877,19 @@ impl<'c> DeviceHalf<'c> {
                 },
             );
             readbacks.push((ti, a, rb));
+        }
+        if self.cfg.vram_stop > 0 {
+            let used = self.ctx.memory_budget().device_local_usage();
+            if used > self.cfg.vram_stop {
+                return Err(DeviceError::Other(format!(
+                    "VRAM {} MiB over the {} MiB limit after the setup of {label} (heap textures {} MiB device-local, texture cache {} MiB, frame textures {} MiB): not submitted",
+                    used >> 20,
+                    self.cfg.vram_stop >> 20,
+                    self.heap.vram_bytes >> 20,
+                    self.cache.vram_bytes >> 20,
+                    self.tex_vram_bytes >> 20
+                )));
+            }
         }
         rep.setup_ns = t0.elapsed().as_nanos() as u64;
         let i1 = instr(&self.meter);
