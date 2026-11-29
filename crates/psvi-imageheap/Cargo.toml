@@ -12,3 +12,10 @@ thiserror.workspace = true
 psvi-shader = { path = "../psvi-shader" }
 rustc-hash.workspace = true
 xxhash-rust.workspace = true
+
+[dev-dependencies]
+psvi-capture.workspace = true
+psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-ir.workspace = true
+psvi-resolve = { path = "../psvi-resolve" }
+psvi-scan.workspace = true

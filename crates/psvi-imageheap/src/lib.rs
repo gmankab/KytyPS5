@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod mirror;
+pub mod source;
 
 pub use mirror::{Answer, Classifier, ElementKey, Mirror, Packet, RootKey, SlotStore, TableSource};
 
