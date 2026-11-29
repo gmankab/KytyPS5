@@ -17,7 +17,11 @@
 //! image or sampler selection, (d) a branch that decides which resources are active (branch
 //! union), (e) a specialization field other than a selected buffer's own fields.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+/// Flagged translations through the C ABI (feature `variants`, library ABI >= 1.5).
+#[cfg(feature = "variants")]
+pub mod raw;
 
 use psvi_resolve::resolve::ResolvedStage;
 use psvi_shader::Specialization;
@@ -62,8 +66,10 @@ impl Effect {
     pub const FAIL: u32 = 1 << 13;
     /// A changed buffer is written or atomically accessed by the shader (a store V#).
     pub const BUFFER_WRITTEN: u32 = 1 << 14;
+    /// A call program linked another callee set (another plan and module).
+    pub const LINK: u32 = 1 << 15;
 
-    pub const NAMES: [&'static str; 15] = [
+    pub const NAMES: [&'static str; 16] = [
         "flat",
         "buffer",
         "image",
@@ -79,6 +85,7 @@ impl Effect {
         "misc",
         "fail",
         "buffer-written",
+        "link",
     ];
 
     pub fn has(self, bits: u32) -> bool {
@@ -362,6 +369,77 @@ pub fn spec_projection_detail(base: &[u8], variant: &[u8]) -> Option<&'static st
     } else {
         "buffers"
     })
+}
+
+/// The specialization fields that differ between two blobs ("counts" when the resource counts
+/// differ, "undecodable" when either blob does not decode), comma-separated; empty when equal.
+pub fn spec_field_diff(a: &[u8], b: &[u8]) -> String {
+    if a == b {
+        return String::new();
+    }
+    let (Ok(x), Ok(y)) = (Specialization::decode(a), Specialization::decode(b)) else {
+        return "undecodable".into();
+    };
+    let mut out = BTreeSet::new();
+    spec_fields(&x, &y, &mut out);
+    if out.is_empty() {
+        out.insert("other".into());
+    }
+    out.into_iter().collect::<Vec<_>>().join(",")
+}
+
+/// Plan fact for class (a): flattened-SRT word `flat_word` of a stage is the guest dword at
+/// `address`, which op `producer` (an earlier GPU op of the frame) writes; the host leaves the word
+/// as the release-time bytes give it and copies the dword into the uploaded flattened SRT on the GPU
+/// after the producer (or the shader loads it by device address: the GPU-descriptor variant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ForwardCopy {
+    pub flat_word: u32,
+    pub address: u64,
+    pub producer: u32,
+}
+
+/// Why a forwarded load cannot become a [`ForwardCopy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardRefusal {
+    /// The walker tagged a word the plan does not list as forwarded (tag and plan disagree).
+    NotInPlan,
+    /// The module's host interprets the word (address base / acceleration structure).
+    HostRead,
+}
+
+/// The copies one walk needs: `tags` are the walker's FORWARDED reports of the walk (guest address,
+/// flat word), `plan_words` the plan's static forwarded words (`kyty_shader_plan_forwarded_words`,
+/// sorted), `host_slots` the flat words the selected module's host reads (address bases), and
+/// `producer` the newest earlier GPU op of the frame writing a dword (None: the CPU bytes are
+/// current, no copy). Copies sorted by word; refusals with their word.
+pub fn forward_copies(
+    tags: &[(u64, u32)],
+    plan_words: &[u32],
+    host_slots: &[u32],
+    producer: impl Fn(u64) -> Option<u32>,
+) -> (Vec<ForwardCopy>, Vec<(u32, ForwardRefusal)>) {
+    let mut copies = Vec::new();
+    let mut refused = Vec::new();
+    for &(address, word) in tags {
+        let Some(p) = producer(address & !3) else {
+            continue;
+        };
+        if plan_words.binary_search(&word).is_err() {
+            refused.push((word, ForwardRefusal::NotInPlan));
+        } else if host_slots.contains(&word) {
+            refused.push((word, ForwardRefusal::HostRead));
+        } else {
+            copies.push(ForwardCopy {
+                flat_word: word,
+                address: address & !3,
+                producer: p,
+            });
+        }
+    }
+    copies.sort_unstable();
+    copies.dedup();
+    (copies, refused)
 }
 
 /// The class of one load from its tag and the effects of its perturbations.
@@ -738,6 +816,22 @@ mod tests {
         assert_eq!(spec_is_projection(&s.encode(), &v.encode()), Some(true));
         v.buffers.swap(0, 1);
         assert_eq!(spec_is_projection(&s.encode(), &v.encode()), Some(false));
+    }
+
+    #[test]
+    fn forward_copy_facts() {
+        let tags = [(0x1003, 4), (0x2000, 7), (0x3000, 9), (0x4000, 2)];
+        let producer = |a: u64| (a != 0x4000).then_some(if a == 0x1000 { 3 } else { 5 });
+        let (c, r) = forward_copies(&tags, &[2, 4, 7], &[7], producer);
+        assert_eq!(
+            c,
+            vec![ForwardCopy {
+                flat_word: 4,
+                address: 0x1000,
+                producer: 3
+            }]
+        );
+        assert_eq!(r, vec![(7, ForwardRefusal::HostRead), (9, ForwardRefusal::NotInPlan)]);
     }
 
     #[test]

@@ -18,6 +18,9 @@ path = "src/bin/psvi-gpudep.rs"
 # Walker load tags (forwarded / branch-only) through `kyty_shader_set_walker_load_tags`
 # (translator library ABI >= 1.4). Off: the classification uses the perturbation diffs only.
 load-tags = []
+# Default and GPU-descriptor translations side by side through the C ABI (`raw`; library ABI >= 1.5,
+# call programs as variants and kyty_shader_call_program_emit). Implies load-tags.
+variants = ["load-tags", "psvi-shader/call-link-emit"]
 
 [dependencies]
 psvi-capture.workspace = true
@@ -25,5 +28,6 @@ psvi-scan.workspace = true
 psvi-ir.workspace = true
 psvi-resolve = { path = "../psvi-resolve" }
 psvi-shader = { path = "../psvi-shader" }
+psvi-shader-sys = { path = "../psvi-shader-sys" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 thiserror.workspace = true

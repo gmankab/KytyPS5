@@ -48,11 +48,11 @@ mod tags {
     }
 
     thread_local! {
-        static TAGS: RefCell<Vec<(u64, u32)>> = const { RefCell::new(Vec::new()) };
+        static TAGS: RefCell<Vec<(u64, u32, u32)>> = const { RefCell::new(Vec::new()) };
     }
 
-    unsafe extern "C" fn on_tag(address: u64, kind: u32, _word: u32) {
-        TAGS.with(|t| t.borrow_mut().push((address & !3, kind)));
+    unsafe extern "C" fn on_tag(address: u64, kind: u32, word: u32) {
+        TAGS.with(|t| t.borrow_mut().push((address & !3, kind, word)));
     }
 
     /// Turns tag reporting on for the process (walks run on this thread only).
@@ -62,7 +62,7 @@ mod tags {
         unsafe { kyty_shader_set_walker_load_tags(Some(on_tag)) == 0 }
     }
 
-    pub fn take() -> Vec<(u64, u32)> {
+    pub fn take() -> Vec<(u64, u32, u32)> {
         TAGS.with(|t| std::mem::take(&mut *t.borrow_mut()))
     }
 }
@@ -72,7 +72,7 @@ mod tags {
     pub fn enable() -> bool {
         false
     }
-    pub fn take() -> Vec<(u64, u32)> {
+    pub fn take() -> Vec<(u64, u32, u32)> {
         Vec::new()
     }
 }
@@ -166,8 +166,8 @@ struct Case<'a> {
     heap: &'a [HeapAnswer],
 }
 
-/// A walk's stage, load set and walker load tags.
-type Walked = (ResolvedStage, Vec<u64>, Vec<(u64, u32)>);
+/// A walk's stage, load set and walker load tags (address, kind, word).
+type Walked = (ResolvedStage, Vec<u64>, Vec<(u64, u32, u32)>);
 
 /// Per (set frame, program): kind, classes, stages, specialization fields.
 type ProgramClasses = BTreeMap<(String, u64), (String, u8, usize, BTreeSet<String>)>;
@@ -198,7 +198,7 @@ fn walk(
     let mut rec = Vec::new();
     let load = |a| map.guard_load(a);
     let _ = tags::take();
-    let r = WalkerGuard::scoped(all.clone(), &load, || {
+    let r = match WalkerGuard::scoped(all.clone(), &load, || {
         resolve_stage(
             s,
             c.plan,
@@ -212,12 +212,29 @@ fn walk(
             Some(&mut rec),
             true,
         )
-    })
-    .ok()?
-    .ok()?;
+    }) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            walk_error(format!("{e}"));
+            return None;
+        }
+        Err(e) => {
+            walk_error(format!("guard: {e}"));
+            return None;
+        }
+    };
     let t = tags::take();
     rec.extend(reader.log.into_inner().unwrap_or_default());
     Some((r, load_set(rec), t))
+}
+
+thread_local! {
+    static WALK_ERRORS: std::cell::RefCell<BTreeMap<String, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn walk_error(e: String) {
+    let e: String = e.chars().take(120).collect();
+    WALK_ERRORS.with(|n| *n.borrow_mut().entry(e).or_default() += 1);
 }
 
 fn xxh(b: &[u8]) -> u64 {
@@ -283,34 +300,22 @@ struct Args {
     max_loads: usize,
     out: Option<PathBuf>,
     loads_out: Option<PathBuf>,
-    /// Variant check: TSV path (needs KYTY_GPU_DESCRIPTORS=1 in the environment).
+    /// Variant check: TSV path (feature `variants`).
     variant: Option<PathBuf>,
+    /// Translate flags of the variant (1 = GPU descriptors, 3 = + writes).
+    flags: u32,
+    /// Class (a) plan facts: forwarded words to copy on the GPU (feature `variants`).
+    forward_out: Option<PathBuf>,
+    /// Variant modules emitted per program (distinct specializations).
+    emit_max: usize,
+    /// Call-program cases (feature `variants`): every live call stage emitted from its link through
+    /// kyty_shader_call_link_emit and compared with the live path, resolve's id and the oracle.
+    call_cases: Option<PathBuf>,
+    /// Production host config: indirect dispatch thread dimensions stay in GPU memory (program
+    /// keys carry the argument address; such modules are not in the reference's store).
+    gpu_thread_dims: bool,
     /// Directory for the variant modules' SPIR-V (one per program and specialization).
     spirv_dir: Option<PathBuf>,
-}
-
-/// The GPU-descriptor variant of a program, from its recipe (translated in this process, whose
-/// environment selects the variant).
-struct Variant {
-    program: psvi_shader::Program,
-    plan: Arc<Plan>,
-    window: psvi_shader::PushWindow,
-    emitted: usize,
-}
-
-/// One variant check row.
-#[derive(Default)]
-struct VariantRow {
-    loads: u32,
-    dirty: u32,
-    dirty_pages: u32,
-    changed: u32,
-    classes: u8,
-    buffers: u32,
-    flat: u32,
-    removed_fields: BTreeSet<String>,
-    late_differs: bool,
-    emit: String,
 }
 
 fn kind_name(stage: u32) -> &'static str {
@@ -329,6 +334,8 @@ fn main() -> ExitCode {
     }
     let mut a = Args {
         max_loads: 64,
+        flags: 1,
+        emit_max: 1,
         ..Default::default()
     };
     let mut it = argv.iter();
@@ -343,6 +350,11 @@ fn main() -> ExitCode {
             "--loads-out" => a.loads_out = Some(PathBuf::from(v())),
             "--variant" => a.variant = Some(PathBuf::from(v())),
             "--spirv-dir" => a.spirv_dir = Some(PathBuf::from(v())),
+            "--flags" => a.flags = v().parse().unwrap_or(1),
+            "--forward-out" => a.forward_out = Some(PathBuf::from(v())),
+            "--emit-max" => a.emit_max = v().parse().unwrap_or(1),
+            "--call-cases" => a.call_cases = Some(PathBuf::from(v())),
+            "--gpu-thread-dims" => a.gpu_thread_dims = true,
             o => {
                 eprintln!("unknown argument {o}");
                 return ExitCode::from(2);
@@ -451,7 +463,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     // ---- resolve ----
     let registry = Registry::from_capture(&cap);
     let host = HostConfig {
-        cpu_reads_thread_dimension_args: true,
+        cpu_reads_thread_dimension_args: !a.gpu_thread_dims,
         ..HostConfig::default()
     };
     let mut stage = ResolveStage::new(&programs, host).map_err(|e| e.to_string())?;
@@ -476,28 +488,27 @@ fn analyse(a: &Args) -> Result<(), String> {
     let mut writers = Writers::default();
     // Variant check: recipes by program key, variants translated on first use.
     let variant_on = a.variant.is_some();
-    if variant_on && psvi_shader::store_variant().unwrap_or_default().is_empty() {
-        return Err("--variant needs KYTY_GPU_DESCRIPTORS=1|2 (store variant -sw...)".into());
+    #[cfg(not(feature = "variants"))]
+    if variant_on {
+        return Err("--variant needs the `variants` feature (library ABI >= 1.5)".into());
     }
-    let recipes = if variant_on {
-        psvi_shader::files::recipes_file(&sp).and_then(|p| psvi_shader::Recipes::open(&p).ok())
-    } else {
-        None
-    };
-    let mut rmap: HashMap<u64, u32> = HashMap::new();
-    if let Some(rc) = &recipes {
-        let n = rc.info().map_or(0, |i| i.variant_count);
-        for k in 0..n {
-            if let Ok(r) = rc.get(k)
-                && !r.code.is_empty()
-                && r.input_info_usable
-            {
-                rmap.entry(r.key.packed_hash()).or_insert(k);
-            }
-        }
+    #[cfg(feature = "variants")]
+    let mut vstate = vcheck::State::new(&sp, a.flags, programs.profile, &registry, variant_on)?;
+    #[cfg(feature = "variants")]
+    {
+        vstate.emit_max = a.emit_max;
     }
-    let mut vcache: HashMap<u64, Option<Variant>> = HashMap::new();
     let mut vrows: Vec<String> = Vec::new();
+    #[cfg(feature = "variants")]
+    let mut calls = match &a.call_cases {
+        Some(d) => Some(ccase::Cases::new(d, programs.profile, &registry)?),
+        None => None,
+    };
+    #[cfg(feature = "variants")]
+    let mut forward = match &a.forward_out {
+        Some(_) => Some(fwd::Facts::new(&sp)?),
+        None => None,
+    };
     let mut next_cp = 0usize;
     let mut next_seg = 0usize;
     let mut cur_frame = ops.first().and_then(|o| o.frame);
@@ -628,6 +639,20 @@ fn analyse(a: &Args) -> Result<(), String> {
                     module_equal,
                     ..Default::default()
                 };
+                #[cfg(feature = "variants")]
+                if st.live_call
+                    && let Some(cc) = calls.as_mut()
+                {
+                    cc.stage(&mut scratch, &map, &all, &case, sd, r, slot_module, &set, frame, row.op);
+                }
+                #[cfg(feature = "variants")]
+                if !st.live_call
+                    && let Some(cc) = calls.as_mut()
+                    && let Some(id) = r.module_id
+                    && programs.store().find_module(id).is_err()
+                {
+                    cc.unstored(&map, &case, sd, r, id, slot_module);
+                }
                 // Cheap pre-check on the stage's own walker loads (table reads are added by the
                 // re-walk below).
                 let pre_dirty = r.load_addrs.iter().any(|&x| dirty_before.overlaps(x & !3, 4));
@@ -671,7 +696,7 @@ fn analyse(a: &Args) -> Result<(), String> {
                 }
                 let tag_of: HashMap<u64, Tag> = base_tags
                     .iter()
-                    .map(|&(ad, k)| {
+                    .map(|&(ad, k, _)| {
                         (
                             ad,
                             if k == 1 {
@@ -682,6 +707,10 @@ fn analyse(a: &Args) -> Result<(), String> {
                         )
                     })
                     .collect();
+                #[cfg(feature = "variants")]
+                if let Some(fw) = forward.as_mut() {
+                    fw.stage(&set, frame, row.op, sd.code_hash, plan, r.module_id, &base, &base_tags, &map, &writers, &changed_set, i as u32);
+                }
                 if dirty.len() > a.max_loads {
                     truncated += 1;
                 }
@@ -817,155 +846,30 @@ fn analyse(a: &Args) -> Result<(), String> {
                         _ => false,
                     };
                 }
+                #[cfg(feature = "variants")]
                 if variant_on && row.classes & !UseClass::Insensitive.bit() != 0 {
-                    let entry = vcache.entry(st.key_hash).or_insert_with(|| {
-                        let rc = recipes.as_ref()?;
-                        let r = rc.get(*rmap.get(&st.key_hash)?).ok()?;
-                        let program = r.translate(programs.profile).ok()?;
-                        let plan = Arc::new(program.plan().ok()?);
-                        Some(Variant {
-                            program,
-                            plan,
-                            window: r.window,
-                            emitted: 0,
-                        })
-                    });
-                    let mut vr = VariantRow::default();
-                    let mut projection = "-";
-                    match entry {
-                        None => vr.emit = "no-variant".into(),
-                        Some(var) => {
-                            let vcase = Case {
-                                plan: &var.plan,
-                                ..case
-                            };
-                            match walk(&mut scratch, &map, &all, &vcase) {
-                                None => vr.emit = "walk-failed".into(),
-                                Some((vs, vl, vt)) => {
-                                    walks += 1;
-                                    vr.loads = vl.len() as u32;
-                                    vr.buffers = vs.buffers.len() as u32;
-                                    vr.flat = vs.flat_srt.len() as u32;
-                                    let vd: Vec<u64> = vl
-                                        .iter()
-                                        .copied()
-                                        .filter(|&x| dirty_before.overlaps(x, 4))
-                                        .collect();
-                                    vr.dirty = vd.len() as u32;
-                                    vr.dirty_pages = vd.iter().filter(|&&x| on_wb(x)).count() as u32;
-                                    let vtag: HashMap<u64, Tag> = vt
-                                        .iter()
-                                        .map(|&(ad, k)| {
-                                            (ad, if k == 1 { Tag::Forwarded } else { Tag::BranchOnly })
-                                        })
-                                        .collect();
-                                    for &ad in vd.iter().take(a.max_loads) {
-                                        let mut cur = [0u8; 4];
-                                        if !map.read(ad, &mut cur) {
-                                            continue;
-                                        }
-                                        let v = u32::from_le_bytes(cur);
-                                        if changed_set.contains(&ad) {
-                                            vr.changed += 1;
-                                        }
-                                        let mut effects = Vec::new();
-                                        let mut lf = BTreeSet::new();
-                                        for nv in [v.wrapping_add(1), if v != 0 { 0 } else { 0x7fff }, !v] {
-                                            map.write(ad, &nv.to_le_bytes());
-                                            effects.push(match walk(&mut scratch, &map, &all, &vcase) {
-                                                Some((alt, al, _)) => diff(&vs, &vl, &alt, &al, ad, &mut lf),
-                                                None => Effect(Effect::FAIL),
-                                            });
-                                            walks += 1;
-                                            map.write(ad, &cur);
-                                        }
-                                        vr.classes |= classify(vtag.get(&ad).copied().unwrap_or_default(), &effects).bit();
-                                    }
-                                    // Specialization fields the base had and the variant lost.
-                                    let fl = |sp: &[u8]| -> BTreeSet<String> {
-                                        let mut o = BTreeSet::new();
-                                        if let Ok(d) = psvi_shader::Specialization::decode(sp) {
-                                            for (k, b) in d.buffers.iter().enumerate() {
-                                                o.insert(format!("buffer[{k}]:{}/{}/{}", b.packed_stride, u8::from(b.zero_stride_oob), u8::from(b.scalar_empty)));
-                                            }
-                                        }
-                                        o
-                                    };
-                                    let (bf, vf) = (fl(&base.specialization), fl(&vs.specialization));
-                                    vr.removed_fields = bf.difference(&vf).cloned().collect();
-                                    projection = psvi_gpudep::spec_projection_detail(&base.specialization, &vs.specialization)
-                                        .unwrap_or("undecodable");
-                                    // Late values on the variant: does its walk still change?
-                                    let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
-                                    for &x in &vd {
-                                        let mut c = [0u8; 4];
-                                        if changed_set.contains(&x) && map.read(x, &mut c)
-                                            && let Some(l) = late_end.dword(x)
-                                        {
-                                            saved.push((x, c));
-                                            map.write(x, &l.to_le_bytes());
-                                        }
-                                    }
-                                    if !saved.is_empty()
-                                        && let Some((ls, _, _)) = walk(&mut scratch, &map, &all, &vcase)
-                                    {
-                                        walks += 1;
-                                        vr.late_differs = !same_core(&ls, &vs);
-                                    }
-                                    for &(x, c) in saved.iter().rev() {
-                                        map.write(x, &c);
-                                    }
-                                    // Emit the variant module for this specialization (once per
-                                    // program and specialization, at most 4 per program).
-                                    vr.emit = "-".into();
-                                    if let Some(dir) = &a.spirv_dir
-                                        && var.emitted < 4
-                                    {
-                                        let h = xxh(&vs.specialization);
-                                        let path = dir.join(format!("{:016x}-{h:016x}.spv", sd.code_hash));
-                                        // The reference module of the base walk (store), for a
-                                        // validation baseline with the same flags.
-                                        if let Some(id) = r.module_id
-                                            && let Ok(ix) = programs.store().find_module(id)
-                                            && let Ok(m) = programs.store().load_module(ix)
-                                        {
-                                            let bp = dir.join(format!("base-{:016x}-{id:016x}.spv", sd.code_hash));
-                                            if !bp.exists() {
-                                                let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
-                                                let _ = std::fs::write(&bp, bytes);
-                                            }
-                                        }
-                                        if !path.exists() {
-                                            match var.program.emit(&vs.specialization, var.window, programs.profile) {
-                                                Ok(m) => {
-                                                    let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
-                                                    vr.emit = if std::fs::write(&path, bytes).is_ok() {
-                                                        var.emitted += 1;
-                                                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                                                    } else {
-                                                        "write-failed".into()
-                                                    };
-                                                }
-                                                Err(e) => vr.emit = format!("emit-failed:{}", e.to_string().replace('\t', " ").chars().take(80).collect::<String>()),
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let ctx = vcheck::Ctx {
+                        map: &map,
+                        all: &all,
+                        case: &case,
+                        sd,
+                        key_hash: st.key_hash,
+                        live_call: st.live_call,
+                        base: &base,
+                        dirty_before: &dirty_before,
+                        wb_pages: &wb_pages,
+                        max_loads: a.max_loads,
+                        spirv_dir: a.spirv_dir.as_deref(),
+                        base_module: r.module_id,
+                        programs: &programs,
+                    };
+                    let v = vstate.check(&mut scratch, &mut late_end, &ctx, &mut walks);
                     vrows.push(format!(
-                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                        row.op, row.kind, row.program,
-                        row.loads, vr.loads, row.dirty, vr.dirty, row.dirty_pages, vr.dirty_pages,
-                        row.changed, vr.changed,
-                        class_letters(row.classes), class_letters(vr.classes),
-                        u8::from(row.late_differs), u8::from(vr.late_differs),
-                        base.buffers.len(), vr.buffers, base.flat_srt.len(), vr.flat,
-                        class_letters(row.classes_changed),
-                        if vr.removed_fields.is_empty() { "-".to_string() } else { vr.removed_fields.iter().cloned().collect::<Vec<_>>().join(",") },
-                        vr.emit,
-                        projection
+                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        row.op, row.kind, row.program, u8::from(st.live_call),
+                        row.loads, row.dirty, row.dirty_pages, row.changed,
+                        class_letters(row.classes), class_letters(row.classes_changed), u8::from(row.late_differs),
+                        base.buffers.len(), base.flat_srt.len(), v
                     ));
                 }
                 rows.push(row);
@@ -990,6 +894,28 @@ fn analyse(a: &Args) -> Result<(), String> {
         a.max_loads,
         t0.elapsed().as_secs_f64()
     );
+    #[cfg(feature = "variants")]
+    if let Some(cc) = &calls {
+        cc.finish().map_err(|e| e.to_string())?;
+    }
+    #[cfg(feature = "variants")]
+    if let (Some(fw), Some(p)) = (&forward, &a.forward_out) {
+        fw.write(p).map_err(|e| e.to_string())?;
+        eprintln!("{}", fw.summary());
+    }
+    #[cfg(feature = "variants")]
+    for (e, n) in &vstate.failures {
+        eprintln!("variant not made: {n} programs: {e}");
+    }
+    let mut errs: Vec<(String, usize)> = WALK_ERRORS.with(|n| n.borrow().clone()).into_iter().collect();
+    errs.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for (e, n) in errs.iter().take(20) {
+        eprintln!("walk error: {n}x {e}");
+    }
+    #[cfg(feature = "variants")]
+    for (e, n) in vcheck::notes() {
+        eprintln!("variant walk failure: {n}x {e}");
+    }
     if let Some(p) = &a.out {
         let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
         writeln!(f, "{}", StageRow::HEADER).map_err(|e| e.to_string())?;
@@ -999,7 +925,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     }
     if let Some(p) = &a.variant {
         let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
-        writeln!(f, "set\tframe\top\tkind\tprogram\tloads\tv_loads\tdirty\tv_dirty\tdirty_pages\tv_dirty_pages\tchanged\tv_changed\tclasses\tv_classes\tlate_differs\tv_late_differs\tbuffers\tv_buffers\tflat\tv_flat\tclasses_changed\tremoved_buffer_specs\temit\tspec_projection").map_err(|e| e.to_string())?;
+        writeln!(f, "set\tframe\top\tkind\tprogram\tcall\tloads\tdirty\tdirty_pages\tchanged\tclasses\tclasses_changed\tlate_differs\tbuffers\tflat\t{}", VARIANT_HEADER).map_err(|e| e.to_string())?;
         for r in &vrows {
             writeln!(f, "{r}").map_err(|e| e.to_string())?;
         }
@@ -1129,4 +1055,847 @@ fn summarize(files: &[String]) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(feature = "variants")]
+const VARIANT_HEADER: &str = "v_loads\tv_dirty\tv_dirty_pages\tv_changed\tv_classes\tv_late_differs\tv_late_spec\tv_late_link\tv_buffers\tv_flat\tv_link\temit\tspec_projection\tlib_projection\tv_module";
+#[cfg(not(feature = "variants"))]
+const VARIANT_HEADER: &str = "";
+
+/// The variant check: the GPU-descriptor translation of each sensitive stage's program (recipes for
+/// stored programs, call programs linked live with the flags), walked over the same memory,
+/// perturbed, and walked over the GPU-produced (late) values.
+#[cfg(feature = "variants")]
+mod vcheck {
+    use super::*;
+    use psvi_gpudep::raw::{RawCall, RawPlan, RawProgram, RawRecipes};
+    use psvi_resolve::derive::ShaderMapping;
+    use psvi_shader::{HostProfile, PushWindow};
+    use std::path::Path;
+
+    pub struct Ctx<'a, 'c> {
+        pub map: &'a GuestMap<'c>,
+        pub all: &'a Arc<[AtomicU16]>,
+        pub case: &'a Case<'a>,
+        pub sd: &'a derive::StageDesc,
+        pub key_hash: u64,
+        pub live_call: bool,
+        pub base: &'a ResolvedStage,
+        pub dirty_before: &'a GpuDirty,
+        pub wb_pages: &'a HashSet<u64>,
+        pub max_loads: usize,
+        pub spirv_dir: Option<&'a Path>,
+        pub base_module: Option<u64>,
+        pub programs: &'a Programs,
+    }
+
+    enum Kind {
+        Plain {
+            program: RawProgram,
+            plan: Arc<Plan>,
+            raw_plan: RawPlan,
+            /// The default translation's plan (library projection), on first use.
+            base_plan: Option<Option<RawPlan>>,
+            index: u32,
+            window: PushWindow,
+        },
+        Call {
+            call: RawCall,
+            plans: HashMap<u64, Arc<Plan>>,
+        },
+    }
+
+    struct Variant {
+        kind: Kind,
+        emitted: BTreeSet<u64>,
+    }
+
+    pub struct State {
+        flags: u32,
+        profile: HostProfile,
+        raw: Option<RawRecipes>,
+        rmap: HashMap<u64, (u32, PushWindow)>,
+        maps: HashMap<u64, ShaderMapping>,
+        cache: HashMap<u64, Option<Variant>>,
+        pub failures: BTreeMap<String, usize>,
+        pub emit_max: usize,
+    }
+
+    type VWalk = (ResolvedStage, Vec<u64>, Vec<(u64, u32, u32)>, u64);
+
+    thread_local! {
+        static NOTES: std::cell::RefCell<BTreeMap<String, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    }
+
+    fn note(e: String) {
+        let e: String = e.chars().take(160).collect();
+        NOTES.with(|n| *n.borrow_mut().entry(e).or_default() += 1);
+    }
+
+    /// Variant link / plan failures seen (message, count).
+    pub fn notes() -> BTreeMap<String, usize> {
+        NOTES.with(|n| n.borrow().clone())
+    }
+
+    impl State {
+        pub fn new(
+            sp: &Path,
+            flags: u32,
+            profile: HostProfile,
+            registry: &Registry,
+            on: bool,
+        ) -> Result<Self, String> {
+            let mut rmap = HashMap::new();
+            let mut raw = None;
+            if on {
+                let path = psvi_shader::files::recipes_file(sp).ok_or("no recipes file")?;
+                let rc = psvi_shader::Recipes::open(&path).map_err(|e| e.to_string())?;
+                let n = rc.info().map_or(0, |i| i.variant_count);
+                for k in 0..n {
+                    if let Ok(r) = rc.get(k)
+                        && !r.code.is_empty()
+                        && r.input_info_usable
+                    {
+                        rmap.entry(r.key.packed_hash()).or_insert((k, r.window));
+                    }
+                }
+                raw = Some(RawRecipes::open(&path)?);
+            }
+            Ok(Self {
+                flags,
+                profile,
+                raw,
+                rmap,
+                maps: registry.maps.clone(),
+                cache: HashMap::new(),
+                failures: BTreeMap::new(),
+                emit_max: 1,
+            })
+        }
+
+        fn make(&mut self, ctx: &Ctx<'_, '_>) -> Result<Variant, String> {
+            let kind = if ctx.live_call {
+                let sd = ctx.sd;
+                let cf = sd.compute.ok_or("call program without compute fields")?;
+                let m = self.maps.get(&sd.code_addr).ok_or("no shader mapping")?;
+                let code = derive::code_words(m, &MapReader(ctx.map)).ok_or("code unreadable")?;
+                let fields = psvi_shader::ComputeInputFields {
+                    threads_num: cf.threads_num,
+                    lds_size_dwords: cf.lds_size_dwords,
+                    scratch_size_dwords: cf.scratch_size_dwords,
+                    host_subgroup_size: cf.host_subgroup_size,
+                    wave_size: cf.wave_size,
+                    workgroup_counts: cf.workgroup_counts,
+                    indirect_args_address: cf.indirect_args_address,
+                    thread_ids_num: cf.thread_ids_num as i32,
+                    workgroup_register: cf.workgroup_register as i32,
+                    float_mode: cf.float_mode as u8,
+                    group_id: cf.group_id.map(|g| g as u8),
+                    dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
+                    lds_storage: u8::from(cf.lds_storage),
+                    tg_size_en: u8::from(cf.tg_size_en),
+                    ..Default::default()
+                };
+                let info = psvi_shader::compute_input_info(&fields).map_err(|e| e.to_string())?;
+                let input = psvi_shader::TranslateInput {
+                    stage: sd.stage,
+                    code: &code,
+                    back_code: &[],
+                    input_info: &info,
+                    user_data: &sd.user_data,
+                    user_data_count: sd.user_data.len() as u32,
+                    user_data_base: 0,
+                    wave_size: sd.wave_size,
+                    shader_hash: sd.code_hash,
+                    static_state: &ctx.case.key.static_state,
+                };
+                Kind::Call {
+                    call: RawCall::new(&input, self.flags, self.profile)?,
+                    plans: HashMap::new(),
+                }
+            } else {
+                let (index, window) = *self.rmap.get(&ctx.key_hash).ok_or("no recipe")?;
+                let rc = self.raw.as_ref().ok_or("no recipes")?;
+                let program = rc.translate(index, self.flags, self.profile)?;
+                let raw_plan = program.plan()?;
+                let plan = Arc::new(raw_plan.to_plan()?);
+                Kind::Plain {
+                    program,
+                    plan,
+                    raw_plan,
+                    base_plan: None,
+                    index,
+                    window,
+                }
+            };
+            Ok(Variant {
+                kind,
+                emitted: BTreeSet::new(),
+            })
+        }
+
+        fn vwalk(var: &mut Variant, s: &mut WalkScratch, ctx: &Ctx<'_, '_>) -> Option<VWalk> {
+            match &mut var.kind {
+                Kind::Plain { plan, .. } => {
+                    let c = Case { plan, ..*ctx.case };
+                    walk(s, ctx.map, ctx.all, &c).map(|(r, l, t)| (r, l, t, 0))
+                }
+                Kind::Call { call, plans } => {
+                    let reader = MapReader(ctx.map);
+                    let load = |x| ctx.map.guard_load(x);
+                    let link = match WalkerGuard::scoped(ctx.all.clone(), &load, || {
+                        call.link(&ctx.sd.user_data, ctx.sd.code_addr, &reader)
+                    }) {
+                        Ok(Ok(l)) => l,
+                        Ok(Err(e)) => {
+                            note(format!("link: {e}"));
+                            return None;
+                        }
+                        Err(e) => {
+                            note(format!("link guard: {e}"));
+                            return None;
+                        }
+                    };
+                    let plan = match plans.get(&link.link_id) {
+                        Some(p) => p.clone(),
+                        None => {
+                            let p = match link.plan.to_plan() {
+                                Ok(p) => Arc::new(p),
+                                Err(e) => {
+                                    note(format!("plan: {e}"));
+                                    return None;
+                                }
+                            };
+                            plans.insert(link.link_id, p.clone());
+                            p
+                        }
+                    };
+                    let c = Case {
+                        plan: &plan,
+                        ..*ctx.case
+                    };
+                    walk(s, ctx.map, ctx.all, &c).map(|(r, l, t)| (r, l, t, link.link_id))
+                }
+            }
+        }
+
+        /// The variant columns of one stage (tab-separated, [`VARIANT_HEADER`]).
+        pub fn check(
+            &mut self,
+            s: &mut WalkScratch,
+            late: &mut LatePages<'_>,
+            ctx: &Ctx<'_, '_>,
+            walks: &mut u64,
+        ) -> String {
+            let dash = |emit: &str| format!("-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{emit}\t-\t-\t-");
+            if !self.cache.contains_key(&ctx.key_hash) {
+                let v = match self.make(ctx) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        *self.failures.entry(e).or_default() += 1;
+                        None
+                    }
+                };
+                self.cache.insert(ctx.key_hash, v);
+            }
+            let (flags, profile) = (self.flags, self.profile);
+            let Some(Some(var)) = self.cache.get_mut(&ctx.key_hash) else {
+                return dash("no-variant");
+            };
+            let Some((vs, vl, vt, vlink)) = Self::vwalk(var, s, ctx) else {
+                return dash("walk-failed");
+            };
+            *walks += 1;
+            let map = ctx.map;
+            let on_wb = |x: u64| ctx.wb_pages.contains(&(x & !(PAGE - 1)));
+            // Emit now, while a call program's current link is the release-time one.
+            let mut emit = "-".to_string();
+            let mut vmodule = "-".to_string();
+            let h = xxh(&vs.specialization) ^ vlink;
+            if var.emitted.len() < self.emit_max && !var.emitted.contains(&h) {
+                let window = match &var.kind {
+                    Kind::Plain { window, .. } => *window,
+                    Kind::Call { .. } => PushWindow {
+                        begin: ctx.sd.push_window.0,
+                        end: ctx.sd.push_window.1,
+                    },
+                };
+                let r = match &mut var.kind {
+                    Kind::Plain { program, .. } => program.emit(&vs.specialization, window, profile),
+                    Kind::Call { call, .. } => call.emit(vlink, &vs.specialization, window, profile),
+                };
+                var.emitted.insert(h);
+                match r {
+                    Ok(m) => {
+                        vmodule = format!("{:016x}", m.module_id);
+                        emit = "ok".into();
+                        if let Some(dir) = ctx.spirv_dir {
+                            let path = dir.join(format!("{:016x}-{:016x}-f{flags}.spv", ctx.sd.code_hash, m.module_id));
+                            let bytes: Vec<u8> = m.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            emit = if std::fs::write(&path, bytes).is_ok() { "written".into() } else { "write-failed".into() };
+                            if let Some(id) = ctx.base_module
+                                && let Ok(ix) = ctx.programs.store().find_module(id)
+                                && let Ok(bm) = ctx.programs.store().load_module(ix)
+                            {
+                                let bp = dir.join(format!("base-{:016x}-{id:016x}.spv", ctx.sd.code_hash));
+                                if !bp.exists() {
+                                    let b: Vec<u8> = bm.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+                                    let _ = std::fs::write(&bp, b);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        emit = format!("emit-failed:{}", e.replace(['\t', '\n'], " ").chars().take(160).collect::<String>());
+                    }
+                }
+            }
+            let vd: Vec<u64> = vl.iter().copied().filter(|&x| ctx.dirty_before.overlaps(x, 4)).collect();
+            let vtag: HashMap<u64, Tag> = vt
+                .iter()
+                .map(|&(ad, k, _)| (ad, if k == 1 { Tag::Forwarded } else { Tag::BranchOnly }))
+                .collect();
+            let mut vchanged = 0u32;
+            let mut classes = 0u8;
+            for &ad in vd.iter().take(ctx.max_loads) {
+                let mut cur = [0u8; 4];
+                if !map.read(ad, &mut cur) {
+                    continue;
+                }
+                let v = u32::from_le_bytes(cur);
+                if on_wb(ad) && late.dword(ad).is_some_and(|l| l != v) {
+                    vchanged += 1;
+                }
+                let mut effects = Vec::new();
+                let mut lf = BTreeSet::new();
+                for nv in [v.wrapping_add(1), if v != 0 { 0 } else { 0x7fff }, !v] {
+                    map.write(ad, &nv.to_le_bytes());
+                    effects.push(match Self::vwalk(var, s, ctx) {
+                        Some((alt, al, _, lk)) => {
+                            let mut e = diff(&vs, &vl, &alt, &al, ad, &mut lf);
+                            if lk != vlink {
+                                e.0 |= Effect::LINK;
+                            }
+                            e
+                        }
+                        None => Effect(Effect::FAIL),
+                    });
+                    *walks += 1;
+                    map.write(ad, &cur);
+                }
+                classes |= classify(vtag.get(&ad).copied().unwrap_or_default(), &effects).bit();
+            }
+            // Late walk: every dirty load on a write-back page at its capture-end value, path
+            // changes followed (as for the base walk).
+            let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
+            let mut loads = vl.clone();
+            let mut last: Option<(ResolvedStage, u64)> = None;
+            let mut late_failed = false;
+            for _ in 0..4 {
+                let mut changed = false;
+                for &x in &loads {
+                    if !seen.insert(x) || !ctx.dirty_before.overlaps(x, 4) || !on_wb(x) {
+                        continue;
+                    }
+                    let mut c = [0u8; 4];
+                    if !map.read(x, &mut c) {
+                        continue;
+                    }
+                    if let Some(l) = late.dword(x)
+                        && l.to_le_bytes() != c
+                    {
+                        saved.push((x, c));
+                        map.write(x, &l.to_le_bytes());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                match Self::vwalk(var, s, ctx) {
+                    Some((s2, l2, _, lk)) => {
+                        *walks += 1;
+                        loads = l2;
+                        last = Some((s2, lk));
+                    }
+                    None => {
+                        late_failed = true;
+                        break;
+                    }
+                }
+            }
+            for &(x, c) in saved.iter().rev() {
+                map.write(x, &c);
+            }
+            let (late_differs, late_spec, late_link) = match (&last, late_failed) {
+                (_, true) => (true, true, true),
+                (Some((l, lk)), _) => (!same_core(l, &vs), l.specialization != vs.specialization, *lk != vlink),
+                (None, _) => (false, false, false),
+            };
+            let projection = psvi_gpudep::spec_projection_detail(&ctx.base.specialization, &vs.specialization)
+                .unwrap_or("undecodable");
+            let lib_projection = match &mut var.kind {
+                Kind::Plain {
+                    raw_plan,
+                    base_plan,
+                    index,
+                    ..
+                } => {
+                    let raw = self.raw.as_ref();
+                    let bp = base_plan.get_or_insert_with(|| {
+                        raw.and_then(|rc| rc.translate(*index, 0, profile).ok())
+                            .and_then(|p| p.plan().ok())
+                    });
+                    match bp {
+                        None => "no-base".to_string(),
+                        Some(bp) => match raw_plan.project_from(bp, &ctx.base.specialization) {
+                            Ok(p) if p == vs.specialization => "equal".into(),
+                            Ok(p) => format!("differs:{}", psvi_gpudep::spec_field_diff(&p, &vs.specialization)),
+                            Err(e) => format!("failed:{}", e.replace(['\t', '\n'], " ").chars().take(80).collect::<String>()),
+                        },
+                    }
+                }
+                Kind::Call { .. } => "call".into(),
+            };
+            format!(
+                "{}\t{}\t{}\t{vchanged}\t{}\t{}\t{}\t{}\t{}\t{}\t{vlink:016x}\t{emit}\t{projection}\t{lib_projection}\t{vmodule}",
+                vl.len(),
+                vd.len(),
+                vd.iter().filter(|&&x| on_wb(x)).count(),
+                class_letters(classes),
+                u8::from(late_differs),
+                u8::from(late_spec),
+                u8::from(late_link),
+                vs.buffers.len(),
+                vs.flat_srt.len(),
+            )
+        }
+    }
+}
+
+/// Class (a) plan facts ([`psvi_gpudep::ForwardCopy`]) of the base walks, with an exactness check:
+/// every copied word equals the guest dword at its address at release.
+#[cfg(feature = "variants")]
+mod fwd {
+    use super::*;
+    use psvi_gpudep::raw::{RawStore, plan_forwarded_words};
+    use psvi_gpudep::{ForwardRefusal, forward_copies};
+    use std::path::Path;
+
+    pub struct Facts {
+        store: Option<RawStore>,
+        words: HashMap<usize, Vec<u32>>,
+        slots: HashMap<u64, Vec<u32>>,
+        rows: Vec<String>,
+        /// tags, copies, not-in-plan, host-read, value mismatches, changed loads covered by copies,
+        /// changed loads in total, stages with copies.
+        pub n: [u64; 8],
+    }
+
+    impl Facts {
+        pub fn new(sp: &Path) -> Result<Self, String> {
+            let dir = if sp.is_file() { sp.parent().map(Path::to_path_buf).unwrap_or_default() } else { sp.to_path_buf() };
+            let store = std::fs::read_dir(&dir)
+                .ok()
+                .and_then(|d| d.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "shaders")))
+                .and_then(|p| RawStore::open(&p).ok());
+            Ok(Self { store, words: HashMap::new(), slots: HashMap::new(), rows: Vec::new(), n: [0; 8] })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn stage(
+            &mut self,
+            set: &str,
+            frame: u32,
+            op: u32,
+            program: u64,
+            plan: &Arc<Plan>,
+            module: Option<u64>,
+            base: &ResolvedStage,
+            tags: &[(u64, u32, u32)],
+            map: &GuestMap<'_>,
+            writers: &Writers,
+            changed: &HashSet<u64>,
+            index: u32,
+        ) {
+            let fw: Vec<(u64, u32)> = tags.iter().filter(|t| t.1 == 1).map(|t| (t.0, t.2)).collect();
+            self.n[6] += changed.len() as u64;
+            if fw.is_empty() {
+                return;
+            }
+            self.n[0] += fw.len() as u64;
+            let words = self
+                .words
+                .entry(Arc::as_ptr(plan) as usize)
+                .or_insert_with(|| plan_forwarded_words(plan).unwrap_or_default());
+            let store = self.store.as_ref();
+            let slots = match module {
+                Some(m) => self.slots.entry(m).or_insert_with(|| store.and_then(|s| s.host_slots(m)).unwrap_or_default()),
+                None => &mut Vec::new(),
+            };
+            let (copies, refused) = forward_copies(&fw, words, slots, |a| writers.find(a).map(|w| w.0));
+            for (_, r) in &refused {
+                match r {
+                    ForwardRefusal::NotInPlan => self.n[2] += 1,
+                    ForwardRefusal::HostRead => self.n[3] += 1,
+                }
+            }
+            if !copies.is_empty() {
+                self.n[7] += 1;
+            }
+            for c in &copies {
+                self.n[1] += 1;
+                let mut b = [0u8; 4];
+                let guest = map.read(c.address, &mut b).then(|| u32::from_le_bytes(b));
+                let flat = base.flat_srt.get(c.flat_word as usize).copied();
+                let exact = guest.is_some() && guest == flat;
+                if !exact {
+                    self.n[4] += 1;
+                }
+                if changed.contains(&c.address) {
+                    self.n[5] += 1;
+                }
+                let p = writers.find(c.address);
+                self.rows.push(format!(
+                    "{set}\t{frame}\t{op}\t{program:016x}\t{}\t{:#x}\t{}\t{}\t{}\t{}",
+                    c.flat_word,
+                    c.address,
+                    p.map_or("-".to_string(), |p| format!("{}:{:016x}:{}", index - p.0, p.1, p.2)),
+                    u8::from(exact),
+                    u8::from(changed.contains(&c.address)),
+                    refused.len()
+                ));
+            }
+        }
+
+        pub fn write(&self, p: &Path) -> std::io::Result<()> {
+            let mut f = std::fs::File::create(p)?;
+            writeln!(f, "set\tframe\top\tprogram\tflat_word\taddress\tproducer(dist:prog:kind)\texact\tchanged\trefused_in_stage")?;
+            for r in &self.rows {
+                writeln!(f, "{r}")?;
+            }
+            Ok(())
+        }
+
+        pub fn summary(&self) -> String {
+            let n = &self.n;
+            format!(
+                "forward facts: {} forwarded tags, {} GPU copies in {} stages (refused: {} not in plan, {} host-read), {} copies whose word differs from the guest dword, {} of {} late-changed dirty loads are copied words",
+                n[0], n[1], n[7], n[2], n[3], n[4], n[5], n[6]
+            )
+        }
+    }
+}
+
+/// Call-program cases: kyty_shader_call_link_emit (from the link's function code, no memory)
+/// against the live path (kyty_shader_call_program_emit after a link), resolve's module id and the
+/// oracle's; one SPIR-V file per distinct module and a case file for the C test.
+#[cfg(feature = "variants")]
+mod ccase {
+    use super::*;
+    use psvi_gpudep::raw::RawCall;
+    use psvi_resolve::derive::ShaderMapping;
+    use psvi_shader::{HostProfile, PushWindow};
+    use std::path::Path;
+
+    pub struct Cases {
+        dir: PathBuf,
+        profile: HostProfile,
+        maps: HashMap<u64, ShaderMapping>,
+        calls: HashMap<u64, Option<(RawCall, Vec<u32>, Vec<u8>)>>,
+        seen: HashSet<(u64, u64)>,
+        lines: Vec<String>,
+        /// stages, links failed, emits failed, live == link_emit (id+SPIR-V), id == resolve's,
+        /// id == oracle's (of stages with an oracle module), stages with an oracle module, spec == resolve walk.
+        pub n: [u64; 8],
+        /// Unstored modules: stages, not made, id == resolve's, id == oracle's, distinct.
+        pub u: [u64; 5],
+        fails: BTreeMap<String, usize>,
+    }
+
+    fn hex32(v: &[u32]) -> String {
+        if v.is_empty() {
+            return "-".into();
+        }
+        v.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(",")
+    }
+
+    fn hex8(v: &[u8]) -> String {
+        if v.is_empty() {
+            return "-".into();
+        }
+        v.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    impl Cases {
+        pub fn new(dir: &Path, profile: HostProfile, registry: &Registry) -> Result<Self, String> {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            Ok(Self {
+                dir: dir.to_path_buf(),
+                profile,
+                maps: registry.maps.clone(),
+                calls: HashMap::new(),
+                seen: HashSet::new(),
+                lines: Vec::new(),
+                n: [0; 8],
+                u: [0; 5],
+                fails: BTreeMap::new(),
+            })
+        }
+
+        fn fail(&mut self, e: String) {
+            *self.fails.entry(e.chars().take(140).collect()).or_default() += 1;
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn stage(
+            &mut self,
+            s: &mut WalkScratch,
+            map: &GuestMap<'_>,
+            all: &Arc<[AtomicU16]>,
+            case: &Case<'_>,
+            sd: &derive::StageDesc,
+            r: &ResolvedStage,
+            oracle_module: Option<u64>,
+            set: &str,
+            frame: u32,
+            op: u32,
+        ) {
+            self.n[0] += 1;
+            let profile = self.profile;
+            let key = case.key.packed_hash();
+            if !self.calls.contains_key(&key) {
+                let made = (|| -> Option<(RawCall, Vec<u32>, Vec<u8>)> {
+                    let cf = sd.compute?;
+                    let m = self.maps.get(&sd.code_addr)?;
+                    let code = derive::code_words(m, &MapReader(map))?;
+                    let fields = psvi_shader::ComputeInputFields {
+                        threads_num: cf.threads_num,
+                        lds_size_dwords: cf.lds_size_dwords,
+                        scratch_size_dwords: cf.scratch_size_dwords,
+                        host_subgroup_size: cf.host_subgroup_size,
+                        wave_size: cf.wave_size,
+                        workgroup_counts: cf.workgroup_counts,
+                        indirect_args_address: cf.indirect_args_address,
+                        thread_ids_num: cf.thread_ids_num as i32,
+                        workgroup_register: cf.workgroup_register as i32,
+                        float_mode: cf.float_mode as u8,
+                        group_id: cf.group_id.map(|g| g as u8),
+                        dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
+                        lds_storage: u8::from(cf.lds_storage),
+                        tg_size_en: u8::from(cf.tg_size_en),
+                        ..Default::default()
+                    };
+                    let info = psvi_shader::compute_input_info(&fields).ok()?;
+                    let input = psvi_shader::TranslateInput {
+                        stage: sd.stage,
+                        code: &code,
+                        back_code: &[],
+                        input_info: &info,
+                        user_data: &sd.user_data,
+                        user_data_count: sd.user_data.len() as u32,
+                        user_data_base: 0,
+                        wave_size: sd.wave_size,
+                        shader_hash: sd.code_hash,
+                        static_state: &case.key.static_state,
+                    };
+                    let call = RawCall::new(&input, 0, profile).ok()?;
+                    Some((call, code, info))
+                })();
+                self.calls.insert(key, made);
+            }
+            let Some(Some((call, code, info))) = self.calls.get_mut(&key) else {
+                self.n[1] += 1;
+                return;
+            };
+            let reader = MapReader(map);
+            let load = |x| map.guard_load(x);
+            let link = match WalkerGuard::scoped(all.clone(), &load, || call.link(&sd.user_data, sd.code_addr, &reader)) {
+                Ok(Ok(l)) => l,
+                _ => {
+                    self.n[1] += 1;
+                    return;
+                }
+            };
+            let Ok(plan) = link.plan.to_plan().map(Arc::new) else {
+                self.n[1] += 1;
+                return;
+            };
+            let c2 = Case { plan: &plan, ..*case };
+            let Some((w, _, _)) = walk(s, map, all, &c2) else {
+                self.n[1] += 1;
+                return;
+            };
+            if w.specialization == r.specialization {
+                self.n[7] += 1;
+            }
+            let window = PushWindow {
+                begin: sd.push_window.0,
+                end: sd.push_window.1,
+            };
+            let live = call.emit(link.link_id, &w.specialization, window, profile);
+            let input = psvi_shader::TranslateInput {
+                stage: sd.stage,
+                code,
+                back_code: &[],
+                input_info: info,
+                user_data: &sd.user_data,
+                user_data_count: sd.user_data.len() as u32,
+                user_data_base: 0,
+                wave_size: sd.wave_size,
+                shader_hash: sd.code_hash,
+                static_state: &case.key.static_state,
+            };
+            let off = psvi_shader::call_link_emit(&input, 0, profile, &link.function_code, &[], &w.specialization, window, false);
+            let (live, off) = match (live, off) {
+                (Ok(l), Ok((m, _))) => (l, m),
+                (Err(e), _) => {
+                    self.n[2] += 1;
+                    self.fail(format!("live emit: {e}"));
+                    return;
+                }
+                (_, Err(e)) => {
+                    self.n[2] += 1;
+                    self.fail(format!("call_link_emit: {e}"));
+                    return;
+                }
+            };
+            let oid = off.info().map_or(0, |i| i.module_id);
+            let same = live.module_id == oid && live.spirv.as_slice() == off.spirv();
+            if same {
+                self.n[3] += 1;
+            }
+            if r.module_id == Some(oid) {
+                self.n[4] += 1;
+            }
+            if let Some(o) = oracle_module {
+                self.n[6] += 1;
+                if o == oid {
+                    self.n[5] += 1;
+                }
+            }
+            if self.seen.insert((sd.code_hash, oid)) {
+                let bytes: Vec<u8> = off.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(self.dir.join(format!("{:016x}_{oid:016x}.spv", sd.code_hash)), &bytes);
+                self.lines.push(format!(
+                    "{set}\t{frame}\t{op}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{oid:016x}\t{:016x}\t{:016x}\t{}",
+                    sd.stage,
+                    sd.code_hash,
+                    sd.wave_size,
+                    hex32(code),
+                    hex32(&sd.user_data),
+                    hex32(&case.key.static_state),
+                    hex8(info),
+                    hex32(&link.function_code),
+                    hex8(&w.specialization),
+                    format_args!("{}:{}", window.begin, window.end),
+                    r.module_id.unwrap_or(0),
+                    oracle_module.unwrap_or(0),
+                    xxh(&bytes) as u32 as u64 | ((u64::from(same)) << 63),
+                ));
+            }
+        }
+
+        /// A stage whose module the store lacks (e.g. an indirect dispatch whose thread dimensions
+        /// stay in GPU memory: its key holds the argument address and the reference never compiled
+        /// it): kyty_shader_translate + kyty_shader_emit from the stage inputs must give resolve's id.
+        pub fn unstored(
+            &mut self,
+            map: &GuestMap<'_>,
+            case: &Case<'_>,
+            sd: &derive::StageDesc,
+            r: &ResolvedStage,
+            id: u64,
+            oracle_module: Option<u64>,
+        ) {
+            self.u[0] += 1;
+            let Some(cf) = sd.compute else {
+                self.u[1] += 1;
+                return;
+            };
+            let made = (|| -> Result<(u64, Vec<u32>), String> {
+                let m = self.maps.get(&sd.code_addr).ok_or("no mapping")?;
+                let code = derive::code_words(m, &MapReader(map)).ok_or("code unreadable")?;
+                let fields = psvi_shader::ComputeInputFields {
+                    threads_num: cf.threads_num,
+                    lds_size_dwords: cf.lds_size_dwords,
+                    scratch_size_dwords: cf.scratch_size_dwords,
+                    host_subgroup_size: cf.host_subgroup_size,
+                    wave_size: cf.wave_size,
+                    workgroup_counts: cf.workgroup_counts,
+                    indirect_args_address: cf.indirect_args_address,
+                    thread_ids_num: cf.thread_ids_num as i32,
+                    workgroup_register: cf.workgroup_register as i32,
+                    float_mode: cf.float_mode as u8,
+                    group_id: cf.group_id.map(|g| g as u8),
+                    dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
+                    lds_storage: u8::from(cf.lds_storage),
+                    tg_size_en: u8::from(cf.tg_size_en),
+                    ..Default::default()
+                };
+                let info = psvi_shader::compute_input_info(&fields).map_err(|e| e.to_string())?;
+                let input = psvi_shader::TranslateInput {
+                    stage: sd.stage,
+                    code: &code,
+                    back_code: &[],
+                    input_info: &info,
+                    user_data: &sd.user_data,
+                    user_data_count: sd.user_data.len() as u32,
+                    user_data_base: 0,
+                    wave_size: sd.wave_size,
+                    shader_hash: sd.code_hash,
+                    static_state: &case.key.static_state,
+                };
+                let p = psvi_shader::translate(&input, self.profile).map_err(|e| e.to_string())?;
+                let window = PushWindow {
+                    begin: sd.push_window.0,
+                    end: sd.push_window.1,
+                };
+                let m = p.emit(&r.specialization, window, self.profile).map_err(|e| e.to_string())?;
+                Ok((m.info().map_or(0, |i| i.module_id), m.spirv().to_vec()))
+            })();
+            match made {
+                Ok((mid, spirv)) => {
+                    if mid == id {
+                        self.u[2] += 1;
+                    }
+                    if oracle_module.is_some_and(|o| o == mid) {
+                        self.u[3] += 1;
+                    }
+                    if self.seen.insert((sd.code_hash, mid)) {
+                        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let _ = std::fs::write(self.dir.join(format!("u_{:016x}_{mid:016x}.spv", sd.code_hash)), &bytes);
+                        self.u[4] += 1;
+                    }
+                }
+                Err(e) => {
+                    self.u[1] += 1;
+                    self.fail(format!("unstored: {e}"));
+                }
+            }
+        }
+
+        pub fn finish(&self) -> std::io::Result<()> {
+            let u = &self.u;
+            eprintln!(
+                "unstored modules: {} stages, {} not made (graphics or error), id == resolve's {}, id == oracle's {}, {} distinct",
+                u[0], u[1], u[2], u[3], u[4]
+            );
+            let mut f = std::fs::File::create(self.dir.join("cases.tsv"))?;
+            writeln!(f, "set\tframe\top\tstage\thash\twave\tcode\tuser_data\tstatic_state\tinput_info\tfunction_code\tspecialization\twindow\tmodule_id\tresolve_id\toracle_id\tspirv_fnv(bit63=live equal)")?;
+            for l in &self.lines {
+                writeln!(f, "{l}")?;
+            }
+            let n = &self.n;
+            eprintln!(
+                "call cases: {} stages, {} link/walk failed, {} emit failed; call_link_emit == live link+emit {}; id == resolve's {}; id == oracle's {} of {} with an oracle module; link walk spec == resolve walk {}; {} distinct modules",
+                n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], self.lines.len()
+            );
+            for (e, k) in &self.fails {
+                eprintln!("call case failure: {k}x {e}");
+            }
+            Ok(())
+        }
+    }
 }
