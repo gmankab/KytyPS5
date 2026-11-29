@@ -263,10 +263,74 @@ pub fn rss_line(stage: &str) -> String {
     )
 }
 
+/// The fixed stop of earlier runs (the whole 12 GB card).
+const VRAM_STOP_MAX: u64 = 12 << 30;
+/// Headroom kept under the driver's budget by the default stop.
+const VRAM_STOP_MARGIN: u64 = 512 << 20;
+
+/// Device-local use (bytes, `VK_EXT_memory_budget` usage of this process) above which a GPU run
+/// stops. `stop_mib`: `PSVI_VRAM_STOP_MIB` when set (an explicit limit). Default: the smaller of
+/// 12 GiB and the driver's device-local budget less 512 MiB. The budget already leaves out what
+/// other processes hold (the desktop on the card that drives the display), so on a 12 GB card a
+/// fixed 12 GiB could never trip; on cards with a budget above 12.5 GiB the stop stays 12 GiB.
+/// A budget of 0 (unknown) keeps 12 GiB.
+#[must_use]
+pub fn vram_stop_limit(device_local_budget: u64, stop_mib: Option<&str>) -> u64 {
+    if let Some(m) = stop_mib
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|m| *m > 0)
+    {
+        return m << 20;
+    }
+    if device_local_budget == 0 {
+        return VRAM_STOP_MAX;
+    }
+    VRAM_STOP_MAX.min(device_local_budget.saturating_sub(VRAM_STOP_MARGIN))
+}
+
+/// [`vram_stop_limit`] of a live budget with `PSVI_VRAM_STOP_MIB` from the environment.
+#[must_use]
+pub fn vram_stop(budget: &psvi_vk::MemoryBudget) -> u64 {
+    vram_stop_limit(
+        budget.device_local_budget(),
+        std::env::var("PSVI_VRAM_STOP_MIB").ok().as_deref(),
+    )
+}
+
+/// Bytes this process uses in heaps that are not device-local (system RAM), from the budget.
+#[must_use]
+pub fn host_heap_usage(budget: &psvi_vk::MemoryBudget) -> u64 {
+    budget
+        .heaps
+        .iter()
+        .filter(|h| !h.device_local)
+        .map(|h| h.usage)
+        .sum()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_stop_follows_the_budget() {
+        const G: u64 = 1 << 30;
+        const M: u64 = 1 << 20;
+        // RTX 4070 Ti with the desktop: budget 10.96 GiB -> stop 10.46 GiB (not 12).
+        assert_eq!(
+            vram_stop_limit(11_771_314_176, None),
+            11_771_314_176 - 512 * M
+        );
+        // RTX 5060 Ti: budget 14.92 GiB -> the old 12 GiB stays.
+        assert_eq!(vram_stop_limit(16_024_338_432, None), 12 * G);
+        // Explicit limit wins, also above the budget; junk and 0 are ignored.
+        assert_eq!(vram_stop_limit(16 * G, Some("9728")), 9728 * M);
+        assert_eq!(vram_stop_limit(16 * G, Some("x")), 12 * G);
+        assert_eq!(vram_stop_limit(16 * G, Some("0")), 12 * G);
+        // Unknown budget, tiny budget.
+        assert_eq!(vram_stop_limit(0, None), 12 * G);
+        assert_eq!(vram_stop_limit(256 * M, None), 0);
+    }
 
     #[test]
     fn caps_refuse_huge_counts() {

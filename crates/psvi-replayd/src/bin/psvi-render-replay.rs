@@ -61,7 +61,6 @@ use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
 const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE]";
-const VRAM_REFUSE: u64 = 12 << 30;
 
 /// Whether the environment variable `k` is `1`.
 fn env_on(k: &str) -> bool {
@@ -1575,6 +1574,10 @@ fn main() -> ExitCode {
                         // type 4 spans the whole VRAM heap); these move them to system RAM.
                         staging_system_ram: env_on("PSVI_STAGING_SYSTEM_RAM"),
                         arena_system_ram: env_on("PSVI_ARENA_SYSTEM_RAM"),
+                        // Device-local use checked once a unit's resources exist, before its
+                        // submit: the setup of one unit (heap, seed and frame textures) can
+                        // add several GiB.
+                        vram_stop: psvi_firstpix::safety::vram_stop(&c.memory_budget()),
                         record: psvi_record::RecordConfig {
                             threads: 4,
                             split_draws: 256,
@@ -2137,9 +2140,14 @@ fn main() -> ExitCode {
                         }
                         // What the indirect guard did in this unit (pre-submit log).
                         let _ = r.device.as_mut().and_then(|d| d.guard_summary());
-                        let vram = c.memory_budget().device_local_usage();
-                        if vram > VRAM_REFUSE {
-                            return Err(format!("VRAM {} MiB over the limit after {label}: stopping", vram >> 20));
+                        let b = c.memory_budget();
+                        let (vram, stop) = (b.device_local_usage(), psvi_firstpix::safety::vram_stop(&b));
+                        if vram > stop {
+                            return Err(format!(
+                                "VRAM {} MiB over the {} MiB limit after {label}: stopping",
+                                vram >> 20,
+                                stop >> 20
+                            ));
                         }
                     }
                 }
@@ -2410,18 +2418,33 @@ fn main() -> ExitCode {
                     .wait(v, Some(std::time::Duration::from_secs(10)))
                     .map_err(|e| format!("unit wait after {label}: {e}"))?;
                 let _ = r.device.as_mut().and_then(|d| d.guard_summary());
-                let vram = c.memory_budget().device_local_usage();
-                println!("    vram after pass {}: {} MiB", chain[ci].pass, vram >> 20);
-                if vram > VRAM_REFUSE {
-                    let d = r.device.as_ref();
+                let b = c.memory_budget();
+                let (vram, stop) = (b.device_local_usage(), psvi_firstpix::safety::vram_stop(&b));
+                // What the textures took by placement, and what the driver charges to the
+                // system-RAM heaps: host-memory textures should show up there, not in VRAM.
+                let d = r.device.as_ref();
+                let parts = format!(
+                    "heap textures {} MiB device-local + {} MiB host, texture cache {} + {} MiB, frame textures {} + {} MiB; system-RAM heaps {} MiB",
+                    d.map_or(0, |d| d.heap.vram_bytes >> 20),
+                    d.map_or(0, |d| d.heap.host_bytes >> 20),
+                    d.map_or(0, |d| d.cache.vram_bytes >> 20),
+                    d.map_or(0, |d| d.cache.host_bytes >> 20),
+                    d.map_or(0, |d| d.tex_vram_bytes >> 20),
+                    d.map_or(0, |d| d.tex_host_bytes >> 20),
+                    psvi_firstpix::safety::host_heap_usage(&b) >> 20
+                );
+                println!(
+                    "    vram after pass {}: {} MiB (stop {} MiB, budget {} MiB; {parts})",
+                    chain[ci].pass,
+                    vram >> 20,
+                    stop >> 20,
+                    b.device_local_budget() >> 20
+                );
+                if vram > stop {
                     return Err(format!(
-                        "VRAM {} MiB over the limit after {label}: stopping (heap textures {} MiB device-local, texture cache {} MiB device-local + {} MiB host, frame textures {} MiB device-local + {} MiB host)",
+                        "VRAM {} MiB over the {} MiB limit after {label}: stopping ({parts})",
                         vram >> 20,
-                        d.map_or(0, |d| d.heap.vram_bytes >> 20),
-                        d.map_or(0, |d| d.cache.vram_bytes >> 20),
-                        d.map_or(0, |d| d.cache.host_bytes >> 20),
-                        d.map_or(0, |d| d.tex_vram_bytes >> 20),
-                        d.map_or(0, |d| d.tex_host_bytes >> 20)
+                        stop >> 20
                     ));
                 }
                 let h = psvi_firstpix::safety::kernel_hits();
