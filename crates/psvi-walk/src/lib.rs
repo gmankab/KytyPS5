@@ -5,12 +5,14 @@
 
 pub mod exec;
 pub mod format;
+mod indirect;
 pub mod materialize;
 pub mod old;
 pub mod partition;
 pub mod program;
 
 pub use exec::{Config, Inputs, WalkContext, WalkError, WalkMemory, WalkOutput};
+pub use materialize::{Descriptor, HeapRequest, HeapRows, ImageHeap};
 pub use program::Program;
 
 #[derive(Debug, thiserror::Error)]

@@ -1,7 +1,7 @@
 //! The executor: one [`WalkContext`] per thread, no global state, no allocation per walk after
 //! warm-up. Semantics: see `program` (module docs); reference: SrtWalker.cpp:1119-1794.
 
-use crate::materialize::{self, Descriptor, Materialized};
+use crate::materialize::{self, Descriptor, Env, HeapRows, ImageHeap, IndirectTable, Materialized};
 use crate::program::{AluOp, GATE_ALWAYS, INVALID, LoadKind, Node, Op, Operand, Program, Range};
 
 /// Guest memory as the walk sees it. Unreadable dwords read as 0 (the reference's fault handler
@@ -14,15 +14,42 @@ pub trait WalkMemory {
     fn page(&self, _page: u64) -> Option<&[u32; 1024]> {
         None
     }
+    /// The materialization rules' table reads (`read_specialization_memory`): `out.len()` dwords
+    /// at `address` (any alignment); false when some byte is unreadable.
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        for (k, o) in out.iter_mut().enumerate() {
+            let a = address + 4 * k as u64;
+            let sh = (a & 3) * 8;
+            let lo = match self.read_dword(a & !3) {
+                Some(v) => v,
+                None => return false,
+            };
+            *o = if sh == 0 {
+                lo
+            } else {
+                let hi = match self.read_dword((a & !3) + 4) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                ((u64::from(lo) | (u64::from(hi) << 32)) >> sh) as u32
+            };
+        }
+        true
+    }
 }
 
 /// Per-walk inputs (the root inputs of a cache key, together with `Program::user_data_used`).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Inputs<'a> {
     pub user_data: &'a [u32],
     pub shader_base: u64,
     /// Guest address of an indirect dispatch's arguments (0: none).
     pub indirect_args_address: u64,
+    /// A direct dispatch's workgroup counts (indirect roots keyed by the workgroup ID).
+    pub workgroup_counts: Option<[u32; 3]>,
+    /// The host's resident image heap and heap-row reports (indirect roots only).
+    pub image_heap: Option<&'a dyn ImageHeap>,
+    pub heap_rows: Option<&'a dyn HeapRows>,
 }
 
 /// Translation switches the materialization rules depend on (process-wide in the reference).
@@ -36,6 +63,24 @@ pub struct Config {
     /// Keep every load as (address, value) and the node that made it (verification, cache
     /// keys). Off: only the coalesced load ranges are kept (what the GPU-dependence check needs).
     pub record_values: bool,
+    /// `KYTY_FINITE_BUFFER_DESCRIPTORS=1`
+    pub finite_buffer_descriptors: bool,
+    /// `KYTY_INDIRECT_FORMATTED_STORES=1`
+    pub indirect_formatted_stores: bool,
+}
+
+impl Config {
+    /// The translation switches from the process environment (as the reference reads them).
+    pub fn from_env() -> Self {
+        let on = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && !v.starts_with('0'));
+        let one = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        Self {
+            f16_store_clamp: on("KYTY_F16_STORE_CLAMP"),
+            finite_buffer_descriptors: one("KYTY_FINITE_BUFFER_DESCRIPTORS"),
+            indirect_formatted_stores: one("KYTY_INDIRECT_FORMATTED_STORES"),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Config {
@@ -44,6 +89,8 @@ impl Default for Config {
             f16_store_clamp: false,
             max_depth: 4096,
             record_values: true,
+            finite_buffer_descriptors: false,
+            indirect_formatted_stores: false,
         }
     }
 }
@@ -60,29 +107,29 @@ pub enum WalkError {
     TooDeep,
 }
 
-const UNEVALUATED: u8 = 0;
-const RUNNING: u8 = 1;
-const KNOWN: u8 = 2;
-const PHI_FIRST: u8 = 3;
+pub(crate) const UNEVALUATED: u8 = 0;
+pub(crate) const RUNNING: u8 = 1;
+pub(crate) const KNOWN: u8 = 2;
+pub(crate) const PHI_FIRST: u8 = 3;
 
 /// Per-thread walk state (grow-only buffers).
 #[derive(Default)]
 pub struct WalkContext {
     pub config: Config,
-    state: Vec<u8>,
-    slot: Vec<u64>,
-    reach: Vec<u8>,
-    active: Vec<u8>,
-    flat: Vec<u32>,
-    desc: Vec<[u32; 8]>,
-    desc_known: Vec<bool>,
-    outputs: Vec<u64>,
-    loads: Vec<(u64, u32)>,
-    load_nodes: Vec<u32>,
-    ranges: Vec<(u64, u32)>,
-    calls: Vec<Option<u64>>,
-    pages: Vec<u64>,
-    mat: Materialized,
+    pub(crate) state: Vec<u8>,
+    pub(crate) slot: Vec<u64>,
+    pub(crate) reach: Vec<u8>,
+    pub(crate) active: Vec<u8>,
+    pub(crate) flat: Vec<u32>,
+    pub(crate) desc: Vec<[u32; 8]>,
+    pub(crate) desc_known: Vec<bool>,
+    pub(crate) outputs: Vec<u64>,
+    pub(crate) loads: Vec<(u64, u32)>,
+    pub(crate) load_nodes: Vec<u32>,
+    pub(crate) ranges: Vec<(u64, u32)>,
+    pub(crate) calls: Vec<Option<u64>>,
+    pub(crate) pages: Vec<u64>,
+    pub(crate) mat: Materialized,
     /// Statistics of the last walk.
     pub stats: WalkStats,
 }
@@ -96,7 +143,7 @@ pub struct WalkStats {
 
 /// What one walk produced; borrows the context until its next walk.
 pub struct WalkOutput<'c> {
-    ctx: &'c WalkContext,
+    pub(crate) ctx: &'c WalkContext,
 }
 
 impl<'c> WalkOutput<'c> {
@@ -112,6 +159,10 @@ impl<'c> WalkOutput<'c> {
     }
     pub fn flattened_srt(&self) -> &'c [u32] {
         &self.ctx.flat
+    }
+    /// Runtime-indexed indirect buffer tables.
+    pub fn indirect_tables(&self) -> &'c [IndirectTable] {
+        &self.ctx.mat.tables
     }
     /// Serialized specialization (byte-identical to the reference's `ResourceSpecialization`).
     pub fn specialization(&self) -> &'c [u8] {
@@ -258,37 +309,29 @@ impl WalkContext {
             self.pages.sort_unstable();
             self.pages.dedup();
         }
-        // Indirect dispatch arguments (MaterializeResources :2028-2050).
-        let mut indirect_read = None;
-        if inputs.indirect_args_address != 0
-            && p.workgroup_sources
-                .iter()
-                .any(|&s| self.active[s as usize] != 0)
-        {
-            let a = inputs.indirect_args_address;
-            if a & 3 != 0 || (0..3).any(|k| mem.read_dword(a + 4 * k).is_none()) {
-                return Err(WalkError::Failed("indirect dispatch arguments unreadable"));
-            }
-            indirect_read = Some((a, 12));
-        }
         let walked = materialize::Walked {
             capture: p.capture_reads
                 || (inputs.indirect_args_address != 0 && !p.workgroup_sources.is_empty()),
-            indirect_read,
             active: &self.active[..na],
             desc: &self.desc[..ns],
             desc_known: &self.desc_known[..ns],
             outputs: &self.outputs,
-            flat: &self.flat,
             ranges: &self.ranges,
             user_data: inputs.user_data,
         };
-        materialize::materialize(p, &walked, &self.config, &mut self.mat)?;
+        let env = Env {
+            mem,
+            heap: inputs.image_heap,
+            rows: inputs.heap_rows,
+            workgroup_counts: inputs.workgroup_counts,
+            indirect_args_address: inputs.indirect_args_address,
+        };
+        materialize::materialize(p, &walked, &env, &self.config, &mut self.flat, &mut self.mat)?;
         Ok(WalkOutput { ctx: self })
     }
 }
 
-fn resize(v: &mut Vec<u8>, n: usize) {
+pub(crate) fn resize(v: &mut Vec<u8>, n: usize) {
     if v.len() < n {
         v.resize(n, 0);
     }
@@ -704,7 +747,7 @@ fn f(v: u64) -> f32 {
 }
 
 /// Strict operations, bit-exact with the reference's x86 sequences (EmitStrict).
-fn alu(op: AluOp, a: [u64; 4]) -> Option<u64> {
+pub(crate) fn alu(op: AluOp, a: [u64; 4]) -> Option<u64> {
     use AluOp::*;
     let (x, y) = (a[0], a[1]);
     let (x32, y32) = (x as u32, y as u32);

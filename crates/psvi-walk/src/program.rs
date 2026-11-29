@@ -208,7 +208,7 @@ pub struct FlatRead {
     pub branch_only: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Source {
     pub words: [Operand; 8],
     pub count: u32,
@@ -216,6 +216,77 @@ pub struct Source {
     pub gates: Range,
     /// blocks listing it, into `lists`; empty: always active
     pub blocks: Range,
+    /// [`INVALID`], or the index of its indirect-descriptor description in `Program::indirect`
+    pub indirect: u32,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self {
+            words: [Operand::Unknown; 8],
+            count: 0,
+            gates: Range::default(),
+            blocks: Range::default(),
+            indirect: INVALID,
+        }
+    }
+}
+
+/// How an indirect root's selector keys are read (`SelectorRead`, ShaderIR.h): field meanings
+/// as in the reference; `rows` = (source, stride), `ranks` = (source, stride, offset).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Selector {
+    pub source: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub first_record: u32,
+    pub record_step: u32,
+    pub maximum: u32,
+    pub zero_above: u32,
+    pub bit_offset: u32,
+    pub bit_mask: u32,
+    pub global: bool,
+    pub bitset: bool,
+    pub rows: Option<[u32; 2]>,
+    pub byte_ranges: Vec<[u32; 2]>,
+    pub excluded: Option<u32>,
+    pub ranks: Option<[u32; 3]>,
+}
+
+/// Child pointers of a pointer table (`PointerTable`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PointerTable {
+    pub offset: u32,
+    pub stride: u32,
+    pub count: u32,
+    pub indexed: bool,
+}
+
+/// An indirect descriptor (`DescriptorSource::IndirectDescriptor`): the descriptor is selected
+/// on the GPU from a table; the materialization rules read the table's candidates
+/// (ResourceMaterialization.cpp:666-1260). Source indices are checked when used.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Indirect {
+    pub selector: Option<Selector>,
+    pub table_maximum: Option<u32>,
+    pub pointer_table: Option<PointerTable>,
+    pub table_source: u32,
+    pub table_offset: u32,
+    pub table_immediate: u32,
+    pub table_stride: u32,
+    pub table_record_bytes: u32,
+    pub table_scalar: bool,
+    pub indexed: bool,
+    pub signed_count: bool,
+    pub workgroup_axis: u32,
+    pub workgroup_multiplier: u32,
+    pub workgroup_shift: u32,
+    pub key_count: Walked,
+    pub selector_first: Walked,
+    pub selector_mask: Walked,
+    pub sources: Vec<u32>,
+    /// Selector-key group (roots of one group share the keys read for the first of them).
+    pub selector_group: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -243,6 +314,12 @@ pub struct BufferRoot {
     pub formatted: bool,
     pub scalar: bool,
     pub written: bool,
+    pub read: bool,
+    /// some access is not formatted
+    pub raw: bool,
+    pub max_byte_extent: u32,
+    /// The plan's resource has a runtime stride and no indirect root (BufferRuntimeOutOfBounds).
+    pub runtime_stride: bool,
 }
 
 /// `ImageResourceClass`
@@ -275,6 +352,8 @@ pub struct ImageRoot {
     pub indirect_mapping_offset: u32,
     pub indirect_search_iterations: u32,
     pub cube: bool,
+    /// some sample of it uses a mip, LOD, derivative or LOD clamp (indirect candidate checks)
+    pub lod_sampled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -298,6 +377,13 @@ pub struct UniformFill {
 pub struct Program {
     /// Every walk fails (the source plan is incomplete).
     pub always_fails: bool,
+    /// `ShaderType` of the stage (3: compute) and the shader hash (heap-row requests).
+    pub stage: u32,
+    pub shader_hash: u64,
+    /// Indirect descriptors (`Source::indirect`).
+    pub indirect: Vec<Indirect>,
+    /// Number of selector-key groups.
+    pub selector_groups: u32,
     /// The walk fails when fewer user-data dwords are given.
     pub min_user_data: u32,
     pub nodes: Vec<Node>,
@@ -442,7 +528,28 @@ impl Program {
                 return bad("flat read");
             }
         }
+        let walked_ok = |w: &Walked| match *w {
+            Walked::Output(i) => (i as usize) < self.outputs.len(),
+            _ => true,
+        };
+        for ind in &self.indirect {
+            if !walked_ok(&ind.key_count)
+                || !walked_ok(&ind.selector_first)
+                || !walked_ok(&ind.selector_mask)
+                || (ind.selector.is_some() && ind.selector_group >= self.selector_groups)
+                || ind.sources.len() > MAX_ITEMS
+                || ind
+                    .selector
+                    .as_ref()
+                    .is_some_and(|s| s.byte_ranges.len() > MAX_ITEMS)
+            {
+                return bad("indirect");
+            }
+        }
         for s in &self.sources {
+            if s.indirect != INVALID && s.indirect as usize >= self.indirect.len() {
+                return bad("source indirect");
+            }
             if s.count > 8
                 || !s.words.iter().all(op_ok)
                 || !range_ok(s.gates, self.lists.len())
@@ -499,10 +606,6 @@ impl Program {
         if !self.call_targets.iter().flatten().all(op_ok) {
             return bad("call target");
         }
-        let walked_ok = |w: &Walked| match *w {
-            Walked::Output(i) => (i as usize) < self.outputs.len(),
-            _ => true,
-        };
         let u = &self.uniform_fill;
         if !walked_ok(&u.pattern_size)
             || !walked_ok(&u.element_count)

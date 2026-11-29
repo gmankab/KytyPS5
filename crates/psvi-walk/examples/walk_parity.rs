@@ -42,11 +42,51 @@ impl WalkMemory for MapMem<'_, '_> {
         let mut b = [0u8; 4];
         self.0.read(address, &mut b).then(|| u32::from_le_bytes(b))
     }
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        self.0.read_dwords(address, out)
+    }
 }
 
-/// Resident pages (built from the pages the walks touched).
+/// Replays recorded image-heap answers in order (Rust walker side).
+struct RAnswers<'a> {
+    answers: &'a [HeapAnswer],
+    next: std::cell::Cell<usize>,
+}
+
+impl psvi_walk::ImageHeap for RAnswers<'_> {
+    fn acquire(
+        &self,
+        _r: &psvi_walk::HeapRequest,
+        kinds: &mut Vec<psvi_walk::Descriptor>,
+    ) -> Option<(u64, u32)> {
+        let i = self.next.get();
+        self.next.set(i + 1);
+        let (n, k) = self.answers.get(i)?;
+        kinds.extend(k.iter().map(|d| psvi_walk::Descriptor {
+            dwords: d.dwords,
+            count: d.dword_count,
+        }));
+        Some((psvi_resolve::heap::FAKE_SLOTS, *n))
+    }
+}
+
+/// Heap-row bits allocated per walk in first-acquisition order (as `HeapRows`).
 #[derive(Default)]
-struct PageMem(HashMap<u64, Box<[u32; 1024]>, BuildHasherDefault<PageHash>>);
+struct RRows(std::cell::RefCell<psvi_resolve::heap::RowState>);
+
+impl psvi_walk::HeapRows for RRows {
+    fn acquire(&self, shader: u64, source: u32, count: u64, _rows: &mut Vec<u32>) -> Option<u32> {
+        let f = self.0.borrow_mut().acquire(shader, source, count);
+        (f != u32::MAX).then_some(f)
+    }
+}
+
+/// Resident pages (built from the pages the walks touched); table reads of the rules go to the
+/// map (as the C walker's do).
+struct PageMem<'a, 'c>(
+    HashMap<u64, Box<[u32; 1024]>, BuildHasherDefault<PageHash>>,
+    &'a GuestMap<'c>,
+);
 
 /// Page addresses are already well spread: a multiply is enough.
 #[derive(Default)]
@@ -66,11 +106,14 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
-impl WalkMemory for PageMem {
+impl WalkMemory for PageMem<'_, '_> {
     fn read_dword(&self, address: u64) -> Option<u32> {
         self.0
             .get(&(address & !0xfff))
             .map(|p| p[((address & 0xfff) >> 2) as usize])
+    }
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        self.1.read_dwords(address, out)
     }
     fn page(&self, page: u64) -> Option<&[u32; 1024]> {
         self.0.get(&page).map(|b| &**b)
@@ -165,7 +208,7 @@ struct Out {
     fill: [u32; 8],
     loads: Vec<(u64, u32)>,
     spec_reads: Vec<(u64, u64)>,
-    tables: usize,
+    tables: Vec<(u32, u32, Vec<([u32; 8], u32)>, Vec<u32>)>,
 }
 
 fn c_walk(
@@ -218,8 +261,47 @@ fn c_walk(
             .chunks_exact(2)
             .map(|c| (c[0], c[1]))
             .collect(),
-        tables: o.indirect_tables().len(),
+        tables: o
+            .indirect_tables()
+            .iter()
+            .map(|t| {
+                (
+                    t.root_resource,
+                    t.header_word,
+                    t.entries.iter().map(|d| (d.dwords, d.dword_count)).collect(),
+                    t.class_index.to_vec(),
+                )
+            })
+            .collect(),
     })
+}
+
+/// One Rust walk of a case (recorded heap answers, per-walk heap-row allocation).
+fn walk_case<'c>(
+    ctx: &'c mut WalkContext,
+    p: &Program,
+    c: &Case,
+    mem: &dyn WalkMemory,
+    want_pages: bool,
+) -> Result<psvi_walk::WalkOutput<'c>, WalkError> {
+    let heap = RAnswers {
+        answers: &c.heap,
+        next: Default::default(),
+    };
+    let rows = RRows::default();
+    ctx.walk(
+        p,
+        &Inputs {
+            user_data: &c.user_data,
+            shader_base: c.base,
+            indirect_args_address: c.indirect,
+            workgroup_counts: c.wg,
+            image_heap: Some(&heap),
+            heap_rows: Some(&rows),
+        },
+        mem,
+        want_pages,
+    )
 }
 
 fn rust_walk(
@@ -228,16 +310,7 @@ fn rust_walk(
     c: &Case,
     mem: &dyn WalkMemory,
 ) -> Result<Out, WalkError> {
-    let o = ctx.walk(
-        p,
-        &Inputs {
-            user_data: &c.user_data,
-            shader_base: c.base,
-            indirect_args_address: c.indirect,
-        },
-        mem,
-        false,
-    )?;
+    let o = walk_case(ctx, p, c, mem, false)?;
     let d =
         |v: &[psvi_walk::materialize::Descriptor]| v.iter().map(|d| (d.dwords, d.count)).collect();
     let uf = o.uniform_fill();
@@ -259,7 +332,18 @@ fn rust_walk(
         ],
         loads: o.loads().to_vec(),
         spec_reads: o.specialization_reads().to_vec(),
-        tables: 0,
+        tables: o
+            .indirect_tables()
+            .iter()
+            .map(|t| {
+                (
+                    t.root_resource,
+                    t.header_word,
+                    t.entries.iter().map(|d| (d.dwords, d.count)).collect(),
+                    t.class_index.clone(),
+                )
+            })
+            .collect(),
     })
 }
 
@@ -364,11 +448,7 @@ fn main() {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let cfg = Config {
-        f16_store_clamp: std::env::var("KYTY_F16_STORE_CLAMP")
-            .is_ok_and(|v| !v.is_empty() && v != "0"),
-        ..Config::default()
-    };
+    let cfg = Config::from_env();
 
     // ---- scan (as psvi_resolve::run) ----
     let events = psvi_scan::capture::intake_events(&cap).expect("intake");
@@ -653,18 +733,7 @@ fn main() {
                 pp.1 += u64::from(st.nodes_evaluated);
                 // The walk's states and load nodes are still in the context (the next walk
                 // overwrites them).
-                let o = ctx
-                    .walk(
-                        &prog,
-                        &Inputs {
-                            user_data: &case.user_data,
-                            shader_base: case.base,
-                            indirect_args_address: case.indirect,
-                        },
-                        &mem,
-                        false,
-                    )
-                    .ok();
+                let o = walk_case(&mut ctx, &prog, &case, &mem, false).ok();
                 if let Some(o) = o {
                     let states = o.node_states();
                     let evaluated = states.iter().filter(|&&s| s != 0).count() as u64;
@@ -835,21 +904,12 @@ fn main() {
     }
     let reader = MapReader(&map);
     let load = |x| map.guard_load(x);
-    let mut pages = PageMem::default();
+    let mut pages = PageMem(Default::default(), &map);
     WalkerGuard::scoped(map.guard_counts(), &load, || {
         for c in &cases {
             let _ = c_walk(&mut scratch, c, &reader, psvi_shader::WALK_SKIP_LOADS);
             let p = entries[c.entry].prog.as_ref().unwrap();
-            if let Ok(o) = ctx.walk(
-                p,
-                &Inputs {
-                    user_data: &c.user_data,
-                    shader_base: c.base,
-                    indirect_args_address: c.indirect,
-                },
-                &MapMem(&map),
-                true,
-            ) {
+            if let Ok(o) = walk_case(&mut ctx, p, c, &MapMem(&map), true) {
                 for &pg in o.pages() {
                     pages.0.entry(pg).or_insert_with(|| {
                         let mut b = Box::new([0u32; 1024]);
@@ -896,16 +956,7 @@ fn main() {
                                 );
                             } else {
                                 let p = progs[c.entry].as_ref().unwrap();
-                                let r = cx.walk(
-                                    p,
-                                    &Inputs {
-                                        user_data: &c.user_data,
-                                        shader_base: c.base,
-                                        indirect_args_address: c.indirect,
-                                    },
-                                    pages,
-                                    false,
-                                );
+                                let r = walk_case(&mut cx, p, c, pages, false);
                                 let ok = r.is_ok();
                                 let n = cx.stats.nodes_evaluated;
                                 counted.fetch_add(

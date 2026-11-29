@@ -7,8 +7,9 @@ use super::decode::{Plan, Val, kind, ty};
 use super::op;
 use super::opcodes::OPCODES;
 use crate::program::{
-    AluOp, Block, BufferRoot, FlatRead, GATE_ALWAYS, INVALID, ImageRoot, LoadKind, Node, Op,
-    Operand, Output, Program, Range, SamplerRoot, Source, UniformFill, Walked,
+    AluOp, Block, BufferRoot, FlatRead, GATE_ALWAYS, INVALID, ImageRoot, Indirect, LoadKind, Node,
+    Op, Operand, Output, PointerTable, Program, Range, SamplerRoot, Selector, Source, UniformFill,
+    Walked,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -776,22 +777,6 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         });
     }
     let srcs = &p.descriptor_sources;
-    let root_indirect = |s: u32| srcs.get(s as usize).is_some_and(|d| d.indirect.is_some());
-    if p.buffers
-        .iter()
-        .any(|b| root_indirect(b.source) || b.indirect_root != u32::MAX || b.heap_rows())
-        || p.images
-            .iter()
-            .any(|i| root_indirect(i.source) || i.indirect_root != u32::MAX)
-        || p.samplers
-            .iter()
-            .any(|s| root_indirect(s.source) || s.w[2] != u32::MAX)
-    {
-        return Err(Coverage::IndirectDescriptor);
-    }
-    if p.images.iter().any(|i| i.b[10]) {
-        return Err(Coverage::ImageHeap);
-    }
     if srcs.iter().any(|s| s.dword_count > 8) || p.uniform_fill.words > 4 {
         return Err(Coverage::Malformed);
     }
@@ -802,35 +787,80 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         memo: HashMap::new(),
         malformed: false,
     };
-    // Consume (gates of direct roots) and the walked outputs (uniform fill).
+    // Consume (SrtWalker.cpp:655-696): descriptor gates and walked outputs, in the reference's
+    // order (outputs deduplicated by instruction, gates accumulated).
     let mut gates: Vec<Vec<u32>> = vec![Vec::new(); srcs.len()];
-    let mut consume = |root: u32| {
-        if (root as usize) < srcs.len() {
-            gates[root as usize].push(root);
+    let mut out_values: Vec<Val> = Vec::new();
+    let mut out_gates: Vec<Vec<u32>> = Vec::new();
+    let mut out_index: HashMap<u32, u32> = HashMap::new();
+    let mut add_output = |v: Val, gate: u32, lw: &Lw<'_>| {
+        if let Val::Inst(i) = lw.resolve(v) {
+            let k = *out_index.entry(i).or_insert_with(|| {
+                out_values.push(Val::Inst(i));
+                out_gates.push(Vec::new());
+                (out_values.len() - 1) as u32
+            });
+            out_gates[k as usize].push(gate);
         }
     };
-    for b in &p.buffers {
-        consume(b.source);
-    }
-    for i in &p.images {
-        consume(i.source);
-    }
-    for s in &p.samplers {
-        consume(s.source);
-    }
-    let mut out_values: Vec<Val> = Vec::new();
-    let mut out_index: HashMap<u32, u32> = HashMap::new();
-    let fill = &p.uniform_fill;
-    if fill.words != 0 {
-        for v in [fill.pattern_size, fill.element_count]
-            .into_iter()
-            .chain(fill.values)
-        {
-            if let Val::Inst(i) = lw.resolve(v)
-                && !out_index.contains_key(&i)
+    let consume = |root: u32, gates: &mut Vec<Vec<u32>>, add_output: &mut dyn FnMut(Val, u32)| {
+        let Some(src) = srcs.get(root as usize) else {
+            return;
+        };
+        let Some(ind) = &src.indirect else {
+            gates[root as usize].push(root);
+            return;
+        };
+        let mut add = |s: u32| {
+            if (s as usize) < srcs.len() {
+                gates[s as usize].push(root);
+            }
+        };
+        if ind.sources.is_empty() {
+            add(ind.table_source);
+            if let Some(sel) = &ind.selector {
+                add(sel.source);
+                if let Some(rows) = sel.rows {
+                    add(rows[0]);
+                }
+            }
+        }
+        for &s in &ind.sources {
+            add(s);
+        }
+        add_output(ind.key_count, root);
+        add_output(ind.selector_first, root);
+        add_output(ind.selector_mask, root);
+    };
+    {
+        let mut ao = |v: Val, g: u32| add_output(v, g, &lw);
+        for b in &p.buffers {
+            consume(b.source, &mut gates, &mut ao);
+        }
+        for i in &p.images {
+            consume(i.source, &mut gates, &mut ao);
+        }
+        for s in &p.samplers {
+            let ind = srcs
+                .get(s.source as usize)
+                .and_then(|d| d.indirect.as_ref());
+            match ind {
+                Some(ind) if !ind.sources.is_empty() => {
+                    let s0 = ind.sources[0];
+                    if (s0 as usize) < srcs.len() {
+                        gates[s0 as usize].push(s0);
+                    }
+                }
+                _ => consume(s.source, &mut gates, &mut ao),
+            }
+        }
+        let fill = &p.uniform_fill;
+        if fill.words != 0 {
+            for v in [fill.pattern_size, fill.element_count]
+                .into_iter()
+                .chain(fill.values)
             {
-                out_index.insert(i, out_values.len() as u32);
-                out_values.push(Val::Inst(i));
+                ao(v, GATE_ALWAYS);
             }
         }
     }
@@ -1079,6 +1109,16 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         prog.flat.pop();
     }
     // Sources, activity, outputs.
+    let walked = |v: Val| -> Walked {
+        let r = lw.resolve(v);
+        match r {
+            Val::Void => Walked::Empty,
+            Val::Imm { .. } => Walked::Imm(imm_bits(r).map(|b| b as u32)),
+            Val::Inst(i) => out_index
+                .get(&i)
+                .map_or(Walked::Empty, |&k| Walked::Output(k)),
+        }
+    };
     for (s, d) in srcs.iter().enumerate() {
         let mut words = [Operand::Unknown; 8];
         for (w, o) in descriptors[s].iter().enumerate() {
@@ -1091,11 +1131,60 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
             .filter(|&b| p.control_flow[b as usize].sources.contains(&(s as u32)))
             .collect();
         let br = list(&mut prog, &listed);
+        let indirect = match &d.indirect {
+            Some(ind) => {
+                prog.indirect.push(Indirect {
+                    selector: ind.selector.as_ref().map(|q| Selector {
+                        source: q.source,
+                        stride: q.stride,
+                        offset: q.offset,
+                        first_record: q.first_record,
+                        record_step: q.record_step,
+                        maximum: q.maximum,
+                        zero_above: q.zero_above,
+                        bit_offset: q.bit_offset,
+                        bit_mask: q.bit_mask,
+                        global: q.global,
+                        bitset: q.bitset,
+                        rows: q.rows,
+                        byte_ranges: q.byte_ranges.clone(),
+                        excluded: q.excluded,
+                        ranks: q.ranks,
+                    }),
+                    table_maximum: ind.table_maximum,
+                    pointer_table: ind.pointer_table.map(|t| PointerTable {
+                        offset: t.offset,
+                        stride: t.stride,
+                        count: t.count,
+                        indexed: t.indexed,
+                    }),
+                    table_source: ind.table_source,
+                    table_offset: ind.table_offset,
+                    table_immediate: ind.table_immediate,
+                    table_stride: ind.table_stride,
+                    table_record_bytes: ind.table_record_bytes,
+                    table_scalar: ind.table_scalar,
+                    indexed: ind.indexed,
+                    signed_count: ind.signed_count,
+                    workgroup_axis: ind.workgroup_axis,
+                    workgroup_multiplier: ind.workgroup_multiplier,
+                    workgroup_shift: ind.workgroup_shift,
+                    key_count: walked(ind.key_count),
+                    selector_first: walked(ind.selector_first),
+                    selector_mask: walked(ind.selector_mask),
+                    sources: ind.sources.clone(),
+                    selector_group: p.selector_groups.get(s).copied().unwrap_or(u32::MAX),
+                });
+                (prog.indirect.len() - 1) as u32
+            }
+            None => INVALID,
+        };
         prog.sources.push(Source {
             words,
             count: d.dword_count,
             gates: gr,
             blocks: br,
+            indirect,
         });
     }
     for im in 0..p.images.len() as u32 {
@@ -1105,22 +1194,13 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         let r = list(&mut prog, &listed);
         prog.image_blocks.push(r);
     }
-    for o in &outputs {
+    for (k, o) in outputs.iter().enumerate() {
         note_ud(*o, &mut user_data_max);
         let value = remap(*o);
-        let gates = list(&mut prog, &[GATE_ALWAYS]);
+        let gates = list(&mut prog, &out_gates[k]);
         prog.outputs.push(Output { value, gates });
     }
-    let walked = |v: Val| -> Walked {
-        let r = lw.resolve(v);
-        match r {
-            Val::Void => Walked::Empty,
-            Val::Imm { .. } => Walked::Imm(imm_bits(r).map(|b| b as u32)),
-            Val::Inst(i) => out_index
-                .get(&i)
-                .map_or(Walked::Empty, |&k| Walked::Output(k)),
-        }
-    };
+    let fill = &p.uniform_fill;
     prog.uniform_fill = UniformFill {
         kind: fill.kind as u32,
         resource: fill.resource,
@@ -1146,12 +1226,25 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
             formatted: b.formatted(),
             scalar: b.scalar(),
             written: b.written(),
+            read: b.read(),
+            raw: b.raw(),
+            max_byte_extent: b.max_byte_extent(),
+            runtime_stride: b.w[3] & (1 << 31) != 0 && b.indirect_root == u32::MAX,
         })
         .collect();
+    let lod_sampled = |root: usize| {
+        p.memory_info.iter().any(|m| {
+            m.kind == kind::IMAGE
+                && m.resource() as usize == root
+                && (m.image_has_mip() || m.image_sample_flags() & 0x45 != 0)
+        })
+    };
     prog.images = p
         .images
         .iter()
-        .map(|i| ImageRoot {
+        .enumerate()
+        .map(|(k, i)| ImageRoot {
+            lod_sampled: lod_sampled(k),
             source: src_or_invalid(i.source),
             class: i.resource_class as u32,
             read: i.b[0],
@@ -1195,6 +1288,15 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         .map(|(k, _)| k as u32)
         .collect();
     prog.source_reads = p.source_reads.clone();
+    prog.stage = p.stage as u32;
+    prog.shader_hash = p.shader_hash;
+    prog.selector_groups = p
+        .selector_groups
+        .iter()
+        .filter(|&&g| g != u32::MAX)
+        .map(|&g| g + 1)
+        .max()
+        .unwrap_or(0);
     prog.min_user_data = user_data_max;
     if bad {
         return Err(Coverage::Malformed);

@@ -52,6 +52,15 @@ pub struct MemoryInfo {
 }
 
 impl MemoryInfo {
+    pub fn resource(&self) -> u32 {
+        self.words[0]
+    }
+    pub fn image_sample_flags(&self) -> u32 {
+        self.words[11]
+    }
+    pub fn image_has_mip(&self) -> bool {
+        self.flags[4]
+    }
     pub fn offset(&self) -> u32 {
         self.words[2]
     }
@@ -83,26 +92,68 @@ pub mod kind {
     pub const SCALAR_BUFFER: i32 = 1;
     pub const SCALAR_ADDRESS: i32 = 2;
     pub const BUFFER: i32 = 3;
+    pub const IMAGE: i32 = 11;
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DescriptorSource {
     pub dwords: [Val; 8],
     pub dword_count: u32,
-    /// Indirect descriptors are not lowered; only their presence and the values the walker
-    /// gates on them are kept.
     pub indirect: Option<Indirect>,
 }
 
+/// `DescriptorSource::IndirectDescriptor::SelectorRead` (ShaderIR.h).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectorRead {
+    pub source: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub first_record: u32,
+    pub record_step: u32,
+    pub maximum: u32,
+    pub zero_above: u32,
+    pub bit_offset: u32,
+    pub bit_mask: u32,
+    pub global: bool,
+    pub bitset: bool,
+    /// CountedRows (source, stride)
+    pub rows: Option<[u32; 2]>,
+    pub byte_ranges: Vec<[u32; 2]>,
+    pub excluded: Option<u32>,
+    /// MaskRanks (source, stride, offset)
+    pub ranks: Option<[u32; 3]>,
+}
+
+/// `PointerTable` (offset, stride, count, indexed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerTable {
+    pub offset: u32,
+    pub stride: u32,
+    pub count: u32,
+    pub indexed: bool,
+}
+
+/// `DescriptorSource::IndirectDescriptor`.
 #[derive(Clone, Debug, Default)]
 pub struct Indirect {
+    pub selector: Option<SelectorRead>,
+    pub table_maximum: Option<u32>,
+    pub pointer_table: Option<PointerTable>,
     pub table_source: u32,
-    pub selector_sources: Vec<u32>,
+    pub table_offset: u32,
+    pub table_immediate: u32,
+    pub table_stride: u32,
+    pub table_record_bytes: u32,
+    pub table_scalar: bool,
+    pub indexed: bool,
+    pub signed_count: bool,
+    pub workgroup_axis: u32,
+    pub workgroup_multiplier: u32,
+    pub workgroup_shift: u32,
     pub key_count: Val,
     pub selector_first: Val,
     pub selector_mask: Val,
     pub sources: Vec<u32>,
-    pub workgroup_axis: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +177,15 @@ pub struct BufferResource {
 }
 
 impl BufferResource {
+    pub fn max_byte_extent(&self) -> u32 {
+        self.w[2]
+    }
+    pub fn read(&self) -> bool {
+        self.b[0]
+    }
+    pub fn raw(&self) -> bool {
+        self.b[6]
+    }
     pub fn written(&self) -> bool {
         self.b[1]
     }
@@ -331,44 +391,71 @@ impl Rd<'_> {
     }
 }
 
-fn selector_read(r: &mut Rd<'_>, srcs: &mut Vec<u32>) -> R<()> {
+fn selector_read(r: &mut Rd<'_>) -> R<SelectorRead> {
     let source = r.u32()?;
-    srcs.push(source);
-    let _ = r.u32s::<8>()?; // stride .. bit_mask
-    let _ = r.bools::<2>()?; // global, bitset
-    if let Some(rows) = r.opt(|r| r.u32s::<2>())? {
-        srcs.push(rows[0]);
-    }
-    let _ = r.vec(|r| r.u32s::<2>())?; // byte_ranges
-    let _ = r.opt(|r| r.u32())?; // excluded
-    let _ = r.opt(|r| r.u32s::<3>())?; // ranks
-    Ok(())
+    let w = r.u32s::<8>()?;
+    let [global, bitset] = r.bools::<2>()?;
+    let rows = r.opt(|r| r.u32s::<2>())?;
+    let byte_ranges = r.vec(|r| r.u32s::<2>())?;
+    let excluded = r.opt(|r| r.u32())?;
+    let ranks = r.opt(|r| r.u32s::<3>())?;
+    Ok(SelectorRead {
+        source,
+        stride: w[0],
+        offset: w[1],
+        first_record: w[2],
+        record_step: w[3],
+        maximum: w[4],
+        zero_above: w[5],
+        bit_offset: w[6],
+        bit_mask: w[7],
+        global,
+        bitset,
+        rows,
+        byte_ranges,
+        excluded,
+        ranks,
+    })
 }
 
 fn indirect(r: &mut Rd<'_>) -> R<Indirect> {
-    let mut sel = Vec::new();
-    let has_selector = r.opt(|r| selector_read(r, &mut sel))?.is_some();
-    let _ = r.opt(|r| r.u32())?; // table_maximum
-    let _ = r.opt(|r| {
-        let _ = r.u32s::<3>()?;
-        r.bool()
-    })?; // pointer_table
+    let selector = r.opt(selector_read)?;
+    let table_maximum = r.opt(|r| r.u32())?;
+    let pointer_table = r.opt(|r| {
+        let w = r.u32s::<3>()?;
+        Ok(PointerTable {
+            offset: w[0],
+            stride: w[1],
+            count: w[2],
+            indexed: r.bool()?,
+        })
+    })?;
     let w = r.u32s::<5>()?; // table_source, offset, immediate, stride, record_bytes
-    let _ = r.bools::<3>()?; // table_scalar, indexed, signed_count
+    let b = r.bools::<3>()?; // table_scalar, indexed, signed_count
     let wg = r.u32s::<3>()?; // workgroup_axis, multiplier, shift
     let key_count = r.val()?;
     let selector_first = r.val()?;
     let selector_mask = r.val()?;
     let sources = r.vec_u32()?;
-    let _ = has_selector;
     Ok(Indirect {
+        selector,
+        table_maximum,
+        pointer_table,
         table_source: w[0],
-        selector_sources: sel,
+        table_offset: w[1],
+        table_immediate: w[2],
+        table_stride: w[3],
+        table_record_bytes: w[4],
+        table_scalar: b[0],
+        indexed: b[1],
+        signed_count: b[2],
+        workgroup_axis: wg[0],
+        workgroup_multiplier: wg[1],
+        workgroup_shift: wg[2],
         key_count,
         selector_first,
         selector_mask,
         sources,
-        workgroup_axis: wg[0],
     })
 }
 
