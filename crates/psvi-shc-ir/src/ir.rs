@@ -484,6 +484,9 @@ pub enum IrOp {
     SharedLoad { byte_offset: ValueId },
     SharedStore { byte_offset: ValueId, value: ValueId },
     SharedAtomic { byte_offset: ValueId, op: AtomicOp, value: ValueId, compare: Option<ValueId> },
+    /// `workgroup: true`: S_BARRIER. SHCWAVE: `{ workgroup: false, memory: true }` = store
+    /// completion (S_WAITCNT_VSCNT null, 0), `{ workgroup: false, memory: false }` = vector data
+    /// cache invalidate (BUFFER_GL0_INV / BUFFER_GL1_INV).
     Barrier { workgroup: bool, memory: bool },
 
     // Image operations

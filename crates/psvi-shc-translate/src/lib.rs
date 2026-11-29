@@ -151,6 +151,45 @@ struct Translator<'a> {
     phis_complete: bool,
     /// DPP write condition of the instruction being translated (None = write every EXEC lane)
     dpp_keep: Option<ValueId>,
+    /// SHCWAVE: one past the highest VGPR any instruction names (reference `vector_limit`,
+    /// Translate.cpp:855-985); the candidate registers of V_MOVRELS/V_MOVRELD
+    vector_limit: u32,
+    /// SHCWAVE: per VGPR (first V_WRITELANE pc, last V_READLANE pc): SGPR spill lanes
+    /// (reference `lane_spills`, Translate.cpp:1043-1065)
+    lane_spills: HashMap<u32, (u32, u32)>,
+}
+
+/// SHCWAVE: one past the highest VGPR an instruction names (reference
+/// IncludeInstructionVectorRegisters, Translate.cpp:855-985), at most 256.
+fn include_vector_registers(inst: &Instruction, limit: &mut u32) {
+    use psvi_shc_decode::Family;
+    let mut inc = |op: &Operand, count: u32| {
+        if op.kind == OperandKind::Vgpr {
+            *limit = (*limit).max(op.reg.saturating_add(count)).min(256);
+        }
+    };
+    let memory = matches!(inst.family, Family::Mubuf | Family::Mtbuf | Family::Flat | Family::Ds | Family::Mimg);
+    inc(&inst.dst, if memory { inst.data_dwords.max(1) } else { 1 });
+    for op in [&inst.dst2, &inst.src0, &inst.src1, &inst.src2, &inst.src3] {
+        inc(op, 1);
+    }
+    // 64-bit VALU operands (F64 arithmetic/compares, I64/U64 compares) name register pairs
+    let name = format!("{:?}", inst.opcode);
+    if inst.family != Family::Ds && matches!(inst.family, Family::Vop1 | Family::Vop2 | Family::Vop3 | Family::Vopc)
+        && (name.ends_with("F64") || name.ends_with("I64") || name.ends_with("U64") || name.starts_with("VCvtF64"))
+    {
+        for op in [&inst.dst, &inst.src0, &inst.src1, &inst.src2] {
+            inc(op, 2);
+        }
+    }
+    if inst.family == Family::Ds {
+        let w = if name.starts_with("DsWrite2") { (inst.data_dwords / 2).max(1) } else { inst.data_dwords.max(1) };
+        inc(&inst.src1, w);
+        inc(&inst.src2, w);
+    }
+    for i in 0..(inst.image_address_components.saturating_sub(1) as usize).min(inst.image_nsa_addr.len()) {
+        *limit = (*limit).max(inst.image_nsa_addr[i].saturating_add(1)).min(256);
+    }
 }
 
 /// Register state at the end of the last block in placement order (the program's exit for
@@ -223,6 +262,19 @@ pub fn translate_program_with_state(
     let zero_u32 = ir.emit(entry, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
     let true_val = ir.emit(entry, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
     let false_val = ir.emit(entry, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false));
+    // SHCWAVE: VGPR limit and spill lanes over the whole program (Translate.cpp:1043-1065)
+    let mut vector_limit = 1u32;
+    let mut lane_spills: HashMap<u32, (u32, u32)> = HashMap::new();
+    for inst in &program.instructions {
+        include_vector_registers(inst, &mut vector_limit);
+        if inst.opcode == Opcode::VWritelaneB32 && inst.dst.kind == OperandKind::Vgpr {
+            let e = lane_spills.entry(inst.dst.reg).or_insert((u32::MAX, 0));
+            e.0 = e.0.min(inst.pc);
+        } else if inst.opcode == Opcode::VReadlaneB32 && inst.src0.kind == OperandKind::Vgpr {
+            let e = lane_spills.entry(inst.src0.reg).or_insert((u32::MAX, 0));
+            e.1 = e.1.max(inst.pc);
+        }
+    }
     let written: Vec<(BTreeSet<u32>, BTreeSet<u32>)> = graph
         .blocks
         .iter()
@@ -237,6 +289,10 @@ pub fn translate_program_with_state(
                         OperandKind::Vgpr => vg.extend(d.reg..d.reg + n),
                         _ => {}
                     }
+                }
+                // SHCWAVE: V_MOVRELD may write any register from its base up to the limit
+                if inst.opcode == Opcode::VMovreldB32 && inst.dst.kind == OperandKind::Vgpr {
+                    vg.extend(inst.dst.reg..vector_limit.max(inst.dst.reg + 1));
                 }
             }
             (sg, vg)
@@ -266,6 +322,8 @@ pub fn translate_program_with_state(
         readlanes: Vec::new(),
         phis_complete: false,
         dpp_keep: None,
+        vector_limit,
+        lane_spills,
     };
 
     t.init_stage_inputs();
@@ -2419,7 +2477,6 @@ impl Translator<'_> {
             Opcode::SNop
             | Opcode::VNop
             | Opcode::SWaitcnt
-            | Opcode::SWaitcntVscnt
             | Opcode::SWaitcntDepctr
             | Opcode::SSleep
             | Opcode::SSetprio
@@ -2427,8 +2484,6 @@ impl Translator<'_> {
             | Opcode::SSendmsg
             | Opcode::SClause
             | Opcode::SDcacheInv
-            | Opcode::BufferGl0Inv
-            | Opcode::BufferGl1Inv
             | Opcode::SEndpgm
             | Opcode::SBranch
             | Opcode::SCbranchScc0
@@ -2655,55 +2710,61 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
-            // V_MOVRELS_B32 / V_MOVRELD_B32: dynamic VGPR indexing via M0 (bounded 16-reg window)
+            // SHCWAVE: V_MOVRELS_B32 / V_MOVRELD_B32: dynamic VGPR indexing by M0 over every
+            // register from the base to the program's VGPR limit (was: a 16-register window of
+            // registers already written, so M0 >= 16 lost writes and read the base register)
             Opcode::VMovrelsB32 => {
+                // reference V_MOVRELS_B32 (Control.cpp:410-441): candidates v[base..limit], then
+                // v0 for an M0 past them (the binary search selects level[min(M0, n)])
+                if inst.dst.kind != OperandKind::Vgpr || inst.src0.kind != OperandKind::Vgpr {
+                    return Err(SafeReason::UnsupportedOpcode { pc: inst.pc, opcode: "VMovrelsB32 operands".into() });
+                }
                 let m0 = self.m0;
                 let base_reg = inst.src0.reg;
-                let mut acc = self.read_vgpr(base_reg);
-                for offset in 1..16u32 {
-                    if let Some(&cand) = self.vgpr.get(&(base_reg + offset)) {
-                        let c_off = self.const_u32(offset);
-                        let is_match =
-                            self.ir
-                                .emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpEq(m0, c_off));
-                        acc = self.ir.emit(
-                            bb,
-                            IrType::U32,
-                            Uniformity::Varying,
-                            IrOp::Select {
-                                cond: is_match,
-                                if_true: cand,
-                                if_false: acc,
-                            },
-                        );
-                    }
+                let limit = self.vector_limit.max(base_reg + 1);
+                let mut acc = self.read_vgpr(0);
+                for index in (base_reg..limit).rev() {
+                    let cand = self.read_vgpr(index);
+                    let c_off = self.const_u32(index - base_reg);
+                    let is_match = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpEq(m0, c_off));
+                    acc = self.ir.emit(
+                        bb,
+                        IrType::U32,
+                        Uniformity::Varying,
+                        IrOp::Select { cond: is_match, if_true: cand, if_false: acc },
+                    );
                 }
                 self.write_operand(&inst.dst, acc);
                 Ok(())
             }
             Opcode::VMovreldB32 => {
+                // reference V_MOVRELD_B32 (Control.cpp:443-468): v[base + M0] = src in EXEC lanes;
+                // the first VGPR above the base that holds spilled SGPRs at this pc ends the tuple
+                if inst.dst.kind != OperandKind::Vgpr {
+                    return Err(SafeReason::UnsupportedOpcode { pc: inst.pc, opcode: "VMovreldB32 operands".into() });
+                }
                 let m0 = self.m0;
                 let val = self.read_u32(&inst.src0);
                 let base_reg = inst.dst.reg;
-                for offset in 0..16u32 {
-                    if offset == 0 || self.vgpr.contains_key(&(base_reg + offset)) {
-                        let old = self.read_vgpr(base_reg + offset);
-                        let c_off = self.const_u32(offset);
-                        let is_match =
-                            self.ir
-                                .emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpEq(m0, c_off));
-                        let updated = self.ir.emit(
-                            bb,
-                            IrType::U32,
-                            Uniformity::Varying,
-                            IrOp::Select {
-                                cond: is_match,
-                                if_true: val,
-                                if_false: old,
-                            },
-                        );
-                        self.set_vgpr(base_reg + offset, updated);
+                let limit = self.vector_limit.max(base_reg + 1);
+                for index in base_reg..limit {
+                    if index != base_reg {
+                        if let Some(&(first_write, last_read)) = self.lane_spills.get(&index) {
+                            if first_write < inst.pc && inst.pc < last_read {
+                                break;
+                            }
+                        }
                     }
+                    let old = self.read_vgpr(index);
+                    let c_off = self.const_u32(index - base_reg);
+                    let is_match = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpEq(m0, c_off));
+                    let updated = self.ir.emit(
+                        bb,
+                        IrType::U32,
+                        Uniformity::Varying,
+                        IrOp::Select { cond: is_match, if_true: val, if_false: old },
+                    );
+                    self.set_vgpr(index, updated);
                 }
                 Ok(())
             }
@@ -3052,22 +3113,23 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
-            Opcode::VLshrrevB64 => {
-                let sh_raw = self.read_u32(&inst.src0);
-                let lo = self.read_u32(&inst.src1);
-                let hi = if inst.src1.kind == OperandKind::Vgpr {
-                    self.read_vgpr(inst.src1.reg + 1)
-                } else {
-                    self.zero_u32
+            // SHCWAVE (GPU finding F7): 64-bit VALU shifts, count & 63, through `shift64` (was:
+            // V_LSHRREV_B64 only, count & 31 and `hi << (32 - count)`, an undefined SPIR-V shift
+            // by 32 for count 0; V_LSHLREV_B64 / V_ASHRREV_I64 were untranslated). Reference
+            // Vector.cpp:590-598 (ShiftLeftLogical64 / ShiftRightLogical64 / ShiftRightArithmetic64,
+            // reversed operands).
+            Opcode::VLshrrevB64 | Opcode::VLshlrevB64 | Opcode::VAshrrevI64 => {
+                let sh = self.read_u32(&inst.src0);
+                let [lo, hi] = match inst.src1.kind {
+                    OperandKind::Vgpr => [self.read_vgpr(inst.src1.reg), self.read_vgpr(inst.src1.reg + 1)],
+                    _ => self.read_pair(&inst.src1),
                 };
-                let m31 = self.const_u32(31);
-                let c32 = self.const_u32(32);
-                let sh = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(sh_raw, m31));
-                let inv = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ISub(c32, sh));
-                let p1 = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(lo, sh));
-                let p2 = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Shl(hi, inv));
-                let res_lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitOr(p1, p2));
-                let res_hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(hi, sh));
+                let kind = match inst.opcode {
+                    Opcode::VLshlrevB64 => 0,
+                    Opcode::VLshrrevB64 => 1,
+                    _ => 2,
+                };
+                let (res_lo, res_hi) = self.shift64(lo, hi, sh, kind);
                 self.write_operand(&inst.dst, res_lo);
                 if inst.dst.kind == OperandKind::Vgpr {
                     self.set_vgpr(inst.dst.reg + 1, res_hi);
@@ -3967,6 +4029,19 @@ impl Translator<'_> {
                 Ok(())
             }
 
+            // SHCWAVE: memory ordering the reference emits (store completion: S_WAITCNT_VSCNT
+            // null, 0, Control.cpp:184-190 -> spirvEmitterFlow.cpp:703-709; GL0/GL1 invalidate:
+            // Memory.cpp:946-949 -> spirvEmitterFlow.cpp:711-717); see `IrOp::Barrier`
+            Opcode::SWaitcntVscnt => {
+                if inst.src0.kind == OperandKind::Null && inst.src1.value & 63 == 0 {
+                    self.ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: false, memory: true });
+                }
+                Ok(())
+            }
+            Opcode::BufferGl0Inv | Opcode::BufferGl1Inv => {
+                self.ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: false, memory: false });
+                Ok(())
+            }
             Opcode::SBarrier => {
                 self.ir.emit(
                     bb,
@@ -4453,6 +4528,15 @@ impl Translator<'_> {
                 Ok(())
             }
             Opcode::VMovB32 => {
+                // SHCWAVE: VOP3 neg/abs make the move a float move (FNegate/FAbs, then the
+                // float result modifiers); without them the bits move unchanged (reference
+                // MOV_B32 apply_float_modifiers, Control.cpp:280-286; WriteOperand F32 path
+                // Translate.cpp:381-389)
+                if inst.src0.negate || inst.src0.absolute {
+                    let f = self.read_f32(&inst.src0);
+                    self.write_f32(&inst.dst, f);
+                    return Ok(());
+                }
                 let v = self.read_u32(&inst.src0);
                 self.write_operand(&inst.dst, v);
                 Ok(())

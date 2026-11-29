@@ -1765,6 +1765,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     } else {
                         SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, v, ptr, c1, c0, get(*value, &val_map)]);
                     }
+                    // SHCWAVE: OpMemoryBarrier(Device, AcquireRelease | UniformMemory) after every
+                    // buffer atomic (reference EmitAtomicMemoryBarrier, spirvEmitterMemoryHelpers.cpp:829-842)
+                    let fsem = get_const_u32(&mut b, &mut u32_consts, 0x48);
+                    SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
                     close_selection(&mut b, merge_l);
                     let r = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
@@ -2256,6 +2260,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             &[ty_u32, id, ptr, c1, c0, get(*value, &val_map)], // Device=1, Relaxed=0
                         );
                     }
+                    // SHCWAVE: OpMemoryBarrier(Device, AcquireRelease | UniformMemory) after every
+                    // buffer atomic (reference EmitAtomicMemoryBarrier, spirvEmitterMemoryHelpers.cpp:829-842)
+                    let fsem = get_const_u32(&mut b, &mut u32_consts, 0x48);
+                    SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
                     id
                 }
                 IrOp::SharedLoad { byte_offset } => {
@@ -2285,7 +2293,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     byte_offset,
                     op: atomic_op,
                     value,
-                    ..
+                    compare,
                 } => {
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
@@ -2303,14 +2311,26 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             AtomicOp::And => op::ATOMIC_AND,
                             AtomicOp::Or => op::ATOMIC_OR,
                             AtomicOp::Xor => op::ATOMIC_XOR,
-                            _ => op::ATOMIC_I_ADD,
+                            AtomicOp::CmpSwap => op::ATOMIC_COMPARE_EXCHANGE,
+                            other => return Err(SafeReason::SpirvEmit(format!("LDS atomic {other:?} has no lowering"))),
                         };
                         let id = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            spv_op,
-                            &[ty_u32, id, ptr, c2, c0, get(*value, &val_map)], // Workgroup=2, Relaxed=0
-                        );
+                        if spv_op == op::ATOMIC_COMPARE_EXCHANGE {
+                            // SHCWAVE: DS_CMPST (was emitted as OpAtomicIAdd): Value = new data,
+                            // Comparator = compare (reference Memory.cpp:1099-1102)
+                            let cmp = compare.map_or(c0, |c| get(c, &val_map));
+                            SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, ptr, c2, c0, c0, get(*value, &val_map), cmp]);
+                        } else {
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                spv_op,
+                                &[ty_u32, id, ptr, c2, c0, get(*value, &val_map)], // Workgroup=2, Relaxed=0
+                            );
+                        }
+                        // SHCWAVE: OpMemoryBarrier(Workgroup, AcquireRelease | WorkgroupMemory)
+                        // (spirvEmitterMemoryHelpers.cpp:829-842)
+                        let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
+                        SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
                         id
                     } else {
                         c0
@@ -2471,6 +2491,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             };
                             SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, texel_ptr, c1, c0, val_id]);
                         }
+                        // SHCWAVE: OpMemoryBarrier(Device, AcquireRelease | ImageMemory)
+                        // (spirvEmitterMemoryHelpers.cpp:829-842)
+                        let fsem = get_const_u32(&mut b, &mut u32_consts, 0x808);
+                        SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
                         id
                     } else {
                         c0
@@ -2770,9 +2794,39 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         c0
                     }
                 }
-                IrOp::Barrier { .. } => {
-                    let sem = get_const_u32(&mut b, &mut u32_consts, 0x108); // AcquireRelease | WorkgroupMemory
+                IrOp::Barrier { workgroup: true, .. } => {
+                    // SHCWAVE: AcquireRelease | WorkgroupMemory, plus UniformMemory | ImageMemory
+                    // when the program writes a buffer or image: shaders read other waves' stores
+                    // with plain loads right after S_BARRIER (reference EmitBarrier,
+                    // spirvEmitterFlow.cpp:719-739)
+                    let writes = ir.blocks.iter().flat_map(|bl| &bl.insts).any(|i| {
+                        matches!(
+                            i.op,
+                            IrOp::BufferStore { .. }
+                                | IrOp::BufferStoreFormat { .. }
+                                | IrOp::BufferAtomic { .. }
+                                | IrOp::DeviceAddrStore { .. }
+                                | IrOp::ImageStore { .. }
+                                | IrOp::ImageAtomic { .. }
+                        )
+                    });
+                    let sem = get_const_u32(&mut b, &mut u32_consts, if writes { 0x948 } else { 0x108 });
                     SpirvBuilder::emit_into(&mut b.functions, op::CONTROL_BARRIER, &[c2, c2, sem]);
+                    0
+                }
+                IrOp::Barrier { workgroup: false, memory: true } => {
+                    // SHCWAVE: store completion, OpControlBarrier(Subgroup, Device, Release |
+                    // UniformMemory | ImageMemory) (EmitStoreCompletion, spirvEmitterFlow.cpp:703-709)
+                    let c3 = get_const_u32(&mut b, &mut u32_consts, 3);
+                    let sem = get_const_u32(&mut b, &mut u32_consts, 0x844);
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONTROL_BARRIER, &[c3, c1, sem]);
+                    0
+                }
+                IrOp::Barrier { workgroup: false, memory: false } => {
+                    // SHCWAVE: GL0/GL1 invalidate, OpMemoryBarrier(Device, Acquire | UniformMemory |
+                    // ImageMemory) (EmitDataCacheInvalidate, spirvEmitterFlow.cpp:711-717)
+                    let sem = get_const_u32(&mut b, &mut u32_consts, 0x842);
+                    SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, sem]);
                     0
                 }
                 IrOp::ExportPosition(vals) => {
