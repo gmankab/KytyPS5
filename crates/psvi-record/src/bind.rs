@@ -30,10 +30,16 @@ pub const MAX_UNION: u64 = 2 << 30;
 /// Cap of an unbounded V# (NUM_RECORDS all ones; the reference clamps those to 256 MiB).
 pub const MAX_UNBOUNDED: u64 = 256 << 20;
 const RUNTIME_STRIDE: u32 = 1 << 31;
-/// Storage-buffer binding offsets are multiples of this (`minStorageBufferOffsetAlignment` of
-/// the target device, RADV: 4); the arena keeps the guest base's low bits, so an unaligned V#
-/// base binds below itself and passes the remainder in the shader's memory-offset byte.
+/// Default storage-buffer binding alignment of [`stage_descs`] (RADV's
+/// `minStorageBufferOffsetAlignment`). Binding offsets are multiples of the recording device's
+/// alignment ([`stage_descs_with`]; NVIDIA: 16); the arena keeps the guest base's low bits, so
+/// an unaligned V# base binds below itself and passes the remainder in the shader's
+/// memory-offset byte.
 pub const STORAGE_OFFSET_ALIGN: u64 = 4;
+/// Largest binding alignment: the remainder must fit the shader's memory-offset byte
+/// (descriptors.cpp NativeStorageBuffer: adjustments of 256 and more are unsupported); Vulkan
+/// caps `minStorageBufferOffsetAlignment` at 256.
+pub const MAX_STORAGE_OFFSET_ALIGN: u64 = 256;
 
 /// Plan-visible id of the upload arena.
 pub const ARENA: u32 = 50;
@@ -98,6 +104,8 @@ pub enum BindError {
         address: u64,
         bytes: u64,
     },
+    #[error("storage buffer offset alignment {0} is not a power of two of at most 256")]
+    StorageAlign(u64),
 }
 
 /// One stage of a resolved op, as binding reads it (slices into the contract segment).
@@ -210,19 +218,25 @@ pub fn stage_descs(
     arena: &mut Arena,
     mem: &dyn GuestRead,
 ) -> Result<StageDescs, BindError> {
-    stage_descs_with(sb, m, arena, mem, None)
+    stage_descs_with(sb, m, arena, mem, None, STORAGE_OFFSET_ALIGN)
 }
 
 /// [`stage_descs`] with the dispatch thread extent of a direct dispatch whose
 /// DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS is set (renderCompute.cpp `dispatch_threads_num`;
-/// zero otherwise): the translated program bounds its invocations by it.
+/// zero otherwise): the translated program bounds its invocations by it; and the recording
+/// device's `minStorageBufferOffsetAlignment` (`storage_align`, a power of two of at most
+/// [`MAX_STORAGE_OFFSET_ALIGN`]): storage-buffer bindings start at multiples of it.
 pub fn stage_descs_with(
     sb: &StageView<'_>,
     m: &BindFacts,
     arena: &mut Arena,
     mem: &dyn GuestRead,
     thread_dims: Option<[u32; 3]>,
+    storage_align: u64,
 ) -> Result<StageDescs, BindError> {
+    if !storage_align.is_power_of_two() || storage_align > MAX_STORAGE_OFFSET_ALIGN {
+        return Err(BindError::StorageAlign(storage_align));
+    }
     let stage = Stage::from_raw(m.stage).ok_or(BindError::Stage(m.stage))?;
     let counts = &m.descriptor_counts;
     let count_of = |k: u32| counts.get(k as usize).copied().unwrap_or(0);
@@ -298,7 +312,7 @@ pub fn stage_descs_with(
         // An unaligned guest base binds at the aligned offset below it; the shader adds the
         // remainder from its memory-offset byte, and the size word covers it
         // (descriptors.cpp NativeStorageBuffer / RebindBuffers).
-        let adj = off % STORAGE_OFFSET_ALIGN;
+        let adj = off % storage_align;
         buf_desc[idx as usize] = Some((off - adj, range + adj));
         if adj != 0
             && let Some(w) = shader_data.get_mut(mem_off + idx as usize / 4)
@@ -725,5 +739,59 @@ mod tests {
         // Memory-offset byte of index 1 = byte 1 of the first memory dword; size word 64 + 2.
         assert_eq!(w(2), 2 << 8);
         assert_eq!(w(2 + 1 + 1), 66);
+    }
+
+    /// On a device with a 16-byte storage alignment (NVIDIA) a base 8 bytes past a multiple of
+    /// 16, aligned for RADV's 4, binds 8 bytes lower and passes 8 in the offset byte.
+    #[test]
+    fn buffer_binding_follows_the_device_storage_alignment() {
+        let bufs = [BufferBinding {
+            vsharp: [0x2008, 0, 64, 0],
+            range: psvi_ir::resolved::GuestRange {
+                address: 0x2008,
+                bytes: 64,
+            },
+            access: Default::default(),
+        }];
+        let sb = StageView {
+            slot: 0,
+            user_data: &[0xaa, 0xbb],
+            buffers: &bufs,
+            images: &[],
+            samplers: &[],
+            flat_srt: &[1, 2, 3],
+            vertex_resources: &[],
+        };
+        let mut a = Arena::new(256);
+        let d = stage_descs_with(&sb, &facts(), &mut a, &Mem, None, 16).unwrap();
+        let DescKind::Buffer { offset, range, .. } = d.descs[1].kind else {
+            panic!()
+        };
+        assert_eq!(offset % 16, 0);
+        assert_eq!(offset + 8, d.buffers[0].arena_offset);
+        assert!(range >= 64 + 8);
+        let DescKind::Buffer { offset: sd, .. } = d.descs.last().unwrap().kind else {
+            panic!()
+        };
+        let w = |i: usize| {
+            let o = sd as usize + i * 4;
+            u32::from_le_bytes(a.bytes[o..o + 4].try_into().unwrap())
+        };
+        assert_eq!(w(2), 8 << 8);
+        assert_eq!(w(2 + 1 + 1), 72);
+        // The default (RADV) alignment leaves this base unadjusted.
+        let mut a = Arena::new(256);
+        let d = stage_descs(&sb, &facts(), &mut a, &Mem).unwrap();
+        let DescKind::Buffer { offset, .. } = d.descs[1].kind else {
+            panic!()
+        };
+        assert_eq!(offset, d.buffers[0].arena_offset);
+        // Alignments the offset byte cannot carry, or not powers of two, are refused.
+        for bad in [0, 12, 512] {
+            assert!(matches!(
+                stage_descs_with(&sb, &facts(), &mut Arena::new(256), &Mem, None, bad),
+                Err(BindError::StorageAlign(_))
+            ));
+        }
     }
 }

@@ -172,6 +172,13 @@ fn srgb_twin(f: vk::Format) -> vk::Format {
 }
 
 impl<'c> DeviceHalf<'c> {
+    /// The device's `minStorageBufferOffsetAlignment` (at least 1): storage-buffer bindings the
+    /// CPU half lowers for this device are multiples of it.
+    #[must_use]
+    pub fn storage_offset_align(&self) -> u64 {
+        self.ctx.caps().limits.min_storage_buffer_offset_alignment.max(1)
+    }
+
     pub fn new(ctx: &'c Context, cfg: DeviceConfig) -> Result<Self, DeviceError> {
         let stage = RecordStage::new(ctx, cfg.record)?;
         let log = match &cfg.presubmit_log {

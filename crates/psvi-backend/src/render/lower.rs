@@ -548,6 +548,10 @@ pub struct Lowering {
     pub mesh_dump: bool,
     /// Budgets of one unit's guarded indirect records (shared out over its records).
     pub guard_caps: psvi_record::guard::UnitCaps,
+    /// Storage-buffer binding offsets are multiples of this: the replay device's
+    /// `minStorageBufferOffsetAlignment` ([`super::Renderer::new`] sets it from the device
+    /// half; without one, [`bind::STORAGE_OFFSET_ALIGN`]).
+    pub storage_align: u64,
 }
 
 /// The draw of a guarded indirect mesh record in guard slot `slot`: the slot's launch read by
@@ -712,6 +716,7 @@ impl Lowering {
             indirect_cap: None,
             mesh_dump: false,
             guard_caps: psvi_record::guard::UnitCaps::default(),
+            storage_align: bind::STORAGE_OFFSET_ALIGN,
         }
     }
 
@@ -1402,8 +1407,15 @@ impl Lowering {
                 vs_user = view.user_data;
                 vs_vertex = view.vertex_resources;
             }
-            let mut sd = bind::stage_descs_with(&view, &m, &mut self.arena, mem, thread_dims)
-                .map_err(|e| Refusal::Bind(e.to_string()))?;
+            let mut sd = bind::stage_descs_with(
+                &view,
+                &m,
+                &mut self.arena,
+                mem,
+                thread_dims,
+                self.storage_align,
+            )
+            .map_err(|e| Refusal::Bind(e.to_string()))?;
             let smask = if compute {
                 shader::COMPUTE
             } else if sb.slot == 3 {

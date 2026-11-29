@@ -101,8 +101,14 @@ pub struct Renderer<'c> {
 
 impl<'c> Renderer<'c> {
     pub fn new(cfg: LowerConfig, device: Option<DeviceHalf<'c>>) -> Self {
+        let mut lower = Lowering::new(cfg);
+        // Storage-buffer bindings are aligned for the device that records them (the recorder
+        // rejects an offset that is not a multiple of its minStorageBufferOffsetAlignment).
+        if let Some(d) = &device {
+            lower.storage_align = d.storage_offset_align();
+        }
         Self {
-            lower: Lowering::new(cfg),
+            lower,
             device,
             dry_planner: psvi_plan::Planner::new(lower::plan_config()),
             dry_plan: Default::default(),
