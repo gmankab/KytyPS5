@@ -334,7 +334,13 @@ fn level_edits_at_the_same_address_ask_for_a_reread() {
     h.acquire(&r, &m).unwrap();
     for n in &h.finish_batch().new_elements {
         let a = n.key.address();
-        h.set_texture(n.index, Some(TextureInfo { range: a..a + 0x400, bytes: 0x400 }));
+        h.set_texture(
+            n.index,
+            Some(TextureInfo {
+                range: a..a + 0x400,
+                bytes: 0x400,
+            }),
+        );
     }
     // K6 A1: BASE_LEVEL lowered in place, same base address.
     let mut d = desc(0x700, 0);

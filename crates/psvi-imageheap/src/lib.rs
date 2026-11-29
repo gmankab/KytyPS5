@@ -4,11 +4,10 @@
 //! binding set 1 into layouts created elsewhere); every block states its contract.
 #![deny(unsafe_code)]
 
-pub mod arena;
 pub mod check;
 pub mod gpu;
-pub mod mirror;
-pub mod source;
+/// The CPU half lives in `psvi-imageheap-core` (no Vulkan); re-exported under the old paths.
+pub use psvi_imageheap_core::{arena, mirror, source};
 #[allow(unsafe_code)]
 pub mod vkx;
 

@@ -43,6 +43,7 @@ psvi-cache = { path = "crates/psvi-cache" }
 psvi-coherence = { path = "crates/psvi-coherence" }
 rustc-hash = "2"
 psvi-imageheap = { path = "crates/psvi-imageheap" }
+psvi-imageheap-core = { path = "crates/psvi-imageheap-core" }
 
 [profile.release]
 debug = 1

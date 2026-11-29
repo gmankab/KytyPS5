@@ -1,0 +1,13 @@
+[package]
+name = "psvi-imageheap-core"
+description = "Image heap, CPU half: the host mirror of the title's texture-descriptor table (views, elements, slot words, batch packets), the walk sources and the slot-word arena allocator; no Vulkan (resolve answers walks with it, psvi-imageheap adds the device side)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-shader = { path = "../psvi-shader" }
+rustc-hash.workspace = true
+xxhash-rust.workspace = true

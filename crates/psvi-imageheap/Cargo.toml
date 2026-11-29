@@ -13,6 +13,7 @@ ash.workspace = true
 psvi-vk.workspace = true
 thiserror.workspace = true
 psvi-shader = { path = "../psvi-shader" }
+psvi-imageheap-core = { path = "../psvi-imageheap-core" }
 rustc-hash.workspace = true
 xxhash-rust.workspace = true
 
