@@ -9,6 +9,7 @@ pub mod descriptor; // SHC5: descriptor equivalence and runtime validity
 pub mod ir;
 pub mod mesh; // mesh stage (SHCMESH)
 pub mod opt;
+pub mod pixel; // pixel input info (SHCBIND)
 pub mod spec;
 pub mod srt;
 pub mod structurize;

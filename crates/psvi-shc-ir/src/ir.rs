@@ -419,6 +419,11 @@ pub enum IrOp {
         lod: Option<ValueId>,
         bias: Option<ValueId>,
         dref: Option<ValueId>,
+        /// SHCBIND: packed texel offsets (six bits per axis) and derivatives (d/dx then d/dy)
+        #[serde(default)]
+        offset: Option<ValueId>,
+        #[serde(default)]
+        grad: Vec<ValueId>,
     },
     ImageQuerySize { image: ImageId, lod: ValueId },
     ImageGather4 {
@@ -427,6 +432,11 @@ pub enum IrOp {
         coords: Vec<ValueId>,
         component: u8,
         dref: Option<ValueId>,
+        /// SHCBIND: packed texel offsets and the explicit LOD (gather4_l / _lz)
+        #[serde(default)]
+        offset: Option<ValueId>,
+        #[serde(default)]
+        lod: Option<ValueId>,
     },
     ImageQueryLod {
         image: ImageId,
@@ -772,9 +782,15 @@ impl IrOp {
                     f(cmp);
                 }
             }
-            Self::ImageSample { coords, lod, bias, dref, .. } => {
+            Self::ImageSample { coords, lod, bias, dref, offset, grad, .. } => {
                 for &c in coords {
                     f(c);
+                }
+                for &g in grad {
+                    f(g);
+                }
+                if let Some(o) = *offset {
+                    f(o);
                 }
                 if let Some(l) = *lod {
                     f(l);
@@ -786,9 +802,15 @@ impl IrOp {
                     f(d);
                 }
             }
-            Self::ImageGather4 { coords, dref, .. } => {
+            Self::ImageGather4 { coords, dref, offset, lod, .. } => {
                 for &c in coords {
                     f(c);
+                }
+                if let Some(o) = *offset {
+                    f(o);
+                }
+                if let Some(l) = *lod {
+                    f(l);
                 }
                 if let Some(d) = *dref {
                     f(d);
@@ -984,6 +1006,10 @@ pub struct IrProgram {
     /// Mesh/primitive stage launch facts (SHCMESH; `Stage::Mesh` only).
     #[serde(default)]
     pub mesh: Option<crate::mesh::MeshInputInfo>,
+    /// Pixel stage input info (SHCBIND; `Stage::Pixel` only): interpolator mapping, render
+    /// target classes, early fragment tests.
+    #[serde(default)]
+    pub pixel: Option<crate::pixel::PixelInputInfo>,
 }
 
 impl IrProgram {

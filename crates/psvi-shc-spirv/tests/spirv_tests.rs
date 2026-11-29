@@ -65,3 +65,26 @@ fn emits_valid_spirv_for_pixel_stage() {
     let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
 }
+
+/// SHCBIND: only buffers a buffer operation accesses get a descriptor element, in resource order
+/// (ShaderInfoCollection.cpp:296-315, DefineDescriptors spirvEmitterModule.cpp:240-247); the
+/// shader data holds offsets/sizes/strides per element.
+#[test]
+fn buffer_elements_only_for_live_buffers() {
+    use psvi_shc_ir::{AccessFlags, BufferId, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x52, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    // buffer 0: a descriptor table read only by the walker (no buffer operation)
+    ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::READ, true, false);
+    let b1 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 4, dwords: 4 }, AccessFlags::READ, false, false);
+    assert_eq!(b1, BufferId(1));
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let v = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferLoad { buffer: b1, dword_offset: off, count: 1, unchecked_bounds: false });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b1, dword_offset: off, values: vec![v] });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert_eq!(m.descriptor_counts[KIND_BUFFERS as usize], 1);
+    // one element: one offset dword, one size dword, one stride dword
+    assert_eq!(m.shader_data_dwords, 3);
+}

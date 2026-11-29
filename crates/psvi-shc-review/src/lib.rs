@@ -27,6 +27,7 @@ pub struct Interface {
 pub fn interface(spv: &[u32]) -> Interface {
     let mut deco: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut member_off: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut member_builtin: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut types: HashMap<u32, Vec<u32>> = HashMap::new(); // id -> [opcode, operands after id]
     let mut consts: HashMap<u32, u32> = HashMap::new();
     let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // (id, ptr type, storage class)
@@ -44,6 +45,8 @@ pub fn interface(spv: &[u32]) -> Interface {
             72 if wc >= 5 && w[3] == 35 => {
                 member_off.insert((w[1], w[2]), w[4]);
             }
+            // a built-in block (gl_PerVertex): member built-ins (SHCBIND)
+            72 if wc >= 5 && w[3] == 11 => member_builtin.entry(w[1]).or_default().push(w[4]),
             19..=30 | 32 if wc >= 2 => {
                 let mut v = vec![op];
                 v.extend_from_slice(&w[2..]);
@@ -112,6 +115,8 @@ pub fn interface(spv: &[u32]) -> Interface {
                 let dir = if sc == 1 { "in" } else { "out" };
                 let key = if let Some(bi) = get(id, 11) {
                     format!("{dir}:builtin{bi}")
+                } else if let Some(m) = member_builtin.get(&pointee) {
+                    format!("{dir}:builtin-block{m:?}")
                 } else {
                     format!("{dir}:loc{}c{}", get(id, 30).unwrap_or(u32::MAX), get(id, 31).unwrap_or(0))
                 };
@@ -442,6 +447,17 @@ fn split_array(v: &str) -> (&str, Option<u32>) {
 /// the reference with the same type (built-in inputs may be omitted or added; built-in outputs
 /// must exist in the reference). Returns the first reason it is not, as a class.
 pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
+    bindable_with(pr, rf, false)
+}
+
+/// [`bindable`] without the array-length comparison (SHCBIND): a module that is bindable this
+/// way but not by [`bindable`] differs from the reference only in how many resources of a kind
+/// it found (a resource-discovery matter).
+pub fn bindable_modulo_counts(pr: &Interface, rf: &Interface) -> Option<String> {
+    bindable_with(pr, rf, true)
+}
+
+fn bindable_with(pr: &Interface, rf: &Interface, ignore_lengths: bool) -> Option<String> {
     // the backend dispatches the reference's workgroups: the local size must be the reference's
     // (it differs where the reference runs a wave64 program as 32-lane halves)
     if let (Some(a), Some(b)) = (pr.local_size, rf.local_size) {
@@ -466,7 +482,9 @@ pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
                 });
             };
             match (n, rn) {
-                (Some(a), Some(b)) if a > b => return Some(format!("array longer than the reference's (kind {})", k.1 % 58)),
+                (Some(a), Some(b)) if a > b && !ignore_lengths => {
+                    return Some(format!("array longer than the reference's (kind {})", k.1 % 58));
+                }
                 (Some(_), None) | (None, Some(_)) => return Some(format!("array vs single descriptor (kind {})", k.1 % 58)),
                 _ => {}
             }
