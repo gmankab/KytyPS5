@@ -1098,14 +1098,22 @@ pub(crate) fn texture_image_in(
             vk::ImageUsageFlags::empty()
         };
     let img_fmt = if storage { srgb_twin(t.format) } else { t.format };
+    // Storage usage the image's own format may lack (E5B9G9R9 on NVIDIA) is valid with
+    // EXTENDED_USAGE when a view format of its class supports it, as the reference creates
+    // its images (image.cpp ImageCreateFlags); storage views name their own format.
+    let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+    if storage {
+        flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+    }
+    if t.cube && !t.volume {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
     let mut d = ImageDesc::new_2d("texture", img_fmt, t.extent[0], t.extent[1], usage)
         .mips(t.levels)
         .layers(t.layers)
-        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+        .flags(flags);
     if t.volume {
         d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
-    } else if t.cube {
-        d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE);
     }
     Ok(if host { Image::new_host_memory(ctx, &d)? } else { Image::new(ctx, &d)? })
 }
