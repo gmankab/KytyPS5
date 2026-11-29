@@ -232,8 +232,14 @@ fn readiness(
     m: &psvi_shc::spirv::EmittedModule,
     scratch: &mut psvi_shader::WalkScratch,
 ) -> Result<(), String> {
-    if r.stage != 3 {
-        return Err("not a compute module".into());
+    if r.stage == 4 {
+        return Err("mesh modules are not written (mesh LDS gap; GPU rule)".into());
+    }
+    if r.stage == 2 || r.stage == 1 {
+        let (a, b) = (psvi_shc_review::interface(&m.spirv), psvi_shc_review::interface(refm.spirv()));
+        if let Some(d) = psvi_shc_review::pixel_io_diff(&a, &b) {
+            return Err(d);
+        }
     }
     if !m.gaps.is_empty() {
         return Err(format!("gaps: {}", m.gaps.join("; ")));

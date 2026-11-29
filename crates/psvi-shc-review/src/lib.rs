@@ -120,7 +120,17 @@ pub fn interface(spv: &[u32]) -> Interface {
                 } else {
                     format!("{dir}:loc{}c{}", get(id, 30).unwrap_or(u32::MAX), get(id, 31).unwrap_or(0))
                 };
-                out.io.insert(key, sig(pointee, &types, &consts, 0));
+                // SHC5: interpolation decorations of located I/O are part of the signature
+                // (NoPerspective 13, Flat 14, Centroid 16, Sample 17)
+                let mut t = sig(pointee, &types, &consts, 0);
+                if get(id, 11).is_none() {
+                    for (d, n) in [(13, "noperspective"), (14, "flat"), (16, "centroid"), (17, "sample")] {
+                        if deco.get(&id).is_some_and(|v| v.iter().any(|x| x.0 == d)) {
+                            t.push_str(&format!(" {n}"));
+                        }
+                    }
+                }
+                out.io.insert(key, t);
             }
             _ => {}
         }
@@ -648,4 +658,32 @@ pub fn srt_parity(
         return Err("flattened-SRT word never read by the reference walk".into());
     }
     Ok(())
+}
+
+/// SHC5: what READY additionally requires of a pixel or vertex module: the same located inputs (with
+/// interpolation) and the same outputs (render targets, depth, sample mask) as the stored module,
+/// so every value the reference exports is exported and every interpolant is read as the
+/// reference reads it. `None` when equal.
+pub fn pixel_io_diff(pr: &Interface, rf: &Interface) -> Option<String> {
+    let located = |i: &Interface, dir: &str| -> Vec<(String, String)> {
+        i.io.iter().filter(|(k, _)| k.starts_with(dir) && (dir == "out:" || k.contains(":loc"))).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    if located(pr, "out:") != located(rf, "out:") {
+        return Some("stage outputs differ".into());
+    }
+    // built-in inputs (vertex/instance index, base vertex/instance, frag coord, front face,
+    // sample id) as the reference reads them: a built-in the reference reads and we do not
+    // means a value computed differently
+    let builtins = |i: &Interface| -> Vec<(String, String)> {
+        i.io.iter().filter(|(k, _)| k.starts_with("in:builtin")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    if builtins(pr) != builtins(rf) {
+        return Some("stage built-in inputs differ".into());
+    }
+    let (a, b) = (located(pr, "in:"), located(rf, "in:"));
+    // inputs we do not read may be absent; the ones we read must be the reference's
+    if a.iter().any(|x| !b.contains(x)) {
+        return Some("stage inputs differ (location, type or interpolation)".into());
+    }
+    None
 }

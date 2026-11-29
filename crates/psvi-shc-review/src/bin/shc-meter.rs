@@ -51,6 +51,8 @@ struct Row {
     layout: String,
     /// flattened SRT equal to the stored plan's (empty) or the first difference
     srt: String,
+    /// pixel stage: located inputs and outputs equal to the stored module's (empty) or the difference
+    pixel_io: String,
     /// READY to replace the stored module: compute, spirv-val clean, bindable, resource lists
     /// equal, no gaps, same shader-data layout, same flattened SRT
     ready: bool,
@@ -232,6 +234,9 @@ fn measure(
                 row.mesh = psvi_shc_review::mesh::structure_diff(&a, &b).unwrap_or_default();
             }
             let (ia, ib) = (interface(&module.spirv), interface(refm.spirv()));
+            if r.stage == 2 || r.stage == 1 {
+                row.pixel_io = psvi_shc_review::pixel_io_diff(&ia, &ib).unwrap_or_default();
+            }
             match bindable(&ia, &ib) {
                 None => row.bindable = true,
                 // the bindable reasons carry binding kinds, not ids: kept as they are (SHCBIND)
@@ -253,7 +258,8 @@ fn measure(
             };
         }
     }
-    row.ready = r.stage == 3
+    // SHC5: pixel and vertex modules are READY under the same gate plus equal stage I/O
+    row.ready = (r.stage == 3 || ((r.stage == 2 || r.stage == 1) && row.pixel_io.is_empty() && row.has_ref))
         && row.val_clean
         && row.bindable
         && row.res_equal

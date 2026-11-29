@@ -532,6 +532,9 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
     let tables = crate::descriptor::image_table_sources(program);
 
     let stables = crate::descriptor::sampler_table_sources(program);
+    if tables.iter().chain(&stables).any(Option::is_some) {
+        program.gaps.insert("image or sampler selected from a descriptor table (indirect selection not lowered)".into());
+    }
     let mut cn = crate::descriptor::Canon::new(program);
     let res = &program.resources;
     let canon_ids = |ids: &[u32], cn: &mut crate::descriptor::Canon<'_>| ids.iter().map(|&x| cn.get(x)).collect::<Vec<u32>>();
