@@ -46,9 +46,11 @@ pub mod op {
     pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE_GATHER: u16 = 96;
     pub const IMAGE_DREF_GATHER: u16 = 97;
-    pub const IMAGE_TEXEL_POINTER: u16 = 98;
+    pub const IMAGE_TEXEL_POINTER: u16 = 60;
+    pub const IMAGE_READ: u16 = 98;
+    pub const IMAGE_QUERY_SIZE: u16 = 104;
     pub const IMAGE_WRITE: u16 = 99;
-    pub const IMAGE_QUERY_LOD: u16 = 101;
+    pub const IMAGE_QUERY_LOD: u16 = 105;
     pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
     pub const IMAGE_QUERY_LEVELS: u16 = 106;
     pub const CONVERT_F_TO_U: u16 = 109;
@@ -168,6 +170,7 @@ pub mod storage {
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 3;
     pub const WORKGROUP: u32 = 4;
+    pub const PRIVATE: u32 = 6;
     pub const PUSH_CONSTANT: u32 = 9;
     pub const IMAGE: u32 = 11;
     pub const STORAGE_BUFFER: u32 = 12;
@@ -209,6 +212,7 @@ pub mod exec_model {
 /// SPIR-V execution modes.
 pub mod exec_mode {
     pub const ORIGIN_UPPER_LEFT: u32 = 7;
+    pub const DEPTH_REPLACING: u32 = 12;
     pub const LOCAL_SIZE: u32 = 17;
 }
 

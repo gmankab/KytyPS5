@@ -10,13 +10,16 @@
 >
 > | stage | modules | programs | compiled | spirv-val clean | interface equal | both |
 > |---|---|---|---|---|---|---|
-> | compute | 5353 | 1313 | 5351 | 452 | 0 | 0 |
-> | pixel | 3865 | 1140 | 3865 | 49 | 0 | 0 |
-> | vertex | 327 | 212 | 327 | 215 | 0 | 0 |
+> | compute | 5354 | 1313 | 5352 | 5352 | 0 | 0 |
+> | pixel | 3868 | 1140 | 3868 | 3868 | 0 | 0 |
+> | vertex | 327 | 212 | 327 | 327 | 0 | 0 |
 > | mesh/primitive | 1230 | 544 | 0 | 0 | 0 | 0 |
 >
-> Proven: decoder instruction boundaries equal the reference decoder on every program (review).
-> Not proven / known wrong: everything a substitution needs. No module can replace a stored one yet.
+> Proven: decoder instruction boundaries equal the reference decoder on every program (review);
+> every module that compiles passes `spirv-val` (structured control flow from a port of the reference's
+> goto-eliminating structurizer, plus a SPIR-V type-legalization pass).
+> Not proven / known wrong: semantics (validity is not correctness: see "Known semantic gaps") and
+> the interface. No module can replace a stored one yet.
 > No claims about speed are made. GPU execution tests are `#[ignore]`d (modules from this compiler
 > crashed the real driver during review); all verification is CPU-side.
 
@@ -72,8 +75,22 @@ cargo test -p psvi-xtask --test deps
 | level 1 baseline (meter introduced) | 5351 / 452 / 0 | 3865 / 49 / 0 | 327 / 215 / 0 | 0 / 0 / 0 |
 | L2: goto-eliminating structurizer (port of the reference's) | 5352 / 512 / 0 | 3867 / 53 / 0 | 327 / 217 / 0 | 0 / 0 / 0 |
 | L2: SPIR-V type legalization (bitcast / bool<->int at uses) | 5352 / 3536 / 0 | 3868 / 1873 / 0 | 327 / 326 / 0 | 0 / 0 / 0 |
+| L2: opcode fixes (ImageTexelPointer, ImageQueryLod), storage-image read/size, group-op typing, Flat, DepthReplacing | 5352 / 5306 / 0 | 3868 / 2822 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+| L2: non-compute LDS as a per-invocation array, R32ui images for atomics | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 
 ## Known semantic gaps (open)
+
+Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet the reference's semantics):
+- Type legalization converts at uses: 32-bit int<->float and signedness by bitcast (exact for
+  registers), Boolean->integer as `select(b, 0xFFFFFFFF, 0)` and integer->Boolean as `x != 0`. Where the
+  IR uses a per-lane Boolean for a wave lane mask (VCC/EXEC/SGPR pairs) this is the wrong model.
+- A storage image that is also sampled/gathered (one binding, one type) returns zero from the sample.
+- Non-compute LDS is a per-invocation array of 1024 dwords (the reference sizes it from the input info).
+- Branch conditions on EXEC/VCC use the per-lane value, not the reference's wave vote (`ConditionRef`).
+- Loop headers merge only the registers live in from before the loop (a register first written in a
+  loop body and read in the header on the next iteration reads zero; route variables are complete).
+
+From the review:
 
 See the review (exec-mask predication, `cmpx`, carries, select condition register, `v_cmp_class`
 mask, SGPR lane masks/saveexec, image-sampling modifiers, buffer stride/format, device-address loads

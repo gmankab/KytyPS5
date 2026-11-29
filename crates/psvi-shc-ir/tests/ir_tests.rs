@@ -157,3 +157,42 @@ fn opt_coalesces_scalar_constant_loads_and_folds_and_dce() {
         .count();
     assert_eq!(wide_loads, 1);
 }
+
+/// The structurizer (port of the reference's goto elimination) turns a loop with two exits and a
+/// forward jump into a reducible graph with loop and selection merges declared, block ids in a
+/// dominator-respecting order and no unreachable blocks.
+#[test]
+fn structurize_multi_exit_loop() {
+    let sopp = |op: u32, off: i16| 0xbf80_0000 | (op << 16) | u32::from(off as u16);
+    // 0: s_cbranch_scc0 +3  -> word 4
+    // 1: s_nop 0
+    // 2: s_cbranch_vccz -3  -> word 0 (back edge)
+    // 3: s_branch +1        -> word 5
+    // 4: s_nop 0
+    // 5: s_endpgm
+    let code = [sopp(4, 3), 0xbf80_0000, sopp(6, -3), sopp(2, 1), 0xbf80_0000, S_ENDPGM];
+    let prog = decode_program(&code).unwrap();
+    let native = build_graph(&prog);
+    assert_eq!(native.failure_kind, FailureKind::None);
+    let g = psvi_shc_ir::structurize(&native).expect("structured");
+    assert!(!g.irreducible);
+    let mut loops = 0;
+    for b in &g.blocks {
+        if b.id != g.entry_block {
+            assert!(!b.predecessors.is_empty(), "block {} unreachable", b.id);
+        }
+        for &d in &b.dominators {
+            assert!(d <= b.id, "dominator {d} placed after block {}", b.id);
+        }
+        if b.terminator.loop_header {
+            loops += 1;
+            assert!(b.terminator.merge_block.is_some() && b.terminator.continue_block.is_some());
+        }
+        // every instruction range is a real guest range
+        assert!(b.inst_begin <= b.inst_end && b.inst_end <= prog.instructions.len());
+    }
+    assert!(loops >= 1);
+    // all guest instructions are still covered
+    let covered: usize = g.blocks.iter().map(|b| b.inst_end - b.inst_begin).sum();
+    assert_eq!(covered, prog.instructions.len());
+}

@@ -66,13 +66,14 @@ fn measure(r: &OwnedRecipe, comp: &ShaderCompiler, store: &psvi_shader::Store, t
         Ok(Ok((_, m))) => m,
     };
     row.compiled = true;
-    if let Some(k) = keep {
-        let bytes: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let _ = fs::write(k.join(format!("{:016x}.spv", r.module_id)), bytes);
-    }
     match spirv_val(tmp, &module.spirv) {
         Ok(()) => row.val_clean = true,
         Err(e) => row.val_reason = e,
+    }
+    // --keep-spv keeps the modules spirv-val rejects (for diagnosis)
+    if let (Some(k), false) = (keep, row.val_clean) {
+        let bytes: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let _ = fs::write(k.join(format!("{:016x}.spv", r.module_id)), bytes);
     }
     match store.find_module(r.module_id).and_then(|ix| store.load_module(ix)) {
         Err(e) => row.iface_reason = format!("stored module not found: {}", reason_class(&e.to_string())),

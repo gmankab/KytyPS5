@@ -428,6 +428,16 @@ impl Module {
                         }
                     }
                 }
+                // group operations: value = result type, predicates Boolean, ids/lanes integer
+                334 | 335 | 339 if w.len() >= 5 => self.fix(&mut w, 4, boolt, &mut pre),
+                337 | 345..=348 | 365 | 366 if w.len() >= 6 => {
+                    if self.is_scalar(rt) {
+                        self.fix(&mut w, 4, rt, &mut pre);
+                    }
+                    self.fix_int(&mut w, 5, u32t, &mut pre);
+                }
+                338 if w.len() >= 5 && self.is_scalar(rt) => self.fix(&mut w, 4, rt, &mut pre),
+                349..=364 if w.len() >= 6 && self.is_scalar(rt) => self.fix(&mut w, 5, rt, &mut pre),
                 // GLSL.std.450
                 12 if w.len() >= 5 && Some(w[3]) == self.glsl => {
                     let e = w[4];
@@ -485,6 +495,43 @@ impl Module {
         self.functions = out;
     }
 
+    /// Fragment shaders: integer Input variables need the Flat decoration (Vulkan
+    /// VUID-StandaloneSpirv-Flat-04744).
+    fn add_flat(&mut self) {
+        let fragment = self.globals.iter().any(|w| (w[0] & 0xffff) == 15 && w.get(1) == Some(&4));
+        if !fragment {
+            return;
+        }
+        let mut flat: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut last_deco = None;
+        for (i, w) in self.globals.iter().enumerate() {
+            if matches!(w[0] & 0xffff, 71 | 72) {
+                last_deco = Some(i);
+            }
+            if (w[0] & 0xffff) == 71 && w.len() >= 3 && w[2] == 14 {
+                flat.insert(w[1]);
+            }
+        }
+        let mut need = Vec::new();
+        for w in &self.globals {
+            if (w[0] & 0xffff) == 59 && w.len() >= 4 && w[3] == 1 && !flat.contains(&w[2]) {
+                if let Some(T::Ptr { pointee }) = self.ty(w[1]) {
+                    let base = match self.ty(pointee) {
+                        Some(T::Vec { comp, .. }) => comp,
+                        _ => pointee,
+                    };
+                    if self.is_int(base) {
+                        need.push(w[2]);
+                    }
+                }
+            }
+        }
+        let at = last_deco.map_or(0, |i| i + 1);
+        for (k, id) in need.into_iter().enumerate() {
+            self.globals.insert(at + k, inst(71, &[id, 14]));
+        }
+    }
+
     fn finish(mut self) -> Vec<u32> {
         let mut words = Vec::new();
         self.header[3] = self.bound;
@@ -510,5 +557,6 @@ fn has_result_type(op: u16) -> bool {
 pub fn legalize_types(words: &[u32]) -> Vec<u32> {
     let Some(mut m) = Module::parse(words) else { return words.to_vec() };
     m.run();
+    m.add_flat();
     m.finish()
 }

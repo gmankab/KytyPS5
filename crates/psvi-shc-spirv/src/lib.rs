@@ -282,6 +282,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     // Image & Sampler descriptor variables (2D sampled / storage images & samplers)
     let mut var_images: Vec<(u32, u32, bool)> = Vec::new(); // (var_id, ty_img, is_storage)
+    // images accessed atomically are declared as 32-bit unsigned storage images (R32ui), so the
+    // texel pointer's type matches; their loads/stores use uint texels
+    let mut uint_images: Vec<bool> = Vec::new();
     let mut ty_sampled_image_2d = 0u32;
     let mut ty_sampler_id = 0u32;
     let mut var_samplers: Vec<u32> = Vec::new();
@@ -319,12 +322,28 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             &[ty_sampled_image_2d, ty_img_sampled_2d],
         );
 
+        let ty_img_storage_u32 = b.alloc_id();
+        // Sampled=2 (storage), Format=33 (R32ui)
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_IMAGE,
+            &[ty_img_storage_u32, ty_u32, 1, 0, 0, 0, 2, 33],
+        );
+        let ty_ptr_img_storage_u32 = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ty_ptr_img_storage_u32, storage::UNIFORM_CONSTANT, ty_img_storage_u32],
+        );
         for img in &ir.resources.images {
             let kind = img.binding_kind.min((BINDING_KIND_COUNT - 1) as u32);
             descriptor_counts[kind as usize] += 1;
             descriptor_mask |= 1u64 << kind;
             let is_storage = img.access.written || img.access.atomic;
-            let (ty_ptr, ty_img) = if is_storage {
+            uint_images.push(img.access.atomic);
+            let (ty_ptr, ty_img) = if img.access.atomic {
+                (ty_ptr_img_storage_u32, ty_img_storage_u32)
+            } else if is_storage {
                 (ty_ptr_img_storage, ty_img_storage_2d)
             } else {
                 (ty_ptr_img_sampled, ty_img_sampled_2d)
@@ -476,7 +495,13 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut ty_ptr_lds_u32 = 0u32;
     if ir.resources.uses_shared_memory {
         info_flags |= 1 << 4;
-        let lds_dwords = (ir.resources.shared_memory_bytes / 4).max(256);
+        // Only compute has workgroup memory in Vulkan; the reference gives other stages a
+        // per-invocation array (spirvEmitterInternal.h:81-88, StorageClassFunction; sized by the
+        // stage's LDS size, spirvEmitterMemoryHelpers.cpp:300-317). Private is equivalent here
+        // (one function). Size for non-compute: the reference's fallback of 1024 dwords until the
+        // input info's LDS size is consumed (open gap).
+        let lds_class = if ir.stage == Stage::Compute { storage::WORKGROUP } else { storage::PRIVATE };
+        let lds_dwords = if ir.stage == Stage::Compute { (ir.resources.shared_memory_bytes / 4).max(256) } else { 1024 };
         let c_lds = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
         let ty_lds_arr = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_lds_arr, ty_u32, c_lds]);
@@ -484,19 +509,19 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         SpirvBuilder::emit_into(
             &mut b.types_globals,
             op::TYPE_POINTER,
-            &[ty_ptr_lds_arr, storage::WORKGROUP, ty_lds_arr],
+            &[ty_ptr_lds_arr, lds_class, ty_lds_arr],
         );
         ty_ptr_lds_u32 = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
             op::TYPE_POINTER,
-            &[ty_ptr_lds_u32, storage::WORKGROUP, ty_u32],
+            &[ty_ptr_lds_u32, lds_class, ty_u32],
         );
         let var = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
             op::VARIABLE,
-            &[ty_ptr_lds_arr, var, storage::WORKGROUP],
+            &[ty_ptr_lds_arr, var, lds_class],
         );
         var_lds = Some(var);
     }
@@ -579,6 +604,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         );
     } else if ir.stage == Stage::Pixel {
         b.execution_mode(fn_main, exec_mode::ORIGIN_UPPER_LEFT, &[]);
+        if var_out_depth.is_some() {
+            b.execution_mode(fn_main, exec_mode::DEPTH_REPLACING, &[]);
+        }
     }
 
     // Allocate one SPIR-V label per IR block.
@@ -655,7 +683,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         );
                         id
                     } else {
-                        c0
+                        // not representable on this layout (storage image sampled): zero
+                        let z = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, z, c_f0, c_f0]);
+                        z
                     }
                 }
                 IrOp::GetWorkgroupId(axis) => {
@@ -1436,7 +1467,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     0
                 }
                 IrOp::ImageLoad { image, coords, .. } => {
-                    if let Some(&(var, ty_img, _)) = var_images.get(image.0 as usize) {
+                    if let Some(&(var, ty_img, is_storage)) = var_images.get(image.0 as usize) {
                         let img_val = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, var]);
                         let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
@@ -1444,7 +1475,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let coord = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, coord, cx, cy]);
                         let id = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_FETCH, &[ty_v4f32, id, img_val, coord]);
+                        // storage images are read with OpImageRead, sampled ones fetched
+                        let read_op = if is_storage { op::IMAGE_READ } else { op::IMAGE_FETCH };
+                        if uint_images.get(image.0 as usize).copied().unwrap_or(false) {
+                            let u = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, read_op, &[ty_v4u32, u, img_val, coord]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4f32, id, u]);
+                        } else {
+                            SpirvBuilder::emit_into(&mut b.functions, read_op, &[ty_v4f32, id, img_val, coord]);
+                        }
                         id
                     } else {
                         c0
@@ -1477,6 +1516,13 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             op::COMPOSITE_CONSTRUCT,
                             &[ty_v4f32, texel, fvals[0], fvals[1], fvals[2], fvals[3]],
                         );
+                        let texel = if uint_images.get(image.0 as usize).copied().unwrap_or(false) {
+                            let u = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4u32, u, texel]);
+                            u
+                        } else {
+                            texel
+                        };
                         SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_WRITE, &[img_val, coord, texel]);
                     }
                     0
@@ -1542,7 +1588,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     coords,
                     ..
                 } => {
-                    if let (Some(&(ivar, ty_img, _)), Some(&svar)) = (
+                    if let (Some(&(ivar, ty_img, false)), Some(&svar)) = (
                         var_images.get(image.0 as usize),
                         var_samplers.get(sampler.0 as usize),
                     ) {
@@ -1573,7 +1619,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         );
                         id
                     } else {
-                        c0
+                        // not representable on this layout (storage image sampled): zero
+                        let z = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                        z
                     }
                 }
                 IrOp::ImageGather4 {
@@ -1583,7 +1632,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     component,
                     dref,
                 } => {
-                    if let (Some(&(ivar, ty_img, _)), Some(&svar)) = (
+                    if let (Some(&(ivar, ty_img, false)), Some(&svar)) = (
                         var_images.get(image.0 as usize),
                         var_samplers.get(sampler.0 as usize),
                     ) {
@@ -1636,25 +1685,38 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                         id
                     } else {
-                        c0
+                        // not representable on this layout (storage image sampled): zero
+                        let z = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                        z
                     }
                 }
                 IrOp::ImageQuerySize { image, lod } => {
-                    if let Some(&(ivar, ty_img, _)) = var_images.get(image.0 as usize) {
+                    if let Some(&(ivar, ty_img, is_storage)) = var_images.get(image.0 as usize) {
                         let img_val = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
                         let sz2 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::IMAGE_QUERY_SIZE_LOD,
-                            &[ty_v2u32, sz2, img_val, get(*lod, &val_map)],
-                        );
+                        if is_storage {
+                            // storage images have no level of detail
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_SIZE, &[ty_v2u32, sz2, img_val]);
+                        } else {
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::IMAGE_QUERY_SIZE_LOD,
+                                &[ty_v2u32, sz2, img_val, get(*lod, &val_map)],
+                            );
+                        }
                         let w = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, w, sz2, 0]);
                         let h = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, h, sz2, 1]);
-                        let levels = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LEVELS, &[ty_u32, levels, img_val]);
+                        let levels = if is_storage {
+                            c1
+                        } else {
+                            let levels = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LEVELS, &[ty_u32, levels, img_val]);
+                            levels
+                        };
                         let id = b.alloc_id();
                         SpirvBuilder::emit_into(
                             &mut b.functions,
@@ -1671,7 +1733,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     sampler,
                     coords,
                 } => {
-                    if let (Some(&(ivar, ty_img, _)), Some(&svar)) = (
+                    if let (Some(&(ivar, ty_img, false)), Some(&svar)) = (
                         var_images.get(image.0 as usize),
                         var_samplers.get(sampler.0 as usize),
                     ) {
