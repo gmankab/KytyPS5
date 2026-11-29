@@ -378,9 +378,7 @@ mod tests {
 
     #[test]
     fn vertex_binding_base_is_resource_minus_offset() {
-        let mut vi = psvi_pipeline::key::VertexInputState::default();
-        vi.binding_count = 1;
-        vi.attribute_count = 2;
+        let mut vi = psvi_pipeline::key::VertexInputState { binding_count: 1, attribute_count: 2, ..Default::default() };
         vi.bindings[0].stride = 16;
         vi.attributes[0] = psvi_pipeline::key::VertexAttribute { offset: 0, binding: 0, format: 0 };
         vi.attributes[1] = psvi_pipeline::key::VertexAttribute { offset: 8, binding: 0, format: 0 };

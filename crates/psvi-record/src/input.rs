@@ -192,6 +192,9 @@ pub enum DrawArgs {
     /// Mesh-shader draw (the title's primitive-shader draws as the reference converts them,
     /// renderDraw.cpp:1749-1764 `drawMeshTasksEXT(mesh_groups, instances, 1)`).
     Mesh { x: u32, y: u32, z: u32 },
+    /// Mesh-shader draw whose launch (`VkDrawMeshTasksIndirectCommandEXT`) is read at
+    /// `res + offset`; `res` must be a guard buffer (the launch is clamped on the GPU).
+    MeshIndirect { res: ResourceId, offset: u64 },
 }
 
 /// A draw.

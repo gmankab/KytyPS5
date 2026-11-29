@@ -1,0 +1,167 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// PSVI indirect guard: copies GPU-written indirect argument records into clamped records that
+// the actual indirect draws/dispatches read. One invocation per job; every read and write is
+// bounds-checked against the bound ranges (a job that points outside reads nothing and writes a
+// zero record). The clamps follow the reference renderer's dispatch_args_guard.comp and
+// gpu_mesh_indirect_prepass.comp (SanitizeIndirectRecord limits); the limits come from the CPU
+// (bound vertex/index ranges, device limits, a global cap) in the job.
+//
+// Job (16 words): 0 kind, 1 source word, 2 slot word, 3.. limits (see psvi-record guard.rs).
+// Slot (24 words): 0..4 the record to execute, 5 verdict, 6..10 the original words, 11 kind,
+// 12..17 mesh draw parameters (read by device address by the mesh shader).
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(std430, binding = 1) readonly buffer Jobs { uint jobs[]; };
+layout(std430, binding = 2) buffer Slots { uint slots[]; };
+
+layout(push_constant) uniform Params {
+    uint job_first; // first job of this dispatch (jobs are indexed by guard slot)
+    uint job_count;
+} p;
+
+const uint KIND_DISPATCH = 0u;
+const uint KIND_DRAW = 1u;
+const uint KIND_DRAW_INDEXED = 2u;
+const uint KIND_MESH = 3u;
+
+const uint VERDICT_UNCHANGED = 0u;
+const uint VERDICT_CLAMPED = 1u;
+const uint VERDICT_ZEROED = 2u;
+const uint VERDICT_OUT_OF_RANGE = 3u;
+const uint VERDICT_BAD_JOB = 4u;
+
+const uint JOB_WORDS = 16u;
+const uint SLOT_WORDS = 24u;
+
+uint job(uint j, uint w) { return jobs[j * JOB_WORDS + w]; }
+
+// a * b > limit without overflow.
+bool product_over(uint a, uint b, uint limit) {
+    return a != 0u && b > limit / a;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= p.job_count) {
+        return;
+    }
+    const uint j = p.job_first + gl_GlobalInvocationID.x;
+    if (j >= uint(jobs.length()) / JOB_WORDS) {
+        return;
+    }
+    const uint kind = job(j, 0u);
+    const uint sw = job(j, 1u);
+    const uint slot = job(j, 2u);
+    if (slot > uint(slots.length()) || uint(slots.length()) - slot < SLOT_WORDS) {
+        return;
+    }
+    uint o[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint r[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint verdict = VERDICT_UNCHANGED;
+    uint mp[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+    const uint n = kind == KIND_DISPATCH ? 3u : (kind == KIND_DRAW ? 4u : 5u);
+    if (sw > uint(src.length()) || uint(src.length()) - sw < n || kind > KIND_MESH) {
+        verdict = kind > KIND_MESH ? VERDICT_BAD_JOB : VERDICT_OUT_OF_RANGE;
+    } else {
+        for (uint i = 0u; i < n; i++) {
+            o[i] = src[sw + i];
+            r[i] = o[i];
+        }
+        if (kind == KIND_DISPATCH) {
+            // 3 max_x, 4 max_y, 5 max_z, 6 max_total.
+            const uint mx = job(j, 3u), my = job(j, 4u), mz = job(j, 5u), mt = job(j, 6u);
+            bool bad = o[0] > mx || o[1] > my || o[2] > mz;
+            if (!bad && o[0] != 0u && o[1] != 0u && o[2] != 0u) {
+                bad = product_over(o[0], o[1], mt) || product_over(o[0] * o[1], o[2], mt);
+            }
+            if (bad) {
+                r[0] = 0u; r[1] = 0u; r[2] = 0u;
+            }
+        } else if (kind == KIND_DRAW || kind == KIND_DRAW_INDEXED) {
+            // 3 element capacity (vertices or indices), 4 max per draw, 5 max instances,
+            // 6 max total (elements x instances), 7 instance capacity.
+            const uint cap = job(j, 3u), mcount = job(j, 4u), minst = job(j, 5u), mtotal = job(j, 6u), icap = job(j, 7u);
+            const uint first = o[2];
+            const uint first_instance = kind == KIND_DRAW ? o[3] : o[4];
+            uint count = min(o[0], mcount);
+            count = min(count, cap - min(first, cap));
+            uint inst = min(o[1], minst);
+            inst = min(inst, icap - min(first_instance, icap));
+            if (count != 0u && product_over(count, inst, mtotal)) {
+                inst = mtotal / count;
+            }
+            if (first >= (1u << 28u) || first_instance >= (1u << 28u)) {
+                count = 0u;
+            }
+            r[0] = count;
+            r[1] = count == 0u ? 0u : inst;
+        } else {
+            // Mesh (gpu_mesh_indirect_prepass.comp): 3 index limit (0: not indexed), 4 index
+            // size, 5 primitive size, 6 group step, 7 max groups, 8 max instances, 9 max total,
+            // 10/11 index address.
+            const uint index_limit = job(j, 3u), index_size = job(j, 4u), prim = job(j, 5u), step = max(job(j, 6u), 1u);
+            const uint max_groups = job(j, 7u), max_inst = job(j, 8u), max_total = job(j, 9u);
+            uint vertices = o[0];
+            uint instances = o[1];
+            uint lo = job(j, 10u);
+            uint hi = job(j, 11u);
+            uint base = 2u;
+            if (index_size != 0u) {
+                const uint f = o[2];
+                vertices = min(vertices, index_limit - min(f, index_limit));
+                // index address += first * index_size (64-bit add in 32-bit halves).
+                const uint add_lo = min(f, index_limit) * index_size;
+                const uint nlo = lo + add_lo;
+                hi += nlo < lo ? 1u : 0u;
+                lo = nlo;
+                base = 3u;
+            }
+            if (o[2] >= (1u << 28u)) {
+                vertices = 0u;
+            }
+            vertices = min(vertices, 1u << 24u);
+            if (vertices != 0u && product_over(vertices, instances, 1u << 26u)) {
+                instances = (1u << 26u) / vertices;
+            }
+            uint groups = vertices < prim ? 0u : (vertices - prim) / step + 1u;
+            if (groups > max_groups || instances > max_inst || product_over(groups, instances, max_total)) {
+                groups = 0u;
+            }
+            r[0] = groups;
+            r[1] = groups == 0u ? 0u : instances;
+            r[2] = 1u;
+            r[3] = 0u;
+            r[4] = 0u;
+            mp[0] = vertices;
+            mp[1] = o[base];
+            mp[2] = index_size;
+            mp[3] = lo;
+            mp[4] = hi;
+            mp[5] = o[base + 1u];
+            const uint raw_groups = o[0] < prim ? 0u : (o[0] - prim) / step + 1u;
+            verdict = (groups == 0u && raw_groups != 0u) ? VERDICT_ZEROED
+                    : ((vertices != o[0] || r[1] != o[1]) ? VERDICT_CLAMPED : VERDICT_UNCHANGED);
+        }
+        if (kind != KIND_MESH) {
+            bool same = true;
+            for (uint i = 0u; i < n; i++) {
+                same = same && r[i] == o[i];
+            }
+            const bool zero = kind == KIND_DISPATCH ? (r[0] == 0u && o[0] != 0u && o[1] != 0u && o[2] != 0u)
+                                                    : (r[0] == 0u && o[0] != 0u);
+            verdict = same ? VERDICT_UNCHANGED : (zero ? VERDICT_ZEROED : VERDICT_CLAMPED);
+        }
+    }
+    for (uint i = 0u; i < 5u; i++) {
+        slots[slot + i] = r[i];
+        slots[slot + 6u + i] = o[i];
+    }
+    slots[slot + 5u] = verdict;
+    slots[slot + 11u] = kind;
+    for (uint i = 0u; i < 6u; i++) {
+        slots[slot + 12u + i] = mp[i];
+    }
+}

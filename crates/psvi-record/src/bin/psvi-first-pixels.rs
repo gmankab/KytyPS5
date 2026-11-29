@@ -204,7 +204,7 @@ fn main() -> ExitCode {
             let mut st = Buffer::new(&ctx, &BufferDesc { name: "staging", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload }).expect("staging buffer");
             st.write(0, data).expect("staging write");
             let sid = 1000 + i as u32;
-            res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true });
+            res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true, guarded: false });
             bufs.push(st);
             push(
                 &mut b,
@@ -224,7 +224,7 @@ fn main() -> ExitCode {
     for (i, (id, asp, range, size, extent)) in rb_ids.iter().enumerate() {
         let rb = Buffer::new(&ctx, &BufferDesc { name: "readback", size: *size, usage: vk::BufferUsageFlags::TRANSFER_DST, class: MemoryClass::Readback }).expect("readback buffer");
         let rid = 2000 + i as u32;
-        res.set_buffer(rid, BufferEntry { raw: rb.raw(), size: *size, host_readable: false });
+        res.set_buffer(rid, BufferEntry { raw: rb.raw(), size: *size, host_readable: false, guarded: false });
         push(
             &mut b,
             OpKind::Copy,

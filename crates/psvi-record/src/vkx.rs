@@ -243,6 +243,17 @@ impl<'d> Cmd<'d> {
         true
     }
 
+    /// One `VkDrawMeshTasksIndirectCommandEXT` at `buffer + offset`; false without the extension.
+    #[inline]
+    pub fn draw_mesh_indirect(&mut self, buffer: vk::Buffer, offset: u64) -> bool {
+        let Some(m) = self.mesh else { return false };
+        self.calls += 1;
+        // SAFETY: module contract; the record lies inside the buffer (checked by the caller) and
+        // was written by the indirect guard (clamped launch).
+        unsafe { m.cmd_draw_mesh_tasks_indirect(self.cb, buffer, offset, 1, 12) };
+        true
+    }
+
     #[inline]
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         self.calls += 1;

@@ -84,6 +84,10 @@ pub struct LayoutCaps {
     pub feedback_loop_layout: bool,
     /// `VK_KHR_swapchain` enabled: `Present` maps to `PRESENT_SRC_KHR`, else `GENERAL`.
     pub present: bool,
+    /// `separateDepthStencilLayouts` enabled: the plan's per-plane barriers of a depth/stencil
+    /// image transition only their plane (the planes may be in different layouts, e.g. after
+    /// a copy of one plane). Without it both planes transition together.
+    pub separate_depth_stencil: bool,
 }
 
 /// `Layout` -> `VkImageLayout`. Depth layouts are the combined depth/stencil ones, valid for
@@ -129,7 +133,7 @@ pub fn memory_barrier(m: &MemBarrier) -> vk::MemoryBarrier2<'static> {
 pub fn image_barrier(b: &ImageBarrier, image: vk::Image, image_aspects: u8, caps: LayoutCaps) -> vk::ImageMemoryBarrier2<'static> {
     let mut aspect = b.aspect as u32;
     if aspect & 1 == 0 {
-        aspect = u32::from(image_aspects) & 6;
+        aspect = if caps.separate_depth_stencil && aspect & u32::from(image_aspects) & 6 != 0 { aspect & u32::from(image_aspects) & 6 } else { u32::from(image_aspects) & 6 };
     }
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(stages(b.src_stage))

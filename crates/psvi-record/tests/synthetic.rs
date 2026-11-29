@@ -163,11 +163,14 @@ fn make_scene(ctx: &Context, dev: &Arc<psvi_pipeline::device::PipelineDevice>, r
     let mut mirror = psvi_cache::buffers::ClassAMirror::new(ctx, MIRROR_BASE, 4096).unwrap();
     mirror.publish(&Mem(mem), &[MIRROR_BASE..MIRROR_BASE + 4096]).unwrap();
 
-    let e = |b: &Buffer, host| BufferEntry { raw: b.raw(), size: b.size(), host_readable: host };
-    res.set_buffer(MIRROR, BufferEntry { raw: mirror.buffer().buffer().raw(), size: 4096, host_readable: true });
+    let e = |b: &Buffer, host| BufferEntry { raw: b.raw(), size: b.size(), host_readable: host, guarded: false };
+    res.set_buffer(MIRROR, BufferEntry { raw: mirror.buffer().buffer().raw(), size: 4096, host_readable: true, guarded: false });
     res.set_buffer(RECTS, e(&b_rects, true));
     res.set_buffer(COLORS, e(&b_colors, false));
-    res.set_buffer(ARGS, e(&b_args, false));
+    // The test's compute group writes fixed, bounded arguments: it stands in for the indirect
+    // guard, so the buffer is marked as a guard buffer (record accepts GPU-written records only
+    // from those).
+    res.set_buffer(ARGS, BufferEntry { guarded: true, ..e(&b_args, false) });
     res.set_buffer(IDX, e(&b_idx, true));
     res.set_buffer(HARGS, e(&b_hargs, true));
     res.set_buffer(RB0, e(&rb0, false));

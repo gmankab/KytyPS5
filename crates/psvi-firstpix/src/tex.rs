@@ -91,14 +91,19 @@ pub struct TexView {
     pub storage: bool,
 }
 
+/// Image identity: (guest address, copy tag, width, height, levels, layers).
+type ImageIdentity = (u64, i32, u32, u32, u32, u32);
+/// View identity: (image, format, base level, levels, base layer, layers, swizzle, storage).
+type ViewIdentity = (usize, i32, u32, u32, u32, u32, [u8; 4], bool);
+
 /// All textures/samplers of the frame (deduplicated).
 #[derive(Default)]
 pub struct Textures {
     pub images: Vec<TexImage>,
     pub views: Vec<TexView>,
     pub samplers: Vec<vk::SamplerCreateInfo<'static>>,
-    image_by_key: HashMap<(u64, i32, u32, u32, u32, u32), usize>,
-    view_by_key: HashMap<(usize, i32, u32, u32, u32, u32, [u8; 4], bool), usize>,
+    image_by_key: HashMap<ImageIdentity, usize>,
+    view_by_key: HashMap<ViewIdentity, usize>,
     sampler_by_words: HashMap<([u32; 4], u32), usize>,
     pub notes: Vec<String>,
     /// Targets some op binds as a storage image (need the storage usage).
@@ -115,6 +120,15 @@ fn aspect_of(f: vk::Format) -> u8 {
     }
 }
 
+/// The view format of an atomic storage binding kind (41..46 R32 UInt, 46..51 R64 UInt).
+fn atomic_view_format(kind: u32) -> Option<vk::Format> {
+    match kind {
+        41..46 => Some(vk::Format::R32_UINT),
+        46..51 => Some(vk::Format::R64_UINT),
+        _ => None,
+    }
+}
+
 fn texel_bytes(f: vk::Format) -> Option<u32> {
     use vk::Format as F;
     Some(match f {
@@ -123,14 +137,14 @@ fn texel_bytes(f: vk::Format) -> Option<u32> {
         F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32
         | F::B10G11R11_UFLOAT_PACK32 | F::E5B9G9R9_UFLOAT_PACK32 | F::R16G16_UNORM | F::R16G16_SFLOAT | F::R16G16_UINT | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT | F::D32_SFLOAT
         | F::X8_D24_UNORM_PACK32 => 4,
-        F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UINT | F::R32G32_SFLOAT | F::R32G32_UINT => 8,
+        F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UINT | F::R32G32_SFLOAT | F::R32G32_UINT | F::R64_UINT => 8,
         F::R32G32B32A32_SFLOAT | F::R32G32B32A32_UINT => 16,
         _ => return None,
     })
 }
 
 impl Textures {
-    fn view_for(&mut self, image: usize, v: &ViewDesc, storage: bool, mip: Option<u32>) -> usize {
+    fn view_for(&mut self, image: usize, v: &ViewDesc, storage: bool, mip: Option<u32>, atomic: Option<vk::Format>) -> usize {
         // Depth formats have no storage usage: a depth texture bound as a storage image is held
         // in the equivalent colour format (same texel bytes; uploads are byte copies).
         if storage && self.images[image].aspect != psvi_plan::model::aspect::COLOR && !matches!(self.images[image].source, TexSource::Target(_) | TexSource::TargetCopy(..)) {
@@ -149,6 +163,14 @@ impl Textures {
         // backing's format unless both have the same texel size.
         if fmt == vk::Format::UNDEFINED || texel_bytes(fmt) != texel_bytes(img.format) || img.aspect != psvi_plan::model::aspect::COLOR {
             fmt = img.format;
+        }
+        // Atomic storage bindings take an R32/R64 UInt view of any format with that texel size
+        // (descriptors.cpp StorageViewFormat).
+        if let Some(a) = atomic
+            && storage
+            && texel_bytes(a) == texel_bytes(img.format)
+        {
+            fmt = a;
         }
         let (mut base, mut count) = (v.base_level, v.level_count);
         if let Some(m) = mip {
@@ -206,7 +228,7 @@ impl Textures {
         let ikey = (k.address, 0, k.width, k.height, k.levels, k.layers);
         let dyn_mip = if usage.dynamic_mip { Some(req.mip) } else { None };
         if let Some(&i) = self.image_by_key.get(&ikey) {
-            return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
+            return Ok(self.view_for(i, &b.view, req.storage, dyn_mip, atomic_view_format(req.resource.binding_kind)));
         }
         // 0. The run's own render target at the address (rendered earlier in the run, or in
         // frame mode at any point of it: storage writes and samples share the target image).
@@ -227,7 +249,7 @@ impl Textures {
             }
             let ikey2 = (k.address, if same_pass { 1 + ci as i32 } else { 0 }, k.width, k.height, 1, 1);
             if let Some(&i) = self.image_by_key.get(&ikey2) {
-                return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
+                return Ok(self.view_for(i, &b.view, req.storage, dyn_mip, atomic_view_format(req.resource.binding_kind)));
             }
             if k.levels > 1 {
                 self.notes.push(format!("texture {:#x}: run target holds level 0 only ({} levels in the T#)", k.address, k.levels));
@@ -235,7 +257,7 @@ impl Textures {
             let i = self.images.len();
             self.images.push(TexImage { address: k.address, format: t.format, aspect: t.aspect, volume: false, extent: [k.width, k.height, 1], levels: 1, layers: 1, cube: false, regions: Vec::new(), source });
             self.image_by_key.insert(ikey2, i);
-            return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
+            return Ok(self.view_for(i, &b.view, req.storage, dyn_mip, atomic_view_format(req.resource.binding_kind)));
         }
         // 1. GPU-written: an earlier golden pass image at the address (an assist: not in frame mode).
         for p in gold.passes().iter().rev().filter(|p| p.pass < pass && p.kind == PassKind::Pass && !frame_mode) {
@@ -324,7 +346,7 @@ impl Textures {
         let i = self.images.len();
         self.images.push(ti);
         self.image_by_key.insert(ikey, i);
-        Ok(self.view_for(i, &b.view, req.storage, dyn_mip))
+        Ok(self.view_for(i, &b.view, req.storage, dyn_mip, atomic_view_format(req.resource.binding_kind)))
     }
 
     /// A null T#: a 1x1 zero image of the binding's class and dimension (the reference binds
@@ -337,14 +359,29 @@ impl Textures {
         } else {
             // Sampled kinds 1..22 are float/uint/sint x 7 dimensions; storage kinds 29..41 float,
             // 41..51 uint (psvi-pipeline `kind_name`).
-            let class = if k < 22 { (k - 1) / 7 } else if k >= 41 { 1 } else { 0 };
+            let class = if k < 22 { (k - 1) / 7 } else if k >= 35 { 1 } else { 0 };
             match class {
                 1 => vk::Format::R8G8B8A8_UINT,
                 2 => vk::Format::R8G8B8A8_SINT,
                 _ => vk::Format::R8G8B8A8_UNORM,
             }
         };
-        let dim = if compare { k - 22 } else if k < 22 { (k - 1) % 7 } else { (k - 29) % 6 };
+        // Dimension in the sampled numbering (0 1D, 1 1D array, 2 2D, 3 2D array, 4 2D MS,
+        // 5 2D MS array, 6 3D). Storage kinds: float 29.., uint 35.., atomic 41.., atomic64 46..
+        // with 0 1D, 1 1D array, 2 2D, 3 2D array, 4 3D, 5 2D MS (ShaderIR.h
+        // DescriptorBindingForImage).
+        let dim = if compare {
+            k - 22
+        } else if k < 22 {
+            (k - 1) % 7
+        } else {
+            let d = if k >= 46 { k - 46 } else if k >= 41 { k - 41 } else { (k - 29) % 6 };
+            match d {
+                4 => 6,
+                5 => 4,
+                d => d,
+            }
+        };
         let (view_type, layers, volume) = match dim {
             1 | 3 | 5 => (vk::ImageViewType::TYPE_2D_ARRAY, 1, false),
             6 => (vk::ImageViewType::TYPE_3D, 1, true),

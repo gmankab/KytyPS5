@@ -54,6 +54,8 @@ pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
                 return bad(format!("mesh groups {x}x{y}x{z} over the cap"));
             }
         }
+        // Launch read from a guard slot: clamped on the GPU by the indirect guard.
+        DrawArgs::MeshIndirect { .. } => {}
         DrawArgs::Indirect { .. } | DrawArgs::IndirectCount { .. } => return bad("indirect draws are not wired".into()),
     }
     Ok(())

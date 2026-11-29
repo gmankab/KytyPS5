@@ -48,7 +48,7 @@ pub struct OpStats {
     pub vk_calls: u32,
     /// Indirect calls whose records were read and validated on the CPU.
     pub indirect_host_validated: u32,
-    /// Indirect calls whose records are GPU-written (call checked, records not readable).
+    /// Indirect calls reading guard slots (GPU-written records clamped by the indirect guard).
     pub indirect_gpu_written: u32,
     pub barriers: u32,
 }
@@ -92,6 +92,8 @@ pub struct FrameRefs<'a> {
     pub pipelines: &'a PipelineTable,
     pub source: &'a dyn PipelineSource,
     pub host: Option<&'a dyn HostBuffers>,
+    /// Buffer ranges some op of the frame writes (indirect records there are GPU-written).
+    pub gpu_writes: &'a check::GpuWrites,
     pub limits: IndirectLimits,
     pub caps: LayoutCaps,
     pub storage_align: u64,
@@ -591,6 +593,28 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     return;
                 }
             }
+            DrawArgs::MeshIndirect { res: r, offset } => {
+                if !self.cmd.has_mesh() {
+                    self.stats.reject(Reject::Unsupported);
+                    return;
+                }
+                // Only a guard slot may feed a mesh launch (GPU-written, clamped there).
+                match self.f.res.buffer(r) {
+                    Some(b) if b.guarded && offset % 4 == 0 && check::range_ok(offset, 12, b.size) => {}
+                    Some(b) if !b.guarded => {
+                        self.stats.reject(Reject::UnguardedIndirect);
+                        return;
+                    }
+                    Some(_) => {
+                        self.stats.reject(Reject::BadIndirectCall);
+                        return;
+                    }
+                    None => {
+                        self.stats.reject(Reject::MissingResource);
+                        return;
+                    }
+                }
+            }
             DrawArgs::Mesh { x, y, z } => {
                 if !self.cmd.has_mesh() {
                     self.stats.reject(Reject::Unsupported);
@@ -654,7 +678,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     self.stats.reject(Reject::BadRange);
                     return;
                 }
-                match check::indirect_draw(lim, self.f.host, r, b.size, b.host_readable, offset, count, stride, indexed, index_cap) {
+                let len = u64::from(count.max(1)) * u64::from(stride.max(if indexed { 20 } else { 16 }));
+                let written = self.f.gpu_writes.writes(r, offset, len);
+                match check::indirect_draw(lim, self.f.host, r, b.size, b.host_readable && !written, b.guarded, offset, count, stride, indexed, index_cap) {
                     Ok(host) => {
                         if host {
                             self.stats.indirect_host_validated += 1;
@@ -679,8 +705,13 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     self.stats.reject(Reject::BadIndirectCall);
                     return;
                 }
-                // The count is GPU-written: the call is checked for its maximum count.
-                if let Err(e) = check::indirect_draw(lim, None, r, b.size, false, offset, max_count, stride, indexed, index_cap) {
+                // The count is GPU-written: records and count must come from guard buffers; the
+                // call is checked for its maximum count.
+                if !(b.guarded && cb.guarded) {
+                    self.stats.reject(Reject::UnguardedIndirect);
+                    return;
+                }
+                if let Err(e) = check::indirect_draw(lim, None, r, b.size, false, true, offset, max_count, stride, indexed, index_cap) {
                     self.stats.reject(e);
                     return;
                 }
@@ -690,6 +721,17 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             }
             DrawArgs::Mesh { x, y, z } => {
                 if !self.cmd.draw_mesh(x, y, z) {
+                    self.stats.reject(Reject::Unsupported);
+                    return;
+                }
+            }
+            DrawArgs::MeshIndirect { res: r, offset } => {
+                let Some(b) = res.buffer(r) else {
+                    self.stats.reject(Reject::MissingResource);
+                    return;
+                };
+                self.stats.indirect_gpu_written += 1;
+                if !self.cmd.draw_mesh_indirect(b.raw, offset) {
                     self.stats.reject(Reject::Unsupported);
                     return;
                 }
@@ -719,7 +761,8 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     self.stats.reject(Reject::MissingResource);
                     return;
                 };
-                match check::indirect_dispatch(lim, self.f.host, r, b.size, b.host_readable, offset) {
+                let written = self.f.gpu_writes.writes(r, offset, 12);
+                match check::indirect_dispatch(lim, self.f.host, r, b.size, b.host_readable && !written, b.guarded, offset) {
                     Ok(true) => self.stats.indirect_host_validated += 1,
                     Ok(false) => self.stats.indirect_gpu_written += 1,
                     Err(e) => {

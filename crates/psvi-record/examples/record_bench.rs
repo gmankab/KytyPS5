@@ -113,7 +113,7 @@ fn main() {
     for id in 1000..4000 {
         res.set_image(id, tex.clone());
     }
-    let be = BufferEntry { raw: big.raw(), size: BIG, host_readable: false };
+    let be = BufferEntry { raw: big.raw(), size: BIG, host_readable: false, guarded: false };
     for id in 10_000..32_000 {
         res.set_buffer(id, be);
     }

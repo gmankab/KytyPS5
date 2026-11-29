@@ -176,7 +176,7 @@ impl<'c> RecordStage<'c> {
             breadcrumbs,
             crumb_names: 0,
             limits: IndirectLimits::from_caps(caps),
-            caps: LayoutCaps { feedback_loop_layout: false, present: caps.enabled.swapchain },
+            caps: LayoutCaps { feedback_loop_layout: false, present: caps.enabled.swapchain, separate_depth_stencil: caps.enabled.separate_depth_stencil_layouts },
             storage_align: caps.limits.min_storage_buffer_offset_alignment.max(1),
             draw_indirect_count: caps.enabled.draw_indirect_count,
         })
@@ -206,6 +206,7 @@ impl<'c> RecordStage<'c> {
             }
         }
         let pipelines = PipelineTable::new(&f.input.pipelines);
+        let gpu_writes = crate::check::GpuWrites::from_plan_input(f.plan_input);
         let sets = crate::sets::SetPools::new(self.ctx.raw_device());
         let refs = FrameRefs {
             plan_input: f.plan_input,
@@ -215,6 +216,7 @@ impl<'c> RecordStage<'c> {
             pipelines: &pipelines,
             source: f.source,
             host: f.host,
+            gpu_writes: &gpu_writes,
             limits: self.limits,
             caps: self.caps,
             storage_align: self.storage_align,

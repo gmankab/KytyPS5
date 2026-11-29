@@ -11,6 +11,7 @@
 //! - [`record`]: one node / pass chunk -> command buffer, with state deduplication.
 //! - [`stage`]: the frame driver (jobs, workers, reorder buffer, batches, labels, timing).
 //! - [`check`]: CPU validation of ranges and indirect arguments.
+//! - [`guard`]: the indirect guard (GPU clamp of GPU-written indirect records).
 //! - [`device`]: psvi-pipeline's device wrapper on the recording context (scoped adoption).
 //! - [`vkmap`]: plan stage/access/layout vocabulary -> synchronization2.
 //! - [`golden`]: golden pass data of a capture (first-pixels harness), image metrics.
@@ -27,6 +28,7 @@ pub mod check;
 #[allow(unsafe_code)]
 pub mod device;
 pub mod golden;
+pub mod guard;
 pub mod input;
 pub mod pipelines;
 #[allow(unsafe_code)]

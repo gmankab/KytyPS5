@@ -94,6 +94,22 @@ impl GuestRead for MapRead<'_, '_> {
 }
 
 /// Fixed pipeline table for the frame: slot k = `built[k]`.
+/// CPU reads of the upload arena (indirect records in it are validated on the CPU when no op of
+/// the batch writes them; earlier batches' writes are excluded at prep time).
+struct ArenaHost<'a>(&'a [u8]);
+impl psvi_record::check::HostBuffers for ArenaHost<'_> {
+    fn read(&self, res: psvi_plan::model::ResourceId, offset: u64, out: &mut [u8]) -> bool {
+        let o = offset as usize;
+        match (res == ARENA, self.0.get(o..o + out.len())) {
+            (true, Some(b)) => {
+                out.copy_from_slice(b);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Fixed(Vec<BoundPipeline>);
 impl PipelineSource for Fixed {
     fn resolve(&self, key: u64) -> (Slot, Option<Arc<dyn std::any::Any + Send + Sync>>) {
@@ -539,6 +555,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         let _ = object_id;
                         return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
                     }
+                    if regs.uc(0x242) & 0x3f == 19 {
+                        // kQuadListLegacy: the reference draws a fan per quad; the key's fan
+                        // topology does not fit record's shared quad index buffer (triangle list).
+                        return Err(Error::Stage(format!("op {}: legacy quad list (fan per quad) not wired", po.ordinal)));
+                    }
                     // First vertex / instance of direct draws (renderDraw.cpp ResolveDrawOffsets):
                     // GE_INDX_OFFSET, or with a rewritten vertex fetch the VS's vertex/instance
                     // offset SGPRs from its user data.
@@ -619,7 +640,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
                 ));
             }
-            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
+            Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }))
         })();
         match r {
             Ok(Some(p)) => preps.push(p),
@@ -641,7 +662,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 && let Some(tv) = textures.views.get((*view - TEX_VIEW0) as usize)
                 && textures.images[tv.image].aspect == aspect::COLOR
             {
-                *layout = ImageUseLayout::General;
+                // The plan access of a sampled view is `Usage::Sampled` (read-only optimal);
+                // GENERAL only when the same op also binds the image as storage.
+                let also_storage = p.views.iter().any(|(w, _)| textures.views[*w].storage && textures.views[*w].image == tv.image);
+                *layout = if also_storage { ImageUseLayout::General } else { ImageUseLayout::ShaderReadOnly };
             }
         }
     }
@@ -846,12 +870,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         if !arena.bytes.is_empty() {
             ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
         }
-        res.set_buffer(ARENA, BufferEntry { raw: ab.raw(), size: arena_size, host_readable: true });
+        res.set_buffer(ARENA, BufferEntry { raw: ab.raw(), size: arena_size, host_readable: true, guarded: false });
         // Address page table over the arena's guest copies, sized to the pages the frame maps.
         let pt = if preps.iter().any(|p| p.page_table) { Some(page_table(&ctx, &arena, arena_address, arena_size)?) } else { None };
         if let Some(pt) = &pt {
-            res.set_buffer(PAGE_TABLE, BufferEntry { raw: pt.table.raw(), size: pt.table_bytes, host_readable: true });
-            res.set_buffer(FAULT_BUFFER, BufferEntry { raw: pt.faults.raw(), size: pt.fault_bytes, host_readable: true });
+            res.set_buffer(PAGE_TABLE, BufferEntry { raw: pt.table.raw(), size: pt.table_bytes, host_readable: true, guarded: false });
+            res.set_buffer(FAULT_BUFFER, BufferEntry { raw: pt.faults.raw(), size: pt.fault_bytes, host_readable: true, guarded: false });
             rep.line(format!("page table: {} pages mapped, {} KiB table, {} pages over the window cap", pt.mapped, pt.table_bytes / 1024, pt.unmapped));
         }
         let mut seen_faults: u64 = 0;
@@ -863,7 +887,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let t = &all_targets[tindex.iter().position(|&x| x == i).expect("listed")].1;
             let fmt = vk::Format::from_raw(fmt_raw as i32);
             let asp = format_aspects(fmt);
-            let storage = textures.target_storage.contains(&(i as u32));
+            // Any storage view on the target (also views made after the image was first sampled).
+            let storage = textures.target_storage.contains(&(i as u32))
+                || textures.views.iter().any(|v| v.storage && textures.images[v.image].source == TexSource::Target(i as u32));
             let usage = vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::SAMPLED
@@ -929,7 +955,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut st = Buffer::new(&ctx, &BufferDesc { name: "staging", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("staging: {e}")))?;
             st.write(0, &data).map_err(|e| Error::Stage(format!("staging write: {e}")))?;
             let sid = STAGING_ID0 + i as u32;
-            res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true });
+            res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true, guarded: false });
             keep_bufs.push(st);
             push_op(
                 &mut pi,
@@ -1032,12 +1058,16 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let period = f64::from(ctx.caps().limits.timestamp_period_ns);
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
-        let (_, _, mut plan_ns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, false, "setup")?;
+        let (_, _, mut plan_ns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, false, "setup", &ArenaHost(&arena.bytes))?;
         let mut worker_ns = 0u64;
         let mut wall_ns = 0u64;
         let mut last: Option<(PlanInput, RecordInput, Plan)> = None;
         for ci in 0..chain.len() {
             let cp = &chain[ci];
+            if cfg.validation {
+                // Context for validation messages (they go to stderr as they happen).
+                eprintln!("[psvi-firstpix] pass {} (chain {ci}) begins", cp.pass);
+            }
             let mut pi = PlanInput::default();
             let mut ri = RecordInput::default();
             pi.targets.extend_from_slice(&tsets);
@@ -1074,7 +1104,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     let mut st = Buffer::new(&ctx, &BufferDesc { name: "golden", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("staging: {e}")))?;
                     st.write(0, g.bytes).map_err(|e| Error::Stage(format!("staging write: {e}")))?;
                     let sid = STAGING_ID0 + k as u32;
-                    res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true });
+                    res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true, guarded: false });
                     pass_bufs.push(st);
                     let range = ImageRange { aspects: vk_aspect(t.aspect), mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
                     push_op(
@@ -1201,7 +1231,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let size = t.layout.total_bytes();
                 let rb = Buffer::new(&ctx, &BufferDesc { name: "readback", size, usage: vk::BufferUsageFlags::TRANSFER_DST, class: MemoryClass::Readback }).map_err(|e| Error::Stage(format!("readback: {e}")))?;
                 let rid = READBACK_ID0 + i as u32;
-                res.set_buffer(rid, BufferEntry { raw: rb.raw(), size, host_readable: false });
+                res.set_buffer(rid, BufferEntry { raw: rb.raw(), size, host_readable: false, guarded: false });
                 push_op(
                     &mut pi,
                     &mut ri,
@@ -1214,7 +1244,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 );
                 readbacks.push(rb);
             }
-            let (fr, pool, pns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, frame_mode, &format!("pass {}", cp.pass))?;
+            let (fr, pool, pns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, frame_mode, &format!("pass {}", cp.pass), &ArenaHost(&arena.bytes))?;
             plan_ns += pns;
             worker_ns += fr.worker_ns;
             wall_ns += fr.wall_ns;
@@ -1305,7 +1335,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         if cfg.repeat > 0
             && let Some((pi, ri, plan)) = &last
         {
-            repeat_timing(&ctx, cfg, pi, ri, plan, &res, &src, &mut rep)?;
+            repeat_timing(&ctx, cfg, pi, ri, plan, &res, &src, &mut rep, &ArenaHost(&arena.bytes))?;
         }
         drop(stage);
         drop(keep_bufs);
@@ -1474,14 +1504,27 @@ fn submit_batch(
     plan: &mut Plan,
     timing: bool,
     label: &str,
+    host: &dyn psvi_record::check::HostBuffers,
 ) -> Result<(psvi_record::stage::FrameReport, Option<psvi_vk::TimestampPool>, u64), Error> {
     ri.validate(pi.ops.len()).map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
     let tp = Instant::now();
     planner.plan(pi, plan).map_err(|e| Error::Stage(format!("{label}: plan: {e}")))?;
     let plan_ns = tp.elapsed().as_nanos() as u64;
+    // Diagnostic: the image barriers of one resource id.
+    if let Some(id) = std::env::var("PSVI_FP_PLAN_RES").ok().and_then(|v| v.parse::<u32>().ok()) {
+        for b in plan.image_barriers.iter().filter(|b| b.res == id) {
+            eprintln!("[psvi-firstpix] {label}: plan barrier res {id} aspect {} {:?} -> {:?}", b.aspect, b.old, b.new);
+        }
+        for (i, o) in pi.ops.iter().enumerate() {
+            let a: Vec<_> = pi.accesses[o.acc_start as usize..o.acc_start as usize + o.acc_len as usize].iter().filter(|a| a.res == id).map(|a| (a.kind, a.usage, a.range)).collect();
+            if !a.is_empty() {
+                eprintln!("[psvi-firstpix] {label}: op {i} {:?} accesses {a:?}", o.kind);
+            }
+        }
+    }
     let pool = if timing { Some(stage.timing_pool(plan).map_err(|e| Error::Stage(format!("{label}: timing pool: {e}")))?) } else { None };
     let fr = stage
-        .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: None, labels: None }, pool.as_ref())
+        .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: Some(host), labels: None }, pool.as_ref())
         .map_err(|e| Error::Stage(format!("{label}: record: {e}")))?;
     if let Some(&v) = fr.batch_values.last()
         && let Err(e) = ctx.queue().wait(v, Some(Duration::from_secs(20)))
@@ -1494,7 +1537,7 @@ fn submit_batch(
 
 /// `--repeat`: the last batch submitted again with per-node timestamps (median after the first).
 #[allow(clippy::too_many_arguments)]
-fn repeat_timing(ctx: &Context, cfg: &RunConfig, pi: &PlanInput, ri: &RecordInput, plan: &Plan, res: &ResourceTable, src: &Fixed, rep: &mut RunReport) -> Result<(), Error> {
+fn repeat_timing(ctx: &Context, cfg: &RunConfig, pi: &PlanInput, ri: &RecordInput, plan: &Plan, res: &ResourceTable, src: &Fixed, rep: &mut RunReport, host: &dyn psvi_record::check::HostBuffers) -> Result<(), Error> {
     let mut tstage = RecordStage::new(ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: true, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
     let nodes = RecordStage::timing_nodes(ri, pi, plan);
     let period = f64::from(ctx.caps().limits.timestamp_period_ns);
@@ -1503,7 +1546,7 @@ fn repeat_timing(ctx: &Context, cfg: &RunConfig, pi: &PlanInput, ri: &RecordInpu
     for run in 0..=cfg.repeat {
         let pool = tstage.timing_pool(plan).map_err(|e| Error::Stage(format!("timing pool: {e}")))?;
         let r = tstage
-            .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: None, labels: None }, Some(&pool))
+            .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: Some(host), labels: None }, Some(&pool))
             .map_err(|e| Error::Stage(format!("record (timing): {e}")))?;
         if run == cfg.repeat / 2 {
             freq = safety::gpu_sclk();
@@ -1737,16 +1780,15 @@ fn indices(
     };
     let restart = if elem == 4 { u32::MAX } else if elem == 2 { 0xffff } else { 0xff };
     let max = vals.iter().copied().filter(|&v| v != restart).max().unwrap_or(0);
-    for b in 0..(vi.binding_count as usize).min(vertex_bytes.len()) {
-        let vb = vi.bindings[b];
+    for (b, (vb, &bytes)) in vi.bindings.iter().zip(vertex_bytes).take(vi.binding_count as usize).enumerate() {
         if vb.instance || vb.stride == 0 {
             continue;
         }
         let need = (u64::from(max) + 1) * u64::from(vb.stride);
-        if need > vertex_bytes[b] + 64 {
+        if need > bytes + 64 {
             return Err(Error::Input(format!(
-                "op {op}: refused before submission: index {max} reads vertex binding {b} past its {} bytes (stride {})",
-                vertex_bytes[b], vb.stride
+                "op {op}: refused before submission: index {max} reads vertex binding {b} past its {bytes} bytes (stride {})",
+                vb.stride
             )));
         }
     }
@@ -1766,7 +1808,7 @@ fn indirect_args<P>(arena: &mut Arena, mem: &dyn GuestRead, earlier: &[P], op: u
 where
     P: WrittenRanges,
 {
-    let mut raw = vec![0u8; 16];
+    let mut raw = [0u8; 16];
     if !mem.read(address, &mut raw[..len]) {
         return Err(Error::Input(format!("op {op}: indirect arguments at {address:#x} unreadable")));
     }

@@ -13,8 +13,12 @@ pub struct BufferEntry {
     pub raw: vk::Buffer,
     pub size: u64,
     /// CPU copy of the contents is readable (host-visible and written only by the host before
-    /// submission): indirect arguments in it are validated on the CPU.
+    /// submission; no GPU write to it in flight): indirect arguments in it are validated on the
+    /// CPU unless an op of the frame writes the range (then they need the guard).
     pub host_readable: bool,
+    /// Written only by PSVI's indirect guard ([`crate::guard`]): records in it are clamped and
+    /// may be executed without CPU validation.
+    pub guarded: bool,
 }
 
 /// One attachment view of an image: (mip, layer_base, layer_count) -> view.

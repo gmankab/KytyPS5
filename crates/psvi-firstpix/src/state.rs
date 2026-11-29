@@ -348,8 +348,7 @@ mod tests {
     use super::*;
 
     fn regs(set: &[(u32, u32)]) -> RegFile {
-        let mut r = RegFile::default();
-        r.cx = vec![0; 0x400];
+        let mut r = RegFile { cx: vec![0; 0x400], ..Default::default() };
         for &(o, v) in set {
             r.cx[o as usize] = v;
         }
