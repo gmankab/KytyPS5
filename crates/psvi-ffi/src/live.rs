@@ -13,8 +13,10 @@
 //!   compiles start at lowering time, a pipeline not ready at record time skips the draw (never a
 //!   stall) and the op's side-effect writes are tainted at lowering (upstream-missing);
 //! - presentation from the rendering device: at a flip the display buffer (drive table v2
-//!   `flip_buffer`) is looked up among the renderer's targets, read back in the same unit and
-//!   presented by psvi-window on this device (and saved as PNG on schedule);
+//!   `flip_buffer`) is looked up among the renderer's targets, copied in the same unit into a
+//!   presenter slot on the device and presented by psvi-window from there (GPU path,
+//!   [`crate::present_gpu`]), or read back, converted and uploaded (CPU path: PNG due, present
+//!   trace, float formats, `PSVI_PRESENT_GPU=0`) and saved as PNG on schedule;
 //! - completion at the unit's timeline value: [`crate::drive_run::DriveRun`] gates every
 //!   segment's host ops on the value [`LiveRender`] returns from `flush`.
 //!
@@ -649,6 +651,9 @@ struct PendingFlip {
     /// The flipped display buffer: index and guest address (PSVI_PRESENT_TRACE).
     buffer_index: i32,
     buffer_address: u64,
+    /// GPU present path: the presenter slot the unit's readback goes into (`None`: the CPU
+    /// path). Dropped unused, it is released.
+    gpu: Option<psvi_window::GpuSlot>,
 }
 
 /// The live renderer (one per drive-mode run, on the scan thread).
@@ -731,6 +736,8 @@ pub struct LiveRender<'s> {
     last_complete: Instant,
     /// PSVI_PRESENT_TRACE=1: one line per title flip (presented or not).
     present_trace: Option<crate::present_trace::PresentTrace>,
+    /// PSVI_PRESENT_GPU: the window's GPU present path and its counters.
+    gpu_present: crate::present_gpu::GpuPresent,
     /// Resolve's command-processor overlay (PSVI_RESOLVE_CP_OVERLAY=1): (unit value, last
     /// segment seq of the unit) of flushed units; the segment seen complete at the previous
     /// segment call (retired one call later: the drive loop has applied its host writes by then).
@@ -1131,6 +1138,7 @@ impl<'s> LiveRender<'s> {
             dcc_facts: std::env::var("PSVI_RENDER_DCC_FACTS").as_deref() != Ok("0"),
             last_complete: Instant::now(),
             present_trace: crate::present_trace::PresentTrace::from_env(),
+            gpu_present: crate::present_gpu::GpuPresent::from_env(),
             cp_retire: std::collections::VecDeque::new(),
             cp_retire_next: None,
             last_seg: 0,
@@ -1459,6 +1467,30 @@ impl<'s> LiveRender<'s> {
         self.renderer
             .lower
             .readback(ti, psvi_record::aspect::COLOR);
+        // GPU present path: the readback goes into a presenter slot on the device instead.
+        let to_window = self.host.window.get().is_some() && (fb_addr.is_none() || partial.is_some());
+        let gpu = self.gpu_present.choose(
+            self.host.window.get(),
+            self.ctx,
+            format,
+            width,
+            height,
+            to_window,
+            shot,
+            self.present_trace.is_some(),
+            self.log,
+        );
+        let gpu = match (gpu, self.renderer.device.as_mut()) {
+            (Some(s), Some(d)) => {
+                d.set_present_slot(ti, Arc::clone(s.buffer()));
+                Some(s)
+            }
+            (Some(_), None) => {
+                self.gpu_present.fallback("no rendering device", self.log);
+                None
+            }
+            (None, _) => None,
+        };
         self.pending_flip = Some(PendingFlip {
             target: ti,
             format,
@@ -1470,8 +1502,27 @@ impl<'s> LiveRender<'s> {
             partial,
             buffer_index: f.buffer_index,
             buffer_address: fb.address,
+            gpu,
         });
         true
+    }
+
+    /// GPU present path: hands the slot the unit copied the flip target into to the window
+    /// (the unit is submitted; the presenter's work follows it on the same queue).
+    fn present_gpu(&mut self, pf: PendingFlip) {
+        let t = Instant::now();
+        let (Some(w), Some(slot)) = (self.host.window.get(), pf.gpu) else {
+            return;
+        };
+        w.gpu_image(psvi_window::GpuFrame {
+            slot,
+            format: pf.format,
+            width: pf.width,
+            height: pf.height,
+            tag: pf.flip_no,
+        });
+        self.stats.images_presented += 1;
+        self.gpu_present.note_gpu(t.elapsed());
     }
 
     /// PSVI_PRESENT_TRACE: a title flip that hands nothing to the window.
@@ -1647,6 +1698,10 @@ impl<'s> LiveRender<'s> {
         let mem = Arc::clone(&self.mem);
         let rd = LiveRead { mem: &mem, seq: self.seq() };
         let r = self.renderer.flush_mem(&NoSeeds, self.pipes, label, Some(&rd));
+        // A present slot is for this flush's unit only (taken by it, or dropped here).
+        if let Some(d) = self.renderer.device.as_mut() {
+            d.clear_present_slot();
+        }
         if let Some(h) = &self.heap
             && let Some(m) = h.borrow_mut().mirror.take()
         {
@@ -1655,7 +1710,7 @@ impl<'s> LiveRender<'s> {
         self.stats.flush_ns += t.elapsed().as_nanos() as u64;
         self.stats.units += 1;
         match r {
-            Ok(Some(rep)) => {
+            Ok(Some(mut rep)) => {
                 if let Some(v) = rep.last_value() {
                     self.last_value = self.last_value.max(v);
                     // PSVI_RENDER_SUBMIT_WAIT=1: every unit completes before the next one is
@@ -1679,14 +1734,20 @@ impl<'s> LiveRender<'s> {
                     }
                 }
                 if let Some(pf) = self.pending_flip.take() {
-                    if let Some((_, _, b)) = rep
+                    if pf.gpu.is_some() && rep.present_slot_target == Some(pf.target) {
+                        self.present_gpu(pf);
+                    } else if let Some(i) = rep
                         .readbacks
                         .iter()
-                        .find(|(ti, a, _)| *ti == pf.target && *a == psvi_record::aspect::COLOR)
+                        .position(|(ti, a, _)| *ti == pf.target && *a == psvi_record::aspect::COLOR)
                     {
+                        let t = Instant::now();
                         self.stats.flips_read_back += 1;
-                        let b = b.clone();
+                        // Taken out of the report: no copy of the bytes.
+                        let (_, _, b) = rep.readbacks.swap_remove(i);
                         self.present(&pf, &b);
+                        self.gpu_present
+                            .note_cpu(t.elapsed() + Duration::from_nanos(rep.readback_ns));
                     }
                 }
             }
@@ -3177,6 +3238,8 @@ impl RenderSide for LiveRender<'_> {
             }
             None => line,
         };
+        // Presents per path (GPU / CPU) and what each costs.
+        let line = format!("{line}{}", self.gpu_present.report(self.host.window.get()));
         let line = {
             // Cumulative: program lookups resolve could not answer and the live translations
             // (background mode: queued / finished jobs, lookups answered "not ready").
