@@ -1086,6 +1086,72 @@ pub fn drive_late<'c>(
             }
             late_changed += u64::from(changed_late);
         }
+        // `--gpu-resolve` diagnostics: an op walked on the run's own GPU words whose modules are
+        // not the reference's (refused later). Its run words that differ from the capture's
+        // frame-end memory are noted (address, run word, frame-end word): the reference's GPU
+        // produced the frame-end bytes, so these name the GPU output of the run that differs.
+        if run_data && has_reference {
+            let reference: Vec<(u8, u64)> = oracle_ops
+                .get(target.unwrap_or(u64::MAX) as usize)
+                .map(|r| {
+                    r.slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.present() && s.module_id != 0)
+                        .map(|(i, s)| (i as u8, s.module_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let bad: Vec<String> = out
+                .op
+                .as_ref()
+                .map(|r| {
+                    reference
+                        .iter()
+                        .filter_map(|(slot, m)| {
+                            let s = r.stages.iter().find(|s| s.slot == *slot)?;
+                            (s.module_id != Some(*m))
+                                .then(|| format!("slot {slot}: {:016x} vs reference {m:016x}", s.module_id.unwrap_or(0)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !bad.is_empty() {
+                let end = late_at.unwrap_or(cap.num_calls().saturating_sub(1));
+                let ws = target.and_then(|o| run_words.and_then(|r| r.get(&o))).map_or(&[][..], Vec::as_slice);
+                let mut diffs = Vec::new();
+                let mut n_diff = 0usize;
+                for &(a, v) in ws {
+                    let pg = a & !4095;
+                    let page = late_pages.entry(pg).or_insert_with(|| {
+                        let mut b = Box::new([0u8; 4096]);
+                        cap.memory_at(end).read(pg, &mut b[..]).ok().map(|_| b)
+                    });
+                    let Some(page) = page.as_ref() else { continue };
+                    let o = (a - pg) as usize;
+                    let y = u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
+                    if y != v {
+                        n_diff += 1;
+                        if diffs.len() < 16 {
+                            // The release-time word (CPU-known memory with the command
+                            // processor's writes applied in stream order) the run word replaced.
+                            let rel = pre_saved
+                                .iter()
+                                .find(|x| x.0 == a)
+                                .map_or("?".to_string(), |x| format!("{:08x}", u32::from_le_bytes(x.1)));
+                            diffs.push(format!("{a:#x}: run {v:08x} frame end {y:08x} release {rel}"));
+                        }
+                    }
+                }
+                notes.push(format!(
+                    "gpu-resolve: op {}: modules not the reference's ({}); {n_diff} of {} run words differ from the frame-end memory: {}",
+                    target.unwrap_or(0),
+                    bad.join(", "),
+                    ws.len(),
+                    diffs.join(", ")
+                ));
+            }
+        }
         // Indirect thread-dimension dispatch (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS with an
         // argument address): the command processor reads the arguments when it reaches the
         // packet and dispatches directly (graphicsRun.cpp DispatchIndirect -> DispatchDirect), so
