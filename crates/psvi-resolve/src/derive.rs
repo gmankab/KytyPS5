@@ -90,15 +90,22 @@ mod prim {
 
 /// What the old renderer knows about the host device (constant per run). Defaults: the values
 /// the oracle's run used (RADV on the RX 7800 XT: subgroup 64, 16384 viewport dimensions, AMD,
-/// so indirect mesh records go through the GPU parameter block).
+/// so indirect mesh records go through the GPU parameter block). A capture replayed with its
+/// own shader store takes the facts its stored keys record instead
+/// (`Programs::capture_host`).
 #[derive(Clone, Copy, Debug)]
 pub struct HostConfig {
     pub compute_subgroup_size: u32,
+    /// The device's `subgroupSize` (mesh keys' `host_subgroup_size`).
     pub graphics_subgroup_size: u32,
     pub max_compute_shared_memory: u32,
     pub max_viewport_dimensions: [u32; 2],
     /// Task shaders usable (non-AMD vendors).
     pub task_shader_usable: bool,
+    /// `maxMeshPayloadAndSharedMemorySize` (task-shader hosts: an indirect mesh draw goes
+    /// through the task shader only when its payload fits). Default: VK_EXT_mesh_shader's
+    /// required minimum, which every device with task shaders offers.
+    pub max_mesh_payload_and_shared_memory: u32,
     /// KYTY_MESH_INDIRECT_GPU (on unless 0).
     pub mesh_indirect_gpu: bool,
     /// Behave like the old renderer for indirect dispatches with DISPATCH_INITIATOR bit 5
@@ -117,9 +124,60 @@ impl Default for HostConfig {
             max_compute_shared_memory: 65536,
             max_viewport_dimensions: [16384, 16384],
             task_shader_usable: false,
+            max_mesh_payload_and_shared_memory: MIN_MESH_PAYLOAD_AND_SHARED_MEMORY,
             mesh_indirect_gpu: true,
             cpu_reads_thread_dimension_args: false,
         }
+    }
+}
+
+/// VK_EXT_mesh_shader's required minimum `maxMeshPayloadAndSharedMemorySize` (bytes).
+pub const MIN_MESH_PAYLOAD_AND_SHARED_MEMORY: u32 = 28672;
+/// `IR::PushData::MeshTaskPayloadDwordCount` (ShaderIR.h: `MeshDrawDwordCount` 5, plus one).
+pub const MESH_TASK_PAYLOAD_DWORDS: u32 = 6;
+
+/// Vertex/mesh key word 9 (`BuildStageStaticKey`): the indirect-draw bit and the bit for
+/// indirect mesh records read from the GPU parameter block.
+pub mod vertex_key_bits {
+    pub const INDIRECT_DRAW: u32 = 1 << 16;
+    pub const MESH_INDIRECT_BUFFER: u32 = 1 << 17;
+}
+
+/// The mesh words of a stored vertex/mesh key (`threads_num[0]` then the 14 words
+/// `BuildStageStaticKey` appends: wave, host subgroup, LDS dwords, scratch, input primitive,
+/// output primitive size, primitives / vertices per group, max vertices, max primitives,
+/// provoking vertex, fast launch, input / output primitive id). `None` for a non-mesh key.
+pub fn vertex_key_mesh(key: &[u32]) -> Option<&[u32; 15]> {
+    let at = 11 + if *key.get(10)? != 0 { 6 } else { 0 };
+    let mesh: &[u32; 15] = key.get(at..at + 15)?.try_into().ok()?;
+    (mesh[0] != 0).then_some(mesh)
+}
+
+/// Bytes a task shader needs for an indirect mesh draw (`PrepareGraphicsStages`: the LDS, the
+/// allocation pair, the Layer array and the draw parameters).
+pub fn mesh_task_payload_bytes(lds_dwords: u32, max_vertices: u32) -> u64 {
+    let dwords = u64::from(lds_dwords) + 2 + u64::from(max_vertices);
+    (dwords + u64::from(MESH_TASK_PAYLOAD_DWORDS)) * 4
+}
+
+/// How an indirect mesh draw runs on the host (`PrepareGraphicsStages`): `(indirect_draw,
+/// indirect_buffer)`. Without task shaders (AMD) the records go through the GPU parameter block
+/// (unless KYTY_MESH_INDIRECT_GPU=0: read on the CPU, drawn direct); with task shaders, through
+/// the task shader when its payload fits, else read on the CPU.
+fn mesh_indirect(
+    host: &HostConfig,
+    indirect: bool,
+    lds_dwords: u32,
+    max_vertices: u32,
+) -> (bool, bool) {
+    if !indirect {
+        (false, false)
+    } else if !host.task_shader_usable {
+        (host.mesh_indirect_gpu, host.mesh_indirect_gpu)
+    } else {
+        let fits = mesh_task_payload_bytes(lds_dwords, max_vertices)
+            <= u64::from(host.max_mesh_payload_and_shared_memory);
+        (fits, false)
     }
 }
 
@@ -752,13 +810,13 @@ pub fn derive_graphics(
             u32::from(input_primitive_id),
             u32::from(object_primitive_id),
         ];
-        if indirect && !host.task_shader_usable && host.mesh_indirect_gpu {
+        let (indirect_draw, indirect_buffer) = mesh_indirect(host, indirect, lds, max_vertices);
+        if indirect_draw {
             v.indirect_vertex = offsets.0;
             v.indirect_instance = offsets.1;
             v.indirect_draw = true;
-            v.mesh_indirect_buffer = true;
+            v.mesh_indirect_buffer = indirect_buffer;
         }
-        // (task-shader hosts: indirect only when the payload fits; not modelled, AMD only.)
     }
     // Clip space / user clip planes on the last pre-rasterization stage.
     let clip = f.cx(reg::PA_CL_CLIP_CNTL);
@@ -1252,5 +1310,47 @@ mod tests {
         assert_eq!(prim_count(prim::TRI_STRIP, 10), 8);
         assert_eq!(vertex_count(prim::TRI_LIST, 2), 6);
         assert_eq!(vertex_count(prim::POINT_LIST, 0), 0);
+    }
+
+    #[test]
+    fn mesh_words_are_found_with_and_without_clip_space() {
+        let mut v = VertexInfo {
+            mesh: [64, 32, 32, 512, 0, 4, 3, 21, 63, 64, 21, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(vertex_key_mesh(&vertex_key(&v)), Some(&v.mesh));
+        v.clip = Some([1.0, 2.0, 3.0, 4.0, 8192.0, 8192.0]);
+        assert_eq!(vertex_key_mesh(&vertex_key(&v)), Some(&v.mesh));
+        v.mesh = [0; 15];
+        assert_eq!(vertex_key_mesh(&vertex_key(&v)), None);
+        assert_eq!(vertex_key_mesh(&[0; 5]), None);
+    }
+
+    #[test]
+    fn indirect_mesh_draws_follow_the_host() {
+        let amd = HostConfig::default();
+        assert_eq!(mesh_indirect(&amd, false, 512, 64), (false, false));
+        assert_eq!(mesh_indirect(&amd, true, 512, 64), (true, true));
+        let cpu = HostConfig {
+            mesh_indirect_gpu: false,
+            ..amd
+        };
+        assert_eq!(mesh_indirect(&cpu, true, 512, 64), (false, false));
+        let task = HostConfig {
+            task_shader_usable: true,
+            ..amd
+        };
+        assert_eq!(mesh_indirect(&task, false, 512, 64), (false, false));
+        assert_eq!(mesh_indirect(&task, true, 512, 64), (true, false));
+        // (lds + 2 + max_vertices + 6) dwords against the payload limit
+        let limit = MIN_MESH_PAYLOAD_AND_SHARED_MEMORY / 4;
+        assert_eq!(mesh_indirect(&task, true, limit - 8 - 64, 64), (true, false));
+        assert_eq!(mesh_indirect(&task, true, limit - 7 - 64, 64), (false, false));
+        // MESH_INDIRECT_GPU only matters without task shaders
+        let task_cpu = HostConfig {
+            mesh_indirect_gpu: false,
+            ..task
+        };
+        assert_eq!(mesh_indirect(&task_cpu, true, 512, 64), (true, false));
     }
 }

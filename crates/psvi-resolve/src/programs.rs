@@ -100,6 +100,76 @@ fn stored_compute_subgroup<'a>(keys: impl Iterator<Item = &'a ProgramKey>) -> Op
     (matches!(size, 32 | 64) && sizes.all(|other| other == Some(size))).then_some(size)
 }
 
+/// The device subgroup size the stored mesh keys record (mesh word 2, `host_subgroup_size`,
+/// the device's `subgroupSize`: 64 on AMD, 32 on NVIDIA). Only when they all agree.
+fn stored_graphics_subgroup<'a>(keys: impl Iterator<Item = &'a ProgramKey>) -> Option<u32> {
+    let mut sizes = keys
+        .filter(|key| key.stage == crate::derive::stage::MESH)
+        .map(|key| crate::derive::vertex_key_mesh(&key.static_state).map(|m| m[2]));
+    let size = sizes.next()??;
+    (size.is_power_of_two() && size <= 128 && sizes.all(|other| other == Some(size)))
+        .then_some(size)
+}
+
+/// How the recording host ran indirect mesh draws, as the stored mesh keys show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoredMeshIndirect {
+    /// No task shaders (AMD): records through the GPU parameter block (word 9 bit 17).
+    ParameterBlock,
+    /// Task shaders: indirect draws without bit 17. `payload_bytes`: the largest task payload
+    /// a stored key needed (the device offers at least that much).
+    TaskShader { payload_bytes: u64 },
+}
+
+/// `None` when no stored mesh key is drawn indirect (no indirect mesh draws, or the records
+/// were read on the CPU: KYTY_MESH_INDIRECT_GPU=0 on AMD) or when keys of both kinds are
+/// stored (programs from different hosts).
+fn stored_mesh_indirect<'a>(
+    keys: impl Iterator<Item = &'a ProgramKey>,
+) -> Option<StoredMeshIndirect> {
+    use crate::derive::vertex_key_bits::{INDIRECT_DRAW, MESH_INDIRECT_BUFFER};
+    let (mut block, mut task, mut payload_bytes) = (false, false, 0);
+    for key in keys.filter(|key| key.stage == crate::derive::stage::MESH) {
+        let (Some(&word), Some(mesh)) = (
+            key.static_state.get(9),
+            crate::derive::vertex_key_mesh(&key.static_state),
+        ) else {
+            continue;
+        };
+        if word & INDIRECT_DRAW == 0 {
+            continue;
+        }
+        if word & MESH_INDIRECT_BUFFER != 0 {
+            block = true;
+        } else {
+            task = true;
+            let bytes = crate::derive::mesh_task_payload_bytes(mesh[3], mesh[9]);
+            payload_bytes = payload_bytes.max(bytes);
+        }
+    }
+    match (block, task) {
+        (true, false) => Some(StoredMeshIndirect::ParameterBlock),
+        (false, true) => Some(StoredMeshIndirect::TaskShader { payload_bytes }),
+        _ => None,
+    }
+}
+
+/// The store header's `maxComputeSharedMemorySize`, when every stored compute key's LDS-storage
+/// word (the last) agrees with it.
+fn stored_compute_shared_memory<'a>(
+    header: u32,
+    keys: impl Iterator<Item = &'a ProgramKey>,
+) -> Option<u32> {
+    let agrees = |s: &[u32]| match s {
+        [_, _, _, _, lds_dwords, .., storage] if s.len() == 15 => {
+            (*storage != 0) == (u64::from(*lds_dwords) * 4 > u64::from(header))
+        }
+        _ => false,
+    };
+    let mut compute = keys.filter(|key| key.stage == crate::derive::stage::COMPUTE);
+    (header != 0 && compute.all(|key| agrees(&key.static_state))).then_some(header)
+}
+
 #[cfg(test)]
 mod subgroup_tests {
     use super::*;
@@ -131,6 +201,87 @@ mod subgroup_tests {
             assert_eq!(stored_compute_subgroup([&a, &b].into_iter()), None);
         }
         assert_eq!(stored_compute_subgroup([&pixel].into_iter()), None);
+    }
+
+    /// A mesh key: word 9 = `indirect`, no clip space, then the mesh words with `subgroup`.
+    fn mesh(indirect: u32, subgroup: u32, lds: u32, max_vertices: u32) -> ProgramKey {
+        let mut s = vec![0, 0, 0, 0, 32, 0, lds, 0, 0, indirect, 0];
+        s.extend([64, 32, subgroup, lds, 0, 4, 3, 21, 63, max_vertices, 21, 0, 0, 0, 0]);
+        key(stage::MESH, &s)
+    }
+
+    #[test]
+    fn reads_the_graphics_size_only_from_agreeing_mesh_keys() {
+        let vertex = key(stage::VERTEX, &[0; 12]);
+        for size in [32, 64] {
+            let a = mesh(0xffff, size, 0, 64);
+            let b = mesh(0x3ffff, size, 512, 128);
+            assert_eq!(
+                stored_graphics_subgroup([&vertex, &a, &b].into_iter()),
+                Some(size)
+            );
+        }
+        let a = mesh(0xffff, 32, 0, 64);
+        let b = mesh(0xffff, 64, 0, 64);
+        assert_eq!(stored_graphics_subgroup([&a, &b].into_iter()), None);
+        let broken = key(stage::MESH, &[0; 11]);
+        assert_eq!(stored_graphics_subgroup([&a, &broken].into_iter()), None);
+        assert_eq!(stored_graphics_subgroup([&vertex].into_iter()), None);
+        assert_eq!(stored_graphics_subgroup([&mesh(0, 48, 0, 64)].into_iter()), None);
+    }
+
+    #[test]
+    fn reads_the_indirect_mesh_path_from_mesh_keys() {
+        let direct = mesh(0xffff, 64, 0, 64);
+        // AMD (run-05 style): bit 17, the GPU parameter block
+        let amd = mesh(0x3ffff, 64, 512, 64);
+        assert_eq!(
+            stored_mesh_indirect([&direct, &amd].into_iter()),
+            Some(StoredMeshIndirect::ParameterBlock)
+        );
+        // task shaders: indirect without bit 17; the largest payload a key needed
+        let small = mesh(0x1ffff, 32, 0, 64);
+        let large = mesh(0x1ffff, 32, 1024, 128);
+        assert_eq!(
+            stored_mesh_indirect([&direct, &small, &large].into_iter()),
+            Some(StoredMeshIndirect::TaskShader {
+                payload_bytes: (1024 + 2 + 128 + 6) * 4
+            })
+        );
+        // no indirect mesh key (or KYTY_MESH_INDIRECT_GPU=0), or both kinds: unknown
+        assert_eq!(stored_mesh_indirect([&direct].into_iter()), None);
+        assert_eq!(stored_mesh_indirect([&amd, &small].into_iter()), None);
+        // indirect vertex keys say nothing about mesh draws
+        let vertex = key(stage::VERTEX, &[0, 0, 0, 0, 32, 0, 0, 0, 0, 0x1ffff, 0, 0]);
+        assert_eq!(stored_mesh_indirect([&vertex].into_iter()), None);
+    }
+
+    /// A compute key with `lds_dwords` and LDS-storage word `storage`.
+    fn compute(lds_dwords: u32, storage: u32) -> ProgramKey {
+        let mut s = vec![0, 64, 64, 1, lds_dwords, 0, 0];
+        s.extend([64, 1, 1, 0, 1, 0, 0, storage]);
+        key(stage::COMPUTE, &s)
+    }
+
+    #[test]
+    fn takes_the_shared_memory_size_when_the_compute_keys_agree() {
+        let small = compute(1024, 0);
+        // 16384 dwords = 64 KiB: LDS storage on a 48 KiB device, not on a 64 KiB one
+        let large_48 = compute(16384, 1);
+        let large_64 = compute(16384, 0);
+        let keys = [&small, &large_48];
+        assert_eq!(stored_compute_shared_memory(49152, keys.into_iter()), Some(49152));
+        assert_eq!(stored_compute_shared_memory(65536, keys.into_iter()), None);
+        let keys = [&small, &large_64];
+        assert_eq!(stored_compute_shared_memory(65536, keys.into_iter()), Some(65536));
+        assert_eq!(stored_compute_shared_memory(49152, keys.into_iter()), None);
+        assert_eq!(stored_compute_shared_memory(0, [&small].into_iter()), None);
+        assert_eq!(
+            stored_compute_shared_memory(49152, [&key(stage::COMPUTE, &[0; 7])].into_iter()),
+            None
+        );
+        let pixel = key(stage::PIXEL, &[0; 3]);
+        assert_eq!(stored_compute_shared_memory(49152, [&pixel].into_iter()), Some(49152));
     }
 }
 
@@ -334,13 +485,32 @@ impl Programs {
     /// Host settings for replaying a capture with its compiled shader store.
     pub fn capture_host(&self) -> crate::derive::HostConfig {
         let mut host = crate::derive::HostConfig::default();
-        // Recipes may include variants collected on a different GPU.
-        let keys = self
-            .by_hash
-            .values()
-            .filter_map(|entry| matches!(entry.src, Source::Store(_)).then_some(&entry.key));
-        if let Some(size) = stored_compute_subgroup(keys) {
+        // The host facts the stored keys record. Recipes may include variants collected on a
+        // different GPU.
+        let keys = || {
+            self.by_hash
+                .values()
+                .filter_map(|entry| matches!(entry.src, Source::Store(_)).then_some(&entry.key))
+        };
+        if let Some(size) = stored_compute_subgroup(keys()) {
             host.compute_subgroup_size = size;
+        }
+        if let Some(size) = stored_graphics_subgroup(keys()) {
+            host.graphics_subgroup_size = size;
+        }
+        match stored_mesh_indirect(keys()) {
+            Some(StoredMeshIndirect::ParameterBlock) => host.task_shader_usable = false,
+            Some(StoredMeshIndirect::TaskShader { payload_bytes }) => {
+                host.task_shader_usable = true;
+                host.max_mesh_payload_and_shared_memory = host
+                    .max_mesh_payload_and_shared_memory
+                    .max(u32::try_from(payload_bytes).unwrap_or(u32::MAX));
+            }
+            None => {}
+        }
+        let header = self.store.info().map_or(0, |i| i.max_compute_shared_memory);
+        if let Some(bytes) = stored_compute_shared_memory(header, keys()) {
+            host.max_compute_shared_memory = bytes;
         }
         host
     }
