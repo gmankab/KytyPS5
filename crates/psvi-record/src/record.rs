@@ -357,6 +357,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             self.b.layout = p.layout;
             self.b.push_valid = 0;
             self.b.descs_layout = vk::PipelineLayout::null();
+            // Pushing set 0 with another layout disturbs set 1 too (validation: "set 1 out of
+            // bounds" after a heap / non-heap / heap pipeline sequence with the same heap layout).
+            self.b.heap_layout = vk::PipelineLayout::null();
         }
         if p.uses_heap && self.b.heap_layout != p.layout {
             if let Some(ds) = self.f.res.image_heap {

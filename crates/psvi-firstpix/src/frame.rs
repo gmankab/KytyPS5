@@ -1539,6 +1539,62 @@ pub fn run(
                                 indexed: false,
                             }
                         }
+                        // Indexed indirect (record: index count, instances, first index, base
+                        // vertex, first instance): the whole index buffer is bound (indices
+                        // checked against the vertex buffers), the record goes through the guard
+                        // with the index capacity.
+                        DrawKind::IndexIndirect {
+                            base,
+                            data_offset,
+                            vertex_offset_reg: 0x280,
+                            instance_offset_reg: 0x280,
+                            index_offset_reg: None,
+                        } => {
+                            let a = base.wrapping_add(u64::from(data_offset));
+                            let off = indirect_source(&mut arena, &mem, po.ordinal, a, 20)?;
+                            let count = d.index_buffer_size;
+                            let (ioff, isize) = indices(
+                                &mut arena,
+                                &mem,
+                                po.ordinal,
+                                d.index_base,
+                                count,
+                                d.index_type,
+                                &key.vertex_input,
+                                &vertex_caps,
+                            )?;
+                            index = Some(psvi_record::input::IndexBuffer {
+                                res: ARENA,
+                                offset: ioff,
+                                index_size: isize,
+                            });
+                            let (_, instance_capacity) =
+                                vertex_capacities(&key.vertex_input, &vertex_caps);
+                            let slot = guard_slots;
+                            guard_slots += 1;
+                            guard = Some(GuardUse {
+                                slot,
+                                job: GuardJob::Draw {
+                                    source_word: (off / 4) as u32,
+                                    indexed: true,
+                                    capacity: count,
+                                    max_count: safety::MAX_VERTICES,
+                                    max_instances: safety::MAX_INSTANCES,
+                                    max_total: psvi_record::guard::MAX_TOTAL_ELEMENTS,
+                                    instance_capacity,
+                                },
+                                index_arena: None,
+                                source: (a, 20),
+                                mesh_params: false,
+                            });
+                            DrawArgs::Indirect {
+                                res: GUARD,
+                                offset: u64::from(slot) * SLOT_BYTES,
+                                count: 1,
+                                stride: 20,
+                                indexed: true,
+                            }
+                        }
                         k => {
                             return Err(Error::Stage(format!(
                                 "op {}: draw kind {k:?} not wired yet",
@@ -1903,6 +1959,54 @@ pub fn run(
         arena.bytes.len() / 1024
     ));
 
+    // Arena aliasing: guest ranges held by more than one arena copy (writes through one copy
+    // do not reach readers of another).
+    {
+        let copies = arena.guest_copies();
+        let mut aliased = 0usize;
+        for p in &preps {
+            let Some(g) = &p.guard else { continue };
+            let (a, n) = g.source;
+            let k = copies
+                .iter()
+                .filter(|(ca, cn, _)| *ca < a + n && a < ca + cn)
+                .count();
+            if std::env::var_os("PSVI_FP_GUARD_WRITERS").is_some() {
+                let w: Vec<String> = preps
+                    .iter()
+                    .filter(|q| q.ordinal < p.ordinal && q.writes(a, n))
+                    .map(|q| format!("{}{}", q.ordinal, if q.writes_memory { "(pt)" } else { "" }))
+                    .collect();
+                rep.line(format!(
+                    "  guard source op {}: {a:#x}+{n} written by earlier ops {w:?}",
+                    p.ordinal
+                ));
+            }
+            if k > 1 {
+                aliased += 1;
+                if aliased <= 5 {
+                    rep.line(format!(
+                        "  ALIASED indirect source op {}: {a:#x}+{n} lies in {k} arena copies",
+                        p.ordinal
+                    ));
+                }
+            }
+        }
+        rep.line(format!(
+            "arena: {} guest copies; {aliased} guarded indirect sources lie in more than one copy",
+            copies.len()
+        ));
+    }
+    // Views inside their images (checked again by psvi-vk at creation).
+    for (vi, v) in textures.views.iter().enumerate() {
+        let t = &textures.images[v.image];
+        if v.base_level + v.level_count > t.levels || v.base_layer + v.layer_count > t.layers {
+            rep.line(format!(
+                "  VIEW OUTSIDE IMAGE: view {vi} {v:?} on image {} ({:?} {:?} levels {} layers {} {:?})",
+                v.image, t.format, t.extent, t.levels, t.layers, t.source
+            ));
+        }
+    }
     if cfg.no_gpu {
         rep.line("--no-gpu: CPU preparation only (no device created)".to_string());
         for (ci, c) in chain.iter().enumerate() {
@@ -2357,7 +2461,14 @@ pub fn run(
                 | if storage_imgs[i] { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() }
                 // Depth read-only layouts need the attachment usage.
                 | if t.aspect != aspect::COLOR { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::empty() };
-            let mut d = ImageDesc::new_2d("texture", t.format, t.extent[0], t.extent[1], usage)
+            // sRGB formats have no storage usage: such an image is created UNORM and its views
+            // reinterpret it (mutable format), as the run's targets.
+            let img_fmt = match t.format {
+                vk::Format::R8G8B8A8_SRGB if storage_imgs[i] => vk::Format::R8G8B8A8_UNORM,
+                vk::Format::B8G8R8A8_SRGB if storage_imgs[i] => vk::Format::B8G8R8A8_UNORM,
+                f => f,
+            };
+            let mut d = ImageDesc::new_2d("texture", img_fmt, t.extent[0], t.extent[1], usage)
                 .mips(t.levels)
                 .layers(t.layers)
                 .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
@@ -2505,10 +2616,15 @@ pub fn run(
                 view_type: Some(v.view_type),
                 // A depth view of a texture moved to its colour equivalent takes the image format.
                 format: Some(
-                    if t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR {
-                        t.format
-                    } else {
-                        v.format
+                    match (
+                        t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR,
+                        v.format,
+                        v.storage,
+                    ) {
+                        (true, _, _) => t.format,
+                        (_, vk::Format::R8G8B8A8_SRGB, true) => vk::Format::R8G8B8A8_UNORM,
+                        (_, vk::Format::B8G8R8A8_SRGB, true) => vk::Format::B8G8R8A8_UNORM,
+                        (_, f, _) => f,
                     },
                 ),
                 components: v.swizzle,
@@ -2525,8 +2641,12 @@ pub fn run(
                     vk::ImageUsageFlags::SAMPLED
                 }),
             };
-            let view = ImageView::new(&ctx, &tex_imgs[v.image], &vd)
-                .map_err(|e| Error::Stage(format!("texture view {vi}: {e}")))?;
+            let view = ImageView::new(&ctx, &tex_imgs[v.image], &vd).map_err(|e| {
+                Error::Stage(format!(
+                    "texture view {vi} ({v:?}) of image {} ({:?} {:?} levels {} layers {}): {e}",
+                    v.image, t.format, t.extent, t.levels, t.layers
+                ))
+            })?;
             res.set_view(
                 TEX_VIEW0 + vi as u32,
                 ViewEntry {

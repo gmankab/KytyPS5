@@ -1,5 +1,11 @@
 # psvi-imageheap: the image heap
 
+**Crates:** the CPU half (`mirror`, `source`, `arena`; no Vulkan) is `psvi-imageheap-core`, so
+resolve can answer walks with it; this crate adds the device side and re-exports the old paths.
+**Integrated** in `psvi-firstpix` (drive: mirror beside resolve, heap stages re-walked with the
+mirror, slot addresses into the flattened SRT; device: one batch per pass, run textures as
+elements under a budget). Real-GPU frame runs: see that crate's README.
+
 Translated shaders select textures by a GPU-computed byte offset into the title's big
 texture-descriptor table (131,072 x 32-byte T#s). The translator turns such a root into an
 `ImageHeapRequest {base, size, step, first, count, root}`; the host answers with the device

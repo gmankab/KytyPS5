@@ -140,7 +140,7 @@ pub struct TexView {
 /// Image identity: (guest address, copy tag, width, height, levels, layers).
 type ImageIdentity = (u64, i32, u32, u32, u32, u32);
 /// View identity: (image, format, base level, levels, base layer, layers, swizzle, storage).
-type ViewIdentity = (usize, i32, u32, u32, u32, u32, [u8; 4], bool);
+type ViewIdentity = (usize, i32, u32, u32, u32, u32, [u8; 4], bool, i32);
 
 /// All textures/samplers of the frame (deduplicated).
 #[derive(Default)]
@@ -274,9 +274,12 @@ impl Textures {
         }
         base = base.min(img.levels - 1);
         count = count.clamp(1, img.levels - base);
+        // A view's first layer past the image (an array root on a single-layer image, e.g. a
+        // run target): the last layer (the reference clamps views to the backing).
+        let base_layer = v.base_layer.min(img.layers.saturating_sub(1));
         let layer_count = v
             .layer_count
-            .min(img.layers.saturating_sub(v.base_layer))
+            .min(img.layers.saturating_sub(base_layer))
             .max(1);
         let mut vt = v.view_type.to_vk();
         // The translator has no cube binding kinds (sampled dims: 1D, 2D, MS, 3D and arrays):
@@ -293,10 +296,11 @@ impl Textures {
             fmt.as_raw(),
             base,
             count,
-            v.base_layer,
+            base_layer,
             layer_count,
             swz,
             storage,
+            vt.as_raw(),
         );
         if let Some(&i) = self.view_by_key.get(&key) {
             return i;
@@ -309,7 +313,7 @@ impl Textures {
             swizzle: psvi_desc::swizzle::ViewSwizzle(swz).to_vk(),
             base_level: base,
             level_count: count,
-            base_layer: v.base_layer,
+            base_layer,
             layer_count,
             storage,
         });
@@ -341,9 +345,28 @@ impl Textures {
         if d.is_null() {
             return Ok(self.null_view(req));
         }
-        let b = d
+        let mut b = d
             .binding(usage)
             .map_err(|e| Error::Input(format!("T# {:08x?}: {e:?}", req.tsharp)))?;
+        // The view type follows the binding's declared dimension (OpTypeImage Dim/Arrayed):
+        // sampled kinds 1..22 and depth-compare kinds 22..29 number dimensions 0 1D, 1 1D
+        // array, 2 2D, 3 2D array, 4 MS, 5 MS array, 6 3D.
+        let k = req.resource.binding_kind;
+        let dim = match k {
+            1..22 => Some((k - 1) % 7),
+            22..29 => Some(k - 22),
+            _ => None,
+        };
+        match dim {
+            Some(1 | 3 | 5) if b.view.view_type == psvi_desc::texture::ViewType::D2 => {
+                b.view.view_type = psvi_desc::texture::ViewType::D2Array;
+            }
+            Some(0 | 2 | 4) if b.view.view_type == psvi_desc::texture::ViewType::D2Array => {
+                b.view.view_type = psvi_desc::texture::ViewType::D2;
+                b.view.layer_count = 1;
+            }
+            _ => {}
+        }
         let dyn_mip = if usage.dynamic_mip {
             Some(req.mip)
         } else {

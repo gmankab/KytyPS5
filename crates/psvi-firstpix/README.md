@@ -27,6 +27,25 @@ golden image. Paths come from CLI args / env (`PSVI_SHADER_STORE`); `--device re
 - `--no-gpu`: CPU preparation only (no Vulkan device): key report, skip reasons, upstream
   analysis, blockers.
 
+## Image heap, clears, late memory (2026-11-29, FRAME4)
+
+- Image heap: the device and `psvi-imageheap` are created before the drive; the drive keeps a
+  mirror beside resolve (fed with the capture's and the CP's writes), re-walks every heap stage
+  with the mirror and copies the slot-word addresses into the flattened SRT; one batch per
+  chain pass (packet prepared and slot words uploaded before the pass). Elements become the
+  run's textures under `PSVI_HEAP_BUDGET_MIB` (default 6144): run targets, then textures ops
+  bind directly, then table order; CPU textures are uploaded at device time in 256 MiB chunks
+  (not through the arena); the rest reads null and is counted.
+- Clears the reference derives from state: DB_RENDER_CONTROL depth/stencil clear draws, HTile
+  fast clears (a dispatch that only writes a depth target's HTile), translator-proven uniform
+  fills over a depth/stencil plane.
+- Late memory (`--no-late-memory` off): GPU-dependent walks (`ShaderWork::gpu_dependent`) are
+  overlaid with the capture's memory at the frame end, then the capture end; the memory point
+  whose modules equal the reference's is taken (oracle-assisted when not the frame end);
+  per-pass counts in the LATE MEMORY line. The module-equality refusal still applies.
+- Indexed indirect draws (index-offset register unset) go through the indirect guard.
+- Pre-submit log: `<out>/presubmit.log` (synced) before every submit.
+
 ## Incident (real GPU) and what is untested
 
 The first frame run with the contract path (before the module-mismatch refusal existed) hung
