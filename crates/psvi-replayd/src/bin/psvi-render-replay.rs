@@ -661,6 +661,11 @@ struct ReplayAssist<'t> {
     /// Ops whose flattened SRT differs from the reference's in a pointer-like word, per pass
     /// (all ops, also those refused for another reason).
     srt_per_pass: std::collections::BTreeMap<u32, u32>,
+    /// Ops resolved on the run's own GPU words (`--gpu-resolve`) that differ from the reference
+    /// and run all the same (ordinal, what differs): there the reference's bits only report
+    /// (another module = another specialization of the same program; another pointer = a valid
+    /// descriptor the run's GPU put elsewhere). Validity is what refuses.
+    own_words: Vec<(u64, String)>,
     trace: &'t Trace,
     chain: &'t [psvi_trace::gold::GoldenPass],
     atomic: bool,
@@ -685,7 +690,13 @@ impl<'t> ReplayAssist<'t> {
         let mut refuse = HashMap::new();
         let mut srt_refused = 0u32;
         let mut srt_per_pass: std::collections::BTreeMap<u32, u32> = Default::default();
+        let mut own_words: Vec<(u64, String)> = Vec::new();
         for po in ops {
+            // The walk ran on words this run's GPU produced: the reference's bits are no guard
+            // for it (TEST ORACLE: module id and pointer equality only say "not the reference's
+            // run"), validity is (SAFETY: resolved completely, heap answered, pointers that
+            // differ are mapped guest pointers on both sides).
+            let own = po.run_data;
             let srt = srt_guard.map(|m| (reference, m));
             if let (Some((refs, mapped)), Some(seg), Some(c)) = (
                 srt,
@@ -733,7 +744,7 @@ impl<'t> ReplayAssist<'t> {
                 Some("image-heap module but no heap acquisition answered by the mirror".into())
             } else {
                 let orec = &oracle.ops[po.ordinal as usize];
-                w.stages.get(&seg.stages).iter().find_map(|sb| {
+                let mismatch = w.stages.get(&seg.stages).iter().find_map(|sb| {
                     let i = usize::from(sb.slot.min(3));
                     let sl = &orec.slots[i];
                     let m = sb.module.module_id.unwrap_or(0);
@@ -761,7 +772,16 @@ impl<'t> ReplayAssist<'t> {
                             sl.module_id
                         )
                     })
-                })
+                });
+                match mismatch {
+                    // Another specialization of the same program, selected by the descriptors
+                    // this run's GPU built: reported, the op runs on its own module.
+                    Some(m) if own => {
+                        own_words.push((po.ordinal, m));
+                        None
+                    }
+                    m => m,
+                }
             };
             let why = why.or_else(|| {
                 let (refs, mapped) = srt?;
@@ -769,12 +789,34 @@ impl<'t> ReplayAssist<'t> {
                     let f = refs.get(&(po.ordinal, u32::from(sb.slot)))?;
                     let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
                     let ours = seg.words.get(a..a + n)?;
+                    if own {
+                        let (accepted, bad) = psvi_firstpix::srt::pointer_diff_own_words(ours, f, mapped);
+                        if accepted > 0
+                            && let Some(d) = psvi_firstpix::srt::pointer_diff(ours, f, mapped)
+                        {
+                            own_words.push((
+                                po.ordinal,
+                                format!(
+                                    "{accepted} valid guest pointer(s) not the reference's, first: {}",
+                                    psvi_firstpix::srt::describe(sb.slot, d, po.late)
+                                ),
+                            ));
+                        }
+                        let d = bad?;
+                        srt_refused += 1;
+                        return Some(format!(
+                            "SRT guard (own GPU words: no mapped guest pointer on both sides): {}",
+                            psvi_firstpix::srt::describe(sb.slot, d, po.late)
+                        ));
+                    }
                     let d = psvi_firstpix::srt::pointer_diff(ours, f, mapped)?;
                     srt_refused += 1;
                     Some(format!("SRT guard: {}", psvi_firstpix::srt::describe(sb.slot, d, po.late)))
                 })
             });
             if let Some(w) = why {
+                // Refused after all: its differences are not "reported and run".
+                own_words.retain(|x| x.0 != po.ordinal);
                 if omit_srt && w.starts_with("SRT guard") {
                     omit.insert(po.ordinal);
                 } else {
@@ -787,6 +829,7 @@ impl<'t> ReplayAssist<'t> {
             refuse,
             srt_refused,
             srt_per_pass,
+            own_words,
             trace,
             chain,
             atomic,
@@ -1915,6 +1958,22 @@ fn main() -> ExitCode {
             assist.srt_refused,
             assist.srt_per_pass
         );
+        if !assist.own_words.is_empty() {
+            let ops_n = {
+                let mut o: Vec<u64> = assist.own_words.iter().map(|x| x.0).collect();
+                o.dedup();
+                o.len()
+            };
+            println!(
+                "assist: {ops_n} ops resolved on the run's own GPU words differ from the reference and RUN (reported, not refused: valid descriptors of this run){}",
+                assist
+                    .own_words
+                    .iter()
+                    .take(8)
+                    .map(|(o, w)| format!("\n    op {o}: {w}"))
+                    .collect::<String>()
+            );
+        }
         // `--gpu-resolve`: the ops (execution order) whose GPU-dependent walks load words an
         // earlier op of the window writes and FILE does not hold yet; the first is the deferral
         // point.
@@ -1993,6 +2052,19 @@ fn main() -> ExitCode {
                 .collect();
             if let Err(e) = std::fs::write(o.join("refusals.txt"), text) {
                 println!("refusals.txt: {e}");
+            }
+            // `<out>/own-words.txt`: every difference from the reference that was reported
+            // instead of refused (ops resolved on the run's own GPU words).
+            let text: String = assist
+                .own_words
+                .iter()
+                .map(|(ord, why)| {
+                    let pass = chain_of(*ord).map_or(-1, |ci| i64::from(chain[ci].pass));
+                    format!("{ord} pass {pass}: {why}\n")
+                })
+                .collect();
+            if let Err(e) = std::fs::write(o.join("own-words.txt"), text) {
+                println!("own-words.txt: {e}");
             }
         }
         let stop_before: Option<u64> = deferral.as_ref().and_then(|d| d.at).filter(|_| ctx.is_some()).map(|a| a.1);

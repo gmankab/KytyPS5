@@ -8,7 +8,9 @@
 //! Identity: the oracle's ops are draws/dispatches in stream order; each scan draw/dispatch
 //! takes the first unused oracle ordinal with its packet address (what psvi-resolve's run does).
 
-use psvi_backend::render::assist::{buffer_base_mismatch, srt_pointer_mismatch};
+use psvi_backend::render::assist::{
+    buffer_base_mismatch, buffer_base_mismatch_own_words, srt_pointer_mismatch, srt_pointer_mismatch_own_words,
+};
 use psvi_ir::Op;
 use psvi_ir::resolved::{ResolvedSegment, ShaderWork};
 use std::collections::{HashMap, VecDeque};
@@ -201,24 +203,11 @@ impl OracleGuard {
             // are counted (gpu_layout) instead of refused. Garbage (unmapped / non-pointer words,
             // other sizes or formats) is still refused.
             let lenient = deferred && self.gpu_layout_lenient;
+            // The rule itself is the renderer's ONE implementation (render::assist, shared with
+            // the offline replay's ops resolved on the run's own GPU words).
             let srt_bad = if lenient {
-                let mut masked = s.masked.clone();
-                let mut k0 = None;
-                while let Some(k) = srt_pointer_mismatch(flat, &s.flat, &masked, mapped) {
-                    let both = |v: &[u32]| {
-                        match (v.get(k), v.get(k + 1)) {
-                            (Some(&l), Some(&h)) => psvi_backend::render::assist::guest_pointer(l, h).is_some_and(mapped),
-                            _ => false,
-                        }
-                    };
-                    if both(flat) && both(&s.flat) {
-                        self.stats.deferred_gpu_layout += 1;
-                        masked.extend([k, k + 1]);
-                        continue;
-                    }
-                    k0 = Some(k);
-                    break;
-                }
+                let (accepted, k0) = srt_pointer_mismatch_own_words(flat, &s.flat, &s.masked, mapped);
+                self.stats.deferred_gpu_layout += u64::from(accepted);
                 k0
             } else {
                 srt_pointer_mismatch(flat, &s.flat, &s.masked, mapped)
@@ -235,22 +224,12 @@ impl OracleGuard {
             }
             let ours: Vec<[u32; 4]> = sb.buffers.get(&seg.buffers).iter().map(|b| b.vsharp).collect();
             let buf_bad = if lenient {
-                ours.iter().zip(&s.buffers).position(|(a, b)| {
-                    let base_differs = psvi_backend::render::assist::vsharp_base(a)
-                        != psvi_backend::render::assist::vsharp_base(b);
-                    if !base_differs {
-                        return false;
-                    }
-                    // Word 3 (format / out-of-bounds bits) may differ too: the reference's own
-                    // walk read the block before its GPU wrote it (oracle op 1586 of gold-1b:
-                    // the capture's write-back holds PSVI's words, not the snapshot's).
-                    let same_shape = a[1] >> 16 == b[1] >> 16 && a[2] == b[2];
-                    if same_shape && mapped(psvi_backend::render::assist::vsharp_base(a)) {
-                        self.stats.deferred_gpu_layout += 1;
-                        return false;
-                    }
-                    true
-                })
+                // Word 3 (format / out-of-bounds bits) may differ too: the reference's own
+                // walk read the block before its GPU wrote it (oracle op 1586 of gold-1b:
+                // the capture's write-back holds PSVI's words, not the snapshot's).
+                let (accepted, k0) = buffer_base_mismatch_own_words(&ours, &s.buffers, mapped);
+                self.stats.deferred_gpu_layout += u64::from(accepted);
+                k0
             } else {
                 buffer_base_mismatch(&ours, &s.buffers)
             };

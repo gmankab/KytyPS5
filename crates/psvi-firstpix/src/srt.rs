@@ -142,6 +142,24 @@ pub fn pointer_diff(ours: &[u32], r: &ReferenceSrt, mapped: &dyn Fn(u64) -> bool
     Some((i, ptr(ours), ptr(&r.flat)))
 }
 
+/// [`pointer_diff`] for a stage resolved on words the run's own GPU produced
+/// ([`psvi_backend::render::assist::srt_pointer_mismatch_own_words`]: the reference's bits only
+/// report there; validity is the guard): (differing pointers accepted as valid GPU-built
+/// descriptors of this run, the first difference that refuses).
+pub fn pointer_diff_own_words(
+    ours: &[u32],
+    r: &ReferenceSrt,
+    mapped: &dyn Fn(u64) -> bool,
+) -> (u32, Option<(usize, u64, u64)>) {
+    let (accepted, k) =
+        psvi_backend::render::assist::srt_pointer_mismatch_own_words(ours, &r.flat, &r.masked, mapped);
+    let ptr = |w: &[u32], i: usize| match (w.get(i), w.get(i + 1)) {
+        (Some(&lo), Some(&hi)) => psvi_backend::render::assist::guest_pointer(lo, hi).unwrap_or(0),
+        _ => 0,
+    };
+    (accepted, k.map(|i| (i, ptr(ours, i), ptr(&r.flat, i))))
+}
+
 /// A refusal text for a pointer-like difference of stage `slot`.
 pub fn describe(slot: u8, d: (usize, u64, u64), gpu_dependent: bool) -> String {
     format!(
@@ -188,6 +206,18 @@ mod tests {
         // The op-1464 case: a V# base in guest memory against small bogus words.
         let d = pointer_diff(&[0xda9, 0xdaa, 0x1c], &r(&[0x90d3_59dc, 0x10, 0x137]), &|_| true);
         assert_eq!(d, Some((0, 0, 0x10_90d3_59dc)));
+    }
+
+    #[test]
+    fn own_words_report_instead_of_refusing() {
+        // Run-06 op 1888: the V# base the run's allocator chose against the reference's.
+        let reference = r(&[0x8856_0980, 0x0040_0010, 0x240, 0x16204]);
+        let ours = [0x8856_1b40, 0x0040_0010, 0x240, 0x16204];
+        assert_eq!(pointer_diff(&ours, &reference, &|_| true), Some((0, 0x10_8856_1b40, 0x10_8856_0980)));
+        assert_eq!(pointer_diff_own_words(&ours, &reference, &|_| true), (1, None));
+        // Garbage still refuses.
+        let bad = [0xda9, 0xdaa, 0x240, 0x16204];
+        assert_eq!(pointer_diff_own_words(&bad, &reference, &|_| true), (0, Some((0, 0, 0x10_8856_0980))));
     }
 
     #[test]

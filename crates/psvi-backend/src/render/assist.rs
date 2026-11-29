@@ -111,6 +111,69 @@ pub fn srt_pointer_mismatch(
     None
 }
 
+/// SRT check of a stage whose walk read descriptors the GPU built in THIS run (the live path's
+/// re-resolved walks, the offline replay's ops resolved on the run's own GPU words).
+///
+/// There the reference's bits are no guard: a GPU-side allocator or a count the GPU computed
+/// puts a descriptor at another offset than in the reference's run while it is equally valid, so
+/// a comparison with the reference's pointer only reports. What stays a guard is validity: a
+/// pointer-like pair that differs is accepted when it is a mapped guest pointer on BOTH sides
+/// (ours points into guest memory where the reference has a pointer too); garbage (ours or the
+/// reference's is no mapped pointer: the walk read something else than a descriptor) refuses.
+///
+/// Returns (accepted differing pointer pairs, the first word index that refuses).
+#[must_use]
+pub fn srt_pointer_mismatch_own_words(
+    ours: &[u32],
+    reference: &[u32],
+    masked: &[usize],
+    mapped: &dyn Fn(u64) -> bool,
+) -> (u32, Option<usize>) {
+    let mut masked = masked.to_vec();
+    let mut accepted = 0u32;
+    while let Some(k) = srt_pointer_mismatch(ours, reference, &masked, mapped) {
+        let valid = |v: &[u32]| match (v.get(k), v.get(k + 1)) {
+            (Some(&l), Some(&h)) => guest_pointer(l, h).is_some_and(mapped),
+            _ => false,
+        };
+        if valid(ours) && valid(reference) {
+            accepted += 1;
+            masked.extend([k, k + 1]);
+            continue;
+        }
+        return (accepted, Some(k));
+    }
+    (accepted, None)
+}
+
+/// Buffer check of a stage whose walk read descriptors the GPU built in THIS run (see
+/// [`srt_pointer_mismatch_own_words`]): a V# whose base differs from the reference's is accepted
+/// when its shape is the reference's (stride and element count; word 3, the format and
+/// out-of-bounds bits, may differ: the reference's own walk may have read the block before its
+/// GPU wrote it) and its base is mapped guest memory. Another shape or an unmapped base refuses.
+///
+/// Returns (accepted V#s, the first buffer index that refuses).
+#[must_use]
+pub fn buffer_base_mismatch_own_words(
+    ours: &[[u32; 4]],
+    reference: &[[u32; 4]],
+    mapped: &dyn Fn(u64) -> bool,
+) -> (u32, Option<usize>) {
+    let mut accepted = 0u32;
+    for (k, (a, b)) in ours.iter().zip(reference).enumerate() {
+        if vsharp_base(a) == vsharp_base(b) {
+            continue;
+        }
+        let same_shape = a[1] >> 16 == b[1] >> 16 && a[2] == b[2];
+        if same_shape && mapped(vsharp_base(a)) {
+            accepted += 1;
+            continue;
+        }
+        return (accepted, Some(k));
+    }
+    (accepted, None)
+}
+
 /// The 48-bit base of a V# (words 0 and 1).
 #[must_use]
 pub fn vsharp_base(v: &[u32]) -> u64 {
@@ -157,6 +220,62 @@ mod tests {
         assert_eq!(srt_pointer_mismatch(&[0x1000, 0x10], &[0x2000, 0x10], &[], &lo), Some(0));
         // Length differences on a pointer count.
         assert_eq!(srt_pointer_mismatch(&reference[..4], &reference, &[], &all), Some(3));
+    }
+
+    #[test]
+    fn own_words_accept_valid_pointers_and_refuse_garbage() {
+        let mapped = |p: u64| (0x10_0000_0000..0x20_0000_0000).contains(&p);
+        // A V# in the flattened SRT whose base the run's GPU allocator put elsewhere in the same
+        // scratch buffer (run-06 op 1888: ours 0x1088561b40, the reference's 0x1088560980).
+        let reference = [0x1b0d_eec0, 0x0078_0010, 2, 0x5204, 0x8856_0980, 0x0040_0010, 0x240, 0x16204];
+        let mut ours = reference;
+        ours[4] = 0x8856_1b40;
+        assert_eq!(srt_pointer_mismatch(&ours, &reference, &[], &mapped), Some(4));
+        assert_eq!(srt_pointer_mismatch_own_words(&ours, &reference, &[], &mapped), (1, None));
+        // Equal words: nothing to accept.
+        assert_eq!(srt_pointer_mismatch_own_words(&reference, &reference, &[], &mapped), (0, None));
+        // Two differing pointers are both accepted.
+        ours[0] = 0x1b0d_0000;
+        assert_eq!(srt_pointer_mismatch_own_words(&ours, &reference, &[], &mapped), (2, None));
+        // Garbage where the reference has a pointer (a stale table: small integers) refuses.
+        let mut bad = reference;
+        bad[4] = 0xda9;
+        bad[5] = 0xdaa;
+        assert_eq!(srt_pointer_mismatch_own_words(&bad, &reference, &[], &mapped), (0, Some(4)));
+        // An unmapped address where the reference's is mapped refuses too.
+        let mut far = reference;
+        far[5] = 0x0040_00fb;
+        assert_eq!(srt_pointer_mismatch_own_words(&far, &reference, &[], &mapped), (0, Some(4)));
+        // A pointer where the reference has none refuses.
+        let mut extra = reference;
+        extra[2] = 0x8856_0000;
+        extra[3] = 0x10;
+        assert_eq!(srt_pointer_mismatch_own_words(&extra, &reference, &[], &mapped).1, Some(2));
+        // An accepted pair before a refusing one is still counted.
+        let mut mix = ours;
+        mix[4] = 0xda9;
+        mix[5] = 0xdaa;
+        assert_eq!(srt_pointer_mismatch_own_words(&mix, &reference, &[], &mapped), (1, Some(4)));
+    }
+
+    #[test]
+    fn own_words_buffers_need_the_reference_shape() {
+        let mapped = |p: u64| (0x10_0000_0000..0x20_0000_0000).contains(&p);
+        let reference = [[0x8856_0980, 0x0040_0010, 0x240, 0x16204], [0x8856_ab80, 0x0004_0010, 0x240, 0x16204]];
+        let mut ours = reference;
+        assert_eq!(buffer_base_mismatch_own_words(&ours, &reference, &mapped), (0, None));
+        // Another base, same stride and count (word 3 may differ): accepted.
+        ours[0][0] = 0x8856_1b40;
+        ours[0][3] = 0x5204;
+        assert_eq!(buffer_base_mismatch_own_words(&ours, &reference, &mapped), (1, None));
+        // Another count with another base: refused.
+        ours[1][0] = 0x8856_bd40;
+        ours[1][2] = 0x100;
+        assert_eq!(buffer_base_mismatch_own_words(&ours, &reference, &mapped), (1, Some(1)));
+        // An unmapped base: refused.
+        let mut far = reference;
+        far[0][1] = 0x0040_00fb;
+        assert_eq!(buffer_base_mismatch_own_words(&far, &reference, &mapped), (0, Some(0)));
     }
 
     #[test]

@@ -5,8 +5,16 @@
 //! a later reuse). The first such op not covered by FILE is a deferral point: the run stops
 //! before it (the open unit is flushed and waited for), reads those words back from the arena
 //! (for that op and every later op whose newest earlier writer ran before it) and appends them
-//! to FILE; the next run's drive walks those ops on them (instead of late memory). The oracle
-//! comparison and the descriptor / SRT guards stay on: an op that still mismatches is refused.
+//! to FILE; the next run's drive walks those ops on them (instead of late memory).
+//!
+//! An op resolved on such words is judged by VALIDITY, not by the reference's bits (the replay's
+//! `ReplayAssist`): a GPU-side allocator or count puts its descriptors elsewhere than in the
+//! reference's run, which selects another pointer or another specialization of the same program
+//! while both are valid. Those differences are reported (`<out>/own-words.txt`); a pointer that
+//! is no mapped guest pointer on both sides
+//! (`psvi_backend::render::assist::srt_pointer_mismatch_own_words`), an unresolved stage or an
+//! unanswered heap acquisition still refuses. Ops NOT resolved on run words keep the comparison
+//! with the reference (their words come from the capture: a difference means stale memory).
 //!
 //! FILE lines: `ordinal address value` (decimal, hex, hex), or `ordinal address -` for a word
 //! that could not be read back (no arena extent, or its writer was refused: tainted).
