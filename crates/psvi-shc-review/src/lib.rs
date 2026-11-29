@@ -214,6 +214,7 @@ impl OwnedRecipe {
                 compute.workgroup_size = [x, y, z];
             }
             compute.lds_size_dwords = le_u32(&self.input_info, 12).unwrap_or(0);
+            compute.inputs = psvi_shc::ir::ComputeInputs::decode(&self.input_info);
         }
         psvi_shc::TranslateInput {
             stage: Stage::from_raw(self.stage).unwrap_or(Stage::Compute),
@@ -483,8 +484,11 @@ pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
 pub fn layout_diff(ours: &psvi_shc::spirv::EmittedModule, rf: &psvi_shader::ModuleInfo) -> Option<String> {
     let our_push = if ours.push_data_start_dword == u32::MAX { u32::MAX } else { ours.push_data_start_dword };
     let ref_push = rf.push_data_start_dword;
-    if rf.dispatch_thread_dword != u32::MAX || rf.ray_query_dword != u32::MAX {
-        return Some("reference shader data has dispatch-thread or ray-query words".into());
+    if rf.ray_query_dword != u32::MAX {
+        return Some("reference shader data has ray-query words".into());
+    }
+    if (rf.dispatch_thread_dword != u32::MAX) != (ours.memory_offset_dword != ours.dispatch_thread_dword) {
+        return Some("dispatch-thread words differ".into());
     }
     if ours.shader_data_dwords != rf.shader_data_dwords {
         return Some("shader-data size differs".into());
@@ -546,7 +550,13 @@ pub fn srt_parity(
         return Ok(());
     }
     let n = (info.walker_user_data.max(ir.user_data_count)).max(16) as usize;
-    for seed in [0x5eed_0001u64, 0x5eed_0002] {
+    // the walker skips reads under branches its walked values do not take (the word stays 0):
+    // a zero reference word verifies nothing, so up to eight seeds must verify every slot
+    let mut verified = vec![false; ir.srt_slots.len()];
+    for seed in (1..=8u64).map(|k| 0x5eed_0000 + k) {
+        if verified.iter().all(|&v| v) {
+            break;
+        }
         let ud: Vec<u32> = (0..n).map(|i| synthetic_word(seed.wrapping_mul(0x1_0000) + 4 * i as u64)).collect();
         let reader = SyntheticReader;
         let input = psvi_shader::WalkInput {
@@ -594,9 +604,15 @@ pub fn srt_parity(
         if theirs.len() != ours.len() {
             return Err("flattened-SRT word count differs".into());
         }
-        if let Some(k) = (0..ours.len()).find(|&k| ours[k] != theirs[k]) {
+        if let Some(k) = (0..ours.len()).find(|&k| theirs[k] != 0 && ours[k] != theirs[k]) {
             return Err(format!("flattened-SRT word {} differs", if k == 0 { "0" } else { "N" }));
         }
+        for k in 0..ours.len() {
+            verified[k] |= theirs[k] != 0;
+        }
+    }
+    if verified.iter().any(|&v| !v) {
+        return Err("flattened-SRT word never read by the reference walk".into());
     }
     Ok(())
 }

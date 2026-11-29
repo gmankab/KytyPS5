@@ -139,14 +139,15 @@ fn map_stage(raw: u32) -> Result<Stage, TranslateError> {
 fn decode_compute_meta(input_info: &[u8]) -> ComputeMeta {
     // If the caller supplied at least 12 bytes of compute input info (workgroup x/y/z), read them
     // when non-zero; otherwise fall back to safe defaults (64, 1, 1).
-    if input_info.len() >= 12 {
+    if input_info.len() >= 16 {
         let x = u32::from_le_bytes([input_info[0], input_info[1], input_info[2], input_info[3]]);
         let y = u32::from_le_bytes([input_info[4], input_info[5], input_info[6], input_info[7]]);
         let z = u32::from_le_bytes([input_info[8], input_info[9], input_info[10], input_info[11]]);
         if x > 0 && y > 0 && z > 0 && x <= 1024 && y <= 1024 && z <= 1024 {
             return ComputeMeta {
                 workgroup_size: [x, y, z],
-                ..ComputeMeta::default()
+                lds_size_dwords: u32::from_le_bytes([input_info[12], input_info[13], input_info[14], input_info[15]]),
+                inputs: psvi_shc_ir::ComputeInputs::decode(input_info),
             };
         }
     }

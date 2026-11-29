@@ -124,6 +124,7 @@ fn measure(
                 let (a, b) = (interface(&module.spirv), interface(refm.spirv()));
                 eprintln!("  spec {:?}", psvi_shader::Specialization::decode(&r.specialization));
                 eprintln!("  rust iface      {:?}\n  reference iface {:?}", a, b);
+                eprintln!("  gaps {:?}", module.gaps);
             }
             match resource_diff(&ours, &theirs) {
                 None => row.res_equal = true,

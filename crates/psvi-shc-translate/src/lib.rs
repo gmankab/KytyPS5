@@ -240,7 +240,8 @@ pub fn translate_program_with_state(
     t.init_stage_inputs();
     // EXEC words start as the ballot of the initial EXEC (reference Translate.cpp:1167-1177).
     {
-        let [lo, hi] = t.ballot_words(true_val);
+        let e = t.exec;
+        let [lo, hi] = t.ballot_words(e);
         t.masks.insert(MaskKey::ExecLo, lo);
         t.masks.insert(MaskKey::ExecHi, hi);
         t.masks.insert(MaskKey::VccLo, zero_u32);
@@ -671,27 +672,7 @@ impl Translator<'_> {
             self.srt_origin.insert(i, SrtOrigin::UserData(i));
         }
         match self.cfg.stage {
-            Stage::Compute => {
-                let wg_base = self.cfg.user_data_count;
-                for axis in 0..3u8 {
-                    let v = self.ir.emit(
-                        bb,
-                        IrType::U32,
-                        Uniformity::Uniform,
-                        IrOp::GetWorkgroupId(axis),
-                    );
-                    self.sgpr.insert(wg_base + u32::from(axis), v);
-                }
-                for axis in 0..3u8 {
-                    let v = self.ir.emit(
-                        bb,
-                        IrType::U32,
-                        Uniformity::Varying,
-                        IrOp::GetLocalInvocationId(axis),
-                    );
-                    self.vgpr.insert(u32::from(axis), v);
-                }
-            }
+            Stage::Compute => self.init_compute_inputs(),
             Stage::Vertex | Stage::Local => {
                 let vid = self
                     .ir
@@ -795,6 +776,82 @@ impl Translator<'_> {
 
     /// Ballot of a per-lane Boolean as the two mask words (reference `BallotMask`,
     /// Translate.cpp:117-121; the high word is zero in wave32).
+    /// Compute entry registers from the dispatch's input info (reference Translate.cpp:1146-1216):
+    /// thread ids in v0.., the enabled workgroup ids consecutively from the workgroup register,
+    /// then the thread-group size word; lanes past the dispatch extent start inactive. Without
+    /// input info: three thread ids and all group ids after the user data.
+    fn init_compute_inputs(&mut self) {
+        let bb = self.cur_bb;
+        let Some(ci) = self.cfg.compute.inputs else {
+            let wg_base = self.cfg.user_data_count;
+            for axis in 0..3u8 {
+                let v = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetWorkgroupId(axis));
+                self.sgpr.insert(wg_base + u32::from(axis), v);
+            }
+            for axis in 0..3u8 {
+                let v = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(axis));
+                self.vgpr.insert(u32::from(axis), v);
+            }
+            return;
+        };
+        let [sx, sy, sz] = self.cfg.compute.workgroup_size;
+        let total = sx.max(1) * sy.max(1) * sz.max(1);
+        let wave = if self.cfg.wave_size == 0 { 64 } else { self.cfg.wave_size };
+        if ci.host_subgroup_size != 0 && ci.host_subgroup_size != wave {
+            // the reference emits a wider guest wave as host-sized halves and numbers guest lanes
+            // inside a wider host subgroup (EmitGuestLane, spirvEmitterHelpers.cpp:115-128): only
+            // wave-level operations see the difference (the emitter checks for live ones)
+            self.ir.host_subgroup_size = ci.host_subgroup_size;
+        }
+        for index in 0..ci.thread_ids_num {
+            let v = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(index as u8));
+            self.vgpr.insert(index, v);
+        }
+        let mut reg = ci.workgroup_register;
+        for axis in 0..3u8 {
+            if ci.group_id[usize::from(axis)] {
+                let v = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetWorkgroupId(axis));
+                self.sgpr.insert(reg, v);
+                reg += 1;
+            }
+        }
+        if ci.tg_size_en {
+            // waves | wave id << 20 | (wave id == 0) << 31
+            let waves = total.div_ceil(wave).min(0x3f);
+            let lx = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+            let ly = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(1));
+            let lz = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(2));
+            let cx = self.const_u32(sx.max(1));
+            let cxy = self.const_u32(sx.max(1) * sy.max(1));
+            let yy = self.u32_op(IrOp::IMul(ly, cx));
+            let zz = self.u32_op(IrOp::IMul(lz, cxy));
+            let s0 = self.u32_op(IrOp::IAdd(lx, yy));
+            let index = self.u32_op(IrOp::IAdd(s0, zz));
+            let shift = self.const_u32(wave.trailing_zeros());
+            let wave_id = self.u32_op(IrOp::LShr(index, shift));
+            let c20 = self.const_u32(20);
+            let bits = self.u32_op(IrOp::Shl(wave_id, c20));
+            let cw = self.const_u32(waves);
+            let w = self.u32_op(IrOp::BitOr(bits, cw));
+            let first = self.bool_u(IrOp::CmpEq(wave_id, self.zero_u32));
+            let top = self.const_u32(0x8000_0000);
+            let fb = self.u32_op(IrOp::Select { cond: first, if_true: top, if_false: self.zero_u32 });
+            let word = self.u32_op(IrOp::BitOr(w, fb));
+            // a per-wave value: uniform within the wave
+            self.sgpr.insert(reg, word);
+        }
+        if ci.dispatch_thread_dimensions {
+            let mut exec = self.exec;
+            for axis in 0..3u8 {
+                let g = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetGlobalInvocationId(axis));
+                let e = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetDispatchThreadExtent(axis));
+                let lt = self.bool_u(IrOp::CmpLtU(g, e));
+                exec = self.bool_u(IrOp::BoolAnd(exec, lt));
+            }
+            self.exec = exec;
+        }
+    }
+
     fn ballot_words(&mut self, b: ValueId) -> [ValueId; 2] {
         self.ir.resources.uses_subgroup_ops = true;
         let bal = self.ir.emit(self.cur_bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::SubgroupBallot(b));
@@ -1394,6 +1451,7 @@ impl Translator<'_> {
             matches!(
                 op,
                 IrOp::BufferStore { .. }
+                    | IrOp::BufferStoreFormat { .. }
                     | IrOp::BufferAtomic { .. }
                     | IrOp::DeviceAddrStore { .. }
                     | IrOp::SharedStore { .. }
@@ -1835,14 +1893,16 @@ impl Translator<'_> {
 
     /// The constant a value is, when it is a `ConstU32` emitted so far.
     fn const_value(&self, v: ValueId) -> Option<u32> {
-        // ids grow with emission, so each block's instructions are sorted by id
-        self.ir.blocks.iter().find_map(|b| {
-            let i = b.insts.binary_search_by_key(&v.0, |i| i.id.0).ok()?;
-            Some(match b.insts[i].op {
-                IrOp::ConstU32(c) => Some(c),
-                _ => None,
-            })
-        })?
+        // ids grow with emission, so a block's instructions are mostly sorted by id (predicated
+        // writes insert later ids): binary search first, then a scan
+        let of = |i: &psvi_shc_ir::IrInst| match i.op {
+            IrOp::ConstU32(c) => Some(c),
+            _ => None,
+        };
+        if let Some(r) = self.ir.blocks.iter().find_map(|b| b.insts.binary_search_by_key(&v.0, |i| i.id.0).ok().map(|i| of(&b.insts[i]))) {
+            return r;
+        }
+        self.ir.blocks.iter().flat_map(|b| b.insts.iter()).find(|i| i.id == v).and_then(of)
     }
 
     fn const_u32(&mut self, v: u32) -> ValueId {
@@ -2808,6 +2868,7 @@ impl Translator<'_> {
             | Opcode::BufferLoadFormatD16Xy
             | Opcode::BufferLoadFormatD16Xyz
             | Opcode::BufferLoadFormatD16Xyzw => {
+                self.ir.gaps.insert("D16 formatted buffer access (16-bit format conversion not lowered)".into());
                 let source = self.resolve_resource_source(inst.src1.reg, 4);
                 let buf = self.ir.resources.get_or_insert_buffer(
                     source,
@@ -2844,6 +2905,7 @@ impl Translator<'_> {
             | Opcode::BufferStoreFormatD16Xy
             | Opcode::BufferStoreFormatD16Xyz
             | Opcode::BufferStoreFormatD16Xyzw => {
+                self.ir.gaps.insert("D16 formatted buffer access (16-bit format conversion not lowered)".into());
                 let source = self.resolve_resource_source(inst.src1.reg, 4);
                 let buf = self.ir.resources.get_or_insert_buffer(
                     source,
@@ -5261,7 +5323,12 @@ impl Translator<'_> {
                 let soff = self.read_u32(&inst.src1);
                 let mut imm = inst.offset;
                 let mut soff_const = 0;
-                match self.const_value(soff) {
+                let known = match inst.src1.kind {
+                    OperandKind::Null => Some(0),
+                    OperandKind::LiteralConstant | OperandKind::IntegerInlineConstant => Some(inst.src1.value),
+                    _ => self.const_value(soff),
+                };
+                match known {
                     Some(c) => {
                         imm = imm.wrapping_add(c);
                         soff_const = c;
@@ -5333,6 +5400,28 @@ impl Translator<'_> {
                     false,
                     inst.formatted,
                 );
+                if inst.formatted {
+                    // decoded by the emitter from the format (reference LoadBuffer)
+                    let addr = self.compute_mubuf_byte_address(inst, buf);
+                    let n = inst.data_dwords.clamp(1, 4);
+                    let typed_format = if inst.typed { ((inst.number_format & 7) << 4) | (inst.data_format & 0xf) } else { 0 };
+                    let ty = if n == 1 { IrType::U32 } else { IrType::Vec4U32 };
+                    let v = self.ir.emit(
+                        bb,
+                        ty,
+                        Uniformity::Varying,
+                        IrOp::BufferLoadFormat { buffer: buf, byte_address: addr, components: n as u8, typed_format },
+                    );
+                    for i in 0..n {
+                        let x = if n == 1 {
+                            v
+                        } else {
+                            self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: v, index: i as u8 })
+                        };
+                        self.set_vgpr(inst.dst.reg + i, x);
+                    }
+                    return Ok(());
+                }
                 let base_off = self.compute_mubuf_dword_offset(inst, buf);
                 for i in 0..inst.data_dwords {
                     let off = if i == 0 {
@@ -5376,6 +5465,19 @@ impl Translator<'_> {
                     false,
                     inst.formatted,
                 );
+                if inst.formatted {
+                    let addr = self.compute_mubuf_byte_address(inst, buf);
+                    let n = inst.data_dwords.clamp(1, 4);
+                    let typed_format = if inst.typed { ((inst.number_format & 7) << 4) | (inst.data_format & 0xf) } else { 0 };
+                    let values = (0..n).map(|i| self.read_vgpr(inst.dst.reg + i)).collect();
+                    self.ir.emit(
+                        bb,
+                        IrType::Void,
+                        Uniformity::Varying,
+                        IrOp::BufferStoreFormat { buffer: buf, byte_address: addr, values, typed_format },
+                    );
+                    return Ok(());
+                }
                 let off = self.compute_mubuf_dword_offset(inst, buf);
                 let mut vals = Vec::with_capacity(inst.data_dwords as usize);
                 for i in 0..inst.data_dwords {

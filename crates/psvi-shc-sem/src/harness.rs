@@ -284,7 +284,7 @@ pub fn config() -> TranslateConfig {
         stage: Stage::Compute,
         wave_size: 64,
         user_data_count: USER_COUNT,
-        compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: LDS_DWORDS },
+        compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: LDS_DWORDS, inputs: None },
         run_optimizations: false,
         ..TranslateConfig::default()
     }

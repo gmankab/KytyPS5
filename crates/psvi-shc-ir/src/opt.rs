@@ -340,7 +340,11 @@ pub fn eliminate_dead_code_keeping_descriptors(program: &mut IrProgram) -> usize
                     continue;
                 }
                 match &inst.op {
-                    IrOp::BufferLoad { buffer, .. } | IrOp::BufferStore { buffer, .. } | IrOp::BufferAtomic { buffer, .. } => {
+                    IrOp::BufferLoad { buffer, .. }
+                    | IrOp::BufferStore { buffer, .. }
+                    | IrOp::BufferAtomic { buffer, .. }
+                    | IrOp::BufferLoadFormat { buffer, .. }
+                    | IrOp::BufferStoreFormat { buffer, .. } => {
                         if let Some(r) = res.buffers.get(buffer.0 as usize) {
                             add(&r.identity);
                         }
@@ -478,7 +482,8 @@ pub fn compact_resources(program: &mut IrProgram) {
         for inst in &mut block.insts {
             match &mut inst.op {
                 IrOp::BufferLoad { buffer: b, .. } => buffer(b, AccessFlags::READ, res),
-                IrOp::BufferStore { buffer: b, .. } => buffer(b, AccessFlags::WRITE, res),
+                IrOp::BufferStore { buffer: b, .. } | IrOp::BufferStoreFormat { buffer: b, .. } => buffer(b, AccessFlags::WRITE, res),
+                IrOp::BufferLoadFormat { buffer: b, .. } => buffer(b, AccessFlags::READ, res),
                 IrOp::BufferAtomic { buffer: b, .. } => buffer(b, AccessFlags::ATOMIC, res),
                 IrOp::ImageLoad { image: i, .. } | IrOp::ImageQuerySize { image: i, .. } => {
                     image(i, AccessFlags::READ, res);
@@ -641,6 +646,8 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
                 IrOp::BufferLoad { buffer, .. }
                 | IrOp::BufferStore { buffer, .. }
                 | IrOp::BufferAtomic { buffer, .. }
+                | IrOp::BufferLoadFormat { buffer, .. }
+                | IrOp::BufferStoreFormat { buffer, .. }
                 | IrOp::BufferStride { buffer } => {
                     if let Some(&r) = bmap.get(buffer.0 as usize) {
                         *buffer = BufferId(r);

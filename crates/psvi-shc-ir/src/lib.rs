@@ -15,7 +15,7 @@ pub mod types;
 pub use cfg::{BackEdge, BasicBlock, BranchCondition, FailureKind, Graph, NaturalLoop, Terminator, TerminatorKind, build_graph};
 pub use structurize::{Assignment, ConditionExpression, ExprOp, structurize};
 pub use ir::{
-    AtomicOp, BufferResource, ComputeMeta, ImageResource, IrBlock, IrInst, IrOp, IrProgram,
+    AtomicOp, BufferResource, ComputeInputs, ComputeMeta, ImageResource, IrBlock, IrInst, IrOp, IrProgram,
     IrTerminator, ResourceRef, ResourceSource, ResourceTable, SamplerResource, SrtExpr, SrtSlot,
 };
 pub use opt::{

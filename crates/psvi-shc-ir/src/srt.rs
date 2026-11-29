@@ -69,7 +69,9 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
             match &i.op {
                 IrOp::BufferLoad { buffer, .. }
                 | IrOp::BufferStore { buffer, .. }
-                | IrOp::BufferAtomic { buffer, .. } => {
+                | IrOp::BufferAtomic { buffer, .. }
+                | IrOp::BufferLoadFormat { buffer, .. }
+                | IrOp::BufferStoreFormat { buffer, .. } => {
                     if let Some(r) = res.buffers.get(buffer.0 as usize) {
                         words = ids(&r.identity);
                     }

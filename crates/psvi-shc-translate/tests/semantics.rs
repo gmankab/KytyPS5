@@ -221,7 +221,7 @@ fn run(bytes: &[u8], user: &[u32]) -> (IrProgram, FinalState) {
         stage: Stage::Compute,
         wave_size: 64,
         user_data_count: user.len() as u32,
-        compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: 1024 },
+        compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: 1024, inputs: None },
         run_optimizations: false,
         ..TranslateConfig::default()
     };

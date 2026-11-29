@@ -483,6 +483,17 @@ pub enum IrOp {
     /// The byte stride of a buffer for index addressing (`idxen`): the specialization's static
     /// stride, or the run-time stride from shader data (spirvEmitterMemory.cpp:118-133).
     BufferStride { buffer: BufferId },
+    /// The dispatch's thread extent on one axis, from shader data (reference
+    /// GetDispatchThreadExtent, Translate.cpp:1158-1166, spirvEmitterFlow.cpp:782-788).
+    GetDispatchThreadExtent(u8),
+    /// A formatted buffer load (BUFFER_LOAD_FORMAT_*, TBUFFER_LOAD_FORMAT_*) at a guest byte
+    /// address: the format's components decoded and swizzled into `components` dwords (one U32,
+    /// else a Vec4U32). `typed_format` is the instruction's `(nfmt << 4) | dfmt` for TBUFFER
+    /// (DecodeTBufferFormat), 0 for the descriptor's format (reference LoadBuffer /
+    /// LoadFormattedPrepared, spirvEmitterMemory.cpp:974-1033, 1496-1520).
+    BufferLoadFormat { buffer: BufferId, byte_address: ValueId, components: u8, typed_format: u32 },
+    /// A formatted buffer store (StoreFormattedPrepared, spirvEmitterMemory.cpp:1034-1117).
+    BufferStoreFormat { buffer: BufferId, byte_address: ValueId, values: Vec<ValueId>, typed_format: u32 },
 }
 
 /// A walker-computable 32-bit value: how a flattened-SRT slot's address is formed from user data,
@@ -538,6 +549,7 @@ impl IrOp {
         matches!(
             self,
             Self::BufferStore { .. }
+                | Self::BufferStoreFormat { .. }
                 | Self::BufferAtomic { .. }
                 | Self::DeviceAddrStore { .. }
                 | Self::SharedStore { .. }
@@ -577,6 +589,7 @@ impl IrOp {
             | Self::PredEnd
             | Self::SrtRead { .. }
             | Self::BufferStride { .. }
+            | Self::GetDispatchThreadExtent(_)
             | Self::Discard => {}
             Self::PredBegin(a) => f(*a),
             Self::DescriptorUse(v) => v.iter().copied().for_each(&mut f),
@@ -615,6 +628,7 @@ impl IrOp {
             | Self::SubgroupReadFirstLane(a)
             | Self::ExtractElement { composite: a, .. }
             | Self::BufferLoad { dword_offset: a, .. }
+            | Self::BufferLoadFormat { byte_address: a, .. }
             | Self::SharedLoad { byte_offset: a }
             | Self::ImageQuerySize { lod: a, .. }
             | Self::ExportDepth(a) => f(*a),
@@ -683,6 +697,12 @@ impl IrOp {
             }
             Self::BufferStore { dword_offset, values, .. } => {
                 f(*dword_offset);
+                for &v in values {
+                    f(v);
+                }
+            }
+            Self::BufferStoreFormat { byte_address, values, .. } => {
+                f(*byte_address);
                 for &v in values {
                     f(v);
                 }
@@ -852,6 +872,10 @@ pub struct IrBlock {
 pub struct ComputeMeta {
     pub workgroup_size: [u32; 3],
     pub lds_size_dwords: u32,
+    /// The dispatch's register inputs from the reference's compute input info, when given
+    /// (else: three thread ids, all three group ids from the SGPR after user data).
+    #[serde(default)]
+    pub inputs: Option<ComputeInputs>,
 }
 
 impl Default for ComputeMeta {
@@ -859,7 +883,46 @@ impl Default for ComputeMeta {
         Self {
             workgroup_size: [64, 1, 1],
             lds_size_dwords: 0,
+            inputs: None,
         }
+    }
+}
+
+/// Register inputs of a compute dispatch (reference `ShaderComputeInputInfo`, shader.h:77-83 and
+/// :177-190; consumed by the translator's entry setup, Translate.cpp:1146-1216).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeInputs {
+    pub host_subgroup_size: u32,
+    pub wave_size: u32,
+    /// thread id VGPRs (0..=3)
+    pub thread_ids_num: u32,
+    /// which workgroup ids are in SGPRs, consecutively from `workgroup_register`
+    pub group_id: [bool; 3],
+    pub workgroup_register: u32,
+    /// the thread-group size word follows the group ids
+    pub tg_size_en: bool,
+    /// lanes past the dispatch's thread extent start inactive (extent from shader data)
+    pub dispatch_thread_dimensions: bool,
+}
+
+impl ComputeInputs {
+    /// Decodes the reference's `ShaderComputeInputInfo` bytes (x86-64 layout: threads_num 0,
+    /// lds 12, scratch 16, host_subgroup_size 20, wave_size 24, async 28, float_mode 29,
+    /// dispatch_threads_num 32, workgroup_counts 44, indirect_args_address 56, group_id 64,
+    /// dispatch_thread_dimensions 67, lds_storage 68, thread_ids_num 72, workgroup_register 76,
+    /// tg_size_en 80). Untrusted: `None` when too short.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let u = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+        let flag = |o: usize| b.get(o).map(|&x| x != 0);
+        Some(Self {
+            host_subgroup_size: u(20)?,
+            wave_size: u(24)?,
+            thread_ids_num: u(72)?.min(3),
+            group_id: [flag(64)?, flag(65)?, flag(66)?],
+            workgroup_register: u(76)?,
+            tg_size_en: flag(80)?,
+            dispatch_thread_dimensions: flag(67)?,
+        })
     }
 }
 
@@ -903,6 +966,9 @@ pub struct IrProgram {
     /// may be valid and bindable but must not replace the reference's.
     #[serde(default)]
     pub gaps: std::collections::BTreeSet<String>,
+    /// The host subgroup size when it differs from the wave size (0: equal or unknown).
+    #[serde(default)]
+    pub host_subgroup_size: u32,
 }
 
 impl IrProgram {

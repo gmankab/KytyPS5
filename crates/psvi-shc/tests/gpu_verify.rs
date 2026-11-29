@@ -65,6 +65,7 @@ fn run_compute_v0(
         compute: ComputeMeta {
             workgroup_size: [64, 1, 1],
             lds_size_dwords: 0,
+            inputs: None,
         },
         reference: Default::default(),
     };

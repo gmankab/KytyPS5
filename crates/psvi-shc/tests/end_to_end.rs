@@ -50,6 +50,7 @@ fn end_to_end_decode_translate_plan_walk_and_spirv() {
         compute: ComputeMeta {
             workgroup_size: [64, 1, 1],
             lds_size_dwords: 0,
+            inputs: None,
         },
         reference: Default::default(),
     };
@@ -148,6 +149,7 @@ fn end_to_end_images_fp16_lds_atomics_and_v1_bda() {
         compute: ComputeMeta {
             workgroup_size: [64, 1, 1],
             lds_size_dwords: 1024,
+            inputs: None,
         },
         reference: Default::default(),
     };

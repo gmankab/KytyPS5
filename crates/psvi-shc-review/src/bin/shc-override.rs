@@ -1,4 +1,10 @@
-//! `shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict]`
+//! `shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict] [--bindable-only]`
+//!
+//! By default a module is written only when it is READY (the meter's column): a compute module,
+//! spirv-val clean, bindable, with the stored module's resource lists, no gaps (nothing the
+//! compiler knows it computes differently from the reference), the stored module's shader-data
+//! layout, and a flattened SRT whose words equal the stored plan's walk (synthetic memory, CPU).
+//! `--bindable-only` restores the older, weaker gate (spirv-val + bindable).
 //!
 //! For each requested module (module ids as 16 hex digits, or program hashes meaning every module
 //! of that program, first whitespace-separated column of each line; `all` = every recipe
@@ -13,7 +19,10 @@
 
 use psvi_shc::ShaderCompiler;
 use psvi_shc::ir::LayoutVersion;
-use psvi_shc_review::{Interface, OwnedRecipe, bindable, diff, interface};
+use psvi_shc_review::{
+    Interface, OwnedRecipe, all_guarded, bindable, diff, interface, layout_diff, our_lists, reference_lists, reference_prefix,
+    resource_diff, srt_parity, synthetic_word,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -23,13 +32,25 @@ use std::process::Command;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let arg = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
+    if [arg("--recipes"), arg("--store"), arg("--modules"), arg("--out")].iter().any(Option::is_none) {
+        eprintln!("usage: shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1]");
+        std::process::exit(2);
+    }
+    let strict = a.iter().any(|x| x == "--strict");
+    let bindable_only = a.iter().any(|x| x == "--bindable-only");
+    let load = |addr: u64| Some(synthetic_word(addr));
+    psvi_shader::WalkerGuard::scoped(all_guarded(), &load, || run(&a, strict, bindable_only)).expect("walker guard");
+}
+
+#[allow(clippy::too_many_lines)]
+fn run(a: &[String], strict: bool, bindable_only: bool) {
+    let arg = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let (Some(recipes), Some(store), Some(modules), Some(out)) =
         (arg("--recipes"), arg("--store"), arg("--modules"), arg("--out"))
     else {
-        eprintln!("usage: shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1]");
-        std::process::exit(2);
+        return;
     };
-    let strict = a.iter().any(|x| x == "--strict");
+    let mut scratch = psvi_shader::WalkScratch::new().expect("walk scratch");
     let layout = if arg("--layout").as_deref() == Some("v1") { LayoutVersion::V1 } else { LayoutVersion::V0 };
     let out = PathBuf::from(out);
     fs::create_dir_all(&out).unwrap();
@@ -110,8 +131,14 @@ fn main() {
                         Ok(refm) => {
                             let (ours, theirs) = (interface(&m.spirv), interface(refm.spirv()));
                             let gate = if strict { diff(&ours, &theirs) } else { bindable(&ours, &theirs) };
+                            let ready = if gate.is_some() || bindable_only {
+                                Ok(())
+                            } else {
+                                readiness(&owned, &st, &comp, &refm, &m, &mut scratch)
+                            };
                             match gate {
                                 Some(d) => ("fail", format!("{}: {d}", if strict { "interface" } else { "not bindable" })),
+                                None if ready.is_err() => ("fail", format!("not ready: {}", ready.err().unwrap_or_default())),
                                 None => {
                                     fs::write(out.join(format!("{:016x}.spv", r.module_id)), &bytes).unwrap();
                                     fs::write(out.join(format!("{:016x}.iface.txt", r.module_id)), sidecar(&ours, &theirs)).unwrap();
@@ -189,4 +216,32 @@ fn sidecar(ours: &Interface, theirs: &Interface) -> String {
         }
     }
     s
+}
+
+/// Why a bindable module is not READY to replace the stored one (see the module docs).
+fn readiness(
+    r: &OwnedRecipe,
+    st: &psvi_shader::Store,
+    comp: &ShaderCompiler,
+    refm: &psvi_shader::Module,
+    m: &psvi_shc::spirv::EmittedModule,
+    scratch: &mut psvi_shader::WalkScratch,
+) -> Result<(), String> {
+    if r.stage != 3 {
+        return Err("not a compute module".into());
+    }
+    if !m.gaps.is_empty() {
+        return Err(format!("gaps: {}", m.gaps.join("; ")));
+    }
+    let prog = comp.compile(&r.input()).map_err(|e| e.to_string())?.0;
+    let theirs = reference_prefix(&reference_lists(refm), &r.specialization);
+    if let Some(d) = resource_diff(&our_lists(prog.ir()), &theirs) {
+        return Err(format!("resource lists: {d}"));
+    }
+    let ri = refm.info().map_err(|e| e.to_string())?;
+    if let Some(d) = layout_diff(m, &ri) {
+        return Err(format!("shader-data layout: {d}"));
+    }
+    let plan = st.find_program(&r.key).and_then(|ix| st.load_plan(ix)).map_err(|e| e.to_string())?;
+    srt_parity(&plan, prog.ir(), scratch).map_err(|e| format!("flattened SRT: {e}"))
 }
