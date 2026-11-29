@@ -12,7 +12,10 @@
 
 use psvi_shc::ShaderCompiler;
 use psvi_shc::ir::LayoutVersion;
-use psvi_shc_review::{OwnedRecipe, bindable, diff, interface, our_lists, reason_class, reference_lists, reference_prefix, resource_diff};
+use psvi_shc_review::{
+    OwnedRecipe, all_guarded, bindable, diff, interface, layout_diff, our_lists, reason_class, reference_lists, reference_prefix,
+    resource_diff, srt_parity, synthetic_word,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -39,6 +42,15 @@ struct Row {
     /// bindable by the existing backend (see `psvi_shc_review::bindable`)
     bindable: bool,
     bind_reason: String,
+    /// gap classes of the module (places it does not compute what the reference does), `;`-joined
+    gaps: String,
+    /// shader-data layout equal to the stored module's (empty) or the first difference
+    layout: String,
+    /// flattened SRT equal to the stored plan's (empty) or the first difference
+    srt: String,
+    /// READY to replace the stored module: compute, spirv-val clean, bindable, resource lists
+    /// equal, no gaps, same shader-data layout, same flattened SRT
+    ready: bool,
 }
 
 fn spirv_val(path: &Path, words: &[u32]) -> Result<(), String> {
@@ -55,10 +67,12 @@ fn spirv_val(path: &Path, words: &[u32]) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure(
     r: &OwnedRecipe,
     comp: &ShaderCompiler,
     store: &psvi_shader::Store,
+    scratch: Option<&mut psvi_shader::WalkScratch>,
     tmp: &Path,
     keep: Option<&Path>,
     dump: Option<&Path>,
@@ -82,6 +96,7 @@ fn measure(
     };
     let (prog, module) = module;
     row.compiled = true;
+    row.gaps = module.gaps.iter().map(|g| reason_class(g)).collect::<Vec<_>>().join(";");
     match spirv_val(tmp, &module.spirv) {
         Ok(()) => row.val_clean = true,
         Err(e) => row.val_reason = e,
@@ -123,8 +138,24 @@ fn measure(
                 None => row.iface_equal = true,
                 Some(d) => row.iface_reason = reason_class(&d),
             }
+            row.layout = match refm.info() {
+                Ok(ri) => layout_diff(&module, &ri).unwrap_or_default(),
+                Err(e) => format!("module info: {}", reason_class(&e.to_string())),
+            };
+            row.srt = match (store.find_program(&r.key).and_then(|ix| store.load_plan(ix)), scratch) {
+                (Ok(plan), Some(sc)) => srt_parity(&plan, prog.ir(), sc).err().unwrap_or_default(),
+                (Err(e), _) => format!("stored plan: {}", reason_class(&e.to_string())),
+                (_, None) => "no walk scratch".into(),
+            };
         }
     }
+    row.ready = r.stage == 3
+        && row.val_clean
+        && row.bindable
+        && row.res_equal
+        && row.gaps.is_empty()
+        && row.layout.is_empty()
+        && row.srt.is_empty();
     row.reason = if !row.val_clean {
         format!("spirv-val: {}", row.val_reason)
     } else if !row.iface_equal {
@@ -195,16 +226,19 @@ fn main() {
     fs::create_dir_all(&tmpdir).expect("create temp dir beside --out");
     let next = AtomicUsize::new(0);
     let rows: Mutex<Vec<Option<Row>>> = Mutex::new(vec![None; work.len()]);
-    std::thread::scope(|sc| {
+    // the flattened-SRT parity walks serve every walker load from synthetic memory
+    let load = |a: u64| Some(synthetic_word(a));
+    let guarded = psvi_shader::WalkerGuard::scoped(all_guarded(), &load, || std::thread::scope(|sc| {
         for t in 0..threads.max(1) {
             let (work, comp, st, next, rows, tmpdir, keep, dump) =
                 (&work, &comp, &st, &next, &rows, &tmpdir, keep.as_deref(), dump.as_deref());
             sc.spawn(move || {
                 let tmp = tmpdir.join(format!("t{t}.spv"));
+                let mut scratch = psvi_shader::WalkScratch::new().ok();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(r) = work.get(i) else { break };
-                    let row = measure(r, comp, st, &tmp, keep, dump, detail);
+                    let row = measure(r, comp, st, scratch.as_mut(), &tmp, keep, dump, detail);
                     if let Ok(mut g) = rows.lock() {
                         g[i] = Some(row);
                     }
@@ -212,12 +246,15 @@ fn main() {
                 let _ = fs::remove_file(&tmp);
             });
         }
-    });
+    }));
+    if let Err(e) = guarded {
+        eprintln!("walker guard: {e} (flattened-SRT parity not measured)");
+    }
     let _ = fs::remove_dir(&tmpdir);
     let rows: Vec<Row> = rows.into_inner().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
 
     let mut tsv = String::from(
-        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\n",
+        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tgaps\tlayout\tsrt\tready\n",
     );
     // stage -> [modules, programs, compiled, val, iface, both, bindable, val+bindable]
     let mut table: BTreeMap<&str, [usize; 8]> = BTreeMap::new();
@@ -228,11 +265,16 @@ fn main() {
     let mut bind_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     // stage -> [compared, equal]
     let mut res_table: BTreeMap<&str, [usize; 2]> = BTreeMap::new();
+    // stage -> [no gaps, layout equal, flattened SRT equal, ready]
+    let mut ready_table: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
+    let mut gap_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut srt_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut layout_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     for (r, row) in work.iter().zip(&rows) {
         let s = r.stage_class();
         let _ = writeln!(
             tsv,
-            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.hash,
             r.module_id,
             u8::from(row.compiled),
@@ -245,8 +287,28 @@ fn main() {
             u8::from(row.res_equal),
             row.res_reason,
             u8::from(row.bindable),
-            row.bind_reason
+            row.bind_reason,
+            row.gaps,
+            row.layout,
+            row.srt,
+            u8::from(row.ready)
         );
+        if row.compiled {
+            let e = ready_table.entry(s).or_default();
+            e[0] += usize::from(row.gaps.is_empty());
+            e[1] += usize::from(row.layout.is_empty() && row.has_ref);
+            e[2] += usize::from(row.srt.is_empty() && row.has_ref);
+            e[3] += usize::from(row.ready);
+            for g in row.gaps.split(';').filter(|g| !g.is_empty()) {
+                *gap_reasons.entry((s, g.to_string())).or_default() += 1;
+            }
+            if !row.srt.is_empty() {
+                *srt_reasons.entry((s, row.srt.clone())).or_default() += 1;
+            }
+            if !row.layout.is_empty() {
+                *layout_reasons.entry((s, row.layout.clone())).or_default() += 1;
+            }
+        }
         let e = table.entry(s).or_default();
         e[0] += 1;
         progs.entry(s).or_default().insert(r.hash);
@@ -305,4 +367,11 @@ fn main() {
     }
     top(&res_reasons, "resource-list difference classes (top 25):");
     top(&bind_reasons, "not-bindable classes among compiled modules (top 25):");
+    println!("\nsemantic readiness among compiled modules (no gaps / same shader-data layout / same flattened SRT / READY):");
+    for (s, e) in &ready_table {
+        println!("{:<8} {:>6} {:>6} {:>6} {:>6}", s, e[0], e[1], e[2], e[3]);
+    }
+    top(&gap_reasons, "gap classes (modules per class, top 25):");
+    top(&layout_reasons, "shader-data layout difference classes (top 25):");
+    top(&srt_reasons, "flattened-SRT difference classes (top 25):");
 }

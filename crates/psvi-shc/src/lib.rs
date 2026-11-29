@@ -123,9 +123,6 @@ impl ReferenceInputs<'_> {
         if !self.back_code.is_empty() {
             v.push("back_code");
         }
-        if !self.specialization.is_empty() {
-            v.push("specialization");
-        }
         v
     }
 }
@@ -186,6 +183,11 @@ pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
     };
     let mut ir = translate_program(&decoded, &cfg)?;
     ir.push_window = input.reference.push_window;
+    // buffer strides (and later image kinds) by the reference's resource index
+    ir.specialization = psvi_shc_ir::spec::Specialization::decode(input.reference.specialization);
+    if ir.specialization.is_none() {
+        ir.gaps.insert("specialization not decodable".into());
+    }
     let plan = ResourcePlan::from_ir(&ir);
     Ok(Program { ir, plan })
 }

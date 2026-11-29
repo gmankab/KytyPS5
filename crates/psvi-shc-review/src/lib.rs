@@ -164,6 +164,8 @@ pub fn diff(pr: &Interface, rf: &Interface) -> Option<String> {
 /// One stored reference module's recipe, owned (the recipes reader is not `Sync`).
 #[derive(Clone, Debug)]
 pub struct OwnedRecipe {
+    /// the program key (finds the stored plan)
+    pub key: psvi_shader::ProgramKey,
     pub stage: u32,
     pub hash: u64,
     pub module_id: u64,
@@ -180,6 +182,7 @@ pub struct OwnedRecipe {
 impl OwnedRecipe {
     pub fn from_recipe(r: &psvi_shader::Recipe<'_>) -> Self {
         Self {
+            key: r.key.clone(),
             stage: r.key.stage,
             hash: r.key.hash,
             module_id: r.module_id,
@@ -472,4 +475,128 @@ pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
         return Some(format!("reference output {} missing", if k.contains("builtin") { "built-in" } else { "location" }));
     }
     None
+}
+
+
+/// First difference of the shader-data layout the backend fills for the stored module (push start,
+/// user-data/buffer-offset positions, size; reference `Bindings`, ShaderIR.h:672-700) from ours.
+pub fn layout_diff(ours: &psvi_shc::spirv::EmittedModule, rf: &psvi_shader::ModuleInfo) -> Option<String> {
+    let our_push = if ours.push_data_start_dword == u32::MAX { u32::MAX } else { ours.push_data_start_dword };
+    let ref_push = rf.push_data_start_dword;
+    if rf.dispatch_thread_dword != u32::MAX || rf.ray_query_dword != u32::MAX {
+        return Some("reference shader data has dispatch-thread or ray-query words".into());
+    }
+    if ours.shader_data_dwords != rf.shader_data_dwords {
+        return Some("shader-data size differs".into());
+    }
+    if ours.shader_data_dwords != 0 && our_push != ref_push {
+        return Some("push-data start differs".into());
+    }
+    if ours.memory_offset_dword != rf.memory_offset_dword {
+        return Some("buffer-offset position differs".into());
+    }
+    if rf.address_base_count != 0 || rf.user_address_base_count != 0 || rf.ray_query_tlas_count != 0 {
+        return Some("reference has device-address bases".into());
+    }
+    None
+}
+
+/// The synthetic guest memory of the flattened-SRT parity check: every dword is a hash of its
+/// address, so a word read from another address almost surely differs.
+pub fn synthetic_word(address: u64) -> u32 {
+    let mut z = (address & !3).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as u32
+}
+
+/// Guard counts that send every walker load to the guard callback (see `psvi_shader::WalkerGuard`).
+pub fn all_guarded() -> std::sync::Arc<[std::sync::atomic::AtomicU16]> {
+    (0..psvi_shader::GUARD_SLOTS).map(|_| std::sync::atomic::AtomicU16::new(1)).collect()
+}
+
+struct SyntheticReader;
+impl psvi_shader::GuestReader for SyntheticReader {
+    fn read(&self, address: u64, out: &mut [u32]) -> bool {
+        for (i, w) in out.iter_mut().enumerate() {
+            *w = synthetic_word(address + 4 * i as u64);
+        }
+        true
+    }
+}
+
+/// Whether our flattened SRT has the reference plan's words in the same order: walks the stored
+/// plan on synthetic user data and memory (CPU; must run inside a `WalkerGuard::scoped` with
+/// [`all_guarded`] and [`synthetic_word`]) and evaluates our slots on the same inputs, for two
+/// user-data seeds.
+pub fn srt_parity(
+    plan: &psvi_shader::Plan,
+    ir: &psvi_shc::ir::IrProgram,
+    scratch: &mut psvi_shader::WalkScratch,
+) -> Result<(), String> {
+    let info = plan.info().map_err(|e| format!("plan info: {e}"))?;
+    let detail = std::env::var_os("SHC_SRT_DETAIL").is_some();
+    if info.srt_read_count as usize != ir.srt_slots.len() && !detail {
+        return Err(format!(
+            "flattened-SRT word count {} the reference's",
+            if (info.srt_read_count as usize) < ir.srt_slots.len() { "above" } else { "below" }
+        ));
+    }
+    if ir.srt_slots.is_empty() {
+        return Ok(());
+    }
+    let n = (info.walker_user_data.max(ir.user_data_count)).max(16) as usize;
+    for seed in [0x5eed_0001u64, 0x5eed_0002] {
+        let ud: Vec<u32> = (0..n).map(|i| synthetic_word(seed.wrapping_mul(0x1_0000) + 4 * i as u64)).collect();
+        let reader = SyntheticReader;
+        let input = psvi_shader::WalkInput {
+            flags: 0,
+            user_data: &ud,
+            shader_base: 0,
+            memory: Some(&reader),
+            workgroup_counts: None,
+            indirect_args_address: 0,
+            image_heap: None,
+            heap_rows: None,
+        };
+        let out = scratch.walk(plan, &input).map_err(|e| format!("reference walk: {}", reason_class(&e.to_string())))?;
+        let theirs = out.flattened_srt().to_vec();
+        let mut ours: Vec<u32> = Vec::with_capacity(ir.srt_slots.len());
+        for (k, slot) in ir.srt_slots.iter().enumerate() {
+            let user = |r: u32| ud.get(r.wrapping_sub(ir.user_data_base) as usize).copied().unwrap_or(0);
+            let (Some(lo), Some(hi)) = (slot.lo.eval(&user, &ours), slot.hi.eval(&user, &ours)) else {
+                return Err(format!("slot {k} not evaluable"));
+            };
+            // scalar reads use 48-bit addresses (the walker masks the high word)
+            let addr = ((u64::from(hi & 0xffff) << 32) | u64::from(lo)).wrapping_add(u64::from(slot.byte_offset));
+            ours.push(synthetic_word(addr));
+        }
+        if detail {
+            eprintln!("srt seed {seed:x}: user data {:x?}\n  reference {:x?}\n  ours      {:x?}\n  slots {:?}", &ud[..n.min(16)], theirs, ours, ir.srt_slots);
+            // identify each reference word's address: a user-data pair or an earlier word pair, plus an offset
+            for (k, &w) in theirs.iter().enumerate() {
+                let mut found = String::from("?");
+                'search: for (name, lo, hi) in (0..n.saturating_sub(1))
+                    .map(|i| (format!("ud{i}"), ud[i], ud[i + 1]))
+                    .chain((0..k).flat_map(|j| (j + 1..k).map(move |h| (j, h))).map(|(j, h)| (format!("w{j}/w{h}"), theirs[j], theirs[h])))
+                {
+                    let base = (u64::from(hi & 0xffff) << 32) | u64::from(lo);
+                    for off in (0..0x4000u64).step_by(4) {
+                        if synthetic_word(base.wrapping_add(off)) == w {
+                            found = format!("{name}+{off:#x}");
+                            break 'search;
+                        }
+                    }
+                }
+                eprintln!("    ref word {k}: {found}");
+            }
+        }
+        if theirs.len() != ours.len() {
+            return Err("flattened-SRT word count differs".into());
+        }
+        if let Some(k) = (0..ours.len()).find(|&k| ours[k] != theirs[k]) {
+            return Err(format!("flattened-SRT word {} differs", if k == 0 { "0" } else { "N" }));
+        }
+    }
+    Ok(())
 }

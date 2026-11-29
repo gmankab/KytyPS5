@@ -1806,6 +1806,18 @@ impl Translator<'_> {
         self.write_operand(dst, bits);
     }
 
+    /// The constant a value is, when it is a `ConstU32` emitted so far.
+    fn const_value(&self, v: ValueId) -> Option<u32> {
+        // ids grow with emission, so each block's instructions are sorted by id
+        self.ir.blocks.iter().find_map(|b| {
+            let i = b.insts.binary_search_by_key(&v.0, |i| i.id.0).ok()?;
+            Some(match b.insts[i].op {
+                IrOp::ConstU32(c) => Some(c),
+                _ => None,
+            })
+        })?
+    }
+
     fn const_u32(&mut self, v: u32) -> ValueId {
         self.ir
             .emit(self.cur_bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(v))
@@ -2528,6 +2540,7 @@ impl Translator<'_> {
             | Opcode::BufferAtomicOrX2
             | Opcode::BufferAtomicFmin
             | Opcode::BufferAtomicFmax => {
+                self.ir.gaps.insert(format!("{:?} lowered as a 32-bit integer atomic (bug 32)", inst.opcode));
                 let source = self.resolve_resource_source(inst.src1.reg, 4);
                 let buf = self.ir.resources.get_or_insert_buffer(
                     source,
@@ -2535,7 +2548,7 @@ impl Translator<'_> {
                     false,
                     false,
                 );
-                let off = self.compute_mubuf_dword_offset(inst);
+                let off = self.compute_mubuf_dword_offset(inst, buf);
                 let val = self.read_vgpr(inst.dst.reg);
                 let op = match inst.opcode {
                     Opcode::BufferAtomicOrX2 => AtomicOp::Or,
@@ -2595,7 +2608,7 @@ impl Translator<'_> {
                     false,
                     true,
                 );
-                let base_off = self.compute_mubuf_dword_offset(inst);
+                let base_off = self.compute_mubuf_dword_offset(inst, buf);
                 let dwords = inst.data_dwords.max(1);
                 for i in 0..dwords {
                     let off = if i == 0 {
@@ -2631,7 +2644,7 @@ impl Translator<'_> {
                     false,
                     true,
                 );
-                let off = self.compute_mubuf_dword_offset(inst);
+                let off = self.compute_mubuf_dword_offset(inst, buf);
                 let dwords = inst.data_dwords.max(1);
                 let mut vals = Vec::with_capacity(dwords as usize);
                 for i in 0..dwords {
@@ -2734,7 +2747,7 @@ impl Translator<'_> {
                     false,
                     false,
                 );
-                let off = self.compute_mubuf_dword_offset(inst);
+                let off = self.compute_mubuf_dword_offset(inst, buf);
                 let val = self.read_vgpr(inst.dst.reg);
                 let cmp = self.read_vgpr(inst.dst.reg + 1);
                 let old = self.ir.emit(
@@ -2895,7 +2908,12 @@ impl Translator<'_> {
                     false,
                     false,
                 );
-                let off = self.compute_mubuf_dword_offset(inst);
+                if !matches!(inst.opcode, Opcode::BufferLoadUbyte | Opcode::BufferLoadSbyte | Opcode::BufferLoadUshort | Opcode::BufferLoadSshort) {
+                    self.ir.gaps.insert("D16 sub-dword buffer load (register half not preserved)".into());
+                }
+                let byte = self.compute_mubuf_byte_address(inst, buf);
+                let two = self.const_u32(2);
+                let off = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte, two));
                 let raw = self.ir.emit(
                     bb,
                     IrType::U32,
@@ -2907,6 +2925,11 @@ impl Translator<'_> {
                         unchecked_bounds: false,
                     },
                 );
+                // the byte within the dword (a 16-bit value crossing a dword is not modelled)
+                let three = self.const_u32(3);
+                let low = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(byte, three));
+                let shift = self.const_u32(3);
+                let bit = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Shl(low, shift));
                 let width = if matches!(inst.opcode, Opcode::BufferLoadUshort | Opcode::BufferLoadSshort) {
                     16u32
                 } else {
@@ -2919,7 +2942,6 @@ impl Translator<'_> {
                         | Opcode::BufferLoadSbyteD16Hi
                         | Opcode::BufferLoadSshort
                 );
-                let zero = self.zero_u32;
                 let cnt = self.const_u32(width);
                 let val = self.ir.emit(
                     bb,
@@ -2928,13 +2950,13 @@ impl Translator<'_> {
                     if signed {
                         IrOp::BitFieldExtractS {
                             base: raw,
-                            offset: zero,
+                            offset: bit,
                             count: cnt,
                         }
                     } else {
                         IrOp::BitFieldExtractU {
                             base: raw,
-                            offset: zero,
+                            offset: bit,
                             count: cnt,
                         }
                     },
@@ -4890,7 +4912,8 @@ impl Translator<'_> {
             | Opcode::SLoadDwordx16 => {
                 // Propagate SRT chain origin if loading from a user-data / SRT pointer!
                 let base_sgpr = inst.src0.reg;
-                let new_origin = match self.srt_origin.get(&base_sgpr).cloned() {
+                let origin = if inst.src0.kind == OperandKind::Sgpr { self.srt_origin.get(&base_sgpr).cloned() } else { None };
+                let new_origin = match origin {
                     Some(SrtOrigin::UserData(u)) => Some(SrtOrigin::SrtLoad {
                         base_user_sgpr: u,
                         offsets: vec![inst.offset],
@@ -4912,8 +4935,38 @@ impl Translator<'_> {
                     .resources
                     .device_address_access
                     .merge(DeviceAddressAccess::ReadOnly);
-                let lo = self.read_sgpr(base_sgpr);
-                let hi = self.read_sgpr(base_sgpr + 1);
+                // the base pair may be VCC or EXEC (their mask words), not only SGPRs
+                let (mut lo, mut hi) = match inst.src0.kind {
+                    OperandKind::VccLo => (self.mget(MaskKey::VccLo), self.mget(MaskKey::VccHi)),
+                    OperandKind::ExecLo => (self.mget(MaskKey::ExecLo), self.mget(MaskKey::ExecHi)),
+                    _ => (self.read_sgpr(base_sgpr), self.read_sgpr(base_sgpr + 1)),
+                };
+                // The SGPR offset (soffset) adds to the immediate one (reference S_LOAD passes
+                // it as the read's offset operand, Memory.cpp S_LOAD; was ignored, bug 15). A
+                // constant one folds into the immediate; a register one is added to the 64-bit
+                // address (the reference then cannot plan the read: a device-address load).
+                let soff = self.read_u32(&inst.src1);
+                let mut imm = inst.offset;
+                let mut soff_const = 0;
+                match self.const_value(soff) {
+                    Some(c) => {
+                        imm = imm.wrapping_add(c);
+                        soff_const = c;
+                    }
+                    None => {
+                        let sum = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(lo, soff));
+                        let carry = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpLtU(sum, lo));
+                        let one = self.const_u32(1);
+                        let c = self.ir.emit(
+                            bb,
+                            IrType::U32,
+                            Uniformity::Uniform,
+                            IrOp::Select { cond: carry, if_true: one, if_false: self.zero_u32 },
+                        );
+                        hi = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(hi, c));
+                        lo = sum;
+                    }
+                }
                 for i in 0..inst.data_dwords {
                     let v = self.ir.emit(
                         bb,
@@ -4922,10 +4975,11 @@ impl Translator<'_> {
                         IrOp::DeviceAddrLoad {
                             addr_lo: lo,
                             addr_hi: hi,
-                            byte_offset: (inst.offset + i * 4) as i32,
+                            byte_offset: imm.wrapping_add(i * 4) as i32,
                             count: 1,
                         },
                     );
+                    self.ir.scalar_reads.insert(v.0, (i, inst.glc, soff_const));
                     if inst.dst.kind == OperandKind::Sgpr {
                         self.sgpr.insert(inst.dst.reg + i, v);
                         if let Some(ref orig) = new_origin {
@@ -4966,7 +5020,7 @@ impl Translator<'_> {
                     false,
                     inst.formatted,
                 );
-                let base_off = self.compute_mubuf_dword_offset(inst);
+                let base_off = self.compute_mubuf_dword_offset(inst, buf);
                 for i in 0..inst.data_dwords {
                     let off = if i == 0 {
                         base_off
@@ -5009,7 +5063,7 @@ impl Translator<'_> {
                     false,
                     inst.formatted,
                 );
-                let off = self.compute_mubuf_dword_offset(inst);
+                let off = self.compute_mubuf_dword_offset(inst, buf);
                 let mut vals = Vec::with_capacity(inst.data_dwords as usize);
                 for i in 0..inst.data_dwords {
                     vals.push(self.read_vgpr(inst.dst.reg + i));
@@ -5043,7 +5097,7 @@ impl Translator<'_> {
                     false,
                     false,
                 );
-                let off = self.compute_mubuf_dword_offset(inst);
+                let off = self.compute_mubuf_dword_offset(inst, buf);
                 let val = self.read_vgpr(inst.dst.reg);
                 let op = match inst.opcode {
                     Opcode::BufferAtomicAdd => AtomicOp::Add,
@@ -5708,24 +5762,39 @@ impl Translator<'_> {
         }
     }
 
-    fn compute_mubuf_dword_offset(&mut self, inst: &Instruction) -> ValueId {
+    /// The guest byte address of a MUBUF/MTBUF access within its buffer (reference
+    /// ReadBufferAddress, Memory.cpp, and CalculateBufferAddress / BufferByteAddress,
+    /// spirvEmitterMemory.cpp:72-133): `index * stride + offset + soffset + imm`, where the
+    /// index is the first address VGPR with `idxen`, the offset the next one with `offen`.
+    /// Swizzled and ADD_TID addressing are left to the emitter's gap check on the stride.
+    fn compute_mubuf_byte_address(&mut self, inst: &Instruction, buf: psvi_shc_ir::BufferId) -> ValueId {
         let bb = self.cur_bb;
-        let mut byte_off = self.const_u32(inst.offset);
-        if inst.offen || inst.idxen {
-            let v = self.read_u32(&inst.src0);
-            byte_off = self
-                .ir
-                .emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte_off, v));
+        let mut vreg = inst.src0.reg;
+        let mut byte = self.const_u32(inst.offset);
+        if inst.idxen {
+            let index = self.read_vgpr(vreg);
+            vreg += 1;
+            let stride = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::BufferStride { buffer: buf });
+            let scaled = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IMul(index, stride));
+            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(scaled, byte));
+        }
+        if inst.offen {
+            let off = self.read_vgpr(vreg);
+            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte, off));
         }
         if inst.src2.kind != OperandKind::Null {
             let s = self.read_u32(&inst.src2);
-            byte_off = self
-                .ir
-                .emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte_off, s));
+            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte, s));
         }
+        byte
+    }
+
+    /// The dword offset of a MUBUF access: its byte address `>> 2` (the emitter recognises the
+    /// shift and adds the binding prefix to the byte address).
+    fn compute_mubuf_dword_offset(&mut self, inst: &Instruction, buf: psvi_shc_ir::BufferId) -> ValueId {
+        let byte = self.compute_mubuf_byte_address(inst, buf);
         let two = self.const_u32(2);
-        self.ir
-            .emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte_off, two))
+        self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte, two))
     }
 
     fn read_mimg_coords(&mut self, inst: &Instruction, count: u32) -> Vec<ValueId> {

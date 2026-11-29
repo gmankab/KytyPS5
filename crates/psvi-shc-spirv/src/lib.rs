@@ -26,6 +26,8 @@ pub const KIND_SAMPLERS: u32 = 51;
 pub const KIND_BDA_PAGETABLE: u32 = 53;
 /// Shader data (user data + buffer offsets/sizes/strides) when it does not fit the push window.
 pub const KIND_SHADER_DATA: u32 = 56;
+/// Flattened SRT words (reference `DescriptorBindingKind::FlattenedSrt`, ShaderIR.h:518).
+pub const KIND_FLATTENED_SRT: u32 = 55;
 pub const PUSH_DWORDS: u32 = 32;
 
 /// Native set-0 binding index matching `psvi_pipeline::layout::native_binding`.
@@ -46,6 +48,16 @@ pub struct EmittedModule {
     pub info_flags: u64,
     pub push_data_start_dword: u32,
     pub spirv_instruction_count: usize,
+    /// Shader-data dwords (user data, buffer offsets/sizes/strides; reference
+    /// `Bindings::ShaderDataDwords`, ShaderIR.h:672-687) and where the buffer offsets start.
+    #[serde(default)]
+    pub shader_data_dwords: u32,
+    #[serde(default)]
+    pub memory_offset_dword: u32,
+    /// Places where the module does not compute what the reference computes (see
+    /// `IrProgram::gaps`; the translator's and the emitter's, merged).
+    #[serde(default)]
+    pub gaps: Vec<String>,
 }
 
 /// Emits SPIR-V 1.5 binary from an [`IrProgram`] under `profile`.
@@ -187,14 +199,33 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // then per buffer the packed 8-bit offsets, bound sizes and 16-bit strides. They live in the
     // push block at `PushData::Window::StartFor` when they fit the window, else in the
     // shader-data binding. Layout v1 keeps user data at push dword = register.
-    let mut user_regs: Vec<u32> = ir
-        .blocks
-        .iter()
-        .flat_map(|blk| blk.insts.iter())
-        .filter_map(|i| if let IrOp::GetUserData(r) = i.op { Some(r) } else { None })
-        .collect();
-    user_regs.sort_unstable();
-    user_regs.dedup();
+    let user_regs: Vec<u32> = psvi_shc_ir::shader_data_user_registers(ir);
+    let mut gaps: std::collections::BTreeSet<String> = ir.gaps.clone();
+    let defs: HashMap<ValueId, &IrOp> =
+        ir.blocks.iter().flat_map(|blk| blk.insts.iter().map(|i| (i.id, &i.op))).collect();
+    // features the emitter does not lower as the reference does
+    for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+        let g = match &i.op {
+            IrOp::DeviceAddrLoad { .. } | IrOp::DeviceAddrStore { .. } if profile.layout == LayoutVersion::V0 => {
+                Some("device-address access (no page-table lowering)")
+            }
+            IrOp::ImageLoad { .. }
+            | IrOp::ImageStore { .. }
+            | IrOp::ImageAtomic { .. }
+            | IrOp::ImageSample { .. }
+            | IrOp::ImageGather4 { .. }
+            | IrOp::ImageQuerySize { .. }
+            | IrOp::ImageQueryLod { .. } => Some("image operation (reference image kinds not emitted)"),
+            IrOp::BvhIntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
+            IrOp::SharedLoad { .. } | IrOp::SharedStore { .. } | IrOp::SharedAtomic { .. } if ir.stage != Stage::Compute => {
+                Some("non-compute LDS size")
+            }
+            _ => None,
+        };
+        if let Some(g) = g {
+            gaps.insert(g.into());
+        }
+    }
     let n_buf = ir.resources.buffers.len() as u32;
     let shader_data_dwords = user_regs.len() as u32 + n_buf.div_ceil(4) + n_buf + n_buf.div_ceil(2);
     let [win_begin, win_end] = if ir.push_window == [0, 0] { [0, PUSH_DWORDS] } else { ir.push_window };
@@ -248,6 +279,41 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         descriptor_mask |= 1u64 << KIND_SHADER_DATA;
         var_shader_data = Some(var);
     }
+    // Flattened SRT (reference DefineDescriptors, spirvEmitterModule.cpp:361-364): read-only words
+    // the walker fills per draw in the plan's slot order.
+    let mut var_flat_srt = None;
+    if ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| matches!(i.op, IrOp::SrtRead { .. }))) {
+        let ty_ptr = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[ty_ptr, storage::STORAGE_BUFFER, ty_ssbo_struct]);
+        let var = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, var, storage::STORAGE_BUFFER]);
+        b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+        b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_FLATTENED_SRT)]);
+        b.decorate(var, deco::NON_WRITABLE, &[]);
+        b.decorate(var, deco::RESTRICT, &[]);
+        descriptor_counts[KIND_FLATTENED_SRT as usize] = 1;
+        descriptor_mask |= 1u64 << KIND_FLATTENED_SRT;
+        var_flat_srt = Some(var);
+    }
+    // One shader-data dword at a constant index (EmitShaderDataDwordLoad,
+    // spirvEmitterMemoryHelpers.cpp:19-45): from the push block at the push start, else from the
+    // shader-data binding.
+    let sd_load = |b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, index: u32| -> u32 {
+        let ptr = b.alloc_id();
+        if let (None, Some(sd)) = (push_start, var_shader_data) {
+            let c = get_const_u32(b, consts, index);
+            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, sd, c0, c]);
+        } else {
+            let c = get_const_u32(b, consts, (push_start.unwrap_or(0) + index).min(PUSH_DWORDS - 1));
+            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_push_u32, ptr, var_push, c0, c]);
+        }
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
+        id
+    };
+    let memory_offset_dword = user_regs.len() as u32;
+    let memory_size_dword = memory_offset_dword + n_buf.div_ceil(4);
+    let buffer_stride_dword = memory_size_dword + n_buf;
     let mut info_flags = 0u64;
     if ir.resources.uses_subgroup_ops {
         info_flags |= 1 << 14;
@@ -695,9 +761,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         .flat_map(|blk| blk.insts.iter().map(|i| (i.id, i.ty)))
         .collect();
 
+    // Per-buffer binding offsets (8 bits each, four per dword) and bound sizes in bytes, loaded
+    // once at entry (EmitMemoryBindings, spirvEmitterMemoryHelpers.cpp:242-296); the access
+    // length is the size in dwords (PrepareStorageBufferResourceAccess :427-431).
+    let mut buf_off: Vec<u32> = Vec::new();
+    let mut buf_len: Vec<u32> = Vec::new();
+
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
         let mut cur_label = block_labels[bi];
+        if bi == 0 && profile.layout == LayoutVersion::V0 {
+            let c8 = get_const_u32(&mut b, &mut u32_consts, 8);
+            for i in 0..n_buf {
+                let word = sd_load(&mut b, &mut u32_consts, memory_offset_dword + i / 4);
+                let sh = get_const_u32(&mut b, &mut u32_consts, (i % 4) * 8);
+                let off = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, off, word, sh, c8]);
+                let size = sd_load(&mut b, &mut u32_consts, memory_size_dword + i);
+                let len = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, len, size, c2]);
+                buf_off.push(off);
+                buf_len.push(len);
+            }
+        }
         // (label before the selection, then-label, merge label) of an open PredBegin
         let mut pred_open: Option<(u32, u32, u32)> = None;
         let mut pred_inner: Option<(ValueId, psvi_shc_ir::IrType)> = None;
@@ -749,7 +835,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 }
                 IrOp::DescriptorUse(_) => continue,
                 IrOp::PredEnd => {
-                    if let Some((pre_l, then_l, merge_l)) = pred_open.take() {
+                    if let Some((pre_l, _then_l, merge_l)) = pred_open.take() {
+                        // the predicated op may have opened selections of its own (bounds checks)
+                        let then_l = cur_label;
                         SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[merge_l]);
                         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[merge_l]);
                         cur_label = merge_l;
@@ -1345,6 +1433,166 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         &[ty_u32, id, get(*composite, &val_map), u32::from(*index)],
                     );
                     id
+                }
+                IrOp::BufferLoad { buffer, dword_offset, count, .. }
+                    if profile.layout == LayoutVersion::V0 =>
+                {
+                    let bi_ = buffer.0 as usize;
+                    let (Some(var), Some(&off), Some(&len)) = (var_buffers_array, buf_off.get(bi_), buf_len.get(bi_)) else {
+                        gaps.insert("buffer access without a buffer binding".into());
+                        val_map.insert(inst.id, c0);
+                        continue;
+                    };
+                    note_buffer_gaps(ir, *buffer, &mut gaps);
+                    let elem0 = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
+                    let c_buf = get_const_u32(&mut b, &mut u32_consts, buffer.0);
+                    let mut parts = Vec::new();
+                    for lane in 0..u32::from((*count).max(1)) {
+                        let elem = if lane == 0 {
+                            elem0
+                        } else {
+                            let c = get_const_u32(&mut b, &mut u32_consts, lane);
+                            let e = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
+                            e
+                        };
+                        // out of the bound range reads 0 (EmitValueOrZeroIfCondition around the
+                        // load, spirvEmitterMemory.cpp:510-520)
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let pre = cur_label;
+                        let (then_l, merge_l) = open_selection(&mut b, inb);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
+                        let v = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                        close_selection(&mut b, merge_l);
+                        let r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
+                        cur_label = merge_l;
+                        parts.push(r);
+                    }
+                    match parts.len() {
+                        1 => parts[0],
+                        n => {
+                            let id = b.alloc_id();
+                            let ty = if n == 2 { ty_v2u32 } else { ty_v4u32 };
+                            let mut ops = vec![ty, id];
+                            ops.extend(&parts);
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &ops);
+                            id
+                        }
+                    }
+                }
+                IrOp::BufferStore { buffer, dword_offset, values } if profile.layout == LayoutVersion::V0 => {
+                    let bi_ = buffer.0 as usize;
+                    let (Some(var), Some(&off), Some(&len)) = (var_buffers_array, buf_off.get(bi_), buf_len.get(bi_)) else {
+                        gaps.insert("buffer access without a buffer binding".into());
+                        continue;
+                    };
+                    note_buffer_gaps(ir, *buffer, &mut gaps);
+                    let elem0 = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
+                    let c_buf = get_const_u32(&mut b, &mut u32_consts, buffer.0);
+                    for (lane, &v) in values.iter().enumerate() {
+                        let elem = if lane == 0 {
+                            elem0
+                        } else {
+                            let c = get_const_u32(&mut b, &mut u32_consts, lane as u32);
+                            let e = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
+                            e
+                        };
+                        // out of range: no store (spirvEmitterMemory.cpp:700-722)
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let (_then_l, merge_l) = open_selection(&mut b, inb);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(v, &val_map)]);
+                        close_selection(&mut b, merge_l);
+                        cur_label = merge_l;
+                    }
+                    0
+                }
+                IrOp::BufferAtomic { buffer, dword_offset, op: atomic_op, value, compare } if profile.layout == LayoutVersion::V0 => {
+                    let bi_ = buffer.0 as usize;
+                    let (Some(var), Some(&off), Some(&len)) = (var_buffers_array, buf_off.get(bi_), buf_len.get(bi_)) else {
+                        gaps.insert("buffer access without a buffer binding".into());
+                        val_map.insert(inst.id, c0);
+                        continue;
+                    };
+                    note_buffer_gaps(ir, *buffer, &mut gaps);
+                    let spv_op = match atomic_op {
+                        AtomicOp::Add => Some(op::ATOMIC_I_ADD),
+                        AtomicOp::Sub => Some(op::ATOMIC_I_SUB),
+                        AtomicOp::Swap => Some(op::ATOMIC_EXCHANGE),
+                        AtomicOp::SMin => Some(op::ATOMIC_S_MIN),
+                        AtomicOp::UMin => Some(op::ATOMIC_U_MIN),
+                        AtomicOp::SMax => Some(op::ATOMIC_S_MAX),
+                        AtomicOp::UMax => Some(op::ATOMIC_U_MAX),
+                        AtomicOp::And => Some(op::ATOMIC_AND),
+                        AtomicOp::Or => Some(op::ATOMIC_OR),
+                        AtomicOp::Xor => Some(op::ATOMIC_XOR),
+                        _ => None,
+                    };
+                    let Some(spv_op) = spv_op.filter(|_| compare.is_none()) else {
+                        gaps.insert(format!("buffer atomic {atomic_op:?} not lowered (bug 32)"));
+                        val_map.insert(inst.id, c0);
+                        continue;
+                    };
+                    let elem = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
+                    let c_buf = get_const_u32(&mut b, &mut u32_consts, buffer.0);
+                    let inb = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, inb);
+                    let ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
+                    let v = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, v, ptr, c1, c0, get(*value, &val_map)]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
+                    cur_label = merge_l;
+                    r
+                }
+                IrOp::SrtRead { slot } => {
+                    let Some(var) = var_flat_srt else { gaps.insert("flattened SRT read without binding".into()); val_map.insert(inst.id, c0); continue };
+                    let c = get_const_u32(&mut b, &mut u32_consts, *slot);
+                    let ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c0, c]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
+                    id
+                }
+                IrOp::BufferStride { buffer } => {
+                    // reference BufferByteAddress (spirvEmitterMemory.cpp:118-133): the static
+                    // stride of the specialization, or the run-time one from shader data
+                    let packed = ir.specialization.as_ref().and_then(|sp| sp.buffers.get(buffer.0 as usize)).map(|bs| bs.packed_stride);
+                    match packed {
+                        None => {
+                            gaps.insert("buffer stride unknown (no specialization)".into());
+                            c0
+                        }
+                        Some(p) => {
+                            if p & ((1 << 14) | (1 << 20)) != 0 {
+                                gaps.insert("swizzled or ADD_TID buffer addressing".into());
+                            }
+                            if p & (1 << 31) != 0 {
+                                let word = sd_load(&mut b, &mut u32_consts, buffer_stride_dword + buffer.0 / 2);
+                                let sh = get_const_u32(&mut b, &mut u32_consts, (buffer.0 % 2) * 16);
+                                let c16 = get_const_u32(&mut b, &mut u32_consts, 16);
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, id, word, sh, c16]);
+                                id
+                            } else {
+                                get_const_u32(&mut b, &mut u32_consts, p & 0x3fff)
+                            }
+                        }
+                    }
                 }
                 IrOp::BufferLoad {
                     buffer,
@@ -2102,7 +2350,13 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::KILL, &[]);
                     0
                 }
-                _ => c0,
+                other => {
+                    // no lowering: the value reads as 0 (bug 12 class)
+                    let name = format!("{other:?}");
+                    let name = name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string();
+                    gaps.insert(format!("IR op without a lowering: {name}"));
+                    c0
+                }
             };
 
             if res_id != 0 {
@@ -2179,9 +2433,103 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         descriptor_counts,
         descriptor_mask,
         info_flags,
-        push_data_start_dword: 0,
+        push_data_start_dword: push_start.unwrap_or(u32::MAX),
         spirv_instruction_count: spv_insts,
+        shader_data_dwords,
+        memory_offset_dword,
+        gaps: gaps.into_iter().collect(),
     })
+}
+
+/// Interns a u32 constant (the emitter's constant cache).
+type ConstFn<'a> = dyn Fn(&mut SpirvBuilder, &mut HashMap<u32, u32>, u32) -> u32 + 'a;
+
+/// Starts a structured selection on `cond`: returns (then label, merge label); the caller emits
+/// the guarded code and calls [`close_selection`].
+fn open_selection(b: &mut SpirvBuilder, cond: u32) -> (u32, u32) {
+    let then_l = b.alloc_id();
+    let merge_l = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SELECTION_MERGE, &[merge_l, 0]);
+    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[cond, then_l, merge_l]);
+    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[then_l]);
+    (then_l, merge_l)
+}
+
+fn close_selection(b: &mut SpirvBuilder, merge_l: u32) {
+    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[merge_l]);
+    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[merge_l]);
+}
+
+/// A loop header keeps its OpLoopMerge in the header block: before the first selection inside
+/// a header, end the header there and continue in a new block inside the loop.
+fn begin_loop_body(
+    b: &mut SpirvBuilder,
+    block: &psvi_shc_ir::IrBlock,
+    labels: &[u32],
+    done: &mut bool,
+    cur_label: &mut u32,
+) {
+    if !block.is_loop_header || *done {
+        return;
+    }
+    if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+        SpirvBuilder::emit_into(&mut b.functions, op::LOOP_MERGE, &[labels[merge.0 as usize], labels[cont.0 as usize], 0]);
+        let body = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+        *cur_label = body;
+    }
+    *done = true;
+}
+
+/// Gaps of a buffer's access that the emitter does not model.
+fn note_buffer_gaps(ir: &IrProgram, buffer: psvi_shc_ir::BufferId, gaps: &mut std::collections::BTreeSet<String>) {
+    if ir.resources.buffers.get(buffer.0 as usize).is_some_and(|r| r.formatted) {
+        gaps.insert("formatted buffer access (no format conversion)".into());
+    }
+}
+
+/// The dword element a buffer access reads in its binding (reference ByteAddress / DwordIndex,
+/// spirvEmitterMemory.cpp:314-342; scalar buffers ReadConstBuffer :2202-2234): a guest byte
+/// address `x` (the access's dword offset is `x >> 2`) becomes `(x + prefix) >> 2`, with an
+/// address that wraps past the prefix out of range; any other dword offset `d` becomes
+/// `d + (prefix >> 2)` (base and offset aligned independently, as scalar buffer reads do).
+#[allow(clippy::too_many_arguments)]
+fn buffer_element(
+    b: &mut SpirvBuilder,
+    consts: &mut HashMap<u32, u32>,
+    defs: &HashMap<ValueId, &IrOp>,
+    val_map: &HashMap<ValueId, u32>,
+    dword_offset: ValueId,
+    prefix: u32,
+    ty_u32: u32,
+    ty_bool: u32,
+    c2: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    let get = |v: ValueId| val_map.get(&v).copied();
+    if let Some(IrOp::LShr(x, k)) = defs.get(&dword_offset) {
+        if matches!(defs.get(k), Some(IrOp::ConstU32(2))) {
+            if let Some(xa) = get(*x) {
+                let sum = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, sum, xa, prefix]);
+                let ge = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.functions, op::U_GREATER_THAN_EQUAL, &[ty_bool, ge, sum, prefix]);
+                let max = get_const_u32(b, consts, u32::MAX);
+                let addr = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, addr, ge, sum, max]);
+                let e = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, e, addr, c2]);
+                return e;
+            }
+        }
+    }
+    let d = get(dword_offset).unwrap_or_else(|| get_const_u32(b, consts, 0));
+    let q = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, q, prefix, c2]);
+    let e = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, d, q]);
+    e
 }
 
 /// Validates basic SPIR-V binary structure (header magic, version, instruction word boundaries,

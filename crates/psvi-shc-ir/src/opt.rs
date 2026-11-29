@@ -23,6 +23,10 @@ pub fn optimize(program: &mut IrProgram) -> OptStats {
     propagate_uniformity(program);
     stats.folded_constants += fold_constants(program);
     stats.coalesced_loads += coalesce_constant_loads(program);
+    // The flattened-SRT plan covers the descriptor reads of live resources, which the module
+    // itself never uses: plan while they are still there, then remove what is dead.
+    stats.removed_dead_insts += eliminate_dead_code_keeping_descriptors(program);
+    crate::srt::plan_scalar_reads(program);
     stats.removed_dead_insts += eliminate_dead_code(program);
     compact_resources(program);
     propagate_uniformity(program);
@@ -317,7 +321,73 @@ pub fn coalesce_constant_loads(program: &mut IrProgram) -> usize {
 
 /// Removes pure SSA instructions whose results are never used.
 pub fn eliminate_dead_code(program: &mut IrProgram) -> usize {
-    let mut live: HashSet<ValueId> = HashSet::new();
+    let live = live_values(program, &HashSet::new());
+    remove_dead(program, &live)
+}
+
+/// Dead-code elimination that keeps the descriptor dwords (resource `identity`) of every
+/// resource a live memory operation uses, transitively.
+pub fn eliminate_dead_code_keeping_descriptors(program: &mut IrProgram) -> usize {
+    let mut roots: HashSet<ValueId> = HashSet::new();
+    loop {
+        let live = live_values(program, &roots);
+        let mut more = roots.clone();
+        let res = &program.resources;
+        let mut add = |ids: &[u32]| more.extend(ids.iter().map(|&x| ValueId(x)));
+        for block in &program.blocks {
+            for inst in &block.insts {
+                if !(inst.op.has_side_effects() || live.contains(&inst.id)) {
+                    continue;
+                }
+                match &inst.op {
+                    IrOp::BufferLoad { buffer, .. } | IrOp::BufferStore { buffer, .. } | IrOp::BufferAtomic { buffer, .. } => {
+                        if let Some(r) = res.buffers.get(buffer.0 as usize) {
+                            add(&r.identity);
+                        }
+                    }
+                    IrOp::ImageLoad { image, .. }
+                    | IrOp::ImageStore { image, .. }
+                    | IrOp::ImageAtomic { image, .. }
+                    | IrOp::ImageQuerySize { image, .. } => {
+                        if let Some(r) = res.images.get(image.0 as usize) {
+                            add(&r.identity);
+                        }
+                    }
+                    IrOp::ImageSample { image, sampler, .. }
+                    | IrOp::ImageGather4 { image, sampler, .. }
+                    | IrOp::ImageQueryLod { image, sampler, .. } => {
+                        if let Some(r) = res.images.get(image.0 as usize) {
+                            add(&r.identity);
+                        }
+                        if let Some(r) = res.samplers.get(sampler.0 as usize) {
+                            add(&r.identity);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if more.len() == roots.len() {
+            return remove_dead(program, &live);
+        }
+        roots = more;
+    }
+}
+
+fn remove_dead(program: &mut IrProgram, live: &HashSet<ValueId>) -> usize {
+    let mut removed = 0usize;
+    for block in &mut program.blocks {
+        let before = block.insts.len();
+        block
+            .insts
+            .retain(|inst| inst.op.has_side_effects() || live.contains(&inst.id));
+        removed += before - block.insts.len();
+    }
+    removed
+}
+
+fn live_values(program: &IrProgram, roots: &HashSet<ValueId>) -> HashSet<ValueId> {
+    let mut live: HashSet<ValueId> = roots.clone();
 
     // Seed with terminators and side-effecting instructions.
     for block in &program.blocks {
@@ -351,15 +421,7 @@ pub fn eliminate_dead_code(program: &mut IrProgram) -> usize {
         }
     }
 
-    let mut removed = 0usize;
-    for block in &mut program.blocks {
-        let before = block.insts.len();
-        block
-            .insts
-            .retain(|inst| inst.op.has_side_effects() || live.contains(&inst.id));
-        removed += before - block.insts.len();
-    }
-    removed
+    live
 }
 
 /// Rebuilds the resource table from the live instructions, in block and instruction order, as
@@ -437,6 +499,16 @@ pub fn compact_resources(program: &mut IrProgram) {
         }
     }
     res.sampled_pairs = pairs;
+    // strides follow their buffer's new index
+    for block in &mut program.blocks {
+        for inst in &mut block.insts {
+            if let IrOp::BufferStride { buffer } = &mut inst.op {
+                if let Some(Some(n)) = bmap.get(buffer.0 as usize) {
+                    *buffer = BufferId(*n);
+                }
+            }
+        }
+    }
 }
 
 /// Merges resources whose descriptors are equal under structural value equivalence, before
@@ -568,7 +640,8 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
             match &mut inst.op {
                 IrOp::BufferLoad { buffer, .. }
                 | IrOp::BufferStore { buffer, .. }
-                | IrOp::BufferAtomic { buffer, .. } => {
+                | IrOp::BufferAtomic { buffer, .. }
+                | IrOp::BufferStride { buffer } => {
                     if let Some(&r) = bmap.get(buffer.0 as usize) {
                         *buffer = BufferId(r);
                     }
@@ -598,9 +671,9 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
 }
 
 /// User-data registers the program reads as DATA (the shader-data registers): live
-/// `GetUserData` values with a use other than as the address of a uniform (scalar) memory read.
-/// The reference turns scalar reads through user-data pointer chains into flattened-SRT reads
-/// (`ReadConst`), after which the pointer registers have no uses and are not shader data
+/// `GetUserData` values with a use. Planned scalar reads are flattened-SRT reads by then
+/// (`crate::srt`), so pointer registers they used have no uses left and are not shader data,
+/// as in the reference
 /// (ShaderInfoCollection.cpp:505-516 counts only `GetUserData` with uses, :604-608).
 pub fn shader_data_user_registers(program: &IrProgram) -> Vec<u32> {
     // values with a data use; Phis pass a data use on to their incoming values
@@ -612,13 +685,8 @@ pub fn shader_data_user_registers(program: &IrProgram) -> Vec<u32> {
                 IrOp::Phi { incoming } => {
                     phis.insert(inst.id, incoming.iter().map(|x| x.1).collect());
                 }
-                IrOp::DeviceAddrLoad { addr_lo, addr_hi, .. } if inst.uniformity == Uniformity::Uniform => {
-                    inst.op.for_each_operand(|v| {
-                        if v != *addr_lo && v != *addr_hi {
-                            data.insert(v);
-                        }
-                    });
-                }
+                // descriptor dwords: the walker reads them, the module does not
+                IrOp::DescriptorUse(_) => {}
                 op => op.for_each_operand(|v| {
                     data.insert(v);
                 }),

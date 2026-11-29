@@ -475,6 +475,61 @@ pub enum IrOp {
     /// Closes a [`IrOp::PredBegin`]; the predicated instruction's result (if any) is zero in
     /// lanes where the condition was false.
     PredEnd,
+    /// Word `slot` of the flattened SRT: a scalar read the walker performs per draw and the module
+    /// reads from the flattened-SRT binding (reference `ReadConst`, ResourceTracking.cpp:1660-1662,
+    /// emitted by EmitReadConst, spirvEmitterMemory.cpp:2190-2200). The slot's address is
+    /// `IrProgram::srt_slots[slot]`.
+    SrtRead { slot: u32 },
+    /// The byte stride of a buffer for index addressing (`idxen`): the specialization's static
+    /// stride, or the run-time stride from shader data (spirvEmitterMemory.cpp:118-133).
+    BufferStride { buffer: BufferId },
+}
+
+/// A walker-computable 32-bit value: how a flattened-SRT slot's address is formed from user data,
+/// constants and earlier slots (reference: values `ValidateRuntimeValue` accepts, SrtWalker.cpp:290-460).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SrtExpr {
+    Const(u32),
+    /// user-data register (absolute SGPR index)
+    UserData(u32),
+    /// an earlier flattened-SRT slot
+    Slot(u32),
+    Add(Box<SrtExpr>, Box<SrtExpr>),
+    Sub(Box<SrtExpr>, Box<SrtExpr>),
+    Mul(Box<SrtExpr>, Box<SrtExpr>),
+    And(Box<SrtExpr>, Box<SrtExpr>),
+    Or(Box<SrtExpr>, Box<SrtExpr>),
+    Xor(Box<SrtExpr>, Box<SrtExpr>),
+    Shl(Box<SrtExpr>, Box<SrtExpr>),
+    LShr(Box<SrtExpr>, Box<SrtExpr>),
+}
+
+impl SrtExpr {
+    /// Evaluates with user data (absolute register -> value) and earlier slot values.
+    pub fn eval(&self, user: &dyn Fn(u32) -> u32, slots: &[u32]) -> Option<u32> {
+        let b = |x: &SrtExpr| x.eval(user, slots);
+        Some(match self {
+            Self::Const(c) => *c,
+            Self::UserData(r) => user(*r),
+            Self::Slot(s) => *slots.get(*s as usize)?,
+            Self::Add(x, y) => b(x)?.wrapping_add(b(y)?),
+            Self::Sub(x, y) => b(x)?.wrapping_sub(b(y)?),
+            Self::Mul(x, y) => b(x)?.wrapping_mul(b(y)?),
+            Self::And(x, y) => b(x)? & b(y)?,
+            Self::Or(x, y) => b(x)? | b(y)?,
+            Self::Xor(x, y) => b(x)? ^ b(y)?,
+            Self::Shl(x, y) => b(x)?.wrapping_shl(b(y)? & 31),
+            Self::LShr(x, y) => b(x)?.wrapping_shr(b(y)? & 31),
+        })
+    }
+}
+
+/// One flattened-SRT word: the dword at `(hi << 32 | lo) + byte_offset`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SrtSlot {
+    pub lo: SrtExpr,
+    pub hi: SrtExpr,
+    pub byte_offset: u32,
 }
 
 impl IrOp {
@@ -520,6 +575,8 @@ impl IrOp {
             | Self::LoadInputAttr { .. }
             | Self::Barrier { .. }
             | Self::PredEnd
+            | Self::SrtRead { .. }
+            | Self::BufferStride { .. }
             | Self::Discard => {}
             Self::PredBegin(a) => f(*a),
             Self::DescriptorUse(v) => v.iter().copied().for_each(&mut f),
@@ -826,6 +883,26 @@ pub struct IrProgram {
     /// Type of every value by id (maintained by [`IrProgram::emit`]; not serialized).
     #[serde(skip)]
     pub value_types: Vec<IrType>,
+    /// Value ids of the `DeviceAddrLoad`s that are scalar (SMEM) reads (reference
+    /// `LoadAddressU32` of a `GetAddressResource`, Memory.cpp S_LOAD), as opposed to flat/global
+    /// loads.
+    /// The value is (component index within the guest load, GLC, constant soffset): the reference
+    /// shares a flattened-SRT slot only between reads whose memory info matches
+    /// (ResourceTracking.cpp:1634-1648; MemoryInfo, ShaderIR.h:75-101).
+    #[serde(default)]
+    pub scalar_reads: std::collections::BTreeMap<u32, (u32, bool, u32)>,
+    /// Flattened-SRT words in the reference's slot order (see [`IrOp::SrtRead`]).
+    #[serde(default)]
+    pub srt_slots: Vec<SrtSlot>,
+    /// The reference's specialization of this module (buffer strides/formats, image kinds), when
+    /// given; indexed by the reference's resource order.
+    #[serde(default)]
+    pub specialization: Option<crate::spec::Specialization>,
+    /// Places where this module does NOT compute what the reference computes (an approximation,
+    /// a feature not implemented, a known-wrong lowering), as short classes. A module with gaps
+    /// may be valid and bindable but must not replace the reference's.
+    #[serde(default)]
+    pub gaps: std::collections::BTreeSet<String>,
 }
 
 impl IrProgram {
