@@ -1901,10 +1901,11 @@ fn main() -> ExitCode {
         let deferral = run_words.as_ref().map(|rw| {
             let io: Vec<gpu_resolve::OpIo<'_>> = pass_ops
                 .iter()
-                .flatten()
-                .map(|&k| &driven.ops[k])
-                .filter(|po| po.resolved.is_some())
-                .filter_map(|po| {
+                .enumerate()
+                .flat_map(|(ci, v)| v.iter().map(move |&k| (ci, k)))
+                .map(|(ci, k)| (ci, &driven.ops[k]))
+                .filter(|(_, po)| po.resolved.is_some())
+                .filter_map(|(ci, po)| {
                     let seg = po.contract.as_ref()?;
                     let mut writes = Vec::new();
                     for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
@@ -1919,10 +1920,30 @@ fn main() -> ExitCode {
                     // re-resolved them over late memory) or that ran on run words: words the
                     // capture's memory records after their GPU write are not needed.
                     let loads: &[u64] = if po.late || po.run_data { &po.loads } else { &[] };
-                    Some(gpu_resolve::OpIo { ordinal: po.ordinal, loads, writes })
+                    // Refused up front: its writes do not reach the arena (ops of a pass from
+                    // the capture get their outputs supplied: not counted as refused here).
+                    let refused = assist
+                        .refuse
+                        .get(&po.ordinal)
+                        .is_some_and(|w| !w.starts_with("from capture"));
+                    Some(gpu_resolve::OpIo { ordinal: po.ordinal, loads, writes, group: ci, refused })
                 })
                 .collect();
-            let d = gpu_resolve::plan(&io, rw);
+            let d = gpu_resolve::plan(&io, rw, atomic);
+            // Upstream missing: refused now (a later run would read the same tainted words).
+            for (o, why) in &d.missing {
+                assist.refuse.entry(*o).or_insert_with(|| format!("upstream missing: {why}"));
+            }
+            println!(
+                "GPU-RESOLVE: {} ops refused as upstream missing (they load words whose writer does not run, or the run's words record unreadable){}; {} ops off the GPU with them or their passes",
+                d.missing.len(),
+                d.missing
+                    .iter()
+                    .take(12)
+                    .map(|(o, w)| format!("\n    op {o}: {w}"))
+                    .collect::<String>(),
+                d.not_run
+            );
             let rounds = d.rounds();
             println!(
                 "GPU-RESOLVE: {} ops resolved on run words ({} words, {} unreadable); {} ops load words an earlier op of the window writes and are not covered yet{}; deferral points if the loads stay: {} {:?}",
