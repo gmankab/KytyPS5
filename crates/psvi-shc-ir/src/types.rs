@@ -1,0 +1,228 @@
+// GPL-2.0-only. Core types for psvi-shc-ir.
+// Mirrors binding layout constants in `crates/psvi-pipeline/src/layout.rs`
+// and `kyty_shader.h`.
+
+use serde::{Deserialize, Serialize};
+
+/// Shader stage (`kyty_shader_stage` / `psvi_pipeline::layout::Stage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Stage {
+    #[default]
+    Compute,
+    Vertex,
+    Pixel,
+    Mesh,
+    Local,
+    TessellationControl,
+    TessellationEvaluation,
+}
+
+impl Stage {
+    pub const fn from_raw(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Self::Vertex,
+            2 => Self::Pixel,
+            3 => Self::Compute,
+            4 => Self::Mesh,
+            5 => Self::Local,
+            6 => Self::TessellationControl,
+            7 => Self::TessellationEvaluation,
+            _ => return None,
+        })
+    }
+
+    pub const fn raw(self) -> u32 {
+        match self {
+            Self::Vertex => 1,
+            Self::Pixel => 2,
+            Self::Compute => 3,
+            Self::Mesh => 4,
+            Self::Local => 5,
+            Self::TessellationControl => 6,
+            Self::TessellationEvaluation => 7,
+        }
+    }
+
+    /// Binding group (`NativeBinding`): PS=1, HS=2, TES=3, others=0.
+    pub const fn binding_group(self) -> u32 {
+        match self {
+            Self::Pixel => 1,
+            Self::TessellationControl => 2,
+            Self::TessellationEvaluation => 3,
+            _ => 0,
+        }
+    }
+}
+
+/// SSA value type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IrType {
+    Void,
+    Bool,
+    U16,
+    U32,
+    U64,
+    I32,
+    F16,
+    F32,
+    F64,
+    Vec2U32,
+    Vec4U32,
+    Vec4F32,
+}
+
+/// Wave uniformity classification (ARCHITECTURE §10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Uniformity {
+    #[default]
+    Uniform,
+    Varying,
+}
+
+impl Uniformity {
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Uniform, Self::Uniform) => Self::Uniform,
+            _ => Self::Varying,
+        }
+    }
+}
+
+/// Opaque SSA value identifier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ValueId(pub u32);
+
+/// Opaque basic-block identifier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BlockId(pub u32);
+
+/// Buffer resource index in `ResourceTable`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BufferId(pub u32);
+
+/// Image resource index in `ResourceTable`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ImageId(pub u32);
+
+/// Sampler resource index in `ResourceTable`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SamplerId(pub u32);
+
+/// Resource access flags (matches `psvi_shader::Access`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccessFlags {
+    pub read: bool,
+    pub written: bool,
+    pub atomic: bool,
+}
+
+impl AccessFlags {
+    pub const READ: Self = Self {
+        read: true,
+        written: false,
+        atomic: false,
+    };
+    pub const WRITE: Self = Self {
+        read: false,
+        written: true,
+        atomic: false,
+    };
+    pub const READ_WRITE: Self = Self {
+        read: true,
+        written: true,
+        atomic: false,
+    };
+    pub const ATOMIC: Self = Self {
+        read: true,
+        written: true,
+        atomic: true,
+    };
+
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            read: self.read || other.read,
+            written: self.written || other.written,
+            atomic: self.atomic || other.atomic,
+        }
+    }
+}
+
+/// Whether the shader accesses guest memory through raw device addresses (ARCHITECTURE §10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceAddressAccess {
+    #[default]
+    None,
+    ReadOnly,
+    ReadWrite,
+}
+
+impl DeviceAddressAccess {
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ReadWrite, _) | (_, Self::ReadWrite) => Self::ReadWrite,
+            (Self::ReadOnly, _) | (_, Self::ReadOnly) => Self::ReadOnly,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
+/// Reason why a shader could not be compiled by the Rust path and must fall back (ARCHITECTURE §10).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
+pub enum SafeReason {
+    #[error("decode failed: {0}")]
+    DecodeError(String),
+    #[error("unsupported opcode {opcode} at pc {pc:#x}")]
+    UnsupportedOpcode { pc: u32, opcode: String },
+    #[error("irreducible control flow at block {block}")]
+    IrreducibleCfg { block: u32 },
+    #[error("unsupported indirect branch at pc {pc:#x}")]
+    IndirectBranch { pc: u32 },
+    #[error("unsupported stage {0:?}")]
+    UnsupportedStage(Stage),
+    #[error("resource discovery failed: {0}")]
+    ResourceDiscovery(String),
+    #[error("SPIR-V emission failed: {0}")]
+    SpirvEmit(String),
+}
+
+/// Binding layout version (ARCHITECTURE §10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayoutVersion {
+    /// Legacy KytyPS5 layout: set 0 fixed 58-kind bindings, set 1 image heap,
+    /// 128-byte push constants, BDA page table.
+    #[default]
+    V0,
+    /// Next-gen PSVI layout: direct `PhysicalStorageBuffer` device addresses,
+    /// separate read-only vs read-write buffer bindings, wide constant loads.
+    V1,
+}
+
+/// Target host device capabilities (mirrors `kyty_shader_host_profile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostProfile {
+    pub maintenance8: bool,
+    pub robust_buffer_access: bool,
+    pub relaxed_float: bool,
+    pub ray_query: bool,
+    pub compute_derivative_quads: bool,
+    pub compute_derivative_linear: bool,
+    pub lds_lane_sync: bool,
+    pub image_heap_capacity: u32,
+    pub layout: LayoutVersion,
+}
+
+impl Default for HostProfile {
+    fn default() -> Self {
+        Self {
+            maintenance8: true,
+            robust_buffer_access: true,
+            relaxed_float: false,
+            ray_query: false,
+            compute_derivative_quads: false,
+            compute_derivative_linear: false,
+            lds_lane_sync: true,
+            image_heap_capacity: 262_144,
+            layout: LayoutVersion::V0,
+        }
+    }
+}

@@ -27,6 +27,11 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-capture", 0),
     ("psvi-trace", 0),
     ("psvi-oracle", 0),
+    ("psvi-shc-decode", 0),
+    ("psvi-shc-ir", 0),
+    ("psvi-shc-translate", 0),
+    ("psvi-shc-plan", 0),
+    ("psvi-shc-spirv", 0),
     // 1. Contracts
     ("psvi-ir", 1),
     ("psvi-host", 1),
@@ -57,6 +62,7 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-verify", 5),
     ("psvi-shader-sys", 5),
     ("psvi-shader", 5),
+    ("psvi-shc", 5),
     ("psvi-guestmap", 5),
     ("psvi-gpustat", 5),
     ("psvi-xtask", 5),
@@ -101,6 +107,31 @@ pub const SAME_LAYER_EDGES: &[(&str, &str, &str)] = &[
         "psvi-desc",
         "psvi-detile",
         "descriptor decoding shares the tiling tables",
+    ),
+    (
+        "psvi-shc-ir",
+        "psvi-shc-decode",
+        "shader IR carries decoded ISA opcodes and image dimensions",
+    ),
+    (
+        "psvi-shc-translate",
+        "psvi-shc-decode",
+        "ISA-to-IR translator consumes decoded instructions",
+    ),
+    (
+        "psvi-shc-translate",
+        "psvi-shc-ir",
+        "ISA-to-IR translator builds and optimizes shader IR",
+    ),
+    (
+        "psvi-shc-plan",
+        "psvi-shc-ir",
+        "resource plan is compiled from IR resource tables",
+    ),
+    (
+        "psvi-shc-spirv",
+        "psvi-shc-ir",
+        "SPIR-V emitter lowers optimized shader IR",
     ),
 ];
 
