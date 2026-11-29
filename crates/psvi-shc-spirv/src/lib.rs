@@ -747,6 +747,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     cur_label = then_l;
                     continue;
                 }
+                IrOp::DescriptorUse(_) => continue,
                 IrOp::PredEnd => {
                     if let Some((pre_l, then_l, merge_l)) = pred_open.take() {
                         SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[merge_l]);

@@ -17,8 +17,8 @@
 >
 > | stage | modules | compiled | spirv-val clean | interface equal | bindable | resource lists equal |
 > |---|---|---|---|---|---|---|
-> | compute | 5354 | 5352 | 5352 | 0 | 1032 | 1908 (35.7%) |
-> | pixel | 3869 | 3869 | 3869 | 0 | 41 | 321 (8.3%) |
+> | compute | 5354 | 5352 | 5352 | 0 | 854 | 2337 (43.7%) |
+> | pixel | 3869 | 3869 | 3869 | 0 | 41 | 324 (8.4%) |
 > | vertex | 327 | 327 | 327 | 0 | 0 | 19 (5.8%) |
 > | mesh/primitive | 1235 | 0 | 0 | 0 | 0 | - |
 >
@@ -92,7 +92,7 @@ cargo test -p psvi-xtask --test deps
 | L3 (partial): cmpx/compare masks with EXEC, named cndmask mask, carries, signed-overflow SCC, class mask | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | A: EXEC-masked writes/stores, mask words + SGPR mask tags, wave-vote branches, loop-carried registers | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
-| R1: resource discovery after DCE, image identity, descriptor value equivalence (corpus 10,785) | 5352 / 5352 / 0 (bindable 1032) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
+| R1: resource discovery after DCE, image identity, descriptor value equivalence, descriptor-table reads live (corpus 10,785) | 5352 / 5352 / 0 (bindable 854) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
 length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
@@ -133,8 +133,16 @@ descriptors built in SGPRs collapsed onto user data). Scalar loads into VCC/EXEC
 (were dropped). User-data registers read as data exclude registers used only as addresses of
 scalar (SRT) reads, through Phis (`shader_data_user_registers`; the emitter does NOT use it yet:
 it still places every live `GetUserData` in shader data, because SRT reads are not flattened-SRT
-reads yet). Remaining resource-list classes (shc-meter): compute buffer count higher 2620 /
-lower 596; pixel buffer count lower 2185 / higher 1160; vertex user-data registers higher 178. The
+reads yet). Descriptors read from a descriptor table by scalar buffer loads keep those loads live
+(`IrOp::DescriptorUse`, emits nothing), so the table buffer is a resource as in the reference.
+Bindable is NOT a semantic check: a bindable module may still read SRT data through the page
+table instead of the flattened SRT, and image operations are still 2D/float only; no override
+files are produced from it yet. Remaining resource-list classes (shc-meter): compute buffer
+count higher 2805; pixel image count higher 1699 (the reference merges images selected from a
+descriptor table into one indirect resource; we register one per load), buffer count higher
+1668; vertex user-data registers higher 178. Not-bindable: buffer/image arrays longer than the
+reference's (follows from the counts), images declared one variable each instead of per-kind
+arrays (array vs single descriptor), page-table binding where the reference has none. The
 specialization decoder exists (`psvi_shc_ir::spec`), not consumed yet.
 
 Level B (binding layout) status: started. Done: the shader-data placement rule (user-data registers the

@@ -467,6 +467,11 @@ pub enum IrOp {
     /// wraps it in a structured selection. Always followed by exactly one instruction and
     /// [`IrOp::PredEnd`].
     PredBegin(ValueId),
+    /// The dwords of a descriptor a memory operation uses (the reference passes them to the
+    /// operation's resource handle, so their computation, e.g. a scalar read of a descriptor
+    /// table, stays live and its buffer is a resource; ResourceTracking.cpp Collect :5760).
+    /// Emits nothing.
+    DescriptorUse(Vec<ValueId>),
     /// Closes a [`IrOp::PredBegin`]; the predicated instruction's result (if any) is zero in
     /// lanes where the condition was false.
     PredEnd,
@@ -493,6 +498,7 @@ impl IrOp {
                 | Self::Discard
                 | Self::PredBegin(_)
                 | Self::PredEnd
+                | Self::DescriptorUse(_)
         )
     }
 
@@ -516,6 +522,7 @@ impl IrOp {
             | Self::PredEnd
             | Self::Discard => {}
             Self::PredBegin(a) => f(*a),
+            Self::DescriptorUse(v) => v.iter().copied().for_each(&mut f),
             Self::BitNot(a)
             | Self::BitReverse(a)
             | Self::BitCount(a)

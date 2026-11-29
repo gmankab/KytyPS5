@@ -126,6 +126,8 @@ struct Translator<'a> {
     written: Vec<(BTreeSet<u32>, BTreeSet<u32>)>,
     /// Route variables and captured branch conditions of the structured graph (Bool).
     goto_vars: HashMap<u32, ValueId>,
+    /// values read by scalar buffer loads (descriptor tables)
+    buffer_loaded: std::collections::HashSet<ValueId>,
 }
 
 /// Register state at the end of the last block in placement order (the program's exit for
@@ -229,6 +231,7 @@ pub fn translate_program_with_state(
         masks: HashMap::new(),
         written,
         goto_vars: HashMap::new(),
+        buffer_loaded: std::collections::HashSet::new(),
     };
 
     t.init_stage_inputs();
@@ -1810,11 +1813,11 @@ impl Translator<'_> {
 
     /// The descriptor in `dwords` SGPRs from `base_sgpr`: walker source and value identity.
     fn resolve_resource_source(&mut self, base_sgpr: u32, dwords: u32) -> psvi_shc_ir::ResourceRef {
-        let identity = (0..dwords)
-            .map(|i| {
-                self.read_sgpr(base_sgpr + i).0
-            })
-            .collect();
+        let values: Vec<ValueId> = (0..dwords).map(|i| self.read_sgpr(base_sgpr + i)).collect();
+        if values.iter().any(|v| self.buffer_loaded.contains(v)) {
+            self.ir.emit(self.cur_bb, IrType::Void, Uniformity::Uniform, IrOp::DescriptorUse(values.clone()));
+        }
+        let identity = values.iter().map(|v| v.0).collect();
         psvi_shc_ir::ResourceRef { source: self.resolve_walk_source(base_sgpr, dwords), identity }
     }
 
@@ -4870,6 +4873,7 @@ impl Translator<'_> {
                             unchecked_bounds: true,
                         },
                     );
+                    self.buffer_loaded.insert(val);
                     if inst.dst.kind == OperandKind::Sgpr {
                         self.sgpr.insert(inst.dst.reg + i as u32, val);
                         self.srt_origin.remove(&(inst.dst.reg + i as u32));
