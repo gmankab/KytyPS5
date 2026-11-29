@@ -21,11 +21,13 @@
 //!
 //! # Resource identity
 //! Guest memory is one buffer resource ([`GUEST_MEMORY`]) addressed by guest byte offset.
-//! Images are interned by [`ImageKey`] (address, format, extent, samples, tile mode): two views
-//! of one image (other mip / layer windows) share the id, and the window is the access range.
-//! The first sighting of an image emits `Define { layout: General, init: true }` before the op;
-//! a different key at an address that already has a live image emits `Retire` of the old id
-//! first (address reuse). Ids are never reused. Overlap between an image and buffer accesses
+//! Images are interned by their guest storage (REVIEW-2 N7): address, extent, layers, mips and
+//! samples of the [`ImageKey`]; format and tile mode are views of that storage (a render target
+//! later sampled as R32 or through an sRGB/UNORM twin is the same image, with its contents).
+//! Two views of one image (other formats, mip / layer windows) share the id, and the window is
+//! the access range. The first sighting of an image emits `Define { layout: General, init: true }`
+//! before the op; different storage at an address that already has a live image emits `Retire`
+//! of the old id first (address reuse). Ids are never reused. Overlap between an image and buffer accesses
 //! to the same bytes is not modelled yet (needs `psvi-cache` resource identity).
 
 use psvi_ir::plan::input::{
@@ -64,12 +66,36 @@ pub struct AdapterStats {
 /// The adapter (keep one per stream: it carries image identities across frames).
 #[derive(Default)]
 pub struct PlanAdapter {
-    images: FxHashMap<ImageKey, ResourceId>,
-    by_addr: FxHashMap<u64, ImageKey>,
+    images: FxHashMap<StorageKey, ResourceId>,
+    by_addr: FxHashMap<u64, StorageKey>,
     next: ResourceId,
     acc: Vec<Access>,
     pending: Vec<(OpKind, OpId)>,
     pub stats: AdapterStats,
+}
+
+/// The guest storage of an image: what the bytes are, independent of the view format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StorageKey {
+    address: u64,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u8,
+    samples: u8,
+}
+
+impl From<ImageKey> for StorageKey {
+    fn from(k: ImageKey) -> Self {
+        Self {
+            address: k.address,
+            width: k.width,
+            height: k.height,
+            layers: k.layers,
+            mips: k.mips,
+            samples: k.samples,
+        }
+    }
 }
 
 fn kind_of(read: bool, write: bool) -> AccessKind {
@@ -111,6 +137,7 @@ impl PlanAdapter {
 
     /// The id of an image, queueing Define / Retire ops (emitted before the op).
     fn image(&mut self, key: ImageKey, id: OpId) -> ResourceId {
+        let key = StorageKey::from(key);
         if let Some(&r) = self.images.get(&key) {
             return r;
         }
@@ -687,6 +714,25 @@ mod tests {
             all.iter().map(|w| (w.address, w.value)).collect::<Vec<_>>(),
             [(0xE3B_F118, 77), (0xE3B_F118, 78)]
         );
+    }
+
+    /// A render target sampled later through another format is the same image (REVIEW-2 N7):
+    /// no Retire, one Define, one resource id.
+    #[test]
+    fn format_views_share_the_storage_identity() {
+        let mut ad = PlanAdapter::new();
+        let id = OpId::new(1, 0, 0, 0);
+        let a = ad.image(key(0x50_0000, 256), id);
+        let mut srgb = key(0x50_0000, 256);
+        srgb.format = 11;
+        srgb.tile_mode = 3;
+        let b = ad.image(srgb, id);
+        assert_eq!(a, b);
+        assert_eq!((ad.stats.defines, ad.stats.retires), (1, 0));
+        // Different storage at the address: address reuse.
+        let c = ad.image(key(0x50_0000, 512), id);
+        assert_ne!(a, c);
+        assert_eq!((ad.stats.defines, ad.stats.retires), (2, 1));
     }
 
     #[test]
