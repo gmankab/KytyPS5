@@ -828,15 +828,16 @@ ffi! {
     pub fn kyty_shader_recipe_translate_input(recipe: *const kyty_shader_recipe, out: *mut kyty_shader_translate_input) -> kyty_shader_status;
 }
 
-/// ABI 1.5 additions (feature `abi-1-5`; the linked bundle must export them).
-#[cfg(feature = "abi-1-5")]
+/// ABI 1.5 additions: bound when the header (KYTY_SHADER_INCLUDE_DIR) declares ABI >= 1.5 or the
+/// `abi-1-5` feature forces it (cfg `kyty_abi_1_5`, set by build.rs); otherwise stubs that return
+/// KYTY_SHADER_ERROR_UNSUPPORTED, so older bundles still build.
 pub mod abi_1_5 {
     use super::{
         kyty_shader_error, kyty_shader_host_profile, kyty_shader_module, kyty_shader_plan,
         kyty_shader_push_window, kyty_shader_status, kyty_shader_translate_input,
     };
 
-    #[cfg(not(kyty_shader_stub))]
+    #[cfg(all(kyty_abi_1_5, not(kyty_shader_stub)))]
     unsafe extern "C" {
         pub fn kyty_shader_call_link_emit(
             input: *const kyty_shader_translate_input,
@@ -854,8 +855,8 @@ pub mod abi_1_5 {
         ) -> kyty_shader_status;
     }
 
-    /// Stub mode: unsupported.
-    #[cfg(kyty_shader_stub)]
+    /// Stub mode or an older bundle: unsupported.
+    #[cfg(any(not(kyty_abi_1_5), kyty_shader_stub))]
     #[allow(unused_variables, clippy::too_many_arguments)]
     pub unsafe extern "C" fn kyty_shader_call_link_emit(
         input: *const kyty_shader_translate_input,

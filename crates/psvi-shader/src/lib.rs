@@ -563,8 +563,8 @@ impl ProgramKey {
 /// `flags` the translate flags (0 = the reference's module and id). The module id equals
 /// [`ProgramKey::module_id_with_code`] with that code (for flags 0). `callee_addresses` (optional,
 /// one per call site) only name the plan's code reads; `want_plan` also returns the link's plan.
-/// Reads no guest memory; thread-safe.
-#[cfg(feature = "call-link-emit")]
+/// Reads no guest memory; thread-safe. With a bundle older than ABI 1.5 it returns
+/// `Status::Unsupported` (see psvi-shader-sys `abi_1_5`).
 #[allow(clippy::too_many_arguments)]
 pub fn call_link_emit(
     input: &TranslateInput<'_>,

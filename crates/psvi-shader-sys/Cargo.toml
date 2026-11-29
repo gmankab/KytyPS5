@@ -10,7 +10,8 @@ build = "build.rs"
 links = "kyty_shader"
 
 [features]
-# Library ABI >= 1.5 entry points (kyty_shader_call_link_emit). Off: links against ABI 1.3 bundles.
+# Forces the ABI 1.5 bindings even when the header is not given (build.rs enables them by
+# itself when KYTY_SHADER_INCLUDE_DIR declares ABI >= 1.5; without either, stubs).
 abi-1-5 = []
 
 [dependencies]

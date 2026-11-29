@@ -8,7 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# call_link_emit (library ABI >= 1.5). Off: builds against ABI 1.3 bundles.
+# Kept for compatibility: call_link_emit is always present (returns Unsupported with an older
+# bundle); this forces the ABI 1.5 binding (psvi-shader-sys/abi-1-5).
 call-link-emit = ["psvi-shader-sys/abi-1-5"]
 
 [dependencies]
