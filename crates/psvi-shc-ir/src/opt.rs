@@ -19,14 +19,22 @@ pub struct OptStats {
 
 /// Runs the standard optimization pipeline on `program`.
 pub fn optimize(program: &mut IrProgram) -> OptStats {
+    optimize_with(program, true)
+}
+
+/// [`optimize`]; `coalesce`: merge adjacent scalar constant loads into wide loads.
+pub fn optimize_with(program: &mut IrProgram, coalesce: bool) -> OptStats {
     let mut stats = OptStats::default();
     propagate_uniformity(program);
     stats.folded_constants += fold_constants(program);
-    stats.coalesced_loads += coalesce_constant_loads(program);
     // The flattened-SRT plan covers the descriptor reads of live resources, which the module
     // itself never uses: plan while they are still there, then remove what is dead.
     stats.removed_dead_insts += eliminate_dead_code_keeping_descriptors(program);
+    // scalar buffer reads are planned one dword each (SHC6): coalesce what stays a buffer read
     crate::srt::plan_scalar_reads(program);
+    if coalesce {
+        stats.coalesced_loads += coalesce_constant_loads(program);
+    }
     stats.removed_dead_insts += eliminate_dead_code(program);
     compact_resources(program);
     propagate_uniformity(program);
@@ -211,6 +219,7 @@ pub fn coalesce_constant_loads(program: &mut IrProgram) -> usize {
 
     let mut coalesced = 0usize;
     let mut next_id = program.next_value_id;
+    let mut wide_pcs: Vec<(u32, u32)> = Vec::new();
 
     for block in &mut program.blocks {
         let mut new_insts: Vec<IrInst> = Vec::with_capacity(block.insts.len());
@@ -275,6 +284,9 @@ pub fn coalesce_constant_loads(program: &mut IrProgram) -> usize {
                 if wide_count >= 2 {
                     let wide_id = ValueId(next_id);
                     next_id += 1;
+                    if let Some(&pc) = program.mem_pc.get(&block.insts[i].id.0) {
+                        wide_pcs.push((wide_id.0, pc));
+                    }
                     let wide_ty = if wide_count == 4 {
                         IrType::Vec4U32
                     } else {
@@ -316,6 +328,7 @@ pub fn coalesce_constant_loads(program: &mut IrProgram) -> usize {
     }
 
     program.next_value_id = next_id;
+    program.mem_pc.extend(wide_pcs);
     coalesced
 }
 
@@ -392,6 +405,11 @@ fn remove_dead(program: &mut IrProgram, live: &HashSet<ValueId>) -> usize {
 
 fn live_values(program: &IrProgram, roots: &HashSet<ValueId>) -> HashSet<ValueId> {
     let mut live: HashSet<ValueId> = roots.clone();
+    // SHC7: the inputs of not yet materialized indirect keys, and materialized keys
+    for (img, smp) in program.key_sources.values() {
+        live.extend(img.iter().chain(smp).map(|k| k.dynamic));
+    }
+    live.extend(program.image_keys.values().chain(program.sampler_keys.values()).copied());
 
     // Seed with terminators and side-effecting instructions.
     for block in &program.blocks {

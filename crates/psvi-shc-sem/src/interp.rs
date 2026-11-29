@@ -770,8 +770,17 @@ impl<'a> Wave<'a> {
                 let mut res = Val::X("flattened-SRT slot not evaluable");
                 for (k, sl) in self.ir.srt_slots.iter().enumerate().take(slot as usize + 1) {
                     let user = |r: u32| self.env.user.get(r as usize).copied().unwrap_or(0);
-                    let (Some(lo), Some(hi)) = (sl.lo.eval(&user, &vals), sl.hi.eval(&user, &vals)) else { break };
-                    let addr = ((u64::from(hi & 0xffff) << 32) | u64::from(lo)).wrapping_add(u64::from(sl.byte_offset));
+                    let addr = match sl.address(&user, &vals) {
+                        None => break,
+                        Some(None) => {
+                            vals.push(0);
+                            if k == slot as usize {
+                                res = Val::U(0);
+                            }
+                            continue;
+                        }
+                        Some(Some(a)) => a,
+                    };
                     let Some(v) = self.env.mem.read_u32(addr) else {
                         res = Val::X("flattened-SRT read from unmapped guest memory");
                         break;

@@ -56,6 +56,7 @@ psvi-capture.workspace = true
 xxhash-rust.workspace = true
 psvi-host = { workspace = true, default-features = false }
 psvi-ir.workspace = true
+psvi-oracle.workspace = true
 psvi-scan.workspace = true
 psvi-pm4.workspace = true
 serde.workspace = true

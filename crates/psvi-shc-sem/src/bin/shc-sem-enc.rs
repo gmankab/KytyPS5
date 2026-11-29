@@ -1,7 +1,7 @@
 // GPL-2.0-only. Regenerates src/enc_table.rs: assembles every line the cases use with llvm-mc
 // (gfx1013 then gfx1030, wave64). Run from the repository root: `cargo run -p psvi-shc-sem --bin shc-sem-enc`.
 
-use psvi_shc_sem::asm::{LLVM_MC_ARGS, LLVM_MC_FALLBACK_CPU, norm, parse_llvm_mc, resolve_labels};
+use psvi_shc_sem::asm::{LLVM_MC_ARGS, LLVM_MC_FALLBACK_CPU, norm, parse_llvm_mc, raw_line, resolve_labels};
 use psvi_shc_sem::cases;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -48,7 +48,7 @@ fn main() {
     for c in &all {
         for l in c.program() {
             let t = norm(&l);
-            if !t.ends_with(':') && !t.contains('@') {
+            if !t.ends_with(':') && !t.contains('@') && raw_line(&t).is_none() {
                 plain.insert(t);
             }
         }
@@ -61,7 +61,7 @@ fn main() {
         if !p.iter().any(|l| l.contains('@')) {
             continue;
         }
-        match resolve_labels(&p, &|l| table.get(l).map(Vec::len)) {
+        match resolve_labels(&p, &|l| table.get(l).map(Vec::len).or_else(|| raw_line(l).map(|r| r.len()))) {
             Ok(r) => {
                 for (orig, res) in p.iter().filter(|l| !l.ends_with(':')).zip(&r) {
                     if orig.contains('@') {

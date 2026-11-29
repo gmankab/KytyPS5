@@ -173,6 +173,39 @@ pub fn host_visibility(ctx: &Context) -> Result<(), Error> {
     Ok(())
 }
 
+/// Resident and peak resident memory of this process in MiB (`/proc/self/status` VmRSS /
+/// VmHWM; zeros where unavailable). For the RSS lines of the drive and the run.
+pub fn rss_mib() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        s.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(0, |kib| kib >> 10)
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+/// `"RSS <stage>: <rss> MiB (anon <a>, file <f>; peak <hwm> MiB)"`: file-backed pages are the
+/// mapped trace/capture files (reclaimable), anonymous ones the process's own data.
+pub fn rss_line(stage: &str) -> String {
+    let (r, h) = rss_mib();
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        s.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(0, |kib| kib >> 10)
+    };
+    format!(
+        "RSS {stage}: {r} MiB (anon {}, file {}; peak {h} MiB)",
+        field("RssAnon:"),
+        field("RssFile:")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -350,6 +350,56 @@ discovery / live buffers (SHC4); "workgroup size differs" (SHC4's F1 check, 32-l
 vertex modules whose fetch the reference turns into vertex attributes (embedded fetch,
 ShaderRecompiler.cpp DetectEmbeddedVertexFetch; this worker, open); heap images (open).
 
+## Image heap: IR contract for the emitter (SHC7)
+
+What the IR carries so the emitter (`psvi-shc-spirv`) can lower heap images the way the reference
+does. Reference paths are under `recompiler/` of the published emulator state. The emitter side
+(declarations, lowering) is not implemented here; the meter shows those modules under the gap
+`heap image (emitter)`.
+
+Per root image, `ImageResource::indirect: Option<IndirectImage>` (filled by
+`psvi_shc_ir::indirect::fill_indirect` from the draw's specialization, both resource sources; the
+reference copies the same fields in ApplyResourceSpecialization, ir/passes/ResourceMaterialization.cpp
+:2361-2392, and creates heap roots at :885-910). A root is an image whose specialization
+`indirect_root` is its own index. Fields, named after the reference `ImageResource`
+(ir/ShaderIR.h:243-250):
+- `heap`: a resident image heap (slot words) rather than a descriptor table.
+- `indirect_mapping_offset`: flattened-SRT word index of the mapping. Heap: word +0 = slot count,
+  +1/+2 = low/high word of the slot table's device address (ResourceMaterialization.cpp:902-903).
+- `indirect_search_iterations`: tables only.
+- `indirect_resources`: every image of the specialized list whose `indirect_root` is the root, in
+  index order; `[0]` is the root itself. Heap: `[k + 1]` is the image of slot kind `k`. Each entry
+  (`IndirectCandidate`) has its index in the specialized list (candidates are appended after the
+  translated images) and the facts that pick its descriptor type: `numeric_class`, `dimension`,
+  `cube`, `depth_compare`, `storage`, `mip_count` (heap kinds: ImageHeapResource,
+  ResourceMaterialization.cpp:2309-2323; DescriptorBindingForImage, ir/ShaderIR.h:652-700).
+
+Per operation on a root, `IrProgram::image_keys[op value id] = key` (and `sampler_keys` for a root
+sampler): the reference resource handle's `Arg(0)` (ir/passes/ResourceTracking.cpp:620-688). It is
+a byte key: `index = key >> 2`; `u32::MAX` selects the trailing null slot. The key instructions are
+ordinary IR emitted right before the operation by `psvi_shc_ir::indirect::materialize_keys` from
+the table read's dynamic offset `d = offset & ~3` (the read's `Arg(1)`): V# table / heap
+`d <= d + (imm & ~3) ? d + (imm & ~3) : MAX` (:656-658), address table
+`table_offset <= d ? d - table_offset : MAX` (:652-654, needs the plan), sampler
+`(offset >> ctz(stride)) << 2` (:647-651, needs the plan). Selector keys of non-heap tables are
+not derived yet: such operations get the IR gap `indirect image/sampler key not derived (IR)`.
+
+What the emitter has to do with them (reference):
+- Declarations: per heap kind image (an `indirect_resources` entry other than `[0]`), one array of
+  its descriptor type with `image_heap::CAPACITY` (262144) elements at set `image_heap::SET` (1),
+  binding `image_heap::BINDING` (0), all kinds aliasing that binding; one array per binding kind
+  (backend/spirv/spirvEmitterModule.cpp:255-262, ir/ShaderIR.h:564-572); heap images take no set-0
+  element (`continue` at :262).
+- Slot word (EmitImageHeapEntry, backend/spirv/spirvEmitterMemoryHelpers.cpp:63-81):
+  `index = min(key >> 2, srt[mapping + 0])`, address = `(srt[mapping + 2] << 32 | srt[mapping + 1])
+  + 4 * index`, one aligned 4-byte physical load.
+- Selection (EmitImageAccess, backend/spirv/spirvEmitterImage.cpp:689-701): with one kind the slot
+  word is the element of `indirect_resources[1]`'s array; otherwise `element = word & 0xFFFFF`,
+  `kind = word >> 20` (`image_heap::KIND_SHIFT`) and a switch over the kinds accesses
+  `indirect_resources[kind + 1]`'s array at `element` (NonUniform; spirvEmitterAnalysis.cpp:157-175).
+
+Example: `crates/psvi-shc-ir/tests/heap_image.rs` builds an IR with one heap root and two kinds.
+
 ## Known semantic gaps (open)
 
 Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet the reference's semantics):

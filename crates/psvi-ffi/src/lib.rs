@@ -44,6 +44,8 @@ pub mod live;
 #[cfg(feature = "render")]
 pub mod callprog;
 #[cfg(feature = "render")]
+pub mod oracle_guard;
+#[cfg(feature = "render")]
 pub mod heap;
 pub mod engine;
 mod ffi;

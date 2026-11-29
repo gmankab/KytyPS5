@@ -25,7 +25,15 @@
 //!   tainting the op's writes (offline evaluation of cold starts; live it stalls first sights).
 //! - `PSVI_RENDER_FRAME_WRITEBACK=1` (with `defer`): at each frame end the GPU-written ranges
 //!   of the frame's rendered ops are written back into guest memory too.
-//! - `PSVI_RENDER_UNIT_OPS` = largest planning unit in ops (default 4096).
+//! - `PSVI_RENDER_UNIT_OPS` = largest planning unit in ops, also inside segments (default 64
+//!   while scenes are new: a hang names its small op range; GPU rules after the 17:19 reboot).
+//! - `PSVI_RENDER_SUBMIT_WAIT` (default 1): every unit is waited for (fence) before the next one
+//!   is built; `0` off. `PSVI_RENDER_PRESUBMIT_OPS` (default 1): the pre-submit line lists the
+//!   unit's ops; `0` off.
+//! - `PSVI_RENDER_ORACLE=<oracle dir>` (offline replay only): every stage is checked against the
+//!   reference's snapshot (module, flattened-SRT pointer words, buffer bases) before lowering;
+//!   a mismatch refuses the op. The descriptor guard (V# base in mapped guest memory, plausible
+//!   strided extent) is always on (`PSVI_RENDER_DESC_GUARD=0` off, diagnostics only).
 //! - `PSVI_RENDER_OUT` = directory for the pre-submit log (GPU rule 5) and PSVI's screenshots
 //!   (required).
 //! - `PSVI_RENDER_VALIDATION=1`: Vulkan validation layer on the rendering device.
@@ -129,7 +137,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
             ));
         }
     };
-    let unit_ops = num(&get, "PSVI_RENDER_UNIT_OPS", 4096usize, |n| *n > 0)?;
+    let unit_ops = num(&get, "PSVI_RENDER_UNIT_OPS", 64usize, |n| *n > 0)?;
     let store = get("PSVI_SHADER_STORE")
         .map(std::path::PathBuf::from)
         .ok_or("PSVI_RENDER=1 needs PSVI_SHADER_STORE (the translator's store)")?;
@@ -258,7 +266,7 @@ mod tests {
         ]))
         .unwrap();
         let RenderSwitch::On(c) = on else { panic!() };
-        assert_eq!((c.unit_ops, c.store.to_str(), c.out.to_str()), (4096, Some("/x"), Some("/o")));
+        assert_eq!((c.unit_ops, c.store.to_str(), c.out.to_str()), (64, Some("/x"), Some("/o")));
         assert_eq!((c.resolve_threads, c.shot_seconds(), c.validation), (4, 10.0, false));
         assert!(!c.defer);
         let RenderSwitch::On(d) = parse(env(&[

@@ -224,6 +224,38 @@ pub fn int_cases() -> Vec<Case> {
     v.extend(iv("v_max3_u32", "VMax3U32", mn, "v_max3_u32 v10, v1, v2, v3", &[1, 2, 3], 10, &[IE, IE, IE], 1, &|i, _| i[0].max(i[1]).max(i[2])));
     v.extend(iv("v_sad_u32", "VSadU32", "frontend/translate/Integer.cpp:290-297", "v_sad_u32 v10, v1, v2, v3", &[1, 2, 3], 10, &[IE, IE, IE], 1, &|i, _| i[0].abs_diff(i[1]).wrapping_add(i[2])));
     v.extend(iv("v_mov_b32", "VMovB32", "frontend/translate/Control.cpp:280-286", "v_mov_b32 v10, v1", &[1], 10, &[IE], 1, &|i, _| i[0]));
+    // SHCWAVE (GPU finding F5): VOP3 neg/abs turn V_MOV_B32 into a float move
+    // (llvm-mc refuses the modifiers on v_mov_b32: raw VOP3 words, abs = word 0 bit 8, neg = word 1 bit 29)
+    for (asm, f) in [
+        (".dwords 0xd581000a 0x22010101 ; v_mov_b32_e64 v10, -v1", (|x: u32| x ^ 0x8000_0000) as fn(u32) -> u32),
+        (".dwords 0xd581010a 0x02010101 ; v_mov_b32_e64 v10, |v1|", |x: u32| x & 0x7fff_ffff),
+        (".dwords 0xd581010a 0x22010101 ; v_mov_b32_e64 v10, -|v1|", |x: u32| x | 0x8000_0000),
+    ] {
+        v.extend(iv(asm, "VMovB32", "frontend/translate/Control.cpp:280-286 (float modifiers make V_MOV_B32 an F32 move)", asm, &[1], 10, &[FE], 1, &move |i, _| f(i[0])));
+    }
+    // SHCWAVE (GPU finding F7): 64-bit VALU shifts, count & 63, every count 0..63 (+ bit 6 set)
+    {
+        let cnt: Vec<u32> = (0..LANES as u32).map(|l| l | if l % 3 == 0 { 0x40 } else { 0 }).collect();
+        let lo: Vec<u32> = (0..LANES as u32).map(|l| 0x89ab_cdef ^ l.wrapping_mul(0x0101_0101)).collect();
+        let hi: Vec<u32> = (0..LANES as u32).map(|l| 0xf123_4567u32.wrapping_add(l * 0x1111)).collect();
+        let cite = "frontend/translate/Vector.cpp:590-598 (64-bit shifts, reversed operands, count & 63)";
+        for (asm, op, f) in [
+            ("v_lshrrev_b64 v[10:11], v1, v[2:3]", "VLshrrevB64", (|x: u64, s: u32| x >> s) as fn(u64, u32) -> u64),
+            ("v_lshlrev_b64 v[10:11], v1, v[2:3]", "VLshlrevB64", |x: u64, s: u32| x << s),
+            ("v_ashrrev_i64 v[10:11], v1, v[2:3]", "VAshrrevI64", |x: u64, s: u32| ((x as i64) >> s) as u64),
+        ] {
+            let r: Vec<u64> = (0..LANES).map(|l| f(u64::from(hi[l]) << 32 | u64::from(lo[l]), cnt[l] & 63)).collect();
+            v.push(
+                Case::new(asm, Class::ValuInt, op, cite)
+                    .asm(&[asm])
+                    .vin(1, cnt.clone())
+                    .vin(2, lo.clone())
+                    .vin(3, hi.clone())
+                    .want(Expect::Vgpr(10, r.iter().map(|x| *x as u32).collect(), Cmp::Exact))
+                    .want(Expect::Vgpr(11, r.iter().map(|x| (x >> 32) as u32).collect(), Cmp::Exact)),
+            );
+        }
+    }
     // V_CNDMASK_B32 with VCC and with an SGPR mask computed by a compare (Integer.cpp:576-588)
     let cnd = "frontend/translate/Integer.cpp:576-588 (V_CNDMASK: S1 where the mask bit is set, else S0)";
     for (k, vcc) in [0x0123_4567_89ab_cdefu64, 0, u64::MAX].into_iter().enumerate() {

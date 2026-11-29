@@ -12,6 +12,7 @@
 //! - [`tex`]: textures (golden / GPU-state inputs, detiled guest textures) and samplers.
 //! - [`frame`]: the run: plan -> record -> submit -> readback -> compare.
 //! - [`report`], [`safety`]: comparison/PNGs; CPU caps, kernel-log watch.
+//! - [`srt`]: flattened SRTs against the reference's (pointer-like words; the SRT guard).
 //! - [`upstream`]: side effects of skipped passes (upstream-missing passes).
 //! - [`summary`]: whole-frame summary, ratchet file, progress meter.
 #![forbid(unsafe_code)]
@@ -27,6 +28,7 @@ pub mod modules;
 pub mod pipes;
 pub mod report;
 pub mod safety;
+pub mod srt;
 pub mod summary;
 pub mod tex;
 pub mod upstream;

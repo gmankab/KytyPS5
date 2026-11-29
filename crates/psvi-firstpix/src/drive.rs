@@ -385,6 +385,7 @@ fn apply_cp(map: &GuestMap<'_>, w: &CpWrite) -> Option<(u64, u64)> {
 /// Scans the capture, then resolves the ops whose oracle ordinals are `want` (ascending), and
 /// (with `resolve_prefix`) every earlier op of the same frame so the stage's persistent state
 /// (GPU-written ranges, heap model) has seen them.
+#[allow(clippy::too_many_arguments)]
 pub fn drive<'c>(
     cap: &'c Capture,
     oracle_ops: &[psvi_oracle::OpRecord],
@@ -444,6 +445,7 @@ pub fn drive<'c>(
         }
     })
     .map_err(|e| Error::Stage(format!("scan: {e}")))?;
+    notes.push(crate::safety::rss_line(&format!("after scan ({} ops, {} segments)", ops.len(), segs.len())));
 
     // ---- oracle ordinal -> scan op (identity only) ----
     let mut by_packet: HashMap<u64, VecDeque<usize>> = HashMap::new();
@@ -492,6 +494,7 @@ pub fn drive<'c>(
         .collect();
     let waits = memory_waits(cap);
     let no_waits = Vec::new();
+    notes.push(crate::safety::rss_line("after chain scan"));
 
     // ---- resolve ----
     let registry = Registry::from_capture(cap);
@@ -1271,6 +1274,11 @@ pub fn drive<'c>(
             r.values().map(Vec::len).sum::<usize>()
         ));
     }
+    notes.push(crate::safety::rss_line(&format!(
+        "after resolve ({} guest pages populated, {} MiB)",
+        map.populated_pages().len(),
+        map.populated_bytes() >> 20
+    )));
     out_ops.sort_by_key(|o| o.ordinal);
     Ok(Driven {
         ops: out_ops,

@@ -113,6 +113,110 @@ pub struct ReferenceInputs<'a> {
     pub specialization: &'a [u8],
     /// Push-constant window `[begin, end)` in dwords no earlier stage has taken.
     pub push_window: [u32; 2],
+    /// Where the module's resources come from (SHC6).
+    pub resources: ResourceSource<'a>,
+}
+
+/// Where a module's resource lists and each memory operation's resource come from (SHC6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResourceSource<'a> {
+    /// This compiler's own resource discovery (the long-term path: cheap walk plans need the
+    /// compiler to control how resources are reached).
+    #[default]
+    Own,
+    /// The reference translator's resource plan for this program (the bytes of
+    /// `kyty_shader_plan_serialize`): every guest memory instruction takes the resource the
+    /// reference tracked for it, so the resource lists are the reference's by construction
+    /// (`psvi_shc_ir::refplan`). Makes compilation depend on the reference library's output
+    /// (once per program, not per draw).
+    ReferencePlan(&'a [u8]),
+}
+
+/// Decodes the reference plan bytes into the IR's plain data (`psvi_walk::old::decode`, the
+/// store format's `IoPlan`, ResourceMaterialization.cpp:2634-2645).
+pub fn reference_resources(plan: &[u8]) -> Result<psvi_shc_ir::refplan::ReferenceResources, Error> {
+    use psvi_shc_ir::refplan::{RefBuffer, RefImage, RefMemoryEntry, RefSampler, ReferenceResources};
+    let p = psvi_walk::old::decode::decode(plan).map_err(|e| Error::Argument(format!("reference plan: {e}")))?;
+    Ok(ReferenceResources {
+        entries: p
+            .memory_info
+            .iter()
+            .map(|m| RefMemoryEntry {
+                kind: m.kind,
+                resource: m.words[0],
+                sampler: m.words[1],
+                offset: m.words[2],
+                secondary_offset: m.words[3],
+                dmask: m.words[4],
+                data_bits: m.words[6],
+                component_index: m.words[7],
+                image_sample_flags: m.words[11],
+                typed: m.flags[2],
+                formatted: m.flags[3],
+                idxen: m.flags[7],
+                offen: m.flags[8],
+                planning_only: m.flags[10],
+            })
+            .collect(),
+        // BufferResource bools (ShaderIR.h:199-206): read, written, atomic, formatted, scalar,
+        // live, raw, heap_rows
+        buffers: p
+            .buffers
+            .iter()
+            .map(|b| RefBuffer { read: b.b[0], written: b.b[1], atomic: b.b[2], formatted: b.b[3], scalar: b.b[4], live: b.b[5] })
+            .collect(),
+        // ImageResource (ShaderIR.h:225-246): class 2 = Storage (ValueOpcodes.h:23); bools read,
+        // written, atomic, atomic64, unfiltered_access_only, sample_access_only, depth_compare,
+        // skip_degamma, cube, r128, heap, clamp_half_float
+        images: p
+            .images
+            .iter()
+            .map(|i| RefImage {
+                storage: i.resource_class == 2,
+                dimension: i.dimension,
+                mip_dynamic: i.mip_mode == 1,
+                read: i.b[0],
+                written: i.b[1],
+                atomic: i.b[2],
+                depth_compare: i.b[6],
+                cube: i.b[8],
+                r128: i.b[9],
+            })
+            .collect(),
+        // SamplerResource bools (ShaderIR.h:423-426): force_point_filtering, depth_compare,
+        // integer_border, gather_lod
+        samplers: p.samplers.iter().map(|s| RefSampler { depth_compare: s.b[1] }).collect(),
+        sampled_pairs: p.sampled_pairs.iter().map(|q| (q[0], q[1])).collect(),
+        // SrtRead (ShaderIR.h:894-899): the kept read (its MemoryFlags: index | pc << 32,
+        // ValueOpcodes.h:63-67) and its slot
+        srt_reads: p
+            .srt_reads
+            .iter()
+            .filter_map(|&(v, slot)| match v {
+                psvi_walk::old::decode::Val::Inst(k) => p.insts.get(k as usize).map(|i| (i.flags as u32, slot)),
+                _ => None,
+            })
+            .collect(),
+        srt_words: p.srt_reads.len() as u32,
+        // SHC7: the root's indirect descriptor (DescriptorSource::IndirectDescriptor): the key
+        // forms of ResourceTracking.cpp:628-662
+        image_tables: p.images.iter().map(|i| table_facts(&p, i.source)).collect(),
+        sampler_tables: p.samplers.iter().map(|s| table_facts(&p, s.source)).collect(),
+    })
+}
+
+fn table_facts(p: &psvi_walk::old::decode::Plan, source: u32) -> Option<psvi_shc_ir::indirect::TableFacts> {
+    let ind = p.descriptor_sources.get(source as usize)?.indirect.as_ref()?;
+    let table = p.descriptor_sources.get(ind.table_source as usize)?;
+    Some(psvi_shc_ir::indirect::TableFacts {
+        address_table: table.dword_count == 2,
+        table_offset: ind.table_offset,
+        table_stride: ind.table_stride,
+        // the key is the table read's offset when the tracker kept the read (`table_read`): no
+        // selector key, or the V# heap branch that keeps it (table_scalar,
+        // ResourceTracking.cpp:4201-4207); selector keys of other tables are not derived
+        read_offset_key: !ind.indexed && ind.pointer_table.is_none() && (ind.selector.is_none() || ind.table_scalar),
+    })
 }
 
 impl ReferenceInputs<'_> {
@@ -187,6 +291,7 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
         run_optimizations: true,
         mesh: None,
         mode,
+        keep_scalar_reads_split: matches!(input.reference.resources, ResourceSource::ReferencePlan(_)),
     };
     if input.stage == Stage::Mesh {
         // mesh stage (SHCMESH): the launch facts live in the vertex input info; the workgroup
@@ -197,6 +302,29 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
         cfg.mesh = Some(m);
     }
     let mut ir = translate_program(&decoded, &cfg)?;
+    let mut plan_refs = None;
+    if let ResourceSource::ReferencePlan(bytes) = input.reference.resources {
+        let refs = reference_resources(bytes)?;
+        let fetch = matches!(input.stage, Stage::Vertex | Stage::Mesh);
+        let pcs = psvi_shc_ir::refplan::pair_entries(&decoded, &refs.entries, fetch)
+            .map_err(|e| SafeReason::ResourceDiscovery(format!("reference plan: {e}")))?;
+        // slots first: a read the reference planned names no buffer
+        psvi_shc_ir::refplan::apply_srt(&mut ir, &refs, &pcs)?;
+        psvi_shc_ir::refplan::apply(&mut ir, &refs, &pcs)?;
+        // reads the reference planned are slot reads now: their address / descriptor
+        // computations are dead (and must not count as user-data uses of the shader data)
+        // a descriptor read from memory is the walker's (the reference's descriptor source
+        // reads it per draw): its load does not stay in the module and does not make its buffer
+        // live (ShaderInfoCollection.cpp:296-315 sees only the instructions left after
+        // materialization)
+        for b in &mut ir.blocks {
+            b.insts.retain(|i| !matches!(i.op, psvi_shc_ir::IrOp::DescriptorUse(_)));
+        }
+        psvi_shc_ir::opt::eliminate_dead_code(&mut ir);
+        psvi_shc_ir::opt::propagate_uniformity(&mut ir);
+        psvi_shc_ir::opt::recompute_device_address_access(&mut ir);
+        plan_refs = Some(refs);
+    }
     ir.push_window = input.reference.push_window;
     if input.stage == Stage::Pixel {
         // SHCBIND: interpolator mapping and render-target classes for the stage interface
@@ -207,6 +335,20 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
     if ir.specialization.is_none() {
         ir.gaps.insert("specialization not decodable".into());
     }
+    // SHC7: heap / descriptor-table roots and the key of every operation on one (README
+    // "Image heap: IR contract for the emitter")
+    psvi_shc_ir::indirect::fill_indirect(&mut ir);
+    let tables = |l: Option<&Vec<Option<psvi_shc_ir::indirect::TableFacts>>>, r: u32| l.and_then(|l| l.get(r as usize).copied().flatten());
+    let missing = psvi_shc_ir::indirect::materialize_keys(
+        &mut ir,
+        &|r| tables(plan_refs.as_ref().map(|p| &p.image_tables), r),
+        &|r| tables(plan_refs.as_ref().map(|p| &p.sampler_tables), r),
+    );
+    if missing != 0 {
+        ir.gaps.insert("indirect image/sampler key not derived (IR)".into());
+    }
+    psvi_shc_ir::opt::eliminate_dead_code(&mut ir);
+    psvi_shc_ir::opt::propagate_uniformity(&mut ir);
     let plan = ResourcePlan::from_ir(&ir);
     Ok(Program { ir, plan })
 }

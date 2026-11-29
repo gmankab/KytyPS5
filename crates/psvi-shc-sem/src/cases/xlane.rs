@@ -429,5 +429,54 @@ pub fn cases() -> Vec<Case> {
             .exec(0x7fff_ffff_ffff_ffff)
             .want(Expect::Sgpr(30, 2)),
     );
+    v.extend(movrel_cases());
+    v
+}
+
+/// SHCWAVE (GPU finding F6): V_MOVRELS/V_MOVRELD index every VGPR from the base up to the
+/// highest register the program names; M0 past them reads v0 / writes nothing; EXEC-masked.
+fn movrel_cases() -> Vec<Case> {
+    let rs = "frontend/translate/Control.cpp:410-441 (V_MOVRELS: v[base+M0] up to the VGPR limit, v0 past it)";
+    let rd = "frontend/translate/Control.cpp:443-468 (V_MOVRELD: v[base+M0] = S0 in EXEC lanes, up to the VGPR limit)";
+    let lane: Vec<u32> = (0..LANES as u32).collect();
+    let exec = 0xffff_0000_f0f0_ffffu64;
+    let mut v = Vec::new();
+    v.push(
+        Case::new("v_movreld_b32 m0=20 under partial EXEC", Class::CrossLane, "VMovreldB32", rd)
+            .asm(&["v_mov_b32 v30, 0", "s_mov_b32 m0, 20", "v_movreld_b32 v1, v0"])
+            .exec(exec)
+            .want(Expect::Vgpr(21, (0..LANES).map(|l| if exec >> l & 1 != 0 { l as u32 } else { 0 }).collect(), Cmp::Exact))
+            .want(Expect::Vgpr(1, vec![0; LANES], Cmp::Exact)),
+    );
+    v.push(
+        Case::new("v_movrels_b32 m0=18", Class::CrossLane, "VMovrelsB32", rs)
+            .asm(&["v_add_nc_u32 v20, 7, v0", "s_mov_b32 m0, 18", "v_movrels_b32 v10, v2"])
+            .want(Expect::Vgpr(10, lane.iter().map(|l| l + 7).collect(), Cmp::Exact)),
+    );
+    v.push(
+        Case::new("v_movrels_b32 m0 past the VGPR limit reads v0", Class::CrossLane, "VMovrelsB32", rs)
+            .asm(&["v_mov_b32 v5, 1", "s_mov_b32 m0, 40", "v_movrels_b32 v10, v2"])
+            .want(Expect::Vgpr(10, lane.clone(), Cmp::Exact)),
+    );
+    v.push(
+        Case::new("v_movreld_b32 in a uniform loop over 25 registers", Class::CrossLane, "VMovreldB32", rd)
+            .asm(&[
+                "s_mov_b32 s5, 0",
+                "v_mov_b32 v30, 0",
+                "L:",
+                "s_mov_b32 m0, s5",
+                "v_add_nc_u32 v31, s5, v0",
+                "v_movreld_b32 v1, v31",
+                "s_add_u32 s5, s5, 1",
+                "s_cmp_lt_u32 s5, 25",
+                "s_cbranch_scc1 @L",
+                "s_mov_b32 m0, 19",
+                "v_movrels_b32 v29, v1",
+            ])
+            .want(Expect::Vgpr(1, lane.clone(), Cmp::Exact))
+            .want(Expect::Vgpr(17, lane.iter().map(|l| l + 16).collect(), Cmp::Exact))
+            .want(Expect::Vgpr(25, lane.iter().map(|l| l + 24).collect(), Cmp::Exact))
+            .want(Expect::Vgpr(29, lane.iter().map(|l| l + 19).collect(), Cmp::Exact)),
+    );
     v
 }

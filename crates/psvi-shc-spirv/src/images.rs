@@ -385,7 +385,8 @@ impl ImageDecls {
         // (reading slot words via BDA and extracting element indices) is not yet lowered.
         // The operations emit zeros for heap images until the slot computation is implemented.
         if self.slots.contains(&Err(NoSlot::Heap)) {
-            g.push("image heap slot buffer access (slot word read + element index extraction)");
+            // the heap lowering is the emitter's (README "Image heap: IR contract for the emitter")
+            g.push("heap image (emitter)");
         }
         if self.slots.contains(&Err(NoSlot::Refused)) {
             g.push("image kind the reference refuses");

@@ -99,9 +99,8 @@ that and have NOT run on the GPU; neither has the contract path itself beyond pa
   emulator writes them back (gold-1b: call 19462, in frame 1); before that it holds the capture
   start's bytes, which the frame's GPU work never saw (pass 15 alone hung the ring in ops
   1513..1520 reading such bytes).
-- `--repeat`: the readback and staging buffers of the last batch are kept until the repeats
-  finished (they were freed before: GPU fault at address 0 in "repeat timing run 2"); a split
-  last pass is not repeated.
+- `--repeat` was REMOVED (it faulted the GPU at "repeat timing run 2" and timed the harness's
+  own rendering path): timing runs go through `psvi-render-replay --repeat N` (shared renderer).
 - `--frame F --pass N`: the frame's passes up to N only. `PSVI_FP_EXCLUDE_PASSES=a,b` (frame
   mode): passes kept off the GPU (one that hung the ring); their dependants are upstream-missing.
 
@@ -129,4 +128,18 @@ shader store of the same run (`PSVI_SHADER_STORE=<..>/_PipelineCache`).
 
 Validation is on by default. Without `VK_LAYER_KHRONOS_validation` installed (Arch:
 `vulkan-validation-layers`) the run prints a WARNING and continues without it;
-`--no-validation` turns it off explicitly (also for timing with `--repeat`).
+`--no-validation` turns it off explicitly .
+
+## Shared renderer first, SRT guard on (2026-11-29, FRAME9)
+
+- The whole-frame result goes through the SHARED renderer: `psvi-render-replay` (crate psvi-replayd)
+  = this crate's drive + golden comparison + `psvi_backend::render`. This harness stays the
+  diagnostic front end (drive, oracle tools, pictures, `--no-gpu`, `--spirv-override`, `--pass`).
+- SRT guard (module `srt`): a stage whose flattened SRT differs from the reference's in a
+  POINTER-LIKE word (a word pair forming an address in mapped guest memory) is refused; ON by
+  default here and in psvi-render-replay (`PSVI_FP_SRT_STRICT=0` / `--no-srt-strict` turn it off).
+  Host-side words (image-heap slot addresses) do not count.
+- psvi-render-replay `--from-capture 15 --gpu-memory-call C`: the pass stays off the GPU, its buffer
+  outputs come from the capture's memory at call C (`Lowering::host_provided` untaints them), its
+  targets from golden; `--unit-ops 64` (default) units, each waited for; METER and SHORTCUTS lines.
+- RSS lines (`RSS <stage>: ... anon/file`) in the drive notes and at the run's end.
