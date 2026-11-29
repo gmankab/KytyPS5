@@ -280,6 +280,17 @@ pub struct FrameStats {
     /// Unflagged ops whose late walk differs only through later CP data writes (and late CPU
     /// writes): ring reuse, not GPU results.
     pub late_cp_explained: usize,
+    /// [`Self::late_unflagged_differ`] ops whose release-time result also differs from the
+    /// oracle (the missed dependences).
+    pub late_unflagged_differ_inexact: usize,
+    /// Uniform fills: detected (buffer, image), oracle-consumed ops (status 14), detected and
+    /// consumed, detected but executed by the reference, consumed but not detected.
+    pub fill_detected: [usize; 2],
+    pub fill_consumed: usize,
+    pub fill_agree: usize,
+    pub fill_extra: usize,
+    pub fill_missed: usize,
+    pub fill_examples: Vec<String>,
     pub late_examples: Vec<String>,
     /// Self-check failures per bit (`work::check`): all compared stages / stages that equal
     /// the oracle (false alarms).
@@ -1155,7 +1166,9 @@ pub fn run(
                                     CpWrite::Fill { dst, bytes, .. } => {
                                         a >= *dst && a < dst + u64::from(*bytes)
                                     }
-                                    CpWrite::Copy { .. } => false,
+                                    CpWrite::Copy { dst, bytes, .. } => {
+                                        a >= *dst && a < dst + u64::from(*bytes)
+                                    }
                                 }
                         })
                 };
@@ -1209,6 +1222,9 @@ pub fn run(
                     }
                 }
                 fstats.late_unflagged_differ += usize::from(gpu);
+                // A late difference on an op whose release walk equals the oracle is no missed
+                // dependence (e.g. a descriptor ring the command processor rewrites later).
+                fstats.late_unflagged_differ_inexact += usize::from(gpu && !op_exact);
                 fstats.late_unflagged_differ_cpu += usize::from(cpu && !gpu);
             }
         }
@@ -1238,6 +1254,35 @@ pub fn run(
                     r.slots[0].program_key_hash, r.slots[0].module_id
                 ))
             );
+        }
+        if let Some(f) = &out.fill {
+            fstats.fill_detected[usize::from(f.kind == crate::fill::FillKind::Image)] += 1;
+        }
+        if let Some(r) = orec {
+            let consumed = r.status == crate::oracle::STATUS_CONSUMED;
+            fstats.fill_consumed += usize::from(consumed);
+            match (consumed, &out.fill) {
+                (true, Some(_)) => fstats.fill_agree += 1,
+                (false, Some(f)) => {
+                    fstats.fill_extra += 1;
+                    if fstats.fill_examples.len() < ex {
+                        fstats.fill_examples.push(format!(
+                            "op {} detected {:?} {:#x}+{:#x}, oracle status {}",
+                            r.ordinal, f.kind, f.base, f.bytes, r.status
+                        ));
+                    }
+                }
+                (true, None) if matches!(op.op, Op::Dispatch(_)) => {
+                    fstats.fill_missed += 1;
+                    if fstats.fill_examples.len() < 2 * ex {
+                        fstats.fill_examples.push(format!(
+                            "op {} consumed by the reference, not detected",
+                            r.ordinal
+                        ));
+                    }
+                }
+                _ => {}
+            }
         }
         if let Some(r) = orec
             && dump_ops.contains(&r.ordinal)

@@ -239,6 +239,8 @@ pub struct WorkOp {
     pub bases: Span32,
     pub cwrites: Span32,
     pub pt_write: bool,
+    /// A uniform-fill dispatch the reference consumes (`crate::fill`).
+    pub fill: Option<crate::fill::ComputeFill>,
     /// The facts were computed (an op that returned early has none and needs none).
     pub facts: bool,
 }
@@ -562,6 +564,8 @@ impl Shared<'_> {
             ..Default::default()
         };
         let regs = &*it.regs;
+        // Group counts as dispatched, when CPU-known (uniform-fill detection).
+        let mut raw_groups: Option<[u32; 3]> = None;
         let kind = match *it.op {
             Op::Dispatch(d) => {
                 op.dispatch = true;
@@ -590,6 +594,7 @@ impl Shared<'_> {
                         indirect_args = 0;
                     }
                 }
+                raw_groups = (indirect_args == 0).then_some(g);
                 if g.contains(&0) && args == 0 {
                     op.zero = ZeroCheck::Always;
                     w.ops.push(op);
@@ -954,6 +959,32 @@ impl Shared<'_> {
                     continue;
                 }
             };
+            // Uniform fill (reference: consumed instead of executed; dispatches only, CPU-known
+            // group counts).
+            if let (Op::Dispatch(d), Some(cf)) = (it.op, sd.compute)
+                && let Some(groups) = raw_groups
+            {
+                let uf = out.uniform_fill();
+                if uf.kind != 0 {
+                    let bufs: Vec<[u32; 4]> = out
+                        .buffers()
+                        .iter()
+                        .map(|b| [b.dwords[0], b.dwords[1], b.dwords[2], b.dwords[3]])
+                        .collect();
+                    let imgs: Vec<[u32; 8]> = out.images().iter().map(|t| t.dwords).collect();
+                    op.fill = crate::fill::detect(
+                        &uf,
+                        &bufs,
+                        &imgs,
+                        &crate::fill::Dispatch {
+                            initiator: d.initiator,
+                            groups,
+                            threads: cf.threads_num,
+                        },
+                        out.has_specialization_reads(),
+                    );
+                }
+            }
             // FindModule over the compiled modules (known from the recipes); a call program's
             // module is compiled live: its id includes the linked function code.
             let spec = out.specialization();

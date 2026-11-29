@@ -59,17 +59,30 @@ fn print_frame(f: u32, s: &FrameStats) {
     );
     if s.late_ops > 0 {
         println!(
-            "    late-memory check: {} ops, {} flagged GPU-dependent ({:.1}%); unflagged whose late walk differs: {} (GPU/other bytes), {} (late CPU writes only), {} (later CP data writes)",
+            "    late-memory check: {} ops, {} flagged GPU-dependent ({:.1}%); unflagged whose late walk differs: {} (GPU/other bytes), {} (late CPU writes only), {} (later CP data writes); unflagged with a late difference that also differ from the oracle: {}",
             s.late_ops,
             s.late_flagged,
             pct(s.late_flagged, s.late_ops),
             s.late_unflagged_differ,
             s.late_unflagged_differ_cpu,
-            s.late_cp_explained
+            s.late_cp_explained,
+            s.late_unflagged_differ_inexact
         );
         for e in &s.late_examples {
             println!("        {e}");
         }
+    }
+    println!(
+        "    uniform fills: detected buffer {} image {}; oracle consumed {}: detected {}, missed {}; detected but executed by the reference {}",
+        s.fill_detected[0],
+        s.fill_detected[1],
+        s.fill_consumed,
+        s.fill_agree,
+        s.fill_missed,
+        s.fill_extra
+    );
+    for e in &s.fill_examples {
+        println!("        {e}");
     }
     println!(
         "    self-checks failed (all / on stages equal to the oracle): {}",

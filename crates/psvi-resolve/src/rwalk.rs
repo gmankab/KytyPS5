@@ -183,6 +183,40 @@ impl<'a> Out<'a> {
             Out::R(o, _) => Descs::R(o.samplers()),
         }
     }
+    /// The walk's uniform-fill result.
+    pub fn uniform_fill(&self) -> crate::fill::UniformFill {
+        match self {
+            Out::C(o) => {
+                let u = o.uniform_fill();
+                crate::fill::UniformFill {
+                    kind: u.kind,
+                    resource: u.resource,
+                    group_stride: u.group_stride,
+                    words: u.words,
+                    value: u.value,
+                    bounded_elements: u.bounded_elements,
+                }
+            }
+            Out::R(o, _) => {
+                let u = o.uniform_fill();
+                crate::fill::UniformFill {
+                    kind: u.kind,
+                    resource: u.resource,
+                    group_stride: u.group_stride,
+                    words: u.words,
+                    value: u.value,
+                    bounded_elements: u.bounded_elements,
+                }
+            }
+        }
+    }
+    /// The walk read memory for the specialization.
+    pub fn has_specialization_reads(&self) -> bool {
+        match self {
+            Out::C(o) => !o.specialization_reads().is_empty(),
+            Out::R(o, _) => !o.specialization_reads().is_empty(),
+        }
+    }
     pub fn flattened_srt(&self) -> &'a [u32] {
         match self {
             Out::C(o) => o.flattened_srt(),
@@ -311,7 +345,9 @@ pub fn stage_from_rust(
         .iter()
         .enumerate()
         .map(|(k, d)| {
-            let r = root_of(k, access.len(), &|s| s.buffers.get(k).map(|x| x.indirect_root));
+            let r = root_of(k, access.len(), &|s| {
+                s.buffers.get(k).map(|x| x.indirect_root)
+            });
             let (address, bytes) = vsharp_range(&d.dwords);
             BufferRange {
                 address,

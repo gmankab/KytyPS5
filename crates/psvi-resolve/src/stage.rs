@@ -68,6 +68,8 @@ pub struct OpOutcome {
     pub segment: Option<ResolvedSegment>,
     /// Failed self-checks (`work::check` bits, all stages and the op-level checks).
     pub checks: u32,
+    /// A uniform-fill dispatch the reference consumes instead of executing (`crate::fill`).
+    pub fill: Option<crate::fill::ComputeFill>,
 }
 
 /// Counters of a stage instance.
@@ -126,6 +128,8 @@ pub struct OpResult {
     pub details: Vec<StageDetail>,
     /// Failed self-checks (`work::check` bits).
     pub checks: u32,
+    /// A uniform-fill dispatch the reference consumes instead of executing (`crate::fill`).
+    pub fill: Option<crate::fill::ComputeFill>,
     /// GPU-dependent ops: the walk's loads that overlap the GPU-written set (what a consumer
     /// that defers the op must bring back from the GPU before it resolves the op again).
     pub gpu_loads: Vec<psvi_ir::resolved::GuestRange>,
@@ -880,6 +884,7 @@ impl<'p> ResolveStage<'p> {
         c.verify_diffs += u64::from(o.counters.verify_diffs);
         res.derive_error = o.derive_error.take();
         res.checks = o.checks;
+        res.fill = o.fill;
         if o.pt_write {
             self.cpu_owned.clear();
         }
@@ -1164,6 +1169,7 @@ impl<'p> ResolveStage<'p> {
         self.counters.verify_diffs += u64::from(o.counters.verify_diffs);
         res.derive_error = o.derive_error;
         res.checks = o.checks;
+        res.fill = o.fill;
         if !o.details.is_empty() {
             let s = o.details.start as usize;
             res.details = w.details.drain(s..s + o.details.len as usize).collect();
@@ -1361,6 +1367,7 @@ impl<'p> ResolveStage<'p> {
             heap_ns: 0,
             segment: None,
             checks: 0,
+            fill: None,
         };
         let r = UserDataRef {
             start: 0,
@@ -1394,6 +1401,7 @@ impl<'p> ResolveStage<'p> {
         outcome.derive_error = r.derive_error;
         outcome.stages = r.details;
         outcome.checks = r.checks;
+        outcome.fill = r.fill;
         let Some(k) = r.out else {
             return outcome;
         };

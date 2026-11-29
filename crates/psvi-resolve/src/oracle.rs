@@ -11,6 +11,8 @@ pub const SLOT_BYTES: usize = 0x50;
 pub const NONE64: u64 = u64::MAX;
 pub const NONE32: u32 = u32::MAX;
 pub const STATUS_EXECUTED: u32 = 0;
+/// A compute dispatch the reference consumed (uniform fill / meta clear) instead of executing.
+pub const STATUS_CONSUMED: u32 = 14;
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())

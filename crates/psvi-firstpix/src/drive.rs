@@ -112,18 +112,6 @@ impl TableSource for Tables<'_, '_> {
 const FAKE_SLOTS_HI: u32 = (psvi_resolve::heap::FAKE_SLOTS >> 32) as u32;
 const FAKE_SLOTS_LO: u32 = psvi_resolve::heap::FAKE_SLOTS as u32;
 
-/// A uniform buffer fill (kind 1, 1-4 dword elements of one replicated dword value) of `buffers[resource]`: (base, bytes, value).
-fn fill_of(uf: &psvi_shader::UniformFill, buffers: &[[u32; 4]]) -> Option<(u64, u64, u32)> {
-    if uf.kind != 1 || !(1..=4).contains(&uf.words) {
-        return None;
-    }
-    let d = buffers.get(uf.resource as usize)?;
-    let mut w = [0u32; 8];
-    w[..4].copy_from_slice(d);
-    let (base, bytes) = psvi_resolve::resolve::vsharp_range(&w);
-    (base != 0 && bytes != 0).then_some((base, bytes, uf.value))
-}
-
 /// Feeds a range of written guest memory to the mirror (page runs merged).
 fn heap_written(h: &HeapDrive<'_>, map: &GuestMap<'_>, pages: &[u64]) {
     let Ok(mut m) = h.mirror.lock() else { return };
@@ -1094,39 +1082,12 @@ pub fn drive_with<'c>(
         // The image heap answers the op's acquisitions (zero-work ops acquire nothing).
         let mut heap_requests = Vec::new();
         let mut heap_errors: Vec<(u8, String)> = Vec::new();
-        let mut uniform_fill = None;
-        // Dispatches without a heap: walk again for the translator's uniform-fill proof.
-        if matches!(op.op, Op::Dispatch(_)) && target.is_some() {
-            for st in out.stages.iter().filter(|st| st.heap.is_empty()) {
-                let Some(plan) = &st.plan else { continue };
-                let input = WalkInput {
-                    flags: 0,
-                    user_data: &st.desc.user_data,
-                    shader_base: st.desc.code_addr,
-                    memory: Some(&reader),
-                    workgroup_counts: st.desc.workgroup_counts,
-                    indirect_args_address: st.desc.indirect_args,
-                    image_heap: None,
-                    heap_rows: Some(&rows),
-                };
-                if let Ok(Ok(Some(f))) = WalkerGuard::scoped(use_map.guard_counts(), &load, || {
-                    scratch.walk(plan, &input).map(|w| {
-                        let uf = w.uniform_fill();
-                        if std::env::var_os("PSVI_FP_FILLS").is_some() && uf.kind != 0 {
-                            eprintln!("[psvi-firstpix] op index {i}: uniform fill {uf:?}");
-                        }
-                        let b: Vec<[u32; 4]> = w
-                            .buffers()
-                            .iter()
-                            .map(|d| [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]])
-                            .collect();
-                        fill_of(&uf, &b)
-                    })
-                }) {
-                    uniform_fill = Some(f);
-                }
-            }
-        }
+        // Uniform fill from resolve (the reference's dispatch/descriptor guards, psvi_resolve::fill;
+        // the stencil-image kind is not consumed here yet).
+        let uniform_fill = out
+            .fill
+            .filter(|f| f.kind == psvi_resolve::fill::FillKind::Buffer && target.is_some())
+            .map(|f| (f.base, f.bytes, f.value));
         if let (Some(h), Some(rop)) = (heap, out.op.as_mut()) {
             let b = target.map_or(heap_batch.unwrap_or(1), |o| (h.batch_of)(o));
             if heap_batch != Some(b) {
@@ -1172,12 +1133,7 @@ pub fn drive_with<'c>(
                 let mut acq = Vec::new();
                 src.drain(&mut acq);
                 let mine = match walked {
-                    Ok(Ok((m, uf))) => {
-                        if matches!(op.op, Op::Dispatch(_)) {
-                            uniform_fill = fill_of(&uf, &m.buffers);
-                        }
-                        m
-                    }
+                    Ok(Ok((m, _uf))) => m,
                     Ok(Err(e)) => {
                         heap_errors.push((st.desc.slot, format!("image heap re-walk failed: {e}")));
                         continue;

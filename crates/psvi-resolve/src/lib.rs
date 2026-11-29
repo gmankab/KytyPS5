@@ -10,6 +10,7 @@ pub mod aliasdep;
 pub mod census;
 pub mod chain;
 pub mod derive;
+pub mod fill;
 pub mod dirty;
 pub mod draw_state;
 pub mod heap;
