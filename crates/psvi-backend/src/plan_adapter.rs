@@ -33,6 +33,11 @@
 //! Guest buffer ranges from descriptors without a real size (`bytes >= UNBOUNDED_BYTES`) are
 //! capped at [`UNBOUNDED_CAP`], so they do not order unrelated ops. Overlap between an image and buffer accesses
 //! to the same bytes is not modelled yet (needs `psvi-cache` resource identity).
+//!
+//! Memory identity (`psvi_ir::alias`): guest-memory ranges and image addresses are taken in
+//! their canonical form from the resolved segment (`canonical_ranges`, `canonical_base`), so
+//! two guest addresses of one physical page are one resource and the planner orders them.
+//! Segments without canonical data (generation 0) are their own canonical form.
 
 use psvi_ir::plan::input::{
     self as pi, Access, AccessKind, Attachment, DepthUse, HostAction, ImageRange, Layout, OpKind,
@@ -280,7 +285,8 @@ impl PlanAdapter {
 
     fn accesses(&mut self, seg: &ResolvedSegment, w: &ShaderWork, id: OpId) {
         self.acc.clear();
-        for a in seg.op_accesses(w) {
+        for (k, a) in seg.op_accesses(w).iter().enumerate() {
+            let index = w.accesses.start as usize + k;
             let kind = kind_of(a.read, a.write);
             let flags = if a.host_only {
                 pi::access_flags::CPU_ONLY
@@ -333,8 +339,11 @@ impl PlanAdapter {
                         Usage::Storage
                     };
                     match a.image {
-                        Some((key, win)) => Access {
-                            res: self.image(key, id),
+                        Some((mut key, win)) => Access {
+                            res: {
+                                key.address = seg.canonical_base(key.address);
+                                self.image(key, id)
+                            },
                             range: Range::Image(image_range(&win, pi::aspect::COLOR)),
                             kind: if usage == Usage::Sampled {
                                 AccessKind::Read
@@ -350,20 +359,48 @@ impl PlanAdapter {
                     }
                 }
             };
+            // Guest-memory ranges in canonical form: an access whose memory is aliased becomes
+            // one access per canonical piece.
+            if let (GUEST_MEMORY, Range::Buffer { .. }) = (acc.res, acc.range)
+                && let psvi_ir::resolved::CanonRanges::Many(pieces) = seg.canonical_ranges(index)
+            {
+                for c in pieces {
+                    let mut p = acc;
+                    p.range = Range::Buffer {
+                        offset: c.range.address,
+                        len: c.range.bytes.clamp(1, len),
+                    };
+                    self.acc.push(p);
+                }
+                continue;
+            }
             self.acc.push(acc);
         }
     }
 
-    fn targets(&mut self, w: &ShaderWork, id: OpId, out: &mut PlanInput) -> (u32, DepthUse) {
+    fn targets(
+        &mut self,
+        seg: &ResolvedSegment,
+        w: &ShaderWork,
+        id: OpId,
+        out: &mut PlanInput,
+    ) -> (u32, DepthUse) {
+        let canon = |mut k: ImageKey| {
+            k.address = seg.canonical_base(k.address);
+            k
+        };
         let mut t = TargetSet::default();
         let mut depth = DepthUse::None;
         if let Some(rt) = &w.targets {
             for c in rt.color.iter().flatten() {
                 let slot = usize::from(c.slot.min(7));
-                let res = self.image(c.image, id);
-                let resolve = c
-                    .resolve
-                    .map(|(k, win)| (self.image(k, id), single_mip(&win, pi::aspect::COLOR)));
+                let res = self.image(canon(c.image), id);
+                let resolve = c.resolve.map(|(k, win)| {
+                    (
+                        self.image(canon(k), id),
+                        single_mip(&win, pi::aspect::COLOR),
+                    )
+                });
                 t.color[slot] = Some(Attachment {
                     res,
                     range: single_mip(&c.window, pi::aspect::COLOR),
@@ -380,7 +417,7 @@ impl PlanAdapter {
                 if d.has_stencil {
                     aspects |= pi::aspect::STENCIL;
                 }
-                let res = self.image(d.image, id);
+                let res = self.image(canon(d.image), id);
                 let mut range = single_mip(&d.window, aspects);
                 range.aspects = aspects;
                 t.depth = Some(Attachment {
@@ -418,7 +455,7 @@ impl PlanAdapter {
                 ResolvedKind::Draw(w) => {
                     self.stats.draws += 1;
                     self.accesses(seg, &w, op.id);
-                    let (target, depth) = self.targets(&w, op.id, out);
+                    let (target, depth) = self.targets(seg, &w, op.id, out);
                     OpKind::Draw { target, depth }
                 }
                 ResolvedKind::Dispatch(w) => {
@@ -990,5 +1027,50 @@ mod tests {
             Range::Buffer { len, .. } => len == UNBOUNDED_CAP,
             _ => true,
         }));
+    }
+
+    /// Memory identity: a buffer written through one guest address and an image read through
+    /// another address of the same memory meet in canonical form (one guest-memory range, one
+    /// image id).
+    #[test]
+    fn canonical_ranges_and_bases_give_one_identity() {
+        let mut a = PlanAdapter::new();
+        let mut out = PlanInput::default();
+        let mut s = ResolvedSegment::default();
+        // Op 0 writes 0x2000..0x2100 seen canonically at 0x1000; op 1 reads 0x1000.
+        let w0 = work(&mut s, &[storage_buf(0x2000, true)], None);
+        s.push_canon(0, &[(0x1000, 0x80), (0x9000, 0x80)]);
+        s.push_op(OpId::new(0, 0, 0, 0), 0, ResolvedKind::Dispatch(w0), &[]);
+        let w1 = work(&mut s, &[storage_buf(0x1000, false)], None);
+        s.push_op(OpId::new(0, 1, 0, 0), 0, ResolvedKind::Dispatch(w1), &[]);
+        // Two image views at different guest addresses of one canonical image.
+        let (k1, k2) = (key(0x50_0000, 64), key(0x60_0000, 64));
+        let w2 = work(
+            &mut s,
+            &[sampled(k1, win(0, 1)), sampled(k2, win(0, 1))],
+            None,
+        );
+        s.push_canon_base(0x60_0000, 0x50_0000);
+        s.push_op(OpId::new(0, 2, 0, 0), 0, ResolvedKind::Draw(w2), &[]);
+        s.validate().unwrap();
+        a.append(&s, &mut out);
+        let bufs: Vec<(u64, u64)> = out
+            .accesses
+            .iter()
+            .filter_map(|x| match x.range {
+                Range::Buffer { offset, len } => Some((offset, len)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bufs, vec![(0x1000, 0x80), (0x9000, 0x80), (0x1000, 256)]);
+        let imgs: Vec<ResourceId> = out
+            .accesses
+            .iter()
+            .filter(|x| matches!(x.range, Range::Image(_)))
+            .map(|x| x.res)
+            .collect();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0], imgs[1]);
+        assert_eq!(a.stats.defines, 1);
     }
 }

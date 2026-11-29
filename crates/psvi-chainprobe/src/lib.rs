@@ -322,6 +322,10 @@ pub fn probe(
         ..Default::default()
     };
     let mut stage = psvi_resolve::stage::ResolveStage::new(&programs, host)?;
+    // Memory identity (canonical addresses for aliased memory); `PSVI_NO_ALIASES=1`: off.
+    if std::env::var_os("PSVI_NO_ALIASES").is_none() {
+        stage.set_aliases(Some(std::sync::Arc::new(psvi_guestmap::alias_map(cap))));
+    }
     let registry = psvi_resolve::run::Registry::from_capture(cap);
     for m in registry.maps.values() {
         stage.register_shader(*m);
