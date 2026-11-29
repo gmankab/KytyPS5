@@ -51,19 +51,22 @@ if [ ! -f "$build/build.ninja" ]; then
     -DKYTY_ENABLE_LTO=$lto "${launch[@]}" "${linker[@]}"
 fi
 
+# Build the emulator first: its common target generates localizationData.h, which the
+# position-independent common target in the pinned shader bundle also includes.
+run nice -n 19 ninja -C "$build" -j"$jobs" kyty_emulator
+
 # The translator library is built position-independent by default on emulator versions that carry it
 # (it goes into the backend's shared library); the list is captured first because with pipefail
 # `grep -q` closing the pipe early would fail the test.
-targets=(kyty_emulator)
 have_lib=0
 if [ $print = 0 ]; then
   all_targets=$(ninja -C "$build" -t targets all 2>/dev/null || true)
-  if grep -q '^kyty_shader_bundle:' <<<"$all_targets"; then targets+=(kyty_shader_bundle); have_lib=1; fi
+  if grep -q '^kyty_shader_bundle:' <<<"$all_targets"; then have_lib=1; fi
 fi
-run nice -n 19 ninja -C "$build" -j"$jobs" "${targets[@]}"
 
 cargo_env=()
 if [ $have_lib = 1 ]; then
+  run nice -n 19 ninja -C "$build" -j"$jobs" kyty_shader_bundle
   cargo_env=(KYTY_SHADER_LIB_DIR="$build" KYTY_SHADER_INCLUDE_DIR="$src/src/graphics/shader_capi")
 else
   echo "note: this emulator checkout has no translator library target; PSVI is built without it"
