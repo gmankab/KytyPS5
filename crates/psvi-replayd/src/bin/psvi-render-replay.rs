@@ -25,6 +25,12 @@
 //! - SRT guard (on; `--no-srt-strict` off): an op whose flattened SRT differs from the
 //!   reference's in a pointer-like word (`psvi_firstpix::srt`) is refused.
 //! - Units of at most `--unit-ops` (default 64) ops, each waited for, so a hang names its unit.
+//!
+//! Memory as of the op (default; `--window-end-memory` off): pages no op of the window writes
+//! are read as the unit's first op saw them (the drive's page versions) and reported changed
+//! between units. Image-heap textures beyond `PSVI_HEAP_VRAM_MIB` (6144) of VRAM go to host
+//! memory, so every element is resident (`PSVI_HEAP_BUDGET_MIB`, 16384). Passes with GPU-written
+//! buffer ranges in the capture (golden/buffers) compare them with the arena after the pass.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -40,14 +46,14 @@ use psvi_backend::render::{
 };
 use psvi_compile::service::{BuildMode, Compiler};
 use psvi_compile::store::{BuiltPipeline, DriverCacheConfig, PipelineRequest, StoreCompiler};
-use psvi_pipeline::bind_facts::{BindFacts, BufferFact, ImageFact, SamplerFact};
+use psvi_pipeline::bind_facts::BindFacts;
 use psvi_record::bind::GuestRead;
 use psvi_record::lower::DbRegs;
 use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -80,6 +86,10 @@ struct FcMem<'a, 'c> {
     late: Option<psvi_capture::GuestMemory<'c>>,
     /// Provided ranges (start, end), sorted, disjoint after `normalize`.
     ranges: RefCell<Vec<(u64, u64)>>,
+    /// `--memory-as-of-op`: page versions of the window (the drive's [`MemVersions`]); reads
+    /// return each page as the op `cur` saw it instead of the window-end memory.
+    versions: Option<&'a psvi_firstpix::drive::MemVersions>,
+    cur: std::cell::Cell<u64>,
 }
 impl FcMem<'_, '_> {
     fn provide(&self, lo: u64, hi: u64) {
@@ -100,6 +110,26 @@ impl GuestRead for FcMem<'_, '_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
         if !self.base.read(addr, out) {
             return false;
+        }
+        if let Some(v) = self.versions {
+            let end = addr.saturating_add(out.len() as u64);
+            let cur = self.cur.get();
+            let mut page = addr & !4095;
+            while page < end {
+                if let Some(list) = v.get(&page) {
+                    // The newest version the op `cur` sees; the last one is the map's own.
+                    let k = list.partition_point(|e| e.0 <= cur);
+                    if k < list.len() {
+                        let src = &list[k.saturating_sub(1)].1;
+                        let (lo, hi) = (page.max(addr), (page + 4096).min(end));
+                        let o = (lo - addr) as usize;
+                        let po = (lo - page) as usize;
+                        let n = (hi - lo) as usize;
+                        out[o..o + n].copy_from_slice(&src[po..po + n]);
+                    }
+                }
+                page += 4096;
+            }
         }
         let Some(late) = &self.late else { return true };
         let end = addr.saturating_add(out.len() as u64);
@@ -236,129 +266,17 @@ struct PassMeter {
     differing: u32,
     diff_bytes: u64,
     no_target: u32,
+    /// GPU-written buffer ranges of the pass compared with the capture's (golden/buffers).
+    buf_compared: u32,
+    buf_matching: u32,
+    /// First differing buffer range: address, writer ops.
+    buf_first: Option<(u64, Vec<u64>)>,
 }
 
 /// Binding facts from the shader store (the translator's module views).
 struct StoreFacts<'s> {
     store: &'s psvi_shader::Store,
     cache: RefCell<HashMap<u64, Option<Arc<BindFacts>>>>,
-}
-
-/// Binding facts of a module emitted live in the drive (call programs; the store lacks them).
-fn facts_of_live(f: &psvi_firstpix::modules::ModFacts) -> BindFacts {
-    let i = &f.info;
-    BindFacts {
-        module_id: f.id,
-        shader_hash: i.shader_hash,
-        stage: i.stage,
-        user_data_base: i.user_data_base,
-        info_flags: i.info_flags,
-        has_address_writes: i.has_address_writes != 0,
-        mesh_task: i.mesh_task != 0,
-        vertex_offset_sgpr: i.vertex_offset_sgpr,
-        instance_offset_sgpr: i.instance_offset_sgpr,
-        descriptor_counts: i.descriptor_counts.to_vec(),
-        descriptor_mask: i.descriptor_mask,
-        push_data_start_dword: i.push_data_start_dword,
-        memory_offset_dword: i.memory_offset_dword,
-        shader_data_dwords: i.shader_data_dwords,
-        dispatch_thread_dword: Some(i.dispatch_thread_dword),
-        buffers: f
-            .buffers
-            .iter()
-            .map(|b| BufferFact {
-                descriptor_index: b.descriptor_index,
-                flags: b.flags,
-                max_byte_extent: b.max_byte_extent,
-                packed_stride: b.packed_stride,
-                indirect_root: b.indirect_root,
-            })
-            .collect(),
-        images: f
-            .images
-            .iter()
-            .map(|x| ImageFact {
-                descriptor_index: x.descriptor_index,
-                binding_kind: x.binding_kind,
-                resource_class: x.resource_class,
-                numeric_class: x.numeric_class,
-                dimension: x.dimension,
-                mip_mode: x.mip_mode,
-                mip_count: x.mip_count,
-                flags: x.flags,
-            })
-            .collect(),
-        samplers: f
-            .samplers
-            .iter()
-            .map(|s| SamplerFact {
-                snapshot_index: s.snapshot_index,
-                flags: s.flags,
-            })
-            .collect(),
-        user_data_registers: f.user_data_registers.clone(),
-        rect: f.rect.clone(),
-    }
-}
-
-fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
-    let i = m.info().ok()?;
-    Some(BindFacts {
-        module_id: id,
-        shader_hash: i.shader_hash,
-        stage: i.stage,
-        user_data_base: i.user_data_base,
-        info_flags: i.info_flags,
-        has_address_writes: i.has_address_writes != 0,
-        mesh_task: i.mesh_task != 0,
-        vertex_offset_sgpr: i.vertex_offset_sgpr,
-        instance_offset_sgpr: i.instance_offset_sgpr,
-        descriptor_counts: i.descriptor_counts.to_vec(),
-        descriptor_mask: i.descriptor_mask,
-        push_data_start_dword: i.push_data_start_dword,
-        memory_offset_dword: i.memory_offset_dword,
-        shader_data_dwords: i.shader_data_dwords,
-        dispatch_thread_dword: Some(i.dispatch_thread_dword),
-        buffers: m
-            .buffers()
-            .iter()
-            .map(|b| BufferFact {
-                descriptor_index: b.descriptor_index,
-                flags: b.flags,
-                max_byte_extent: b.max_byte_extent,
-                packed_stride: b.packed_stride,
-                indirect_root: b.indirect_root,
-            })
-            .collect(),
-        images: m
-            .images()
-            .iter()
-            .map(|x| ImageFact {
-                descriptor_index: x.descriptor_index,
-                binding_kind: x.binding_kind,
-                resource_class: x.resource_class,
-                numeric_class: x.numeric_class,
-                dimension: x.dimension,
-                mip_mode: x.mip_mode,
-                mip_count: x.mip_count,
-                flags: x.flags,
-            })
-            .collect(),
-        samplers: m
-            .samplers()
-            .iter()
-            .map(|s| SamplerFact {
-                snapshot_index: s.snapshot_index,
-                flags: s.flags,
-            })
-            .collect(),
-        user_data_registers: m.user_data_registers().to_vec(),
-        rect: m
-            .rect_parameters()
-            .iter()
-            .map(|r| (r.input_location, r.output_location, r.flat != 0))
-            .collect(),
-    })
 }
 
 impl ModuleSource for StoreFacts<'_> {
@@ -372,7 +290,7 @@ impl ModuleSource for StoreFacts<'_> {
             .find_module(id)
             .ok()
             .and_then(|i| self.store.load_module(i).ok())
-            .and_then(|m| facts_of(id, &m))
+            .and_then(|m| psvi_compile::facts::bind_facts(id, &m))
             .map(Arc::new);
         self.cache.borrow_mut().insert(id, f.clone());
         f
@@ -843,6 +761,7 @@ fn print_meter(
     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
     let mut first_diff = None;
     let mut first_refused = None;
+    let mut buf_first = None;
     for m in meter {
         let verdict = if let Some(w) = &m.skipped {
             refused += 1;
@@ -860,8 +779,19 @@ fn print_meter(
             empty += 1;
             format!("NO COMPARISON ({} targets without a shared-path target)", m.no_target)
         };
-        let w: String = verdict.chars().take(220).collect();
+        let mut w: String = verdict.chars().take(220).collect();
+        if m.buf_compared > 0 {
+            w.push_str(&format!("; buffers {}/{} matching", m.buf_matching, m.buf_compared));
+            if let Some((a, ops)) = &m.buf_first {
+                w.push_str(&format!(", first differing {a:#x} (writers {ops:?})"));
+                buf_first.get_or_insert(m.pass);
+            }
+        }
         println!("  pass {:3}: {:4} ops, {:4} refused: {w}", m.pass, m.ops, m.refused);
+    }
+    let (bc, bm): (u32, u32) = meter.iter().fold((0, 0), |a, m| (a.0 + m.buf_compared, a.1 + m.buf_matching));
+    if bc > 0 {
+        println!("BUFFERS: {bm}/{bc} GPU-written ranges matching the capture; first pass with a differing range {buf_first:?}");
     }
     println!(
         "METER: {} passes: {ident} identical, {differ} differing, {refused} refused (golden end images copied), {empty} without comparison; first differing pass {first_diff:?}, first refused pass {first_refused:?}",
@@ -1128,8 +1058,91 @@ fn main() -> ExitCode {
     }
     let heap_packets = std::mem::take(&mut driven.heap_packets);
     // The per-op memory versions serve only the repeats' change information.
-    if arg("--repeat").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) == 0 {
+    // Memory as of each unit's first op (default; `--window-end-memory`: every read sees the
+    // window-end memory, the earlier rule: textures streamed in and constants rewritten later
+    // in the frame were read by earlier ops (gold-1b pass 8)).
+    let as_of_op = !flag("--window-end-memory");
+    if arg("--repeat").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) == 0 && !as_of_op {
         driven.versions = Default::default();
+    }
+    // `--memory-as-of-op`: page change events (oracle ordinal of the first op that sees the
+    // change, page), in order: before each unit the pages changed since the previous unit are
+    // reported to the renderer (`memory_changed`) and reads return the unit's memory.
+    // Only pages no op of the window writes (CPU data: constants, streamed textures): a page a
+    // GPU op writes holds GPU results in the arena, which a CPU-side version must not replace.
+    let mut gpu_pages: std::collections::HashSet<u64> = Default::default();
+    if as_of_op {
+        for po in &driven.ops {
+            let Some(seg) = &po.contract else { continue };
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for a in seg.op_accesses(w) {
+                    use psvi_ir::resolved::AccessUsage as U;
+                    if !a.write || matches!(a.usage, U::PageTable | U::ImageHeap) || a.range.bytes > 1 << 32 {
+                        continue;
+                    }
+                    let mut pg = a.range.address & !4095;
+                    while pg < a.range.address + a.range.bytes {
+                        gpu_pages.insert(pg);
+                        pg += 4096;
+                    }
+                }
+            }
+        }
+        let before = driven.versions.len();
+        driven.versions.retain(|p, _| !gpu_pages.contains(p));
+        println!(
+            "memory as of op: {} of {before} versioned pages are CPU-only (not written by any op of the window: used)",
+            driven.versions.len()
+        );
+    }
+    let mut mem_events: Vec<(u64, u64)> = if as_of_op {
+        driven
+            .versions
+            .iter()
+            .flat_map(|(p, l)| l.iter().skip(1).map(move |e| (e.0, *p)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    mem_events.sort_unstable();
+    // Diagnostic `--late-changes P` (with --memory-as-of-op): the reads of pass P's ops whose
+    // pages change after the pass within the window (window-end memory differs from the op's).
+    if let Some(pn) = arg("--late-changes").and_then(|v| v.parse::<u32>().ok())
+        && let Some(c) = chain.iter().find(|c| c.pass == pn)
+    {
+        let last = c.ops().end.saturating_sub(1);
+        for po in driven.ops.iter().filter(|po| c.ops().contains(&po.ordinal)) {
+            let Some(seg) = &po.contract else { continue };
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for (i, a) in seg.op_accesses(w).iter().enumerate() {
+                    if a.range.bytes == 0 || a.range.bytes > 1 << 30 {
+                        continue;
+                    }
+                    let (lo, hi) = (a.range.address & !4095, a.range.address + a.range.bytes);
+                    let mut pages = 0u64;
+                    let mut evs = 0u64;
+                    let mut first: Option<u64> = None;
+                    let mut pg = lo;
+                    while pg < hi {
+                        if let Some(l) = driven.versions.get(&pg) {
+                            let later: Vec<u64> = l.iter().skip(1).map(|e| e.0).filter(|&o| o > last).collect();
+                            if !later.is_empty() {
+                                pages += 1;
+                                evs += later.len() as u64;
+                                first = Some(first.map_or(later[0], |f: u64| f.min(later[0])));
+                            }
+                        }
+                        pg += 4096;
+                    }
+                    if pages > 0 {
+                        println!(
+                            "  late-changes op {}: access {i} {:?} {:#x}+{:#x} read {} write {}: {pages} pages change after pass {pn} ({evs} changes, first seen by op {first:?})",
+                            po.ordinal, a.usage, a.range.address, a.range.bytes, a.read, a.write
+                        );
+                    }
+                }
+            }
+        }
     }
     println!(
         "image heap: {} packets, {} slot words patched into contract segments",
@@ -1186,7 +1199,15 @@ fn main() -> ExitCode {
         base: Mem(&driven.map),
         late: gpu_memory_call.map(|c| cap.memory_at(c)),
         ranges: RefCell::new(Vec::new()),
+        versions: as_of_op.then_some(&driven.versions),
+        cur: std::cell::Cell::new(ops_range.start),
     };
+    if as_of_op {
+        println!(
+            "memory as of op: {} page change events in the window (reads return the memory of the unit's first op)",
+            mem_events.len()
+        );
+    }
     let facts = StoreFacts {
         store: programs.store(),
         cache: RefCell::new(
@@ -1194,7 +1215,7 @@ fn main() -> ExitCode {
                 .ops
                 .iter()
                 .flat_map(|po| po.live.iter())
-                .map(|m| (m.id, Some(Arc::new(facts_of_live(&m.facts)))))
+                .map(|m| (m.id, Some(Arc::new(m.facts.bind_facts()))))
                 .collect(),
         ),
     };
@@ -1283,13 +1304,23 @@ fn main() -> ExitCode {
                 heap_budget: std::env::var("PSVI_HEAP_BUDGET_MIB")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(6144)
+                    .unwrap_or(16384)
                     << 20,
                 target_max_age: 8,
                 texture_cache: !flag("--no-texture-cache"),
             },
             device,
         );
+        // Heap textures beyond PSVI_HEAP_VRAM_MIB (default 6144) of device-local memory are
+        // created in host memory: every element resident (a null element changes what draws
+        // sample: gold-1b pass 8) without crossing the VRAM limit.
+        if let Some(d) = r.device.as_mut() {
+            d.heap.vram_budget = std::env::var("PSVI_HEAP_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(6144)
+                << 20;
+        }
         // Persistent guest copies (class B); --per-frame-arena: everything copied again every
         // frame (the harness's model).
         let mib = |k: &str, d: u64| {
@@ -1416,6 +1447,36 @@ fn main() -> ExitCode {
         let keys = psvi_replayd::render_heap::packet_keys(&heap_packets);
         r.lower.heap_admit(&keys, &mem, &seeds);
         println!("{}", psvi_firstpix::safety::rss_line("after heap residency"));
+        // Diagnostic `PSVI_RR_HEAP_LOG=<file>`: every element's resolution (key words, the image
+        // and view it got), sorted by key, for comparing two runs' residency.
+        if let (Ok(path), Some(h)) = (std::env::var("PSVI_RR_HEAP_LOG"), &r.lower.heap) {
+            let mut lines: Vec<String> = h
+                .elements
+                .iter()
+                .map(|(k, v)| {
+                    let what = match v {
+                        Ok(vi) => {
+                            let tv = &h.tex.views[*vi];
+                            let t = &h.tex.images[tv.image];
+                            let floor = match &t.deferred {
+                                Some(psvi_backend::render::tex::Deferred::Guest { floor, .. }) => format!(" floor {floor}"),
+                                _ => String::new(),
+                            };
+                            format!(
+                                "image {:#x} {:?} {}x{}x{} levels {} layers {} src {:?}{floor} | view {:?} {:?} levels {}+{} layers {}+{}",
+                                t.address, t.format, t.extent[0], t.extent[1], t.extent[2], t.levels, t.layers, t.source,
+                                tv.view_type, tv.format, tv.base_level, tv.level_count, tv.base_layer, tv.layer_count
+                            )
+                        }
+                        Err(e) => format!("NULL {e}"),
+                    };
+                    format!("{:08x?} dim {} r128 {} depth {}: {what}", k.dwords, k.dimension, k.r128, k.depth_view)
+                })
+                .collect();
+            lines.sort();
+            let _ = std::fs::write(&path, lines.join("\n"));
+            println!("heap element log: {} lines -> {path}", lines.len());
+        }
         if let Some(h) = &r.lower.heap {
             let st = &h.stats;
             println!(
@@ -1525,6 +1586,10 @@ fn main() -> ExitCode {
             r.meter = Some(Arc::new(move || c.read().unwrap_or(0)));
         }
         let mut t_cpu = Instant::now();
+        let (mut ev_next, mut mem_changed_pages, mut mem_intra_unit) = (0usize, 0u64, 0u64);
+        while ev_next < mem_events.len() && mem_events[ev_next].0 <= ops_range.start {
+            ev_next += 1;
+        }
         for it in 0..=repeat {
         if it > 0 {
             // Measurement repeat: the same window as the next frame (warm memory, persistent
@@ -1624,6 +1689,26 @@ fn main() -> ExitCode {
             let mut o = psvi_backend::render::GroupOutcome::default();
             let n_chunks = pass_inputs.len().div_ceil(chunk).max(1);
             for (k, part) in pass_inputs.chunks(chunk).enumerate() {
+                if as_of_op && it == 0 && let Some(first) = part.first() {
+                    let to = first.tag;
+                    let (mut n, mut intra) = (0u64, 0u64);
+                    let last_tag = part.last().map_or(to, |p| p.tag);
+                    while ev_next < mem_events.len() && mem_events[ev_next].0 <= to {
+                        let pg = mem_events[ev_next].1;
+                        r.lower.memory_changed(pg, pg + 4096);
+                        let mut canon = Vec::new();
+                        amap.canonical(pg, 4096, &mut canon);
+                        for &(c0, cn) in &canon {
+                            r.lower.memory_changed(c0, c0 + cn);
+                        }
+                        n += 1;
+                        ev_next += 1;
+                    }
+                    intra += mem_events[ev_next..].iter().take_while(|e| e.0 <= last_tag).count() as u64;
+                    mem.cur.set(to);
+                    mem_changed_pages += n;
+                    mem_intra_unit += intra;
+                }
                 let p = if o.skipped {
                     r.push_group(
                         ci as u64,
@@ -1661,6 +1746,10 @@ fn main() -> ExitCode {
                         let h = psvi_firstpix::safety::kernel_hits();
                         if !h.is_empty() {
                             return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
+                        }
+                        let vram = c.memory_budget().device_local_usage();
+                        if vram > VRAM_REFUSE {
+                            return Err(format!("VRAM {} MiB over the limit after {label}: stopping", vram >> 20));
                         }
                     }
                 }
@@ -1875,6 +1964,48 @@ fn main() -> ExitCode {
                         "kernel log reports GPU trouble after {label}: {h:?}"
                     ));
                 }
+                // GPU-written buffer ranges the capture recorded at the end of this pass
+                // (golden/buffers), against the arena's bytes after the pass.
+                if it == 0
+                    && let Some(gb) = trace.gold().pass_buffers_for(chain[ci].pass)
+                {
+                    let want: Vec<(u64, u64)> = gb.ranges.iter().map(|x| (x.address, x.size)).collect();
+                    let got = r.read_back_guest_many(&want);
+                    let mut k = 0usize;
+                    let br = psvi_firstpix::report::compare_pass_buffers(
+                        chain[ci].pass,
+                        gb,
+                        |a, n| {
+                            let i = want[k..].iter().position(|w| *w == (a, n)).map_or(want.len(), |p| p + k);
+                            k = (i + 1).min(want.len());
+                            Ok(got.get(i).cloned().flatten())
+                        },
+                        |d| trace.golden_bytes(d),
+                    );
+                    match br {
+                        Ok(br) => {
+                            let m = &mut meter[ci];
+                            m.buf_compared += br.compared as u32;
+                            m.buf_matching += br.matching as u32;
+                            m.buf_first = br.first_diff.as_ref().map(|d| (d.address, d.writer_ops.clone()));
+                            for l in &br.lines {
+                                println!("{l}");
+                            }
+                            // Every differing range (address, size, writers, differing bytes).
+                            for (x, g) in gb.ranges.iter().zip(&got) {
+                                let (Some(g), Some(w)) = (g, trace.golden_bytes(&x.data)) else { continue };
+                                if g.as_slice() != w {
+                                    let d = g.iter().zip(w).filter(|(p, q)| p != q).count();
+                                    println!(
+                                        "    buffer DIFF pass {}: {:#x}+{:#x} writers {:?}: {d} bytes differ",
+                                        chain[ci].pass, x.address, x.size, x.writer_ops
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => println!("  buffers vs golden (pass {}): {e}", chain[ci].pass),
+                    }
+                }
             }
             if let Some(rep) = rep {
                 for (pass, t, ti) in pending_cmp.drain(..) {
@@ -2076,6 +2207,11 @@ fn main() -> ExitCode {
             last.mid_unit_retires
         );
         println!("skipped passes (harness rule): {skipped_passes}");
+        if as_of_op {
+            println!(
+                "memory as of op: {mem_changed_pages} page changes reported between units; {mem_intra_unit} (counted once per unit) fall inside a unit (its ops read the unit's first op's memory)"
+            );
+        }
         println!("{}", psvi_firstpix::safety::rss_line("end of the passes"));
         print_meter(&meter, &driven, &assist, &from_capture, (fc.ranges, fc.bytes, fc.uncovered));
         if fc_ops.ranges + fc_ops.uncovered > 0 || !assist.omit.is_empty() {
@@ -2100,9 +2236,12 @@ fn main() -> ExitCode {
         }
         if let Some(d) = &r.device {
             println!(
-                "heap textures: {:.1} MiB uploaded in {} chunks, {:.1} ms, {} not resident (null): {:?}",
+                "heap textures: {:.1} MiB uploaded in {} chunks ({:.1} MiB device-local, {:.1} MiB in host memory: {} images), {:.1} ms, {} not resident (null): {:?}",
                 d.heap.uploaded_bytes as f64 / (1u64 << 20) as f64,
                 d.heap.upload_chunks,
+                d.heap.vram_bytes as f64 / (1u64 << 20) as f64,
+                d.heap.host_bytes as f64 / (1u64 << 20) as f64,
+                d.heap.host_images,
                 d.heap.upload_ns as f64 / 1e6,
                 d.heap.failed.len(),
                 &d.heap.notes[..d.heap.notes.len().min(4)]
