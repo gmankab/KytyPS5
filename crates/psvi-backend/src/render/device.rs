@@ -167,6 +167,8 @@ pub struct DeviceHalf<'c> {
     /// Arena generation the page table was built for.
     pt_generation: u64,
     page_table: Option<PageTable>,
+    /// A unit bound the page table (and the fault bitmap) since the last fault scan.
+    faults_pending: bool,
     targets: Vec<Option<TargetImage>>,
     tex_images: Vec<Option<Arc<Image>>>,
     tex_views: Vec<ImageView>,
@@ -233,6 +235,7 @@ impl<'c> DeviceHalf<'c> {
             arena_persistent: false,
             pt_generation: 0,
             page_table: None,
+            faults_pending: false,
             targets: Vec::new(),
             tex_images: Vec::new(),
             tex_views: Vec::new(),
@@ -283,6 +286,29 @@ impl<'c> DeviceHalf<'c> {
         let g = psvi_record::guard::summarize(&words, n);
         self.note(&format!("guard after {label}: {g:?}"));
         Some(g)
+    }
+
+    /// The page faults since the last call ([`super::faults`]): guest pages the translated
+    /// shaders read by device address without a page-table entry (they read zeros), and heap
+    /// rows. Scans the host-visible fault bitmap and clears the set bits; the caller waited for
+    /// the submitted work. Nothing is scanned when no unit bound the page table since the last
+    /// call. `None` without a page table (no op used one yet) or when the bitmap cannot be read.
+    pub fn take_page_faults(&mut self) -> Option<super::faults::PageFaults> {
+        let pt = self.page_table.as_mut()?;
+        let mut out = super::faults::PageFaults::default();
+        if !std::mem::take(&mut self.faults_pending) {
+            return Some(out);
+        }
+        let (mut o, chunk) = (0u64, 1u64 << 20);
+        while o < pt.fault_bytes {
+            let len = chunk.min(pt.fault_bytes - o);
+            let b = pt.faults.read(o, len).ok()?;
+            if super::faults::scan_bitmap(&b, o * 8, &PT, &mut out) {
+                pt.faults.write(o, &vec![0u8; len as usize]).ok()?;
+            }
+            o += len;
+        }
+        Some(out)
     }
 
     pub fn note(&self, line: &str) {
@@ -542,6 +568,7 @@ impl<'c> DeviceHalf<'c> {
                         guarded: false,
                     },
                 );
+                self.faults_pending = true;
                 self.res.set_buffer(
                     FAULT_BUFFER,
                     BufferEntry {
