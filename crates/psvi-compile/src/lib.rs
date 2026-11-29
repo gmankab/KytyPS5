@@ -20,6 +20,7 @@ pub mod facts;
 pub mod ready;
 #[cfg(not(loom))]
 pub mod service;
+pub mod spirv_override;
 #[cfg(not(loom))]
 pub mod stats;
 #[cfg(not(loom))]

@@ -84,6 +84,10 @@ pub struct StoreCompiler {
     cache_config: DriverCacheConfig,
     gpl: Mutex<HashMap<GraphicsPipelineKey, Arc<GplLibraries>>>,
     translator: Option<Box<dyn ModuleTranslator>>,
+    /// Opt-in SPIR-V replacements by module id ([`crate::spirv_override`]).
+    spirv_override: Option<crate::spirv_override::SpirvOverride>,
+    /// Module ids whose SPIR-V came from the override directory.
+    overridden: Mutex<Vec<u64>>,
 }
 
 impl StoreCompiler {
@@ -121,6 +125,8 @@ impl StoreCompiler {
             cache_config,
             gpl: Mutex::new(HashMap::new()),
             translator: None,
+            spirv_override: None,
+            overridden: Mutex::new(Vec::new()),
         })
     }
 
@@ -129,6 +135,20 @@ impl StoreCompiler {
     pub fn with_translator(mut self, t: Box<dyn ModuleTranslator>) -> Self {
         self.translator = Some(t);
         self
+    }
+
+    /// Replaces stored SPIR-V by `<dir>/<module id:016x>.spv` where such a file exists and its
+    /// interface matches (experiments with another compiler; off unless set).
+    #[must_use]
+    pub fn with_spirv_override(mut self, dir: PathBuf) -> Self {
+        self.spirv_override = Some(crate::spirv_override::SpirvOverride { dir });
+        self
+    }
+
+    /// Module ids whose SPIR-V was taken from the override directory so far.
+    #[must_use]
+    pub fn overridden_modules(&self) -> Vec<u64> {
+        lock(&self.overridden).clone()
     }
 
     /// Seals pipelines/layouts dropped so far with `timeline_value` (see
@@ -211,7 +231,19 @@ impl StoreCompiler {
             .map_err(|e| SafeLaneReason::Translator(e.to_string()))?;
         let facts = module_facts(&info)
             .ok_or_else(|| SafeLaneReason::Unsupported("unknown stage".into()))?;
-        let sm = Arc::new(ShaderModule::new(&self.dev, m.spirv(), facts).map_err(map_err)?);
+        let replaced = match &self.spirv_override {
+            Some(o) => o
+                .load(id, m.spirv())
+                .map_err(|e| SafeLaneReason::Unsupported(format!("SPIR-V override refused: {e}")))?,
+            None => None,
+        };
+        let sm = match &replaced {
+            Some(words) => {
+                lock(&self.overridden).push(id);
+                Arc::new(ShaderModule::new(&self.dev, words, facts).map_err(map_err)?)
+            }
+            None => Arc::new(ShaderModule::new(&self.dev, m.spirv(), facts).map_err(map_err)?),
+        };
         Ok(Arc::clone(lock(&self.modules).entry(id).or_insert(sm)))
     }
 

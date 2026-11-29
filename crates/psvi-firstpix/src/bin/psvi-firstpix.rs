@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -119,6 +119,8 @@ fn main() -> ExitCode {
             .and_then(|f| std::fs::read_to_string(f).ok())
             .map(|t| t.lines().filter_map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok()).collect())
             .unwrap_or_default(),
+        spirv_override: arg("--spirv-override").or_else(|| std::env::var("PSVI_SPIRV_OVERRIDE_DIR").ok()).map(PathBuf::from),
+        list_modules: flag("--list-modules"),
     };
     match run(&trace, &oracle, &cap, &programs, &cfg) {
         Ok(rep) => {

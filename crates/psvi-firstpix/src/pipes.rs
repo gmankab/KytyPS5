@@ -41,9 +41,17 @@ pub struct Pipes {
 }
 
 impl Pipes {
-    pub fn new(dev: Arc<PipelineDevice>, store: Store) -> Result<Self, Error> {
-        let compiler = StoreCompiler::new(dev, store, DriverCacheConfig::default()).map_err(|e| Error::Stage(format!("store compiler: {e}")))?;
+    pub fn new(dev: Arc<PipelineDevice>, store: Store, spirv_override: Option<std::path::PathBuf>) -> Result<Self, Error> {
+        let mut compiler = StoreCompiler::new(dev, store, DriverCacheConfig::default()).map_err(|e| Error::Stage(format!("store compiler: {e}")))?;
+        if let Some(d) = spirv_override {
+            compiler = compiler.with_spirv_override(d);
+        }
         Ok(Self { compiler, built: HashMap::new() })
+    }
+
+    /// Module ids whose SPIR-V came from the override directory.
+    pub fn overridden(&self) -> Vec<u64> {
+        self.compiler.overridden_modules()
     }
 
     /// Builds (once) the pipeline for `req` (optimised build: the result must be identical).

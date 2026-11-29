@@ -56,6 +56,13 @@ pub struct RunConfig {
     /// state and guest memory are inputs, every pass is compared, passes that cannot run are
     /// skipped and their targets taken from golden (counted as assisted).
     pub frame: Option<u32>,
+    /// Opt-in SPIR-V replacements: `<dir>/<module id:016x>.spv` replaces the stored SPIR-V of
+    /// that module when its interface matches (CLI `--spirv-override`, env
+    /// `PSVI_SPIRV_OVERRIDE_DIR`). Unset: the translator's output.
+    pub spirv_override: Option<PathBuf>,
+    /// Write `<out>/modules.tsv`: (pass, op, stage slot, program hash, module id) of every op
+    /// rendered.
+    pub list_modules: bool,
 }
 
 /// What a run produced.
@@ -298,6 +305,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         guard: Option<GuardUse>,
         /// Writes guest memory through the address page table (any guest range).
         writes_memory: bool,
+        /// (stage slot, program hash, module id) of every stage.
+        modules: Vec<(u8, u64, u64)>,
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
@@ -334,6 +343,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut any_push = false;
             let mut page_table = false;
             let mut addr_writes = false;
+            let mut stage_mods: Vec<(u8, u64, u64)> = Vec::new();
             let mut buffers = Vec::new();
             let mut stage_ids = [0u64; 4];
             let mut rect = Vec::new();
@@ -401,6 +411,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 }
                 page_table |= sd.page_table;
                 addr_writes |= sd.page_table && m.info.has_address_writes != 0;
+                stage_mods.push((sb.slot, m.info.shader_hash, mid));
                 descs.extend(sd.descs);
                 buffers.extend(sd.buffers);
             }
@@ -555,7 +566,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             dispatch = None;
                             req = pipes::graphics_request(key, &rect);
                             st = Some(dec);
-                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes }));
+                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes, modules: stage_mods.clone() }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
                             return Err(Error::Stage(format!("op {}: fast-launch mesh draw with indices (reference: not implemented)", po.ordinal)));
@@ -581,7 +592,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         req = pipes::graphics_request(key, &rect);
                         st = Some(dec);
                         let _ = object_id;
-                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes }));
+                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes, modules: stage_mods.clone() }));
                     }
                     if regs.uc(0x242) & 0x3f == 19 {
                         // kQuadListLegacy: the reference draws a fan per quad; the key's fan
@@ -673,7 +684,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
                 ));
             }
-            Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes }))
+            Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes, modules: stage_mods.clone() }))
         })();
         match r {
             Ok(Some(p)) => preps.push(p),
@@ -851,7 +862,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
 
     let frame_mode = cfg.frame.is_some();
     let (res, end) = with_pipeline_device(&ctx, info, |pdev| -> Result<(), Error> {
-        let mut pipes = Pipes::new(Arc::clone(pdev), store2)?;
+        let mut pipes = Pipes::new(Arc::clone(pdev), store2, cfg.spirv_override.clone())?;
         // Pipelines (slot per distinct request).
         let mut slots: Vec<psvi_compile::store::PipelineRequest> = Vec::new();
         let mut built = Vec::new();
@@ -1485,6 +1496,30 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
         }
         drop(jbuf);
+        // Modules per pass (generator input) and SPIR-V overrides in use (image attribution).
+        let overridden = pipes.overridden();
+        if !overridden.is_empty() {
+            rep.line(format!("SPIR-V OVERRIDE: {} modules replaced: {}", overridden.len(), overridden.iter().map(|m| format!("{m:016x}")).collect::<Vec<_>>().join(" ")));
+            for m in &overridden {
+                let passes: std::collections::BTreeSet<u32> = preps.iter().filter(|p| skipped[p.chain].is_none() && p.modules.iter().any(|x| x.2 == *m)).map(|p| chain[p.chain].pass).collect();
+                rep.line(format!("  override {m:016x} used in passes {passes:?}"));
+            }
+        }
+        if cfg.list_modules
+            && let Some(dir) = &cfg.out
+        {
+            let mut tsv = String::from("pass\top\tstage_slot\tprogram_hash\tmodule_id\trendered\n");
+            for p in &preps {
+                for (slot, hash, id) in &p.modules {
+                    tsv.push_str(&format!("{}\t{}\t{slot}\t{hash:016x}\t{id:016x}\t{}\n", chain[p.chain].pass, p.ordinal, skipped[p.chain].is_none()));
+                }
+            }
+            let _ = std::fs::create_dir_all(dir);
+            match std::fs::write(dir.join("modules.tsv"), tsv) {
+                Ok(()) => rep.line(format!("modules: {}", dir.join("modules.tsv").display())),
+                Err(e) => rep.line(format!("modules.tsv: {e}")),
+            }
+        }
         let n_ops = preps.len().max(1) as f64;
         rep.line(format!(
             "CPU: plan {:.1} us ({:.2} us per op); record workers {:.1} us ({:.2} us per op), record+submit wall {:.1} us",
