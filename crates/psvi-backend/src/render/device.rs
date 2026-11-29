@@ -1003,6 +1003,16 @@ pub(crate) fn texture_image(
     t: &TexImage,
     storage: bool,
 ) -> Result<Image, DeviceError> {
+    texture_image_in(ctx, t, storage, false)
+}
+
+/// [`texture_image`], in host memory when `host` (heap textures beyond the VRAM budget).
+pub(crate) fn texture_image_in(
+    ctx: &Context,
+    t: &TexImage,
+    storage: bool,
+    host: bool,
+) -> Result<Image, DeviceError> {
     let usage = vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_DST
         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -1026,7 +1036,7 @@ pub(crate) fn texture_image(
     } else if t.cube {
         d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE);
     }
-    Ok(Image::new(ctx, &d)?)
+    Ok(if host { Image::new_host_memory(ctx, &d)? } else { Image::new(ctx, &d)? })
 }
 
 /// A shader view of a texture image.

@@ -406,6 +406,17 @@ impl Image {
     /// against the device's image-format limits first, so unsupported combinations return
     /// [`VkError::Unsupported`] instead of reaching the driver.
     pub fn new(ctx: &impl DeviceContext, d: &ImageDesc<'_>) -> Result<Self, VkError> {
+        Self::new_at(ctx, d, false)
+    }
+
+    /// [`Self::new`] with an optimal-tiling image in host memory (system RAM the GPU reads over
+    /// the bus) instead of device-local memory: for sampled textures beyond a VRAM budget.
+    /// Slower to sample, identical contents.
+    pub fn new_host_memory(ctx: &impl DeviceContext, d: &ImageDesc<'_>) -> Result<Self, VkError> {
+        Self::new_at(ctx, d, true)
+    }
+
+    fn new_at(ctx: &impl DeviceContext, d: &ImageDesc<'_>, host: bool) -> Result<Self, VkError> {
         let shared = ctx.shared();
         let e = d.extent;
         if e.width == 0 || e.height == 0 || e.depth == 0 || d.mip_levels == 0 || d.array_layers == 0
@@ -470,6 +481,8 @@ impl Image {
             requirements: req,
             location: if linear {
                 MemoryLocation::CpuToGpu
+            } else if host {
+                MemoryLocation::GpuToCpu
             } else {
                 MemoryLocation::GpuOnly
             },

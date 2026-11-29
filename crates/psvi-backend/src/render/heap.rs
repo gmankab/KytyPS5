@@ -217,6 +217,15 @@ pub struct HeapDevice {
     pub upload_chunks: u64,
     pub upload_ns: u64,
     pub notes: Vec<String>,
+    /// Device-local bytes the table's textures may take (0: no limit); textures created
+    /// beyond it go to host memory ([`psvi_vk::Image::new_host_memory`]): a whole frame's
+    /// bindless heap (~11 GiB on the reference captures) does not fit the VRAM next to the
+    /// arena and the render targets, and an element left null changes what draws sample.
+    pub vram_budget: u64,
+    /// Bytes of the textures created device-local / in host memory.
+    pub vram_bytes: u64,
+    pub host_bytes: u64,
+    pub host_images: u64,
 }
 
 impl HeapDevice {
@@ -278,9 +287,17 @@ impl HeapDevice {
             let t = &tex.images[i];
             let img = match t.source {
                 TexSource::Target(ti) => target_image(ti),
-                _ => Some(Arc::new(
-                    super::device::texture_image(ctx, t, false).map_err(|e| e.to_string())?,
-                )),
+                _ => {
+                    let host = self.vram_budget > 0 && self.vram_bytes + t.bytes() > self.vram_budget;
+                    let im = super::device::texture_image_in(ctx, t, false, host).map_err(|e| e.to_string())?;
+                    if host {
+                        self.host_bytes += im.memory_bytes();
+                        self.host_images += 1;
+                    } else {
+                        self.vram_bytes += im.memory_bytes();
+                    }
+                    Some(Arc::new(im))
+                }
             };
             self.images.push(img);
         }
