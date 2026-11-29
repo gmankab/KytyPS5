@@ -201,11 +201,11 @@ pub struct ResolveStage<'p> {
     /// Measurement only: walks without the load list (GPU dependence is not computed; never
     /// set this where `gpu_dependent` is consumed).
     pub skip_loads: bool,
+    /// Which walker runs (`PSVI_WALK=c|rust|verify`, read at construction; default C).
+    pub walk: crate::rwalk::WalkMode,
     /// Worker threads of the parallel phase (1 = the calling thread only).
     pub threads: usize,
     pub counters: StageCounters,
-    /// Which walker runs (`PSVI_WALK=c|rust|verify`, read at construction; default C).
-    pub walk: crate::rwalk::WalkMode,
     /// Nanoseconds in the parallel phase, in the post-pass, and in serial redos inside the
     /// post-pass (cumulative).
     pub phase_ns: [u64; 3],
@@ -251,10 +251,10 @@ impl<'p> ResolveStage<'p> {
             verify: false,
             direct_reads: false,
             skip_loads: false,
+            walk: crate::rwalk::WalkMode::from_env(),
             threads: 1,
             counters: StageCounters::default(),
             phase_ns: [0; 3],
-            walk: crate::rwalk::WalkMode::from_env(),
             last_frame: None,
             detail: false,
             post_pass_hook: None,
@@ -520,10 +520,10 @@ impl<'p> ResolveStage<'p> {
             oracle_bytes: self.verify,
             direct_reads: self.direct_reads,
             skip_loads: self.skip_loads,
+            walk: self.walk,
         };
         for w in self.workers.iter_mut() {
             w.heap_ns = 0;
-            walk: self.walk,
         }
         let (par, _serial) = self.workers.split_at_mut(threads);
         for w in par.iter_mut() {
@@ -720,10 +720,10 @@ impl<'p> ResolveStage<'p> {
             oracle_bytes: self.verify,
             direct_reads: self.direct_reads,
             skip_loads: self.skip_loads,
+            walk: self.walk,
         };
         let worker = &mut self.workers[w];
         if worker.ops.len() > 4096 {
-            walk: self.walk,
             worker.clear();
         }
         shared.resolve(worker, mem, it, k, Some(&mut calls));
@@ -785,13 +785,13 @@ impl<'p> ResolveStage<'p> {
         self.counters.no_program += u64::from(o.counters.no_program);
         self.counters.walk_failed += u64::from(o.counters.walk_failed);
         self.counters.live_links += u64::from(o.counters.live_links);
-        res.derive_error = o.derive_error;
-        res.checks = o.checks;
-        if !o.details.is_empty() {
         self.counters.rust_walks += u64::from(o.counters.rust_walks);
         self.counters.rust_fallback += u64::from(o.counters.rust_fallback);
         self.counters.verify_compared += u64::from(o.counters.verify_compared);
         self.counters.verify_diffs += u64::from(o.counters.verify_diffs);
+        res.derive_error = o.derive_error;
+        res.checks = o.checks;
+        if !o.details.is_empty() {
             let s = o.details.start as usize;
             res.details = w.details.drain(s..s + o.details.len as usize).collect();
             // Later ops' detail spans shift; detail is only used with batches the caller reads
