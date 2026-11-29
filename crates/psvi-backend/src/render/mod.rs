@@ -16,6 +16,7 @@ pub mod assist;
 pub mod chain_slot;
 pub mod clear;
 pub mod device;
+mod hang;
 pub mod heap;
 pub mod lower;
 pub mod tex;

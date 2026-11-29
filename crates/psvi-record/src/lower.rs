@@ -452,6 +452,25 @@ pub struct GuardUse {
     pub source: (u64, u64),
     /// Indirect-buffer mesh module: its parameter block is the slot's mesh parameters.
     pub mesh_params: bool,
+    /// The record's guest words at lowering (zero past the record): what the guard reads
+    /// unless a GPU op wrote the record after the CPU did (pre-submit log, `guard::predict`).
+    pub guest_words: [u32; 5],
+    /// The caller's tag of the op (0 until the caller sets it; pre-submit log).
+    pub tag: u64,
+}
+
+/// The guest words of an indirect record of `len` bytes (at most 5 words; zero if unreadable).
+fn guest_words(mem: &dyn GuestRead, address: u64, len: usize) -> [u32; 5] {
+    let mut b = [0u8; 20];
+    let n = len.min(20);
+    if !mem.read(address, &mut b[..n]) {
+        return [0; 5];
+    }
+    let mut w = [0u32; 5];
+    for (d, c) in w.iter_mut().zip(b.chunks_exact(4)) {
+        *d = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    w
 }
 
 impl GuardUse {
@@ -486,6 +505,8 @@ pub fn dispatch_guard(
         index_arena: None,
         source: (address, 12),
         mesh_params: false,
+        guest_words: guest_words(mem, address, 12),
+        tag: 0,
     })
 }
 
@@ -519,6 +540,8 @@ pub fn draw_guard(
         index_arena: None,
         source: (address, len as u64),
         mesh_params: false,
+        guest_words: guest_words(mem, address, len),
+        tag: 0,
     })
 }
 
@@ -574,6 +597,8 @@ pub fn mesh_guard(
         index_arena,
         source: (address, len as u64),
         mesh_params: true,
+        guest_words: guest_words(mem, address, len),
+        tag: 0,
     })
 }
 

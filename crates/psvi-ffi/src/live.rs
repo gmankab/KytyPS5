@@ -1584,9 +1584,28 @@ impl<'s> LiveRender<'s> {
                     // built (a hang names its unit in the pre-submit log).
                     if self.submit_wait {
                         let tw = Instant::now();
-                        let r = self.ctx.queue().wait(v, Some(Duration::from_secs(10)));
+                        // PSVI_RENDER_WAIT_PROBE_MS (1000; 0 off): a unit still running then,
+                        // under Windows' 2 s GPU timeout, is reported while the GPU runs it
+                        // (breadcrumb node and its ops, guard slots so far), then waited for.
+                        let probe = Duration::from_millis(
+                            std::env::var("PSVI_RENDER_WAIT_PROBE_MS")
+                                .ok()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(1000u64)
+                                .min(9000),
+                        );
+                        let mut r = self.ctx.queue().wait(v, Some(if probe.is_zero() { Duration::from_secs(10) } else { probe }));
+                        if !probe.is_zero() && matches!(r, Err(psvi_vk::VkError::Timeout(_))) {
+                            if let Some(d) = self.renderer.device.as_mut() {
+                                d.hang_report(&format!("still running {} ms after the submit", probe.as_millis()));
+                            }
+                            r = self.ctx.queue().wait(v, Some(Duration::from_secs(10) - probe));
+                        }
                         self.stats.submit_wait_ns += tw.elapsed().as_nanos() as u64;
                         if let Err(e) = r {
+                            if let Some(d) = self.renderer.device.as_mut() {
+                                d.hang_report(&format!("wait failed: {e}"));
+                            }
                             self.stop(format!("unit wait after {label}: {e}"), true);
                             return;
                         }
@@ -1618,6 +1637,9 @@ impl<'s> LiveRender<'s> {
             Err(e) => {
                 self.pending_flip = None;
                 // Device errors end GPU use for good: stop the run, keep the pre-submit log.
+                if let Some(d) = self.renderer.device.as_mut() {
+                    d.hang_report(&format!("device error: {e}"));
+                }
                 self.stop(format!("device error in {label}: {e}"), true);
                 return;
             }

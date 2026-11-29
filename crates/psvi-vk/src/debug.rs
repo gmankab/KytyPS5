@@ -100,6 +100,12 @@ impl Breadcrumbs {
         Ok(seq)
     }
 
+    /// The next sequence number `begin` hands out: sequence numbers in `[a, b)` of two calls
+    /// were issued while recording between them (which work a read-back state belongs to).
+    pub fn issued(&self) -> u32 {
+        self.next_seq.load(Ordering::Relaxed)
+    }
+
     /// Marks the end of region `id` after all prior work has completed.
     pub fn end(&self, rec: &mut Recorder<'_>, id: u32, seq: u32) -> Result<(), VkError> {
         self.write(rec, 8, seq, id, ALL_TO_COPY)
