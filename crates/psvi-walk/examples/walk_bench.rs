@@ -135,6 +135,7 @@ fn main() {
     let mut repeats = 10usize;
     let mut check = false;
     let mut direct_only = false;
+    let mut indirect_only = false;
     let mut limit: Option<usize> = None;
     let mut it = argv[1..].iter();
     while let Some(x) = it.next() {
@@ -143,6 +144,7 @@ fn main() {
             "--repeats" => repeats = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "--check" => check = true,
             "--direct-only" => direct_only = true,
+            "--indirect-only" => indirect_only = true,
             "--limit" => limit = it.next().and_then(|v| v.parse().ok()),
             o => {
                 eprintln!("unknown argument {o}");
@@ -201,6 +203,19 @@ fn main() {
         });
     }
     // Only the programs the selected walks use are lowered (`--limit N`: the first N walks).
+    if direct_only || indirect_only {
+        let ind: Vec<Option<bool>> = plan_bytes
+            .iter()
+            .map(|b| {
+                b.and_then(|b| psvi_walk::old::decode::decode(b).ok())
+                    .map(|d| d.descriptor_sources.iter().any(|s| s.indirect.is_some()))
+            })
+            .collect();
+        cases.retain(|c| match ind[c.entry] {
+            Some(i) => (direct_only && !i) || (indirect_only && i),
+            None => false,
+        });
+    }
     if let Some(l) = limit {
         cases.truncate(l);
     }
@@ -234,7 +249,9 @@ fn main() {
         .filter(|c| {
             progs[c.entry]
                 .as_ref()
-                .is_some_and(|(p, _)| !direct_only || p.indirect.is_empty())
+                .is_some_and(|(p, _)| {
+                    (!direct_only || p.indirect.is_empty()) && (!indirect_only || !p.indirect.is_empty())
+                })
         })
         .collect();
     let cfg = Config {
@@ -335,19 +352,22 @@ fn main() {
     }
     let mut sink = 0u64;
     let mut nodes = 0u64;
+    let mut visits = 0u64;
     perf_cmd("enable");
     let t = std::time::Instant::now();
     for _ in 0..repeats {
         for c in &cases {
             sink = sink.wrapping_add(walk(&mut cx, c, fast));
             nodes += u64::from(cx.stats.nodes_evaluated);
+            visits += u64::from(cx.stats.block_visits);
         }
     }
     let ns = t.elapsed().as_nanos() as f64 / (repeats * cases.len()).max(1) as f64;
     perf_cmd("disable");
     println!(
-        "walker {walker}: {} walks x {repeats}, {ns:.0} ns/walk, {:.1} nodes/walk (sink {sink})",
+        "walker {walker}: {} walks x {repeats}, {ns:.0} ns/walk, {:.1} nodes/walk, {:.1} block visits/walk (sink {sink})",
         cases.len(),
-        nodes as f64 / (repeats * cases.len()).max(1) as f64
+        nodes as f64 / (repeats * cases.len()).max(1) as f64,
+        visits as f64 / (repeats * cases.len()).max(1) as f64
     );
 }

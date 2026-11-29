@@ -141,6 +141,8 @@ pub struct WalkStats {
     pub nodes_evaluated: u32,
     pub restarts: u32,
     pub max_depth: u32,
+    /// Reached blocks the reachability pass visited (compiled executor).
+    pub block_visits: u32,
 }
 
 /// What one walk produced; borrows the context until its next walk.

@@ -774,6 +774,7 @@ impl<'m, const R: bool> Run<'_, 'm, '_, R> {
                 block += 1;
                 continue;
             }
+            self.stats.block_visits += 1;
             let f = self.f;
             let b = &f.blocks[block];
             let chosen = match b.fixed {
