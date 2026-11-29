@@ -715,9 +715,49 @@ pub struct LiveRender<'s> {
     cp_retire: std::collections::VecDeque<(u64, u32)>,
     cp_retire_next: Option<u32>,
     last_seg: u32,
+    /// `PSVI_RENDER_PASS_BUFFERS=<trace dir>` with PSVI_RENDER_ORACLE (offline): after the last
+    /// op of every golden pass with recorded GPU-written buffers, the unit is submitted and
+    /// waited for and the pass's ranges are compared with the arena (`[pass-buffers]` lines).
+    pass_buffers: Option<PassBuffers>,
     /// PSVI_RENDER_TOGGLE_FILE: switches re-read at frame changes (one run, several arms):
     /// lines `dcc=0|1`, `precise=0|1`; (path, last contents).
     toggles: Option<(std::path::PathBuf, String)>,
+}
+
+/// Golden per-pass GPU-written buffer ranges (offline ground truth).
+struct PassBuffers {
+    trace: psvi_trace::Trace,
+    /// Indices into the trace's pass buffers, by last op ascending; `next` is the first not
+    /// yet compared.
+    order: Vec<usize>,
+    next: usize,
+    /// Oracle ordinals of the ops that rendered (not refused) so far.
+    rendered: std::collections::HashSet<u64>,
+    /// Ranges compared / matching / differing over the run.
+    compared: u64,
+    matching: u64,
+    differing: u64,
+    first: Option<String>,
+}
+
+impl PassBuffers {
+    fn open(dir: &std::path::Path) -> Result<Self, String> {
+        let trace = psvi_trace::Trace::open(dir).map_err(|e| format!("PSVI_RENDER_PASS_BUFFERS: {e}"))?;
+        let pb = trace.gold().pass_buffers();
+        let mut order: Vec<usize> = (0..pb.len()).filter(|&i| pb[i].last_op >= pb[i].first_op).collect();
+        order.sort_by_key(|&i| pb[i].last_op);
+        eprintln!("[pass-buffers] {} passes with recorded GPU-written buffers", order.len());
+        Ok(Self {
+            trace,
+            order,
+            next: 0,
+            rendered: Default::default(),
+            compared: 0,
+            matching: 0,
+            differing: 0,
+            first: None,
+        })
+    }
 }
 
 /// A command-processor write of the frame (deferred resolve replays it).
@@ -1055,10 +1095,99 @@ impl<'s> LiveRender<'s> {
             cp_retire: std::collections::VecDeque::new(),
             cp_retire_next: None,
             last_seg: 0,
+            pass_buffers: match std::env::var_os("PSVI_RENDER_PASS_BUFFERS") {
+                Some(d) => Some(PassBuffers::open(std::path::Path::new(&d))?),
+                None => None,
+            },
             toggles: std::env::var_os("PSVI_RENDER_TOGGLE_FILE").map(|p| (p.into(), String::new())),
             assist_frame: Vec::new(),
             writer_log: Vec::new(),
         })
+    }
+
+    /// Golden passes whose last op is before oracle ordinal `ord` (all when `None`): submit and
+    /// wait, then compare each pass's recorded GPU-written ranges with the arena.
+    fn pass_check(&mut self, ord: Option<u64>) {
+        let due = |pb: &PassBuffers| {
+            let all = pb.trace.gold().pass_buffers();
+            pb.order.get(pb.next).is_some_and(|&i| ord.is_none_or(|o| (all[i].last_op as u64) < o))
+        };
+        if !self.pass_buffers.as_ref().is_some_and(due) {
+            return;
+        }
+        self.submit("pass buffers");
+        let _ = self.wait_idle();
+        loop {
+            let Some(pb) = self.pass_buffers.as_ref() else { return };
+            if !due(pb) {
+                return;
+            }
+            let i = pb.order[pb.next];
+            let want: Vec<(u64, u64)> = pb.trace.gold().pass_buffers()[i]
+                .ranges
+                .iter()
+                .map(|x| (x.address, x.size))
+                .collect();
+            let got = self.renderer.read_back_guest_many(&want);
+            let pb = self.pass_buffers.as_mut().expect("pass buffers");
+            let g = &pb.trace.gold().pass_buffers()[i];
+            let (mut cmp, mut same, mut diff, mut missing) = (0u64, 0u64, 0u64, 0u64);
+            let mut lines = Vec::new();
+            for (x, have) in g.ranges.iter().zip(&got) {
+                if x.status != psvi_trace::gold::DataStatus::Ok {
+                    continue;
+                }
+                let Some(w) = pb.trace.golden_bytes(&x.data) else { continue };
+                let Some(h) = have else {
+                    missing += 1;
+                    continue;
+                };
+                cmp += 1;
+                if h.as_slice() == w {
+                    same += 1;
+                    continue;
+                }
+                diff += 1;
+                let k = h.iter().zip(w).position(|(a, b)| a != b).unwrap_or(0);
+                let n = h.iter().zip(w).filter(|(a, b)| a != b).count();
+                let words = |v: &[u8]| -> String {
+                    let a = k & !3;
+                    v.get(a..(a + 16).min(v.len()))
+                        .unwrap_or(&[])
+                        .chunks(4)
+                        .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0), c.get(3).copied().unwrap_or(0)])))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let rendered: Vec<String> = x
+                    .writer_ops
+                    .iter()
+                    .map(|o| format!("{o}{}", if pb.rendered.contains(o) { "" } else { "(not rendered)" }))
+                    .collect();
+                let l = format!(
+                    "[pass-buffers] pass {} (frame {} pass {}, ops {}..{}): DIFF {:#x}+{:#x} writers [{}]: {n} bytes differ, first at +{k:#x}: ours {} / reference {}",
+                    g.pass, g.frame, g.frame_pass, g.first_op, g.last_op, x.address, x.size,
+                    rendered.join(" "), words(h), words(w)
+                );
+                if pb.first.is_none() && x.writer_ops.iter().all(|o| pb.rendered.contains(o)) {
+                    pb.first = Some(l.clone());
+                    lines.push(format!("{l}  <== FIRST differing range whose writers all rendered"));
+                } else {
+                    lines.push(l);
+                }
+            }
+            eprintln!(
+                "[pass-buffers] pass {} (frame {} pass {}, ops {}..{}): {} ranges, {cmp} compared, {same} equal, {diff} differ, {missing} not in the arena",
+                g.pass, g.frame, g.frame_pass, g.first_op, g.last_op, g.ranges.len()
+            );
+            for l in lines.iter().take(24) {
+                eprintln!("{l}");
+            }
+            pb.compared += cmp;
+            pb.matching += same;
+            pb.differing += diff;
+            pb.next += 1;
+        }
     }
 
     /// Re-reads PSVI_RENDER_TOGGLE_FILE (between frames, after the last unit was submitted).
@@ -1378,6 +1507,31 @@ impl<'s> LiveRender<'s> {
         if self.renderer.pending() == 0 && self.pending_flip.is_none() {
             return;
         }
+        // VRAM headroom BEFORE the submit: device-local usage of this process above
+        // PSVI_RENDER_VRAM_FRACTION (0.75) of the driver's budget (VK_EXT_memory_budget: what
+        // the whole system leaves to this process) stops rendering instead of submitting. Three
+        // GPU incidents (w13-3b full reset, l2_live5a stop, l2_live5c ring timeout) all came at
+        // 11.5-12.1 GiB of usage on the 16 GiB device with the desktop beside it.
+        {
+            let b = self.ctx.memory_budget();
+            let (usage, budget) = (b.device_local_usage(), b.device_local_budget());
+            let frac = std::env::var("PSVI_RENDER_VRAM_FRACTION")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.75);
+            if budget > 0 && usage as f64 > budget as f64 * frac {
+                self.stop(
+                    format!(
+                        "VRAM {} MiB above {:.0}% of the driver's budget {} MiB (before {label})",
+                        usage >> 20,
+                        frac * 100.0,
+                        budget >> 20
+                    ),
+                    false,
+                );
+                return;
+            }
+        }
         let t = Instant::now();
         // Pre-submit line: the unit's guard refusals (descriptor guard, oracle guard).
         let g = self.guard_totals();
@@ -1562,6 +1716,10 @@ impl<'s> LiveRender<'s> {
         let Some(w) = op.kind.shader_work().copied() else {
             return;
         };
+        let ord = self.oracle.as_ref().and_then(|g| g.ordinal(op.id.op));
+        if self.pass_buffers.is_some() && ord.is_some() {
+            self.pass_check(ord);
+        }
         let regs = self
             .resolve
             .regs(snapshot)
@@ -1742,6 +1900,9 @@ impl<'s> LiveRender<'s> {
                 self.note_writes(seg, op, false);
             } else {
                 self.note_writes(seg, op, true);
+                if let (Some(pb), Some(o)) = (self.pass_buffers.as_mut(), ord) {
+                    pb.rendered.insert(o);
+                }
             }
         } else {
             self.note_writes(seg, op, false);
@@ -2804,7 +2965,7 @@ impl RenderSide for LiveRender<'_> {
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
              | guard zeroed={} clamped={} oor={} max_launch={} mesh_groups={} \
              | flip_readback={} presented={} not_rendered={} stale={} incomplete={} partial_shown={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
-             | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} stopped={}",
+             | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} vram_budget_mib={} stopped={}",
             s.flips - ls.flips,
             s.ops_released - ls.ops_released,
             s.ops_gpu_dependent - ls.ops_gpu_dependent,
@@ -2851,6 +3012,7 @@ impl RenderSide for LiveRender<'_> {
             (rs.plan_ns - lr.plan_ns) as f64 / 1e6 / flips,
             (rs.record_ns - lr.record_ns) as f64 / 1e6 / flips,
             self.ctx.memory_budget().device_local_usage() >> 20,
+            self.ctx.memory_budget().device_local_budget() >> 20,
             self.stopped.as_deref().unwrap_or("no"),
         );
         let line = {
