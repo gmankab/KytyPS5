@@ -207,7 +207,7 @@ fn main() {
     let arg = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let (Some(recipes), Some(store), Some(out)) = (arg("--recipes"), arg("--store"), arg("--out")) else {
         eprintln!(
-            "usage: shc-meter --recipes <file> --store <file> --out <file.tsv> [--threads N] [--limit N] [--stage compute|pixel|vertex|mesh] [--keep-spv DIR]"
+            "usage: shc-meter --recipes <file> --store <file> --out <file.tsv> [--threads N] [--limit N] [--stage compute|pixel|vertex|mesh] [--keep-spv DIR] [--modules FILE] [--every N] [--module ID] [--resources-detail]"
         );
         std::process::exit(2);
     };
@@ -223,6 +223,17 @@ fn main() {
     }
     let detail = a.iter().any(|x| x == "--resources-detail");
     let only_module = arg("--module").and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok());
+    // --modules FILE: module ids (hex, first column) to measure; --every N: every Nth module (sampled runs)
+    let only_modules: Option<HashSet<u64>> = arg("--modules").map(|f| {
+        fs::read_to_string(&f)
+            .expect("read --modules")
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter_map(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok())
+            .collect()
+    });
+    let every: usize = arg("--every").and_then(|t| t.parse().ok()).unwrap_or(1).max(1);
+    let mut nth = 0usize;
     if let Some(k) = &keep {
         fs::create_dir_all(k).expect("create --keep-spv dir");
     }
@@ -248,6 +259,13 @@ fn main() {
             continue;
         }
         if only_stage.as_deref().is_some_and(|s| s != o.stage_class()) {
+            continue;
+        }
+        if only_modules.as_ref().is_some_and(|m| !m.contains(&o.module_id)) {
+            continue;
+        }
+        nth += 1;
+        if (nth - 1) % every != 0 {
             continue;
         }
         work.push(o);

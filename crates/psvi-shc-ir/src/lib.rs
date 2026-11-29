@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod descriptor; // SHC5: descriptor equivalence and runtime validity
 pub mod ir;
 pub mod mesh; // mesh stage (SHCMESH)
 pub mod opt;

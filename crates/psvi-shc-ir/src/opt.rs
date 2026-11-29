@@ -525,109 +525,11 @@ pub fn compact_resources(program: &mut IrProgram) {
 /// fields apart (class, dimension, mip mode, depth compare, r128; ResourceTracking.cpp:5648-5652).
 pub fn merge_equivalent_resources(program: &mut IrProgram) {
     use crate::types::{ImageId, SamplerId};
-    let mut ops: HashMap<u32, &IrOp> = HashMap::new();
-    let mut tys: HashMap<u32, IrType> = HashMap::new();
-    for block in &program.blocks {
-        for inst in &block.insts {
-            ops.insert(inst.id.0, &inst.op);
-            tys.insert(inst.id.0, inst.ty);
-        }
-    }
-    struct Canon<'a> {
-        ops: HashMap<u32, &'a IrOp>,
-        tys: HashMap<u32, IrType>,
-        memo: HashMap<u32, u32>,
-        table: HashMap<String, u32>,
-        active: HashSet<u32>,
-    }
-    impl Canon<'_> {
-        fn get(&mut self, v: u32, depth: u32) -> u32 {
-            if let Some(&c) = self.memo.get(&v) {
-                // a Phi resolved inside a cycle may have recorded the cycle's head, which
-                // resolved later: follow the chain
-                let mut c = c;
-                let mut hops = 0;
-                while let Some(&n) = self.memo.get(&c) {
-                    if n == c || hops > 64 {
-                        break;
-                    }
-                    c = n;
-                    hops += 1;
-                }
-                return c;
-            }
-            if depth > 48 || !self.active.insert(v) {
-                return v;
-            }
-            let is_zero = |s: &Self, x: ValueId| matches!(s.ops.get(&x.0), Some(IrOp::ConstU32(0)));
-            let c = match self.ops.get(&v).copied() {
-                None => v,
-                // `x | 0` and `x + 0` are x (resolved lane reads are written as `x | 0`)
-                Some(IrOp::BitOr(a, b) | IrOp::IAdd(a, b)) if is_zero(self, *b) => self.get(a.0, depth + 1),
-                Some(IrOp::Phi { .. }) => {
-                    // A web of Phis whose only non-Phi operands are one value is that value (the
-                    // reference's SSA rewrite leaves no such Phis; loop headers merge registers
-                    // the body never writes into Phi cycles here).
-                    let mut web: Vec<u32> = vec![v];
-                    let mut in_web: HashSet<u32> = HashSet::from([v]);
-                    let mut leaves: HashSet<u32> = HashSet::new();
-                    let mut i = 0;
-                    while i < web.len() && web.len() <= 4096 {
-                        if let Some(IrOp::Phi { incoming }) = self.ops.get(&web[i]).copied() {
-                            for &(_, x) in incoming {
-                                if matches!(self.ops.get(&x.0), Some(IrOp::Phi { .. })) {
-                                    if in_web.insert(x.0) {
-                                        web.push(x.0);
-                                    }
-                                } else {
-                                    leaves.insert(x.0);
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                    let canon: HashSet<u32> = if web.len() > 4096 {
-                        HashSet::from([v, u32::MAX])
-                    } else {
-                        leaves.into_iter().map(|x| self.get(x, depth + 1)).collect()
-                    };
-                    if canon.len() == 1 {
-                        let x = canon.into_iter().next().unwrap_or(v);
-                        for &p in &web {
-                            if p != v {
-                                self.memo.insert(p, x);
-                            }
-                        }
-                        x
-                    } else {
-                        v
-                    }
-                }
-                Some(op) => {
-                    let dbg = format!("{op:?}");
-                    let mut key = format!("{:?}|", self.tys.get(&v));
-                    let mut rest = dbg.as_str();
-                    while let Some(p) = rest.find("ValueId(") {
-                        key.push_str(&rest[..p]);
-                        let tail = &rest[p + 8..];
-                        let end = tail.find(')').unwrap_or(tail.len());
-                        let n: u32 = tail[..end].parse().unwrap_or(u32::MAX);
-                        let cn = if n == u32::MAX { n } else { self.get(n, depth + 1) };
-                        key.push_str(&format!("V{cn}"));
-                        rest = tail.get(end + 1..).unwrap_or("");
-                    }
-                    key.push_str(rest);
-                    *self.table.entry(key).or_insert(v)
-                }
-            };
-            self.active.remove(&v);
-            self.memo.insert(v, c);
-            c
-        }
-    }
-    let mut cn = Canon { ops, tys, memo: HashMap::new(), table: HashMap::new(), active: HashSet::new() };
+    // SHC5: loads through GPU-selected descriptors read by device address (no buffer resource)
+    crate::descriptor::lower_gpu_selected_buffers(program);
+    let mut cn = crate::descriptor::Canon::new(program);
     let res = &program.resources;
-    let canon_ids = |ids: &[u32], cn: &mut Canon<'_>| ids.iter().map(|&x| cn.get(x, 0)).collect::<Vec<u32>>();
+    let canon_ids = |ids: &[u32], cn: &mut crate::descriptor::Canon<'_>| ids.iter().map(|&x| cn.get(x)).collect::<Vec<u32>>();
     let mut bmap: Vec<u32> = Vec::with_capacity(res.buffers.len());
     let mut keys: Vec<Vec<u32>> = Vec::new();
     for b in &res.buffers {
