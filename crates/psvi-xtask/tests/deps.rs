@@ -58,7 +58,7 @@ fn tracked_violations_still_fail_the_check_and_stale_ones_are_listed() {
     assert!(!r.ok(), "{}", r.render());
     assert!(r.no_new_violations(), "{}", r.render());
     assert_eq!(r.violations.len(), 1);
-    assert_eq!(r.violations[0].tracked.map(|t| t.0), Some("RESOLVE2"));
+    assert_eq!(r.violations[0].tracked.map(|t| t.0), Some("RESOLVE4"));
     // psvi-resolve no longer uses psvi-guestmap here, psvi-compile none of its exceptions.
     assert!(
         r.stale_exceptions
