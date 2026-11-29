@@ -118,6 +118,17 @@ pub struct HostConfig {
     /// device's first supported of D16S8, D24S8, D32S8). Default D16S8 (RADV); a capture
     /// recorded on NVIDIA has D24S8 in its stored pipeline keys (`Programs::capture_host`).
     pub z16_stencil_format: ash::vk::Format,
+    /// R4G4B4A4_UNORM_PACK16 is a blendable colour attachment (`r4g4b4a4_render_targets`:
+    /// without it 4_4_4_4 targets render as 5_5_5_1, which changes their host format and the
+    /// pixel key's export mapping, `TextureGetRenderTargetFormat`). Default true (RADV).
+    pub r4g4b4a4_render_targets: bool,
+    /// `maxFramebufferWidth` / `maxFramebufferHeight`: the render area of a draw without
+    /// attachments (renderDraw.cpp). Default 16384 (RADV).
+    pub max_framebuffer_extent: [u32; 2],
+    /// The device's mesh limits: a mesh draw beyond them is dropped
+    /// (`PrepareGraphicsStages`: "dropping mesh draws the host does not support"). `None`: not
+    /// checked (offline replays of a capture, whose draws all ran on the recording host).
+    pub mesh_limits: Option<HostMeshLimits>,
 }
 
 impl Default for HostConfig {
@@ -132,8 +143,133 @@ impl Default for HostConfig {
             mesh_indirect_gpu: true,
             cpu_reads_thread_dimension_args: false,
             z16_stencil_format: ash::vk::Format::D16_UNORM_S8_UINT,
+            r4g4b4a4_render_targets: true,
+            max_framebuffer_extent: [16384, 16384],
+            mesh_limits: None,
         }
     }
+}
+
+/// The `VkPhysicalDeviceMeshShaderPropertiesEXT` limits a mesh draw is checked against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostMeshLimits {
+    pub max_mesh_work_group_invocations: u32,
+    pub max_mesh_work_group_size_x: u32,
+    pub max_mesh_output_vertices: u32,
+    pub max_mesh_output_primitives: u32,
+    pub max_mesh_shared_memory_size: u32,
+}
+
+/// The device facts the reference's program keys and draw paths read (vulkanWindow.cpp device
+/// setup, `PipelineCache`), as the device reports them; [`HostConfig::for_device`] applies the
+/// reference's rules.
+#[derive(Clone, Copy, Debug)]
+pub struct HostDevice {
+    pub vendor_id: u32,
+    /// `VkPhysicalDeviceVulkan11Properties::subgroupSize`.
+    pub subgroup_size: u32,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    /// `compute_subgroup_size_control_enabled`: `subgroupSizeControl`, the compute stage in
+    /// `requiredSubgroupSizeStages` and 64 within [min, max].
+    pub compute_subgroup_size_control: bool,
+    /// KYTY_COMPUTE_WAVE64_HALVES=1 (wave64 compute as two 32-lane halves where possible).
+    pub compute_wave64_halves_forced: bool,
+    pub max_compute_shared_memory_size: u32,
+    pub max_viewport_dimensions: [u32; 2],
+    pub max_framebuffer_extent: [u32; 2],
+    pub max_mesh_payload_and_shared_memory_size: u32,
+    pub mesh: HostMeshLimits,
+    /// KYTY_MESH_INDIRECT_GPU (on unless it starts with 0).
+    pub mesh_indirect_gpu: bool,
+    /// The device's first supported of D16S8, D24S8, D32S8 (`z16_s8_host_format`).
+    pub z16_stencil_format: ash::vk::Format,
+    /// R4G4B4A4_UNORM_PACK16 has COLOR_ATTACHMENT and COLOR_ATTACHMENT_BLEND (optimal tiling).
+    pub r4g4b4a4_render_targets: bool,
+}
+
+/// PCI vendor id of AMD (`task_shader_usable` is false on it).
+pub const VENDOR_AMD: u32 = 0x1002;
+
+impl HostDevice {
+    /// `GraphicContext::SupportsComputeWave64`.
+    pub fn supports_compute_wave64(&self) -> bool {
+        if self.compute_wave64_halves_forced
+            && self.compute_subgroup_size_control
+            && self.min_subgroup_size <= 32
+            && self.max_subgroup_size >= 32
+        {
+            return false;
+        }
+        self.subgroup_size == 64 || self.compute_subgroup_size_control
+    }
+}
+
+impl HostConfig {
+    /// The host settings the reference derives on this device: compute keys' subgroup size
+    /// (`SupportsComputeWave64() ? 64 : 32`, pipelineCache.cpp `PipelineCache`), mesh keys'
+    /// `subgroupSize`, `maxComputeSharedMemorySize` (LDS-in-storage bit), indirect mesh draws
+    /// through a task shader on every vendor but AMD (within `maxMeshPayloadAndSharedMemorySize`),
+    /// the mesh limits, `maxViewportDimensions` (clip-space half extents), the Z16+S8 and 4_4_4_4
+    /// format fallbacks. `cpu_reads_thread_dimension_args` is the caller's (not a device fact).
+    pub fn for_device(d: &HostDevice) -> Self {
+        Self {
+            compute_subgroup_size: if d.supports_compute_wave64() { 64 } else { 32 },
+            graphics_subgroup_size: d.subgroup_size,
+            max_compute_shared_memory: d.max_compute_shared_memory_size,
+            max_viewport_dimensions: d.max_viewport_dimensions,
+            task_shader_usable: d.vendor_id != VENDOR_AMD,
+            max_mesh_payload_and_shared_memory: d.max_mesh_payload_and_shared_memory_size,
+            mesh_indirect_gpu: d.mesh_indirect_gpu,
+            cpu_reads_thread_dimension_args: false,
+            z16_stencil_format: d.z16_stencil_format,
+            r4g4b4a4_render_targets: d.r4g4b4a4_render_targets,
+            max_framebuffer_extent: d.max_framebuffer_extent,
+            mesh_limits: Some(d.mesh),
+        }
+    }
+
+    /// One line with the settings (start-up logs).
+    pub fn summary(&self) -> String {
+        format!(
+            "compute subgroup {}, graphics subgroup {}, compute shared memory {}, viewport {}x{}, \
+             framebuffer {}x{}, task shaders {} (payload {}), mesh indirect gpu {}, Z16+S8 {:?}, \
+             4_4_4_4 targets {}, mesh limits {}",
+            self.compute_subgroup_size,
+            self.graphics_subgroup_size,
+            self.max_compute_shared_memory,
+            self.max_viewport_dimensions[0],
+            self.max_viewport_dimensions[1],
+            self.max_framebuffer_extent[0],
+            self.max_framebuffer_extent[1],
+            self.task_shader_usable,
+            self.max_mesh_payload_and_shared_memory,
+            self.mesh_indirect_gpu,
+            self.z16_stencil_format,
+            if self.r4g4b4a4_render_targets { "native" } else { "as 5_5_5_1" },
+            self.mesh_limits.map_or("unchecked".to_string(), |m| format!(
+                "{} invocations, {} wide, {} vertices, {} primitives, {} shared",
+                m.max_mesh_work_group_invocations,
+                m.max_mesh_work_group_size_x,
+                m.max_mesh_output_vertices,
+                m.max_mesh_output_primitives,
+                m.max_mesh_shared_memory_size
+            )),
+        )
+    }
+}
+
+/// Whether the host runs a mesh stage (`PrepareGraphicsStages`): its host invocations
+/// (`ceil(threads / wave) * min(host subgroup, wave)`), output counts and LDS within the limits.
+/// `mesh`: the key's mesh words ([`vertex_key_mesh`] order).
+fn mesh_fits(limits: &HostMeshLimits, mesh: &[u32; 15]) -> bool {
+    let (threads, wave, host_subgroup) = (mesh[0], mesh[1].max(1), mesh[2]);
+    let host_threads = u64::from(threads.div_ceil(wave)) * u64::from(host_subgroup.min(wave));
+    host_threads <= u64::from(limits.max_mesh_work_group_invocations)
+        && host_threads <= u64::from(limits.max_mesh_work_group_size_x)
+        && mesh[9] <= limits.max_mesh_output_vertices
+        && mesh[10] <= limits.max_mesh_output_primitives
+        && u64::from(mesh[3]) * 4 <= u64::from(limits.max_mesh_shared_memory_size)
 }
 
 /// VK_EXT_mesh_shader's required minimum `maxMeshPayloadAndSharedMemorySize` (bytes).
@@ -815,6 +951,9 @@ pub fn derive_graphics(
             u32::from(input_primitive_id),
             u32::from(object_primitive_id),
         ];
+        if host.mesh_limits.is_some_and(|l| !mesh_fits(&l, &v.mesh)) {
+            return Err(DeriveError::Unsupported("mesh draw beyond the host's mesh limits"));
+        }
         let (indirect_draw, indirect_buffer) = mesh_indirect(host, indirect, lds, max_vertices);
         if indirect_draw {
             v.indirect_vertex = offsets.0;
@@ -966,7 +1105,8 @@ pub fn derive_graphics(
             if color_output_mask & (1 << slot) == 0 || t.base == 0 {
                 return 0xe4;
             }
-            t.format(true).map_or(0xe4, |(h, _)| h.host_to_storage.0)
+            t.format(host.r4g4b4a4_render_targets)
+                .map_or(0xe4, |(h, _)| h.host_to_storage.0)
         };
         for i in 0..8u32 {
             let slot = export_target(shader_mask, i);
@@ -1357,5 +1497,130 @@ mod tests {
             ..task
         };
         assert_eq!(mesh_indirect(&task_cpu, true, 512, 64), (true, false));
+    }
+
+    /// RADV on the RX 7800 XT (the oracle's host).
+    fn radv() -> HostDevice {
+        HostDevice {
+            vendor_id: VENDOR_AMD,
+            subgroup_size: 64,
+            min_subgroup_size: 32,
+            max_subgroup_size: 64,
+            compute_subgroup_size_control: true,
+            compute_wave64_halves_forced: false,
+            max_compute_shared_memory_size: 65536,
+            max_viewport_dimensions: [16384, 16384],
+            max_framebuffer_extent: [16384, 16384],
+            max_mesh_payload_and_shared_memory_size: 28672,
+            mesh: HostMeshLimits {
+                max_mesh_work_group_invocations: 256,
+                max_mesh_work_group_size_x: 256,
+                max_mesh_output_vertices: 256,
+                max_mesh_output_primitives: 256,
+                max_mesh_shared_memory_size: 28672,
+            },
+            mesh_indirect_gpu: true,
+            z16_stencil_format: ash::vk::Format::D16_UNORM_S8_UINT,
+            r4g4b4a4_render_targets: true,
+        }
+    }
+
+    /// NVIDIA's driver on the RTX 4070 Ti (run-06's "Vulkan subgroup: default=32 min=32 max=32
+    /// size_control=false wave64=false" and "rendering 4_4_4_4 targets as 5_5_5_1").
+    fn nvidia() -> HostDevice {
+        HostDevice {
+            vendor_id: 0x10de,
+            subgroup_size: 32,
+            min_subgroup_size: 32,
+            max_subgroup_size: 32,
+            compute_subgroup_size_control: false,
+            max_compute_shared_memory_size: 49152,
+            max_viewport_dimensions: [32768, 32768],
+            max_framebuffer_extent: [32768, 32768],
+            mesh: HostMeshLimits {
+                max_mesh_work_group_invocations: 128,
+                max_mesh_work_group_size_x: 128,
+                ..radv().mesh
+            },
+            z16_stencil_format: ash::vk::Format::D24_UNORM_S8_UINT,
+            r4g4b4a4_render_targets: false,
+            ..radv()
+        }
+    }
+
+    #[test]
+    fn radv_facts_give_the_defaults() {
+        let d = HostConfig::default();
+        let h = HostConfig::for_device(&radv());
+        assert_eq!(h.compute_subgroup_size, d.compute_subgroup_size);
+        assert_eq!(h.graphics_subgroup_size, d.graphics_subgroup_size);
+        assert_eq!(h.max_compute_shared_memory, d.max_compute_shared_memory);
+        assert_eq!(h.max_viewport_dimensions, d.max_viewport_dimensions);
+        assert_eq!(h.max_framebuffer_extent, d.max_framebuffer_extent);
+        assert_eq!(h.task_shader_usable, d.task_shader_usable);
+        assert_eq!(h.mesh_indirect_gpu, d.mesh_indirect_gpu);
+        assert_eq!(h.z16_stencil_format, d.z16_stencil_format);
+        assert_eq!(h.r4g4b4a4_render_targets, d.r4g4b4a4_render_targets);
+        assert_eq!(h.cpu_reads_thread_dimension_args, d.cpu_reads_thread_dimension_args);
+        // The same indirect mesh path (the payload limit only counts with task shaders).
+        for (lds, max_v) in [(0, 0), (512, 64), (7000, 256)] {
+            assert_eq!(mesh_indirect(&h, true, lds, max_v), mesh_indirect(&d, true, lds, max_v));
+        }
+        assert_eq!(h.mesh_limits, Some(radv().mesh));
+    }
+
+    #[test]
+    fn nvidia_facts_give_its_keys() {
+        let h = HostConfig::for_device(&nvidia());
+        assert_eq!(h.compute_subgroup_size, 32);
+        assert_eq!(h.graphics_subgroup_size, 32);
+        assert_eq!(h.max_compute_shared_memory, 49152);
+        assert!(h.task_shader_usable);
+        assert_eq!(h.max_mesh_payload_and_shared_memory, 28672);
+        assert_eq!(h.z16_stencil_format, ash::vk::Format::D24_UNORM_S8_UINT);
+        assert!(!h.r4g4b4a4_render_targets);
+        assert_eq!(h.max_framebuffer_extent, [32768, 32768]);
+        // Task shaders: an indirect mesh draw goes through them when its payload fits, its
+        // records stay off the parameter block.
+        assert_eq!(mesh_indirect(&h, true, 512, 64), (true, false));
+        assert_eq!(mesh_indirect(&h, true, 7168, 64), (false, false));
+    }
+
+    #[test]
+    fn compute_wave64_follows_subgroup_control() {
+        let size = |d: HostDevice| HostConfig::for_device(&d).compute_subgroup_size;
+        // wave64 native (subgroupSize 64) or by required subgroup size; else 32-lane halves.
+        assert_eq!(size(radv()), 64);
+        assert_eq!(size(HostDevice { compute_subgroup_size_control: false, ..radv() }), 64);
+        assert_eq!(size(HostDevice { subgroup_size: 32, ..radv() }), 64);
+        assert_eq!(
+            size(HostDevice { subgroup_size: 32, compute_subgroup_size_control: false, ..radv() }),
+            32
+        );
+        // KYTY_COMPUTE_WAVE64_HALVES=1 needs size control and 32 in range.
+        let halves = HostDevice { compute_wave64_halves_forced: true, ..radv() };
+        assert_eq!(size(halves), 32);
+        assert_eq!(size(HostDevice { min_subgroup_size: 64, ..halves }), 64);
+        assert_eq!(size(HostDevice { compute_subgroup_size_control: false, ..halves }), 64);
+        assert_eq!(size(HostDevice { compute_wave64_halves_forced: true, ..nvidia() }), 32);
+        // Task shaders on every vendor but AMD.
+        assert!(HostConfig::for_device(&HostDevice { vendor_id: 0x8086, ..radv() }).task_shader_usable);
+    }
+
+    #[test]
+    fn mesh_limits_bound_host_invocations() {
+        let nv = nvidia().mesh;
+        // threads, wave, host subgroup, lds dwords, ..., max vertices [9], max primitives [10]
+        let mesh = |threads, wave, host, lds, verts, prims| {
+            [threads, wave, host, lds, 0, 4, 3, 21, 63, verts, prims, 0, 0, 0, 0]
+        };
+        // wave64 on a 32-lane host: half the invocations (256 -> 128).
+        assert!(mesh_fits(&nv, &mesh(256, 64, 32, 0, 128, 128)));
+        assert!(!mesh_fits(&nv, &mesh(256, 32, 32, 0, 128, 128)));
+        assert!(mesh_fits(&radv().mesh, &mesh(256, 32, 64, 0, 128, 128)));
+        assert!(!mesh_fits(&nv, &mesh(128, 64, 32, 0, 257, 128)));
+        assert!(!mesh_fits(&nv, &mesh(128, 64, 32, 0, 128, 257)));
+        assert!(mesh_fits(&nv, &mesh(128, 64, 32, 7168, 128, 128)));
+        assert!(!mesh_fits(&nv, &mesh(128, 64, 32, 7169, 128, 128)));
     }
 }
