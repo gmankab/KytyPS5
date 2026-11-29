@@ -329,8 +329,8 @@ struct Args {
     call_flags: Option<u32>,
 }
 
+#[cfg(feature = "variants")]
 impl Args {
-    #[cfg_attr(not(feature = "variants"), allow(dead_code))]
     fn call_flags(&self) -> u32 {
         self.call_flags.unwrap_or(self.flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES)
     }
