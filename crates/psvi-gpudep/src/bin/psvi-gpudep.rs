@@ -490,7 +490,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     let registry = Registry::from_capture(&cap);
     let host = HostConfig {
         cpu_reads_thread_dimension_args: !a.gpu_thread_dims,
-        ..HostConfig::default()
+        ..programs.capture_host()
     };
     let mut stage = ResolveStage::new(&programs, host).map_err(|e| e.to_string())?;
     let last_release = ops.iter().map(|o| o.call).max().unwrap_or(0);

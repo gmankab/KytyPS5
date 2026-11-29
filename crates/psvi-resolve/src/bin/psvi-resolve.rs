@@ -234,6 +234,7 @@ fn main() -> ExitCode {
         unstable.len()
     );
     let mut cfg = RunConfig {
+        host: programs.capture_host(),
         max_frames: arg("--frames").and_then(|v| v.parse().ok()),
         max_ops: arg("--max-ops").and_then(|v| v.parse().ok()).unwrap_or(0),
         timing_threads: arg("--threads")

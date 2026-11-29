@@ -564,7 +564,7 @@ fn main() {
     let registry = Registry::from_capture(&cap);
     let host = HostConfig {
         cpu_reads_thread_dimension_args: true,
-        ..HostConfig::default()
+        ..programs.capture_host()
     };
     let mut stage = ResolveStage::new(&programs, host).expect("stage");
     stage.verify = true;
