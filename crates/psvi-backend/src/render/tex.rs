@@ -864,6 +864,10 @@ impl Textures {
         let compare = (22..29).contains(&k);
         let format = if compare {
             vk::Format::D32_SFLOAT
+        } else if let Some(f) = atomic_view_format(k) {
+            // An atomic binding's view is R32_UINT / R64_UINT whatever the T# says (reference
+            // descriptors.cpp:373-381 StorageViewFormat), a null one too.
+            f
         } else {
             let class = if k < 22 {
                 k.saturating_sub(1) / 7
