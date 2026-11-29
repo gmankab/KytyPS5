@@ -1139,7 +1139,9 @@ pub fn run(
             if gpu_dep {
                 fstats.late_flagged += 1;
             } else {
-                lc_frame.set(*frame_end.get(&frame).unwrap_or(&last_call));
+                // (Never earlier than the op's own memory point: the pacing can run past the
+                // frame's last call, and older memory is not "late".)
+                lc_frame.set((*frame_end.get(&frame).unwrap_or(&last_call)).max(map.ordinal()));
                 // Later CP writes with data in the stream (after this op's site).
                 let here = site_of[i].unwrap_or(usize::MAX);
                 let cp_later = |a: u64| {
