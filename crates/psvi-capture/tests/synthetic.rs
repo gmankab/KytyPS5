@@ -324,7 +324,9 @@ fn index_cache_round_trip_and_invalidation() {
             .source,
         IndexSource::Cache
     );
-    // A changed capture gets a new index.
+    // A changed capture gets a new index. (Unmap the capture first: Windows cannot rewrite a
+    // file while a mapping of it is open.)
+    drop((first, second));
     let mut s = basic();
     s.push(SynthCall::End);
     s.write(&dir.join("cap")).unwrap();
