@@ -171,7 +171,8 @@ fn measure(
             let (ia, ib) = (interface(&module.spirv), interface(refm.spirv()));
             match bindable(&ia, &ib) {
                 None => row.bindable = true,
-                Some(d) => row.bind_reason = reason_class(&d),
+                // the bindable reasons carry binding kinds, not ids: kept as they are (SHCBIND)
+                Some(d) => row.bind_reason = d,
             }
             row.discovery_only = !row.bindable && !row.res_equal && psvi_shc_review::bindable_modulo_counts(&ia, &ib).is_none();
             match diff(&ia, &ib) {
