@@ -2175,7 +2175,7 @@ impl RenderSide for LiveRender<'_> {
             let f = &self.renderer.lower.arena_last;
             let m = |b: u64| b as f64 / 1048576.0;
             format!(
-                "{line} | arena extents={} ext_mib={:.0} hw_mib={:.0} last_frame: new={} read_mib={:.1} zero_mib={:.1} migr_mib={:.1} retired={} refresh_mib={:.1} frame_mib={:.1} split={} midunit={} overflow_mib={:.0} resets={} merge_flushes={} cpu_writes={} cpu_write_kib={}",
+                "{line} | arena extents={} ext_mib={:.0} hw_mib={:.0} last_frame: new={} read_mib={:.1} zero_mib={:.1} migr_mib={:.1} retired={} grown={} refresh_mib={:.1} frame_mib={:.1} split={} midunit={} overflow_mib={:.0} resets={} merge_flushes={} cpu_writes={} cpu_write_kib={}",
                 a.guest_copies().len(),
                 m(a.extent_bytes()),
                 m(a.extent_high_water()),
@@ -2184,6 +2184,7 @@ impl RenderSide for LiveRender<'_> {
                 m(f.zero_bytes),
                 m(f.migrated_bytes),
                 f.retired,
+                f.grown_in_place,
                 m(f.refresh_bytes),
                 m(f.frame_bytes),
                 f.alias_split,
@@ -2330,6 +2331,13 @@ pub fn with_live<R>(
         rc.out.display()
     ));
     let info = psvi_record::device::device_info(ctx, heap_cap);
+    log.line(&format!(
+        "PSVI-RENDER: subgroup size control: compute={} fragment={} (min {} max {}): pipelines require the guest wave",
+        info.compute_subgroup_size_control,
+        info.fragment_subgroup_size_control,
+        info.min_subgroup_size,
+        info.max_subgroup_size
+    ));
     let (r, end) = psvi_record::device::with_pipeline_device(ctx, info, |pdev| {
         let store = psvi_shader::Store::open(&store_file).map_err(|e| format!("store: {e:?}"))?;
         let translator = crate::callprog::CallTranslator::default();

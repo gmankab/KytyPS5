@@ -92,6 +92,8 @@ pub struct ArenaStats {
     /// Bindings whose canonical ranges are not contiguous (aliased memory showing pages of
     /// several homes): kept at their guest addresses, not coherent with the homes.
     pub alias_split: u64,
+    /// Extents grown in place (merges without a copy of the largest extent).
+    pub grown_in_place: u64,
     /// Extents retired while ops of the open unit were prepared (hazard for page-table readers
     /// earlier in the unit; hosts reserve ahead or flush first).
     pub mid_unit_retires: u64,
@@ -385,6 +387,12 @@ impl Arena {
     }
 
     fn alloc_extent_space(&mut self, len: u64) -> Option<u64> {
+        // Large extents go to the top (room to grow upward in place); small ones first-fit.
+        if len >= BIG && self.pnext + len <= self.persist_cap {
+            let o = self.pnext;
+            self.pnext = o + len;
+            return Some(o);
+        }
         if let Some((&o, &n)) = self.free.iter().find(|(_, n)| **n >= len) {
             self.free.remove(&o);
             if n > len {
@@ -397,6 +405,55 @@ impl Arena {
             self.pnext = o + len;
             o
         })
+    }
+
+    /// Is arena space `[a, b)` free (free list or above the high-water mark)?
+    fn space_free(&self, a: u64, b: u64) -> bool {
+        if a >= b {
+            return true;
+        }
+        if b > self.persist_cap {
+            return false;
+        }
+        let mut at = a;
+        while at < b {
+            if at >= self.pnext {
+                return true;
+            }
+            match self.free.range(..=at).next_back() {
+                Some((&o, &n)) if o + n > at => at = o + n,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Takes free space `[a, b)` (checked with [`Self::space_free`]).
+    fn take_space(&mut self, a: u64, b: u64) {
+        if a >= b {
+            return;
+        }
+        let pieces: Vec<(u64, u64)> = self
+            .free
+            .range(..b)
+            .filter(|(o, n)| **o + **n > a)
+            .map(|(o, n)| (*o, *n))
+            .collect();
+        for (o, n) in pieces {
+            self.free.remove(&o);
+            if o < a {
+                self.free.insert(o, a - o);
+            }
+            if o + n > b {
+                self.free.insert(b, o + n - b);
+            }
+        }
+        if b > self.pnext {
+            if a > self.pnext {
+                self.free.insert(self.pnext, a - self.pnext);
+            }
+            self.pnext = b;
+        }
     }
 
     // ---- lookups ----
@@ -514,7 +571,28 @@ impl Arena {
         let len = hi - lo;
         let mut transient = !self.persistent();
         let mut off = 0;
-        if !transient {
+        // Growth in place: the largest extent merged keeps its bytes where they are when the
+        // space before and after it is free (no copy, no second copy held while it retires).
+        let mut in_place: Option<u32> = None;
+        if !transient
+            && let Some(&big) = ov.iter().max_by_key(|&&i| {
+                let e = &self.extents[i as usize];
+                e.hi - e.lo
+            })
+            && !self.extents[big as usize].transient
+        {
+            let e = self.extents[big as usize];
+            if let Some(o) = e.off.checked_sub(e.lo - lo)
+                && self.space_free(o, e.off)
+                && self.space_free(e.off + (e.hi - e.lo), o + len)
+            {
+                self.take_space(o, e.off);
+                self.take_space(e.off + (e.hi - e.lo), o + len);
+                off = o;
+                in_place = Some(big);
+            }
+        }
+        if in_place.is_none() && !transient {
             match self.alloc_extent_space(len) {
                 Some(o) => off = o,
                 None => {
@@ -534,6 +612,14 @@ impl Arena {
         let mut covered: Vec<(u64, u64)> = Vec::with_capacity(ov.len());
         for &i in &ov {
             let e = self.extents[i as usize];
+            if in_place == Some(i) {
+                // Its space becomes part of the new extent (not freed).
+                covered.push((e.lo, e.hi));
+                self.extents[i as usize].transient = true; // retire without freeing
+                self.retire(i, true);
+                self.stats.grown_in_place += 1;
+                continue;
+            }
             self.gpu_copies.push(ArenaCopy {
                 src: e.off,
                 dst: off + (e.lo - lo),
@@ -884,23 +970,26 @@ mod tests {
         let (o2, _, s2) = a.guest(0x10_2000, 0x40, &mut mem);
         assert!(s2);
         assert_eq!(o2, o1 + 0x1000);
-        // A range crossing into the next granule merges: one extent, old bytes moved.
+        // A range crossing into the next granule merges: one extent; the old one grows in
+        // place (free space after it), so no copy.
         let (o3, _, s3) = a.guest(0x10_f000, 0x2000, &mut mem);
         assert!(!s3);
-        let c = a.take_gpu_copies();
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].len, G);
+        assert!(a.take_gpu_copies().is_empty());
         assert_eq!(a.guest_copies().len(), 1);
         let (lo, len, off) = a.guest_copies()[0];
         assert_eq!((lo, len), (0x10_0000, 2 * G));
         assert_eq!(o3, off + 0xf000);
-        assert_eq!(c[0].dst, off);
         assert_eq!(a.find_guest(0x10_1000, 4), Some(off + 0x1000));
-        // Only the new granule was read from guest memory.
+        // An extent below; a range over both: the larger cannot grow downward (no space
+        // before it), so both move into a new extent.
+        let (_, _, _) = a.guest(0x0e_0000, 16, &mut mem);
+        let (_, _, _) = a.guest(0x0e_0000, 0x2_1000, &mut mem);
+        let c = a.take_gpu_copies();
+        assert_eq!(c.len(), 2);
         let s = a.take_stats();
-        assert_eq!(s.guest_new_bytes, 2 * G);
-        assert_eq!(s.migrated_bytes, G);
-        assert_eq!(s.retired, 1);
+        assert_eq!(s.grown_in_place, 1);
+        assert_eq!(s.migrated_bytes, 3 * G);
+        assert_eq!(a.guest_copies().len(), 1);
     }
 
     #[test]
@@ -915,13 +1004,17 @@ mod tests {
         let (g2, _, shared) = a.guest(0x1000, 64, &mut mem);
         assert!(shared);
         assert_eq!(g2, g);
-        // Grow: the old granule's space retires; reused only two frames later.
-        a.guest(0x0, 3 * G, &mut mem);
-        assert_eq!(a.extent_high_water(), 4 * G);
+        // A merge that copies: the retired extent's space is reused only two frames later.
+        a.guest(0x3_0000, 16, &mut mem); // extent at G, below nothing free
+        a.guest(0x2_0000, 16, &mut mem); // extent at 2G
+        // Merging 0x2_0000..0x4_0000: the larger (equal) one grows in place only if the space
+        // around it is free; here the other copies over and retires.
+        a.guest(0x2_fff0, 0x20, &mut mem);
+        let hw = a.extent_high_water();
         a.reset();
         a.reset();
         let (o, _, _) = a.guest(0x100_0000, 16, &mut mem);
-        assert_eq!(o, 0, "the retired granule is free again");
+        assert!(o < hw, "a retired granule is free again");
     }
 
     #[test]
