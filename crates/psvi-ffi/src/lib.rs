@@ -19,6 +19,12 @@
 //!   `PSVI ...` line per interval plus `PSVI-JSON` snapshots, records traces on request
 //!   ([`record`]).
 //!
+//! **Drive mode** (interface version 3, `"mode": "drive"`): the emulator's command processor
+//! does not run for the title's submissions; the scan thread also resolves and completes every
+//! segment ([`drive_run`]), and the guest-visible effects go back through the emulator's
+//! [`drive::DriveVTable`]. Hooks never drop events in drive mode (a lost release would corrupt
+//! every later segment): a full queue makes the hook wait.
+//!
 //! All state hangs off the [`Runtime`] the C side holds; no statics. `unsafe` only at the FFI
 //! edge (`ffi`, `host`, `cputime`, `perf`, `trace_host`, one cast in `memory`), each block
 //! documented.
@@ -26,7 +32,12 @@
 #![deny(unsafe_code)]
 
 pub mod abi;
+pub mod affinity;
+#[cfg(target_os = "linux")]
+pub mod coh_audit;
 mod cputime;
+pub mod drive;
+pub mod drive_run;
 pub mod engine;
 mod ffi;
 pub mod hist;
@@ -57,6 +68,17 @@ pub enum Error {
     Config(String),
     #[error("thread: {0}")]
     Thread(String),
+}
+
+/// Who executes the title's command stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// The emulator does everything; PSVI scans and reports (versions 1-2 behaviour).
+    #[default]
+    Observe,
+    /// PSVI provides labels, memory writes, timer queries, flips and waits (null rendering).
+    Drive,
 }
 
 /// Configuration (JSON over the C interface; every field optional).
@@ -103,6 +125,21 @@ pub struct Config {
     pub record_frames_at_start: usize,
     /// Log every frame's statistics as a `PSVI-FRAME {json}` line (offline tools).
     pub log_frames: bool,
+    /// Observe (default) or drive.
+    pub mode: Mode,
+    /// Drive mode: complete-stage switches.
+    pub complete: psvi_backend::complete::CompleteConfig,
+    /// Drive mode: `sceAgcSuspendPoint` waits until PSVI completed the previous one (the
+    /// reference's hand-shake); bounded by `suspend_wait_ms`.
+    pub suspend_wait: bool,
+    pub suspend_wait_ms: u64,
+    /// Drive mode: events per pipeline step at most.
+    pub drive_batch_max: usize,
+    /// Pin the scan thread to the physical core with the least game load (option `affinity`).
+    pub affinity: bool,
+    /// Drive mode, Linux: coherence audit mode at start (0 off, 1 GPU-read set, 2 everything;
+    /// option `coherence`).
+    pub coherence: u8,
 }
 
 impl Default for Config {
@@ -128,6 +165,13 @@ impl Default for Config {
             record_context_frames: 24,
             record_frames_at_start: 0,
             log_frames: false,
+            mode: Mode::Observe,
+            complete: Default::default(),
+            suspend_wait: true,
+            suspend_wait_ms: 2000,
+            drive_batch_max: 32,
+            affinity: false,
+            coherence: 0,
         }
     }
 }
@@ -144,25 +188,65 @@ impl Config {
 /// One PSVI observer: the queue, the scan thread and what it publishes.
 pub struct Runtime {
     intake: Arc<Intake>,
+    /// Drive mode: the emulator's side (window attach, host counters).
+    pub drive: Option<Arc<drive::DriveHost>>,
+    /// Drive mode, Linux: the coherence audit thread.
+    #[cfg(target_os = "linux")]
+    pub coh: Option<Arc<coh_audit::CohAudit>>,
+    log: HostLog,
     published: Arc<Mutex<Published>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Runtime {
-    /// Starts the scan thread over `mem`.
+    /// Starts the scan thread over `mem` (observe mode).
     pub fn start(cfg: Config, mem: LiveMemory, log: HostLog) -> Result<Self, Error> {
+        Self::start_with(cfg, Arc::new(mem), log, None)
+    }
+
+    /// Starts the scan thread; `drive` is required in drive mode (the emulator's callbacks,
+    /// over the same `mem`).
+    pub fn start_with(
+        mut cfg: Config,
+        mem: Arc<LiveMemory>,
+        log: HostLog,
+        drive: Option<drive::DriveHost>,
+    ) -> Result<Self, Error> {
+        if cfg.mode == Mode::Drive {
+            if drive.is_none() {
+                return Err(Error::Config("drive mode needs the drive table".into()));
+            }
+            // Drive mode must see every event from the first submit on.
+            cfg.start_enabled = true;
+            cfg.record_dir = None;
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(cfg.queue_capacity.clamp(16, 1 << 24));
         let intake = Arc::new(Intake::new(tx, cfg.hook_sample_shift, cfg.wake_min_pending));
         intake.enabled.store(cfg.start_enabled, Relaxed);
+        intake.blocking.store(cfg.mode == Mode::Drive, Relaxed);
+        if cfg.mode == Mode::Drive && cfg.suspend_wait {
+            intake
+                .suspend_wait_ms
+                .store(cfg.suspend_wait_ms.max(1), Relaxed);
+        }
         mem.view_on.store(cfg.view, Relaxed);
         let published = Arc::new(Mutex::new(Published::default()));
+        let drive = drive.map(Arc::new);
+        #[cfg(target_os = "linux")]
+        let coh = drive
+            .is_some()
+            .then(|| coh_audit::CohAudit::start(cfg.coherence).map(Arc::new))
+            .flatten();
         let w = Worker {
             cfg,
             rx,
             intake: intake.clone(),
-            mem: Arc::new(mem),
-            log,
+            mem,
+            log: log.clone(),
             published: published.clone(),
+            drive: drive.clone(),
+            #[cfg(target_os = "linux")]
+            coh: coh.clone(),
         };
         let thread = std::thread::Builder::new()
             .name("psvi-scan".into())
@@ -170,9 +254,18 @@ impl Runtime {
             .map_err(|e| Error::Thread(e.to_string()))?;
         Ok(Self {
             intake,
+            drive,
+            #[cfg(target_os = "linux")]
+            coh,
+            log,
             published,
             thread: Mutex::new(Some(thread)),
         })
+    }
+
+    /// A line through the host's log sink.
+    pub fn log(&self, s: &str) {
+        self.log.line(s);
     }
 
     /// The hooks.
@@ -183,9 +276,16 @@ impl Runtime {
     /// Changes an option (applied by the scan thread between events, in queue order).
     /// Known: `view`, `engine`, `verify`, `record`, `wake_min`, `batch`, `reset`.
     pub fn set_option(&self, name: &str, value: i64) -> bool {
+        // Drive mode: options that reset the scan state would lose the chain walk.
+        if self.intake.blocking.load(Relaxed)
+            && matches!(name, "engine" | "verify" | "record" | "reset")
+        {
+            return false;
+        }
         if !matches!(
             name,
-            "view" | "engine" | "verify" | "record" | "wake_min" | "batch" | "reset"
+            "view" | "engine" | "verify" | "record" | "wake_min" | "batch" | "reset" | "affinity"
+                | "coherence"
         ) {
             return false;
         }

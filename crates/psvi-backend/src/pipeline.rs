@@ -149,6 +149,8 @@ pub struct Backend<'h> {
     rbw: BTreeMap<RegRef, u64>,
     sc: SelfContainment,
     verify: Option<VerifyReport>,
+    /// Full scan outputs (with `scan.full_outputs`), for hosts that run later stages.
+    outputs: Vec<psvi_ir::SegmentOutput>,
 }
 
 fn timed<S: Stage>(
@@ -219,6 +221,7 @@ impl<'h> Backend<'h> {
             segments: Vec::new(),
             rbw: BTreeMap::new(),
             verify: None,
+            outputs: Vec::new(),
         })
     }
 
@@ -272,6 +275,9 @@ impl<'h> Backend<'h> {
             &cx,
             intake.events,
         )?;
+        if self.config.scan.full_outputs {
+            self.outputs.extend(scan.outputs);
+        }
         for s in scan.segments {
             let h = &mut self.digest;
             for v in [
@@ -396,6 +402,12 @@ impl<'h> Backend<'h> {
     /// long-running host can consume them incrementally instead of letting them accumulate.
     pub fn take_segments(&mut self) -> Vec<SegmentSummary> {
         std::mem::take(&mut self.segments)
+    }
+
+    /// Takes the full scan outputs collected so far (only with `scan.full_outputs` in the
+    /// config), in publish order: the input of resolve and complete on a live host.
+    pub fn take_outputs(&mut self) -> Vec<psvi_ir::SegmentOutput> {
+        std::mem::take(&mut self.outputs)
     }
 
     /// Clears results and stage state; keeps the configuration (and re-reads the oracle).

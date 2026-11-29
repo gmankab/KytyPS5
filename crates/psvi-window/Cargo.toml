@@ -1,0 +1,13 @@
+[package]
+name = "psvi-window"
+description = "Host-side presentation into the emulator's window: PSVI's own Vulkan device, a swapchain on the window's native handle, a diagnostic frame per title flip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvi-vk.workspace = true
+thiserror.workspace = true
+serde.workspace = true

@@ -41,7 +41,12 @@ pub unsafe extern "C" fn psvi_ffi_abi_version() -> u32 {
 /// Creates the observer and starts its scan thread. Returns null on a version or size
 /// mismatch, a config that does not parse, or a failed thread start.
 ///
+/// `drive` is required in drive mode (`"mode": "drive"` in `config`) and ignored otherwise
+/// (may be null).
+///
 /// # Safety
+/// `drive`, when used, must point at a valid [`crate::drive::DriveVTable`] whose callbacks and
+/// `ctx` stay valid and callable from any thread until `psvi_ffi_destroy` returns.
 /// `host` must point at a valid [`HostVTable`] (the backend's host table, `psvi_host::abi`)
 /// whose callbacks and `ctx` stay valid (and are callable from any thread) until
 /// `psvi_ffi_destroy` returns, and whose `view` keeps every pointer it returns valid that long;
@@ -49,6 +54,7 @@ pub unsafe extern "C" fn psvi_ffi_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psvi_ffi_create(
     host: *const HostVTable,
+    drive: *const crate::drive::DriveVTable,
     config: *const u8,
     config_len: usize,
 ) -> *mut PsviFfi {
@@ -75,12 +81,37 @@ pub unsafe extern "C" fn psvi_ffi_create(
             }
         };
         log.line(&format!(
-            "PSVI: observer starting, config {}",
+            "PSVI: starting ({:?}), config {}",
+            cfg.mode,
             serde_json::to_string(&cfg).unwrap_or_default()
         ));
         // SAFETY: the caller's contract above is exactly VtTimeline's.
         let timeline = unsafe { psvi_backend::ffi::VtTimeline::new(h) };
-        let rt = Runtime::start(cfg.clone(), LiveMemory::new(timeline, cfg.view), log).ok()?;
+        let mem = std::sync::Arc::new(LiveMemory::new(timeline, cfg.view));
+        let drive_host = if cfg.mode == crate::Mode::Drive {
+            // SAFETY: caller contract (null checked).
+            let Some(d) = (unsafe { drive.as_ref() }).copied() else {
+                log.line("PSVI: drive mode without a drive table");
+                return None;
+            };
+            if d.version != crate::drive::DRIVE_TABLE_VERSION
+                || d.size as usize != size_of::<crate::drive::DriveVTable>()
+            {
+                log.line("PSVI: drive table version or size mismatch");
+                return None;
+            }
+            // SAFETY: caller contract: callbacks valid and callable from any thread until destroy.
+            Some(unsafe { crate::drive::DriveHost::new(d, mem.clone()) })
+        } else {
+            None
+        };
+        let rt = match Runtime::start_with(cfg, mem, log, drive_host) {
+            Ok(rt) => rt,
+            Err(e) => {
+                log.line(&format!("PSVI: {e}"));
+                return None;
+            }
+        };
         Some(Box::into_raw(Box::new(PsviFfi { rt })))
     }));
     r.ok().flatten().unwrap_or(std::ptr::null_mut())
@@ -278,4 +309,111 @@ pub unsafe extern "C" fn psvi_ffi_destroy(ctx: *mut PsviFfi) {
     // SAFETY: caller contract: a live Box from create, used by nobody else from now on.
     let b = unsafe { Box::from_raw(ctx) };
     guarded(move || drop(b));
+}
+
+/// The emulator's window for drive-mode presentation (mirrored in `include/psvi_ffi.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PsviWindow {
+    pub size: u32,
+    /// 1 = Xlib (display = `Display*`, window = `Window`), 2 = Wayland (`wl_display*`,
+    /// `wl_surface*`), 3 = Win32 (`HINSTANCE`, `HWND`), 4 = headless (tests).
+    pub kind: u32,
+    pub display: *mut std::ffi::c_void,
+    pub window: u64,
+    /// Bit 0: validation layer on PSVI's instance; bit 1: lavapipe instead of the real GPU.
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+/// Drive mode: creates PSVI's own Vulkan device, a surface on the emulator's window and a
+/// swapchain, and presents a diagnostic frame at every title flip from then on. The emulator
+/// must have released its own swapchain on that window first. Returns 0, `BAD_ARG` (not in
+/// drive mode, bad struct, already attached) or -4 (setup failed; logged).
+///
+/// # Safety
+/// `ctx` null or live; `w` valid; the native handles stay valid until `psvi_ffi_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_attach_window(ctx: *const PsviFfi, w: *const PsviWindow) -> i32 {
+    // SAFETY: caller contract.
+    let (Some(c), Some(w)) = (unsafe { ctx_ref(ctx) }, unsafe { w.as_ref() }) else {
+        return status::BAD_ARG;
+    };
+    let w = *w;
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(d) = c.rt.drive.as_ref() else {
+            return status::BAD_ARG;
+        };
+        if w.size as usize != size_of::<PsviWindow>() || d.window.get().is_some() {
+            return status::BAD_ARG;
+        }
+        let native = match w.kind {
+            1 => psvi_window::NativeWindow::Xlib {
+                display: w.display as usize,
+                window: w.window,
+            },
+            2 => psvi_window::NativeWindow::Wayland {
+                display: w.display as usize,
+                surface: w.window as usize,
+            },
+            3 => psvi_window::NativeWindow::Win32 {
+                hinstance: w.display as isize,
+                hwnd: w.window as isize,
+            },
+            4 => psvi_window::NativeWindow::Headless,
+            _ => return status::BAD_ARG,
+        };
+        let cfg = psvi_window::PresenterConfig {
+            validation: w.flags & 1 != 0,
+            real_gpu: w.flags & 2 == 0,
+            low_latency: true,
+        };
+        match psvi_window::WindowPresenter::start(native, cfg) {
+            Ok(p) => {
+                c.rt.log(&format!("PSVI: window attached: {:?}", p.info));
+                let _ = d.window.set(p);
+                status::OK
+            }
+            Err(e) => {
+                c.rt.log(&format!("PSVI: window attach failed: {e}"));
+                -4
+            }
+        }
+    }))
+    .unwrap_or(status::PANIC)
+}
+
+/// Drive mode: a cumulative host-side counter (0 = guest usleep(1000) calls, the title's
+/// command-chunk pool running dry). Cheap: one relaxed store.
+///
+/// # Safety
+/// `ctx` null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_host_counter(ctx: *const PsviFfi, id: u32, value: u64) {
+    // SAFETY: caller contract.
+    if let Some(c) = unsafe { ctx_ref(ctx) }
+        && let Some(d) = c.rt.drive.as_ref()
+        && let Some(slot) = d.host_counters.get(id as usize)
+    {
+        slot.store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Drive mode: a guest memory event from the emulator, for the coherence registry:
+/// kind 1 = unmapped / released (the registry forgets the range), 2 = streamed data landed
+/// (an AMPR read completed into the range), 3 = streamed pages committed or unmapped.
+///
+/// # Safety
+/// `ctx` null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_mem_event(ctx: *const PsviFfi, kind: u32, addr: u64, len: u64) {
+    // SAFETY: caller contract.
+    #[cfg(target_os = "linux")]
+    if let Some(c) = unsafe { ctx_ref(ctx) }
+        && let Some(coh) = c.rt.coh.as_ref()
+    {
+        guarded(|| coh.send(crate::coh_audit::CohMsg::Mem(kind, addr, len)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ctx, kind, addr, len);
 }

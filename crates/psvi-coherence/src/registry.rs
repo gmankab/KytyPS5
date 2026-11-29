@@ -647,6 +647,12 @@ impl FrameDriver {
         Ok(rep)
     }
 
+    /// The page runs the last [`Self::begin_frame`] found written (merged per tracker,
+    /// ascending per tracker): audits split them by region.
+    pub fn last_runs(&self) -> &[Range<u64>] {
+        &self.runs
+    }
+
     /// Bytes tracked by the write trackers and by hashing.
     pub fn tracked_bytes(&self) -> (u64, u64) {
         let b = self.trackers.iter().map(|(_, s)| s.len_bytes()).sum();

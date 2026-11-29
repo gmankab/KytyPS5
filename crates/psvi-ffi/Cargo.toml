@@ -16,6 +16,9 @@ path = "src/bin/psvi-ffi-replay.rs"
 
 [dependencies]
 psvi-backend = { path = "../psvi-backend" }
+psvi-window = { path = "../psvi-window" }
+psvi-coherence = { path = "../psvi-coherence" }
+psvi-title.workspace = true
 psvi-trace = { workspace = true, default-features = false }
 xxhash-rust.workspace = true
 psvi-host = { workspace = true, default-features = false }

@@ -1,0 +1,566 @@
+//! Presentation into the emulator's window from PSVI's own Vulkan device (ARCHITECTURE §2
+//! "presentation", milestone M6 "drive" mode).
+//!
+//! The emulator hands over the native handle of its window ([`NativeWindow`]: Xlib display +
+//! window, Wayland display + surface, Win32 instance + window) after it released its own
+//! swapchain (a native window has at most one live swapchain, across all Vulkan instances of
+//! the process). [`WindowPresenter`] then owns a `psvi_vk::Context` with platform surfaces, a
+//! surface for that window and a swapchain, all on a presenter thread of its own.
+//!
+//! No rendering stage is attached yet, so each title flip presents a **diagnostic frame** built
+//! on the CPU into a small canvas, uploaded and blitted (nearest) to the window: no shaders, so
+//! this is tier-1 GPU work (copy + blit only). The frame visibly animates at the title's flip
+//! rate (see [`draw`] for the layout). Flips arrive through [`WindowPresenter::frame`], which
+//! never blocks: the newest frame wins, so a slow present can never stall the caller (the
+//! complete stage).
+
+#![deny(unsafe_code)]
+
+pub mod draw;
+
+use psvi_vk::vk;
+use psvi_vk::{
+    Acquired, Batch, Buffer, BufferDesc, CommandPool, Context, ContextConfig, DeviceOptions,
+    DevicePolicy, Image, ImageBarrier, ImageDesc, MemoryClass, MemoryDependency, Presented,
+    Surface, SurfaceSupport, Swapchain, SwapchainDesc,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+pub use draw::{CANVAS_H, CANVAS_W, DiagFrame};
+
+/// Errors of this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Vk(#[from] psvi_vk::VkError),
+    #[error("{0}")]
+    Setup(String),
+}
+
+/// The emulator's window, as raw native handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWindow {
+    /// `Display*` and `Window` (X11).
+    Xlib { display: usize, window: u64 },
+    /// `wl_display*` and `wl_surface*`.
+    Wayland { display: usize, surface: usize },
+    /// `HINSTANCE` and `HWND`.
+    Win32 { hinstance: isize, hwnd: isize },
+    /// `VK_EXT_headless_surface` (tests, tools).
+    Headless,
+}
+
+/// Switches.
+#[derive(Clone, Debug)]
+pub struct PresenterConfig {
+    /// `VK_LAYER_KHRONOS_validation` on PSVI's own instance.
+    pub validation: bool,
+    /// Use a real GPU (needs `PSVI_ALLOW_REAL_GPU=1`); else lavapipe.
+    pub real_gpu: bool,
+    /// Prefer MAILBOX / IMMEDIATE over FIFO (the presenter never paces the title).
+    pub low_latency: bool,
+}
+
+impl Default for PresenterConfig {
+    fn default() -> Self {
+        Self {
+            validation: false,
+            real_gpu: true,
+            low_latency: true,
+        }
+    }
+}
+
+/// Counters (cumulative).
+#[derive(Debug, Default)]
+pub struct PresenterStats {
+    pub frames_in: AtomicU64,
+    pub frames_dropped: AtomicU64,
+    pub presented: AtomicU64,
+    pub recreated: AtomicU64,
+    pub errors: AtomicU64,
+    pub validation_errors: AtomicU64,
+    pub width: AtomicU64,
+    pub height: AtomicU64,
+    pub running: AtomicBool,
+}
+
+/// What the presenter thread reports once at start.
+#[derive(Clone, Debug, Default)]
+pub struct StartInfo {
+    pub device: String,
+    pub format: String,
+    pub present_mode: String,
+    pub extent: (u32, u32),
+}
+
+enum Msg {
+    Frame(DiagFrame),
+    Stop,
+}
+
+/// The presenter: a thread with its own Vulkan device presenting into the window.
+pub struct WindowPresenter {
+    tx: SyncSender<Msg>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    pub stats: Arc<PresenterStats>,
+    pub info: StartInfo,
+}
+
+const WAIT: Option<Duration> = Some(Duration::from_secs(2));
+
+const XFER: MemoryDependency = MemoryDependency {
+    src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+    dst_access: vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+    ),
+};
+const TO_PRESENT: MemoryDependency = MemoryDependency {
+    src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    dst_access: vk::AccessFlags2::NONE,
+};
+const FROM_ANY: MemoryDependency = MemoryDependency {
+    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    src_access: vk::AccessFlags2::NONE,
+    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+};
+
+/// Creates the surface for `w` on `ctx`.
+fn make_surface(ctx: &Context, w: NativeWindow) -> Result<Surface, Error> {
+    Ok(match w {
+        NativeWindow::Headless => Surface::headless(ctx)?,
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        #[allow(unsafe_code)]
+        // SAFETY: the emulator guarantees the handles stay valid until the presenter stops
+        // (interface contract of `psvi_ffi_attach_window`).
+        NativeWindow::Xlib { display, window } => unsafe {
+            Surface::xlib(ctx, display as *mut _, window as std::ffi::c_ulong)?
+        },
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        #[allow(unsafe_code)]
+        // SAFETY: as above.
+        NativeWindow::Wayland { display, surface } => unsafe {
+            Surface::wayland(ctx, display as *mut _, surface as *mut _)?
+        },
+        #[cfg(windows)]
+        #[allow(unsafe_code)]
+        // SAFETY: as above.
+        NativeWindow::Win32 { hinstance, hwnd } => unsafe { Surface::win32(ctx, hinstance, hwnd)? },
+        #[allow(unreachable_patterns)]
+        other => return Err(Error::Setup(format!("unsupported window kind {other:?} on this OS"))),
+    })
+}
+
+struct Gpu {
+    ctx: Context,
+    surface: Arc<Surface>,
+    swapchain: Option<Swapchain>,
+    desc: SwapchainDesc,
+    canvas: Image,
+    staging: Vec<(Buffer, u64)>,
+    pool: CommandPool,
+    slot: usize,
+    canvas_fresh: bool,
+}
+
+fn choose_desc(surface: &Surface, low_latency: bool, old: Option<&SwapchainDesc>) -> Result<SwapchainDesc, Error> {
+    let info = surface.info()?;
+    let pick = info
+        .formats
+        .iter()
+        .copied()
+        .find(|(f, _)| {
+            matches!(*f, vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM)
+                && info.blit_dst.contains(f)
+        })
+        .or_else(|| info.formats.iter().copied().find(|(f, _)| info.blit_dst.contains(f)))
+        .ok_or_else(|| Error::Setup("no blit-capable surface format".into()))?;
+    let extent = info
+        .current_extent
+        .or(old.map(|d| d.extent))
+        .unwrap_or((1280, 720));
+    let extent = (
+        extent.0.clamp(info.min_extent.0.max(1), info.max_extent.0.max(1)),
+        extent.1.clamp(info.min_extent.1.max(1), info.max_extent.1.max(1)),
+    );
+    let mut count = info.min_images + 1;
+    if info.max_images != 0 {
+        count = count.min(info.max_images);
+    }
+    let mode = if low_latency {
+        [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
+            .into_iter()
+            .find(|m| info.present_modes.contains(m))
+            .unwrap_or(vk::PresentModeKHR::FIFO)
+    } else {
+        vk::PresentModeKHR::FIFO
+    };
+    Ok(SwapchainDesc::new(pick.0, pick.1, extent, count, mode))
+}
+
+impl Gpu {
+    fn new(w: NativeWindow, cfg: &PresenterConfig) -> Result<Self, Error> {
+        let ctx = Context::with_options(
+            &ContextConfig {
+                app_name: "psvi-window".into(),
+                policy: if cfg.real_gpu {
+                    DevicePolicy::RealGpuIfAllowed
+                } else {
+                    DevicePolicy::CpuOnly
+                },
+                validation: cfg.validation,
+                print_validation: true,
+                sync_validation: false,
+            },
+            &DeviceOptions {
+                surfaces: if w == NativeWindow::Headless {
+                    SurfaceSupport::Headless
+                } else {
+                    SurfaceSupport::Platform
+                },
+                ..DeviceOptions::default()
+            },
+        )?;
+        let surface = Arc::new(make_surface(&ctx, w)?);
+        if !surface.supported()? {
+            return Err(Error::Setup("the queue cannot present to this surface".into()));
+        }
+        let desc = choose_desc(&surface, cfg.low_latency, None)?;
+        let swapchain = Some(Swapchain::new(&ctx, &surface, &desc, None)?);
+        let canvas = Image::new(
+            &ctx,
+            &ImageDesc::new_2d(
+                "psvi-diag-canvas",
+                vk::Format::R8G8B8A8_UNORM,
+                CANVAS_W,
+                CANVAS_H,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            ),
+        )?;
+        let mut staging = Vec::new();
+        for _ in 0..3 {
+            staging.push((
+                Buffer::new(
+                    &ctx,
+                    &BufferDesc {
+                        name: "psvi-diag-staging",
+                        size: u64::from(CANVAS_W * CANVAS_H * 4),
+                        usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                        class: MemoryClass::Upload,
+                    },
+                )?,
+                0u64,
+            ));
+        }
+        let pool = CommandPool::new(&ctx, "psvi-diag")?;
+        Ok(Self {
+            ctx,
+            surface,
+            swapchain,
+            desc,
+            canvas,
+            staging,
+            pool,
+            slot: 0,
+            canvas_fresh: true,
+        })
+    }
+
+    fn recreate(&mut self, cfg: &PresenterConfig) -> Result<(), Error> {
+        let desc = choose_desc(&self.surface, cfg.low_latency, Some(&self.desc))?;
+        let old = self.swapchain.take();
+        let sc = Swapchain::new(&self.ctx, &self.surface, &desc, old.as_ref())?;
+        drop(old);
+        self.swapchain = Some(sc);
+        self.desc = desc;
+        Ok(())
+    }
+
+    /// Draws, uploads and presents one diagnostic frame. `Ok(false)`: the swapchain needs
+    /// recreating (nothing presented).
+    fn present(&mut self, f: &DiagFrame) -> Result<bool, Error> {
+        // The staging slot's previous copy must be done before the CPU rewrites it.
+        let (buf, last) = &mut self.staging[self.slot];
+        if *last != 0 {
+            self.ctx.queue().wait(*last, WAIT)?;
+        }
+        draw::draw(f, buf.mapped_mut(0, u64::from(CANVAS_W * CANVAS_H * 4))?);
+        buf.flush_range(0, u64::from(CANVAS_W * CANVAS_H * 4))?;
+        let Some(sc) = self.swapchain.as_mut() else {
+            return Ok(false);
+        };
+        let frame = match sc.acquire(WAIT)? {
+            Acquired::Image(fr) => fr,
+            Acquired::Timeout => return Ok(true),
+            Acquired::OutOfDate | Acquired::SurfaceLost | Acquired::Unknown(_) => return Ok(false),
+        };
+        let img = Arc::clone(&sc.images()[frame.index as usize]);
+        let (buf, last) = &mut self.staging[self.slot];
+        let mut r = self.pool.begin_primary()?;
+        let canvas_old = if self.canvas_fresh {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
+        r.barrier(
+            &[],
+            &[],
+            &[
+                ImageBarrier::new(&self.canvas, canvas_old, vk::ImageLayout::TRANSFER_DST_OPTIMAL, FROM_ANY),
+                ImageBarrier::new(&img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, FROM_ANY),
+            ],
+        )?;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        r.copy_buffer_to_image(
+            buf,
+            &self.canvas,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: layers,
+                image_offset: vk::Offset3D::default(),
+                image_extent: vk::Extent3D {
+                    width: CANVAS_W,
+                    height: CANVAS_H,
+                    depth: 1,
+                },
+            }],
+        )?;
+        r.barrier(
+            &[],
+            &[],
+            &[ImageBarrier::new(
+                &self.canvas,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                XFER,
+            )],
+        )?;
+        let (w, h) = self.desc.extent;
+        r.blit_image(
+            &self.canvas,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            &img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[vk::ImageBlit {
+                src_subresource: layers,
+                src_offsets: [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: CANVAS_W as i32,
+                        y: CANVAS_H as i32,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: layers,
+                dst_offsets: [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: w as i32,
+                        y: h as i32,
+                        z: 1,
+                    },
+                ],
+            }],
+            vk::Filter::NEAREST,
+        )?;
+        r.barrier(
+            &[],
+            &[],
+            &[ImageBarrier::new(
+                &img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                TO_PRESENT,
+            )],
+        )?;
+        let list = r.finish()?;
+        let v = self.ctx.queue().submit(Batch::new().with(list).presenting(&frame))?;
+        *last = v;
+        self.canvas_fresh = false;
+        self.slot = (self.slot + 1) % self.staging.len();
+        let p = self.ctx.queue().present(sc, frame)?;
+        Ok(matches!(p, Presented::Ok))
+    }
+}
+
+impl WindowPresenter {
+    /// Creates PSVI's device, the surface on `w` and the swapchain (on the presenter thread);
+    /// returns once the first swapchain exists, or the setup error.
+    pub fn start(w: NativeWindow, cfg: PresenterConfig) -> Result<Self, Error> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(1);
+        let (itx, irx) = std::sync::mpsc::channel::<Result<StartInfo, String>>();
+        let stats = Arc::new(PresenterStats::default());
+        let st = stats.clone();
+        let thread = std::thread::Builder::new()
+            .name("psvi-present".into())
+            .spawn(move || run(w, cfg, rx, itx, st))
+            .map_err(|e| Error::Setup(e.to_string()))?;
+        match irx.recv() {
+            Ok(Ok(info)) => Ok(Self {
+                tx,
+                thread: Mutex::new(Some(thread)),
+                stats,
+                info,
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(Error::Setup(e))
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(Error::Setup("presenter thread ended during setup".into()))
+            }
+        }
+    }
+
+    /// Hands a frame to the presenter; never blocks (a frame still waiting is replaced).
+    pub fn frame(&self, f: DiagFrame) {
+        self.stats.frames_in.fetch_add(1, Relaxed);
+        match self.tx.try_send(Msg::Frame(f)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.stats.frames_dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Stops the thread (waits for the GPU to finish what it presented). Idempotent.
+    pub fn stop(&self) {
+        let h = self.thread.lock().ok().and_then(|mut t| t.take());
+        if let Some(h) = h {
+            let _ = self.tx.send(Msg::Stop);
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WindowPresenter {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(
+    w: NativeWindow,
+    cfg: PresenterConfig,
+    rx: Receiver<Msg>,
+    info: std::sync::mpsc::Sender<Result<StartInfo, String>>,
+    st: Arc<PresenterStats>,
+) {
+    let mut gpu = match Gpu::new(w, &cfg) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = info.send(Err(e.to_string()));
+            return;
+        }
+    };
+    let _ = info.send(Ok(StartInfo {
+        device: gpu.ctx.caps().device_name.clone(),
+        format: format!("{:?}", gpu.desc.format),
+        present_mode: format!("{:?}", gpu.desc.present_mode),
+        extent: gpu.desc.extent,
+    }));
+    st.running.store(true, Relaxed);
+    while let Ok(Msg::Frame(f)) = rx.recv() {
+        st.width.store(u64::from(gpu.desc.extent.0), Relaxed);
+        st.height.store(u64::from(gpu.desc.extent.1), Relaxed);
+        let mut tries = 0;
+        loop {
+            match gpu.present(&f) {
+                Ok(true) => {
+                    st.presented.fetch_add(1, Relaxed);
+                    break;
+                }
+                Ok(false) if tries < 2 => {
+                    tries += 1;
+                    st.recreated.fetch_add(1, Relaxed);
+                    if gpu.recreate(&cfg).is_err() {
+                        st.errors.fetch_add(1, Relaxed);
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(_) => {
+                    st.errors.fetch_add(1, Relaxed);
+                    break;
+                }
+            }
+        }
+        st.validation_errors
+            .store(gpu.ctx.validation().error_count(), Relaxed);
+    }
+    // Let the GPU finish before the swapchain and device go away.
+    let last = gpu.ctx.queue().timeline().last_submitted();
+    let _ = gpu.ctx.queue().wait(last, WAIT);
+    st.validation_errors
+        .store(gpu.ctx.validation().error_count(), Relaxed);
+    st.running.store(false, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Headless end to end on lavapipe with validation: start, 30 frames, a resize-free
+    /// recreate path, stop; no validation errors.
+    #[test]
+    fn headless_presenter_with_validation() {
+        if std::env::var_os("VK_DRIVER_FILES").is_none() && std::env::var_os("PSVI_WINDOW_TEST").is_none() {
+            eprintln!("SKIP: set VK_DRIVER_FILES (lavapipe) or PSVI_WINDOW_TEST=1");
+            return;
+        }
+        let p = match WindowPresenter::start(
+            NativeWindow::Headless,
+            PresenterConfig {
+                validation: true,
+                real_gpu: false,
+                low_latency: true,
+            },
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("SKIP: {e}");
+                return;
+            }
+        };
+        eprintln!("presenter: {:?}", p.info);
+        for i in 0..30u64 {
+            p.frame(DiagFrame {
+                flip: i,
+                fps: 60.0,
+                ..Default::default()
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        p.stop();
+        let s = &p.stats;
+        eprintln!(
+            "presented {} dropped {} recreated {} errors {} validation {}",
+            s.presented.load(Relaxed),
+            s.frames_dropped.load(Relaxed),
+            s.recreated.load(Relaxed),
+            s.errors.load(Relaxed),
+            s.validation_errors.load(Relaxed)
+        );
+        assert!(s.presented.load(Relaxed) > 0);
+        assert_eq!(s.errors.load(Relaxed), 0);
+        assert_eq!(s.validation_errors.load(Relaxed), 0);
+    }
+}

@@ -12,7 +12,10 @@ pub use psvi_host::abi::HostVTable;
 /// Bumped on any change of this module's layouts or of the exported functions.
 /// 2: `psvi_ffi_create` takes `psvi_host::abi::HostVTable` (read with event seq and fault
 /// address, optional view); `psvi_ffi_set_option`; counters grew (wakes, parks, perf).
-pub const FFI_ABI_VERSION: u32 = 2;
+/// 3: drive mode: `psvi_ffi_create(host, drive, config, len)` takes the emulator's
+/// `PsviDriveVTable` (label / memory writes, clock, interrupts, flips, safe-for-rendering);
+/// `psvi_ffi_attach_window` (presentation into the emulator's window).
+pub const FFI_ABI_VERSION: u32 = 3;
 
 /// Status codes of the `i32` results.
 pub mod status {

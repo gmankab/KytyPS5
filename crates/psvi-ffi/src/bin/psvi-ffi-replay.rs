@@ -127,6 +127,42 @@ fn runtime_config(user: Option<&str>) -> Result<Config, String> {
     Config::from_json(v.to_string().as_bytes()).map_err(|e| e.to_string())
 }
 
+extern "C" fn nd_label(_: *const std::ffi::c_void, _: u64, _: u64, _: u32) -> i32 {
+    0
+}
+extern "C" fn nd_write(_: *const std::ffi::c_void, _: u64, _: *const u8, _: usize) -> i32 {
+    0
+}
+extern "C" fn nd_clock(_: *const std::ffi::c_void) -> u64 {
+    0
+}
+extern "C" fn nd_flip(_: *const std::ffi::c_void, _: u32, _: u32, _: i32, _: u32, _: u64) {}
+extern "C" fn nd_wait(_: *const std::ffi::c_void, _: i32, _: u64) -> i32 {
+    1
+}
+
+/// A drive host that drops every guest-visible effect (offline drive-mode cost).
+fn null_drive(mem: Arc<psvi_ffi::memory::LiveMemory>) -> psvi_ffi::drive::DriveHost {
+    use psvi_ffi::drive::{DRIVE_TABLE_VERSION, DriveVTable};
+    let vt = DriveVTable {
+        size: size_of::<DriveVTable>() as u32,
+        version: DRIVE_TABLE_VERSION,
+        ctx: std::ptr::null(),
+        write_label: nd_label,
+        wake: None,
+        write: nd_write,
+        gpu_clock: nd_clock,
+        interrupt: None,
+        flip: nd_flip,
+        wait_flip_done: nd_wait,
+    };
+    // SAFETY: the callbacks are plain functions callable from any thread forever.
+    #[allow(unsafe_code)]
+    unsafe {
+        psvi_ffi::drive::DriveHost::new(vt, mem)
+    }
+}
+
 /// One runtime pass over the trace; returns the frame statistics and the final JSON.
 fn runtime_pass(
     trace: &Path,
@@ -142,7 +178,11 @@ fn runtime_pass(
     let events = host.events();
     let times: Vec<u64> = host.trace.events().map(|e| e.time_ns).collect();
     let load = (load > 0).then(|| Load::start(load));
-    let rt = Runtime::start(cfg.clone(), mem, log).map_err(|e| e.to_string())?;
+    let mem = Arc::new(mem);
+    // `"mode": "drive"` in the config: the complete stage runs too, against a host that
+    // accepts every write and drops it (the trace's memory is immutable).
+    let drive = (cfg.mode == psvi_ffi::Mode::Drive).then(|| null_drive(mem.clone()));
+    let rt = Runtime::start_with(cfg.clone(), mem, log, drive).map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let base = times.first().copied().unwrap_or(0);
     for (ev, t) in events.into_iter().zip(times) {

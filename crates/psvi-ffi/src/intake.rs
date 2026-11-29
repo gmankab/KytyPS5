@@ -58,6 +58,13 @@ pub struct Intake {
     pub hook_ns_total: AtomicU64,
     pub hook_ns_max: AtomicU64,
     pub hook_hist: [AtomicU64; crate::hist::BUCKETS],
+    /// Drive mode: never drop; a full queue makes the hook wait (REVIEW-1 F2).
+    pub blocking: AtomicBool,
+    /// Drive mode: hooks that found the queue full.
+    pub full_waits: AtomicU64,
+    /// Drive mode: suspend points wait for the previous one (0 = off), bounded by this many ms.
+    pub suspend_wait_ms: AtomicU64,
+    pub gate: std::sync::Arc<crate::drive_run::SuspendGate>,
 }
 
 impl Intake {
@@ -78,6 +85,10 @@ impl Intake {
             hook_ns_total: AtomicU64::new(0),
             hook_ns_max: AtomicU64::new(0),
             hook_hist: std::array::from_fn(|_| AtomicU64::new(0)),
+            blocking: AtomicBool::new(false),
+            full_waits: AtomicU64::new(0),
+            suspend_wait_ms: AtomicU64::new(0),
+            gate: Default::default(),
         }
     }
 
@@ -130,6 +141,24 @@ impl Intake {
         };
         match self.tx.try_send(Msg::Event { ev, at }) {
             Ok(()) => self.maybe_wake(kind == kind::SUSPEND_POINT),
+            Err(TrySendError::Full(m)) if self.blocking.load(Relaxed) => {
+                self.full_waits.fetch_add(1, Relaxed);
+                let mut m = m;
+                loop {
+                    self.maybe_wake(true);
+                    match self.tx.try_send(m) {
+                        Ok(()) => break,
+                        Err(TrySendError::Full(back)) => {
+                            m = back;
+                            std::thread::yield_now();
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
+                            self.dropped.fetch_add(1, Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Relaxed);
             }
@@ -191,7 +220,17 @@ impl Intake {
     }
 
     pub fn suspend_point(&self) {
-        self.push(kind::SUSPEND_POINT, 0, 0, 0, 0);
+        let wait_ms = self.suspend_wait_ms.load(Relaxed);
+        if wait_ms == 0 || !self.enabled.load(Relaxed) || self.closed.load(Relaxed) {
+            self.push(kind::SUSPEND_POINT, 0, 0, 0, 0);
+            return;
+        }
+        // Drive mode: like the reference, the guest's frame end waits until the previous
+        // suspend point was executed (its segments completed).
+        let n = self.gate.issued.fetch_add(1, Relaxed) + 1;
+        self.push(kind::SUSPEND_POINT, 0, 0, 0, n);
+        self.gate
+            .wait_previous(n, std::time::Duration::from_millis(wait_ms));
     }
 
     pub fn shader(&self, addr: u64, shader_type: u32, code_bytes: u32) {
@@ -207,6 +246,10 @@ impl Intake {
     /// Switches the observer on or off. Switching on resets the scan state first: events were
     /// missed, so the parked walks no longer describe the guest's chain.
     pub fn set_enabled(&self, on: bool) {
+        if self.blocking.load(Relaxed) {
+            // Drive mode: PSVI is the GPU; it cannot be switched off.
+            return;
+        }
         let was = self.enabled.load(Relaxed);
         if on && !was {
             self.send_control_nowait(Msg::Reset);

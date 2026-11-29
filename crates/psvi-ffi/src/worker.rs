@@ -46,6 +46,10 @@ pub struct Worker {
     pub mem: Arc<LiveMemory>,
     pub log: HostLog,
     pub published: Arc<Mutex<Published>>,
+    /// Drive mode: the emulator's callbacks.
+    pub drive: Option<Arc<crate::drive::DriveHost>>,
+    #[cfg(target_os = "linux")]
+    pub coh: Option<Arc<crate::coh_audit::CohAudit>>,
 }
 
 /// The backend owns its memory as a box; this shares the live adapter with the worker.
@@ -180,6 +184,11 @@ struct Run {
     record_armed: usize,
     records: u64,
     capture: Option<Capture>,
+    /// Drive mode: resolve + complete after each scanned batch.
+    drive: Option<crate::drive_run::DriveRun>,
+    affinity: crate::affinity::Affinity,
+    /// Coherence audit: the chunk pool was found and sent.
+    pool_sent: bool,
 }
 
 fn reg_name(r: &RegRef) -> String {
@@ -247,6 +256,8 @@ impl Worker {
         };
         c.scan.hash_segments = verify && self.cfg.hash_segments;
         c.scan.self_containment = verify && self.cfg.self_containment;
+        // Drive mode: the full outputs feed resolve and complete.
+        c.scan.full_outputs = self.drive.is_some();
         c
     }
 
@@ -268,14 +279,21 @@ impl Worker {
     pub fn run(self) {
         let _ = self.intake.consumer.set(std::thread::current());
         let perf = if self.cfg.perf { Perf::new() } else { None };
-        let engine = self.cfg.engine;
-        let verify = self.cfg.verify;
+        let drive_mode = self.drive.is_some();
+        // Drive mode: always the backend pipeline; verification outputs only if asked for.
+        let engine = if drive_mode { 0 } else { self.cfg.engine };
+        let verify = self.cfg.verify && !drive_mode;
         let mut r = Run {
             pipe: self.new_pipe(engine, verify),
             retired: Counters::default(),
             engine,
             verify,
-            batch_max: self.cfg.batch_max.max(1),
+            // Drive mode: small batches, so completion (labels) follows the scan closely.
+            batch_max: if drive_mode {
+                self.cfg.batch_max.clamp(1, self.cfg.drive_batch_max.max(1))
+            } else {
+                self.cfg.batch_max.max(1)
+            },
             start: Instant::now(),
             cpu0: thread_cpu_ns().unwrap_or(0),
             perf,
@@ -293,7 +311,19 @@ impl Worker {
             record_armed: self.cfg.record_frames_at_start,
             records: 0,
             capture: None,
+            affinity: crate::affinity::Affinity::new(self.cfg.affinity),
+            pool_sent: false,
+            drive: self.drive.as_ref().map(|h| {
+                crate::drive_run::DriveRun::new(
+                    h.clone(),
+                    self.intake.gate.clone(),
+                    self.cfg.complete.clone(),
+                )
+            }),
         };
+        if drive_mode {
+            self.log.line("PSVI: drive mode: PSVI completes the title's command stream (null rendering)");
+        }
         r.last.perf = r.perf.as_ref().map(Perf::read).unwrap_or_default();
         let interval = Duration::from_secs_f64(self.cfg.report_seconds.max(0.5));
         let mut next_report = Instant::now() + interval;
@@ -314,12 +344,19 @@ impl Worker {
                     if is_frame_start(&ev) {
                         self.frame_boundary(&mut r);
                     }
+                    let suspend = ev.event_kind() == EventKind::SuspendPoint;
                     batch.push((ev, at));
-                    if !self.single_step(&r) {
+                    // Drive mode: a suspend point ends its batch (its marker follows the
+                    // segments of the events before it).
+                    if !self.single_step(&r) && !(drive_mode && suspend) {
                         while batch.len() < r.batch_max {
                             match self.rx.try_recv() {
                                 Ok(Msg::Event { ev, at }) if !is_frame_start(&ev) => {
-                                    batch.push((ev, at))
+                                    let sp = ev.event_kind() == EventKind::SuspendPoint;
+                                    batch.push((ev, at));
+                                    if drive_mode && sp {
+                                        break;
+                                    }
                                 }
                                 Ok(other) => {
                                     held = Some(other);
@@ -377,9 +414,22 @@ impl Worker {
                 Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => {}
             }
-            std::thread::park_timeout(next_report.saturating_duration_since(now));
+            let mut limit = next_report.saturating_duration_since(now);
+            let blocked = r.drive.as_ref().and_then(|d| d.park_limit());
+            if let Some(b) = blocked {
+                limit = limit.min(b);
+            }
+            let t = Instant::now();
+            std::thread::park_timeout(limit);
             self.intake.parked.store(false, Relaxed);
             r.stats.parks += 1;
+            if blocked.is_some()
+                && let Some(d) = r.drive.as_mut()
+            {
+                // Retry the blocked head: woken by an event, or the back-off ran out.
+                let by_timer = t.elapsed() >= limit;
+                d.drain(by_timer);
+            }
         }
     }
 
@@ -447,6 +497,16 @@ impl Worker {
                 .store(value.max(1) as u64, Relaxed),
             "batch" => r.batch_max = value.clamp(1, 1 << 16) as usize,
             "reset" => self.reset(r),
+            "affinity" => {
+                r.affinity.on = value != 0;
+                self.place(r);
+            }
+            #[cfg(target_os = "linux")]
+            "coherence" => {
+                if let Some(c) = &self.coh {
+                    c.send(crate::coh_audit::CohMsg::Mode(value.clamp(0, 2) as u8));
+                }
+            }
             _ => {}
         }
         self.log.line(&format!(
@@ -456,6 +516,36 @@ impl Worker {
             u8::from(self.mem.view_on.load(Relaxed)),
             r.batch_max
         ));
+    }
+
+    /// The title's command-chunk pool (base, bytes) from its globals, once set.
+    #[cfg(target_os = "linux")]
+    fn read_pool(&self) -> Option<(u64, u64)> {
+        use psvi_title::{POOL_GLOBALS as G, guest};
+        let rd = |a: u64, n: usize| {
+            let mut b = [0u8; 8];
+            self.mem.read_at(0, guest(a), &mut b[..n]).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let base = rd(G.base, 8)?;
+        let total = rd(G.total_u64, 8)?;
+        let count = rd(G.count_u32, 4)?;
+        let size = rd(G.chunk_size_u32, 4)?;
+        let bytes = if total != 0 { total } else { count * size };
+        (base != 0 && bytes != 0 && bytes < (1 << 32)).then_some((base, bytes))
+    }
+
+    /// Applies the placement policy to this (the scan) thread and logs it.
+    fn place(&self, r: &mut Run) {
+        let p = r.affinity.apply(&["psvi-"]);
+        let t = r.start.elapsed().as_secs_f64();
+        match p {
+            Some(p) => self.log.line(&format!(
+                "PSVI-AFF t={t:.1} on=1 cpus={:?} chosen_core_game_ms={:.0} busiest_core_game_ms={:.0} threads={}",
+                p.cpus, p.chosen_load_ms, p.max_load_ms, p.threads_seen
+            )),
+            None => self.log.line(&format!("PSVI-AFF t={t:.1} on={}", u8::from(r.affinity.on))),
+        }
     }
 
     fn mark(&self, r: &Run) -> FrameMark {
@@ -713,6 +803,33 @@ impl Worker {
                 }
             }
         }
+        if let (Some(d), Pipe::Backend(b)) = (r.drive.as_mut(), &mut r.pipe) {
+            let outs = b.take_outputs();
+            let first = batch.first().map_or_else(Instant::now, |(_, at)| *at);
+            d.push_segments(outs, first);
+            let frame_end = batch
+                .iter()
+                .any(|(e, _)| e.event_kind() == EventKind::SuspendPoint);
+            if frame_end {
+                d.push_suspend();
+            }
+            d.drain(false);
+            #[cfg(target_os = "linux")]
+            if let Some(c) = &self.coh {
+                for (e, _) in batch.iter() {
+                    if e.event_kind() == EventKind::ShaderRegistration {
+                        c.send(crate::coh_audit::CohMsg::Shader(e.addr, e.aux));
+                    }
+                }
+                if frame_end {
+                    if !r.pool_sent && let Some((a, n)) = self.read_pool() {
+                        c.send(crate::coh_audit::CohMsg::Pool(a, n));
+                        r.pool_sent = true;
+                    }
+                    c.send(crate::coh_audit::CohMsg::Tick);
+                }
+            }
+        }
         r.stats.busy_ns += t.elapsed().as_nanos() as u64;
         r.stats.processed += n;
         self.intake.processed.store(r.stats.processed, Relaxed);
@@ -888,6 +1005,19 @@ impl Worker {
             per(s.rbw_segments - l.rbw_segments, frames),
         );
         self.log.line(&line);
+        if let Some(d) = r.drive.as_mut() {
+            if let Ok(mut g) = d.host.diag.lock() {
+                g.releases_per_frame = per(c.get(C::EvRelease), frames) as f32;
+                g.ops_per_frame = per(ops, frames) as f32;
+                g.labels_per_frame = per(c.get(C::LabelWrites) + c.get(C::Drains), frames) as f32;
+                g.lag_ms = d.lag_p50_us_since_report() as f32 / 1000.0;
+            }
+            let l = d.report_line(now_s, now_s - r.last.at_s);
+            self.log.line(&format!(
+                "{l} full_waits={}",
+                self.intake.full_waits.load(Relaxed)
+            ));
+        }
         if !r.rbw_interval.is_empty() {
             let mut v: Vec<(RegRef, u64)> =
                 std::mem::take(&mut r.rbw_interval).into_iter().collect();
@@ -910,6 +1040,35 @@ impl Worker {
         if let Ok(mut p) = self.published.lock() {
             p.counters = self.published_counters(r, &counters, cpu, &perf);
             p.json = json;
+        }
+        if r.affinity.on {
+            self.place(r);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(c) = &self.coh {
+            let t = c.take();
+            let f = t.frames.max(1) as f64;
+            self.log.line(&format!(
+                "PSVI-COH t={now_s:.1} mode={} frames={} tracked_mb={:.0} cpu_ms/f={:.3} instr/f={:.0} syscalls/f={:.1} scanned/f={:.0} dirty/f={:.1} tables/f={:.1} shaders/f={:.1} streamed/f={:.1} other/f={:.1} streamed_kb/f={:.1} armed_mb={:.1} arm_fail={} unmaps={} errors={} top_other={:?}",
+                t.mode,
+                t.frames,
+                t.tracked_bytes as f64 / 1048576.0,
+                t.cpu_ns as f64 / f / 1e6,
+                t.instructions as f64 / f,
+                t.syscalls as f64 / f,
+                t.pages_scanned as f64 / f,
+                t.dirty_pages as f64 / f,
+                t.dirty_tables as f64 / f,
+                t.dirty_shaders as f64 / f,
+                t.dirty_streamed as f64 / f,
+                t.dirty_other as f64 / f,
+                t.streamed_bytes as f64 / f / 1024.0,
+                t.armed_bytes as f64 / 1048576.0,
+                t.arm_failures,
+                t.unmaps,
+                t.errors,
+                t.top_other,
+            ));
         }
         r.last = Mark {
             counters,
@@ -1013,6 +1172,7 @@ impl Worker {
             "hook_ns_total": self.intake.hook_ns_total.load(Relaxed),
             "hook_ns_max": self.intake.hook_ns_max.load(Relaxed),
             "counters": c.entries(),
+            "drive": r.drive.as_ref().map(|d| d.json()),
         })
         .to_string()
     }

@@ -16,12 +16,15 @@
 //! resolve / record / submit as trait-object slots supplied by the host; [`plan_adapter`] turns
 //! resolved ops (`psvi_ir::resolved`) into plan input (`psvi_ir::plan`); [`labels`] hands plan
 //! labels to `psvi-sync`'s label table; [`lane::safe_lane`] is the one safe-lane boundary.
+//! [`complete::CompleteStage`] executes the non-draw ops' host actions in op order (null
+//! rendering: right after resolve).
 //!
 //! `unsafe` appears only in [`ffi`], at the C boundary.
 
 #![deny(unsafe_code)]
 
 pub mod chain;
+pub mod complete;
 pub mod ffi;
 #[cfg(feature = "gpu")]
 pub mod gpu_sync;

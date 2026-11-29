@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 unsafe extern "C" {
     fn psvi_ffi_abi_version() -> u32;
-    fn psvi_ffi_create(host: *const HostVTable, config: *const u8, len: usize) -> *mut c_void;
+    fn psvi_ffi_create(host: *const HostVTable, drive: *const c_void, config: *const u8, len: usize) -> *mut c_void;
     fn psvi_ffi_submit(ctx: *const c_void, queue: u32, addr: u64, dwords: u32);
     fn psvi_ffi_release(ctx: *const c_void, rewind: u64, exposed: u32);
     fn psvi_ffi_flip(ctx: *const c_void, flip: u64);
@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn psvi_ffi_report(ctx: *const c_void, out: *mut u8, cap: usize, needed: *mut usize) -> i32;
     fn psvi_ffi_shutdown(ctx: *const c_void);
     fn psvi_ffi_destroy(ctx: *mut c_void);
+    fn psvi_ffi_attach_window(ctx: *const c_void, w: *const c_void) -> i32;
 }
 
 const BASE: u64 = 0x10_0000_0000;
@@ -104,7 +105,7 @@ fn host(g: &Guest) -> HostVTable {
 fn create(g: &Guest, cfg: &str) -> *mut c_void {
     let h = host(g);
     // SAFETY: valid host; cfg bytes valid.
-    unsafe { psvi_ffi_create(&h, cfg.as_ptr(), cfg.len()) }
+    unsafe { psvi_ffi_create(&h, std::ptr::null(), cfg.as_ptr(), cfg.len()) }
 }
 
 fn counters(ctx: *const c_void) -> PsviFfiCounters {
@@ -188,7 +189,7 @@ fn version_and_bad_arguments() {
             psvi_ffi_set_option(std::ptr::null(), b"view".as_ptr(), 4, 1),
             -1
         );
-        assert!(psvi_ffi_create(std::ptr::null(), std::ptr::null(), 0).is_null());
+        assert!(psvi_ffi_create(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0).is_null());
         psvi_ffi_submit(std::ptr::null(), 0, 0, 0);
         psvi_ffi_shutdown(std::ptr::null());
         psvi_ffi_destroy(std::ptr::null_mut());
@@ -201,7 +202,7 @@ fn version_and_bad_arguments() {
     let mut h = host(&g);
     h.abi_version += 1;
     // SAFETY: valid host struct.
-    assert!(unsafe { psvi_ffi_create(&h, std::ptr::null(), 0) }.is_null());
+    assert!(unsafe { psvi_ffi_create(&h, std::ptr::null(), std::ptr::null(), 0) }.is_null());
     assert!(create(&g, "{\"no_such_field\": 1}").is_null());
     assert_eq!(g.lines("PSVI: bad config").len(), 1);
 }
@@ -308,4 +309,278 @@ fn unreadable_guest_memory_is_counted_per_page() {
         assert_eq!(counters(ctx).segment_errors, 1);
         psvi_ffi_destroy(ctx);
     }
+}
+
+// ---- drive mode (interface version 3) ----
+
+use psvi_ffi::drive::{DRIVE_TABLE_VERSION, DriveVTable};
+
+fn guest(ctx: *const c_void) -> &'static Guest {
+    // SAFETY: the tests pass their boxed Guest, alive until destroy.
+    unsafe { &*(ctx as *const Guest) }
+}
+
+fn store(g: &Guest, addr: u64, data: &[u8]) -> i32 {
+    let Some(off) = addr.checked_sub(BASE).map(|o| o as usize) else {
+        return 1;
+    };
+    let mut dw = g.dw.lock().unwrap();
+    for (i, b) in data.iter().enumerate() {
+        let k = off + i;
+        let Some(w) = dw.get_mut(k / 4) else { return 1 };
+        let mut x = w.to_le_bytes();
+        x[k % 4] = *b;
+        *w = u32::from_le_bytes(x);
+    }
+    0
+}
+
+unsafe extern "C" fn d_label(ctx: *const c_void, addr: u64, value: u64, bytes: u32) -> i32 {
+    let g = guest(ctx);
+    g.log.lock().unwrap().push(format!("drive label{} {addr:#x}={value}", bytes * 8));
+    store(g, addr, &value.to_le_bytes()[..bytes as usize])
+}
+unsafe extern "C" fn d_write(ctx: *const c_void, addr: u64, data: *const u8, len: usize) -> i32 {
+    let g = guest(ctx);
+    // SAFETY: valid for len bytes (interface contract).
+    let d = unsafe { std::slice::from_raw_parts(data, len) };
+    g.log.lock().unwrap().push(format!("drive write {addr:#x}+{len}"));
+    store(g, addr, d)
+}
+unsafe extern "C" fn d_clock(_: *const c_void) -> u64 {
+    42
+}
+unsafe extern "C" fn d_flip(ctx: *const c_void, q: u32, h: u32, i: i32, m: u32, arg: u64) {
+    guest(ctx)
+        .log
+        .lock()
+        .unwrap()
+        .push(format!("drive flip q{q} h{h} i{i} m{m} arg{arg}"));
+}
+unsafe extern "C" fn d_wait_flip(_: *const c_void, _: i32, _: u64) -> i32 {
+    1
+}
+
+fn create_drive(g: &Guest, cfg: &str) -> *mut c_void {
+    let h = host(g);
+    let d = DriveVTable {
+        size: size_of::<DriveVTable>() as u32,
+        version: DRIVE_TABLE_VERSION,
+        ctx: g as *const Guest as *const c_void,
+        write_label: d_label,
+        wake: None,
+        write: d_write,
+        gpu_clock: d_clock,
+        interrupt: None,
+        flip: d_flip,
+        wait_flip_done: d_wait_flip,
+    };
+    // SAFETY: valid tables; cfg bytes valid.
+    unsafe {
+        psvi_ffi_create(
+            &h,
+            &d as *const DriveVTable as *const c_void,
+            cfg.as_ptr(),
+            cfg.len(),
+        )
+    }
+}
+
+fn word(g: &Guest, addr: u64) -> u32 {
+    g.dw.lock().unwrap()[((addr - BASE) / 4) as usize]
+}
+
+/// A buffer: label 64 (value), WRITE_DATA of two dwords, a wait on `wait_addr` == 1 (if any),
+/// a second label, then an unreleased REWIND + empty chain.
+fn drive_buffer(g: &Guest, at: usize, value: u64, wait_addr: Option<u64>) -> (u32, usize) {
+    let mut b = Builder::new();
+    let rel = |data: u64| Packet::ReleaseMem {
+        event_type: 0x28,
+        event_index: 5,
+        gcr_cntl: 0,
+        cache_policy: 0,
+        dst_sel: 0,
+        int_sel: 0,
+        data_sel: 2,
+        address: a(0x3000),
+        data,
+        int_ctx_id: 0,
+    };
+    b.push(draw());
+    b.push(rel(value));
+    b.push(Packet::WriteData {
+        control: 2 << 8,
+        dst_sel: 2,
+        address: a(0x3100),
+        data: &[value as u32, 0xabcd],
+    });
+    if let Some(w) = wait_addr {
+        b.push(Packet::WaitRegMem {
+            is64: false,
+            control: 3 | (1 << 4),
+            function: 3,
+            address: w,
+            reference: 1,
+            mask: 0xffff_ffff,
+            poll_interval: 10,
+        });
+    }
+    b.push(rel(value + 1));
+    let rewind = at + b.pos();
+    b.push(Packet::Rewind {
+        released: false,
+        offload: false,
+    });
+    b.push(Packet::IndirectBuffer {
+        address: 0,
+        dwords: 0,
+        chain: true,
+        control: 0,
+    });
+    g.put(at, &b.dw);
+    (b.dw.len() as u32, rewind)
+}
+
+#[test]
+fn drive_mode_completes_labels_writes_and_waits_in_order() {
+    let g = Guest::new();
+    // Observe-mode creation with a drive config but no table fails.
+    assert!(create(&g, r#"{"mode": "drive"}"#).is_null());
+    let ctx = create_drive(&g, r#"{"mode": "drive", "report_seconds": 60}"#);
+    assert!(!ctx.is_null());
+    let (n0, r0) = drive_buffer(&g, 0, 10, None);
+    let (n1, r1) = drive_buffer(&g, 0x400, 20, Some(a(0x3200)));
+    let (n2, _) = drive_buffer(&g, 0x800, 30, None);
+    // SAFETY: live ctx throughout; destroy last.
+    unsafe {
+        psvi_ffi_submit(ctx, 0, a(0), n0);
+        drain(ctx);
+        let wait = |want: u32| {
+            for _ in 0..2000 {
+                if word(&g, a(0x3000)) == want {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("label {} != {want}", word(&g, a(0x3000)));
+        };
+        wait(11);
+        assert_eq!(word(&g, a(0x3100)), 10);
+        assert_eq!(word(&g, a(0x3101)), 0xabcd);
+        // Buffer 1 waits for a CPU word; buffer 2 is released behind it.
+        release_to(&g, r0, 0x400, n1);
+        psvi_ffi_release(ctx, a(r0), 6);
+        release_to(&g, r1, 0x800, n2);
+        psvi_ffi_release(ctx, a(r1), 6);
+        drain(ctx);
+        wait(20);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(word(&g, a(0x3000)), 20, "nothing overtakes the blocked wait");
+        // The CPU writes the word: the back-off retry releases the wait, everything runs.
+        store(&g, a(0x3200), &1u32.to_le_bytes());
+        wait(31);
+        assert_eq!(word(&g, a(0x3100)), 30);
+        // Suspend points: the second waits for the first to be completed (it is).
+        psvi_ffi_suspend_point(ctx);
+        psvi_ffi_suspend_point(ctx);
+        psvi_ffi_shutdown(ctx);
+        let c = counters(ctx);
+        assert_eq!(c.events_dropped, 0);
+        let mut needed = 0usize;
+        let mut buf = vec![0u8; 1 << 20];
+        assert_eq!(
+            psvi_ffi_report(ctx, buf.as_mut_ptr(), buf.len(), &mut needed),
+            0
+        );
+        let v: serde_json::Value = serde_json::from_slice(&buf[..needed]).unwrap();
+        let d = &v["drive"];
+        assert_eq!(d["complete"]["labels64"], 6, "{d}");
+        assert_eq!(d["complete"]["write_data"], 3);
+        assert_eq!(d["complete"]["waits_blocked"], 1);
+        assert_eq!(d["drive"]["suspend_points"], 2);
+        assert_eq!(d["suspend_timeouts"], 0);
+        psvi_ffi_destroy(ctx);
+    }
+    let labels: Vec<String> = g.lines("drive label64");
+    let values: Vec<u64> = labels
+        .iter()
+        .map(|l| l.rsplit('=').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(values, [10, 11, 20, 21, 30, 31], "in op order across batches");
+    assert_eq!(g.lines("PSVI-DRIVE").len(), 1);
+}
+
+#[test]
+fn drive_mode_presents_into_a_headless_window_per_flip() {
+    if std::env::var_os("VK_DRIVER_FILES").is_none() {
+        eprintln!("SKIP: needs VK_DRIVER_FILES (lavapipe)");
+        return;
+    }
+    let g = Guest::new();
+    let ctx = create_drive(&g, r#"{"mode": "drive", "report_seconds": 60}"#);
+    assert!(!ctx.is_null());
+    #[repr(C)]
+    struct W {
+        size: u32,
+        kind: u32,
+        display: *mut c_void,
+        window: u64,
+        flags: u32,
+        reserved: u32,
+    }
+    let w = W {
+        size: 32,
+        kind: 4,
+        display: std::ptr::null_mut(),
+        window: 0,
+        flags: 3,
+        reserved: 0,
+    };
+    // A flip buffer: FLIP block (uses the AGC encoding through the builder), then REWIND.
+    let mut b = Builder::new();
+    b.push(Packet::Flip {
+        handle: 1,
+        buffer_index: 1,
+        flip_mode: 1,
+        flip_arg: 5,
+        label: a(0x3300),
+    });
+    let rewind = b.pos();
+    b.push(Packet::Rewind {
+        released: false,
+        offload: false,
+    });
+    b.push(Packet::IndirectBuffer {
+        address: 0,
+        dwords: 0,
+        chain: true,
+        control: 0,
+    });
+    g.put(0, &b.dw);
+    let _ = rewind;
+    // SAFETY: live ctx; valid struct.
+    unsafe {
+        let r = psvi_ffi_attach_window(ctx, &w as *const W as *const c_void);
+        if r == -4 {
+            eprintln!("SKIP: no headless surface");
+            psvi_ffi_destroy(ctx);
+            return;
+        }
+        assert_eq!(r, 0);
+        assert_ne!(psvi_ffi_attach_window(ctx, &w as *const W as *const c_void), 0, "once");
+        psvi_ffi_submit(ctx, 0, a(0), b.dw.len() as u32);
+        drain(ctx);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        psvi_ffi_shutdown(ctx);
+        let mut needed = 0usize;
+        let mut buf = vec![0u8; 1 << 20];
+        assert_eq!(psvi_ffi_report(ctx, buf.as_mut_ptr(), buf.len(), &mut needed), 0);
+        let v: serde_json::Value = serde_json::from_slice(&buf[..needed]).unwrap();
+        let win = &v["drive"]["window"];
+        assert_eq!(win["frames_in"], 1, "{win}");
+        assert_eq!(win["presented"], 1, "{win}");
+        assert_eq!(win["validation_errors"], 0, "{win}");
+        psvi_ffi_destroy(ctx);
+    }
+    assert_eq!(g.lines("drive flip").len(), 1);
 }

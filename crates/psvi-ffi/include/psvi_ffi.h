@@ -10,6 +10,14 @@
  * only on PSVI's own scan thread, through PsviHostVTable::view (zero-copy, optional) and ::read; both must be
  * fault-free.
  *
+ * Version 3: drive mode. psvi_ffi_create(host, drive, config, len): with "mode": "drive" in the config, PSVI is
+ * the title's GPU (null rendering): the emulator's command processor does not run for the title's submissions; PSVI
+ * walks the released stream on its scan thread and performs what the guest observes through PsviDriveVTable (label
+ * writes, command-stream memory writes, timer queries, occlusion dumps, interrupts, flips, safe-for-rendering
+ * waits). In drive mode the hooks never drop an event (a full queue makes the hook wait) and psvi_ffi_suspend_point
+ * waits (bounded, config suspend_wait_ms) until PSVI completed the previous suspend point, like the emulator's own
+ * command thread hand-shake. The drive callbacks are called from PSVI's scan thread only.
+ *
  * Version 2: psvi_ffi_create takes the PSVI backend's host table (PsviHostVTable, crate psvi-host, module abi,
  * table version 2), the same table the replay server hands the backend: the live and the replay path read guest
  * memory through the same adapter. psvi_ffi_set_option for run-time switches; counters grew.
@@ -24,7 +32,8 @@
 extern "C" {
 #endif
 
-#define PSVI_FFI_ABI_VERSION 2u
+#define PSVI_FFI_ABI_VERSION 3u
+#define PSVI_DRIVE_TABLE_VERSION 1u
 #define PSVI_HOST_TABLE_VERSION 2u
 
 #define PSVI_FFI_OK 0
@@ -60,6 +69,30 @@ typedef struct PsviHostVTable {
 	PsviHostLogFn  log;         /* optional (NULL: stderr) */
 } PsviHostVTable;
 
+/* Drive mode (version 3). All called from PSVI's scan thread; must not wait for the emulator's GPU thread except
+ * wait_flip_done, which may block like the emulator's command processor blocks there. */
+typedef int32_t (*PsviDriveWriteLabelFn)(const void* ctx, uint64_t addr, uint64_t value, uint32_t bytes); /* 4 or 8; 0 = ok */
+typedef void (*PsviDriveWakeFn)(const void* ctx, uint64_t addr);
+typedef int32_t (*PsviDriveWriteFn)(const void* ctx, uint64_t addr, const uint8_t* data, size_t len); /* 0 = ok */
+typedef uint64_t (*PsviDriveClockFn)(const void* ctx); /* GPU reference clock */
+typedef void (*PsviDriveInterruptFn)(const void* ctx, uint32_t queue, uint32_t context_id);
+typedef void (*PsviDriveFlipFn)(const void* ctx, uint32_t queue, uint32_t handle, int32_t buffer_index, uint32_t flip_mode,
+                                uint64_t flip_arg);
+typedef int32_t (*PsviDriveWaitFlipFn)(const void* ctx, int32_t buffer_index, uint64_t label); /* 1 = safe */
+
+typedef struct PsviDriveVTable {
+	uint32_t              size;    /* sizeof(PsviDriveVTable) */
+	uint32_t              version; /* PSVI_DRIVE_TABLE_VERSION */
+	const void*           ctx;
+	PsviDriveWriteLabelFn write_label;    /* required */
+	PsviDriveWakeFn       wake;           /* optional */
+	PsviDriveWriteFn      write;          /* required */
+	PsviDriveClockFn      gpu_clock;      /* required */
+	PsviDriveInterruptFn  interrupt;      /* optional */
+	PsviDriveFlipFn       flip;           /* required */
+	PsviDriveWaitFlipFn   wait_flip_done; /* required */
+} PsviDriveVTable;
+
 typedef struct PsviFfiCounters {
 	uint64_t events_enqueued;
 	uint64_t events_dropped;
@@ -93,7 +126,8 @@ uint32_t psvi_ffi_abi_version(void);
 /* config: JSON object, every field optional (see crate psvi-ffi, struct Config: queue_capacity, report_seconds,
  * verify, view, engine, batch_max, wake_min_pending, record_dir, record_frames, ...); NULL/0 = defaults.
  * Returns NULL on any mismatch or error. */
-PsviFfi* psvi_ffi_create(const PsviHostVTable* host, const uint8_t* config, size_t config_len);
+PsviFfi* psvi_ffi_create(const PsviHostVTable* host, const PsviDriveVTable* drive /* drive mode only, else NULL */,
+                         const uint8_t* config, size_t config_len);
 
 /* Hooks. queue 0 = graphics, else compute. */
 void psvi_ffi_submit(const PsviFfi* ctx, uint32_t queue, uint64_t addr, uint32_t dwords);
@@ -102,6 +136,24 @@ void psvi_ffi_release(const PsviFfi* ctx, uint64_t rewind, uint32_t exposed_dwor
 void psvi_ffi_flip(const PsviFfi* ctx, uint64_t flip);
 void psvi_ffi_suspend_point(const PsviFfi* ctx);
 void psvi_ffi_shader(const PsviFfi* ctx, uint64_t addr, uint32_t shader_type, uint32_t code_bytes);
+
+/* Drive mode (version 3): PSVI's own Vulkan device presents into the emulator's window, one diagnostic frame per
+ * title flip. The emulator releases its own swapchain on that window first (one live swapchain per native window).
+ * kind: 1 Xlib (display = Display*, window = Window), 2 Wayland (wl_display*, wl_surface*), 3 Win32 (HINSTANCE, HWND),
+ * 4 headless (tests). flags: bit 0 validation layer, bit 1 lavapipe instead of the real GPU (which needs
+ * PSVI_ALLOW_REAL_GPU=1 in the environment). Handles must stay valid until psvi_ffi_destroy. 0 = ok, -4 = setup failed
+ * (logged). */
+typedef struct PsviWindow {
+	uint32_t size; /* sizeof(PsviWindow) */
+	uint32_t kind;
+	void*    display;
+	uint64_t window;
+	uint32_t flags;
+	uint32_t reserved;
+} PsviWindow;
+int32_t psvi_ffi_attach_window(const PsviFfi* ctx, const PsviWindow* window);
+/* Drive mode: a cumulative host counter (id 0 = guest usleep(1000) calls: the title's command-chunk pool ran dry). */
+void psvi_ffi_host_counter(const PsviFfi* ctx, uint32_t id, uint64_t value);
 
 /* Off: hooks return at once. On again: scan state starts over and resynchronises at the next release. */
 void    psvi_ffi_set_enabled(const PsviFfi* ctx, int32_t on);
@@ -119,9 +171,13 @@ void psvi_ffi_destroy(PsviFfi* ctx);
 } /* extern "C" */
 static_assert(sizeof(PsviHostVTable) == 40, "PsviHostVTable layout");
 static_assert(sizeof(PsviFfiCounters) == 24 * 8, "PsviFfiCounters layout");
+static_assert(sizeof(PsviDriveVTable) == 72, "PsviDriveVTable layout");
+static_assert(sizeof(PsviWindow) == 32, "PsviWindow layout");
 #else
 _Static_assert(sizeof(PsviHostVTable) == 40, "PsviHostVTable layout");
 _Static_assert(sizeof(PsviFfiCounters) == 24 * 8, "PsviFfiCounters layout");
+_Static_assert(sizeof(PsviDriveVTable) == 72, "PsviDriveVTable layout");
+_Static_assert(sizeof(PsviWindow) == 32, "PsviWindow layout");
 #endif
 
 #endif /* PSVI_FFI_H_ */
