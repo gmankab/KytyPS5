@@ -524,6 +524,10 @@ pub struct LiveStats {
     pub flush_ns: u64,
     pub vram_max_mib: u64,
     pub cp_writes: u64,
+    /// Command-processor writes with CPU-known data applied in stream order (memory overlay
+    /// and arena) instead of being counted as GPU-written.
+    pub cp_applied: u64,
+    pub cp_applied_bytes: u64,
     /// Resolve derivation failures by kind, with the first examples.
     pub derive_no_mapping: u64,
     pub derive_unreadable_code: u64,
@@ -1346,8 +1350,9 @@ impl<'s> LiveRender<'s> {
         };
         // Offline guard: modules, flattened-SRT pointer words and buffer bases equal the
         // reference's (PSVI_RENDER_ORACLE).
+        let mapped = |a: u64| psvi_record::bind::GuestRead::readable_len(rd, a, 1) > 0;
         if let Some(g) = self.oracle.as_mut()
-            && let Some(why) = g.check(op.id.op, seg, &w, self.cur_deferred)
+            && let Some(why) = g.check(op.id.op, seg, &w, self.cur_deferred, &mapped)
         {
             let _ = self.renderer.lower.refuse_host(&inp, format!("oracle guard: {why}"));
             self.note_writes(seg, op, false);
@@ -1826,8 +1831,42 @@ impl<'s> LiveRender<'s> {
         alts: &mut Vec<Alt>,
         newest: &mut Newest,
     ) -> Result<bool, &'static str> {
+        // PSVI_RENDER_TRACE_ORD=<oracle ordinals, comma separated> (with PSVI_RENDER_ORACLE):
+        // the deferral of those ops on stderr (loads, producers, memory after the bring-back).
+        let traced = self.oracle.as_ref().and_then(|g| g.ordinal(s)).filter(|o| {
+            std::env::var("PSVI_RENDER_TRACE_ORD")
+                .is_ok_and(|v| v.split(',').any(|x| x.trim().parse::<u64>().ok() == Some(*o)))
+        });
+        let dump = |rd: &LiveRead<'_>, tag: &str, ord: u64, loads: &[GuestRange]| {
+            for r in loads {
+                let mut b = vec![0u8; r.bytes.min(64) as usize];
+                let ok = rd.bytes(r.address, &mut b);
+                let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                eprintln!("[trace-ord {ord}] {tag} load {:#x}+{:#x} readable={ok} words {}", r.address, r.bytes, w.join(" "));
+            }
+        };
         for _ in 0..DEFER_ROUNDS {
             self.stats.defer.rounds += 1;
+            if let Some(o) = traced {
+                eprintln!(
+                    "[trace-ord {o}] deferral round: {} GPU-written loads; check {:?}",
+                    loads.len(),
+                    self.check_loads(&loads)
+                );
+                for r in &loads {
+                    let (a, b) = (r.address, r.address + r.bytes);
+                    eprintln!(
+                        "[trace-ord {o}]   load {a:#x}+{:#x}: unrendered={} cp={} cp_covered={} rendered={} rendered_covered={}",
+                        r.bytes,
+                        hits(&self.unrendered, a, b),
+                        hits(&self.cp_frame, a, b),
+                        covered(&self.cp_frame, a, b),
+                        hits(&self.rendered_writes, a, b),
+                        covered(&self.rendered_writes, a, b)
+                    );
+                }
+                dump(rd, "before", o, &loads);
+            }
             let mut pieces = self.check_loads(&loads)?;
             let mut ids = vec![s];
             for (t, dep0, l0) in later.iter().filter(|x| x.0 > s) {
@@ -1856,6 +1895,20 @@ impl<'s> LiveRender<'s> {
             self.stats.defer.batched_ops += ids.len() as u64;
             self.fetch(rd, &pieces)?;
             let a = self.reresolve_ops(rd, scan, first_index, &ids);
+            if let Some(o) = traced {
+                dump(rd, "after bring-back", o, &loads);
+                if let Some((k, l)) = a.at.get(&s) {
+                    let w = a.seg.ops[*k].kind.shader_work();
+                    let mods: Vec<String> = w
+                        .map(|w| w.stages.get(&a.seg.stages).iter().map(|sb| format!("{:016x?}", sb.module.module_id)).collect())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "[trace-ord {o}] re-resolved: modules {mods:?} gpu_dependent {:?} new GPU loads {}",
+                        w.map(|w| w.gpu_dependent),
+                        l.len()
+                    );
+                }
+            }
             let ai = alts.len();
             for &t in &ids {
                 newest.insert(t, a.at.get(&t).map(|(k, l)| (ai, *k, l.clone())));
@@ -2144,6 +2197,43 @@ impl RenderSide for LiveRender<'_> {
                 ResolvedKind::MemWrite(m) if !barrier_only => {
                     // Lands in guest memory only at completion: GPU-written for later walks.
                     self.stats.cp_writes += 1;
+                    // CPU-known data (immediate payload, or a copy from memory no GPU op
+                    // wrote): applied at its point of the stream to the memory resolve walks
+                    // (overlay) and to the arena (queue-ordered refresh); not a source of GPU
+                    // dependence. Only the replay's overlay takes it early: live, the host's
+                    // memory is the CPU's too (a fence written ahead of the GPU would release it).
+                    {
+                        use psvi_ir::resolved::MemWriteSource as S;
+                        let n = u64::from(m.bytes);
+                        let known: Option<Vec<u8>> = match m.source {
+                            S::Data(sp) => {
+                                let d: Vec<u8> = sp
+                                    .get(&resolved.words)
+                                    .iter()
+                                    .flat_map(|w| w.to_le_bytes())
+                                    .take(m.bytes as usize)
+                                    .collect();
+                                (d.len() as u64 == n).then_some(d)
+                            }
+                            S::Copy { src } if !self.resolve.dirty.overlaps(src, n) => {
+                                let mut v = vec![0u8; n as usize];
+                                rd.bytes(src, &mut v).then_some(v)
+                            }
+                            _ => None,
+                        };
+                        if let Some(d) = known.filter(|_| self.mem.overlay_enabled() && n > 0 && n <= (16 << 20)) {
+                            let mut cur = vec![0u8; d.len()];
+                            let ok = rd.bytes(m.dst, &mut cur);
+                            self.write_back(m.dst, &d, ok.then_some(&cur[..]));
+                            self.resolve.dirty.remove(m.dst, n);
+                            let pages: Vec<u64> =
+                                ((m.dst & !0xfff)..m.dst + n).step_by(0x1000).collect();
+                            self.resolve.memory_replaced(&pages);
+                            self.stats.cp_applied += 1;
+                            self.stats.cp_applied_bytes += n;
+                            continue;
+                        }
+                    }
                     self.resolve.cp_wrote(m.dst, u64::from(m.bytes));
                     let end = m.dst.saturating_add(u64::from(m.bytes));
                     self.cp_frame.push((m.dst, end));
@@ -2321,7 +2411,7 @@ impl RenderSide for LiveRender<'_> {
             Some(o) => {
                 let g = &o.stats;
                 format!(
-                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{}",
+                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{} (all words {})",
                     g.matched,
                     g.unmatched,
                     g.stages_compared,
@@ -2331,7 +2421,8 @@ impl RenderSide for LiveRender<'_> {
                     g.refused_buffer,
                     g.callprog_module_differs,
                     g.deferred_equal,
-                    g.deferred_compared
+                    g.deferred_compared,
+                    g.deferred_all_words_equal
                 )
             }
             None => line,

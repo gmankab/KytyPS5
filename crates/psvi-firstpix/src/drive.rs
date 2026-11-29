@@ -396,6 +396,60 @@ pub fn drive<'c>(
     late_memory: bool,
     run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
 ) -> Result<Driven<'c>, Error> {
+    drive_with(cap, oracle_ops, want, programs, resolve_prefix, heap, late_memory, run_words, None)
+}
+
+/// Interval set helpers (start -> end) for the newest-writer tracking.
+fn iv_remove(m: &mut std::collections::BTreeMap<u64, u64>, lo: u64, hi: u64) {
+    let hit: Vec<(u64, u64)> = m
+        .range(..hi)
+        .rev()
+        .take_while(|(_, h)| **h > lo)
+        .map(|(l, h)| (*l, *h))
+        .collect();
+    for (l, h) in hit {
+        m.remove(&l);
+        if l < lo {
+            m.insert(l, lo);
+        }
+        if h > hi {
+            m.insert(hi, h);
+        }
+    }
+}
+fn iv_insert(m: &mut std::collections::BTreeMap<u64, u64>, lo: u64, hi: u64) {
+    let (mut lo, mut hi) = (lo, hi);
+    let over: Vec<(u64, u64)> = m
+        .range(..=hi)
+        .rev()
+        .take_while(|(_, h)| **h >= lo)
+        .map(|(l, h)| (*l, *h))
+        .collect();
+    for (l, h) in over {
+        m.remove(&l);
+        lo = lo.min(l);
+        hi = hi.max(h);
+    }
+    m.insert(lo, hi);
+}
+fn iv_hits(m: &std::collections::BTreeMap<u64, u64>, lo: u64, hi: u64) -> bool {
+    m.range(..hi).next_back().is_some_and(|(_, &h)| h > lo)
+}
+
+/// [`drive`] with the reference's flattened SRTs: a GPU-dependent stage takes the walk (release
+/// time or late memory) whose pointer-like words equal the reference's (oracle-assisted).
+#[allow(clippy::too_many_arguments)]
+pub fn drive_with<'c>(
+    cap: &'c Capture,
+    oracle_ops: &[psvi_oracle::OpRecord],
+    want: std::ops::Range<u64>,
+    programs: &Programs,
+    resolve_prefix: bool,
+    heap: Option<&HeapDrive<'_>>,
+    late_memory: bool,
+    run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
+    reference_srts: Option<&crate::srt::ReferenceSrts>,
+) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
     // ---- scan ----
     let events =
@@ -541,6 +595,11 @@ pub fn drive<'c>(
         ));
     }
     let mut late_pages: HashMap<u64, Option<Box<[u8; 4096]>>> = HashMap::new();
+    let late_shader_only = std::env::var("PSVI_FP_LATE").as_deref() != Ok("all");
+    let mut shader_written: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut late_cp_only = 0u64;
+    let (mut srt_to_release, mut srt_to_late) = (0u64, 0u64);
+    let mut srt_still_bad: Vec<u64> = Vec::new();
     let mut end_pages: HashMap<u64, Option<Box<[u8; 4096]>>> = HashMap::new();
     let mut late_picks = 0u64;
     let (mut late_used, mut late_changed) = (0u64, 0u64);
@@ -652,6 +711,19 @@ pub fn drive<'c>(
                     }
                 }
                 if let Some((a, n)) = applied {
+                    // Newest writer: command-processor data/fill packets carry CPU-known bytes;
+                    // a copy carries its source's writer kind.
+                    let from_shader = match &chain.cp_writes[next_cp].write {
+                        CpWrite::Copy { src, bytes, .. } => {
+                            iv_hits(&shader_written, *src, src.saturating_add(u64::from(*bytes)))
+                        }
+                        _ => false,
+                    };
+                    if from_shader {
+                        iv_insert(&mut shader_written, a, a.saturating_add(n));
+                    } else {
+                        iv_remove(&mut shader_written, a, a.saturating_add(n));
+                    }
                     stage.cp_wrote(a, n);
                     if let Some(h) = heap
                         && let Ok(mut m) = h.mirror.lock()
@@ -717,7 +789,39 @@ pub fn drive<'c>(
         if gpu_dependent && run_data {
             run_late += 1;
         }
+        // Late memory only for walks that load words a SHADER of the run wrote earlier: words
+        // only command-processor writes produced are CPU-known and already applied in stream
+        // order (the release-time walk over them is the reference's; late memory gave op 1464
+        // of gold-1b frame 0 wrong descriptor words). `PSVI_FP_LATE=all`: every GPU-dependent walk.
+        let shader_loaded = !late_shader_only
+            || out
+                .stages
+                .iter()
+                .filter_map(|st| st.walk.as_ref().and_then(|w| w.as_ref().ok()))
+                .flat_map(|w| w.load_addrs.iter().copied())
+                .any(|a| iv_hits(&shader_written, a & !3, (a & !3) + 4));
+        // The reference's flattened SRT as judge (pointer-like words): Some(true) = some stage
+        // differs, None = nothing to compare.
+        let srt_bad = |o: &psvi_resolve::stage::OpOutcome, map: &GuestMap<'_>| -> Option<bool> {
+            let refs = reference_srts?;
+            let ord = target?;
+            let r = o.op.as_ref()?;
+            let mut any = false;
+            let mut bad = false;
+            for st in &r.stages {
+                if let Some(f) = refs.get(&(ord, u32::from(st.slot))) {
+                    any = true;
+                    bad |= crate::srt::pointer_diff(&st.flat_srt, f, &|a| map.contains(a)).is_some();
+                }
+            }
+            any.then_some(bad)
+        };
+        let release_bad = if gpu_dependent { srt_bad(&out, &map) } else { None };
+        if gpu_dependent && has_reference && !run_data && late_at.is_some() && !shader_loaded {
+            late_cp_only += 1;
+        }
         if gpu_dependent
+            && (shader_loaded || release_bad == Some(true))
             && has_reference
             && !run_data
             && let Some(at) = late_at
@@ -905,6 +1009,29 @@ pub fn drive<'c>(
                 }
             };
             changed_late = key(&out) != release_key;
+            // Judge: late result differs from the reference's pointer words while the release
+            // walk matches them: back to the release walk (oracle-assisted).
+            if changed_late && release_bad == Some(false) && srt_bad(&out, &map) == Some(true) {
+                for &(a, x) in saved.iter().rev() {
+                    map.write(a, &x);
+                }
+                saved.clear();
+                let reader = MapReader(&map);
+                let load = |a| map.guard_load(a);
+                out = WalkerGuard::scoped(map.guard_counts(), &load, || stage.resolve_op(&reader, &inp))
+                    .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
+                changed_late = false;
+                late_oracle_pick = true;
+                srt_to_release += 1;
+            } else if changed_late && !shader_loaded && release_bad == Some(true) {
+                // Entered only because the release walk mismatched: the late one is the
+                // oracle's choice.
+                late_oracle_pick = true;
+                srt_to_late += 1;
+            }
+            if srt_bad(&out, &map) == Some(true) {
+                srt_still_bad.push(target.unwrap_or(0));
+            }
             late_changed += u64::from(changed_late);
         }
         // Indirect thread-dimension dispatch (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS with an
@@ -1187,6 +1314,25 @@ pub fn drive<'c>(
         for &(a, x) in pre_saved.iter().rev() {
             map.write(a, &x);
         }
+        // Shader writes of this op (merged into the written set; page-table writes, which may
+        // reach any memory, are not modelled here).
+        if let Some(seg) = out.segment.as_ref() {
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for a in seg.op_accesses(w) {
+                    if !a.write
+                        || a.range.bytes == 0
+                        || matches!(
+                            a.usage,
+                            psvi_ir::resolved::AccessUsage::PageTable
+                                | psvi_ir::resolved::AccessUsage::ImageHeap
+                        )
+                    {
+                        continue;
+                    }
+                    iv_insert(&mut shader_written, a.range.address, a.range.address.saturating_add(a.range.bytes));
+                }
+            }
+        }
         let Some(ordinal) = target else {
             resolved_before += 1;
             continue;
@@ -1265,7 +1411,13 @@ pub fn drive<'c>(
     }
     if late_at.is_some() {
         notes.push(format!(
-            "late memory: {late_used} GPU-dependent ops resolved again, {late_changed} of them changed (modules or bindings), {late_picks} with the memory point chosen by the reference's module (oracle-assisted)"
+            "late memory: {late_used} GPU-dependent ops resolved again, {late_changed} of them changed (modules or bindings), {late_picks} with the memory point chosen by the reference's module (oracle-assisted); {late_cp_only} GPU-dependent ops kept their release-time walk (no load from shader-written memory: command-processor data only{})",
+            if late_shader_only { "" } else { "; PSVI_FP_LATE=all: not applied" }
+        ));
+        notes.push(format!(
+            "late memory judged by the reference's flattened SRT (pointer-like words): {srt_to_release} ops back to the release walk, {srt_to_late} ops to late memory (release walk differed); {} GPU-dependent ops differ from the reference with both walks: {:?}",
+            srt_still_bad.len(),
+            &srt_still_bad[..srt_still_bad.len().min(40)]
         ));
     }
     if let Some(r) = run_words {

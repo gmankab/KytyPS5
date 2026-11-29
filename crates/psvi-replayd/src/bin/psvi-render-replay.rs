@@ -47,7 +47,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -469,6 +469,9 @@ struct ReplayAssist<'t> {
     refuse: HashMap<u64, String>,
     /// Refusals by the SRT guard (also in `refuse`).
     srt_refused: u32,
+    /// Ops whose flattened SRT differs from the reference's in a pointer-like word, per pass
+    /// (all ops, also those refused for another reason).
+    srt_per_pass: std::collections::BTreeMap<u32, u32>,
     trace: &'t Trace,
     chain: &'t [psvi_trace::gold::GoldenPass],
     atomic: bool,
@@ -485,11 +488,26 @@ impl<'t> ReplayAssist<'t> {
         atomic: bool,
         from_capture: &[u32],
         gpu_memory_call: Option<u32>,
-        srt: Option<&psvi_firstpix::srt::ReferenceSrts>,
+        srt: Option<(&psvi_firstpix::srt::ReferenceSrts, &dyn Fn(u64) -> bool)>,
     ) -> Self {
         let mut refuse = HashMap::new();
         let mut srt_refused = 0u32;
+        let mut srt_per_pass: std::collections::BTreeMap<u32, u32> = Default::default();
         for po in ops {
+            if let (Some((refs, mapped)), Some(seg), Some(c)) = (
+                srt,
+                &po.contract,
+                chain.iter().find(|c| c.ops().contains(&po.ordinal)),
+            ) && seg.ops.iter().filter_map(|o| o.kind.shader_work()).any(|w| {
+                w.stages.get(&seg.stages).iter().any(|sb| {
+                    let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
+                    refs.get(&(po.ordinal, u32::from(sb.slot)))
+                        .zip(seg.words.get(a..a + n))
+                        .is_some_and(|(f, ours)| psvi_firstpix::srt::pointer_diff(ours, f, mapped).is_some())
+                })
+            }) {
+                *srt_per_pass.entry(c.pass).or_default() += 1;
+            }
             if let Some(c) = chain.iter().find(|c| c.ops().contains(&po.ordinal))
                 && from_capture.contains(&c.pass)
             {
@@ -535,12 +553,12 @@ impl<'t> ReplayAssist<'t> {
                 })
             };
             let why = why.or_else(|| {
-                let refs = srt?;
+                let (refs, mapped) = srt?;
                 w.stages.get(&seg.stages).iter().find_map(|sb| {
                     let f = refs.get(&(po.ordinal, u32::from(sb.slot)))?;
                     let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
                     let ours = seg.words.get(a..a + n)?;
-                    let d = psvi_firstpix::srt::pointer_diff(ours, f)?;
+                    let d = psvi_firstpix::srt::pointer_diff(ours, f, mapped)?;
                     srt_refused += 1;
                     Some(format!("SRT guard: {}", psvi_firstpix::srt::describe(sb.slot, d, po.late)))
                 })
@@ -552,6 +570,7 @@ impl<'t> ReplayAssist<'t> {
         Self {
             refuse,
             srt_refused,
+            srt_per_pass,
             trace,
             chain,
             atomic,
@@ -766,7 +785,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let _ = psvi_shader::init(false, true);
-    let cap = match psvi_capture::Capture::open(&cap_dir) {
+    let cap = match psvi_capture::Capture::open_with(&cap_dir, &psvi_capture::OpenOptions::lean()) {
         Ok(c) => c,
         Err(e) => return fail("capture", e.to_string()),
     };
@@ -879,7 +898,10 @@ fn main() -> ExitCode {
     };
     // ---- the harness's drive (scan + resolve, late memory, the heap mirror's re-walks) ----
     let t = Instant::now();
-    let mut driven = match psvi_firstpix::drive::drive(
+    // The reference's flattened SRTs: the drive's judge between release-time and late walks
+    // (`--no-srt-judge` off) and the SRT guard.
+    let srt_all = psvi_firstpix::srt::reference_srts(&oracle);
+    let mut driven = match psvi_firstpix::drive::drive_with(
         &cap,
         &oracle.ops,
         ops_range.clone(),
@@ -891,6 +913,7 @@ fn main() -> ExitCode {
         }),
         true,
         None,
+        (!flag("--no-srt-judge")).then_some(&srt_all),
     ) {
         Ok(d) => d,
         Err(e) => return fail("drive", e.to_string()),
@@ -932,6 +955,10 @@ fn main() -> ExitCode {
         }
     }
     let heap_packets = std::mem::take(&mut driven.heap_packets);
+    // The per-op memory versions serve only the repeats' change information.
+    if arg("--repeat").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) == 0 {
+        driven.versions = Default::default();
+    }
     println!(
         "image heap: {} packets, {} slot words patched into contract segments",
         heap_packets.len(),
@@ -952,16 +979,16 @@ fn main() -> ExitCode {
         eprintln!("--from-capture needs --gpu-memory-call C (the capture call whose memory holds the written-back outputs)");
         return ExitCode::from(2);
     }
+    // Pictures of differing targets and of the final pass (default <out>/pictures).
+    let pictures: Option<PathBuf> = arg("--pictures")
+        .map(PathBuf::from)
+        .or_else(|| out.as_ref().map(|o| o.join("pictures")));
     let unit_ops: usize = arg("--unit-ops")
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(64);
     let srt_strict = !flag("--no-srt-strict");
-    let srt_refs = if srt_strict {
-        psvi_firstpix::srt::reference_srts(&oracle)
-    } else {
-        HashMap::new()
-    };
+    let srt_refs = if srt_strict { srt_all } else { HashMap::new() };
     println!(
         "shortcuts: from capture {from_capture:?} (memory at call {gpu_memory_call:?}); SRT guard {} ({} reference SRTs); units of at most {unit_ops} ops, each waited for",
         if srt_strict { "on" } else { "off" },
@@ -1071,9 +1098,9 @@ fn main() -> ExitCode {
         );
         // One arena place per physical guest byte (aliased pages under their home address);
         // --no-alias-arena keys the arena by guest address.
+        let amap = Arc::new(psvi_guestmap::alias_map(&cap));
         if !flag("--no-alias-arena") {
-            r.lower
-                .set_aliases(Some(Arc::new(psvi_guestmap::alias_map(&cap))));
+            r.lower.set_aliases(Some(Arc::clone(&amap)));
         }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
@@ -1123,8 +1150,44 @@ fn main() -> ExitCode {
                 })
                 .collect();
             let n = ranges.len();
-            let (k, bytes) = r.lower.reserve_ranges(&mut ranges, &mem);
-            println!("arena: {n} buffer ranges reserved as {k} disjoint copies ({} MiB)", bytes >> 20);
+            // In batches of overlapping groups of ~256 MiB, each uploaded (an empty unit)
+            // before the next is read: the read guest bytes wait for their upload in host
+            // memory, so the whole window at once held ~3 GiB (`--reserve-batch-mib 0`: one batch).
+            let batch_bytes = arg("--reserve-batch-mib")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(256)
+                << 20;
+            ranges.sort_unstable();
+            let (mut k, mut bytes, mut batches) = (0usize, 0u64, 0u32);
+            let mut i = 0;
+            while i < ranges.len() {
+                let start = i;
+                let mut acc = 0u64;
+                let mut end = 0u64;
+                while i < ranges.len() {
+                    let (a, len) = ranges[i];
+                    if i > start && a >= end && batch_bytes > 0 && acc >= batch_bytes {
+                        break;
+                    }
+                    acc += len.saturating_sub(end.saturating_sub(a)).min(len);
+                    end = end.max(a.saturating_add(len));
+                    i += 1;
+                }
+                let mut part: Vec<(u64, u64)> = ranges[start..i].to_vec();
+                let (kk, bb) = r.lower.reserve_ranges(&mut part, &mem);
+                k += kk;
+                bytes += bb;
+                batches += 1;
+                if i < ranges.len() || batches > 1 {
+                    r.flush_mem(&seeds, &pipes, &format!("arena uploads batch {batches}"), Some(&mem))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            println!(
+                "arena: {n} buffer ranges reserved as {k} disjoint copies ({} MiB) in {batches} upload batches",
+                bytes >> 20
+            );
+            println!("{}", psvi_firstpix::safety::rss_line("after the arena reservation"));
         }
         // Image-heap residency over every element of the window's packets.
         r.lower.heap_hint_direct(
@@ -1141,6 +1204,7 @@ fn main() -> ExitCode {
         }
         let keys = psvi_replayd::render_heap::packet_keys(&heap_packets);
         r.lower.heap_admit(&keys, &mem, &seeds);
+        println!("{}", psvi_firstpix::safety::rss_line("after heap residency"));
         if let Some(h) = &r.lower.heap {
             let st = &h.stats;
             println!(
@@ -1207,6 +1271,7 @@ fn main() -> ExitCode {
                 pass_ops[ci].push(k);
             }
         }
+        let mapped = |a: u64| driven.map.contains(a);
         let assist = ReplayAssist::new(
             &driven.ops,
             &oracle,
@@ -1216,13 +1281,18 @@ fn main() -> ExitCode {
             atomic,
             &from_capture,
             gpu_memory_call,
-            srt_strict.then_some(&srt_refs),
+            srt_strict.then_some((&srt_refs, &mapped as &dyn Fn(u64) -> bool)),
         );
         println!(
-            "assist: {} ops refused up front ({} by the SRT guard)",
+            "assist: {} ops refused up front ({} by the SRT guard); SRT vs REFERENCE (pointer-like words) ops per pass: {:?}",
             assist.refuse.len(),
-            assist.srt_refused
+            assist.srt_refused,
+            assist.srt_per_pass
         );
+        // Strict = no shortcut: no pass from the capture, no up-front refusal, no late memory.
+        let shortcut_free = from_capture.is_empty()
+            && assist.refuse.is_empty()
+            && !driven.ops.iter().any(|o| o.late);
         let mut meter: Vec<PassMeter> = chain
             .iter()
             .map(|c| PassMeter {
@@ -1400,13 +1470,8 @@ fn main() -> ExitCode {
                         let image = matches!(a.usage, U::Sampled | U::StorageImage);
                         match a.usage {
                             U::ImageHeap => continue,
-                            U::PageTable => {
-                                fc_uncovered += 1;
-                                if fc_examples.len() < 8 {
-                                    fc_examples.push(format!("op {}: page-table write", op.tag));
-                                }
-                                continue;
-                            }
+                            // Covered below (ranges later ops read, from the capture).
+                            U::PageTable => continue,
                             _ => {}
                         }
                         let (addr, bytes) = (a.range.address, a.range.bytes);
@@ -1446,6 +1511,96 @@ fn main() -> ExitCode {
                             r.lower.host_provided_image(op.seg.canonical_base(addr));
                         }
                     }
+                }
+                // Page-table writes (any memory): every range a later op reads that no later op
+                // writes holds, at the write-back call, what passes up to this one left; the
+                // granules that differ from the run's memory are supplied from there. Ranges a
+                // later op writes keep the run's bytes (a page-table write of this pass into
+                // them is lost: counted).
+                let pt = pass_inputs.iter().any(|op| {
+                    op.op.kind.shader_work().is_some_and(|w| {
+                        op.seg.op_accesses(w).iter().any(|a| {
+                            a.write && a.usage == psvi_ir::resolved::AccessUsage::PageTable
+                        })
+                    })
+                });
+                if pt {
+                    let later = |po: &&psvi_firstpix::drive::PassOp| chain_of(po.ordinal).is_some_and(|k| k > ci);
+                    let mut reads: Vec<(u64, u64)> = Vec::new();
+                    let mut writes: Vec<(u64, u64)> = Vec::new();
+                    for po in driven.ops.iter().filter(later) {
+                        let Some(seg) = &po.contract else { continue };
+                        for o in &seg.ops {
+                            let Some(w) = o.kind.shader_work() else { continue };
+                            for a in seg.op_accesses(w) {
+                                use psvi_ir::resolved::AccessUsage as U;
+                                if matches!(a.usage, U::PageTable | U::ImageHeap) || a.range.bytes == 0 {
+                                    continue;
+                                }
+                                let r = (a.range.address, a.range.address.saturating_add(a.range.bytes.min(1 << 30)));
+                                if a.write {
+                                    writes.push(r);
+                                }
+                                if a.read || !a.write {
+                                    reads.push(r);
+                                }
+                            }
+                        }
+                    }
+                    let merge = |v: &mut Vec<(u64, u64)>| {
+                        v.sort_unstable();
+                        let mut out: Vec<(u64, u64)> = Vec::new();
+                        for &(a, b) in v.iter() {
+                            match out.last_mut() {
+                                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                                _ => out.push((a, b)),
+                            }
+                        }
+                        *v = out;
+                    };
+                    merge(&mut reads);
+                    merge(&mut writes);
+                    const G: u64 = 64 << 10;
+                    let (mut kept, mut diff_bytes, mut same_bytes) = (0u64, 0u64, 0u64);
+                    let (mut x, mut y) = (vec![0u8; G as usize], vec![0u8; G as usize]);
+                    let mut canon = Vec::new();
+                    for &(a, b) in &reads {
+                        let mut g = a & !(G - 1);
+                        while g < b {
+                            let (lo, hi) = (g.max(a), (g + G).min(b));
+                            g += G;
+                            let n = (hi - lo) as usize;
+                            let wi = writes.partition_point(|w| w.1 <= lo);
+                            if writes.get(wi).is_some_and(|w| w.0 < hi) {
+                                kept += n as u64;
+                                continue;
+                            }
+                            if !mem.base.read(lo, &mut x[..n]) || late.read(lo, &mut y[..n]).is_err() {
+                                continue;
+                            }
+                            if x[..n] == y[..n] {
+                                same_bytes += n as u64;
+                                continue;
+                            }
+                            diff_bytes += n as u64;
+                            mem.provide(lo, hi);
+                            canon.clear();
+                            amap.canonical(lo, hi - lo, &mut canon);
+                            for &(c, cn) in &canon {
+                                mem.provide(c, c + cn);
+                            }
+                            r.lower.memory_changed(lo, hi);
+                        }
+                    }
+                    r.lower.host_provided_page_table();
+                    println!(
+                        "  PASS {} FROM CAPTURE page-table writes (shortcut): ranges later ops read: {} MiB supplied from the capture (differing granules), {} MiB equal, {} MiB kept from the run (a later op writes them: a page-table write of this pass there would be lost)",
+                        c.pass,
+                        diff_bytes >> 20,
+                        same_bytes >> 20,
+                        kept >> 20
+                    );
+                    fc_bytes += diff_bytes;
                 }
                 println!(
                     "  PASS {} FROM CAPTURE (shortcut): {fc_ranges} written ranges ({} MiB) supplied from the capture's memory at call {}; {fc_uncovered} outputs not covered {fc_examples:?}",
@@ -1570,7 +1725,7 @@ fn main() -> ExitCode {
                     // The harness's own metrics on our bytes (same tolerance policy and lines).
                     let pcfg = psvi_firstpix::frame::RunConfig {
                         pass,
-                        out: None,
+                        out: pictures.clone(),
                         real_gpu: true,
                         validation: false,
                         resolve_prefix: true,
@@ -1578,7 +1733,7 @@ fn main() -> ExitCode {
                         from: None,
                         repeat: 0,
                         bda_pages: Vec::new(),
-                        frame,
+                        frame: None,
                         spirv_override: None,
                         list_modules: false,
                         oracle_key: false,
@@ -1590,11 +1745,21 @@ fn main() -> ExitCode {
                         late_cpu_memory: true,
                         split_ops: 0,
                     };
+                    let final_pass = chain.last().is_some_and(|c| c.pass == pass);
                     if let Ok(cr) =
-                        psvi_firstpix::report::compare_target(&pcfg, &t, got, &want, None, false)
+                        psvi_firstpix::report::compare_target(&pcfg, &t, got, &want, None, final_pass)
                     {
                         for l in cr.lines.iter().take(2) {
                             println!("    {l}");
+                        }
+                        // Pictures carry the run's identity: replay, frame, assisted or strict.
+                        if let Some(p) = &cr.png {
+                            let tag = if shortcut_free && skipped_passes == 0 { "STRICT" } else { "assisted" };
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let q = p.with_file_name(format!("render-replay-frame{}-{tag}-{name}", frame.unwrap_or(0)));
+                            if std::fs::rename(p, &q).is_ok() {
+                                println!("    PICTURE{}: {}", if final_pass { " (FINAL PASS)" } else { "" }, q.display());
+                            }
                         }
                     }
                     if let Some(o) = &out {
@@ -1720,6 +1885,7 @@ fn main() -> ExitCode {
             last.mid_unit_retires
         );
         println!("skipped passes (harness rule): {skipped_passes}");
+        println!("{}", psvi_firstpix::safety::rss_line("end of the passes"));
         print_meter(&meter, &driven, &assist, &from_capture, (fc_ranges, fc_bytes, fc_uncovered));
         if let Some(st) = &heap_stats {
             let st = st.get();

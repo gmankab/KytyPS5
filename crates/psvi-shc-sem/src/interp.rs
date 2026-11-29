@@ -401,13 +401,14 @@ impl<'a> Wave<'a> {
             AtomicOp::And => old & v,
             AtomicOp::Or => old | v,
             AtomicOp::Xor => old ^ v,
-            AtomicOp::FMin => crate::model::fminmax(old, v, false),
-            AtomicOp::FMax => crate::model::fminmax(old, v, true),
+            // only LDS float min/max are translated (DS_MIN_F32 / DS_MAX_F32)
+            AtomicOp::FMin => crate::model::ds_fminmax(old, v, false),
+            AtomicOp::FMax => crate::model::ds_fminmax(old, v, true),
         }
     }
 
     /// The atomic the emitter emits: the op itself (CmpSwap as OpAtomicCompareExchange; float
-    /// min/max are rejected at compile time, bug 32 fixed).
+    /// min/max as the reference's compare-exchange loop, SHC7).
     fn emitted_buffer_atomic(&self, op: AtomicOp) -> AtomicOp {
         op
     }

@@ -143,3 +143,45 @@ fn memory_ordering_follows_reference() {
     assert!(mem.contains(&(Some(2), Some(0x108))), "LDS atomic fence: {mem:?}");
     assert!(mem.contains(&(Some(1), Some(0x48))), "buffer atomic fence: {mem:?}");
 }
+
+/// SHC7: a wave64 compute program on a 32-lane host subgroup runs as two 32-lane halves per host
+/// invocation (SpirvEmitter.cpp:45-48): half the local size (spirvEmitterModule.cpp:925-931), every
+/// instruction twice, a 64-lane ballot from two 32-lane ballots (spirvEmitterProgram.cpp:521-543),
+/// a shuffle from both halves selected by bit 5 of the lane (:565-588), one S_BARRIER
+/// (EmitBlock :341-361), the guest index h + (h & ~31) + 32 * half (spirvEmitterHelpers.cpp:163-176).
+#[test]
+fn wave64_on_32_lane_host_runs_two_halves() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let build = |host: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x64, 64);
+        ir.host_subgroup_size = host;
+        ir.compute.workgroup_size = [128, 1, 1];
+        let bb = ir.add_block();
+        let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, false);
+        let tid = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+        let five = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(5));
+        let p = ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpLtU(tid, five));
+        ir.emit(bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::SubgroupBallot(p));
+        ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: true, memory: true });
+        let lane = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(40));
+        let sh = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SubgroupShuffle(tid, lane));
+        ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: tid, values: vec![sh] });
+        emit_spirv(&ir, &HostProfile::default()).unwrap()
+    };
+    let count = |m: &psvi_shc_spirv::EmittedModule, opc: u32| insts(&m.spirv).iter().filter(|(op, _)| *op == opc).count();
+    let local = |m: &psvi_shc_spirv::EmittedModule| {
+        insts(&m.spirv).iter().find(|(op, a)| *op == 16 && a.get(1) == Some(&17)).map(|(_, a)| a[2..5].to_vec())
+    };
+    let (one, two) = (build(0), build(32));
+    verify_spirv_structure(&two.spirv).unwrap();
+    assert_eq!(local(&one), Some(vec![128, 1, 1]));
+    assert_eq!(local(&two), Some(vec![64, 1, 1]), "half the local size");
+    // OpGroupNonUniformBallot (339): one per half, each building the 64-lane mask from two
+    assert_eq!(count(&one, 339), 1);
+    assert_eq!(count(&two, 339), 4);
+    // OpGroupNonUniformShuffle (345): both halves' values in each half
+    assert_eq!(count(&two, 345), 4);
+    // S_BARRIER (OpControlBarrier 224) once
+    assert_eq!(count(&one, 224), count(&two, 224));
+    assert!(!two.gaps.iter().any(|g| g.contains("wave-level")), "{:?}", two.gaps);
+}

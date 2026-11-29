@@ -40,6 +40,8 @@ pub struct OracleStats {
     /// Ops re-resolved by the deferred resolve that were compared / equal to the reference's.
     pub deferred_compared: u64,
     pub deferred_equal: u64,
+    /// Of those: every flattened-SRT word equal (heap slot words excluded), not only pointers.
+    pub deferred_all_words_equal: u64,
     pub examples: Vec<String>,
 }
 
@@ -130,10 +132,19 @@ impl OracleGuard {
 
     /// Checks the stages of scan op `i` (its newest walk `w` in `seg`); `Some(why)` refuses it.
     /// `deferred`: the walk is a re-resolve of the deferred resolve (counted separately).
-    pub fn check(&mut self, i: u32, seg: &ResolvedSegment, w: &ShaderWork, deferred: bool) -> Option<String> {
+    /// `mapped`: whether a guest address is mapped (pointer-like words).
+    pub fn check(
+        &mut self,
+        i: u32,
+        seg: &ResolvedSegment,
+        w: &ShaderWork,
+        deferred: bool,
+        mapped: &dyn Fn(u64) -> bool,
+    ) -> Option<String> {
         let ord = self.ordinal(i)?;
         let mut why = None;
         let mut compared = false;
+        let mut all_equal = true;
         for sb in w.stages.get(&seg.stages) {
             let Some(s) = self.snaps.get(&(ord, u32::from(sb.slot))) else {
                 self.stats.stages_without_snapshot += 1;
@@ -156,7 +167,13 @@ impl OracleGuard {
                 }
             }
             let flat = sb.flat_srt.get(&seg.words);
-            if let Some(k) = srt_pointer_mismatch(flat, &s.flat, &s.masked) {
+            all_equal &= flat.len() == s.flat.len()
+                && flat
+                    .iter()
+                    .zip(&s.flat)
+                    .enumerate()
+                    .all(|(k, (a, b))| a == b || s.masked.contains(&k));
+            if let Some(k) = srt_pointer_mismatch(flat, &s.flat, &s.masked, mapped) {
                 self.stats.refused_srt += 1;
                 why = Some(format!(
                     "oracle op {ord} slot {}: flat SRT pointer word {k} differs (ours {:x?}, reference {:x?})",
@@ -180,6 +197,9 @@ impl OracleGuard {
             self.stats.deferred_compared += 1;
             if why.is_none() {
                 self.stats.deferred_equal += 1;
+                if all_equal {
+                    self.stats.deferred_all_words_equal += 1;
+                }
             }
         }
         if let Some(w) = &why

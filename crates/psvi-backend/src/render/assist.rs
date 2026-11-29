@@ -73,11 +73,17 @@ pub fn guest_pointer(lo: u32, hi: u32) -> Option<u64> {
 
 /// Offline SRT check (oracle): the first word index where a pointer-like pair of the
 /// reference's flattened SRT (or ours) differs from ours (or is missing), ignoring the word
-/// indices in `masked` (host-specific addresses: the image heap's slot address). A difference
-/// means resolve's walk read other memory than the reference's did (e.g. a descriptor table
-/// the GPU wrote earlier in the frame).
+/// indices in `masked` (host-specific addresses: the image heap's slot address). Pointer-like:
+/// [`guest_pointer`] and `mapped` (the address is mapped guest memory; counters such as
+/// `ffff8001 0000006a` are not pointers). A difference means resolve's walk read other memory
+/// than the reference's did (e.g. a descriptor table the GPU wrote earlier in the frame).
 #[must_use]
-pub fn srt_pointer_mismatch(ours: &[u32], reference: &[u32], masked: &[usize]) -> Option<usize> {
+pub fn srt_pointer_mismatch(
+    ours: &[u32],
+    reference: &[u32],
+    masked: &[usize],
+    mapped: &dyn Fn(u64) -> bool,
+) -> Option<usize> {
     let n = ours.len().max(reference.len());
     let mut i = 0;
     while i + 1 < n {
@@ -90,8 +96,8 @@ pub fn srt_pointer_mismatch(ours: &[u32], reference: &[u32], masked: &[usize]) -
             _ => None,
         };
         let (a, b) = (pair(ours), pair(reference));
-        let pa = a.and_then(|(l, h)| guest_pointer(l, h));
-        let pb = b.and_then(|(l, h)| guest_pointer(l, h));
+        let pa = a.and_then(|(l, h)| guest_pointer(l, h)).filter(|&p| mapped(p));
+        let pb = b.and_then(|(l, h)| guest_pointer(l, h)).filter(|&p| mapped(p));
         if pa.is_some() || pb.is_some() {
             if pa != pb {
                 return Some(i);
@@ -127,25 +133,30 @@ mod tests {
 
     #[test]
     fn pointer_words_of_the_harness_case_differ() {
+        let all = |_: u64| true;
         // Op 1464 (harness, stale descriptor table): ours vs the reference's flattened SRT.
         let ours = [0xda9, 0xdaa, 0x1c, 0xda7, 0xda8, 0xdab, 0x10, 0x136, 0x90d36d4c, 0x10];
         let reference = [0x90d359dc, 0x10, 0x137, 0x90d35500, 0x10, 0x90d37700, 0x10, 0x136, 0x90d36d4c, 0x10];
-        assert_eq!(srt_pointer_mismatch(&ours, &reference, &[]), Some(0));
-        assert_eq!(srt_pointer_mismatch(&reference, &reference, &[]), None);
+        assert_eq!(srt_pointer_mismatch(&ours, &reference, &[], &all), Some(0));
+        assert_eq!(srt_pointer_mismatch(&reference, &reference, &[], &all), None);
         // Non-pointer words may differ (counts, constants).
         let mut r2 = reference;
         r2[2] = 0x138;
-        assert_eq!(srt_pointer_mismatch(&reference, &r2, &[]), None);
+        assert_eq!(srt_pointer_mismatch(&reference, &r2, &[], &all), None);
         // A differing pointer later on; masked words are ignored.
         let mut r3 = reference;
         r3[8] = 0x90d30000;
-        assert_eq!(srt_pointer_mismatch(&reference, &r3, &[]), Some(8));
-        assert_eq!(srt_pointer_mismatch(&reference, &r3, &[8, 9]), None);
+        assert_eq!(srt_pointer_mismatch(&reference, &r3, &[], &all), Some(8));
+        assert_eq!(srt_pointer_mismatch(&reference, &r3, &[8, 9], &all), None);
         // A V# word 1 with a stride above the high address bits is still a pointer.
         assert_eq!(guest_pointer(0x1000, 0x0010_0010), Some(0x10_0000_1000));
         assert_eq!(guest_pointer(0x1000, 0x0000_0002), None);
+        // Unmapped "pointers" (counters) are not compared.
+        let lo = |p: u64| p < 0x20_0000_0000;
+        assert_eq!(srt_pointer_mismatch(&[0xffff8001, 0x6a], &[0xffff8002, 0x6a], &[], &lo), None);
+        assert_eq!(srt_pointer_mismatch(&[0x1000, 0x10], &[0x2000, 0x10], &[], &lo), Some(0));
         // Length differences on a pointer count.
-        assert_eq!(srt_pointer_mismatch(&reference[..4], &reference, &[]), Some(3));
+        assert_eq!(srt_pointer_mismatch(&reference[..4], &reference, &[], &all), Some(3));
     }
 
     #[test]

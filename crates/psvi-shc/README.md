@@ -92,6 +92,21 @@ cargo clippy -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc
 cargo test -p psvi-xtask --test deps
 ```
 
+## Status SHC7 (2026-11-29; SAMPLE docs/evidence/shc5/sample.txt, 760 stored modules, 190 per stage, not the whole corpus)
+
+compiled / bindable / resource lists equal (of compiled) / READY, compute - mesh - pixel - vertex:
+
+| source | compute | mesh | pixel | vertex |
+|---|---|---|---|---|
+| own discovery (`--source own`) | 190 / 86 / 53.7% / 20 | 190 / 29 / 48.4% / 0 | 190 / 77 / 23.2% / 6 | 190 / 143 / 77.4% / 29 |
+| reference plan (`--source plan`) | 171 / 166 / 100% / 21 | 182 / 167 / 100% / 0 | 163 / 144 / 99.4% / 6 | 152 / 147 / 100% / 30 |
+
+The plan source compiles 668 of the 760. The rest fail on: 38 vertex modules whose fetch the reference turns
+into vertex attributes; 24 flattened-SRT slots this compiler cannot match to the reference's shared read; 12
+reads we plan that the reference does not; 9 stale scalar-buffer entries; 4 BVH modules. READY is held back by
+gaps, not by resources. The 32-lane halves are implemented; on the 486 "workgroup size differs" modules,
+bindable went from 0 to 458 (plan source) and 393 (own discovery), and READY to 119 and 92.
+
 ## Status log (shc-meter, stored modules: compiled / spirv-val clean / interface equal)
 
 | step | compute (5353) | pixel (3865) | vertex (327) | mesh (1230) |

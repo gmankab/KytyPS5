@@ -319,6 +319,21 @@ struct Args {
     gpu_thread_dims: bool,
     /// Directory for the variant modules' SPIR-V (one per program and specialization).
     spirv_dir: Option<PathBuf>,
+    /// Op trace: oracle ordinals lo..=hi of frame F, every stage's base and variant walk against
+    /// the GPU writes of the frame (which loads read GPU-written memory, their producers).
+    trace_ops: Option<(u32, u32)>,
+    trace_out: Option<PathBuf>,
+    /// Translate flags of call-program variants (default: `flags` without the writes flag, which
+    /// older libraries cannot walk for call programs; libraries that keep source reads walkable
+    /// under GPU-descriptor writes take `--call-flags 3`).
+    call_flags: Option<u32>,
+}
+
+#[cfg(feature = "variants")]
+impl Args {
+    fn call_flags(&self) -> u32 {
+        self.call_flags.unwrap_or(self.flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES)
+    }
 }
 
 fn kind_name(stage: u32) -> &'static str {
@@ -359,6 +374,13 @@ fn main() -> ExitCode {
             "--variant-table" => a.variant_table = Some(PathBuf::from(v())),
             "--call-cases" => a.call_cases = Some(PathBuf::from(v())),
             "--gpu-thread-dims" => a.gpu_thread_dims = true,
+            "--trace-ops" => {
+                let t = v();
+                let (l, h) = t.split_once('-').unwrap_or((&t, &t));
+                a.trace_ops = l.parse().ok().zip(h.parse().ok());
+            }
+            "--trace-out" => a.trace_out = Some(PathBuf::from(v())),
+            "--call-flags" => a.call_flags = v().parse().ok(),
             o => {
                 eprintln!("unknown argument {o}");
                 return ExitCode::from(2);
@@ -501,6 +523,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     #[cfg(feature = "variants")]
     {
         vstate.emit_max = a.emit_max;
+        vstate.call_flags = a.call_flags();
     }
     #[cfg_attr(not(feature = "variants"), allow(unused_mut))]
     let mut vrows: Vec<String> = Vec::new();
@@ -519,6 +542,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     let mut cur_frame = ops.first().and_then(|o| o.frame);
     let mut rows: Vec<StageRow> = Vec::new();
     let mut load_rows: Vec<String> = Vec::new();
+    let mut trace_rows: Vec<String> = Vec::new();
     let mut walks = 0u64;
     let mut truncated = 0usize;
     let mut rewalk_differs = 0usize;
@@ -562,9 +586,14 @@ fn analyse(a: &Args) -> Result<(), String> {
         }
         if let Some(si) = site_of[i] {
             while next_cp < chain.cp_writes.len() && chain.cp_writes[next_cp].before_site <= si {
+                let ck = match &chain.cp_writes[next_cp].write {
+                    CpWrite::Data { .. } => "cp-data",
+                    CpWrite::Fill { .. } => "cp-fill",
+                    CpWrite::Copy { .. } => "cp-copy",
+                };
                 if let Some((ad, n)) = apply_cp(&map, &chain.cp_writes[next_cp].write) {
                     stage.cp_wrote(ad, n);
-                    writers.list.push((ad, ad + n, i as u32, 0, "cp"));
+                    writers.list.push((ad, ad + n, i as u32, 0, ck));
                 }
                 next_cp += 1;
             }
@@ -697,6 +726,128 @@ fn analyse(a: &Args) -> Result<(), String> {
                 }
                 dirty.sort_by_key(|&x| (!changed_set.contains(&x), !on_wb(x), x));
                 let _ = pre_dirty;
+                if let Some((lo, hi)) = a.trace_ops
+                    && (lo..=hi).contains(&row.op)
+                {
+                    let prod_of = |x: u64| -> String {
+                        writers.find(x).map_or("?".into(), |p| {
+                            let o = oracle_of[p.0 as usize].and_then(|k| oracle.as_ref().map(|or| or.ops[k].ordinal));
+                            format!("{}:{}:{:016x}", o.map_or(format!("s{}", p.0), |o| o.to_string()), p.2, p.1)
+                        })
+                    };
+                    let summarize_loads = |ls: &[u64]| -> String {
+                        let mut by: BTreeMap<String, (u32, u64, u64)> = BTreeMap::new();
+                        for &x in ls.iter().filter(|&&x| dirty_before.overlaps(x, 4)) {
+                            let e = by.entry(prod_of(x)).or_insert((0, u64::MAX, 0));
+                            e.0 += 1;
+                            e.1 = e.1.min(x);
+                            e.2 = e.2.max(x);
+                        }
+                        if by.is_empty() {
+                            return "-".into();
+                        }
+                        by.iter().map(|(k, (n, lo, hi))| format!("{k}x{n}[{lo:#x}..{hi:#x}]")).collect::<Vec<_>>().join(" ")
+                    };
+                    let odiff = match (snap, slot_module) {
+                        (Some(sn), Some(m)) => {
+                            let d: BTreeSet<&str> = compare(&base, sn, m).iter().map(|d| d.class).collect();
+                            if d.is_empty() { "equal".to_string() } else { d.into_iter().collect::<Vec<_>>().join(",") }
+                        }
+                        _ => "no-snapshot".into(),
+                    };
+                    let hexw = |v: &[u32]| v.iter().take(12).map(|w| format!("{w:x}")).collect::<Vec<_>>().join(",");
+                    let oflat = snap.map_or("-".to_string(), |sn| {
+                        psvi_resolve::oracle::Core::decode(&sn.core).map_or("-".into(), |c| hexw(&c.flat))
+                    });
+                    // The default walk with every GPU-dirty load on a write-back page at its
+                    // capture-end value (what a late-memory resolve sees).
+                    let late_flat = {
+                        let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
+                        let mut seen: HashSet<u64> = HashSet::new();
+                        let mut loads = base_loads.clone();
+                        let mut last: Option<ResolvedStage> = None;
+                        for _ in 0..4 {
+                            let mut changed = false;
+                            for &x in &loads {
+                                if !seen.insert(x) || !dirty_before.overlaps(x, 4) || !on_wb(x) {
+                                    continue;
+                                }
+                                let mut c = [0u8; 4];
+                                if map.read(x, &mut c)
+                                    && let Some(l) = late_end.dword(x)
+                                    && l.to_le_bytes() != c
+                                {
+                                    saved.push((x, c));
+                                    map.write(x, &l.to_le_bytes());
+                                    changed = true;
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                            match walk(&mut scratch, &map, &all, &case) {
+                                Some((s2, l2, _)) => {
+                                    loads = l2;
+                                    last = Some(s2);
+                                }
+                                None => break,
+                            }
+                        }
+                        for &(x, c) in saved.iter().rev() {
+                            map.write(x, &c);
+                        }
+                        last.map_or("=".to_string(), |l| hexw(&l.flat_srt))
+                    };
+                    #[cfg(not(feature = "variants"))]
+                    let vcols = "-\t-\t-\t-\t-\t-".to_string();
+                    #[cfg(feature = "variants")]
+                    let vcols = {
+                        let ctx = vcheck::Ctx {
+                            map: &map,
+                            all: &all,
+                            case: &case,
+                            sd,
+                            key_hash: st.key_hash,
+                            live_call: st.live_call,
+                            base: &base,
+                            dirty_before: &dirty_before,
+                            wb_pages: &wb_pages,
+                            max_loads: a.max_loads,
+                            spirv_dir: a.spirv_dir.as_deref(),
+                            base_module: r.module_id,
+                            base_late: false,
+                            kind: kind_name(sd.stage),
+                            programs: &programs,
+                        };
+                        match vstate.probe(&mut scratch, &ctx) {
+                            Ok((vs, vl, _, m)) => format!(
+                                "{m}\t{}\t{}\t{}\t{}\t{}",
+                                vl.len(),
+                                vl.iter().filter(|&&x| dirty_before.overlaps(x, 4)).count(),
+                                summarize_loads(&vl),
+                                vs.buffers.len(),
+                                hexw(&vs.flat_srt)
+                            ),
+                            Err(e) => format!("{e}\t-\t-\t-\t-\t-"),
+                        }
+                    };
+                    trace_rows.push(format!(
+                        "{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{late_flat}\t{vcols}",
+                        row.op,
+                        row.kind,
+                        row.program,
+                        u8::from(st.live_call),
+                        r.module_id.map_or("-".into(), |m| format!("{m:016x}")),
+                        slot_module.map_or("-".into(), |m| format!("{m:016x}")),
+                        odiff,
+                        base_loads.len(),
+                        dirty.len(),
+                        changed_set.len(),
+                        summarize_loads(&base_loads),
+                        hexw(&base.flat_srt),
+                        oflat,
+                    ));
+                }
                 row.dirty = dirty.len() as u32;
                 row.dirty_pages = dirty
                     .iter()
@@ -922,7 +1073,7 @@ fn analyse(a: &Args) -> Result<(), String> {
         let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
         writeln!(f, "set\tframe\tprogram\tkind\tcall\tflags\tlate_stages\twalk_independent\tmodule_independent\tvariant_classes\tvariant_module_ids\tspirv_words_ratio").map_err(|e| e.to_string())?;
         for (prog, ag) in &vstate.table {
-            let flags = if ag.call { a.flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES } else { a.flags };
+            let flags = if ag.call { a.call_flags() } else { a.flags };
             let ids: Vec<String> = ag.ids.iter().map(|i| format!("{i:016x}")).collect();
             let ratio = if ag.words.0 > 0 { format!("{:.3}", ag.words.1 as f64 / ag.words.0 as f64) } else { "-".into() };
             writeln!(
@@ -964,6 +1115,13 @@ fn analyse(a: &Args) -> Result<(), String> {
         let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
         writeln!(f, "set\tframe\top\tkind\tprogram\tcall\tloads\tdirty\tdirty_pages\tchanged\tclasses\tclasses_changed\tlate_differs\tbuffers\tflat\t{}", VARIANT_HEADER).map_err(|e| e.to_string())?;
         for r in &vrows {
+            writeln!(f, "{r}").map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(p) = &a.trace_out {
+        let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
+        writeln!(f, "op\tkind\tprogram\tcall\tmodule\toracle_module\toracle_diff\tloads\tdirty\tlate_changed\tdirty_by_producer(op:kind:prog x n [lo..hi])\tflat_srt\toracle_flat_srt\tlate_flat_srt\tv_module\tv_loads\tv_dirty\tv_dirty_by_producer\tv_buffers\tv_flat_srt").map_err(|e| e.to_string())?;
+        for r in &trace_rows {
             writeln!(f, "{r}").map_err(|e| e.to_string())?;
         }
     }
@@ -1172,6 +1330,7 @@ mod vcheck {
         cache: HashMap<u64, Option<Variant>>,
         pub failures: BTreeMap<String, usize>,
         pub emit_max: usize,
+        pub call_flags: u32,
     }
 
     type VWalk = (ResolvedStage, Vec<u64>, Vec<(u64, u32, u32)>, u64);
@@ -1223,6 +1382,7 @@ mod vcheck {
                 cache: HashMap::new(),
                 failures: BTreeMap::new(),
                 emit_max: 1,
+                call_flags: flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES,
                 table: BTreeMap::new(),
             })
         }
@@ -1267,7 +1427,7 @@ mod vcheck {
                 // device-address writes is not walkable (the shader could rewrite what selected its
                 // callees; ExtractResourcePlan marks such plans incomplete).
                 Kind::Call {
-                    call: RawCall::new(&input, self.flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES, self.profile)?,
+                    call: RawCall::new(&input, self.call_flags, self.profile)?,
                     plans: HashMap::new(),
                 }
             } else {
@@ -1561,6 +1721,50 @@ mod vcheck {
                 vs.buffers.len(),
                 vs.flat_srt.len(),
             )
+        }
+
+        /// Op trace: the variant's walk (stage, load set, link id) and its emitted module (id or
+        /// error; SPIR-V written to the spirv dir when set).
+        pub fn probe(
+            &mut self,
+            s: &mut WalkScratch,
+            ctx: &Ctx<'_, '_>,
+        ) -> Result<(ResolvedStage, Vec<u64>, u64, String), String> {
+            if !self.cache.contains_key(&ctx.key_hash) {
+                let v = self.make(ctx);
+                if let Err(e) = &v {
+                    *self.failures.entry(e.clone()).or_default() += 1;
+                }
+                self.cache.insert(ctx.key_hash, v.ok());
+            }
+            let (flags, profile) = (self.flags, self.profile);
+            let Some(Some(var)) = self.cache.get_mut(&ctx.key_hash) else {
+                return Err("no-variant".into());
+            };
+            let (vs, vl, _, vlink) = Self::vwalk(var, s, ctx).ok_or("variant walk failed")?;
+            let window = match &var.kind {
+                Kind::Plain { window, .. } => *window,
+                Kind::Call { .. } => PushWindow {
+                    begin: ctx.sd.push_window.0,
+                    end: ctx.sd.push_window.1,
+                },
+            };
+            let r = match &mut var.kind {
+                Kind::Plain { program, .. } => program.emit(&vs.specialization, window, profile),
+                Kind::Call { call, .. } => call.emit(vlink, &vs.specialization, window, profile),
+            };
+            let m = match r {
+                Ok(m) => {
+                    if let Some(dir) = ctx.spirv_dir {
+                        let path = dir.join(format!("{:016x}-{:016x}-f{flags}.spv", ctx.sd.code_hash, m.module_id));
+                        let bytes: Vec<u8> = m.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let _ = std::fs::write(&path, bytes);
+                    }
+                    format!("{:016x}", m.module_id)
+                }
+                Err(e) => format!("emit-failed:{}", e.replace(['\t', '\n'], " ").chars().take(120).collect::<String>()),
+            };
+            Ok((vs, vl, vlink, m))
         }
     }
 }

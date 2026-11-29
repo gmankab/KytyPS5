@@ -121,7 +121,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let _ = psvi_shader::init(false, true);
-    let cap = match psvi_capture::Capture::open(&cap_dir) {
+    let cap = match psvi_capture::Capture::open_with(&cap_dir, &psvi_capture::OpenOptions::lean()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("capture: {e}");

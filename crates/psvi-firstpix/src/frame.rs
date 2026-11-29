@@ -485,7 +485,10 @@ pub fn run(
         }
         m
     });
-    let driven = crate::drive::drive(
+    // The reference's flattened SRTs judge release-time vs late walks (`PSVI_FP_SRT_JUDGE=0` off).
+    let srt_judge = (std::env::var("PSVI_FP_SRT_JUDGE").as_deref() != Ok("0"))
+        .then(|| crate::srt::reference_srts(oracle));
+    let driven = crate::drive::drive_with(
         cap,
         &oracle.ops,
         chain_ops.clone(),
@@ -497,6 +500,7 @@ pub fn run(
         }),
         cfg.late_memory,
         run_words.as_ref(),
+        srt_judge.as_ref(),
     )?;
     rep.line(format!(
         "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
@@ -887,7 +891,7 @@ pub fn run(
                 if out.contains_key(&po.ordinal) {
                     continue;
                 }
-                if let Some(d) = crate::srt::pointer_diff(&sb.flat_srt, f) {
+                if let Some(d) = crate::srt::pointer_diff(&sb.flat_srt, f, &|a| driven.map.contains(a)) {
                     *per_pass.entry(chain[chain_of(po.ordinal)].pass).or_default() += 1;
                     out.insert(po.ordinal, crate::srt::describe(sb.slot, d, po.late));
                 }
