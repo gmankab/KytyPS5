@@ -64,7 +64,7 @@ mod sampler;
 mod wsi;
 
 pub use ash::vk;
-pub use caps::{Capabilities, FeatureStatus, Features, HeapInfo, Limits};
+pub use caps::{Capabilities, FeatureStatus, Features, HeapInfo, Limits, MeshLimits};
 pub use commands::{
     ColorAttachment, CommandList, CommandPool, ImageTransition, Level, LoadOp, MemoryDependency,
     Pin, PoolStats, Recorder, RenderingInheritance,

@@ -47,7 +47,7 @@ pub fn device_info(ctx: &Context, heap_capacity: u32) -> DeviceInfo {
         graphics_pipeline_library: e.graphics_pipeline_library,
         gpl_fast_linking: e.graphics_pipeline_library && c.limits.gpl_fast_linking,
         maintenance5: e.maintenance5,
-        max_compute_shared_memory: 65536,
+        max_compute_shared_memory: c.limits.max_compute_shared_memory_size,
     }
 }
 
