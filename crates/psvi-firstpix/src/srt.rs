@@ -13,6 +13,85 @@ use std::collections::HashMap;
 pub struct ReferenceSrt {
     pub flat: Vec<u32>,
     pub masked: Vec<usize>,
+    /// The reference's SPECIALIZATION section (the oracle's all-u32 layout): what selected its
+    /// module ([`specialization_diff`]).
+    pub specialization: Vec<u8>,
+    /// The reference's bound V#s.
+    pub buffers: Vec<[u32; 4]>,
+}
+
+/// Field names of the oracle's SPECIALIZATION layout (`u32 nb, ni, ns`, then 9 / 14 / 3 u32 per
+/// buffer / image / sampler: `psvi_shader::Specialization::to_oracle_bytes`).
+const BUFFER_FIELDS: [&str; 9] = [
+    "packed_stride",
+    "descriptor_format",
+    "descriptor_swizzle",
+    "zero_stride_oob",
+    "scalar_empty",
+    "indirect_root",
+    "indirect_mapping_offset",
+    "indirect_search_iterations",
+    "heap_rows",
+];
+const IMAGE_FIELDS: [&str; 14] = [
+    "numeric_class",
+    "dimension",
+    "mip_count",
+    "conversion_format",
+    "shader_swizzle",
+    "srgb_decode",
+    "indirect_root",
+    "indirect_mapping_offset",
+    "indirect_search_iterations",
+    "cube",
+    "skip_degamma",
+    "fmask",
+    "heap",
+    "clamp_half_float",
+];
+const SAMPLER_FIELDS: [&str; 3] = ["indirect_root", "indirect_mapping_offset", "indirect_search_iterations"];
+
+/// What makes two specializations (oracle layout) select different modules: every differing
+/// field as `buffer 8 zero_stride_oob: ours 0, reference 1`; a count difference or a malformed
+/// blob is one line. Empty: the bytes are equal. Pure diagnostics: a module that is not the
+/// reference's is explained by the descriptor property behind it.
+pub fn specialization_diff(ours: &[u8], reference: &[u8]) -> Vec<String> {
+    if ours == reference {
+        return Vec::new();
+    }
+    let words = |b: &[u8]| -> Vec<u32> {
+        b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    let (a, b) = (words(ours), words(reference));
+    let counts = |w: &[u32]| -> Option<[usize; 3]> {
+        let c = [*w.first()? as usize, *w.get(1)? as usize, *w.get(2)? as usize];
+        (ours.len() % 4 == 0 && w.len() == 3 + 9 * c[0] + 14 * c[1] + 3 * c[2]).then_some(c)
+    };
+    let (Some(ca), Some(cb)) = (counts(&a), counts(&b)) else {
+        return vec![format!("layout (ours {} bytes, reference {} bytes)", ours.len(), reference.len())];
+    };
+    if ca != cb {
+        return vec![format!(
+            "counts: ours {}/{}/{} buffers/images/samplers, reference {}/{}/{}",
+            ca[0], ca[1], ca[2], cb[0], cb[1], cb[2]
+        )];
+    }
+    let mut out = Vec::new();
+    let mut at = 3;
+    for (kind, n, fields) in
+        [("buffer", ca[0], &BUFFER_FIELDS[..]), ("image", ca[1], &IMAGE_FIELDS[..]), ("sampler", ca[2], &SAMPLER_FIELDS[..])]
+    {
+        for i in 0..n {
+            for (k, f) in fields.iter().enumerate() {
+                let (x, y) = (a[at + k], b[at + k]);
+                if x != y {
+                    out.push(format!("{kind} {i} {f}: ours {x:#x}, reference {y:#x}"));
+                }
+            }
+            at += fields.len();
+        }
+    }
+    out
 }
 
 /// The reference's flattened SRT per (oracle ordinal, stage slot).
@@ -37,7 +116,15 @@ pub fn reference_srts(oracle: &psvi_oracle::OracleDump) -> ReferenceSrts {
                         .collect()
                 })
                 .unwrap_or_default();
-            out.insert((s.op, s.slot), ReferenceSrt { flat: c.flat, masked });
+            let buffers = c
+                .buffers
+                .iter()
+                .map(|d| [d.words[0], d.words[1], d.words[2], d.words[3]])
+                .collect();
+            out.insert(
+                (s.op, s.slot),
+                ReferenceSrt { flat: c.flat, masked, specialization: s.specialization.to_vec(), buffers },
+            );
         });
     }
     out
@@ -71,7 +158,24 @@ mod tests {
     use super::*;
 
     fn r(flat: &[u32]) -> ReferenceSrt {
-        ReferenceSrt { flat: flat.to_vec(), masked: Vec::new() }
+        ReferenceSrt { flat: flat.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn specialization_diff_names_the_field() {
+        use psvi_shader::{BufferSpec, Specialization};
+        let spec = |oob: &[bool]| Specialization {
+            buffers: oob.iter().map(|&z| BufferSpec { zero_stride_oob: z, ..Default::default() }).collect(),
+            ..Default::default()
+        }
+        .to_oracle_bytes();
+        let (a, b) = (spec(&[false, true, false]), spec(&[false, true, true]));
+        assert!(specialization_diff(&a, &a).is_empty());
+        assert_eq!(specialization_diff(&a, &b), vec!["buffer 2 zero_stride_oob: ours 0x0, reference 0x1".to_string()]);
+        // Another number of resources is one line, garbage is one line: never a panic.
+        assert_eq!(specialization_diff(&a, &spec(&[false])).len(), 1);
+        assert_eq!(specialization_diff(&a, &[1, 2, 3]).len(), 1);
+        assert_eq!(specialization_diff(&[], &b).len(), 1);
     }
 
     #[test]

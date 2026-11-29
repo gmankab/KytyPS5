@@ -677,7 +677,8 @@ impl<'t> ReplayAssist<'t> {
         atomic: bool,
         from_capture: &[u32],
         gpu_memory_call: Option<u32>,
-        srt: Option<(&psvi_firstpix::srt::ReferenceSrts, &dyn Fn(u64) -> bool)>,
+        reference: &psvi_firstpix::srt::ReferenceSrts,
+        srt_guard: Option<&dyn Fn(u64) -> bool>,
         omit_srt: bool,
     ) -> Self {
         let mut omit = std::collections::HashSet::new();
@@ -685,6 +686,7 @@ impl<'t> ReplayAssist<'t> {
         let mut srt_refused = 0u32;
         let mut srt_per_pass: std::collections::BTreeMap<u32, u32> = Default::default();
         for po in ops {
+            let srt = srt_guard.map(|m| (reference, m));
             if let (Some((refs, mapped)), Some(seg), Some(c)) = (
                 srt,
                 &po.contract,
@@ -736,8 +738,26 @@ impl<'t> ReplayAssist<'t> {
                     let sl = &orec.slots[i];
                     let m = sb.module.module_id.unwrap_or(0);
                     (sl.present() && sl.module_id != 0 && m != 0 && m != sl.module_id).then(|| {
+                        // What selected another module: the specialization field(s) that differ
+                        // from the reference's (diagnostics).
+                        let detail = lr
+                            .stages
+                            .iter()
+                            .find(|x| x.slot == sb.slot)
+                            .zip(reference.get(&(po.ordinal, u32::from(sb.slot))))
+                            .map_or(String::new(), |(st, r)| {
+                                let ours = psvi_shader::Specialization::decode(&st.specialization)
+                                    .map(|s| s.to_oracle_bytes())
+                                    .unwrap_or_default();
+                                let d = psvi_firstpix::srt::specialization_diff(&ours, &r.specialization);
+                                if d.is_empty() {
+                                    " (specialization equal to the reference's)".to_string()
+                                } else {
+                                    format!(" (specialization: {})", d.join("; "))
+                                }
+                            });
                         format!(
-                            "module mismatch slot {i}: {m:016x} vs reference {:016x}",
+                            "module mismatch slot {i}: {m:016x} vs reference {:016x}{detail}",
                             sl.module_id
                         )
                     })
@@ -1443,11 +1463,10 @@ fn main() -> ExitCode {
         .filter(|n| *n > 0)
         .unwrap_or(64);
     let srt_strict = !flag("--no-srt-strict");
-    let srt_refs = if srt_strict { srt_all } else { HashMap::new() };
     println!(
         "shortcuts: from capture {from_capture:?} (memory at call {gpu_memory_call:?}); SRT guard {} ({} reference SRTs); units of at most {unit_ops} ops, each waited for",
         if srt_strict { "on" } else { "off" },
-        srt_refs.len()
+        if srt_strict { srt_all.len() } else { 0 }
     );
     let mem = FcMem {
         base: Mem(&driven.map),
@@ -1866,7 +1885,8 @@ fn main() -> ExitCode {
             atomic,
             &from_capture,
             gpu_memory_call,
-            srt_strict.then_some((&srt_refs, &mapped as &dyn Fn(u64) -> bool)),
+            &srt_all,
+            srt_strict.then_some(&mapped as &dyn Fn(u64) -> bool),
             flag("--omit-srt-refused"),
         );
         // `--omit-ops a-b,c` (bisection): these ops are left out of their pass; their buffer
@@ -1960,6 +1980,21 @@ fn main() -> ExitCode {
             );
             d
         });
+        // Log `<out>/refusals.txt`: every op refused up front (ordinal, pass, reason), in order.
+        if let Some(o) = &out {
+            let mut v: Vec<(&u64, &String)> = assist.refuse.iter().collect();
+            v.sort();
+            let text: String = v
+                .iter()
+                .map(|(ord, why)| {
+                    let pass = chain_of(**ord).map_or(-1, |ci| i64::from(chain[ci].pass));
+                    format!("{ord} pass {pass}: {why}\n")
+                })
+                .collect();
+            if let Err(e) = std::fs::write(o.join("refusals.txt"), text) {
+                println!("refusals.txt: {e}");
+            }
+        }
         let stop_before: Option<u64> = deferral.as_ref().and_then(|d| d.at).filter(|_| ctx.is_some()).map(|a| a.1);
         // Strict = no shortcut: no pass from the capture, no up-front refusal, no late memory.
         let shortcut_free = from_capture.is_empty()
