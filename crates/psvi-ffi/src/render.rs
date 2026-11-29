@@ -60,6 +60,9 @@
 //!   arena), `PSVI_RENDER_ARENA_FRAME_MIB` (384, each of the two frame regions),
 //!   `PSVI_RENDER_URGENT_FLUSH=1` (flush at every urgent label; default: flush when the intake
 //!   queue runs empty).
+//! - `PSVI_RENDER_STAGING_SYSTEM_RAM=1`: staging buffers (seed/target starts, heap and cache
+//!   uploads) in system RAM; `PSVI_RENDER_ARENA_SYSTEM_RAM=1`: the upload arena and the page
+//!   table in system RAM. For NVIDIA with Resizable BAR, where upload memory is VRAM.
 //! - `PSVI_ALLOW_REAL_GPU=1` and `PSVI_SHADER_STORE` (the translator's store) are required.
 
 /// Settings of the live renderer.

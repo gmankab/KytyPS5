@@ -1245,6 +1245,12 @@ impl<'s> LiveRender<'s> {
                 arena_bytes: cfg.arena_mib << 20,
                 presubmit_log: Some(cfg.out.join("presubmit.log")),
                 presubmit_ops: std::env::var("PSVI_RENDER_PRESUBMIT_OPS").as_deref() != Ok("0"),
+                // NVIDIA with Resizable BAR places `Upload` buffers in VRAM (memory type 4
+                // spans the VRAM heap): PSVI_RENDER_STAGING_SYSTEM_RAM=1 moves the one-shot
+                // staging buffers, PSVI_RENDER_ARENA_SYSTEM_RAM=1 the upload arena and the
+                // page table to system RAM. Default off (RADV unchanged).
+                staging_system_ram: std::env::var("PSVI_RENDER_STAGING_SYSTEM_RAM").as_deref() == Ok("1"),
+                arena_system_ram: std::env::var("PSVI_RENDER_ARENA_SYSTEM_RAM").as_deref() == Ok("1"),
                 record: psvi_record::RecordConfig {
                     threads: cfg.record_threads.max(1),
                     split_draws: 256,
