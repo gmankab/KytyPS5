@@ -346,3 +346,84 @@ pub fn classify(
         None,
     )
 }
+
+/// What a late-memory re-walk changed for one stage ([`late_check`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LateCheck {
+    /// The walk's result (descriptors, flattened SRT, specialization) differs.
+    pub differs: bool,
+    /// Overlaid dwords (bytes that differ between the op's memory and the late point).
+    pub changed: usize,
+    /// Of them, on pages a CPU memory record wrote after the op's memory point and before
+    /// `cpu_until` (late CPU writes, not GPU results).
+    pub cpu_late: usize,
+}
+
+/// Walks the stage again with every load's bytes (followed through path changes) as of
+/// `late` and compares the result with `ours`; restores the map. `written`: page -> memory
+/// record ordinals (to tell late CPU writes from GPU write-back, which follows `cpu_until`).
+#[allow(clippy::too_many_arguments)]
+pub fn late_check(
+    s: &mut WalkScratch,
+    map: &GuestMap<'_>,
+    late: &mut LatePages,
+    cap: &Capture,
+    at: u32,
+    cpu_until: u32,
+    written: &HashMap<u64, Vec<u32>>,
+    c: &StageCase<'_>,
+) -> LateCheck {
+    let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = Default::default();
+    let mut cur: Option<ResolvedStage> = None;
+    let mut loads = c.ours.load_addrs.clone();
+    for _ in 0..6 {
+        let mut changed = false;
+        for &a in &loads {
+            let a = a & !3;
+            if !seen.insert(a) {
+                continue;
+            }
+            let mut x = [0u8; 4];
+            if !map.read(a, &mut x) {
+                continue;
+            }
+            let Some(y) = late.dword(cap, a) else {
+                continue;
+            };
+            if x != y {
+                saved.push((a, x));
+                map.write(a, &y);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        let mut rec = Vec::new();
+        match walk_rec(s, map, c, Some(&mut rec)) {
+            Some(r) => cur = Some(r),
+            None => break,
+        }
+        loads = rec;
+    }
+    let differs = cur.as_ref().is_some_and(|r| {
+        r.core != c.ours.core || r.specialization_oracle != c.ours.specialization_oracle
+    });
+    let cpu_late = saved
+        .iter()
+        .filter(|(a, _)| {
+            written
+                .get(&(a & !(PAGE - 1)))
+                .is_some_and(|v| v.iter().any(|&o| o > at && o <= cpu_until))
+        })
+        .count();
+    for &(a, x) in saved.iter().rev() {
+        map.write(a, &x);
+    }
+    LateCheck {
+        differs,
+        changed: saved.len(),
+        cpu_late,
+    }
+}

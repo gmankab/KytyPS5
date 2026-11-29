@@ -9,7 +9,7 @@
 //!   from read-only state: the latest image-heap answer per request and the known heap-row roots.
 //! - **Post-pass** (serial, in op order): the zero-work decision of indirect dispatches (needs the
 //!   GPU-written set), image-heap bookkeeping (`begin_draw`, every acquisition replayed on the
-//!   real [`HeapState`]; an op whose answers differ is walked again serially), heap-row
+//!   real image heap (`psvi-imageheap-core`); an op whose answers differ is walked again serially), heap-row
 //!   allocation, code-hash cache inserts, live call-program links (serial walks), the GPU-written
 //!   set, counters, and the copy into the output segment in op order.
 //!
@@ -23,7 +23,7 @@
 
 use crate::derive::{DeriveError, HostConfig, ShaderMapping, StageDesc};
 use crate::dirty::GpuDirty;
-use crate::heap::{HeapAnswers, HeapSource, HeapState, RowSource, RowState, heap_key, same_answer};
+use crate::heap::{HeapAnswers, HeapSource, RowSource, RowState, Tables, heap_key, same_answer};
 use crate::output::{self as old};
 use crate::programs::Programs;
 use crate::regs::{RegFile, SnapshotStore};
@@ -155,15 +155,22 @@ impl CallLinker for Calls<'_> {
     }
 }
 
+/// Diagnostic: (op index, load address, newest write (start, end, writer index) covering it).
+pub type DepRecord = (u32, u64, Option<(u64, u64, u32)>);
+
 pub struct ResolveStage<'p> {
     programs: &'p Programs,
     pub host: HostConfig,
     snapshots: SnapshotStore,
     shaders: FxHashMap<u64, ShaderMapping>,
     hashes: FxHashMap<u64, Option<u64>>,
-    /// The image-heap model (owned by the post-pass; a mutex only so serial walks can reach it
-    /// through the translator's callback).
-    pub heap: Mutex<HeapState>,
+    /// The image heap (`psvi-imageheap-core`; owned by the post-pass, a mutex only so serial
+    /// walks reach it through the translator's callback). Table changes reported through
+    /// [`Self::cpu_wrote`] / [`Self::cp_wrote`] / [`Self::memory_replaced`] are applied at the
+    /// next batch, with that batch's memory.
+    pub heap: Mutex<psvi_imageheap_core::Mirror>,
+    /// Guest ranges written since the last batch, for the heap (`[start, end)`).
+    heap_changes: Vec<(u64, u64)>,
     heap_answers: HeapAnswers,
     rows: Mutex<RowState>,
     /// GPU-written ranges (only for the zero-work decision of indirect dispatches and the
@@ -195,6 +202,16 @@ pub struct ResolveStage<'p> {
     detail: bool,
     /// Called with "enable" / "disable" around each post-pass (measurement hook).
     pub post_pass_hook: Option<fn(&str)>,
+    /// Guest ranges no shader writes (memory class A of ARCHITECTURE §7: the command-chunk
+    /// pool, whose released bytes the GPU only reads; title facts handed in by the host).
+    /// Shader write ranges are clipped against them before they enter the GPU-written set, so
+    /// a binding that spans the pool (a raw buffer based at the pool) does not make every
+    /// constant there GPU-written. Command-processor writes are not clipped.
+    pub cpu_only: Vec<(u64, u64)>,
+    /// Diagnostic: every GPU write range with the writing op's index (start, end, index).
+    pub write_log: Option<Vec<(u64, u64, u32)>>,
+    /// Diagnostic: per GPU-dependent op, (op index, load address, newest writer covering it).
+    pub dep_log: Vec<DepRecord>,
 }
 
 impl<'p> ResolveStage<'p> {
@@ -205,7 +222,8 @@ impl<'p> ResolveStage<'p> {
             snapshots: SnapshotStore::default(),
             shaders: FxHashMap::default(),
             hashes: FxHashMap::default(),
-            heap: Mutex::new(HeapState::new()),
+            heap: Mutex::new(crate::heap::placeholder_mirror()),
+            heap_changes: Vec::new(),
             heap_answers: HeapAnswers::default(),
             rows: Mutex::new(RowState::default()),
             dirty: GpuDirty::default(),
@@ -221,6 +239,9 @@ impl<'p> ResolveStage<'p> {
             last_frame: None,
             detail: false,
             post_pass_hook: None,
+            cpu_only: Vec::new(),
+            write_log: None,
+            dep_log: Vec::new(),
         })
     }
 
@@ -248,13 +269,42 @@ impl<'p> ResolveStage<'p> {
         self.heap_state().suspend_point();
     }
 
-    fn heap_state(&mut self) -> &mut HeapState {
+    fn heap_state(&mut self) -> &mut psvi_imageheap_core::Mirror {
         self.heap.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replaces the image heap (e.g. one whose slot store is the device's slot arena, so the
+    /// flattened SRTs carry real slot addresses). Call before the first op.
+    pub fn set_heap(&mut self, heap: psvi_imageheap_core::Mirror) {
+        self.heap = Mutex::new(heap);
+        self.heap_answers.clear();
+    }
+
+    fn note_heap_pages(&mut self, pages: &[u64]) {
+        for &p in pages {
+            let p = p & !0xfff;
+            match self.heap_changes.last_mut() {
+                Some(l) if l.1 == p => l.1 = p + 0x1000,
+                _ => self.heap_changes.push((p, p + 0x1000)),
+            }
+        }
+    }
+
+    /// Applies the table changes reported since the last batch (memory as of the batch).
+    fn apply_heap_changes(&mut self, mem: &dyn StageMemory) {
+        if self.heap_changes.is_empty() {
+            return;
+        }
+        let changes = std::mem::take(&mut self.heap_changes);
+        let heap = self.heap.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (a, b) in changes {
+            let _ = heap.apply_written(a..b, &Tables(mem));
+        }
     }
 
     /// Guest pages (4 KiB addresses) the CPU wrote since the last call.
     pub fn cpu_wrote(&mut self, pages: &[u64]) {
-        self.heap_state().note_written(pages);
+        self.note_heap_pages(pages);
         self.dirty.cpu_wrote_pages(pages);
         self.cpu_owned.extend(pages.iter().map(|p| p & !0xfff));
     }
@@ -262,7 +312,7 @@ impl<'p> ResolveStage<'p> {
     /// Guest pages whose bytes changed without a CPU write (GPU results written back): the
     /// image heap re-reads them; ownership stays GPU.
     pub fn memory_replaced(&mut self, pages: &[u64]) {
-        self.heap_state().note_written(pages);
+        self.note_heap_pages(pages);
     }
 
     /// A range the command processor wrote (WRITE_DATA, DMA, COPY_DATA, labels ahead of the
@@ -270,8 +320,14 @@ impl<'p> ResolveStage<'p> {
     /// completes, after resolve: for the zero-work and GPU-dependence decisions they are
     /// GPU-written like shader stores.
     pub fn cp_wrote(&mut self, address: u64, bytes: u64) {
-        self.heap_state().note_range(address, bytes);
+        if bytes != 0 {
+            self.heap_changes
+                .push((address, address.saturating_add(bytes)));
+        }
         self.dirty.add(address, bytes);
+        if let Some(log) = &mut self.write_log {
+            log.push((address, address + bytes, u32::MAX));
+        }
         let mut p = address & !0xfff;
         while p < address.saturating_add(bytes) {
             self.cpu_owned.remove(&p);
@@ -391,6 +447,7 @@ impl<'p> ResolveStage<'p> {
         out: &mut ResolvedSegment,
         mut legacy: Option<&mut Vec<old::GuestAccess>>,
     ) -> Vec<OpResult> {
+        self.apply_heap_changes(mem);
         let threads = self.threads.clamp(1, 64).min(items.len().max(1));
         while self.workers.len() < threads + 1 {
             match Worker::new() {
@@ -556,11 +613,15 @@ impl<'p> ResolveStage<'p> {
             let o = &w.ops[oi];
             let heap = self.heap.get_mut().unwrap_or_else(|e| e.into_inner());
             for e in o.heap.get(&w.heap_log) {
-                let real = heap.acquire(&e.request, mem);
+                let real = heap
+                    .acquire(&e.request, &Tables(mem))
+                    .map(|a| ((a.slot_count, a.kinds), a.slots));
                 if let Some(a) = &real {
                     self.heap_answers.insert(heap_key(&e.request), a.clone());
                 }
-                if !same_answer(real.as_ref(), e.answer.as_ref()) {
+                if !same_answer(real.as_ref().map(|r| &r.0), e.answer.as_ref())
+                    || real.as_ref().is_some_and(|r| r.1 != e.slots)
+                {
                     same = false;
                     break;
                 }
@@ -619,7 +680,8 @@ impl<'p> ResolveStage<'p> {
         let o = worker.ops.last().cloned().unwrap_or_default();
         for e in o.heap.get(&worker.heap_log) {
             if let Some(a) = &e.answer {
-                self.heap_answers.insert(heap_key(&e.request), a.clone());
+                self.heap_answers
+                    .insert(heap_key(&e.request), (a.clone(), e.slots));
             }
         }
     }
@@ -715,6 +777,20 @@ impl<'p> ResolveStage<'p> {
             });
         if gpu_dependent {
             self.counters.gpu_dependent += 1;
+            if let Some(log) = &self.write_log {
+                for m in o.marks.get(&w.marks) {
+                    for r in m.loads.get(&w.loads) {
+                        let mut a = r.address;
+                        while a < r.address + r.bytes {
+                            if self.dirty.overlaps(a, 4) {
+                                let wr = log.iter().rev().find(|x| x.0 < a + 4 && x.1 > a).copied();
+                                self.dep_log.push((it.index, a, wr));
+                            }
+                            a += 4;
+                        }
+                    }
+                }
+            }
         }
         for (si, m) in o.marks.get(&w.marks).iter().enumerate() {
             let accs = m.accesses.get(&a.accesses);
@@ -726,7 +802,10 @@ impl<'p> ResolveStage<'p> {
                 }
             }
             for r in m.writes.get(&w.writes) {
-                self.dirty.add(r.address, r.bytes);
+                self.dirty.add_clipped(r.address, r.bytes, &self.cpu_only);
+                if let Some(log) = &mut self.write_log {
+                    log.push((r.address, r.address + r.bytes, it.index));
+                }
             }
             if accs
                 .iter()

@@ -71,12 +71,20 @@ fn first_ops_match_the_oracle() {
         timing_frame: Some(0),
         scale_threads: vec![1, 4],
         timing_repeats: 1,
+        late_check: true,
         ..Default::default()
     };
     let rep = run(&cap, Some(&oracle), &programs, &cfg).unwrap();
     let (mut compared, mut exact) = (0, 0);
     let (mut draws, mut keys) = (0, 0);
+    let (mut late_ops, mut late_flagged, mut late_bad) = (0, 0, 0);
     for f in rep.frames.values() {
+        late_ops += f.late_ops;
+        late_flagged += f.late_flagged;
+        late_bad += f.late_unflagged_differ;
+        for e in &f.late_examples {
+            eprintln!("late memory changes an unflagged op: {e}");
+        }
         compared += f.stages_compared;
         exact += f.stages_exact;
         draws += f.keys.draws;
@@ -98,6 +106,12 @@ fn first_ops_match_the_oracle() {
         exact * 10000 >= compared * min_stages,
         "{exact} of {compared}"
     );
+    // GPU dependence must be complete: no op left unflagged whose walk changes when its loads
+    // read the frame-end / capture-end bytes (other than late CPU writes).
+    eprintln!(
+        "GPU-dependent {late_flagged} of {late_ops} ops; unflagged with late changes {late_bad}"
+    );
+    assert_eq!(late_bad, 0, "unflagged ops whose late-memory walk differs");
     assert_eq!(
         rep.scale_identical,
         Some(true),

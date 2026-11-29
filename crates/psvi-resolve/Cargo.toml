@@ -16,6 +16,7 @@ psvi-scan.workspace = true
 psvi-desc.workspace = true
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-shader = { path = "../psvi-shader" }
+psvi-imageheap-core.workspace = true
 psvi-guestmap = { path = "../psvi-guestmap" }
 thiserror.workspace = true
 rustc-hash.workspace = true

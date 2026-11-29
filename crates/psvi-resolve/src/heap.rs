@@ -7,7 +7,10 @@
 //! the order the kinds were first seen by the table's view. The walk appends the kinds to the
 //! image list and their specializations, so kinds and their order decide the module.
 //!
-//! [`HeapState`] reproduces the old renderer's bookkeeping, which is history dependent:
+//! The stage answers walks with `psvi-imageheap-core`'s `Mirror` (the real heap: [`HeapSource`],
+//! [`placeholder_mirror`]; `ResolveStage::set_heap` takes one with a device slot store).
+//! [`HeapState`] is the earlier parity model (kept for its tests and as a reference); it
+//! reproduces the old renderer's bookkeeping, which is history dependent:
 //! - a *memory* per table base (a table that idled a frame moves to a new base of the same size;
 //!   tables leave after 1 idle frame, or 32 for tables of 64 KiB and more);
 //! - the table is refreshed once per draw (`begin_draw`), diffed against the resident copy;
@@ -417,10 +420,11 @@ pub fn heap_key(r: &ImageHeapRequest) -> HeapKey {
 /// A recorded image-heap answer: (slot count, kinds).
 pub type HeapAnswer = (u32, Arc<[Descriptor]>);
 
-/// The latest answer per request, as the serial post-pass last confirmed it. Parallel walks read
-/// it instead of the order-dependent [`HeapState`]; the post-pass replays every acquisition on
-/// the real state in op order and re-walks an op serially when an answer differs.
-pub type HeapAnswers = FxHashMap<HeapKey, HeapAnswer>;
+/// The latest answer per request (with the slot-word address it came with), as the serial
+/// post-pass last confirmed it. Parallel walks read it instead of the order-dependent heap; the
+/// post-pass replays every acquisition on the real heap in op order and re-walks an op serially
+/// when an answer differs.
+pub type HeapAnswers = FxHashMap<HeapKey, (HeapAnswer, u64)>;
 
 /// Two answers are the same for the walk (same slot count, same kind descriptors in order).
 pub fn same_answer(a: Option<&HeapAnswer>, b: Option<&HeapAnswer>) -> bool {
@@ -431,11 +435,52 @@ pub fn same_answer(a: Option<&HeapAnswer>, b: Option<&HeapAnswer>) -> bool {
     }
 }
 
-/// One acquisition a walk made and what it got.
+/// One acquisition a walk made and what it got (`slots`: the slot-word device address the
+/// answer carried).
 #[derive(Clone, Debug)]
 pub struct HeapEntry {
     pub request: ImageHeapRequest,
     pub answer: Option<HeapAnswer>,
+    pub slots: u64,
+}
+
+/// Guest memory as the image heap reads it.
+pub struct Tables<'a>(pub &'a (dyn TableReader + Sync));
+
+impl psvi_imageheap_core::TableSource for Tables<'_> {
+    fn mapped(&self, address: u64, bytes: u64) -> bool {
+        self.0.mapped(address, bytes)
+    }
+    fn read(&self, address: u64, out: &mut [u32]) -> bool {
+        self.0.read_dwords(address, out)
+    }
+}
+
+/// Slot buffers of a heap whose slot words nobody uploads (harnesses, a CPU-only stage): every
+/// view gets [`FAKE_SLOTS`] (the placeholder consumers patch with their device heap's address).
+#[derive(Debug, Default)]
+pub struct PlaceholderSlots {
+    ids: u32,
+}
+
+impl psvi_imageheap_core::SlotStore for PlaceholderSlots {
+    fn create(&mut self, bytes: u64) -> Option<psvi_imageheap_core::mirror::SlotBuffer> {
+        self.ids += 1;
+        Some(psvi_imageheap_core::mirror::SlotBuffer {
+            id: self.ids,
+            address: FAKE_SLOTS,
+            bytes,
+        })
+    }
+}
+
+/// The stage's default heap: translator classification, placeholder slot addresses.
+pub fn placeholder_mirror() -> psvi_imageheap_core::Mirror {
+    psvi_imageheap_core::Mirror::new(
+        Box::new(psvi_imageheap_core::mirror::TranslatorClassifier),
+        Box::new(PlaceholderSlots::default()),
+        psvi_imageheap_core::mirror::CAPACITY,
+    )
 }
 
 /// Where a walk's image-heap answers come from.
@@ -443,8 +488,11 @@ pub struct HeapEntry {
 pub enum HeapSource<'a> {
     /// Read-only latest answers (parallel walks).
     Frozen(&'a HeapAnswers),
-    /// The real state (serial walks, in op order).
-    Live(&'a Mutex<HeapState>, &'a (dyn TableReader + Sync)),
+    /// The real heap (serial walks, in op order).
+    Live(
+        &'a Mutex<psvi_imageheap_core::Mirror>,
+        &'a (dyn TableReader + Sync),
+    ),
 }
 
 /// Most acquisitions one walk records (more: the op is redone serially).
@@ -482,9 +530,18 @@ impl<'a> RecordingHeap<'a> {
 
 impl ImageHeapSource for RecordingHeap<'_> {
     fn acquire(&self, request: &ImageHeapRequest) -> Option<ImageHeapView<'_>> {
-        let answer = match self.src {
-            HeapSource::Frozen(m) => m.get(&heap_key(request)).cloned(),
-            HeapSource::Live(state, reader) => state.lock().ok()?.acquire(request, reader),
+        let (answer, slots) = match self.src {
+            HeapSource::Frozen(m) => match m.get(&heap_key(request)) {
+                Some((a, s)) => (Some(a.clone()), *s),
+                None => (None, 0),
+            },
+            HeapSource::Live(heap, reader) => {
+                let a = heap.lock().ok()?.acquire(request, &Tables(reader));
+                match a {
+                    Some(a) => (Some((a.slot_count, a.kinds)), a.slots),
+                    None => (None, 0),
+                }
+            }
         };
         let i = self.next.fetch_add(1, Ordering::Relaxed);
         let Some(cell) = self.slots.get(i) else {
@@ -494,10 +551,12 @@ impl ImageHeapSource for RecordingHeap<'_> {
         let _ = cell.set(HeapEntry {
             request: *request,
             answer,
+            slots,
         });
-        let (n, kinds) = cell.get()?.answer.as_ref()?;
+        let e = cell.get()?;
+        let (n, kinds) = e.answer.as_ref()?;
         Some(ImageHeapView {
-            slots: FAKE_SLOTS,
+            slots: e.slots,
             slot_count: *n,
             kinds,
         })

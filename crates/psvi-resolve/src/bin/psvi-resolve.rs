@@ -1,5 +1,5 @@
 //! `psvi-resolve [--frames N] [--max-ops N] [--timing-frame F] [--threads 1,4,6] [--repeats N]
-//! [--census] [--full-heap-refresh] [--examples N] [--no-late-memory] [--no-cp-writes]`
+//! [--census] [--full-heap-refresh] [--examples N] [--no-late-memory] [--no-cp-writes] [--indirect-args-gpu] [--late-check]`
 //! Paths from the environment: PSVI_CAPTURE (KytyPS5 capture dir), PSVI_SHADER_STORE
 //! (pipeline-cache dir), optional PSVI_ORACLE (oracle dump: comparison target) and
 //! PSVI_ORACLE_ALT (a second oracle run: ops whose records differ are reported as unstable).
@@ -57,6 +57,19 @@ fn print_frame(f: u32, s: &FrameStats) {
         "    GPU-dependent ops (walk read memory an earlier GPU op writes): {} compared, {} of them equal the oracle",
         s.gpu_dependent_ops, s.gpu_dependent_exact
     );
+    if s.late_ops > 0 {
+        println!(
+            "    late-memory check: {} ops, {} flagged GPU-dependent ({:.1}%); unflagged whose late walk differs: {} (GPU/other bytes), {} (late CPU writes only)",
+            s.late_ops,
+            s.late_flagged,
+            pct(s.late_flagged, s.late_ops),
+            s.late_unflagged_differ,
+            s.late_unflagged_differ_cpu
+        );
+        for e in &s.late_examples {
+            println!("        {e}");
+        }
+    }
     println!(
         "    self-checks failed (all / on stages equal to the oracle): {}",
         psvi_resolve::work::check::NAMES
@@ -189,7 +202,7 @@ fn main() -> ExitCode {
         programs.known_programs(),
         unstable.len()
     );
-    let cfg = RunConfig {
+    let mut cfg = RunConfig {
         max_frames: arg("--frames").and_then(|v| v.parse().ok()),
         max_ops: arg("--max-ops").and_then(|v| v.parse().ok()).unwrap_or(0),
         timing_threads: arg("--threads")
@@ -204,6 +217,8 @@ fn main() -> ExitCode {
         memory_diff: flag("--memory-diff"),
         why: flag("--why"),
         gpu_pages_from_capture: flag("--gpu-pages"),
+        late_check: flag("--late-check"),
+        gpu_writes_pool: flag("--gpu-writes-pool"),
         late_slack: arg("--late-slack")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
@@ -219,6 +234,9 @@ fn main() -> ExitCode {
             .unwrap_or_default(),
         ..Default::default()
     };
+    // `--indirect-args-gpu`: the production configuration (indirect dispatch arguments stay on
+    // the GPU; the walk does not see CPU-read group counts).
+    cfg.host.cpu_reads_thread_dimension_args = !flag("--indirect-args-gpu");
     let rep = match run(&cap, oracle.as_ref(), &programs, &cfg) {
         Ok(r) => r,
         Err(e) => {
@@ -274,13 +292,14 @@ fn main() -> ExitCode {
     }
     let h = rep.heap;
     println!(
-        "  image heap: {:.1} ms in walks that acquired ({:.1} ms inside acquire); {} acquires, {} refreshes reading {} dwords, {} probes classified, {} views, {} tables ({} moved, {} dropped)",
+        "  image heap (psvi-imageheap-core): {:.1} ms in walks that acquired; {} acquires ({} misses), {} dwords read ({} changed), {} probes classified, {} elements, {} views, {} tables ({} moved, {} dropped)",
         rep.heap_time.as_secs_f64() * 1e3,
-        h.acquire_ns as f64 / 1e6,
         h.acquires,
-        h.refreshes,
-        h.refresh_dwords_read,
+        h.acquire_misses,
+        h.dwords_read,
+        h.dwords_changed,
         h.probes_updated,
+        h.elements_created,
         h.views_created,
         h.memories_created,
         h.memories_moved,

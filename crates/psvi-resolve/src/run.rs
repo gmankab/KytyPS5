@@ -47,8 +47,8 @@ pub struct RunConfig {
     pub late_slack: u64,
     pub cp_writes: bool,
     pub host: HostConfig,
-    /// Image heap: re-read whole tables per draw (the old renderer's refresh) instead of the
-    /// written-page mirror.
+    /// Unused since the stage answers walks with `psvi-imageheap-core` (change-driven tables);
+    /// kept for the command line.
     pub full_heap_refresh: bool,
     /// A second oracle run of the same capture: per op ordinal and slot, (snapshot hash,
     /// specialization hash). A stage that differs from the main oracle but equals this run is
@@ -68,6 +68,12 @@ pub struct RunConfig {
     pub why: bool,
     /// GPU-dependence check at page level from the capture's final GPU write-back.
     pub gpu_pages_from_capture: bool,
+    /// Every unflagged op is walked again over frame-end and capture-end memory: an op whose
+    /// result changes through bytes that are not late CPU writes must have been flagged
+    /// GPU-dependent ([`FrameStats::late_unflagged_differ`]).
+    pub late_check: bool,
+    /// Do not hand the command-chunk pool to the stage as memory no shader writes.
+    pub gpu_writes_pool: bool,
 }
 
 impl Default for RunConfig {
@@ -96,6 +102,8 @@ impl Default for RunConfig {
             memory_diff: false,
             why: false,
             gpu_pages_from_capture: false,
+            late_check: false,
+            gpu_writes_pool: false,
         }
     }
 }
@@ -254,6 +262,15 @@ pub struct FrameStats {
     /// Ops with `WalkReadsGpuMemory`, and of them ops that equal the oracle.
     pub gpu_dependent_ops: usize,
     pub gpu_dependent_exact: usize,
+    /// Late-memory check (`RunConfig::late_check`): resolved ops, ops flagged GPU-dependent,
+    /// unflagged ops whose late-memory walk differs (at the frame end or the capture end) with
+    /// at least one changed byte not explained by a late CPU write, and unflagged ops whose
+    /// late walk differs only through late CPU writes.
+    pub late_ops: usize,
+    pub late_flagged: usize,
+    pub late_unflagged_differ: usize,
+    pub late_unflagged_differ_cpu: usize,
+    pub late_examples: Vec<String>,
     /// Self-check failures per bit (`work::check`): all compared stages / stages that equal
     /// the oracle (false alarms).
     pub check_fail: [usize; 7],
@@ -332,7 +349,7 @@ pub struct Report {
     pub scan_time: Duration,
     pub resolve_time: Duration,
     pub heap_time: Duration,
-    pub heap: crate::heap::HeapCounters,
+    pub heap: psvi_imageheap_core::mirror::Counters,
     pub shaders_registered: usize,
     pub oracle_unmatched_ops: usize,
     pub frame_offset_mismatches: usize,
@@ -570,8 +587,8 @@ pub fn run(
     } else {
         HashMap::new()
     };
-    let regions =
-        (cfg.memory_diff || cfg.why).then(|| Regions::new(cap, ops.first().map_or(0, |o| o.call)));
+    let regions = (cfg.memory_diff || cfg.why || cfg.late_check)
+        .then(|| Regions::new(cap, ops.first().map_or(0, |o| o.call)));
     // Why-analysis: end of each frame (first call of the next frame's first op) and of the
     // capture; whether an earlier op of the frame stores through device addresses.
     let last_call = cap.num_calls().saturating_sub(1);
@@ -591,6 +608,29 @@ pub fn run(
     };
     let mut pt_writer = false;
     let mut why = crate::why::Why::default();
+    let mut late_scratch = if cfg.late_check {
+        Some(WalkScratch::new()?)
+    } else {
+        None
+    };
+    // Memory records after the capture's last guest call are the recorder's GPU write-back;
+    // records up to it are CPU writes (late-memory check).
+    let last_release = (0..cap.num_calls())
+        .rev()
+        .find(|&c| {
+            cap.call(c).is_ok_and(|r| {
+                matches!(
+                    r.call(),
+                    psvi_capture::Call::Submit { .. }
+                        | psvi_capture::Call::ReleaseRewind { .. }
+                        | psvi_capture::Call::SuspendPoint
+                        | psvi_capture::Call::FrameEnd { .. }
+                )
+            })
+        })
+        .unwrap_or(0);
+    let mut lc_frame = crate::why::LatePages::new(last_call);
+    let mut lc_end = crate::why::LatePages::new(last_call);
     let mut stage = ResolveStage::new(programs, cfg.host)?;
     if cfg.gpu_pages_from_capture {
         // Records after the last release can only be the recorder's GPU write-back: the
@@ -601,9 +641,16 @@ pub fn run(
         stage.gpu_pages = Some(pages.into_iter().collect());
     }
     stage.verify = oracle.is_some();
+    if !cfg.gpu_writes_pool
+        && let Some(p) = crate::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call))
+    {
+        stage.cpu_only.push((p.base, p.base + p.total));
+    }
+    if std::env::var_os("PSVI_DEP_LOG").is_some() {
+        stage.write_log = Some(Vec::new());
+    }
     // Timing passes resolve the timing frame's ops again: keep their snapshots.
     stage.keep_snapshots(cfg.timing_frame.is_some());
-    stage.heap.lock().unwrap().full_refresh = cfg.full_heap_refresh;
     for m in registry.maps.values() {
         stage.register_shader(*m);
     }
@@ -616,6 +663,12 @@ pub fn run(
     let mut done = 0usize;
     let mut heap_ns = 0u64;
     let ex = cfg.examples_per_class;
+    // Diagnostic: per-op dump of the oracle record and our stages (`PSVI_DUMP_OPS=ord,ord`).
+    let dump_ops: HashSet<u64> = std::env::var("PSVI_DUMP_OPS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let mut red = Redundancy::default();
     for (i, op) in ops.iter().enumerate() {
         if cfg.max_ops != 0 && done >= cfg.max_ops {
             break;
@@ -1012,6 +1065,137 @@ pub fn run(
                 }
             }
         }
+        red.op(frame, &out);
+        if let (Some(ls), Some(rg), Some(r), Some(o)) =
+            (late_scratch.as_mut(), &regions, orec, oracle)
+        {
+            fstats.late_ops += 1;
+            if gpu_dep {
+                fstats.late_flagged += 1;
+            } else {
+                lc_frame.set(*frame_end.get(&frame).unwrap_or(&last_call));
+                let (mut gpu, mut cpu) = (false, false);
+                for st in &out.stages {
+                    let (Some(plan), Some(Ok(w))) = (&st.plan, &st.walk) else {
+                        continue;
+                    };
+                    let Some(sn) = o.snaps.get(&(r.ordinal, u32::from(st.desc.slot))) else {
+                        continue;
+                    };
+                    let case = crate::why::StageCase {
+                        plan,
+                        key: &st.key,
+                        user_data: &st.desc.user_data,
+                        shader_base: st.desc.code_addr,
+                        workgroup_counts: st.desc.workgroup_counts,
+                        indirect_args: st.desc.indirect_args,
+                        heap: &st.heap,
+                        ours: w,
+                        snap: sn,
+                        oracle_module: 0,
+                    };
+                    for late in [&mut lc_frame, &mut lc_end] {
+                        let c = crate::why::late_check(
+                            ls,
+                            &map,
+                            late,
+                            cap,
+                            map.ordinal(),
+                            last_release,
+                            &rg.written,
+                            &case,
+                        );
+                        if c.differs {
+                            if c.cpu_late < c.changed {
+                                gpu = true;
+                                if fstats.late_examples.len() < ex {
+                                    fstats.late_examples.push(format!(
+                                        "op {} slot {} code {:016x}: {} changed dwords ({} late CPU) at call {}",
+                                        r.ordinal, st.desc.slot, st.desc.code_hash, c.changed, c.cpu_late, late.at
+                                    ));
+                                }
+                            } else {
+                                cpu = true;
+                            }
+                        }
+                    }
+                }
+                fstats.late_unflagged_differ += usize::from(gpu);
+                fstats.late_unflagged_differ_cpu += usize::from(cpu && !gpu);
+            }
+        }
+        if let Some(r) = orec
+            && dump_ops.contains(&r.ordinal)
+        {
+            dump_op(
+                r,
+                oracle,
+                &out,
+                &stage.dirty,
+                i,
+                map.ordinal(),
+                op.call,
+                gpu_dep,
+            );
+            let args = match op.op {
+                Op::Dispatch(d) => match d.kind {
+                    psvi_ir::DispatchKind::Indirect { base, offset } => {
+                        base.wrapping_add(u64::from(offset))
+                    }
+                    psvi_ir::DispatchKind::IndirectAddress { address } => address,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            for st in &out.stages {
+                let Some(Ok(w)) = &st.walk else { continue };
+                for &a in &w.load_addrs {
+                    let a = a & !3;
+                    let (mut x, mut y, mut f) = ([0u32; 1], [0u32; 1], [0u32; 1]);
+                    map.read_dwords(a, &mut x);
+                    let _ = cap.memory_at(last_call).read_dwords(a, &mut y);
+                    let fe = *frame_end.get(&frame).unwrap_or(&last_call);
+                    let _ = cap.memory_at(fe).read_dwords(a, &mut f);
+                    if x != y || x != f {
+                        let writer = stage
+                            .write_log
+                            .as_ref()
+                            .and_then(|l| l.iter().rev().find(|r| r.0 < a + 4 && r.1 > a).copied());
+                        eprintln!(
+                            "  slot {} load {a:#x}: now {:#x} frame end {:#x} capture end {:#x} GPU-written {} newest writer {writer:x?}",
+                            st.desc.slot,
+                            x[0],
+                            f[0],
+                            y[0],
+                            stage.dirty.overlaps(a, 4)
+                        );
+                    }
+                }
+            }
+            if args != 0 {
+                let mut ours = [0u32; 3];
+                map.read_dwords(args, &mut ours);
+                let mut rel = [0u32; 3];
+                let _ = cap.memory_at(op.call).read_dwords(args, &mut rel);
+                let mut end = [0u32; 3];
+                let _ = cap.memory_at(last_call).read_dwords(args, &mut end);
+                let writer = stage.write_log.as_ref().and_then(|l| {
+                    l.iter()
+                        .rev()
+                        .find(|x| x.0 < args + 12 && x.1 > args)
+                        .copied()
+                });
+                let first_rec = (0..cap.num_calls()).find(|&c| {
+                    let mut v = [0u32; 3];
+                    cap.memory_at(c).read_dwords(args, &mut v).is_ok() && v == ours
+                });
+                eprintln!(
+                    "  indirect args {args:#x}: now {ours:?} at release {rel:?} capture end {end:?} GPU-written {} newest writer {writer:x?} oracle params {:?}; first call whose memory holds these values {first_rec:?}",
+                    stage.dirty.overlaps(args, 12),
+                    r.params
+                );
+            }
+        }
         if let (Some(rg), Some(s)) = (&regions, site) {
             let late = paced(s);
             let md = &mut rep.memdiff;
@@ -1085,6 +1269,34 @@ pub fn run(
         }
     }
     rep.resolve_time = t.elapsed();
+    red.report();
+    if let Some(log) = &stage.write_log {
+        dep_report(&stage.dep_log, log, &ops);
+        let pool = crate::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call));
+        let rg = Regions::new(cap, ops.first().map_or(0, |o| o.call));
+        let mut cls: BTreeMap<&str, (usize, HashSet<u32>)> = BTreeMap::new();
+        for &(o, a, _) in &stage.dep_log {
+            let c = if pool.is_some_and(|p| p.contains(a)) {
+                "chunk pool"
+            } else if a >= rg.texture_pool.0 && a < rg.texture_pool.1 {
+                "texture pool"
+            } else if a >= rg.buffer_pool.0 && a < rg.buffer_pool.1 {
+                "buffer pool"
+            } else {
+                "other"
+            };
+            let e = cls.entry(c).or_default();
+            e.0 += 1;
+            e.1.insert(o);
+        }
+        eprintln!(
+            "  chunk pool {pool:x?} texture pool {:x?} buffer pool {:x?}",
+            rg.texture_pool, rg.buffer_pool
+        );
+        for (c, (n, s)) in &cls {
+            eprintln!("  dependent dwords in {c}: {n} in {} ops", s.len());
+        }
+    }
     rep.why = why;
     rep.snapshots_held = stage.snapshot_counts();
     // Whole-stage timing: the timing frame's ops again, memory resident (populated by the
@@ -1099,11 +1311,11 @@ pub fn run(
             .collect();
         let reader = MapReader(&map);
         let mut best = Duration::MAX;
-        let a0 = stage.heap.lock().unwrap().counters.acquire_ns;
+        let a0 = 0u64;
         let mut acq = 0u64;
         let load = |a| map.guard_load(a);
         let pass = |stage: &mut ResolveStage<'_>| -> (Duration, u64) {
-            let a = stage.heap.lock().unwrap().counters.acquire_ns;
+            let a = 0u64;
             let t = Instant::now();
             for &i in &idx {
                 let op = &ops[i];
@@ -1117,10 +1329,7 @@ pub fn run(
                 };
                 let _ = stage.resolve_op(&reader, &inp);
             }
-            (
-                t.elapsed(),
-                stage.heap.lock().unwrap().counters.acquire_ns - a,
-            )
+            (t.elapsed(), a)
         };
         perf_ctl("enable");
         for _ in 0..cfg.stage_repeats {
@@ -1745,5 +1954,294 @@ fn key_check(
             rk.static_params.color_mask,
             rk.static_params.samples
         ));
+    }
+}
+
+/// `PSVI_DUMP_OPS` output: the oracle record of one op and what resolve made of it.
+#[allow(clippy::too_many_arguments)]
+fn dump_op(
+    r: &crate::oracle::OpRecord,
+    oracle: Option<&Oracle>,
+    out: &crate::stage::OpOutcome,
+    dirty: &crate::dirty::GpuDirty,
+    i: usize,
+    at: u32,
+    release: u32,
+    gpu_dep: bool,
+) {
+    eprintln!(
+        "DUMP op {} (scan {i}) frame {} kind {} opcode {:#x} status {} flags {:#x} packet {:#x} memory at call {at} (release {release}) gpu_dependent {gpu_dep} derive {:?}",
+        r.ordinal, r.frame, r.kind, r.opcode, r.status, r.flags, r.packet_addr, out.derive_error
+    );
+    for (k, sl) in r.slots.iter().enumerate() {
+        if sl.stage_type != crate::oracle::NONE32
+            || sl.module_id != 0 && sl.module_id != crate::oracle::NONE64
+        {
+            eprintln!(
+                "  oracle slot {k}: present {} stage {} code {:016x} key {:016x} module {:016x} spec {:016x} flags {:#x} snapshot {}",
+                sl.present(),
+                sl.stage_type,
+                sl.code_hash,
+                sl.program_key_hash,
+                sl.module_id,
+                sl.specialization_hash,
+                sl.flags,
+                oracle.is_some_and(|o| o.snaps.contains_key(&(r.ordinal, k as u32)))
+            );
+        }
+    }
+    for st in &out.stages {
+        let sd = &st.desc;
+        let (module, loads, ndirty) = match &st.walk {
+            Some(Ok(w)) => (
+                w.module_id,
+                w.load_addrs.len(),
+                w.load_addrs
+                    .iter()
+                    .filter(|&&a| dirty.overlaps(a & !3, 4))
+                    .count(),
+            ),
+            _ => (None, 0, 0),
+        };
+        eprintln!(
+            "  ours slot {} stage {} code {:016x} key {:016x} module {:x?} live_call {} walk {} heap answers {} loads {loads} (GPU-written {ndirty}) window {:?}",
+            sd.slot,
+            sd.stage,
+            sd.code_hash,
+            st.key_hash,
+            module,
+            st.live_call,
+            match &st.walk {
+                None => "no program".to_string(),
+                Some(Err(e)) => format!("failed: {e}"),
+                Some(Ok(_)) => "ok".into(),
+            },
+            st.heap.len(),
+            sd.push_window
+        );
+        if let (Some(Ok(w)), Some(o)) = (&st.walk, oracle)
+            && let Some(sn) = o.snaps.get(&(r.ordinal, u32::from(sd.slot)))
+        {
+            for d in compare(w, sn, r.slots[usize::from(sd.slot)].module_id) {
+                eprintln!("    diff {}: {}", d.class, d.detail);
+            }
+        }
+        if let Some(Ok(w)) = &st.walk
+            && let Ok(s) = psvi_shader::Specialization::decode(&w.specialization)
+        {
+            eprintln!("    spec {s:?}");
+        }
+    }
+}
+
+/// `PSVI_DEP_LOG`: which GPU writes make ops GPU-dependent (writer range sizes, writers).
+fn dep_report(dep: &[crate::stage::DepRecord], log: &[(u64, u64, u32)], ops: &[ScanOp]) {
+    let mut ops_by_bucket: BTreeMap<u32, HashSet<u32>> = BTreeMap::new();
+    let mut op_max: HashMap<u32, u64> = HashMap::new();
+    let mut op_min: HashMap<u32, u64> = HashMap::new();
+    let mut writers: HashMap<(u32, u64, u64), (usize, HashSet<u32>)> = HashMap::new();
+    for &(o, _a, w) in dep {
+        let bytes = w.map_or(0, |w| w.1 - w.0);
+        let b = 64 - bytes.leading_zeros();
+        ops_by_bucket.entry(b).or_default().insert(o);
+        let e = op_min.entry(o).or_insert(u64::MAX);
+        *e = (*e).min(bytes);
+        let e = op_max.entry(o).or_insert(0);
+        *e = (*e).max(bytes);
+        if let Some(w) = w {
+            let e = writers.entry((w.2, w.0, w.1 - w.0)).or_default();
+            e.0 += 1;
+            e.1.insert(o);
+        }
+    }
+    eprintln!(
+        "DEPLOG: {} GPU-dependent ops, {} dependent dwords, {} write records",
+        op_max.len(),
+        dep.len(),
+        log.len()
+    );
+    for (b, s) in &ops_by_bucket {
+        eprintln!("  writer range < 2^{b} bytes: {} ops", s.len());
+    }
+    let mut mins: BTreeMap<u32, usize> = BTreeMap::new();
+    for v in op_min.values() {
+        *mins.entry(64 - v.leading_zeros()).or_default() += 1;
+    }
+    for (b, n) in &mins {
+        eprintln!("  smallest covering writer < 2^{b} bytes: {n} ops");
+    }
+    let mut ws: Vec<_> = writers.into_iter().collect();
+    ws.sort_by_key(|(_, v)| std::cmp::Reverse(v.1.len()));
+    for ((wi, base, bytes), (n, s)) in ws.iter().take(25) {
+        let kind = ops
+            .get(*wi as usize)
+            .map(|o| match o.op {
+                Op::Draw(_) => "draw",
+                Op::Dispatch(_) => "dispatch",
+                _ => "other",
+            })
+            .unwrap_or("cp");
+        eprintln!(
+            "  writer op {wi} ({kind}) range {base:#x}+{bytes:#x}: {n} dwords in {} ops",
+            s.len()
+        );
+    }
+}
+
+/// Redundancy of resolved bindings (lead's question): per stage, the full binding tuple
+/// (module, descriptors, flattened SRT, user data), the resource part (module, descriptors),
+/// and the walk inputs (code address, user data, dispatch facts); how often each equals the
+/// previous op's (same slot), is unique in its frame, or recurs from the previous frame.
+#[derive(Default)]
+struct Redundancy {
+    frame: Option<u32>,
+    prev_slot: HashMap<u8, [u64; 4]>,
+    cur: [HashMap<u64, usize>; 4],
+    last: [HashSet<u64>; 4],
+    rows: Vec<String>,
+    stages: usize,
+    eq_prev: [usize; 4],
+    differ_constants_only: usize,
+    differ_resources: usize,
+    heap_stages: usize,
+}
+
+impl Redundancy {
+    fn op(&mut self, frame: u32, out: &crate::stage::OpOutcome) {
+        if self.frame != Some(frame) {
+            self.flush();
+            self.frame = Some(frame);
+        }
+        let h = |f: &dyn Fn(&mut xxhash_rust::xxh3::Xxh3)| {
+            let mut x = xxhash_rust::xxh3::Xxh3::new();
+            f(&mut x);
+            x.digest()
+        };
+        for st in &out.stages {
+            let Some(Ok(w)) = &st.walk else { continue };
+            let sd = &st.desc;
+            let words = |x: &mut xxhash_rust::xxh3::Xxh3, v: &[u32]| {
+                for d in v {
+                    x.update(&d.to_le_bytes());
+                }
+            };
+            let res = h(&|x| {
+                x.update(&w.module_id.unwrap_or(0).to_le_bytes());
+                for b in &w.buffers {
+                    words(x, b);
+                }
+                for (i, n) in &w.images {
+                    words(x, i);
+                    x.update(&n.to_le_bytes());
+                }
+                for s in &w.samplers {
+                    words(x, s);
+                }
+            });
+            let full = h(&|x| {
+                x.update(&res.to_le_bytes());
+                words(x, &w.flat_srt);
+                words(x, &sd.user_data);
+            });
+            let input = h(&|x| {
+                x.update(&st.key_hash.to_le_bytes());
+                x.update(&sd.code_addr.to_le_bytes());
+                words(x, &sd.user_data);
+                x.update(
+                    &format!(
+                        "{:?}{:?}{}",
+                        sd.push_window, sd.workgroup_counts, sd.indirect_args
+                    )
+                    .into_bytes(),
+                );
+            });
+            let tex = h(&|x| {
+                x.update(&w.module_id.unwrap_or(0).to_le_bytes());
+                for (i, n) in &w.images {
+                    words(x, i);
+                    x.update(&n.to_le_bytes());
+                }
+                for s in &w.samplers {
+                    words(x, s);
+                }
+            });
+            self.stages += 1;
+            self.heap_stages += usize::from(!st.heap.is_empty());
+            let keys = [full, res, input, tex];
+            if let Some(p) = self.prev_slot.get(&sd.slot) {
+                for k in 0..4 {
+                    self.eq_prev[k] += usize::from(p[k] == keys[k]);
+                }
+                if p[0] != full {
+                    if p[1] == res {
+                        self.differ_constants_only += 1;
+                    } else {
+                        self.differ_resources += 1;
+                    }
+                }
+            }
+            self.prev_slot.insert(sd.slot, keys);
+            for (cur, key) in self.cur.iter_mut().zip(keys) {
+                *cur.entry(key).or_default() += 1;
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(f) = self.frame else { return };
+        let n = self.stages.max(1) as f64;
+        let pct = |a: usize| 100.0 * a as f64 / n;
+        let mut cols = Vec::new();
+        for (k, name) in [
+            "full tuple",
+            "resources",
+            "walk inputs",
+            "module+textures+samplers",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let unique_once = self.cur[k].values().filter(|&&c| c == 1).count();
+            let distinct = self.cur[k].len();
+            let from_prev: usize = self.cur[k]
+                .iter()
+                .filter(|(h, _)| self.last[k].contains(h))
+                .map(|(_, c)| *c)
+                .sum();
+            cols.push(format!(
+                "{name}: equal to previous op {:.1}%, distinct {distinct} ({:.1}%), occurring once {:.1}%, recurring from the previous frame {:.1}%",
+                pct(self.eq_prev[k]),
+                pct(distinct),
+                pct(unique_once),
+                if self.last[k].is_empty() { f64::NAN } else { pct(from_prev) }
+            ));
+        }
+        self.rows.push(format!(
+            "  frame {f}: {} stages ({} with heap); differing from the previous op of the slot: constants only {:.1}%, resources {:.1}%\n    {}",
+            self.stages,
+            self.heap_stages,
+            pct(self.differ_constants_only),
+            pct(self.differ_resources),
+            cols.join("\n    ")
+        ));
+        for k in 0..4 {
+            self.last[k] = std::mem::take(&mut self.cur[k]).into_keys().collect();
+        }
+        self.stages = 0;
+        self.heap_stages = 0;
+        self.eq_prev = [0; 4];
+        self.differ_constants_only = 0;
+        self.differ_resources = 0;
+        self.prev_slot.clear();
+    }
+
+    fn report(&mut self) {
+        self.flush();
+        if std::env::var_os("PSVI_REDUNDANCY").is_some() {
+            println!("REDUNDANCY (per stage)");
+            for r in &self.rows {
+                println!("{r}");
+            }
+        }
     }
 }

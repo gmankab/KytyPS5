@@ -50,6 +50,36 @@ impl GpuDirty {
         self.ranges.insert(s, e);
     }
 
+    /// Marks `[start, start + bytes)` GPU-written except the parts inside `holes` (sorted or
+    /// not; `(start, end)` pairs).
+    pub fn add_clipped(&mut self, start: u64, bytes: u64, holes: &[(u64, u64)]) {
+        let end = start.saturating_add(bytes);
+        if holes.iter().all(|&(a, b)| b <= start || a >= end) {
+            self.add(start, bytes);
+            return;
+        }
+        let mut parts = vec![(start, end)];
+        for &(a, b) in holes {
+            let mut next = Vec::with_capacity(parts.len() + 1);
+            for (s, e) in parts {
+                if b <= s || a >= e {
+                    next.push((s, e));
+                    continue;
+                }
+                if s < a {
+                    next.push((s, a));
+                }
+                if b < e {
+                    next.push((b, e));
+                }
+            }
+            parts = next;
+        }
+        for (s, e) in parts {
+            self.add(s, e - s);
+        }
+    }
+
     /// Removes `[start, start + bytes)`.
     pub fn remove(&mut self, start: u64, bytes: u64) {
         if bytes == 0 || self.ranges.is_empty() {
@@ -97,6 +127,18 @@ impl GpuDirty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_adds_leave_holes() {
+        let mut d = GpuDirty::default();
+        d.add_clipped(0x1000, 0x4000, &[(0x2000, 0x3000)]);
+        assert!(d.overlaps(0x1000, 4));
+        assert!(!d.overlaps(0x2000, 0x1000));
+        assert!(d.overlaps(0x3000, 4));
+        assert!(d.overlaps(0x4ffc, 4));
+        d.add_clipped(0x8000, 0x100, &[(0, 0x10000)]);
+        assert!(!d.overlaps(0x8000, 0x100));
+    }
 
     #[test]
     fn add_merge_remove() {
