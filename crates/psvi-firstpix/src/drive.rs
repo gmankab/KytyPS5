@@ -352,6 +352,13 @@ pub fn drive<'c>(
     for m in registry.maps.values() {
         stage.register_shader(*m);
     }
+    // The command-chunk pool: memory no shader writes (shader write ranges are clipped against
+    // it, so a binding spanning the pool does not make its constants GPU-written).
+    if let Some(p) =
+        psvi_resolve::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call))
+    {
+        stage.cpu_only.push((p.base, p.base + p.total));
+    }
     let mut snaps = SnapshotStore::default();
     let first_call = ops.first().map_or(0, |o| o.call);
     let mut map =

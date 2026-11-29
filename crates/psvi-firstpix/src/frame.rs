@@ -789,7 +789,34 @@ pub fn run(
                         po.ordinal, sb.slot
                     ));
                 }
-                let m = modules.get(programs.store(), mid)?.clone();
+                // A module the store lacks: say whether the reference ran the same module (it
+                // translates call programs live and never stores them).
+                let m = match modules.get(programs.store(), mid) {
+                    Ok(m) => m.clone(),
+                    Err(e) => {
+                        let reference = orec
+                            .slots
+                            .get(sb.slot as usize)
+                            .filter(|s| s.present() && s.module_id != 0)
+                            .map(|s| s.module_id);
+                        return Err(Error::Stage(match reference {
+                            Some(r) if r == mid => format!(
+                                "{e} (the reference ran this same module, translated live: call program, not in any store)"
+                            ),
+                            Some(r) => format!(
+                                "{e} (the reference ran module {r:016x}{})",
+                                match &po.op {
+                                    Op::Dispatch(d)
+                                        if d.initiator & (1 << 5) != 0
+                                            && !matches!(d.kind, DispatchKind::Direct { .. }) =>
+                                        ": its direct variant of an indirect thread-dimension dispatch; PSVI's indirect variant is the right one, never compiled",
+                                    _ => "",
+                                }
+                            ),
+                            None => format!("{e} (no reference module recorded)"),
+                        }));
+                    }
+                };
                 if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() && po.mesh.is_none() {
                     return Err(Error::Stage(format!(
                         "op {} slot {}: mesh-shader module but no mesh launch info in the resolved stage",
@@ -939,6 +966,20 @@ pub fn run(
                     && stage_ids[i] != 0
                     && stage_ids[i] != sl.module_id
                 {
+                    // Indirect dispatch whose arguments are thread dimensions: the reference
+                    // read the counts on the CPU and compiled a direct variant; PSVI keeps the
+                    // arguments on the GPU, so its (indirect) module legitimately differs. Not
+                    // run until that module passed the replacement rule (spirv-val, interface,
+                    // pass alone with validation and a picture comparison).
+                    if let Op::Dispatch(d) = &po.op
+                        && d.initiator & (1 << 5) != 0
+                        && !matches!(d.kind, DispatchKind::Direct { .. })
+                    {
+                        return Err(Error::Stage(format!(
+                            "op {}: indirect thread-dimension dispatch: PSVI's indirect-argument module {:016x} differs from the reference's direct variant {:016x} by design; not yet validated alone (replacement rule)",
+                            po.ordinal, stage_ids[i], sl.module_id
+                        )));
+                    }
                     return Err(Error::Stage(format!(
                         "op {}: resolve/reference module mismatch at slot {i} (resolved {:016x}, reference {:016x}): refused (GPU safety)",
                         po.ordinal, stage_ids[i], sl.module_id
