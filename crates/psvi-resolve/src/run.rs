@@ -79,6 +79,10 @@ pub struct RunConfig {
     /// Count every command-processor write as GPU-written (the behaviour before the
     /// data-source model; `--cp-writes-gpu`).
     pub cp_writes_gpu: bool,
+    /// Live-like: command-processor writes are NOT applied to the memory view; the stage's
+    /// overlay supplies data/fill writes in stream order, copies count as GPU-written
+    /// (`--live-cp`).
+    pub live_cp: bool,
 }
 
 impl Default for RunConfig {
@@ -111,6 +115,7 @@ impl Default for RunConfig {
             late_check: false,
             gpu_writes_pool: false,
             cp_writes_gpu: false,
+            live_cp: false,
         }
     }
 }
@@ -672,6 +677,9 @@ pub fn run(
         stage.gpu_pages = Some(pages.into_iter().collect());
     }
     stage.verify = oracle.is_some();
+    if cfg.live_cp {
+        stage.cp_overlay = true;
+    }
     if !cfg.gpu_writes_pool
         && let Some(p) = crate::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call))
     {
@@ -795,6 +803,13 @@ pub fn run(
                     CpWrite::Data { .. } | CpWrite::Fill { .. } => crate::stage::CpData::Known,
                     CpWrite::Copy { src, .. } => crate::stage::CpData::Copy { src: *src },
                 };
+                if cfg.live_cp {
+                    if let CpWrite::Copy { dst, bytes, .. } = w {
+                        stage.cp_wrote(*dst, u64::from(*bytes));
+                    }
+                    next_cp += 1;
+                    continue;
+                }
                 match apply_cp(&map, w) {
                     Some((a, n)) if !cfg.cp_writes_gpu => stage.cp_wrote_applied(a, n, data),
                     Some((a, n)) => stage.cp_wrote(a, n),

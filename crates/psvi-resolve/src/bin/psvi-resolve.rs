@@ -255,6 +255,7 @@ fn main() -> ExitCode {
             .unwrap_or(0),
         cp_writes: !flag("--no-cp-writes"),
         cp_writes_gpu: flag("--cp-writes-gpu"),
+        live_cp: flag("--live-cp"),
         full_heap_refresh: flag("--full-heap-refresh"),
         alt: alt_map,
         stage_repeats: arg("--stage-repeats")

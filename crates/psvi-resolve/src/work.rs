@@ -88,6 +88,8 @@ pub struct Shared<'a> {
     /// Post-pass facts computed per op in the parallel phase ([`PostFacts`]); `None`: the
     /// post-pass computes everything itself (detail / legacy / diagnostic batches).
     pub post: Option<PostFacts<'a>>,
+    /// The command-processor write overlay (`ResolveStage::cp_overlay`; `None`: off).
+    pub overlay: Option<crate::overlay::OvRefs<'a>>,
 }
 
 /// Read-only state of the batch start that the per-op post-pass facts are computed from: the
@@ -551,6 +553,23 @@ impl Shared<'_> {
         item: u32,
         mut calls: Option<&mut dyn CallLinker>,
     ) {
+        // Command-processor data writes ahead of the op in the stream (live overlay).
+        let upto = (it.id.segment, it.id.op);
+        let ov = self.overlay.filter(|o| o.active(upto));
+        let ovm;
+        let mem: &dyn StageMemory = match ov {
+            Some(o) => {
+                ovm = crate::overlay::OverlayMem {
+                    inner: mem,
+                    settled: o.settled,
+                    entries: o.pending,
+                    upto,
+                };
+                &ovm
+            }
+            None => mem,
+        };
+        let direct_reads = self.direct_reads && ov.is_none();
         let start = mark(w);
         let mut op = WorkOp {
             item,
@@ -676,7 +695,7 @@ impl Shared<'_> {
                 op.derive_error = Some(e);
                 if let Some(pf) = &self.post {
                     // (A draw's render targets are known before the derivation.)
-                    post_facts(pf, w, &mut op);
+                    post_facts(pf, w, &mut op, ov, upto);
                 }
                 w.ops.push(op);
                 return;
@@ -826,7 +845,7 @@ impl Shared<'_> {
             let mut rheap = RecordingHeap::new(self.heap);
             let mut rrows = RecordingRows::new(self.rows);
             let input = WalkInput {
-                flags: if self.direct_reads {
+                flags: if direct_reads {
                     psvi_shader::WALK_DIRECT_TABLE_READS
                 } else {
                     0
@@ -837,7 +856,7 @@ impl Shared<'_> {
                 },
                 user_data: &sd.user_data,
                 shader_base: sd.code_addr,
-                memory: if self.direct_reads {
+                memory: if direct_reads {
                     None
                 } else {
                     Some(mem as &dyn GuestReader)
@@ -1291,6 +1310,23 @@ impl Shared<'_> {
             });
             let loads_before = w.loads.len();
             out.push_loads(&mut w.loads);
+            // Serial post-pass: bytes an overlay entry visible to the op covers are CPU-known
+            // (entries are cut by every later-committed shader write over them).
+            if let (Some(o), None) = (ov, &self.post) {
+                let mut keep = Vec::new();
+                for r in &w.loads[loads_before..] {
+                    let mut p = Vec::new();
+                    crate::overlay::uncovered(
+                        o.settled, o.pending, upto, r.address, r.bytes, &mut p,
+                    );
+                    keep.extend(
+                        p.into_iter()
+                            .map(|(address, bytes)| GuestRange { address, bytes }),
+                    );
+                }
+                w.loads.truncate(loads_before);
+                w.loads.extend(keep);
+            }
             w.marks.push(StageMark {
                 accesses: Span32::since(&a.accesses, acc_before),
                 writes: Span32::since(&w.writes, writes_before),
@@ -1369,7 +1405,7 @@ impl Shared<'_> {
         op.reasons = Span32::since(&w.arena.reasons, op.reasons.start as usize);
         op.details = Span32::since(&w.details, op.details.start as usize);
         if let Some(pf) = &self.post {
-            post_facts(pf, w, &mut op);
+            post_facts(pf, w, &mut op, ov, upto);
         }
         w.ops.push(op);
     }
@@ -1388,7 +1424,13 @@ pub(crate) fn canon_bytes(bytes: u64) -> u64 {
 /// The op's post-pass facts (see [`WorkOp::canon`]): the canonical form of its output
 /// accesses and bases, its canonical clipped writes, and per load whether it lies in the
 /// GPU-page filter and overlaps the GPU-written set of the batch start.
-fn post_facts(pf: &PostFacts<'_>, w: &mut Worker, op: &mut WorkOp) {
+fn post_facts(
+    pf: &PostFacts<'_>,
+    w: &mut Worker,
+    op: &mut WorkOp,
+    ov: Option<crate::overlay::OvRefs<'_>>,
+    upto: (u32, u32),
+) {
     op.facts = true;
     let a = &w.arena;
     // Accesses in output order: per stage mark, then the dispatch-argument access.
@@ -1504,10 +1546,22 @@ fn post_facts(pf: &PostFacts<'_>, w: &mut Worker, op: &mut WorkOp) {
             let mut f = 0u8;
             if in_pages {
                 f |= load_flag::IN_GPU_PAGES;
-                if pf
-                    .dirty
-                    .overlaps_with(r.address, r.bytes, &mut w.scratch_pieces)
-                {
+                // Bytes an overlay entry covers are CPU-known as of the batch start (writes of
+                // earlier ops of this batch are still checked through the write index).
+                let dirty = match ov {
+                    Some(o) => {
+                        let mut p = Vec::new();
+                        crate::overlay::uncovered(
+                            o.settled, o.pending, upto, r.address, r.bytes, &mut p,
+                        );
+                        p.iter()
+                            .any(|&(a, n)| pf.dirty.overlaps_with(a, n, &mut w.scratch_pieces))
+                    }
+                    None => pf
+                        .dirty
+                        .overlaps_with(r.address, r.bytes, &mut w.scratch_pieces),
+                };
+                if dirty {
                     f |= load_flag::DIRTY_AT_START;
                 }
             }

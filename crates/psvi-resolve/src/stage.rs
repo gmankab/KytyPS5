@@ -265,6 +265,12 @@ pub struct ResolveStage<'p> {
     /// bytes the CPU never wrote (58 unflagged stages with stale descriptors on psvi-gold-1b
     /// frame 0, now 0).
     pub cpu_writes_clear_gpu: bool,
+    /// Command-processor data writes are overlaid on the walk's memory view in stream order
+    /// (`crate::overlay`; live path: they land in guest memory only at completion).
+    /// `PSVI_RESOLVE_CP_OVERLAY=1` at construction, or set before the first segment.
+    pub cp_overlay: bool,
+    ov_pending: Vec<crate::overlay::OvEntry>,
+    ov_settled: crate::overlay::Settled,
     windex: WriteIndex,
     locals: Vec<ResolvedSegment>,
 }
@@ -306,6 +312,9 @@ impl<'p> ResolveStage<'p> {
             serial_post: std::env::var_os("PSVI_RESOLVE_SERIAL_POST").is_some(),
             fast_post: false,
             cpu_writes_clear_gpu: std::env::var("PSVI_RESOLVE_CPU_CLEARS").as_deref() == Ok("1"),
+            cp_overlay: std::env::var("PSVI_RESOLVE_CP_OVERLAY").as_deref() == Ok("1"),
+            ov_pending: Vec::new(),
+            ov_settled: Default::default(),
             pt_writes_everywhere: std::env::var("PSVI_RESOLVE_PT_WRITES").as_deref() == Ok("all"),
             windex: WriteIndex::default(),
             locals: Vec::new(),
@@ -357,6 +366,9 @@ impl<'p> ResolveStage<'p> {
     /// Takes the state versions and snapshots of a scan segment (before its ops are resolved).
     pub fn add_segment(&mut self, out: &SegmentOutput) {
         self.snapshots.add_segment(out);
+        if self.cp_overlay {
+            self.ov_pending.extend(crate::overlay::collect(out));
+        }
     }
 
     /// A suspend point the GPU thread processed (frame boundary).
@@ -423,6 +435,22 @@ impl<'p> ResolveStage<'p> {
         if bytes != 0 {
             self.heap_changes
                 .push((address, address.saturating_add(bytes)));
+        }
+        // With the overlay its data writes are known (walks read them in stream order).
+        if self.cp_overlay {
+            let mut rest = Vec::new();
+            crate::overlay::uncovered(
+                &self.ov_settled,
+                &self.ov_pending,
+                (u32::MAX, u32::MAX),
+                address,
+                bytes,
+                &mut rest,
+            );
+            if rest.is_empty() {
+                self.counters.cp_known += 1;
+                return;
+            }
         }
         self.dirty.add(address, bytes);
         if let Some(log) = &mut self.write_log {
@@ -582,6 +610,55 @@ impl<'p> ResolveStage<'p> {
         mem: &dyn StageMemory,
         items: &[Item<'_>],
         out: &mut ResolvedSegment,
+        legacy: Option<&mut Vec<old::GuestAccess>>,
+    ) -> Vec<OpResult> {
+        let r = self.resolve_items_inner(mem, items, out, legacy);
+        // Overlay entries before every op still to come become settled bytes.
+        if let Some(last) = items.iter().map(|it| (it.id.segment, it.id.op)).max()
+            && !self.ov_pending.is_empty()
+        {
+            let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ov_pending)
+                .into_iter()
+                .partition(|e| e.pos <= last);
+            for e in done {
+                self.ov_settled.insert(e.address, &e.data);
+            }
+            self.ov_pending = rest;
+        }
+        r
+    }
+
+    /// Removes overlay bytes in `[a, b)` written by entries positioned before `writer` (a
+    /// shader write committed over them: the bytes are the GPU's again).
+    fn cut_overlay(&mut self, a: u64, b: u64, writer: (u32, u32)) {
+        if !self.cp_overlay || a >= b {
+            return;
+        }
+        self.ov_settled.remove(a, b);
+        self.ov_pending
+            .retain(|e| !(e.pos < writer && e.address < b && a < e.end()));
+    }
+
+    /// The consumer's report that the real command-processor writes of every segment up to
+    /// `segment` (seq) have landed in guest memory: their overlay entries are dropped (the
+    /// settled bytes are dropped wholesale when nothing is pending before it).
+    pub fn retire_cp_overlay(&mut self, segment: u32) {
+        self.ov_pending.retain(|e| e.pos.0 > segment);
+        if self.ov_pending.is_empty() {
+            self.ov_settled = Default::default();
+        }
+    }
+
+    /// Overlay size (settled intervals, pending entries).
+    pub fn cp_overlay_len(&self) -> (usize, usize) {
+        (self.ov_settled.len(), self.ov_pending.len())
+    }
+
+    fn resolve_items_inner(
+        &mut self,
+        mem: &dyn StageMemory,
+        items: &[Item<'_>],
+        out: &mut ResolvedSegment,
         mut legacy: Option<&mut Vec<old::GuestAccess>>,
     ) -> Vec<OpResult> {
         self.apply_heap_changes(mem);
@@ -618,6 +695,10 @@ impl<'p> ResolveStage<'p> {
                 dirty: &self.dirty,
                 gpu_pages: self.gpu_pages.as_ref(),
                 cpu_only: &self.cpu_only,
+            }),
+            overlay: self.cp_overlay.then_some(crate::overlay::OvRefs {
+                settled: &self.ov_settled,
+                pending: &self.ov_pending,
             }),
         };
         for w in self.workers.iter_mut() {
@@ -736,6 +817,13 @@ impl<'p> ResolveStage<'p> {
         ix.build(&bw);
         let dirty = &mut self.dirty;
         ix.union(|a, b| dirty.add_canonical(a, b - a));
+        if self.cp_overlay
+            && let Some(last) = items.iter().map(|it| (it.id.segment, it.id.op)).max()
+        {
+            for &(a, b, _) in &bw {
+                self.cut_overlay(a, b, last);
+            }
+        }
         let hook = self.post_pass_hook.filter(|_| self.post_hook_serial_only);
         if let Some(h) = hook {
             h("disable");
@@ -1095,6 +1183,10 @@ impl<'p> ResolveStage<'p> {
                 gpu_pages: self.gpu_pages.as_ref(),
                 cpu_only: &self.cpu_only,
             }),
+            overlay: self.cp_overlay.then_some(crate::overlay::OvRefs {
+                settled: &self.ov_settled,
+                pending: &self.ov_pending,
+            }),
         };
         let worker = &mut self.workers[w];
         if !self.fast_post && worker.ops.len() > 4096 {
@@ -1247,6 +1339,13 @@ impl<'p> ResolveStage<'p> {
             }
             for r in m.writes.get(&w.writes) {
                 self.dirty.add_clipped(r.address, r.bytes, &self.cpu_only);
+                if self.cp_overlay {
+                    let pos = (it.id.segment, it.id.op);
+                    self.ov_settled.remove(r.address, r.address + r.bytes);
+                    self.ov_pending.retain(|e| {
+                        !(e.pos < pos && e.address < r.address + r.bytes && r.address < e.end())
+                    });
+                }
                 if let Some(log) = &mut self.write_log {
                     log.push((r.address, r.address + r.bytes, it.index));
                 }
