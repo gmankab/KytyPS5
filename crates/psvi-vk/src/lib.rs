@@ -71,8 +71,9 @@ pub use commands::{
 };
 pub use compile::CompileContext;
 pub use context::{
-    ALLOW_REAL_GPU_ENV, Context, ContextConfig, DeviceContext, DeviceOptions, DevicePolicy,
-    HeapBudget, MemoryBudget, SurfaceSupport, ValidationLog, device_acceptable,
+    ALLOW_REAL_GPU_ENV, Context, ContextConfig, DEVICE_NAME_ENV, DeviceContext, DeviceOptions,
+    DevicePolicy, HeapBudget, MemoryBudget, SurfaceSupport, ValidationLog, device_acceptable,
+    device_name_selected,
 };
 pub use debug::{BreadcrumbState, Breadcrumbs};
 pub use descriptor::{

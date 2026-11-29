@@ -1,6 +1,6 @@
 // Build script for psvi-shader-sys.
 //
-// Finds the translator's static bundle (`libkyty_shader_bundle.a`) through KYTY_SHADER_LIB_DIR and
+// Finds the translator's static bundle (`libkyty_shader_bundle.a`, `kyty_shader_bundle.lib` on MSVC) through KYTY_SHADER_LIB_DIR and
 // its header through KYTY_SHADER_INCLUDE_DIR. When the library directory is unset (or the archive
 // is missing), the crate builds in STUB mode: every entry point returns
 // KYTY_SHADER_ERROR_UNSUPPORTED (or a neutral value), `AVAILABLE` is false, and tests skip.
@@ -24,7 +24,12 @@ fn main() {
     let mut abi_1_5 = env::var_os("CARGO_FEATURE_ABI_1_5").is_some();
 
     let lib_dir = env::var_os("KYTY_SHADER_LIB_DIR").map(PathBuf::from);
-    let archive = lib_dir.as_ref().map(|d| d.join("libkyty_shader_bundle.a"));
+    let archive_name = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        "kyty_shader_bundle.lib"
+    } else {
+        "libkyty_shader_bundle.a"
+    };
+    let archive = lib_dir.as_ref().map(|d| d.join(archive_name));
     let have_lib = archive.as_ref().is_some_and(|a| a.is_file());
 
     if let Some(inc) = env::var_os("KYTY_SHADER_INCLUDE_DIR").map(PathBuf::from) {
@@ -79,7 +84,7 @@ fn main() {
     } else {
         if lib_dir.is_some() {
             println!(
-                "cargo:warning=KYTY_SHADER_LIB_DIR is set but libkyty_shader_bundle.a is not there: building the stub"
+                "cargo:warning=KYTY_SHADER_LIB_DIR is set but {archive_name} is not there: building the stub"
             );
         }
         println!("cargo:rustc-cfg=kyty_shader_stub");

@@ -597,6 +597,7 @@ dependencies = [
  "psvi-capture",
  "psvi-ir",
  "thiserror",
+ "windows-sys",
 ]
 
 [[package]]
