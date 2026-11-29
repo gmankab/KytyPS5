@@ -129,6 +129,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     let mut b = SpirvBuilder::new();
     b.capability(cap::SHADER);
+    // SHCWAVE: a guest wave64 compute program on a 32-lane host subgroup runs as two 32-lane
+    // halves inside each host invocation (reference lane_count 2, SpirvEmitter.cpp:45-48): every
+    // IR instruction is emitted once per half with its own values; see `halves_order`.
+    let halves = ir.stage == Stage::Compute && ir.wave_size == 64 && ir.host_subgroup_size == 32;
+    if halves {
+        // spirvEmitterModule.cpp:857-867
+        b.capability(cap::GROUP_NON_UNIFORM);
+        b.capability(cap::GROUP_NON_UNIFORM_BALLOT);
+    }
     if ir.resources.uses_subgroup_ops {
         b.capability(cap::GROUP_NON_UNIFORM);
         b.capability(cap::GROUP_NON_UNIFORM_BALLOT);
@@ -278,11 +287,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             | IrOp::ImageQuerySize { .. }
             | IrOp::ImageQueryLod { .. } => Some("image operation (results not verified against the reference without a GPU)"),
             IrOp::BvhIntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
+            // SHC7: our read-first-lane carries no EXEC; with halves the lower half's first
+            // active host invocation is taken (the reference: first lane of the combined EXEC
+            // ballot, EmitReadFirstLane spirvEmitterFlow.cpp:933-937)
+            IrOp::SubgroupReadFirstLane(_) if halves => Some("read-first-lane with 32-lane halves (EXEC of the upper half not considered)"),
             IrOp::SubgroupBallot(_)
             | IrOp::SubgroupReadFirstLane(_)
             | IrOp::SubgroupShuffle(..)
             | IrOp::GetSubgroupLocalInvocationId
-                if ir.host_subgroup_size != 0 =>
+                if ir.host_subgroup_size != 0 && !halves =>
             {
                 Some("wave-level operation with a host subgroup size other than the wave size")
             }
@@ -294,6 +307,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         if let Some(g) = g {
             gaps.insert(g.into());
         }
+    }
+    // SHC7: lanes of the last wave past the workgroup start inactive (initial EXEC, frontend
+    // Translate.cpp:1146-1157); not lowered for the halves
+    if halves && ir.compute.workgroup_size.iter().map(|s| (*s).max(1)).product::<u32>() % 64 != 0 {
+        gaps.insert("partial wave with 32-lane halves (initial EXEC not lowered)".into());
     }
     // SHCBIND: the buffers that get a descriptor element, in resource order: those a buffer
     // operation accesses ("live", ShaderInfoCollection.cpp:296-315), not runtime-indexed table
@@ -604,14 +622,20 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // not they are read (CollectComputeInputs, ShaderInfoCollection.cpp:120-132)
     let ci = if ir.stage == Stage::Compute { ir.compute.inputs } else { None };
     let uses_lid = uses(&|o| matches!(o, IrOp::GetLocalInvocationId(_))) || ci.is_some_and(|c| c.thread_ids_num > 0);
-    let uses_wid = uses(&|o| matches!(o, IrOp::GetWorkgroupId(_))) || ci.is_some_and(|c| c.group_id.iter().any(|&g| g));
     let uses_gid = uses(&|o| matches!(o, IrOp::GetGlobalInvocationId(_))) || ci.is_some_and(|c| c.dispatch_thread_dimensions);
-    if ci.is_some_and(|c| c.thread_ids_num > 0 || c.tg_size_en) {
+    // SHCWAVE: the halves compute the global id from the workgroup id (spirvEmitterModule.cpp:526-530)
+    let uses_wid = uses(&|o| matches!(o, IrOp::GetWorkgroupId(_))) || ci.is_some_and(|c| c.group_id.iter().any(|&g| g)) || (halves && uses_gid);
+    // SHCWAVE: GetLocalInvocationId(3) is the flattened local invocation index; the halves read
+    // every compute input from it (spirvEmitterModule.cpp:524-531)
+    let uses_index = uses(&|o| matches!(o, IrOp::GetLocalInvocationId(3)));
+    let mut var_local_index = None;
+    if ci.is_some_and(|c| c.thread_ids_num > 0 || c.tg_size_en) || (ir.stage == Stage::Compute && (halves || uses_index)) {
         let ty_ptr_in_u32_li = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_u32]);
         let v = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32_li, v, storage::INPUT]);
         b.decorate(v, deco::BUILT_IN, &[builtin::LOCAL_INVOCATION_INDEX]);
         interfaces.push(v);
+        var_local_index = Some(v);
     }
     let uses_lane = uses(&|o| matches!(o, IrOp::GetSubgroupLocalInvocationId));
     if ir.stage == Stage::Compute && uses_lid {
@@ -890,11 +914,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         b.execution_mode(fn_main, 4461, &[64]);
     }
     if ir.stage == Stage::Compute {
-        b.execution_mode(
-            fn_main,
-            exec_mode::LOCAL_SIZE,
-            &ir.compute.workgroup_size,
-        );
+        let [sx, sy, sz] = ir.compute.workgroup_size;
+        // SHCWAVE: two guest lanes per host invocation (spirvEmitterModule.cpp:925-931)
+        let local = if halves { [(sx.max(1) * sy.max(1) * sz.max(1)).div_ceil(64) * 32, 1, 1] } else { [sx, sy, sz] };
+        b.execution_mode(fn_main, exec_mode::LOCAL_SIZE, &local);
     } else if ir.stage == Stage::Pixel {
         b.execution_mode(fn_main, exec_mode::ORIGIN_UPPER_LEFT, &[]);
         if var_out_depth.is_some() {
@@ -913,7 +936,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
     let mut val_map: HashMap<ValueId, u32> = HashMap::new();
     let mut f32_consts: HashMap<u32, u32> = HashMap::new();
-    type PhiPatch = (usize, Vec<(BlockId, ValueId)>, u32);
+    type PhiPatch = (usize, Vec<(BlockId, ValueId)>, u32, u8);
+    // SHCWAVE: the other half's values (swapped with `val_map` when the half changes)
+    let mut val_map_other: HashMap<ValueId, u32> = HashMap::new();
     let mut pending_phi_patches: Vec<PhiPatch> = Vec::new();
     // Label that ends each IR block (a predicated memory op splits a block, see IrOp::PredBegin).
     let mut exit_labels: Vec<u32> = block_labels.clone();
@@ -968,7 +993,13 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         let mut pred_inner: Option<(ValueId, psvi_shc_ir::IrType)> = None;
         let mut loop_merge_done = false;
 
-        for inst in &block.insts {
+        let mut cur_half = 0u8;
+        for (ii, half) in halves_order(&block.insts, halves) {
+            let inst = &block.insts[ii];
+            if half != cur_half {
+                std::mem::swap(&mut val_map, &mut val_map_other);
+                cur_half = half;
+            }
             match &inst.op {
                 IrOp::PredBegin(cond) => {
                     // A loop header keeps its OpLoopMerge in the header block: end the header
@@ -1082,6 +1113,33 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let id = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
                     id
+                }
+                IrOp::GetLocalInvocationId(axis) if halves || *axis == 3 => {
+                    // SHCWAVE: from the guest's local index; with halves host invocation h holds
+                    // guest index h + (h & ~31) + 32 * half (EmitLocalInvocationIndex,
+                    // spirvEmitterHelpers.cpp:163-176; EmitBuiltinU32, spirvEmitterFlow.cpp:25-45)
+                    let g = guest_index(&mut b, &mut u32_consts, &get_const_u32, var_local_index, ty_u32, c0, halves, cur_half);
+                    if *axis == 3 { g } else { local_axis(&mut b, &mut u32_consts, &get_const_u32, ir.compute.workgroup_size, g, *axis, ty_u32) }
+                }
+                IrOp::GetGlobalInvocationId(axis) if halves => {
+                    let g = guest_index(&mut b, &mut u32_consts, &get_const_u32, var_local_index, ty_u32, c0, halves, cur_half);
+                    let local = local_axis(&mut b, &mut u32_consts, &get_const_u32, ir.compute.workgroup_size, g, *axis, ty_u32);
+                    let ax = usize::from(*axis).min(2);
+                    match var_wg_id {
+                        Some(var) => {
+                            let v3 = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_v3u32, v3, var]);
+                            let grp = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, grp, v3, ax as u32]);
+                            let size = get_const_u32(&mut b, &mut u32_consts, ir.compute.workgroup_size[ax].max(1));
+                            let base = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_MUL, &[ty_u32, base, grp, size]);
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, id, local, base]);
+                            id
+                        }
+                        None => local,
+                    }
                 }
                 IrOp::GetLocalInvocationId(axis) => {
                     if let Some(var) = var_local_id {
@@ -1581,6 +1639,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_NOT_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
                     id
                 }
+                // SHC7: a whole-wave result: the upper half takes the lower half's
+                // (EmitDirectInstruction, spirvEmitterProgram.cpp:283-290)
+                IrOp::SubgroupReadFirstLane(_) if halves && cur_half == 1 => get(inst.id, &val_map_other),
                 IrOp::SubgroupReadFirstLane(a) => {
                     let id = b.alloc_id();
                     SpirvBuilder::emit_into(
@@ -1594,10 +1655,35 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     if let Some(var) = var_subgroup_local_id {
                         let id = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, var]);
-                        id
+                        if halves && cur_half == 1 {
+                            // SHCWAVE: the upper half's guest lanes are 32..63
+                            // (EmitSubgroupLocalInvocationId, spirvEmitterHelpers.cpp:105-113)
+                            let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                            let r = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, r, id, c32]);
+                            r
+                        } else {
+                            id
+                        }
                     } else {
                         c0
                     }
+                }
+                IrOp::SubgroupBallot(a) if halves => {
+                    // SHCWAVE: word 0 = the lower half's ballot, word 1 = the upper half's
+                    // (ValueEmitContext::Ballot, spirvEmitterProgram.cpp:521-543)
+                    let (p0, p1) = if cur_half == 0 { (get(*a, &val_map), get(*a, &val_map_other)) } else { (get(*a, &val_map_other), get(*a, &val_map)) };
+                    let lo = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::GROUP_NON_UNIFORM_BALLOT, &[ty_v4u32, lo, c3, p0]);
+                    let hi = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::GROUP_NON_UNIFORM_BALLOT, &[ty_v4u32, hi, c3, p1]);
+                    let lw = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, lw, lo, 0]);
+                    let hw = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, hw, hi, 0]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, id, lw, hw, c0, c0]);
+                    id
                 }
                 IrOp::SubgroupBallot(a) => {
                     let id = b.alloc_id();
@@ -1606,6 +1692,27 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         op::GROUP_NON_UNIFORM_BALLOT,
                         &[ty_v4u32, id, c3, get(*a, &val_map)],
                     );
+                    id
+                }
+                IrOp::SubgroupShuffle(val, lane) if halves => {
+                    // SHCWAVE: both halves' values shuffled by lane & 31, bit 5 of the guest lane
+                    // picks the half (ValueEmitContext::Shuffle, spirvEmitterProgram.cpp:565-588)
+                    let (v0, v1) = if cur_half == 0 { (get(*val, &val_map), get(*val, &val_map_other)) } else { (get(*val, &val_map_other), get(*val, &val_map)) };
+                    let l = get(*lane, &val_map);
+                    let c31 = get_const_u32(&mut b, &mut u32_consts, 31);
+                    let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                    let phys = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, phys, l, c31]);
+                    let lo = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::GROUP_NON_UNIFORM_SHUFFLE, &[ty_u32, lo, c3, v0, phys]);
+                    let hi = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::GROUP_NON_UNIFORM_SHUFFLE, &[ty_u32, hi, c3, v1, phys]);
+                    let bit = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, bit, l, c32]);
+                    let up = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, up, bit, c0]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, up, hi, lo]);
                     id
                 }
                 IrOp::SubgroupShuffle(val, lane) => {
@@ -2267,6 +2374,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     id
                 }
                 IrOp::SharedLoad { byte_offset } => {
+                    lds_lane_sync(&mut b, &mut u32_consts, &get_const_u32, halves, cur_half, c3, c2);
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
@@ -2280,6 +2388,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                 }
                 IrOp::SharedStore { byte_offset, value } => {
+                    lds_lane_sync(&mut b, &mut u32_consts, &get_const_u32, halves, cur_half, c3, c2);
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
@@ -2295,6 +2404,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     value,
                     compare,
                 } => {
+                    lds_lane_sync(&mut b, &mut u32_consts, &get_const_u32, halves, cur_half, c3, c2);
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
@@ -2908,7 +3018,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         incoming_vals.push((blk, val));
                     }
                     SpirvBuilder::emit_into(&mut b.functions, op::PHI, &operands);
-                    pending_phi_patches.push((start_word, incoming_vals, default_val));
+                    pending_phi_patches.push((start_word, incoming_vals, default_val, cur_half));
                     id
                 }
                 IrOp::Discard => {
@@ -2969,6 +3079,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             }
         }
 
+        if cur_half != 0 {
+            std::mem::swap(&mut val_map, &mut val_map_other);
+        }
         exit_labels[bi] = cur_label;
         // Structured merge hints & terminator
         if block.is_loop_header && !loop_merge_done {
@@ -3017,9 +3130,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     }
 
     // Back-patch OpPhi incoming SSA value IDs (needed for loop-header back-edges).
-    for (start_word, incoming_vals, default_val) in pending_phi_patches {
+    for (start_word, incoming_vals, default_val, half) in pending_phi_patches {
+        let map = if half == 0 { &val_map } else { &val_map_other };
         for (i, (blk, val)) in incoming_vals.into_iter().enumerate() {
-            b.functions[start_word + 3 + 2 * i] = val_map.get(&val).copied().unwrap_or(default_val);
+            b.functions[start_word + 3 + 2 * i] = map.get(&val).copied().unwrap_or(default_val);
             if let Some(&l) = exit_labels.get(blk.0 as usize) {
                 b.functions[start_word + 4 + 2 * i] = l;
             }
@@ -3048,6 +3162,80 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         dispatch_thread_dword,
         gaps: gaps.into_iter().collect(),
     })
+}
+
+/// SHCWAVE: (instruction index, half) in emission order. Without halves every instruction once.
+/// With halves every instruction twice (lower half, then upper half), a PredBegin..PredEnd span as
+/// a whole per half (its selection is per invocation and per half), and S_BARRIER, store
+/// completion and cache invalidate only once (EmitBlock, spirvEmitterProgram.cpp:341-361).
+fn halves_order(insts: &[psvi_shc_ir::IrInst], halves: bool) -> Vec<(usize, u8)> {
+    if !halves {
+        return (0..insts.len()).map(|i| (i, 0)).collect();
+    }
+    let mut out = Vec::with_capacity(insts.len() * 2);
+    let mut i = 0;
+    while i < insts.len() {
+        if matches!(insts[i].op, IrOp::PredBegin(_)) {
+            let end = (i + 1..insts.len()).find(|&j| matches!(insts[j].op, IrOp::PredEnd)).unwrap_or(insts.len() - 1);
+            for h in 0..2u8 {
+                out.extend((i..=end).map(|k| (k, h)));
+            }
+            i = end + 1;
+            continue;
+        }
+        out.push((i, 0));
+        if !matches!(insts[i].op, IrOp::Barrier { .. }) {
+            out.push((i, 1));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// SHCWAVE: the guest's local invocation index (see `halves_order`).
+#[allow(clippy::too_many_arguments)]
+fn guest_index(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k: &ConstFn, var: Option<u32>, ty_u32: u32, c0: u32, halves: bool, half: u8) -> u32 {
+    let Some(var) = var else { return c0 };
+    let h = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, h, var]);
+    if !halves {
+        return h;
+    }
+    let mask = k(b, consts, !31u32);
+    let base = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, base, h, mask]);
+    let s = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, s, h, base]);
+    if half == 0 {
+        return s;
+    }
+    let c32 = k(b, consts, 32);
+    let r = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, r, s, c32]);
+    r
+}
+
+/// SHCWAVE: local id component `axis` of guest index `g`: (g / prod(size[..axis])) % size[axis].
+fn local_axis(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k: &ConstFn, size: [u32; 3], g: u32, axis: u8, ty_u32: u32) -> u32 {
+    let ax = usize::from(axis).min(2);
+    let div: u32 = size[..ax].iter().map(|s| (*s).max(1)).product();
+    let c_div = k(b, consts, div);
+    let c_size = k(b, consts, size[ax].max(1));
+    let q = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_DIV, &[ty_u32, q, g, c_div]);
+    let r = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_MOD, &[ty_u32, r, q, c_size]);
+    r
+}
+
+/// SHCWAVE: with halves, a subgroup barrier with LDS acquire/release before each LDS access of
+/// the lower half orders the previous instruction's accesses of both halves (EmitLdsLaneSync,
+/// spirvEmitterMemory.cpp:815-832).
+fn lds_lane_sync(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k: &ConstFn, halves: bool, half: u8, c3: u32, c2: u32) {
+    if halves && half == 0 {
+        let sem = k(b, consts, 0x108);
+        SpirvBuilder::emit_into(&mut b.functions, op::CONTROL_BARRIER, &[c3, c2, sem]);
+    }
 }
 
 /// Interns a u32 constant (the emitter's constant cache).
