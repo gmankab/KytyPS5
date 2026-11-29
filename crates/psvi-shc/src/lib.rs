@@ -198,6 +198,10 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
     }
     let mut ir = translate_program(&decoded, &cfg)?;
     ir.push_window = input.reference.push_window;
+    if input.stage == Stage::Pixel {
+        // SHCBIND: interpolator mapping and render-target classes for the stage interface
+        ir.pixel = psvi_shc_ir::pixel::PixelInputInfo::parse(input.reference.input_info);
+    }
     // buffer strides (and later image kinds) by the reference's resource index
     ir.specialization = psvi_shc_ir::spec::Specialization::decode(input.reference.specialization);
     if ir.specialization.is_none() {

@@ -31,6 +31,8 @@ pub mod op {
     pub const CONSTANT_TRUE: u16 = 41;
     pub const CONSTANT_FALSE: u16 = 42;
     pub const CONSTANT: u16 = 43;
+    pub const CONSTANT_NULL: u16 = 46;
+    pub const ALL: u16 = 155;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
     pub const VARIABLE: u16 = 59;
@@ -42,7 +44,10 @@ pub mod op {
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const SAMPLED_IMAGE: u16 = 86;
+    pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+    pub const IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
     pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE_GATHER: u16 = 96;
     pub const IMAGE_DREF_GATHER: u16 = 97;
@@ -164,6 +169,7 @@ pub mod cap {
     pub const SHADER: u32 = 1;
     pub const INT64: u32 = 11;
     pub const IMAGE_QUERY: u32 = 50;
+    pub const CLIP_DISTANCE: u32 = 32;
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
@@ -193,6 +199,8 @@ pub mod deco {
     pub const RESTRICT: u32 = 19;
     pub const NO_CONTRACTION: u32 = 42;
     pub const LOCATION: u32 = 30;
+    pub const FLAT: u32 = 14;
+    pub const NO_PERSPECTIVE: u32 = 13;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
@@ -201,6 +209,7 @@ pub mod deco {
 /// SPIR-V built-in IDs.
 pub mod builtin {
     pub const POSITION: u32 = 0;
+    pub const CLIP_DISTANCE: u32 = 3;
     pub const FRAG_COORD: u32 = 15;
     pub const FRAG_DEPTH: u32 = 22;
     pub const WORKGROUP_ID: u32 = 26;
@@ -222,6 +231,7 @@ pub mod exec_model {
 pub mod exec_mode {
     pub const ORIGIN_UPPER_LEFT: u32 = 7;
     pub const DEPTH_REPLACING: u32 = 12;
+    pub const EARLY_FRAGMENT_TESTS: u32 = 9;
     pub const LOCAL_SIZE: u32 = 17;
 }
 
@@ -271,6 +281,9 @@ impl SpirvBuilder {
     }
 
     pub fn capability(&mut self, c: u32) {
+        if self.capabilities.chunks(2).any(|w| w.get(1) == Some(&c)) {
+            return;
+        }
         Self::emit_into(&mut self.capabilities, op::CAPABILITY, &[c]);
     }
 

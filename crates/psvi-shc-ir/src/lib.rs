@@ -8,6 +8,7 @@ pub mod cfg;
 pub mod ir;
 pub mod mesh; // mesh stage (SHCMESH)
 pub mod opt;
+pub mod pixel; // pixel input info (SHCBIND)
 pub mod spec;
 pub mod srt;
 pub mod structurize;

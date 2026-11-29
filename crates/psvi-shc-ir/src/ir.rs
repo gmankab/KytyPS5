@@ -984,6 +984,10 @@ pub struct IrProgram {
     /// Mesh/primitive stage launch facts (SHCMESH; `Stage::Mesh` only).
     #[serde(default)]
     pub mesh: Option<crate::mesh::MeshInputInfo>,
+    /// Pixel stage input info (SHCBIND; `Stage::Pixel` only): interpolator mapping, render
+    /// target classes, early fragment tests.
+    #[serde(default)]
+    pub pixel: Option<crate::pixel::PixelInputInfo>,
 }
 
 impl IrProgram {

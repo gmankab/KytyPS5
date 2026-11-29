@@ -10,6 +10,7 @@
 
 pub mod builder;
 pub mod legalize;
+pub mod images; // image/sampler declarations and operations (SHCBIND)
 pub mod mesh; // mesh/primitive stage (SHCMESH)
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
@@ -464,107 +465,25 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         descriptor_mask |= 1u64 << KIND_BDA_PAGETABLE;
     }
 
-    // Image & Sampler descriptor variables (2D sampled / storage images & samplers)
-    let mut var_images: Vec<(u32, u32, bool)> = Vec::new(); // (var_id, ty_img, is_storage)
-    // images accessed atomically are declared as 32-bit unsigned storage images (R32ui), so the
-    // texel pointer's type matches; their loads/stores use uint texels
-    let mut uint_images: Vec<bool> = Vec::new();
-    let mut ty_sampled_image_2d = 0u32;
-    let mut ty_sampler_id = 0u32;
-    let mut var_samplers: Vec<u32> = Vec::new();
-    if !ir.resources.images.is_empty() {
-        let ty_img_sampled_2d = b.alloc_id();
-        // OpTypeImage SampledType=f32 Dim=1(2D) Depth=0 Arrayed=0 MS=0 Sampled=1 Format=0(Unknown)
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_IMAGE,
-            &[ty_img_sampled_2d, ty_f32, 1, 0, 0, 0, 1, 0],
-        );
-        let ty_ptr_img_sampled = b.alloc_id();
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_POINTER,
-            &[ty_ptr_img_sampled, storage::UNIFORM_CONSTANT, ty_img_sampled_2d],
-        );
-        let ty_img_storage_2d = b.alloc_id();
-        // Sampled=2 (storage), Format=1 (Rgba32f)
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_IMAGE,
-            &[ty_img_storage_2d, ty_f32, 1, 0, 0, 0, 2, 1],
-        );
-        let ty_ptr_img_storage = b.alloc_id();
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_POINTER,
-            &[ty_ptr_img_storage, storage::UNIFORM_CONSTANT, ty_img_storage_2d],
-        );
-        ty_sampled_image_2d = b.alloc_id();
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_SAMPLED_IMAGE,
-            &[ty_sampled_image_2d, ty_img_sampled_2d],
-        );
-
-        let ty_img_storage_u32 = b.alloc_id();
-        // Sampled=2 (storage), Format=33 (R32ui)
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_IMAGE,
-            &[ty_img_storage_u32, ty_u32, 1, 0, 0, 0, 2, 33],
-        );
-        let ty_ptr_img_storage_u32 = b.alloc_id();
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_POINTER,
-            &[ty_ptr_img_storage_u32, storage::UNIFORM_CONSTANT, ty_img_storage_u32],
-        );
-        for img in &ir.resources.images {
-            let kind = img.binding_kind.min((BINDING_KIND_COUNT - 1) as u32);
-            descriptor_counts[kind as usize] += 1;
-            descriptor_mask |= 1u64 << kind;
-            let is_storage = img.access.written || img.access.atomic;
-            uint_images.push(img.access.atomic);
-            let (ty_ptr, ty_img) = if img.access.atomic {
-                (ty_ptr_img_storage_u32, ty_img_storage_u32)
-            } else if is_storage {
-                (ty_ptr_img_storage, ty_img_storage_2d)
-            } else {
-                (ty_ptr_img_sampled, ty_img_sampled_2d)
-            };
-            let var = b.alloc_id();
-            SpirvBuilder::emit_into(
-                &mut b.types_globals,
-                op::VARIABLE,
-                &[ty_ptr, var, storage::UNIFORM_CONSTANT],
-            );
-            b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
-            b.decorate(var, deco::BINDING, &[native_binding(ir.stage, kind)]);
-            var_images.push((var, ty_img, is_storage));
-        }
-    }
-    if !ir.resources.samplers.is_empty() {
-        ty_sampler_id = b.alloc_id();
-        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_SAMPLER, &[ty_sampler_id]);
-        let ty_ptr_sampler = b.alloc_id();
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_POINTER,
-            &[ty_ptr_sampler, storage::UNIFORM_CONSTANT, ty_sampler_id],
-        );
-        descriptor_counts[KIND_SAMPLERS as usize] = ir.resources.samplers.len() as u32;
-        descriptor_mask |= 1u64 << KIND_SAMPLERS;
-        for _ in &ir.resources.samplers {
-            let var = b.alloc_id();
-            SpirvBuilder::emit_into(
-                &mut b.types_globals,
-                op::VARIABLE,
-                &[ty_ptr_sampler, var, storage::UNIFORM_CONSTANT],
-            );
-            b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
-            b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_SAMPLERS)]);
-            var_samplers.push(var);
-        }
+    // Images and samplers as the backend binds them: one array per reference binding kind and
+    // one sampler array (SHCBIND; see images.rs for the reference citations).
+    let mut img_types = images::TypeCache::default();
+    img_types.seed(op::TYPE_VECTOR, &[ty_u32, 2], ty_v2u32);
+    img_types.seed(op::TYPE_VECTOR, &[ty_f32, 2], ty_v2f32);
+    img_types.seed(op::TYPE_VECTOR, &[ty_u32, 3], ty_v3u32);
+    img_types.seed(op::TYPE_VECTOR, &[ty_u32, 4], ty_v4u32);
+    img_types.seed(op::TYPE_VECTOR, &[ty_f32, 4], ty_v4f32);
+    let mut imgs = images::ImageDecls::declare(
+        &mut b,
+        ir,
+        images::Base { ty_u32, ty_i32, ty_f32, ty_v4f32, ty_v4u32 },
+        img_types,
+        &mut u32_consts,
+        &mut descriptor_counts,
+        &mut descriptor_mask,
+    );
+    for g in imgs.gaps(ir) {
+        gaps.insert(g.into());
     }
 
     // Stage interface built-ins
@@ -613,8 +532,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut var_instance_id = None;
     let mut var_frag_coord = None;
     let mut var_out_pos = None;
+    let mut var_out_clip: Option<u32> = None;
     let mut var_out_depth = None;
-    let mut var_out_colors: HashMap<u32, u32> = HashMap::new();
+    let mut var_out_colors: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut var_in_attrs: HashMap<u32, u32> = HashMap::new();
     let mut var_out_params: HashMap<u32, u32> = HashMap::new();
 
     // built-ins are declared only when the program reads them (reference: inputs collected
@@ -658,11 +579,30 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         interfaces.push(iid);
         var_instance_id = Some(iid);
 
-        let pos = b.alloc_id();
-        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_out_v4f32, pos, storage::OUTPUT]);
-        b.decorate(pos, deco::BUILT_IN, &[builtin::POSITION]);
-        interfaces.push(pos);
-        var_out_pos = Some(pos);
+        // Position in a gl_PerVertex block, and one clip distance for the zero-position guard
+        // (SHCBIND; PerVertexType spirvEmitterModule.cpp:208-214, DefineOutputs :661-686)
+        if uses(&|o| matches!(o, IrOp::ExportPosition(_))) {
+            let ty_pv = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[ty_pv, ty_v4f32]);
+            b.member_decorate(ty_pv, 0, deco::BUILT_IN, &[builtin::POSITION]);
+            b.decorate(ty_pv, deco::BLOCK, &[]);
+            let ty_ptr_pv = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[ty_ptr_pv, storage::OUTPUT, ty_pv]);
+            let pos = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_pv, pos, storage::OUTPUT]);
+            interfaces.push(pos);
+            var_out_pos = Some(pos);
+            let ty_clip = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_clip, ty_f32, c1]);
+            let ty_ptr_clip = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[ty_ptr_clip, storage::OUTPUT, ty_clip]);
+            let clip = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_clip, clip, storage::OUTPUT]);
+            b.decorate(clip, deco::BUILT_IN, &[builtin::CLIP_DISTANCE]);
+            b.capability(cap::CLIP_DISTANCE);
+            interfaces.push(clip);
+            var_out_clip = Some(clip);
+        }
     } else if ir.stage == Stage::Pixel {
         let fc = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v4f32, fc, storage::INPUT]);
@@ -724,18 +664,64 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     for block in &ir.blocks {
         for inst in &block.insts {
             match inst.op {
-                IrOp::ExportColor { target, .. } => {
-                    var_out_colors.entry(target).or_insert_with(|| {
-                        let v = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.types_globals,
-                            op::VARIABLE,
-                            &[ty_ptr_out_v4f32, v, storage::OUTPUT],
-                        );
-                        b.decorate(v, deco::LOCATION, &[target]);
-                        interfaces.push(v);
-                        v
-                    });
+                IrOp::ExportColor { target, .. } if !var_out_colors.contains_key(&target) => {
+                    // SHCBIND: the render target of the export (ShaderPixelExportTarget via
+                    // CollectOutput, ShaderInfoCollection.cpp:243-257) and its class (MrtOutputType,
+                    // spirvEmitterAnalysis.cpp:35-40; packed UNorm stores its encoded bits,
+                    // spirvEmitterModule.cpp:726-735)
+                    let (location, ty) = match ir.pixel {
+                        Some(p) => match p.export_target(target) {
+                            None => {
+                                var_out_colors.insert(target, (0, 0));
+                                continue;
+                            }
+                            Some(t) => {
+                                let bit = 1u8 << t.min(7);
+                                let ty = if p.target_packed_unorm_mask & bit != 0 {
+                                    gaps.insert("packed UNorm render-target encoding not lowered".into());
+                                    ty_v4u32
+                                } else if p.target_sint_mask & bit != 0 {
+                                    imgs.vec(&mut b, ty_i32, 4)
+                                } else if p.target_uint_mask & bit != 0 {
+                                    ty_v4u32
+                                } else {
+                                    ty_v4f32
+                                };
+                                if p.dual_source_blending || p.alpha_blend_source != 0 {
+                                    gaps.insert("dual-source / alpha-source blending exports not lowered".into());
+                                }
+                                (t, ty)
+                            }
+                        },
+                        None => (target, ty_v4f32),
+                    };
+                    let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::OUTPUT, ty]);
+                    let v = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::OUTPUT]);
+                    b.decorate(v, deco::LOCATION, &[location]);
+                    interfaces.push(v);
+                    var_out_colors.insert(target, (v, ty));
+                }
+                IrOp::LoadInputAttr { location: attr, .. } if ir.stage == Stage::Pixel && !var_in_attrs.contains_key(&attr) => {
+                    // SHCBIND: pixel parameter inputs (DefineInputs, spirvEmitterModule.cpp:532-608):
+                    // vec4 at ShaderPixelParameterLocation, Flat / NoPerspective as the input
+                    // info says; per-vertex (barycentric) inputs are not lowered
+                    let Some(p) = ir.pixel.filter(|p| attr < p.input_num && !p.per_vertex(attr)) else {
+                        var_in_attrs.insert(attr, 0);
+                        continue;
+                    };
+                    let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_v4f32]);
+                    let v = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::INPUT]);
+                    let flat = p.is_flat(attr);
+                    if flat {
+                        b.decorate(v, deco::FLAT, &[]);
+                    } else if p.ps_no_perspective {
+                        b.decorate(v, deco::NO_PERSPECTIVE, &[]);
+                    }
+                    b.decorate(v, deco::LOCATION, &[p.location(attr)]);
+                    interfaces.push(v);
+                    var_in_attrs.insert(attr, v);
                 }
                 IrOp::ExportParam { location, .. } => {
                     var_out_params.entry(location).or_insert_with(|| {
@@ -750,7 +736,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         v
                     });
                 }
-                IrOp::ExportDepth(_) if var_out_depth.is_none() => {
+                IrOp::ExportDepth(_) if var_out_depth.is_none() && ir.pixel.is_none_or(|p| p.ps_depth_export_enable) => {
                     let v = b.alloc_id();
                     SpirvBuilder::emit_into(
                         &mut b.types_globals,
@@ -809,6 +795,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         b.execution_mode(fn_main, exec_mode::ORIGIN_UPPER_LEFT, &[]);
         if var_out_depth.is_some() {
             b.execution_mode(fn_main, exec_mode::DEPTH_REPLACING, &[]);
+        }
+        if ir.pixel.is_some_and(|p| p.ps_early_z) {
+            // SHCBIND: spirvEmitterModule.cpp:963-965
+            b.execution_mode(fn_main, exec_mode::EARLY_FRAGMENT_TESTS, &[]);
         }
     }
 
@@ -2272,98 +2262,75 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                     0
                 }
-                IrOp::ImageLoad { image, coords, .. } => {
-                    if let Some(&(var, ty_img, is_storage)) = var_images.get(image.0 as usize) {
-                        let img_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, var]);
-                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
-                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
-                        let coord = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, coord, cx, cy]);
+                IrOp::ImageLoad { image, coords, lod } => {
+                    // OpImageFetch (sampled) / OpImageRead (storage) with the kind's texel type
+                    // (spirvEmitterImage.cpp ImageLoad paths; CoordU32 :181-196, LodU32 :198-203)
+                    let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let lod_id = lod.map(|v| get(v, &val_map));
+                    if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                        let coord = imgs.coord_u32(&mut b, &mut u32_consts, &s, &guest);
+                        let sample = guest.get(s.info.coords as usize).copied().unwrap_or(c0);
+                        let tt = imgs.texel_type(&mut b, &s);
                         let id = b.alloc_id();
-                        // storage images are read with OpImageRead, sampled ones fetched
-                        let read_op = if is_storage { op::IMAGE_READ } else { op::IMAGE_FETCH };
-                        if uint_images.get(image.0 as usize).copied().unwrap_or(false) {
-                            let u = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, read_op, &[ty_v4u32, u, img_val, coord]);
-                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4f32, id, u]);
-                        } else {
-                            SpirvBuilder::emit_into(&mut b.functions, read_op, &[ty_v4f32, id, img_val, coord]);
+                        let opc = if s.storage { op::IMAGE_READ } else { op::IMAGE_FETCH };
+                        let mut ops = vec![tt, id, img_val, coord];
+                        if s.info.ms {
+                            ops.extend([0x40, sample]); // Sample
+                        } else if !s.storage {
+                            let l = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, l, lod_id.unwrap_or(c0)]);
+                            ops.extend([0x2, l]); // Lod
                         }
-                        id
+                        if s.storage && !s.atomic {
+                            imgs.caps.insert(images::cap::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
+                        }
+                        SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
+                        imgs.texel_to_bits(&mut b, &s, id)
                     } else {
-                        c0
+                        let z = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                        z
                     }
                 }
-                IrOp::ImageStore {
-                    image,
-                    coords,
-                    values,
-                    ..
-                } => {
-                    if let Some(&(var, ty_img, _)) = var_images.get(image.0 as usize) {
-                        let img_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, var]);
-                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
-                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
-                        let coord = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, coord, cx, cy]);
-                        let mut fvals = [c_f0; 4];
-                        for (i, slot) in fvals.iter_mut().enumerate() {
-                            if let Some(&v) = values.get(i) {
-                                let fid = b.alloc_id();
-                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fid, get(v, &val_map)]);
-                                *slot = fid;
-                            }
-                        }
-                        let texel = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v4f32, texel, fvals[0], fvals[1], fvals[2], fvals[3]],
-                        );
-                        let texel = if uint_images.get(image.0 as usize).copied().unwrap_or(false) {
-                            let u = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4u32, u, texel]);
-                            u
-                        } else {
-                            texel
+                IrOp::ImageStore { image, coords, values, .. } => {
+                    // OpImageWrite of a four-component texel of the kind's class
+                    // (EmitStorageImageWrite, spirvEmitterAnalysis.cpp:228-251)
+                    let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let vals: Vec<u32> = values.iter().map(|v| get(*v, &val_map)).collect();
+                    if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                        let coord = imgs.coord_u32(&mut b, &mut u32_consts, &s, &guest);
+                        let scalar = match s.numeric_class {
+                            images::numeric::UINT => ty_u32,
+                            images::numeric::SINT => ty_i32,
+                            _ => ty_f32,
                         };
-                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_WRITE, &[img_val, coord, texel]);
+                        let zero = if scalar == ty_f32 { c_f0 } else { c0 };
+                        let comps: Vec<u32> = (0..4).map(|i| vals.get(i).copied().unwrap_or(zero)).collect();
+                        let texel = imgs.construct(&mut b, scalar, &comps);
+                        let mut ops = vec![img_val, coord, texel];
+                        if s.info.ms {
+                            ops.extend([0x40, guest.get(s.info.coords as usize).copied().unwrap_or(c0)]);
+                        }
+                        if !s.atomic {
+                            imgs.caps.insert(images::cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+                        }
+                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_WRITE, &ops);
                     }
                     0
                 }
-                IrOp::ImageAtomic {
-                    image,
-                    coords,
-                    op: aop,
-                    value,
-                    compare,
-                } => {
-                    if let Some(&(ivar, _, _)) = var_images.get(image.0 as usize) {
-                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
-                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
-                        let coord = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v2u32, coord, cx, cy],
-                        );
+                IrOp::ImageAtomic { image, coords, op: aop, value, compare } => {
+                    let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let slot = imgs.slot(image.0).filter(|s| s.atomic);
+                    let ptr = if slot.is_some() { imgs.image_pointer(&mut b, &mut u32_consts, image.0) } else { None };
+                    if let (Some(s), Some((ptr, _))) = (slot, ptr) {
+                        let coord = imgs.coord_u32(&mut b, &mut u32_consts, &s, &guest);
                         let texel_ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::IMAGE_TEXEL_POINTER,
-                            &[ty_ptr_img_u32, texel_ptr, ivar, coord, c0],
-                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_TEXEL_POINTER, &[ty_ptr_img_u32, texel_ptr, ptr, coord, c0]);
                         let id = b.alloc_id();
                         let val_id = get(*value, &val_map);
                         if *aop == AtomicOp::CmpSwap {
                             let cmp_id = compare.map_or(c0, |v| get(v, &val_map));
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                op::ATOMIC_COMPARE_EXCHANGE,
-                                &[ty_u32, id, texel_ptr, c1, c0, c0, val_id, cmp_id],
-                            );
+                            SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, id, texel_ptr, c1, c0, c0, val_id, cmp_id]);
                         } else {
                             let spv_op = match aop {
                                 AtomicOp::Add => op::ATOMIC_I_ADD,
@@ -2377,207 +2344,165 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 AtomicOp::Or => op::ATOMIC_OR,
                                 _ => op::ATOMIC_XOR,
                             };
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                spv_op,
-                                &[ty_u32, id, texel_ptr, c1, c0, val_id],
-                            );
+                            SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, texel_ptr, c1, c0, val_id]);
                         }
                         id
                     } else {
                         c0
                     }
                 }
-                IrOp::ImageSample {
-                    image,
-                    sampler,
-                    coords,
-                    ..
-                } => {
-                    if let (Some(&(ivar, ty_img, false)), Some(&svar)) = (
-                        var_images.get(image.0 as usize),
-                        var_samplers.get(sampler.0 as usize),
-                    ) {
-                        let img_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
-                        let samp_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_sampler_id, samp_val, svar]);
+                IrOp::ImageSample { image, sampler, coords, lod, bias, dref } => {
+                    // (EmitImageSample, spirvEmitterImage.cpp; CoordF32 :150-175): implicit LOD
+                    // only in the pixel stage, depth compare returns (d, 0, 0, 0)
+                    let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let (lod, bias, dref) = (lod.map(|v| get(v, &val_map)), bias.map(|v| get(v, &val_map)), dref.map(|v| get(v, &val_map)));
+                    let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage);
+                    let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
+                    if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
                         let combined = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::SAMPLED_IMAGE,
-                            &[ty_sampled_image_2d, combined, img_val, samp_val],
-                        );
-                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
-                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
-                        let fx = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fx, cx]);
-                        let fy = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fy, cy]);
-                        let coord = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, coord, fx, fy]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
+                        let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &s, &guest);
+                        let fbits = |b: &mut SpirvBuilder, v: u32| {
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, v]);
+                            id
+                        };
+                        let implicit = ir.stage == Stage::Pixel && lod.is_none();
+                        let mut operands: Vec<u32> = Vec::new();
+                        let mask = if implicit {
+                            if let Some(bv) = bias {
+                                operands.push(fbits(&mut b, bv));
+                                0x1 // Bias
+                            } else {
+                                0
+                            }
+                        } else {
+                            operands.push(lod.map_or(c_f0, |l| fbits(&mut b, l)));
+                            0x2 // Lod
+                        };
                         let id = b.alloc_id();
-                        // ImageOperands::Lod (0x2), lod = 0.0
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::IMAGE_SAMPLE_EXPLICIT_LOD,
-                            &[ty_v4f32, id, combined, coord, 0x2, c_f0],
-                        );
-                        id
+                        let tt = imgs.texel_type(&mut b, &s);
+                        if s.depth {
+                            let d = dref.map_or(c_f0, |d| fbits(&mut b, d));
+                            let opc = if implicit { op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD } else { op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD };
+                            let mut ops = vec![ty_f32, id, combined, coord, d];
+                            if mask != 0 {
+                                ops.push(mask);
+                                ops.extend(&operands);
+                            }
+                            SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, v, id, c_f0, c_f0, c_f0]);
+                            v
+                        } else {
+                            let opc = if implicit { op::IMAGE_SAMPLE_IMPLICIT_LOD } else { op::IMAGE_SAMPLE_EXPLICIT_LOD };
+                            let mut ops = vec![tt, id, combined, coord];
+                            if mask != 0 {
+                                ops.push(mask);
+                                ops.extend(&operands);
+                            }
+                            SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
+                            imgs.texel_to_bits(&mut b, &s, id)
+                        }
                     } else {
-                        // not representable on this layout (storage image sampled): zero
                         let z = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
                         z
                     }
                 }
-                IrOp::ImageGather4 {
-                    image,
-                    sampler,
-                    coords,
-                    component,
-                    dref,
-                } => {
-                    if let (Some(&(ivar, ty_img, false)), Some(&svar)) = (
-                        var_images.get(image.0 as usize),
-                        var_samplers.get(sampler.0 as usize),
-                    ) {
-                        let img_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
-                        let samp_val = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::LOAD,
-                            &[ty_sampler_id, samp_val, svar],
-                        );
+                IrOp::ImageGather4 { image, sampler, coords, component, dref } => {
+                    let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let dref = dref.map(|v| get(v, &val_map));
+                    let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && s.info.spirv_dim == 1);
+                    let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
+                    if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
                         let combined = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::SAMPLED_IMAGE,
-                            &[ty_sampled_image_2d, combined, img_val, samp_val],
-                        );
-                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
-                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
-                        let fx = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fx, cx]);
-                        let fy = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fy, cy]);
-                        let coord = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v2f32, coord, fx, fy],
-                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
+                        let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &s, &guest);
+                        let tt = imgs.texel_type(&mut b, &s);
                         let id = b.alloc_id();
-                        if let Some(dr) = *dref {
-                            let dref_f = b.alloc_id();
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                op::BITCAST,
-                                &[ty_f32, dref_f, get(dr, &val_map)],
-                            );
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                op::IMAGE_DREF_GATHER,
-                                &[ty_v4f32, id, combined, coord, dref_f],
-                            );
+                        if s.depth {
+                            let d = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, d, dref.unwrap_or(c0)]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_DREF_GATHER, &[ty_v4f32, id, combined, coord, d]);
+                            id
                         } else {
                             let comp_c = get_const_u32(&mut b, &mut u32_consts, u32::from(*component));
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                op::IMAGE_GATHER,
-                                &[ty_v4f32, id, combined, coord, comp_c],
-                            );
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_GATHER, &[tt, id, combined, coord, comp_c]);
+                            imgs.texel_to_bits(&mut b, &s, id)
                         }
-                        id
                     } else {
-                        // not representable on this layout (storage image sampled): zero
                         let z = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
                         z
                     }
                 }
                 IrOp::ImageQuerySize { image, lod } => {
-                    if let Some(&(ivar, ty_img, is_storage)) = var_images.get(image.0 as usize) {
-                        let img_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
-                        let sz2 = b.alloc_id();
-                        if is_storage {
-                            // storage images have no level of detail
-                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_SIZE, &[ty_v2u32, sz2, img_val]);
+                    // QueryDimensions (spirvEmitterImage.cpp:297-326): guest components (a 1D
+                    // image's host height skipped), levels when not multisampled
+                    let lod_id = get(*lod, &val_map);
+                    if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                        let n = s.info.host_coords();
+                        let size_ty = imgs.vec(&mut b, ty_u32, n);
+                        let size = b.alloc_id();
+                        let with_lod = !s.info.ms && !s.storage;
+                        if with_lod {
+                            let l = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, l, lod_id]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_SIZE_LOD, &[size_ty, size, img_val, l]);
                         } else {
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                op::IMAGE_QUERY_SIZE_LOD,
-                                &[ty_v2u32, sz2, img_val, get(*lod, &val_map)],
-                            );
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_SIZE, &[size_ty, size, img_val]);
                         }
-                        let w = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, w, sz2, 0]);
-                        let h = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, h, sz2, 1]);
-                        let levels = if is_storage {
-                            c1
-                        } else {
-                            let levels = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LEVELS, &[ty_u32, levels, img_val]);
-                            levels
-                        };
+                        let mut r = [c0, c0, c0, c0];
+                        for (i, slot) in r.iter_mut().enumerate().take(s.info.coords as usize) {
+                            let comp = if s.info.one_dim && i != 0 { i as u32 + 1 } else { i as u32 };
+                            *slot = if n == 1 {
+                                size
+                            } else {
+                                let e = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, e, size, comp]);
+                                e
+                            };
+                        }
+                        if !s.info.ms {
+                            r[3] = if s.storage {
+                                c1
+                            } else {
+                                let lv = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LEVELS, &[ty_u32, lv, img_val]);
+                                lv
+                            };
+                        }
                         let id = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v4u32, id, w, h, c1, levels],
-                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, id, r[0], r[1], r[2], r[3]]);
                         id
                     } else {
-                        c0
+                        let z = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, z, c0, c0, c0, c0]);
+                        z
                     }
                 }
-                IrOp::ImageQueryLod {
-                    image,
-                    sampler,
-                    coords,
-                } => {
-                    if let (Some(&(ivar, ty_img, false)), Some(&svar)) = (
-                        var_images.get(image.0 as usize),
-                        var_samplers.get(sampler.0 as usize),
-                    ) {
-                        let img_val = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
-                        let samp_val = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::LOAD,
-                            &[ty_sampler_id, samp_val, svar],
-                        );
+                IrOp::ImageQueryLod { image, sampler, coords } => {
+                    let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && !s.info.ms);
+                    let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
+                    if let (Some((img_val, s, k)), Some(samp_val), true) = (loaded, samp, ir.stage == Stage::Pixel) {
                         let combined = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::SAMPLED_IMAGE,
-                            &[ty_sampled_image_2d, combined, img_val, samp_val],
-                        );
-                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
-                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
-                        let fx = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fx, cx]);
-                        let fy = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fy, cy]);
-                        let coord = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v2f32, coord, fx, fy],
-                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
+                        // the query takes the spatial coordinates only (no layer)
+                        let mut ss = s;
+                        if ss.info.arrayed {
+                            ss.info.coords -= 1;
+                            ss.cube = false;
+                        }
+                        let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &ss, &guest);
                         let id = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::IMAGE_QUERY_LOD,
-                            &[ty_v2f32, id, combined, coord],
-                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LOD, &[ty_v2f32, id, combined, coord]);
                         id
                     } else {
-                        c0
+                        let z = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, z, c_f0, c_f0]);
+                        z
                     }
                 }
                 IrOp::BvhIntersectRay {
@@ -2686,17 +2611,36 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             op::COMPOSITE_CONSTRUCT,
                             &[ty_v4f32, v4, get(vals[0], &val_map), get(vals[1], &val_map), get(vals[2], &val_map), get(vals[3], &val_map)],
                         );
-                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
+                        if let Some(clip) = var_out_clip {
+                            // zero-position clip guard (spirvEmitterFlow.cpp:662-684): -1 when
+                            // the position is all zero, else 0
+                            let ty_bv4 = imgs.vec(&mut b, ty_bool, 4);
+                            let zero4 = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_NULL, &[ty_v4f32, zero4]);
+                            let eq = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_EQUAL, &[ty_bv4, eq, v4, zero4]);
+                            let all = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ALL, &[ty_bool, all, eq]);
+                            let m1 = get_f32_const(&mut b, &mut f32_consts, (-1.0f32).to_bits());
+                            let d = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_f32, d, all, m1, c_f0]);
+                            let p = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_out_f32, p, clip, c0]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[p, d]);
+                        }
+                        let p = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_out_v4f32, p, var, c0]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[p, v4]);
                     }
                     0
                 }
                 IrOp::ExportColor { target, values } => {
-                    if let Some(&var) = var_out_colors.get(target) {
+                    if let Some(&(var, ty)) = var_out_colors.get(target).filter(|v| v.0 != 0) {
                         let v4 = b.alloc_id();
                         SpirvBuilder::emit_into(
                             &mut b.functions,
                             op::COMPOSITE_CONSTRUCT,
-                            &[ty_v4f32, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
+                            &[ty, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
                         );
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
                     }
@@ -2763,10 +2707,20 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 // Pixel inputs are not lowered yet (the input info's interpolation layout is not
                 // consumed): an explicit gap, so the module is never used, but its resources and
                 // interface still measure. Not silent: the module carries the gap.
-                IrOp::LoadInputAttr { .. } => {
-                    gaps.insert("pixel input attribute not lowered (reads 0)".into());
-                    c_f0
-                }
+                IrOp::LoadInputAttr { location, component } => match var_in_attrs.get(location).copied().filter(|&v| v != 0) {
+                    Some(var) => {
+                        // SHCBIND: the interpolated attribute (V_INTERP_P2 / MOV result)
+                        let v4 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_v4f32, v4, var]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_f32, id, v4, u32::from(*component).min(3)]);
+                        id
+                    }
+                    None => {
+                        gaps.insert("pixel input attribute not lowered (reads 0)".into());
+                        c_f0
+                    }
+                },
                 // mesh stage (SHCMESH): draw parameters and per-invocation output slots
                 IrOp::MeshDrawParameter(n) => {
                     let c_n = get_const_u32(&mut b, &mut u32_consts, *n);
@@ -2847,6 +2801,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     }
 
     SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION_END, &[]);
+    for c in std::mem::take(&mut imgs.caps) {
+        b.capability(c);
+    }
     let spirv = legalize::legalize_types(&b.finish());
 
     Ok(EmittedModule {

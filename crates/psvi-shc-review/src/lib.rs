@@ -27,6 +27,7 @@ pub struct Interface {
 pub fn interface(spv: &[u32]) -> Interface {
     let mut deco: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut member_off: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut member_builtin: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut types: HashMap<u32, Vec<u32>> = HashMap::new(); // id -> [opcode, operands after id]
     let mut consts: HashMap<u32, u32> = HashMap::new();
     let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // (id, ptr type, storage class)
@@ -44,6 +45,8 @@ pub fn interface(spv: &[u32]) -> Interface {
             72 if wc >= 5 && w[3] == 35 => {
                 member_off.insert((w[1], w[2]), w[4]);
             }
+            // a built-in block (gl_PerVertex): member built-ins (SHCBIND)
+            72 if wc >= 5 && w[3] == 11 => member_builtin.entry(w[1]).or_default().push(w[4]),
             19..=30 | 32 if wc >= 2 => {
                 let mut v = vec![op];
                 v.extend_from_slice(&w[2..]);
@@ -112,6 +115,8 @@ pub fn interface(spv: &[u32]) -> Interface {
                 let dir = if sc == 1 { "in" } else { "out" };
                 let key = if let Some(bi) = get(id, 11) {
                     format!("{dir}:builtin{bi}")
+                } else if let Some(m) = member_builtin.get(&pointee) {
+                    format!("{dir}:builtin-block{m:?}")
                 } else {
                     format!("{dir}:loc{}c{}", get(id, 30).unwrap_or(u32::MAX), get(id, 31).unwrap_or(0))
                 };
