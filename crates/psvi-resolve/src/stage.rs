@@ -690,6 +690,65 @@ impl<'p> ResolveStage<'p> {
         out: &mut ResolvedSegment,
         mut legacy: Option<&mut Vec<old::GuestAccess>>,
     ) -> Vec<OpResult> {
+        // CP overlay writes that became visible: the image heap re-reads those tables through
+        // the overlay (as of the batch's first op).
+        let first = items.iter().map(|it| (it.id.segment, it.id.op)).min();
+        if self.cp_overlay
+            && let Some(first) = first
+        {
+            // Copies that became visible: data from the source as of the copy, if CPU-known.
+            for k in 0..self.ov_pending.len() {
+                let e = &self.ov_pending[k];
+                let Some((src, n)) = e.copy.filter(|_| e.pos < first) else {
+                    continue;
+                };
+                let pos = e.pos;
+                let mut pieces = Vec::new();
+                crate::overlay::uncovered(
+                    &self.ov_trust,
+                    &self.ov_pending,
+                    pos,
+                    src,
+                    u64::from(n),
+                    &mut pieces,
+                );
+                let gpu = pieces.iter().any(|&(a, b)| self.dirty.overlaps(a, b));
+                let mut data = vec![0u8; n as usize];
+                let ok = !gpu && {
+                    let view = crate::overlay::OverlayMem {
+                        inner: mem,
+                        settled: &self.ov_settled,
+                        entries: &self.ov_pending,
+                        upto: pos,
+                    };
+                    crate::derive::GuestBytes::read(&view, src, &mut data)
+                };
+                let e = &mut self.ov_pending[k];
+                e.copy = None;
+                if ok {
+                    e.data = data;
+                }
+            }
+            for e in self.ov_pending.iter_mut() {
+                if !e.heaped && e.pos < first {
+                    e.heaped = true;
+                    self.heap_changes.push((e.address, e.end()));
+                }
+            }
+            let ovm = crate::overlay::OverlayMem {
+                inner: mem,
+                settled: &self.ov_settled,
+                entries: &self.ov_pending,
+                upto: first,
+            };
+            if !self.heap_changes.is_empty() {
+                let changes = std::mem::take(&mut self.heap_changes);
+                let heap = self.heap.get_mut().unwrap_or_else(|e| e.into_inner());
+                for (a, b) in changes {
+                    let _ = heap.apply_written(a..b, &Tables(&ovm));
+                }
+            }
+        }
         self.apply_heap_changes(mem);
         let threads = self.threads.clamp(1, 64).min(items.len().max(1));
         while self.workers.len() < threads + 1 {

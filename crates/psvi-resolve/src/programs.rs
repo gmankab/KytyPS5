@@ -88,8 +88,7 @@ pub struct ProgramRef {
 impl Programs {
     /// `dir`: a pipeline-cache directory (or a .shaders file next to the .recipes file).
     pub fn open(dir: &Path) -> Result<Self> {
-        let sp = files::store_file(dir)
-            .ok_or_else(|| Error::Input(format!("no .shaders under {}", dir.display())))?;
+        let sp = files::locate_store(dir).map_err(|e| Error::Input(e.to_string()))?;
         let store = Store::open(&sp)?;
         let info = store.info()?;
         let mut by_hash = HashMap::default();
@@ -107,7 +106,9 @@ impl Programs {
                     .or_insert_with(|| entry(r.key, Source::Store(i)));
             }
         }
-        let recipes = files::recipes_file(dir).and_then(|p| Recipes::open(&p).ok());
+        let recipes = files::locate_recipes(&sp)
+            .ok()
+            .and_then(|p| Recipes::open(&p).ok());
         let mut modules = HashMap::default();
         let mut layouts = HashMap::default();
         let mut recipe_progs = HashMap::default();

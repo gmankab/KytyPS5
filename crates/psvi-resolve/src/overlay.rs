@@ -34,6 +34,11 @@ pub struct OvEntry {
     pub data: Vec<u8>,
     /// No shader write committed after it overlaps it (its bytes are CPU-known).
     pub trusted: bool,
+    /// The image heap was told about the range (when it became visible).
+    pub heaped: bool,
+    /// A memory-to-memory copy (source, bytes) whose data is read when it becomes visible,
+    /// if its source is CPU-known then (else it stays empty: GPU-written).
+    pub copy: Option<(u64, u32)>,
 }
 
 impl OvEntry {
@@ -74,6 +79,8 @@ pub fn collect(seg: &SegmentOutput) -> Vec<OvEntry> {
                     address,
                     data: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
                     trusted: true,
+                    heaped: false,
+                    copy: None,
                 });
             }
             Op::LabelWrite { address, data, .. } if address != 0 => {
@@ -87,6 +94,8 @@ pub fn collect(seg: &SegmentOutput) -> Vec<OvEntry> {
                     address,
                     data,
                     trusted: true,
+                    heaped: false,
+                    copy: None,
                 });
             }
             Op::DmaData {
@@ -103,7 +112,53 @@ pub fn collect(seg: &SegmentOutput) -> Vec<OvEntry> {
                     address: dst,
                     data: (0..bytes as usize).map(|i| value[i % 4]).collect(),
                     trusted: true,
+                    heaped: false,
+                    copy: None,
                 });
+            }
+            Op::DmaData {
+                src_sel: 0 | 3,
+                dst_sel: 0 | 3,
+                src,
+                dst,
+                bytes,
+                ..
+            } if bytes > 0 && bytes <= 1 << 20 => v.push(OvEntry {
+                pos,
+                address: dst,
+                data: Vec::new(),
+                trusted: true,
+                heaped: false,
+                copy: Some((src, bytes)),
+            }),
+            Op::CopyData {
+                src_sel,
+                dst_sel: 2 | 4,
+                src,
+                dst,
+                control,
+                ..
+            } => {
+                let bytes = if (control >> 16) & 1 != 0 { 8 } else { 4 };
+                match src_sel {
+                    2 | 4 | 5 => v.push(OvEntry {
+                        pos,
+                        address: dst,
+                        data: Vec::new(),
+                        trusted: true,
+                        heaped: false,
+                        copy: Some((src, bytes)),
+                    }),
+                    10 | 11 => v.push(OvEntry {
+                        pos,
+                        address: dst,
+                        data: (src as u32).to_le_bytes().to_vec(),
+                        trusted: true,
+                        heaped: false,
+                        copy: None,
+                    }),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -352,6 +407,8 @@ mod tests {
             address,
             data: v.to_le_bytes().to_vec(),
             trusted: true,
+            heaped: false,
+            copy: None,
         };
         let entries = vec![e((1, 2), 8, 0x11), e((1, 5), 8, 0x22), e((2, 0), 12, 0x33)];
         let settled = Settled::default();
