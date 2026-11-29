@@ -385,8 +385,14 @@ fn diff(gpu: &mut Gpu, c: &Case, (rp, rw): Pipe<'_>, (op, ow): Pipe<'_>, s: &Rea
             "nondeterministic-rust"
         }
         (None, Some((off, a, b, nd)), None) => {
-            det = format!("first diff at arena {off:#x} ({}): reference {a:#010x} rust {b:#010x}; {nd} dwords differ", real::locate(p, off));
-            "different"
+            // same dwords in another order (atomic appends scheduled differently) or real values?
+            let order_only = sorted(&r1) == sorted(&o1);
+            det = format!(
+                "first diff at arena {off:#x} ({}): reference {a:#010x} rust {b:#010x}; {nd} dwords differ; dword multiset {}",
+                real::locate(p, off),
+                if order_only { "EQUAL (order only)" } else { "differs" }
+            );
+            if order_only { "different-order-only" } else { "different" }
         }
         (None, None, None) => {
             if !p.notes.is_empty() {
