@@ -96,6 +96,13 @@ pub enum Deferred {
 impl TexImage {
     /// Device bytes of the image's contents (budget accounting).
     pub fn bytes(&self) -> u64 {
+        // Guest textures: the detiled linear size (block-compressed formats included).
+        if let Some(Deferred::Guest { key, .. }) = &self.deferred
+            && let Ok(d) = psvi_cache::textures::surface_of(key)
+            && let Ok(l) = psvi_detile::surface_layout(&d)
+        {
+            return l.linear().size;
+        }
         let tb = u64::from(texel_bytes(self.format).unwrap_or(4));
         let mut n = 0u64;
         for l in 0..self.levels {
@@ -444,11 +451,35 @@ impl Textures {
                         tv.swizzle = vk::ComponentMapping::default();
                     }
                 }
+                Some(f) if self.images[ii].deferred.is_some() => {
+                    // The texture is also sampled through a plain root (colour image): the
+                    // depth-compare view gets an image of its own in the depth format.
+                    let mut img = self.images[ii].clone();
+                    img.format = f;
+                    img.aspect = psvi_plan::model::aspect::DEPTH;
+                    self.images.push(img);
+                    let mut tv = self.views[v];
+                    tv.image = self.images.len() - 1;
+                    tv.format = f;
+                    tv.swizzle = vk::ComponentMapping::default();
+                    self.views.push(tv);
+                    let nv = self.views.len() - 1;
+                    let new_bytes = self.images[self.images.len() - 1].bytes();
+                    if new_bytes > budget_left {
+                        self.views.pop();
+                        self.images.pop();
+                        return Err("over the heap residency budget".into());
+                    }
+                    return Ok(HeapView {
+                        view: nv,
+                        new_bytes,
+                    });
+                }
                 _ => {
                     let f0 = self.images[ii].format;
                     self.drop_new_images(n0);
                     return Err(format!(
-                        "depth-compare element of a colour image ({f0:?}, shared or not deferred)"
+                        "depth-compare element of a colour image ({f0:?}, not a deferred texture)"
                     ));
                 }
             }
@@ -501,8 +532,52 @@ impl Textures {
         let k = b.image;
         // One image per guest surface: storage writes and later samples of it share it.
         let ikey = (k.address, 0, k.width, k.height, k.levels, k.layers);
-        if let Some(&i) = self.image_by_key.get(&ikey) {
+        if let Some(&i) = self.image_by_key.get(&ikey)
+            && !(storage
+                && matches!(self.images[i].source, TexSource::Target(_))
+                && self.images[i].aspect != psvi_plan::model::aspect::COLOR)
+        {
             return Ok((self.view_for(i, &b.view, storage, dyn_mip, atomic), false));
+        }
+        // Heap textures: one image per guest surface whatever layer/level range a T# shows
+        // (cascades select slices through LAST_ARRAY): an earlier deferred image of the same
+        // surface grows to the larger range.
+        if defer
+            && let Some(i) = self.images.iter().position(|t| {
+                t.address == k.address
+                    && t.extent[0] == k.width
+                    && t.extent[1] == k.height
+                    && t.aspect == psvi_plan::model::aspect::COLOR
+                    && matches!(t.deferred, Some(Deferred::Guest { .. }))
+            })
+        {
+            if let Some(Deferred::Guest { key, floor }) = self.images[i].deferred.clone()
+                && key.format == k.format
+                && key.tile_mode == k.tile_mode
+                && key.dim == k.dim
+                && (k.layers > key.layers || k.levels > key.levels)
+            {
+                let mut grown = key;
+                grown.layers = key.layers.max(k.layers);
+                grown.levels = key.levels.max(k.levels);
+                if let Ok(t) = self.guest_texture(&grown, floor, arena, mem, true) {
+                    let keep_fmt = self.images[i].format;
+                    let keep_aspect = self.images[i].aspect;
+                    self.images[i] = TexImage {
+                        format: keep_fmt,
+                        aspect: keep_aspect,
+                        ..t
+                    };
+                }
+            }
+            if let Some(Deferred::Guest { key, .. }) = &self.images[i].deferred
+                && key.format == k.format
+                && key.layers >= k.layers
+                && key.levels >= k.levels
+            {
+                self.image_by_key.insert(ikey, i);
+                return Ok((self.view_for(i, &b.view, storage, dyn_mip, atomic), false));
+            }
         }
         // 0. The run's own render target at the address (rendered earlier in the run, or in
         // frame mode at any point of it: storage writes and samples share the target image).

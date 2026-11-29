@@ -78,6 +78,10 @@ pub struct RunConfig {
     /// CPU preparation only: no device is created (pipeline-key report, skip reasons,
     /// dependency analysis).
     pub no_gpu: bool,
+    /// GPU-dependent walks are resolved again over the capture's memory at the frame end and
+    /// rendered with that result (harness shortcut, counted per pass as late-memory assisted
+    /// when the result changed). Off: such ops are rendered as resolved at release.
+    pub late_memory: bool,
 }
 
 /// What a run produced.
@@ -412,6 +416,7 @@ pub fn run(
             mirror: &mirror,
             batch_of: &heap_batch_of,
         }),
+        cfg.late_memory,
     )?;
     rep.line(format!(
         "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
@@ -425,6 +430,16 @@ pub fn run(
     }
     let mem = MapRead(&driven.map);
 
+    let late_count = |ci: usize| {
+        let r = chain.get(ci).map(|c| c.ops());
+        driven
+            .ops
+            .iter()
+            .filter(|po| r.as_ref().is_some_and(|r| r.contains(&po.ordinal)))
+            .fold((0u32, 0u32), |a, po| {
+                (a.0 + u32::from(po.late), a.1 + u32::from(po.late_changed))
+            })
+    };
     // ---- start and expected images ----
     let mut starts = Vec::new();
     for t in &targets {
@@ -612,10 +627,25 @@ pub fn run(
         }
         let mut seen = std::collections::HashSet::new();
         keys.retain(|k| seen.insert(*k));
-        // Run targets first, then table order.
-        let is_target =
-            |k: &psvi_imageheap::ElementKey| trefs.iter().any(|t| t.address == k.address());
-        keys.sort_by_key(|k| !is_target(k));
+        // Run targets first, then textures some op of the run binds directly, then table order.
+        let direct: std::collections::HashSet<u64> = driven
+            .ops
+            .iter()
+            .filter_map(|po| po.resolved.as_ref())
+            .flat_map(|r| r.stages.iter())
+            .flat_map(|sb| sb.images.iter())
+            .map(|ib| ib.address)
+            .collect();
+        let rank = |k: &psvi_imageheap::ElementKey| {
+            if trefs.iter().any(|t| t.address == k.address()) {
+                0
+            } else if direct.contains(&k.address()) {
+                1
+            } else {
+                2
+            }
+        };
+        keys.sort_by_key(rank);
         let mut used = 0u64;
         let (mut on_target, mut on_texture) = (0u32, 0u32);
         let mut refused: std::collections::BTreeMap<String, u32> =
@@ -686,8 +716,9 @@ pub fn run(
             let ci = chain_of(po.ordinal);
             let Some(r) = &po.resolved else {
                 rep.line(format!(
-                    "  op {}: zero-work (resolve skipped it)",
-                    po.ordinal
+                    "  op {}: zero-work (resolve skipped it; reference status {})",
+                    po.ordinal,
+                    psvi_oracle::status::name(orec.status)
                 ));
                 return Ok(None);
             };
@@ -1606,8 +1637,13 @@ pub fn run(
             Ok(None) => {}
             Err(e) if cfg.frame.is_some() => {
                 rep.line(format!(
-                    "  pass {} skipped (assisted): op {}: {e}",
-                    chain[ci0].pass, po.ordinal
+                    "  pass {} skipped (assisted): op {}: {e} [reference status {}]",
+                    chain[ci0].pass,
+                    po.ordinal,
+                    oracle
+                        .ops
+                        .get(po.ordinal as usize)
+                        .map_or("?", |o| psvi_oracle::status::name(o.status))
                 ));
                 skipped[ci0] = Some(format!("op {}: {e}", po.ordinal));
                 preps.retain(|p| p.chain != ci0);
@@ -1874,6 +1910,8 @@ pub fn run(
                 pass: c.pass,
                 skipped: skipped[ci].clone(),
                 golden_upstream: golden_upstream[ci],
+                late_ops: late_count(ci).0,
+                late_changed: late_count(ci).1,
                 oracle_keys: preps
                     .iter()
                     .filter(|p| p.chain == ci && p.oracle_key)
@@ -3424,6 +3462,8 @@ pub fn run(
                 pass: cp.pass,
                 skipped: skipped[ci].clone(),
                 golden_upstream: golden_upstream[ci],
+                late_ops: late_count(ci).0,
+                late_changed: late_count(ci).1,
                 oracle_keys: preps
                     .iter()
                     .filter(|p| p.chain == ci && p.oracle_key)
@@ -3751,6 +3791,10 @@ pub struct PassOutcome {
     pub vram: u64,
     /// New page-table faults (unmapped guest pages the pass read by device address).
     pub bda_faults: u64,
+    /// Ops resolved again over late memory (GPU-dependent walks), and of them those whose
+    /// result changed (late-memory assisted).
+    pub late_ops: u32,
+    pub late_changed: u32,
 }
 
 /// The page table and fault bitmap of a run.

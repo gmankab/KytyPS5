@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -163,6 +163,7 @@ fn main() -> ExitCode {
         list_modules: flag("--list-modules"),
         oracle_key: flag("--oracle-key"),
         no_gpu: flag("--no-gpu"),
+        late_memory: !flag("--no-late-memory"),
     };
     // GPU shader clock sampled during the run (sysfs, every 100 ms, side thread).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -227,6 +228,18 @@ fn main() -> ExitCode {
                     r.assisted,
                     r.upstream_missing,
                     rep.passes.len()
+                );
+                let lp: Vec<String> = rep
+                    .passes
+                    .iter()
+                    .filter(|p| p.skipped.is_none() && p.late_changed > 0)
+                    .map(|p| format!("{}:{}/{}", p.pass, p.late_changed, p.late_ops))
+                    .collect();
+                println!(
+                    "LATE MEMORY frame {f}: {} GPU-dependent ops resolved again, {} changed; rendered passes using changed results (late-memory assisted; pass:changed/late ops): {}",
+                    rep.passes.iter().map(|p| p.late_ops).sum::<u32>(),
+                    rep.passes.iter().map(|p| p.late_changed).sum::<u32>(),
+                    lp.join(" ")
                 );
                 let keyed: Vec<String> = rep
                     .passes

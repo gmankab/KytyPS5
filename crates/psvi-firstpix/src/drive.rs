@@ -67,6 +67,13 @@ pub struct PassOp {
     /// dword) of the filled buffer (the reference turns them into a guest-memory fill, which
     /// also replaces the contents of any image in that memory: renderCompute.cpp:112-236).
     pub uniform_fill: Option<(u64, u64, u32)>,
+    /// The release-time walk was GPU-dependent: resolved again over late memory.
+    pub late: bool,
+    /// ... and the late result differs (modules or bindings): late-memory assisted.
+    pub late_changed: bool,
+    /// The memory point (release, frame end, capture end) was chosen by the reference's module
+    /// (oracle-assisted).
+    pub late_oracle_pick: bool,
 }
 
 /// The image heap during the drive: the mirror answers every heap acquisition again (a re-walk
@@ -238,6 +245,7 @@ pub fn drive<'c>(
     programs: &Programs,
     resolve_prefix: bool,
     heap: Option<&HeapDrive<'_>>,
+    late_memory: bool,
 ) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
     // ---- scan ----
@@ -349,6 +357,27 @@ pub fn drive<'c>(
     let mut map =
         GuestMap::new(cap, first_call).map_err(|e| Error::Stage(format!("guest map: {e}")))?;
     let _ = psvi_shader::install_walker_fault_handler();
+    // Late memory (harness shortcut for GPU-dependent walks): the words a GPU-dependent walk
+    // loaded are overlaid with the capture's memory as of the end of the targets' frame (what
+    // the reference effectively read: the GPU had produced them by then), following path
+    // changes (as psvi-resolve's `why::try_late`), the op is resolved again, its re-walks run
+    // on that memory, and the release-time bytes are restored before the next op.
+    let late_at: Option<u32> = late_memory.then(|| {
+        target_frame
+            .and_then(|f| cap.frames().get(f as usize))
+            .map(|f| f.end_call.saturating_sub(1))
+            .unwrap_or(cap.num_calls().saturating_sub(1))
+    });
+    if let Some(at) = late_at {
+        stage.verify = true; // walker load addresses (`load_addrs`)
+        notes.push(format!(
+            "late memory: GPU-dependent walks overlaid with the capture's memory at call {at} (frame end)"
+        ));
+    }
+    let mut late_pages: HashMap<u64, Option<Box<[u8; 4096]>>> = HashMap::new();
+    let mut end_pages: HashMap<u64, Option<Box<[u8; 4096]>>> = HashMap::new();
+    let mut late_picks = 0u64;
+    let (mut late_used, mut late_changed) = (0u64, 0u64);
     let mut next_cp = 0usize;
     let mut next_seg = 0usize;
     let mut cur_frame = ops.first().and_then(|o| o.frame);
@@ -441,8 +470,217 @@ pub fn drive<'c>(
             stage.resolve_op(&reader, &inp)
         })
         .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
-        let resolve_ns = t_op.elapsed().as_nanos() as u64;
+        // GPU-dependent walk: take the late-memory resolve (counted; changed = the bindings or
+        // a module differ from the release-time result).
+        let gpu_dependent = out.segment.as_ref().is_some_and(|seg| {
+            seg.ops
+                .iter()
+                .filter_map(|o| o.kind.shader_work())
+                .any(|w| w.gpu_dependent)
+        });
+        let mut used_late = false;
+        let mut changed_late = false;
+        let mut late_oracle_pick = false;
         let mut out = out;
+        let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
+        // Ops the reference recorded no module for: nothing to check a late result against;
+        // they keep the release-time result.
+        let has_reference = target
+            .and_then(|o| oracle_ops.get(o as usize))
+            .is_some_and(|r| r.slots.iter().any(|s| s.present() && s.module_id != 0));
+        if gpu_dependent
+            && has_reference
+            && let Some(at) = late_at
+        {
+            used_late = true;
+            late_used += 1;
+            let key = |o: &psvi_resolve::stage::OpOutcome| {
+                o.op.as_ref().map(|r| {
+                    r.stages
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.slot,
+                                s.module_id,
+                                s.flat_srt.clone(),
+                                s.images.iter().map(|i| i.tsharp).collect::<Vec<_>>(),
+                                s.buffers.len(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            let release_key = key(&out);
+            // Candidates in order: frame end, capture end (`why::classify`'s order). The first
+            // whose modules equal the reference's is taken; that choice consults the oracle and
+            // is counted as such. None matching: the frame-end result (refused later).
+            let reference: Vec<(u8, u64)> = oracle_ops
+                .get(target.unwrap_or(u64::MAX) as usize)
+                .map(|r| {
+                    r.slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.present() && s.module_id != 0)
+                        .map(|(i, s)| (i as u8, s.module_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let modules_ok = |o: &psvi_resolve::stage::OpOutcome| {
+                o.op.as_ref().is_some_and(|r| {
+                    reference.iter().all(|(slot, m)| {
+                        r.stages
+                            .iter()
+                            .find(|s| s.slot == *slot)
+                            .is_none_or(|s| s.module_id == Some(*m))
+                    })
+                })
+            };
+            let release_ok = modules_ok(&out);
+            let release_out = out;
+            let ends = [at, cap.num_calls().saturating_sub(1)];
+            let mut first: Option<psvi_resolve::stage::OpOutcome> = None;
+            let mut chosen = None;
+            for (ci, &end) in ends.iter().enumerate() {
+                if ci > 0 && end == ends[0] {
+                    continue;
+                }
+                let cache = if ci == 0 {
+                    &mut late_pages
+                } else {
+                    &mut end_pages
+                };
+                let mut sv: Vec<(u64, [u8; 4])> = Vec::new();
+                let mut seen: std::collections::HashSet<u64> = Default::default();
+                let mut cur: Option<psvi_resolve::stage::OpOutcome> = None;
+                for _ in 0..6 {
+                    let src = cur.as_ref().unwrap_or(&release_out);
+                    let loads: Vec<u64> = src
+                        .stages
+                        .iter()
+                        .filter_map(|st| st.walk.as_ref().and_then(|w| w.as_ref().ok()))
+                        .flat_map(|w| w.load_addrs.iter().copied())
+                        .collect();
+                    let mut changed = false;
+                    for a in loads {
+                        let a = a & !3;
+                        if !seen.insert(a) {
+                            continue;
+                        }
+                        let mut x = [0u8; 4];
+                        if !map.read(a, &mut x) {
+                            continue;
+                        }
+                        let pg = a & !4095;
+                        let page = cache.entry(pg).or_insert_with(|| {
+                            let mut b = Box::new([0u8; 4096]);
+                            cap.memory_at(end).read(pg, &mut b[..]).ok().map(|_| b)
+                        });
+                        let Some(page) = page.as_ref() else { continue };
+                        let o = (a - pg) as usize;
+                        let y = [page[o], page[o + 1], page[o + 2], page[o + 3]];
+                        if x != y {
+                            sv.push((a, x));
+                            map.write(a, &y);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    let reader = MapReader(&map);
+                    let load = |a| map.guard_load(a);
+                    cur = Some(
+                        WalkerGuard::scoped(map.guard_counts(), &load, || {
+                            stage.resolve_op(&reader, &inp)
+                        })
+                        .map_err(|e| Error::Stage(format!("walker guard: {e}")))?,
+                    );
+                }
+                let ok = cur.as_ref().map_or(release_ok, modules_ok);
+                if ok {
+                    chosen = Some((cur, sv, ci));
+                    break;
+                }
+                // Not this candidate: restore, remember the frame-end one.
+                for &(a, x) in sv.iter().rev() {
+                    map.write(a, &x);
+                }
+                if ci == 0 {
+                    first = cur;
+                }
+            }
+            out = match chosen {
+                Some((cur, sv, ci)) => {
+                    saved = sv;
+                    if ci > 0 {
+                        late_oracle_pick = true;
+                        late_picks += 1;
+                    }
+                    cur.unwrap_or(release_out)
+                }
+                None if release_ok => {
+                    // Late memory breaks a module the release-time bytes got right.
+                    late_oracle_pick = true;
+                    late_picks += 1;
+                    release_out
+                }
+                None => {
+                    let mods = |o: &psvi_resolve::stage::OpOutcome| {
+                        o.op.as_ref().map(|r| {
+                            r.stages
+                                .iter()
+                                .map(|s| (s.slot, s.module_id.map(|m| format!("{m:016x}"))))
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    notes.push(format!(
+                        "late memory: op {}: no memory point gives the reference's modules {:x?}: release {:?}, frame end {:?}",
+                        target.unwrap_or(0),
+                        reference,
+                        mods(&release_out),
+                        first.as_ref().and_then(mods)
+                    ));
+                    // The frame-end result (refused later): its overlay again for the re-walks.
+                    match first {
+                        Some(c) => {
+                            // Re-apply frame-end overlay bytes for the re-walks below.
+                            for st in &c.stages {
+                                if let Some(Ok(w)) = &st.walk {
+                                    for &a in &w.load_addrs {
+                                        let a = a & !3;
+                                        let pg = a & !4095;
+                                        if let Some(Some(page)) = late_pages.get(&pg) {
+                                            let mut x = [0u8; 4];
+                                            if map.read(a, &mut x) {
+                                                let o = (a - pg) as usize;
+                                                let y = [
+                                                    page[o],
+                                                    page[o + 1],
+                                                    page[o + 2],
+                                                    page[o + 3],
+                                                ];
+                                                if x != y {
+                                                    saved.push((a, x));
+                                                    map.write(a, &y);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            c
+                        }
+                        None => release_out,
+                    }
+                }
+            };
+            changed_late = key(&out) != release_key;
+            late_changed += u64::from(changed_late);
+        }
+        let resolve_ns = t_op.elapsed().as_nanos() as u64;
+        let use_map: &GuestMap<'_> = &map;
+        let reader = MapReader(use_map);
+        let load = |a| use_map.guard_load(a);
         // The image heap answers the op's acquisitions (zero-work ops acquire nothing).
         let mut heap_requests = Vec::new();
         let mut heap_errors: Vec<(u8, String)> = Vec::new();
@@ -461,7 +699,7 @@ pub fn drive<'c>(
                     image_heap: None,
                     heap_rows: Some(&rows),
                 };
-                if let Ok(Ok(Some(f))) = WalkerGuard::scoped(map.guard_counts(), &load, || {
+                if let Ok(Ok(Some(f))) = WalkerGuard::scoped(use_map.guard_counts(), &load, || {
                     scratch.walk(plan, &input).map(|w| {
                         let uf = w.uniform_fill();
                         if std::env::var_os("PSVI_FP_FILLS").is_some() && uf.kind != 0 {
@@ -513,7 +751,7 @@ pub fn drive<'c>(
                     image_heap: Some(&src),
                     heap_rows: Some(&rows),
                 };
-                let walked = WalkerGuard::scoped(map.guard_counts(), &load, || {
+                let walked = WalkerGuard::scoped(use_map.guard_counts(), &load, || {
                     scratch.walk(plan, &input).map(|w| {
                         (
                             psvi_resolve::resolve::stage_from_output(&w, plan, false),
@@ -596,6 +834,9 @@ pub fn drive<'c>(
                 }
             }
         }
+        for &(a, x) in saved.iter().rev() {
+            map.write(a, &x);
+        }
         let Some(ordinal) = target else {
             resolved_before += 1;
             continue;
@@ -633,6 +874,9 @@ pub fn drive<'c>(
             user_clip_planes,
             heap_requests,
             uniform_fill,
+            late: used_late,
+            late_changed: changed_late,
+            late_oracle_pick,
         });
     }
     if let (Some(h), Some(_)) = (heap, heap_batch)
@@ -644,6 +888,11 @@ pub fn drive<'c>(
             m.table_count(),
             m.view_count(),
             m.live_elements()
+        ));
+    }
+    if late_at.is_some() {
+        notes.push(format!(
+            "late memory: {late_used} GPU-dependent ops resolved again, {late_changed} of them changed (modules or bindings), {late_picks} with the memory point chosen by the reference's module (oracle-assisted)"
         ));
     }
     out_ops.sort_by_key(|o| o.ordinal);
