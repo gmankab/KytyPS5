@@ -529,27 +529,15 @@ impl<'a> Wave<'a> {
             IrOp::FMul(a, b) => self.bin(a, b, &|x, y| fb(fl(u(x)) * fl(u(y))))?,
             IrOp::FFma(a, b, c) => self.tri(a, b, c, &|x, y, z| fb(fl(u(x)).mul_add(fl(u(y)), fl(u(z)))))?,
             IrOp::FMad(a, b, c) => self.tri(a, b, c, &|x, y, z| fb(fl(u(x)) * fl(u(y)) + fl(u(z))))?,
-            // GLSL.std.450 FMin/FMax: "result is undefined if one of the operands is a NaN"
+            // GLSL.std.450 FMin(x, y) = y < x ? y : x, FMax(x, y) = x < y ? y : x; "undefined if
+            // one of the operands is a NaN"
             IrOp::FMin(a, b) => self.bin(a, b, &|x, y| {
                 let (p, q) = (fl(u(x)), fl(u(y)));
-                if p.is_nan() || q.is_nan() {
-                    Val::X("GLSL FMin with a NaN operand")
-                } else if p == q {
-                    // FMin(-0, +0) may return either zero
-                    if u(x) != u(y) { Val::X("GLSL FMin of -0 and +0 (either zero)") } else { x }
-                } else {
-                    fb(p.min(q))
-                }
+                if p.is_nan() || q.is_nan() { Val::X("GLSL FMin with a NaN operand") } else if q < p { y } else { x }
             })?,
             IrOp::FMax(a, b) => self.bin(a, b, &|x, y| {
                 let (p, q) = (fl(u(x)), fl(u(y)));
-                if p.is_nan() || q.is_nan() {
-                    Val::X("GLSL FMax with a NaN operand")
-                } else if p == q {
-                    if u(x) != u(y) { Val::X("GLSL FMax of -0 and +0 (either zero)") } else { x }
-                } else {
-                    fb(p.max(q))
-                }
+                if p.is_nan() || q.is_nan() { Val::X("GLSL FMax with a NaN operand") } else if p < q { y } else { x }
             })?,
             IrOp::FAbs(a) => self.un(a, &|x| Val::U(u(x) & 0x7fff_ffff))?,
             IrOp::FNeg(a) => self.un(a, &|x| Val::U(u(x) ^ 0x8000_0000))?,
@@ -563,27 +551,13 @@ impl<'a> Wave<'a> {
                 }
             })?,
             IrOp::FRcp(a) => self.un(a, &|x| fb(1.0 / fl(u(x))))?,
-            IrOp::FSqrt(a) => self.un(a, &|x| {
-                let p = fl(u(x));
-                if p < 0.0 { Val::X("GLSL Sqrt of a negative value") } else { fb(p.sqrt()) }
-            })?,
-            IrOp::FRsq(a) => self.un(a, &|x| {
-                let p = fl(u(x));
-                if p <= 0.0 {
-                    Val::X("GLSL InverseSqrt of x <= 0")
-                } else {
-                    fb((1.0 / f64::from(p).sqrt()) as f32)
-                }
-            })?,
+            // Sqrt / InverseSqrt / Log2 outside their domain: GLSL leaves them undefined, the reference
+            // emits the same instructions and relies on the driver's IEEE results (NaN, +inf, -inf),
+            // so they are modelled as IEEE here
+            IrOp::FSqrt(a) => self.un(a, &|x| fb(fl(u(x)).sqrt()))?,
+            IrOp::FRsq(a) => self.un(a, &|x| fb((1.0 / f64::from(fl(u(x))).sqrt()) as f32))?,
             IrOp::FExp2(a) => self.un(a, &|x| fb(f64::from(fl(u(x))).exp2() as f32))?,
-            IrOp::FLog2(a) => self.un(a, &|x| {
-                let p = fl(u(x));
-                if p < 0.0 || (p == 0.0) {
-                    Val::X("GLSL Log2 of x <= 0")
-                } else {
-                    fb(f64::from(p).log2() as f32)
-                }
-            })?,
+            IrOp::FLog2(a) => self.un(a, &|x| fb(f64::from(fl(u(x))).log2() as f32))?,
             IrOp::FSin(a) => self.un(a, &|x| fb(f64::from(fl(u(x))).sin() as f32))?,
             IrOp::FCos(a) => self.un(a, &|x| fb(f64::from(fl(u(x))).cos() as f32))?,
             IrOp::FFloor(a) => self.un(a, &|x| fb(fl(u(x)).floor()))?,

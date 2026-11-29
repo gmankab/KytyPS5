@@ -78,9 +78,11 @@ pub fn saturate(x: u32) -> u32 {
     if v.is_nan() {
         return 0;
     }
-    // NClamp = NMin(NMax(x, 0), 1); NMax(-0, +0) may return either zero: the guest's DX10
-    // clamp gives +0 for -0 input; accept the reference's value (+0 from max with constant 0).
-    if v <= 0.0 {
+    // NClamp = NMin(NMax(x, 0), 1); NMax(-0, +0) may return either zero, so a zero input keeps
+    // its bits (not a tested difference)
+    if x & 0x7fff_ffff == 0 {
+        x
+    } else if v < 0.0 {
         0
     } else if v >= 1.0 {
         0x3f80_0000
