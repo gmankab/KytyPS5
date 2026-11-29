@@ -8,6 +8,17 @@ worker. Other crates adopt these types; see the adoption list at the end.
 Each entry names the commit that introduced it (`git log --oneline` subject in brackets when
 the hash was not known at writing time).
 
+- **C10** [psvi-resolve: GPU-dependent walks, self-checks, zero-work rule] —
+  `resolved::MeshLaunch` and `DrawState::{mesh_launch, user_clip_planes}` (the mesh launch info
+  the mesh module was selected with, and PA_CL_CLIP_CNTL.UCP_ENA: no more parsing of resolve's
+  static-key layout); `SafeReason::WalkReadsGpuMemory` (the walk loaded memory an earlier GPU op
+  can write: bindings and module are not known before the producer completed) and
+  `SafeReason::SelfCheckFailed` (the selected module's stage / resource counts / wave size /
+  mesh launch do not fit the op), appended after the existing reasons (indices unchanged).
+  Indirect dispatches whose arguments may be GPU-written keep `ShaderWork::indirect` (they are
+  no longer dropped as zero work, also in the parity configuration that reads thread-dimension
+  arguments on the CPU).
+
 - **C9** [One completion executor] — `Op::CopyData` (COPY_DATA with its fields; the contract
   converts it to `MemWrite`: reference clock -> `GpuClock` of 4/8 bytes, else DMA selectors);
   `psvi_backend::chain::Chain` completes through `CompleteStage` in op order per batch value and

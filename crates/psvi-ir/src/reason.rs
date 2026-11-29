@@ -120,6 +120,9 @@ reasons! {
     MemWriteUnsupported = Exec, "exec.mem_write_unsupported", "A command-stream memory write with an unsupported source or destination.";
     WaitUnsupported = Exec, "exec.wait_unsupported", "A GPU wait the general path cannot express.";
     UnsupportedRange = Exec, "exec.unsupported_range", "A raw packet range (scan Unsupported) reached the executor.";
+    // Resolve (appended: indices of earlier reasons stay stable).
+    WalkReadsGpuMemory = Resolve, "resolve.walk_reads_gpu_memory", "The resource walk read guest memory an earlier GPU op writes: bindings and module selection are not known before the producer completed.";
+    SelfCheckFailed = Resolve, "resolve.self_check_failed", "The selected module's expectations (stage, resource counts, mesh launch, stage linkage) do not fit the draw.";
 }
 
 impl From<UnsupportedReason> for SafeReason {

@@ -41,6 +41,48 @@ fn print_frame(f: u32, s: &FrameStats) {
         s.keys_exact,
         s.user_data_exact
     );
+    let m = &s.modules;
+    let mp = |i: usize| format!("{}/{} ({:.2}%)", m[i].1, m[i].0, pct(m[i].1, m[i].0));
+    println!(
+        "    module ids equal: mesh {}, vertex {}, pixel {}, compute {}; differing: {} flagged GPU-dependent, {} by a self-check only, {} unflagged",
+        mp(0),
+        mp(1),
+        mp(2),
+        mp(3),
+        s.module_flagged_gpu,
+        s.module_flagged_check,
+        s.module_unflagged
+    );
+    println!(
+        "    GPU-dependent ops (walk read memory an earlier GPU op writes): {} compared, {} of them equal the oracle",
+        s.gpu_dependent_ops, s.gpu_dependent_exact
+    );
+    println!(
+        "    self-checks failed (all / on stages equal to the oracle): {}",
+        psvi_resolve::work::check::NAMES
+            .iter()
+            .enumerate()
+            .map(|(b, n)| format!("{n} {}/{}", s.check_fail[b], s.check_fail_exact[b]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "    self-checks failed per op (all / ops equal to the oracle): {}",
+        psvi_resolve::work::check::NAMES
+            .iter()
+            .enumerate()
+            .map(|(b, n)| format!("{n} {}/{}", s.op_check_fail[b], s.op_check_fail_exact[b]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "    zero work: skipped {} (oracle skipped {}, oracle executed {}); executed with possibly GPU-written arguments {} (oracle executed {})",
+        s.skipped_zero_work,
+        s.zero_skip_agree,
+        s.zero_skip_oracle_exec,
+        s.zero_unknown_exec,
+        s.zero_unknown_oracle_exec
+    );
     let k = &s.keys;
     if k.draws > 0 {
         println!(
@@ -161,6 +203,7 @@ fn main() -> ExitCode {
         late_memory: !flag("--no-late-memory"),
         memory_diff: flag("--memory-diff"),
         why: flag("--why"),
+        gpu_pages_from_capture: flag("--gpu-pages"),
         late_slack: arg("--late-slack")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),

@@ -25,13 +25,15 @@ fn ratchet(capture: Option<&str>) -> (usize, usize) {
         // 11200 of 11227 stages, 3813 of 3813 keys.
         Some("rf-world-1") => (9969, 9990),
         // Golden sets (live oracles): stages that differ read memory an earlier GPU op of the
-        // frame writes (see the harness `--why`); keys differ only in module ids.
-        // gold-1: 14106 of 15560 stages, 4101 of 4199 keys.
-        Some("psvi-gold-1") => (9060, 9760),
-        // gold-2: 6756 of 6986, 2124 of 2162.
-        Some("psvi-gold-2") => (9660, 9815),
-        // gold-3: 11056 of 11427, 4074 of 4075.
-        Some("psvi-gold-3") => (9670, 9990),
+        // frame writes (see the harness `--why`); keys differ only in module ids. Indirect
+        // dispatches whose arguments may be GPU-written are executed (and compared) since the
+        // zero-work rule.
+        // gold-1: 14261 of 16199 stages, 4101 of 4199 keys.
+        Some("psvi-gold-1") => (8790, 9760),
+        // gold-2: 6849 of 7180, 2124 of 2162.
+        Some("psvi-gold-2") => (9530, 9815),
+        // gold-3: 11882 of 12513, 4074 of 4075.
+        Some("psvi-gold-3") => (9490, 9990),
         _ => (9993, 9990),
     }
 }
@@ -54,7 +56,10 @@ fn first_ops_match_the_oracle() {
     let _ = psvi_shader::init(false, true);
     let cap = psvi_capture::Capture::open(&c).unwrap();
     let oracle = Oracle::open(&o).unwrap();
-    let capture = oracle_capture(&o);
+    // Live oracles say "live": the capture directory names the set then.
+    let capture = oracle_capture(&o)
+        .filter(|n| n != "live")
+        .or_else(|| c.file_name().map(|n| n.to_string_lossy().into_owned()));
     let (min_stages, min_keys) = ratchet(capture.as_deref());
     eprintln!("capture {capture:?}: ratchets stages {min_stages}, keys {min_keys} (1/10000)");
     let programs = Programs::open(&s).unwrap();

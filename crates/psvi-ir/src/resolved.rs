@@ -312,6 +312,32 @@ pub struct DrawState {
     pub vertex_resources: Span32,
     /// The record stage's dynamic state of the draw.
     pub dynamic: DynamicState,
+    /// Mesh draws: the launch info the mesh module was selected (and compiled) with.
+    pub mesh_launch: Option<MeshLaunch>,
+    /// PA_CL_CLIP_CNTL.UCP_ENA as the last vertex stage uses it (0: none, or clip disabled).
+    pub user_clip_planes: u32,
+}
+
+/// Launch info of a mesh (merged / NGG) vertex stage: the values the module's static key holds
+/// (`ShaderMeshInputInfo`), so the record stage launches exactly what the module expects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeshLaunch {
+    /// Threads per workgroup (rounded up to the wave size) and the wave size.
+    pub threads: u32,
+    pub wave_size: u32,
+    /// Input primitive type (VGT primitive type) and the vertices per output primitive.
+    pub input_primitive: u32,
+    pub output_primitive_size: u32,
+    /// Input primitives and vertices consumed per workgroup (the launch step).
+    pub primitives_per_group: u32,
+    pub vertices_per_group: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub fast_launch: bool,
+    pub input_primitive_id: bool,
+    pub object_primitive_id: bool,
+    /// The module reads its draw arguments from the indirect buffer (GPU-side mesh launch).
+    pub indirect_buffer: bool,
 }
 
 /// One viewport with its scissor (`UpdateGraphicsDynamicState`: viewport and

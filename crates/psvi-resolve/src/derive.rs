@@ -531,6 +531,8 @@ pub struct DrawFacts {
     pub alpha_to_mask: bool,
     /// Vertex fetch resources (V# after the attribute rewrite, fetch index) in attribute order.
     pub vertex: Vec<([u32; 4], u32)>,
+    /// Mesh draws: the launch info in the vertex stage's static key.
+    pub mesh_launch: Option<psvi_ir::resolved::MeshLaunch>,
 }
 
 /// Derives a draw's stages (slot 0 VS/mesh, slot 3 PS). `gs_user` / `ps_user`: the user-data
@@ -745,6 +747,23 @@ pub fn derive_graphics(
         user_clip_planes: v.user_clip_planes,
         alpha_to_mask,
         vertex: v.resources.iter().map(|r| (r.2, r.3)).collect(),
+        mesh_launch: v.logical_mesh.then(|| {
+            let m = &v.mesh;
+            psvi_ir::resolved::MeshLaunch {
+                threads: m[0],
+                wave_size: m[1],
+                input_primitive: m[5],
+                output_primitive_size: m[6],
+                primitives_per_group: m[7],
+                vertices_per_group: m[8],
+                max_vertices: m[9],
+                max_primitives: m[10],
+                fast_launch: m[12] != 0,
+                input_primitive_id: m[13] != 0,
+                object_primitive_id: m[14] != 0,
+                indirect_buffer: v.indirect_draw && v.mesh_indirect_buffer,
+            }
+        }),
         ..Default::default()
     };
     let mut out = vec![StageDesc {

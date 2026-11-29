@@ -22,6 +22,11 @@ impl GpuDirty {
         self.ranges.is_empty()
     }
 
+    /// The coalesced ranges (start, end).
+    pub fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges.iter().map(|(&a, &b)| (a, b))
+    }
+
     /// Marks `[start, start + bytes)` GPU-written.
     pub fn add(&mut self, start: u64, bytes: u64) {
         if bytes == 0 {

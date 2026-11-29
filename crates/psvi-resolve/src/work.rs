@@ -92,6 +92,37 @@ pub struct StageDetail {
     pub plan: Option<Arc<Plan>>,
     pub heap: Vec<HeapAnswer>,
     pub live_call: bool,
+    /// Failed self-checks ([`check`] bits).
+    pub checks: u32,
+}
+
+/// Self-check bits: the selected module's expectations against the draw/dispatch (no oracle).
+pub mod check {
+    /// The module was compiled for another stage.
+    pub const STAGE: u32 = 1 << 0;
+    /// Buffer / image counts differ from the walk's (`SAMPLERS` is kept for the bit layout and
+    /// never set).
+    pub const BUFFERS: u32 = 1 << 1;
+    pub const IMAGES: u32 = 1 << 2;
+    pub const SAMPLERS: u32 = 1 << 3;
+    /// Wave size differs from the stage's.
+    pub const WAVE: u32 = 1 << 4;
+    /// Mesh launch: the module's key holds other launch info than the draw state, or a mesh
+    /// launch without primitives per group / with an indirect-buffer flag on a direct draw.
+    pub const MESH_LAUNCH: u32 = 1 << 5;
+    /// Stage linkage (kept for the bit layout, never set: the module info's export mask and
+    /// input count do not describe the linkage; measured false alarms).
+    pub const LINKAGE: u32 = 1 << 6;
+    /// Names for counters, by bit.
+    pub const NAMES: [&str; 7] = [
+        "stage",
+        "buffer_count",
+        "image_count",
+        "sampler_count",
+        "wave_size",
+        "mesh_launch",
+        "linkage",
+    ];
 }
 
 /// The dispatch facts the zero-work decision needs (it depends on the GPU-written set, which
@@ -115,6 +146,9 @@ pub struct StageMark {
     pub accesses: Span32,
     /// Ranges the stage writes (worker `writes`).
     pub writes: Span32,
+    /// Guest ranges the walk loaded (worker `loads`, coalesced): a load from memory an earlier
+    /// GPU op writes makes the stage's bindings and module unknown on the CPU.
+    pub loads: Span32,
 }
 
 /// Per-op counters.
@@ -153,6 +187,8 @@ pub struct WorkOp {
     /// Draws: the draw state (spans into the worker arena).
     pub state: Option<psvi_ir::resolved::DrawState>,
     pub counters: OpCounters,
+    /// Failed self-checks of the op ([`check`] bits, all stages and the linkage).
+    pub checks: u32,
 }
 
 /// A live call-program link (serial only).
@@ -174,6 +210,7 @@ pub struct Worker {
     pub(crate) ops: Vec<WorkOp>,
     pub(crate) marks: Vec<StageMark>,
     pub(crate) writes: Vec<GuestRange>,
+    pub(crate) loads: Vec<GuestRange>,
     pub(crate) heap_log: Vec<HeapEntry>,
     pub(crate) row_log: Vec<RowEntry>,
     pub(crate) hashes: Vec<(u64, Option<u64>)>,
@@ -193,6 +230,7 @@ impl Worker {
             ops: Vec::new(),
             marks: Vec::new(),
             writes: Vec::new(),
+            loads: Vec::new(),
             heap_log: Vec::new(),
             row_log: Vec::new(),
             hashes: Vec::new(),
@@ -208,6 +246,7 @@ impl Worker {
         self.ops.clear();
         self.marks.clear();
         self.writes.clear();
+        self.loads.clear();
         self.heap_log.clear();
         self.row_log.clear();
         self.hashes.clear();
@@ -324,7 +363,7 @@ pub fn image_key(t: &[u32; 8], dword_count: u32) -> (ImageKey, ImageWindow, Gues
 
 /// Arena state at the start of an op (for rollback when the op must be redone serially).
 struct Mark {
-    sizes: [usize; 15],
+    sizes: [usize; 16],
 }
 
 fn mark(w: &Worker) -> Mark {
@@ -346,6 +385,7 @@ fn mark(w: &Worker) -> Mark {
             w.writes.len(),
             w.heap_log.len(),
             w.row_log.len(),
+            w.loads.len(),
         ],
     }
 }
@@ -368,6 +408,33 @@ fn rollback(w: &mut Worker, m: &Mark) {
     w.writes.truncate(s[12]);
     w.heap_log.truncate(s[13]);
     w.row_log.truncate(s[14]);
+    w.loads.truncate(s[15]);
+}
+
+/// Appends the walk's load addresses as coalesced dword runs.
+fn push_loads(out: &mut Vec<GuestRange>, loads: &[u64]) {
+    let mut cur: Option<(u64, u64)> = None;
+    for c in loads.chunks_exact(2) {
+        let a = c[0] & !3;
+        match &mut cur {
+            Some((s, e)) if a >= *s && a <= *e => *e = (*e).max(a + 4),
+            Some((s, e)) => {
+                out.push(GuestRange {
+                    address: *s,
+                    bytes: *e - *s,
+                });
+                *s = a;
+                *e = a + 4;
+            }
+            None => cur = Some((a, a + 4)),
+        }
+    }
+    if let Some((s, e)) = cur {
+        out.push(GuestRange {
+            address: s,
+            bytes: e - s,
+        });
+    }
 }
 
 impl Shared<'_> {
@@ -409,24 +476,28 @@ impl Shared<'_> {
                 if args != 0 {
                     let mut a = [0u32; 3];
                     let ok = TableReader::read_dwords(mem, args, &mut a);
+                    // Zero work only if the post-pass knows the bytes are the GPU's (never
+                    // from a range an earlier GPU op writes): also when the walk takes the
+                    // counts from the CPU copy below.
+                    op.zero = ZeroCheck::Args {
+                        address: args,
+                        ok,
+                        zero: a.contains(&0),
+                    };
                     if self.host.cpu_reads_thread_dimension_args && d.initiator & (1 << 5) != 0 {
                         g = a; // the old renderer's CP reads the args and dispatches directly (parity only)
                         indirect_args = 0;
-                    } else {
-                        op.zero = ZeroCheck::Args {
-                            address: args,
-                            ok,
-                            zero: a.contains(&0),
-                        };
                     }
                 }
-                if g.contains(&0) && indirect_args == 0 {
+                if g.contains(&0) && args == 0 {
                     op.zero = ZeroCheck::Always;
                     w.ops.push(op);
                     return;
                 }
-                op.indirect = indirect_args != 0;
-                op.indirect_args = indirect_args;
+                // The output keeps the arguments indirect (the GPU reads them, through the
+                // clamp); the walk sees what the parity configuration gives it.
+                op.indirect = args != 0;
+                op.indirect_args = args;
                 OpKind::Dispatch {
                     initiator: d.initiator,
                     groups: g,
@@ -506,6 +577,7 @@ impl Shared<'_> {
         stages.sort_by_key(|s| std::cmp::Reverse(s.slot));
         let mut window_end: Option<u32> = None;
         let mut outputs = crate::draw_state::ModuleOutputs::default();
+        let mut op_checks = 0u32;
         let compute = op.dispatch;
         for mut sd in stages {
             op.counters.stages += 1;
@@ -577,6 +649,7 @@ impl Shared<'_> {
                                     plan: None,
                                     heap: Vec::new(),
                                     live_call: false,
+                                    checks: 0,
                                 });
                             }
                             continue;
@@ -591,10 +664,6 @@ impl Shared<'_> {
                     psvi_shader::WALK_DIRECT_TABLE_READS
                 } else {
                     0
-                } | if self.detail {
-                    0
-                } else {
-                    psvi_shader::WALK_SKIP_LOADS
                 },
                 user_data: &sd.user_data,
                 shader_base: sd.code_addr,
@@ -647,6 +716,7 @@ impl Shared<'_> {
                             plan: Some(plan.clone()),
                             heap: answers,
                             live_call: function_code.is_some(),
+                            checks: 0,
                         });
                     }
                     continue;
@@ -663,6 +733,23 @@ impl Shared<'_> {
                     .module_for(key_hash, sd.stage, sd.push_window, spec_hash),
             };
             let facts = module_id.and_then(|m| self.programs.facts(m));
+            let mut checks = 0u32;
+            if let Some(f) = facts {
+                if f.stage != sd.stage {
+                    checks |= check::STAGE;
+                }
+                if f.buffer_count as usize != out.buffers().len() {
+                    checks |= check::BUFFERS;
+                }
+                if f.image_count as usize != out.images().len() {
+                    checks |= check::IMAGES;
+                }
+                // (Sampler counts are not compared: image-heap kinds and sampled-image pairs
+                // bind samplers the walk does not list; measured false alarms.)
+                if f.wave_size != 0 && sd.wave_size != 0 && f.wave_size != sd.wave_size {
+                    checks |= check::WAVE;
+                }
+            }
             if sd.slot == 3 {
                 window_end = facts.map(|f| f.push_start).filter(|&p| p != u32::MAX);
                 outputs.pixel_mrt = facts.map(|f| f.mrt_mask);
@@ -891,10 +978,14 @@ impl Shared<'_> {
                 page_table,
                 call_link: function_code.as_ref().map_or(0, |c| c.0),
             });
+            let loads_before = w.loads.len();
+            push_loads(&mut w.loads, out.walker_loads());
             w.marks.push(StageMark {
                 accesses: Span32::since(&a.accesses, acc_before),
                 writes: Span32::since(&w.writes, writes_before),
+                loads: Span32::since(&w.loads, loads_before),
             });
+            op_checks |= checks;
             if self.detail {
                 let mut r = stage_from_output(&out, plan, self.oracle_bytes);
                 r.module_id = module_id;
@@ -910,9 +1001,29 @@ impl Shared<'_> {
                     plan: Some(plan.clone()),
                     heap: answers,
                     live_call: function_code.is_some(),
+                    checks,
                 });
             }
         }
+        if let (Some(facts), Op::Draw(d)) = (&draw_facts, it.op) {
+            let direct = !matches!(
+                d.kind,
+                DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
+            );
+            if let Some(m) = facts.mesh_launch
+                && (m.primitives_per_group == 0
+                    || m.threads == 0
+                    || m.wave_size == 0
+                    || m.threads % m.wave_size != 0
+                    || (m.indirect_buffer && direct))
+            {
+                op_checks |= check::MESH_LAUNCH;
+            }
+        }
+        if op_checks != 0 {
+            w.arena.reasons.push(SafeReason::SelfCheckFailed);
+        }
+        op.checks = op_checks;
         if op.indirect_args != 0 {
             op.args_access = Some(w.arena.accesses.len() as u32);
             w.arena.accesses.push(GuestAccess {

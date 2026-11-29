@@ -63,6 +63,8 @@ pub struct OpOutcome {
     pub heap_ns: u64,
     /// The op in the contract form (a one-op segment), when it was emitted.
     pub segment: Option<ResolvedSegment>,
+    /// Failed self-checks (`work::check` bits, all stages and the op-level checks).
+    pub checks: u32,
 }
 
 /// Counters of a stage instance.
@@ -79,6 +81,11 @@ pub struct StageCounters {
     pub serial_calls: u64,
     pub serial_unknown: u64,
     pub serial_mismatch: u64,
+    /// Ops whose walk loaded memory an earlier GPU op writes (`WalkReadsGpuMemory`).
+    pub gpu_dependent: u64,
+    /// Indirect dispatches whose arguments read zero on the CPU but may be GPU-written: executed
+    /// (through the indirect clamp) instead of skipped.
+    pub zero_work_unknown: u64,
 }
 
 /// Per-op result of a batch beyond the output segment.
@@ -88,6 +95,8 @@ pub struct OpResult {
     pub out: Option<u32>,
     pub derive_error: Option<DeriveError>,
     pub details: Vec<StageDetail>,
+    /// Failed self-checks (`work::check` bits).
+    pub checks: u32,
 }
 
 /// Call programs linked live (serial).
@@ -160,6 +169,13 @@ pub struct ResolveStage<'p> {
     /// GPU-written ranges (only for the zero-work decision of indirect dispatches and the
     /// legacy `host_only` flags; the contract output leaves `host_only` to the plan side).
     pub dirty: GpuDirty,
+    /// Pages the CPU wrote since the last op that stores through device addresses (whose
+    /// targets are unknown): only bytes there are known to be what the GPU will read.
+    cpu_owned: rustc_hash::FxHashSet<u64>,
+    /// Pages known to hold GPU-written bytes (a GPU-side dirty-page record). `None`: every
+    /// byte of a range an earlier op may write counts (bindings give ranges, not the bytes the
+    /// shader stores: a compute binding can cover a whole heap).
+    pub gpu_pages: Option<rustc_hash::FxHashSet<u64>>,
     calls: FxHashMap<u64, Option<psvi_shader::CallProgram>>,
     workers: Vec<Worker>,
     /// Produce the oracle-format bytes per stage (verification only).
@@ -193,6 +209,8 @@ impl<'p> ResolveStage<'p> {
             heap_answers: HeapAnswers::default(),
             rows: Mutex::new(RowState::default()),
             dirty: GpuDirty::default(),
+            cpu_owned: Default::default(),
+            gpu_pages: None,
             calls: FxHashMap::default(),
             workers: vec![Worker::new()?],
             verify: false,
@@ -238,11 +256,27 @@ impl<'p> ResolveStage<'p> {
     pub fn cpu_wrote(&mut self, pages: &[u64]) {
         self.heap_state().note_written(pages);
         self.dirty.cpu_wrote_pages(pages);
+        self.cpu_owned.extend(pages.iter().map(|p| p & !0xfff));
     }
 
-    /// A range the command processor wrote (CP writes are not GPU-shader writes).
+    /// Guest pages whose bytes changed without a CPU write (GPU results written back): the
+    /// image heap re-reads them; ownership stays GPU.
+    pub fn memory_replaced(&mut self, pages: &[u64]) {
+        self.heap_state().note_written(pages);
+    }
+
+    /// A range the command processor wrote (WRITE_DATA, DMA, COPY_DATA, labels ahead of the
+    /// op in the stream). On the live path these land in guest memory only when the batch
+    /// completes, after resolve: for the zero-work and GPU-dependence decisions they are
+    /// GPU-written like shader stores.
     pub fn cp_wrote(&mut self, address: u64, bytes: u64) {
         self.heap_state().note_range(address, bytes);
+        self.dirty.add(address, bytes);
+        let mut p = address & !0xfff;
+        while p < address.saturating_add(bytes) {
+            self.cpu_owned.remove(&p);
+            p += 0x1000;
+        }
     }
 
     /// Keep every snapshot (ignore the segments' retirement watermarks): for harnesses that
@@ -590,12 +624,25 @@ impl<'p> ResolveStage<'p> {
         }
     }
 
-    fn zero_work(&self, z: ZeroCheck) -> bool {
+    /// Zero work only from bytes known to be what the GPU reads: never from a range an earlier
+    /// op writes on the GPU, nor from a page the CPU has not written since the last op that
+    /// stores through device addresses (its targets are unknown). Otherwise the op executes
+    /// (the GPU reads its arguments, through the indirect clamp).
+    fn zero_work(&mut self, z: ZeroCheck) -> bool {
         match z {
             ZeroCheck::Works => false,
             ZeroCheck::Always => true,
             ZeroCheck::Args { address, ok, zero } => {
-                ok && zero && !self.dirty.overlaps(address, 12)
+                if !(ok && zero) {
+                    return false;
+                }
+                let known = !self.dirty.overlaps(address, 12)
+                    && self.cpu_owned.contains(&(address & !0xfff))
+                    && self.cpu_owned.contains(&((address + 11) & !0xfff));
+                if !known {
+                    self.counters.zero_work_unknown += 1;
+                }
+                known
             }
         }
     }
@@ -623,6 +670,7 @@ impl<'p> ResolveStage<'p> {
         self.counters.walk_failed += u64::from(o.counters.walk_failed);
         self.counters.live_links += u64::from(o.counters.live_links);
         res.derive_error = o.derive_error.clone();
+        res.checks = o.checks;
         if !o.details.is_empty() {
             let s = o.details.start as usize;
             res.details = w.details.drain(s..s + o.details.len as usize).collect();
@@ -642,6 +690,32 @@ impl<'p> ResolveStage<'p> {
         }
         let acc_before = out.accesses.len();
         let mut legacy = legacy;
+        // A walk that loaded memory an earlier GPU op writes saw CPU bytes the GPU replaces:
+        // its descriptors and specialization (so the module) are not known before the producer
+        // completed (checked before this op's own writes enter the set).
+        let gpu_pages = &self.gpu_pages;
+        let in_gpu_pages = |r: &psvi_ir::resolved::GuestRange| {
+            gpu_pages.as_ref().is_none_or(|p| {
+                let mut a = r.address & !0xfff;
+                while a < r.address + r.bytes {
+                    if p.contains(&a) {
+                        return true;
+                    }
+                    a += 0x1000;
+                }
+                false
+            })
+        };
+        let gpu_dependent = !self.dirty.is_empty()
+            && o.marks.get(&w.marks).iter().any(|m| {
+                m.loads
+                    .get(&w.loads)
+                    .iter()
+                    .any(|r| self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r))
+            });
+        if gpu_dependent {
+            self.counters.gpu_dependent += 1;
+        }
         for (si, m) in o.marks.get(&w.marks).iter().enumerate() {
             let accs = m.accesses.get(&a.accesses);
             out.accesses.extend_from_slice(accs);
@@ -653,6 +727,12 @@ impl<'p> ResolveStage<'p> {
             }
             for r in m.writes.get(&w.writes) {
                 self.dirty.add(r.address, r.bytes);
+            }
+            if accs
+                .iter()
+                .any(|g| g.write && g.usage == psvi_ir::resolved::AccessUsage::PageTable)
+            {
+                self.cpu_owned.clear();
             }
         }
         if let Some(ai) = o.args_access {
@@ -696,12 +776,15 @@ impl<'p> ResolveStage<'p> {
         };
         res.out = Some(out.ops.len() as u32);
         let before = out.reasons.len();
+        if gpu_dependent {
+            out.reasons.push(psvi_ir::SafeReason::WalkReadsGpuMemory);
+        }
         out.reasons.extend_from_slice(reasons);
         out.ops.push(psvi_ir::resolved::ResolvedOp {
             id: it.id,
             packet: it.packet,
             kind,
-            safe: reasons.first().copied(),
+            safe: out.reasons.get(before).copied(),
             reasons: Span32::since(&out.reasons, before),
         });
         res
@@ -715,6 +798,7 @@ impl<'p> ResolveStage<'p> {
             derive_error: None,
             heap_ns: 0,
             segment: None,
+            checks: 0,
         };
         let r = UserDataRef {
             start: 0,
@@ -747,6 +831,7 @@ impl<'p> ResolveStage<'p> {
         };
         outcome.derive_error = r.derive_error;
         outcome.stages = r.details;
+        outcome.checks = r.checks;
         let Some(k) = r.out else {
             return outcome;
         };

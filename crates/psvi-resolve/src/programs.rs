@@ -47,6 +47,17 @@ pub struct ModuleFacts {
     pub mrt_mask: u32,
     /// Writes a viewport index (vertex stages: indexed viewports).
     pub viewport_index: bool,
+    /// Stage the module was compiled for (the translator's numbering, = `derive::stage`).
+    pub stage: u32,
+    pub wave_size: u32,
+    /// Resources the module binds (the walk must produce the same counts).
+    pub buffer_count: u32,
+    pub image_count: u32,
+    pub sampler_count: u32,
+    /// Interface: parameter exports of a vertex/mesh module, inputs of a pixel module.
+    pub param_export_mask: u32,
+    pub input_count: u32,
+    pub output_count: u32,
 }
 
 /// A program ready to walk.
@@ -211,6 +222,14 @@ impl Programs {
                         shader_data_dwords: i.shader_data_dwords,
                         device_address: i.info_flags & psvi_shader::INFO_USES_DEVICE_ADDRESS != 0,
                         address_writes: i.has_address_writes != 0,
+                        stage: i.stage,
+                        wave_size: i.wave_size,
+                        buffer_count: i.buffer_count,
+                        image_count: i.image_count,
+                        sampler_count: i.sampler_count,
+                        param_export_mask: i.param_export_mask,
+                        input_count: i.input_count,
+                        output_count: i.output_count,
                         ..Default::default()
                     };
                     use psvi_shader::output_kind as k;

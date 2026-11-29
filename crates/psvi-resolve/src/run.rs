@@ -66,6 +66,8 @@ pub struct RunConfig {
     pub memory_diff: bool,
     /// Classify every stage that differs from the oracle by cause ([`crate::why`]).
     pub why: bool,
+    /// GPU-dependence check at page level from the capture's final GPU write-back.
+    pub gpu_pages_from_capture: bool,
 }
 
 impl Default for RunConfig {
@@ -93,6 +95,7 @@ impl Default for RunConfig {
             scale_threads: Vec::new(),
             memory_diff: false,
             why: false,
+            gpu_pages_from_capture: false,
         }
     }
 }
@@ -241,6 +244,30 @@ pub struct FrameStats {
     pub classes: Classes,
     /// Graphics pipeline keys built from the resolved draw state vs the oracle's key hash.
     pub keys: KeyParity,
+    /// Module parity by stage kind (mesh, vertex, pixel, compute): (compared, equal).
+    pub modules: [(usize, usize); 4],
+    /// Stages whose module differs from the oracle's: flagged by the GPU-dependence check,
+    /// by a self-check (and not the former), by neither.
+    pub module_flagged_gpu: usize,
+    pub module_flagged_check: usize,
+    pub module_unflagged: usize,
+    /// Ops with `WalkReadsGpuMemory`, and of them ops that equal the oracle.
+    pub gpu_dependent_ops: usize,
+    pub gpu_dependent_exact: usize,
+    /// Self-check failures per bit (`work::check`): all compared stages / stages that equal
+    /// the oracle (false alarms).
+    pub check_fail: [usize; 7],
+    pub check_fail_exact: [usize; 7],
+    /// Op-level self-check failures per bit: all compared ops / ops equal to the oracle.
+    pub op_check_fail: [usize; 7],
+    pub op_check_fail_exact: [usize; 7],
+    /// Zero-work decisions vs the oracle: skipped and the oracle skipped / skipped but the
+    /// oracle executed; executed because the arguments may be GPU-written (and of those, the
+    /// oracle executed).
+    pub zero_skip_agree: usize,
+    pub zero_skip_oracle_exec: usize,
+    pub zero_unknown_exec: usize,
+    pub zero_unknown_oracle_exec: usize,
 }
 
 /// Pipeline-key parity of a frame's executed draws.
@@ -565,6 +592,14 @@ pub fn run(
     let mut pt_writer = false;
     let mut why = crate::why::Why::default();
     let mut stage = ResolveStage::new(programs, cfg.host)?;
+    if cfg.gpu_pages_from_capture {
+        // Records after the last release can only be the recorder's GPU write-back: the
+        // pages the GPU modified (the stand-in for a GPU-side dirty-page record).
+        let last_release = ops.iter().map(|o| o.call).max().unwrap_or(0);
+        let pages = crate::census::written_pages(cap, last_release + 1..cap.num_calls())
+            .map_err(|e| Error::Capture(e.to_string()))?;
+        stage.gpu_pages = Some(pages.into_iter().collect());
+    }
     stage.verify = oracle.is_some();
     // Timing passes resolve the timing frame's ops again: keep their snapshots.
     stage.keep_snapshots(cfg.timing_frame.is_some());
@@ -632,7 +667,14 @@ pub fn run(
             None => op.call,
         };
         if want > map.ordinal() {
-            let pages = map.advance(want)?;
+            let mut pages = map.advance(want)?;
+            if let Some(wb) = &stage.gpu_pages {
+                // The recorder's GPU write-back is GPU data, not a CPU write.
+                let (gpu, cpu): (Vec<u64>, Vec<u64>) =
+                    pages.iter().partition(|p| wb.contains(&(*p & !0xfff)));
+                stage.memory_replaced(&gpu);
+                pages = cpu;
+            }
             stage.cpu_wrote(&pages);
         }
         if cfg.cp_writes
@@ -657,18 +699,51 @@ pub fn run(
             user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
             counts: op.ud.counts,
         };
+        let unknown_before = stage.counters.zero_work_unknown;
         let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
             stage.resolve_op(&reader, &inp)
         })?;
+        if stage.counters.zero_work_unknown > unknown_before {
+            fstats.zero_unknown_exec += 1;
+            fstats.zero_unknown_oracle_exec += usize::from(oracle_executed);
+        }
 
         heap_ns += out.heap_ns;
         let Some(rop) = &out.op else {
             fstats.skipped_zero_work += 1;
             if oracle_executed {
+                fstats.zero_skip_oracle_exec += 1;
+            } else {
+                fstats.zero_skip_agree += 1;
+            }
+            if oracle_executed {
                 fstats.note(
                     "skipped_but_oracle_executed",
                     unstable,
-                    || format!("op {i} packet {:#x}", op.packet()),
+                    || {
+                        let args = match op.op {
+                            Op::Dispatch(d) => match d.kind {
+                                psvi_ir::DispatchKind::Indirect { base, offset } => {
+                                    base.wrapping_add(u64::from(offset))
+                                }
+                                psvi_ir::DispatchKind::IndirectAddress { address } => address,
+                                _ => 0,
+                            },
+                            _ => 0,
+                        };
+                        let mut ours = [0u32; 3];
+                        map.read_dwords(args, &mut ours);
+                        let mut end = [0u32; 3];
+                        let _ = cap.memory_at(last_call).read_dwords(args, &mut end);
+                        format!(
+                            "op {i} packet {:#x} args {args:#x}: ours {ours:?} capture-end {end:?} gpu-written {} | oracle ordinal {} args {:#x} params {:?}",
+                            op.packet(),
+                            stage.dirty.overlaps(args, 12),
+                            orec.map_or(0, |r| r.ordinal),
+                            orec.map_or(0, |r| r.indirect_args_addr),
+                            orec.map(|r| r.params)
+                        )
+                    },
                     ex,
                 );
             }
@@ -697,6 +772,13 @@ pub fn run(
         let mut op_exact = true;
         let mut compared = false;
         let mut mismatch_slots: Vec<u8> = Vec::new();
+        let op_reasons: Vec<psvi_ir::SafeReason> = out
+            .segment
+            .as_ref()
+            .and_then(|s| s.ops.first().map(|o| o.reasons.get(&s.reasons).to_vec()))
+            .unwrap_or_default();
+        let gpu_dep = op_reasons.contains(&psvi_ir::SafeReason::WalkReadsGpuMemory);
+        let self_check = op_reasons.contains(&psvi_ir::SafeReason::SelfCheckFailed);
         if let (Some(r), true) = (orec, oracle_executed) {
             for (slot_i, slot) in r.slots.iter().enumerate() {
                 if slot.present()
@@ -889,6 +971,40 @@ pub fn run(
             }
             finish_stage(fstats, &diffs, unstable, !st.heap.is_empty(), ex, ord, sd);
             op_exact &= diffs.is_empty();
+            if slot.present()
+                && let Some(Ok(r)) = &st.walk
+            {
+                let k = match sd.stage {
+                    crate::derive::stage::MESH => 0,
+                    crate::derive::stage::VERTEX => 1,
+                    crate::derive::stage::PIXEL => 2,
+                    _ => 3,
+                };
+                fstats.modules[k].0 += 1;
+                if r.module_id == Some(slot.module_id) {
+                    fstats.modules[k].1 += 1;
+                } else if gpu_dep {
+                    fstats.module_flagged_gpu += 1;
+                } else if self_check {
+                    fstats.module_flagged_check += 1;
+                } else {
+                    fstats.module_unflagged += 1;
+                    fstats.note(
+                        "module_mismatch_unflagged",
+                        unstable,
+                        || format!("op {ord} slot {} stage {}", sd.slot, sd.stage),
+                        ex,
+                    );
+                }
+                for b in 0..7 {
+                    if st.checks & (1 << b) != 0 {
+                        fstats.check_fail[b] += 1;
+                        if diffs.is_empty() {
+                            fstats.check_fail_exact[b] += 1;
+                        }
+                    }
+                }
+            }
         }
         if let (Some(rg), Some(s)) = (&regions, site) {
             let late = paced(s);
@@ -943,6 +1059,16 @@ pub fn run(
             fstats.ops_compared += 1;
             if op_exact {
                 fstats.ops_exact += 1;
+            }
+            for b in 0..7 {
+                if out.checks & (1 << b) != 0 {
+                    fstats.op_check_fail[b] += 1;
+                    fstats.op_check_fail_exact[b] += usize::from(op_exact);
+                }
+            }
+            if gpu_dep {
+                fstats.gpu_dependent_ops += 1;
+                fstats.gpu_dependent_exact += usize::from(op_exact);
             }
         }
         if let Some(seg) = &out.segment {

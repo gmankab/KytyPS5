@@ -491,6 +491,8 @@ pub fn draw_state(
         provoking_vtx_last: mode & (1 << 19) != 0,
         polygon_mode: polygon_mode(mode, !rect && cull_front, !rect && cull_back)
             .unwrap_or(vk::POLYGON_FILL),
+        mesh_launch: facts.mesh_launch,
+        user_clip_planes: facts.user_clip_planes,
         ..Default::default()
     };
 
