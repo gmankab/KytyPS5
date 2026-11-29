@@ -19,6 +19,8 @@ pub enum TrackerKind {
     Hash,
     /// Windows `MEM_WRITE_WATCH` + `GetWriteWatch`.
     WriteWatch,
+    /// Windows `VirtualProtect` read-only + the host's vectored exception handler.
+    VirtualProtect,
 }
 
 impl TrackerKind {
@@ -29,6 +31,7 @@ impl TrackerKind {
             Self::SoftDirty => "soft-dirty",
             Self::Hash => "hash",
             Self::WriteWatch => "write-watch",
+            Self::VirtualProtect => "virtual-protect",
         }
     }
 }

@@ -7,8 +7,8 @@
 //! - [`gpu_owned`]: class E, GPU-written ranges fetched on the first CPU access.
 //! - [`tracker`]: the [`tracker::WriteTracker`] interface and the candidate mechanisms
 //!   ([`uffd`] chosen for class B on Linux, [`mprotect`] as fallback for mappings userfaultfd
-//!   refuses, [`hash`] for small hot ranges, [`softdirty`] measured and rejected, Windows
-//!   `writewatch` sketched).
+//!   refuses, [`hash`] for small hot ranges, [`softdirty`] measured and rejected; on Windows
+//!   `vprotect`, the page-protection tracker the live path uses, and `writewatch`, sketched).
 //! - [`signal`]: SIGSEGV routing for the protection-based paths (stand-alone hosts and tests;
 //!   inside the emulator the host's handler calls [`signal::FaultHook::on_fault`]).
 //! - `workload` + the `psvi-coherence-bench` binary: the measurement that chose the mechanism.
@@ -40,7 +40,8 @@
 //! reason at the top. `unsafe` is used (page protection, userfaultfd,
 //! pagemap, signal handlers, reading guest memory that other threads write); each block states
 //! its contract. Every Linux-only mechanism is behind `cfg(target_os = "linux")`; other targets
-//! get the portable hashing tracker and, on Windows, the write-watch sketch.
+//! get the portable hashing tracker and, on Windows, the page-protection tracker (`vprotect`)
+//! and the write-watch sketch.
 
 #![deny(unsafe_code)]
 
@@ -65,6 +66,8 @@ pub mod mprotect;
 pub mod softdirty;
 #[cfg(target_os = "linux")]
 pub mod uffd;
+#[cfg(windows)]
+pub mod vprotect;
 #[cfg(windows)]
 pub mod writewatch;
 
