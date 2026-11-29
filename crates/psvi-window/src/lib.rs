@@ -17,10 +17,13 @@
 //! ([`WindowPresenter::start_shared`]: the renderer's `Context`, created with platform surfaces)
 //! and [`WindowPresenter::image`] presents the image the title flipped, as the renderer produced
 //! it (RGBA8, already converted), scaled to the window (linear blit). Copy + blit only.
+//! [`WindowPresenter::gpu_image`] presents a frame the renderer copied into a device buffer
+//! on the same queue, without a CPU round trip (see [`gpu`]).
 
 #![deny(unsafe_code)]
 
 pub mod draw;
+pub mod gpu;
 
 use psvi_vk::vk;
 use psvi_vk::{
@@ -35,6 +38,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use draw::{CANVAS_H, CANVAS_W, DiagFrame};
+pub use gpu::{GpuFrame, GpuSlot, gpu_frame_bytes, gpu_frame_format};
 
 /// Errors of this crate.
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +98,15 @@ pub struct PresenterStats {
     /// Rendered images handed over / presented.
     pub images_in: AtomicU64,
     pub images_presented: AtomicU64,
+    /// Rendered images presented through the GPU path ([`WindowPresenter::gpu_image`]) / the
+    /// CPU path ([`WindowPresenter::image`]), and the presenter thread's time for them (µs,
+    /// acquire to present, retries included).
+    pub gpu_presented: AtomicU64,
+    pub cpu_presented: AtomicU64,
+    pub gpu_present_us: AtomicU64,
+    pub cpu_present_us: AtomicU64,
+    /// Presents skipped because the window is minimised (zero surface extent).
+    pub minimized: AtomicU64,
 }
 
 /// What the presenter thread reports once at start.
@@ -103,6 +116,9 @@ pub struct StartInfo {
     pub format: String,
     pub present_mode: String,
     pub extent: (u32, u32),
+    /// The surface composites opaquely (the swapchain ignores alpha): the GPU path's alpha
+    /// then cannot differ from the CPU path's forced opaque alpha.
+    pub opaque: bool,
 }
 
 enum Msg {
@@ -157,6 +173,18 @@ fn acquired_name(a: &Acquired) -> &'static str {
 enum Pending {
     Diag(DiagFrame),
     Image(ImageFrame),
+    Gpu(GpuFrame),
+}
+
+impl Pending {
+    /// Tag and extent of a rendered image (`None`: a diagnostic frame).
+    fn rendered(&self) -> Option<(u64, u32, u32, &'static str)> {
+        match self {
+            Pending::Diag(_) => None,
+            Pending::Image(i) => Some((i.tag, i.width, i.height, "cpu")),
+            Pending::Gpu(g) => Some((g.tag, g.width, g.height, "gpu")),
+        }
+    }
 }
 
 /// The presenter: a thread with its own Vulkan device presenting into the window.
@@ -170,11 +198,15 @@ pub struct WindowPresenter {
     pub info: StartInfo,
     /// Per-present trace sink (none: no trace).
     trace: Arc<Mutex<Option<TraceSink>>>,
+    /// GPU path slot buffers (presenter on the rendering device only).
+    slots: Option<Arc<gpu::SlotPool>>,
+    /// Frame formats checked for the GPU path: (frame format, the device can blit it).
+    gpu_formats: Mutex<Vec<(vk::Format, bool)>>,
 }
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(2));
 
-const XFER: MemoryDependency = MemoryDependency {
+pub(crate) const XFER: MemoryDependency = MemoryDependency {
     src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
     src_access: vk::AccessFlags2::TRANSFER_WRITE,
     dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
@@ -182,13 +214,13 @@ const XFER: MemoryDependency = MemoryDependency {
         vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
     ),
 };
-const TO_PRESENT: MemoryDependency = MemoryDependency {
+pub(crate) const TO_PRESENT: MemoryDependency = MemoryDependency {
     src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
     src_access: vk::AccessFlags2::TRANSFER_WRITE,
     dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
     dst_access: vk::AccessFlags2::NONE,
 };
-const FROM_ANY: MemoryDependency = MemoryDependency {
+pub(crate) const FROM_ANY: MemoryDependency = MemoryDependency {
     src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
     src_access: vk::AccessFlags2::NONE,
     dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
@@ -236,7 +268,11 @@ struct Gpu {
     frame_fresh: bool,
     frame_staging: Vec<(Buffer, u64)>,
     frame_slot: usize,
-    /// The last `present_image` attempt (trace).
+    /// GPU path: the frame image (frame format and size) the slots are copied into, and
+    /// whether it is still in its initial (undefined) layout.
+    gpu_img: Option<(Image, vk::Format, u32, u32)>,
+    gpu_fresh: bool,
+    /// The last `present_image` / `present_gpu` attempt (trace).
     note: PresentNote,
 }
 
@@ -349,8 +385,18 @@ impl Gpu {
             frame_fresh: true,
             frame_staging: Vec::new(),
             frame_slot: 0,
+            gpu_img: None,
+            gpu_fresh: true,
             note: PresentNote::default(),
         })
+    }
+
+    /// The window is minimised (the surface reports a zero extent): nothing can be presented
+    /// and a swapchain cannot be created until it is restored.
+    fn minimized(&self) -> bool {
+        self.surface
+            .info()
+            .is_ok_and(|i| matches!(i.current_extent, Some((0, _)) | Some((_, 0))))
     }
 
     /// Uploads a rendered image and presents it scaled to the window (linear blit).
@@ -671,6 +717,7 @@ impl WindowPresenter {
         let pend = pending.clone();
         let trace: Arc<Mutex<Option<TraceSink>>> = Arc::default();
         let tr = trace.clone();
+        let slots = ctx.as_ref().map(|c| Arc::new(gpu::SlotPool::new(Arc::clone(c))));
         let thread = std::thread::Builder::new()
             .name("psvi-present".into())
             .spawn(move || run(w, cfg, ctx, rx, itx, st, pend, tr))
@@ -683,6 +730,8 @@ impl WindowPresenter {
                 stats,
                 info,
                 trace,
+                slots,
+                gpu_formats: Mutex::new(Vec::new()),
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -717,6 +766,50 @@ impl WindowPresenter {
     pub fn image(&self, f: ImageFrame) {
         self.stats.images_in.fetch_add(1, Relaxed);
         self.offer(Pending::Image(f));
+    }
+
+    /// Whether frames of the display format `format` rendered on `ctx` can take the GPU path
+    /// ([`Self::gpu_slot`], [`Self::gpu_image`]); `Err`: why they keep the CPU path.
+    pub fn gpu_path(&self, ctx: &Context, format: vk::Format) -> Result<(), &'static str> {
+        let Some(pool) = self.slots.as_ref() else {
+            return Err("presenter not on the rendering device");
+        };
+        if !std::ptr::eq(Arc::as_ptr(pool.ctx()), ctx) {
+            return Err("presenter on another device than the renderer");
+        }
+        if !self.info.opaque {
+            return Err("window surface not opaque (alpha would show)");
+        }
+        let frame = gpu_frame_format(format)?;
+        let mut known = self.gpu_formats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ok = match known.iter().find(|(f, _)| *f == frame) {
+            Some(&(_, ok)) => ok,
+            None => {
+                let ok = gpu::device_supports(ctx, frame);
+                known.push((frame, ok));
+                ok
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("device cannot copy and linearly blit the frame format")
+        }
+    }
+
+    /// A device buffer of at least `bytes` for one frame of the GPU path (`None`: every slot
+    /// is still in use, or no presenter on the rendering device). The renderer copies the frame
+    /// into it within a unit, then hands it over with [`Self::gpu_image`]; dropping it unused
+    /// releases it.
+    pub fn gpu_slot(&self, bytes: u64) -> Option<GpuSlot> {
+        self.slots.as_ref()?.take(bytes)
+    }
+
+    /// Hands a frame in a slot to the presenter (call after submitting the work that writes
+    /// the slot); never blocks (newest wins: a replaced frame's slot is released).
+    pub fn gpu_image(&self, f: GpuFrame) {
+        self.stats.images_in.fetch_add(1, Relaxed);
+        self.offer(Pending::Gpu(f));
     }
 
     fn offer(&self, f: Pending) {
@@ -773,11 +866,17 @@ fn run(
             return;
         }
     };
+    // The swapchain takes OPAQUE composite alpha whenever the surface offers it (psvi-vk).
+    let opaque = gpu
+        .surface
+        .info()
+        .is_ok_and(|i| i.composite_alpha.contains(vk::CompositeAlphaFlagsKHR::OPAQUE));
     let _ = info.send(Ok(StartInfo {
         device: gpu.ctx.caps().device_name.clone(),
         format: format!("{:?}", gpu.desc.format),
         present_mode: format!("{:?}", gpu.desc.present_mode),
         extent: gpu.desc.extent,
+        opaque,
     }));
     st.running.store(true, Relaxed);
     while let Ok(Msg::Frame) = rx.recv() {
@@ -787,25 +886,43 @@ fn run(
         st.width.store(u64::from(gpu.desc.extent.0), Relaxed);
         st.height.store(u64::from(gpu.desc.extent.1), Relaxed);
         let mut tries = 0;
-        let sink = match &f {
-            Pending::Image(_) => trace.lock().ok().and_then(|t| t.clone()),
-            Pending::Diag(_) => None,
-        };
+        let sink = f
+            .rendered()
+            .and_then(|_| trace.lock().ok().and_then(|t| t.clone()));
+        let started = std::time::Instant::now();
         loop {
             let t0 = std::time::Instant::now();
             let r = match &f {
                 Pending::Diag(d) => gpu.present(d),
                 Pending::Image(i) => gpu.present_image(i),
+                Pending::Gpu(g) => gpu.present_gpu(g),
             };
-            if let (Some(s), Pending::Image(i)) = (&sink, &f) {
-                s(&trace_line(i, tries, &gpu.note, &r, gpu.desc.extent, &st, t0.elapsed()));
+            if let (Some(s), Some(what)) = (&sink, f.rendered()) {
+                s(&trace_line(what, tries, &gpu.note, &r, gpu.desc.extent, &st, t0.elapsed()));
             }
             match r {
                 Ok(true) => {
                     st.presented.fetch_add(1, Relaxed);
-                    if matches!(f, Pending::Image(_)) {
-                        st.images_presented.fetch_add(1, Relaxed);
+                    let us = started.elapsed().as_micros() as u64;
+                    match f {
+                        Pending::Image(_) => {
+                            st.images_presented.fetch_add(1, Relaxed);
+                            st.cpu_presented.fetch_add(1, Relaxed);
+                            st.cpu_present_us.fetch_add(us, Relaxed);
+                        }
+                        Pending::Gpu(_) => {
+                            st.images_presented.fetch_add(1, Relaxed);
+                            st.gpu_presented.fetch_add(1, Relaxed);
+                            st.gpu_present_us.fetch_add(us, Relaxed);
+                        }
+                        Pending::Diag(_) => {}
                     }
+                    break;
+                }
+                // Minimised: no swapchain can be made for a zero extent; the next flip after
+                // the window is restored recreates it (acquire / present report out-of-date).
+                Ok(false) if gpu.minimized() => {
+                    st.minimized.fetch_add(1, Relaxed);
                     break;
                 }
                 Ok(false) if tries < 2 => {
@@ -823,6 +940,8 @@ fn run(
                 }
             }
         }
+        // A GPU frame's slot is released here, after the presenter's submit (if any).
+        drop(f);
         st.validation_errors
             .store(gpu.ctx.validation().error_count(), Relaxed);
     }
@@ -834,9 +953,9 @@ fn run(
     st.running.store(false, Relaxed);
 }
 
-/// One trace line for a rendered-image present attempt.
+/// One trace line for a rendered-image present attempt: `what` is (tag, width, height, path).
 fn trace_line(
-    i: &ImageFrame,
+    what: (u64, u32, u32, &'static str),
     attempt: u32,
     n: &PresentNote,
     r: &Result<bool, Error>,
@@ -844,9 +963,10 @@ fn trace_line(
     st: &PresenterStats,
     took: Duration,
 ) -> String {
+    let (tag, width, height, path) = what;
     format!(
-        "PSVI-PRESENT-WIN: tag={} attempt={} result={} acquire={} sc_image={} suboptimal={} present={} src={}x{} window={}x{} us={} dropped={} recreated={} errors={}",
-        i.tag,
+        "PSVI-PRESENT-WIN: tag={} attempt={} result={} acquire={} sc_image={} suboptimal={} present={} src={}x{} window={}x{} us={} dropped={} recreated={} errors={} path={path}",
+        tag,
         attempt,
         match r {
             Ok(true) => "presented".to_string(),
@@ -857,8 +977,8 @@ fn trace_line(
         n.image.map_or("-".to_string(), |x| x.to_string()),
         n.suboptimal,
         n.present,
-        i.width,
-        i.height,
+        width,
+        height,
         extent.0,
         extent.1,
         took.as_micros(),
@@ -876,23 +996,27 @@ mod tests {
     fn trace_line_names_the_outcome() {
         let st = PresenterStats::default();
         st.frames_dropped.store(3, Relaxed);
-        let f = ImageFrame {
+        let f = Pending::Image(ImageFrame {
             width: 4,
             height: 2,
             rgba: vec![0; 32],
             tag: 77,
-        };
+        })
+        .rendered()
+        .unwrap();
         let n = PresentNote {
             image: Some(2),
             suboptimal: false,
             acquire: acquired_name(&Acquired::Timeout),
             present: presented_name(&Presented::Suboptimal),
         };
-        let s = trace_line(&f, 1, &n, &Ok(false), (1920, 1080), &st, Duration::from_micros(5));
+        let s = trace_line(f, 1, &n, &Ok(false), (1920, 1080), &st, Duration::from_micros(5));
         assert!(s.starts_with("PSVI-PRESENT-WIN: tag=77 attempt=1 result=recreate acquire=timeout sc_image=2"), "{s}");
         assert!(s.contains("present=suboptimal src=4x2 window=1920x1080 us=5 dropped=3"), "{s}");
-        let s = trace_line(&f, 0, &PresentNote::default(), &Ok(true), (1, 1), &st, Duration::ZERO);
+        assert!(s.ends_with(" path=cpu"), "{s}");
+        let s = trace_line(f, 0, &PresentNote::default(), &Ok(true), (1, 1), &st, Duration::ZERO);
         assert!(s.contains("result=presented") && s.contains("sc_image=-"), "{s}");
+        assert!(Pending::Diag(DiagFrame::default()).rendered().is_none());
     }
 
     /// Headless end to end on lavapipe with validation: start, 30 frames, a resize-free
