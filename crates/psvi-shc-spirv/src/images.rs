@@ -380,6 +380,9 @@ impl ImageDecls {
     /// reference does).
     pub fn gaps(&self, ir: &IrProgram) -> Vec<&'static str> {
         let mut g = Vec::new();
+        // Heap images are declared at set 1, binding 0 (heap.rs), but the slot buffer access
+        // (reading slot words via BDA and extracting element indices) is not yet lowered.
+        // The operations emit zeros for heap images until the slot computation is implemented.
         if self.slots.contains(&Err(NoSlot::Heap)) {
             // the heap lowering is the emitter's (README "Image heap: IR contract for the emitter")
             g.push("heap image (emitter)");
@@ -624,5 +627,148 @@ impl ImageDecls {
         SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[self.base.ty_f32, id, bits]);
         f32c.insert(bits, id);
         id
+    }
+}
+
+/// Emits the slot word read for a heap image (EmitImageHeapEntry equivalent,
+/// spirvEmitterMemoryHelpers.cpp:63-81). Returns the slot word value.
+///
+/// The slot word format is `kind << 20 | element`. Element 0 is the null descriptor.
+///
+/// Parameters:
+/// - `var_flat_srt`: the flattened SRT variable
+/// - `indirect_mapping_offset`: flattened-SRT word index of the mapping
+/// - `key`: the byte key value
+///
+/// Reference: spirvEmitterMemoryHelpers.cpp:63-81
+#[allow(clippy::too_many_arguments)]
+pub fn emit_heap_slot_word(
+    b: &mut SpirvBuilder,
+    u32c: &mut HashMap<u32, u32>,
+    var_flat_srt: u32,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_u64: u32,
+    ty_ptr_ssbo_u32: u32,
+    ty_ptr_psb_u32: u32,
+    c0: u32,
+    indirect_mapping_offset: u32,
+    key: u32,
+) -> u32 {
+    // mapping[0] = count (used for clamping)
+    let c_offset0 = cu(b, u32c, ty_u32, indirect_mapping_offset);
+    let count_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.functions,
+        op::ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, count_ptr, var_flat_srt, c0, c_offset0],
+    );
+    let count = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, count, count_ptr]);
+
+    // mapping[1] = address LOW, mapping[2] = address HIGH (PackU64(low, high) signature)
+    let c_offset1 = cu(b, u32c, ty_u32, indirect_mapping_offset + 1);
+    let addr_lo_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.functions,
+        op::ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, addr_lo_ptr, var_flat_srt, c0, c_offset1],
+    );
+    let addr_lo = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, addr_lo, addr_lo_ptr]);
+
+    let c_offset2 = cu(b, u32c, ty_u32, indirect_mapping_offset + 2);
+    let addr_hi_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.functions,
+        op::ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, addr_hi_ptr, var_flat_srt, c0, c_offset2],
+    );
+    let addr_hi = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, addr_hi, addr_hi_ptr]);
+
+    // index = min(key >> 2, count)
+    let c2 = cu(b, u32c, ty_u32, 2);
+    let key_shifted = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, key_shifted, key, c2]);
+    // Use OpSelect with comparison for min instead of GLSL extended instruction
+    let cmp = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, cmp, key_shifted, count]);
+    let index = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, index, cmp, key_shifted, count]);
+
+    // offset = (index << 2) as u64
+    let index_shifted = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, index_shifted, index, c2]);
+    let offset = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, offset, index_shifted]);
+
+    // Pack address: (addr_hi << 32) | addr_lo
+    let addr_hi_64 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, addr_hi_64, addr_hi]);
+    let c32 = cu(b, u32c, ty_u32, 32);
+    let addr_hi_shifted = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, addr_hi_shifted, addr_hi_64, c32]);
+    let addr_lo_64 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, addr_lo_64, addr_lo]);
+    let base_addr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, base_addr, addr_hi_shifted, addr_lo_64]);
+
+    // Full address = base_addr + offset
+    let full_addr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, full_addr, base_addr, offset]);
+
+    // Convert to pointer and load
+    let psb_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, psb_ptr, full_addr]);
+    let slot_word = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, slot_word, psb_ptr, 0x2, 4]);
+
+    slot_word
+}
+
+/// Extracts the element index and heap kind from a slot word.
+///
+/// Reference: spirvEmitterImage.cpp:689-702
+///
+/// With exactly one heap kind, the slot word is the element directly.
+/// Otherwise, the slot word format is `kind << 20 | element`, where:
+/// - element = entry & ELEMENT_MASK (lower 20 bits)
+/// - kind = entry >> KIND_SHIFT (upper bits)
+///
+/// Returns (kind, element) where kind is the raw kind value (0 for single-kind case).
+pub fn emit_heap_element(
+    b: &mut SpirvBuilder,
+    u32c: &mut HashMap<u32, u32>,
+    ty_u32: u32,
+    slot_word: u32,
+    num_kinds: u32,
+) -> (u32, u32) {
+    use psvi_shc_ir::ir::image_heap;
+
+    if num_kinds == 1 {
+        // With exactly one kind, the slot word is the element directly
+        (0, slot_word)
+    } else {
+        // Multiple kinds: extract element and kind
+        let element_mask = cu(b, u32c, ty_u32, crate::heap::ELEMENT_MASK);
+        let element = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.functions,
+            op::BITWISE_AND,
+            &[ty_u32, element, slot_word, element_mask],
+        );
+
+        let kind_shift = cu(b, u32c, ty_u32, image_heap::KIND_SHIFT);
+        let kind = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.functions,
+            op::SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, kind, slot_word, kind_shift],
+        );
+
+        // The kind value needs to be mapped to an index into the indirect_resources array.
+        // The caller uses an index switch to select the appropriate array.
+        (kind, element)
     }
 }
