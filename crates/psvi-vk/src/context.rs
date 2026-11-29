@@ -109,6 +109,15 @@ impl MemoryBudget {
             .map(|h| h.budget)
             .sum()
     }
+    /// Sum of the sizes of device-local heaps (fixed, unlike the budget).
+    #[must_use]
+    pub fn device_local_size(&self) -> u64 {
+        self.heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.size)
+            .sum()
+    }
     /// Sum of device-local usage.
     #[must_use]
     pub fn device_local_usage(&self) -> u64 {
