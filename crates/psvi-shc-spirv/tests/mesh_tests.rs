@@ -58,7 +58,7 @@ fn mesh_module_interface_and_epilogue() {
     let cfg = TranslateConfig {
         stage: Stage::Mesh,
         user_data_count: 18,
-        compute: ComputeMeta { workgroup_size: m.threads, lds_size_dwords: m.lds_size_dwords },
+        compute: ComputeMeta { workgroup_size: m.threads, lds_size_dwords: m.lds_size_dwords, ..ComputeMeta::default() },
         mesh: Some(m),
         ..TranslateConfig::default()
     };

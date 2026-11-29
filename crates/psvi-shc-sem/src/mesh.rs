@@ -229,7 +229,7 @@ pub fn run(c: &MeshCase) -> Result<(), Vec<String>> {
         stage: Stage::Mesh,
         wave_size: c.info.wave_size,
         user_data_count: c.user_data_count,
-        compute: ComputeMeta { workgroup_size: c.info.threads, lds_size_dwords: c.info.lds_size_dwords },
+        compute: ComputeMeta { workgroup_size: c.info.threads, lds_size_dwords: c.info.lds_size_dwords, ..ComputeMeta::default() },
         run_optimizations: false,
         mesh: Some(c.info),
         ..TranslateConfig::default()

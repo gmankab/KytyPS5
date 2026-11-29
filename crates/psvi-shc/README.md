@@ -241,7 +241,7 @@ GPU rule: mesh modules hung the device once (2026-11-29): no mesh module may be 
 override before its interface and outputs equal the reference's.
 
 Status (M1). Meter, 1235 stored mesh modules: compiled 1235, spirv-val (vulkan1.3) 1235, bindable 62,
-resource lists equal 524, mesh structure equal 1235 (model, topology, 128/128, LocalSize 128,
+resource lists equal 524, flattened SRT equal 676 (after rebase on SHC4), mesh structure equal 1235 (model, topology, 128/128, LocalSize 128,
 outputs and their types, built-ins written). Bindable and resource lists are limited by the shared
 resource discovery (buffer counts above the reference's: 1169 "array longer"), not by the stage.
 Where it lives: `psvi-shc-ir/src/mesh.rs` (input info, slots), `psvi-shc-translate/src/mesh.rs`,
