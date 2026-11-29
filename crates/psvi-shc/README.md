@@ -1,6 +1,6 @@
 # `psvi-shc` — Pure-Rust Shader Compiler Pipeline for PSVI
 
-> **Status (2026-11-29, evening): experimental, not used by any stage. 462 compute modules are
+> **Status (2026-11-29, evening): experimental, not used by any stage. 459 compute modules are
 > READY (see below) and written as override files by `shc-override`; nothing else may replace a
 > stored module.**
 >
@@ -28,9 +28,9 @@
 >
 > | stage | modules | compiled | spirv-val clean | interface equal | bindable | resource lists equal | no gaps | READY |
 > |---|---|---|---|---|---|---|---|---|
-> | compute | 5354 | 5340 | 5340 | 0 | 846 | 2344 (43.9%) | 605 | 462 |
-> | pixel | 3869 | 3869 | 3869 | 1 | 66 | 324 (8.4%) | 11 | 0 |
-> | vertex | 327 | 327 | 327 | 0 | 0 | 19 (5.8%) | 201 | 0 |
+> | compute | 5354 | 5340 | 5340 | 0 | 716 | 2684 (50.3%) | 626 | 459 |
+> | pixel | 3869 | 3869 | 3869 | 1 | 66 | 376 (9.7%) | 11 | 0 |
+> | vertex | 327 | 327 | 327 | 0 | 0 | 238 (72.8%) | 200 | 0 |
 > | mesh/primitive | 1235 | 1235 | 1235 | 0 | 62 | 524 (42.4%) | 0 | 0 |
 >
 > Mesh rows (branch shc-mesh, see "Mesh stage"): mesh structure equal to the stored module (execution
@@ -102,6 +102,7 @@ cargo test -p psvi-xtask --test deps
 | B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | R1: resource discovery after DCE, image identity, descriptor value equivalence, descriptor-table reads live (corpus 10,785) | 5352 / 5352 / 0 (bindable 854) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 | SHC4: flattened SRT, buffer path, formats, compute inputs, semantic fixes 1-32 (READY 462 compute) | 5340 / 5340 / 0 (bindable 846) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
+| SHC4: Phi webs, lane reads, user-data base, LocalSize gate (READY 459 compute) | 5340 / 5340 / 0 (bindable 716) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 1235 / 1235 / 0 (bindable 62) |
 | M1 (shc-mesh): mesh stage (entry registers, GS allocation, exports, MeshEXT module pass) | - | - | - | 1235 / 1235 / 0 (bindable 62, structure 1235) |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
