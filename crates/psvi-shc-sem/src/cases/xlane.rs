@@ -121,6 +121,24 @@ pub fn cases() -> Vec<Case> {
             );
         }
     }
+    // F3 (real-GPU finding): in a partially launched wave the lanes past the launch are inactive
+    // invocations; the source-lane test must not read them by a shuffle (undefined) but by the
+    // EXEC ballot (spirvEmitterFlow.cpp:120-129 EmitSourceLaneActive)
+    for (txt, ctrl) in [("row_shr:1", 0x111u32), ("row_shl:1", 0x101), ("row_mirror", 0x140)] {
+        for launched in [0x0000_0000_0000_ffffu64, 0x0000_0000_0003_ffff] {
+            let asm = format!("v_mov_b32_dpp v10, v1 {txt} row_mask:0xf bank_mask:0xf");
+            let want = dpp_model(&src, &old, launched, ctrl, false);
+            v.push(
+                Case::new(format!("v_mov_b32_dpp {txt} partial wave {launched:#x}"), Class::CrossLane, "VMovB32", dpp)
+                    .asm_s(vec![asm])
+                    .vin(1, src.clone())
+                    .vin(10, old.clone())
+                    .launched(launched)
+                    .exec(launched)
+                    .want(Expect::Vgpr(10, want, Cmp::Exact)),
+            );
+        }
+    }
     // DPP on an ALU op: v_add_nc_u32_dpp
     {
         let b = iota(3);

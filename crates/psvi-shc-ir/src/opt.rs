@@ -526,7 +526,9 @@ pub fn compact_resources(program: &mut IrProgram) {
 pub fn merge_equivalent_resources(program: &mut IrProgram) {
     use crate::types::{ImageId, SamplerId};
     // SHC5: loads through GPU-selected descriptors read by device address (no buffer resource)
-    crate::descriptor::lower_gpu_selected_buffers(program);
+    if std::env::var_os("SHC_NO_GPU_SELECTED").is_none() {
+        crate::descriptor::lower_gpu_selected_buffers(program);
+    }
     let mut cn = crate::descriptor::Canon::new(program);
     let res = &program.resources;
     let canon_ids = |ids: &[u32], cn: &mut crate::descriptor::Canon<'_>| ids.iter().map(|&x| cn.get(x)).collect::<Vec<u32>>();

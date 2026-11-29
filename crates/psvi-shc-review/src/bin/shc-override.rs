@@ -73,6 +73,7 @@ fn run(a: &[String], strict: bool, bindable_only: bool) {
     let comp = ShaderCompiler::with_layout(layout);
     let tmp = out.join(".tmp.spv");
     let mut report = String::from("stage\tprogram_hash\tmodule_id\tmodules_of_program\tresult\treason\n");
+    let mut waves = String::from("module_id\twave_size\n");
     let mut summary: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut per_prog: HashMap<(u32, u64), u32> = HashMap::new();
     for i in 0..info.variant_count {
@@ -141,7 +142,10 @@ fn run(a: &[String], strict: bool, bindable_only: bool) {
                                 None if ready.is_err() => ("fail", format!("not ready: {}", ready.err().unwrap_or_default())),
                                 None => {
                                     fs::write(out.join(format!("{:016x}.spv", r.module_id)), &bytes).unwrap();
-                                    fs::write(out.join(format!("{:016x}.iface.txt", r.module_id)), sidecar(&ours, &theirs)).unwrap();
+                                    // the guest wave size: pipelines must require it as the subgroup size (F3/F4)
+                                    let wave = owned.input().wave_size;
+                                    fs::write(out.join(format!("{:016x}.iface.txt", r.module_id)), format!("wave_size: {wave}\n{}", sidecar(&ours, &theirs))).unwrap();
+                                    let _ = writeln!(waves, "{:016x}\t{wave}", r.module_id);
                                     written.push((r.key.stage, r.key.hash, xxh(&m.spirv), r.module_id));
                                     ("written", String::new())
                                 }
@@ -161,6 +165,7 @@ fn run(a: &[String], strict: bool, bindable_only: bool) {
     }
     let _ = fs::remove_file(&tmp);
     fs::write(out.join("report.tsv"), report).unwrap();
+    fs::write(out.join("waves.tsv"), waves).unwrap();
     let mut rep = String::from("module_id\tstored_modules_with_identical_spirv\n");
     for (stage, hash, h, id) in &written {
         let _ = writeln!(rep, "{id:016x}\t{}", same_spirv.get(&(*stage, *hash, *h)).copied().unwrap_or(1));

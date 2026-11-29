@@ -110,6 +110,9 @@ pub struct Setup {
     pub mem: Vec<(u64, Vec<u32>)>,
     /// MODE-dependent float semantics the case is translated with (default: the reference's)
     pub mode: psvi_shc_ir::ModeSemantics,
+    /// host invocations launched (a partial wave: the others are inactive SPIR-V invocations,
+    /// a shuffle from them is undefined); `None`: all
+    pub launched: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +151,11 @@ impl Case {
     }
     pub fn vin(mut self, reg: u32, v: Vec<u32>) -> Self {
         self.setup.vin.push((reg, v));
+        self
+    }
+    /// Launches only the host invocations of `m` (implies EXEC = `m` unless set).
+    pub fn launched(mut self, m: u64) -> Self {
+        self.setup.launched = Some(m);
         self
     }
     pub fn exec(mut self, m: u64) -> Self {
@@ -229,6 +237,9 @@ impl Case {
             user[S_SCC_IN as usize] = u32::from(b);
         }
         let mut env = Env::new(user);
+        if let Some(m) = self.setup.launched {
+            env.launched = m;
+        }
         env.lds = vec![0; LDS_DWORDS as usize];
         for (k, (_, v)) in self.setup.vin.iter().enumerate() {
             for l in 0..LANES {
@@ -370,7 +381,8 @@ pub fn check(case: &Case, ir: &IrProgram, st: &FinalState, lowering: Lowering) -
                     },
                     None => vec![Val::U(0); LANES],
                 };
-                for l in 0..LANES {
+                let launched = case.setup.launched.unwrap_or(u64::MAX);
+                for l in (0..LANES).filter(|&l| launched >> l & 1 != 0) {
                     let ok = match got[l] {
                         Val::X(_) => false,
                         g => g.u().is_ok_and(|g| cmp_ok(want[l], g, *c)),

@@ -1009,6 +1009,23 @@ impl Translator<'_> {
         }
     }
 
+    /// Whether lane `lane` (0..wave) runs in EXEC: the bit of the EXEC ballot (reference
+    /// EmitSourceLaneActive, spirvEmitterFlow.cpp:120-129: OpGroupNonUniformBallot +
+    /// BallotBitExtract). A shuffle of a per-lane flag from an inactive lane is undefined (F3).
+    fn source_lane_active(&mut self, lane: ValueId) -> ValueId {
+        let e = self.exec;
+        let [lo, hi] = self.ballot_words(e);
+        let m31 = self.const_u32(31);
+        let thirty_two = self.const_u32(32);
+        let one = self.const_u32(1);
+        let upper = self.bool_u(IrOp::CmpGeU(lane, thirty_two));
+        let word = self.u32_op(IrOp::Select { cond: upper, if_true: hi, if_false: lo });
+        let sh = self.u32_op(IrOp::BitAnd(lane, m31));
+        let shifted = self.u32_op(IrOp::LShr(word, sh));
+        let bit = self.u32_op(IrOp::BitAnd(shifted, one));
+        self.bool_u(IrOp::CmpNe(bit, self.zero_u32))
+    }
+
     fn ballot_words(&mut self, b: ValueId) -> [ValueId; 2] {
         self.ir.resources.uses_subgroup_ops = true;
         let bal = self.ir.emit(self.cur_bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::SubgroupBallot(b));
@@ -1902,9 +1919,7 @@ impl Translator<'_> {
         let mut can = if op.dpp_fetch_inactive {
             self.true_val
         } else {
-            let exec_u = self.u32_op(IrOp::Select { cond: self.exec, if_true: one, if_false: self.zero_u32 });
-            let src_exec = self.u32_op(IrOp::SubgroupShuffle(exec_u, target));
-            self.bool_u(IrOp::CmpNe(src_exec, self.zero_u32))
+            self.source_lane_active(target)
         };
         if let Some(v) = valid {
             can = self.bool_u(IrOp::BoolAnd(can, v));
@@ -3015,10 +3030,7 @@ impl Translator<'_> {
                 let shuffled = self
                     .ir
                     .emit(bb, IrType::U32, Uniformity::Varying, IrOp::SubgroupShuffle(val, lane));
-                let one = self.const_u32(1);
-                let exec_u = self.u32_op(IrOp::Select { cond: self.exec, if_true: one, if_false: self.zero_u32 });
-                let src_exec = self.u32_op(IrOp::SubgroupShuffle(exec_u, lane));
-                let active = self.bool_u(IrOp::CmpNe(src_exec, self.zero_u32));
+                let active = self.source_lane_active(lane);
                 let r = self.u32_op(IrOp::Select { cond: active, if_true: shuffled, if_false: self.zero_u32 });
                 self.write_operand(&inst.dst, r);
                 Ok(())
