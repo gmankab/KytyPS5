@@ -30,10 +30,10 @@ const BUFFER_WRITTEN: u32 = 1 << 1;
 /// Largest buffer the differential driver binds.
 const MAX_BUF: u64 = 1 << 20;
 /// Fence timeout of one submit: a timeout means a hang; the caller stops.
-const SUBMIT_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const SUBMIT_TIMEOUT: Duration = Duration::from_secs(8);
 /// A dispatch of a few groups that takes longer than this is treated as a hang (the kernel's ring
 /// timeout resets the queue after about 2 s and the timeline may still signal).
-const SLOW_DISPATCH: Duration = Duration::from_millis(500);
+pub(crate) const SLOW_DISPATCH: Duration = Duration::from_millis(500);
 /// VRAM ceiling (WORKER-RULES: ~12 GB).
 const VRAM_LIMIT: u64 = 12 << 30;
 
@@ -96,7 +96,7 @@ impl Stats {
 pub struct Gpu {
     pub ctx: Context,
     log: File,
-    pool: CommandPool,
+    pub(crate) pool: CommandPool,
     errors_seen: u64,
     messages_seen: usize,
 }
@@ -105,13 +105,18 @@ impl Gpu {
     /// Creates the device (real GPU only when allowed) and opens the pre-submit log.
     pub fn new(validation: bool, presubmit: &Path) -> Result<Self> {
         let log = File::options().create(true).append(true).open(presubmit)?;
-        let ctx = Context::new(&ContextConfig {
-            app_name: "psvi-shc-gpu".into(),
-            policy: DevicePolicy::RealGpuIfAllowed,
-            validation,
-            print_validation: false,
-            sync_validation: false,
-        })?;
+        // Robust buffer/image access as the reference's device enables it: out-of-range reads
+        // give zero (real op data addresses past bound ranges).
+        let ctx = Context::with_options(
+            &ContextConfig {
+                app_name: "psvi-shc-gpu".into(),
+                policy: DevicePolicy::RealGpuIfAllowed,
+                validation,
+                print_validation: false,
+                sync_validation: false,
+            },
+            &psvi_vk::DeviceOptions { robust_buffer_access2: true, robust_image_access2: true, ..Default::default() },
+        )?;
         if ctx.caps().is_cpu {
             return Err(Error::Refused("CPU device selected (no lavapipe: set PSVI_ALLOW_REAL_GPU=1)".into()));
         }
@@ -136,7 +141,7 @@ impl Gpu {
         Ok(())
     }
 
-    fn vram_check(&self) -> Result<()> {
+    pub(crate) fn vram_check(&self) -> Result<()> {
         let b = self.ctx.memory_budget();
         if b.device_local_usage() > VRAM_LIMIT || b.device_local_budget() < (256 << 20) {
             return Err(Error::Refused(format!(
@@ -210,7 +215,7 @@ impl Gpu {
     }
 }
 
-fn count_of(set: u32, b: u32, bind: &Binding, facts: &RefFacts) -> u32 {
+pub(crate) fn count_of(set: u32, b: u32, bind: &Binding, facts: &RefFacts) -> u32 {
     if bind.count != 0 {
         return bind.count;
     }
@@ -221,7 +226,7 @@ fn count_of(set: u32, b: u32, bind: &Binding, facts: &RefFacts) -> u32 {
     }
 }
 
-fn vk_type(k: DescKind) -> Result<vk::DescriptorType> {
+pub(crate) fn vk_type(k: DescKind) -> Result<vk::DescriptorType> {
     Ok(match k {
         DescKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
         DescKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,

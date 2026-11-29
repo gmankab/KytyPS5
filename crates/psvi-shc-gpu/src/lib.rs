@@ -7,6 +7,8 @@
 //! (see docs of the binary).
 
 pub mod data;
+pub mod real;
+pub mod realgpu;
 pub mod reflect;
 pub mod run;
 

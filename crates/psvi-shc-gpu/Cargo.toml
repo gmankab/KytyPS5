@@ -13,3 +13,9 @@ psvi-shader = { path = "../psvi-shader" }
 psvi-shc = { path = "../psvi-shc" }
 psvi-shc-review = { path = "../psvi-shc-review" }
 psvi-oracle = { path = "../psvi-oracle" }
+psvi-firstpix = { path = "../psvi-firstpix" }
+psvi-capture = { path = "../psvi-capture" }
+psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-ir = { path = "../psvi-ir" }
+psvi-record = { path = "../psvi-record" }
+psvi-resolve = { path = "../psvi-resolve" }
