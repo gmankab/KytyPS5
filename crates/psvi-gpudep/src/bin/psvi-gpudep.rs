@@ -309,6 +309,8 @@ struct Args {
     forward_out: Option<PathBuf>,
     /// Variant modules emitted per program (distinct specializations).
     emit_max: usize,
+    /// Per-program variant table (feature `variants`): program, flags, status, ids, cost.
+    variant_table: Option<PathBuf>,
     /// Call-program cases (feature `variants`): every live call stage emitted from its link through
     /// kyty_shader_call_link_emit and compared with the live path, resolve's id and the oracle.
     call_cases: Option<PathBuf>,
@@ -354,6 +356,7 @@ fn main() -> ExitCode {
             "--flags" => a.flags = v().parse().unwrap_or(1),
             "--forward-out" => a.forward_out = Some(PathBuf::from(v())),
             "--emit-max" => a.emit_max = v().parse().unwrap_or(1),
+            "--variant-table" => a.variant_table = Some(PathBuf::from(v())),
             "--call-cases" => a.call_cases = Some(PathBuf::from(v())),
             "--gpu-thread-dims" => a.gpu_thread_dims = true,
             o => {
@@ -870,6 +873,8 @@ fn analyse(a: &Args) -> Result<(), String> {
                         max_loads: a.max_loads,
                         spirv_dir: a.spirv_dir.as_deref(),
                         base_module: r.module_id,
+                        base_late: row.late_differs,
+                        kind: kind_name(sd.stage),
                         programs: &programs,
                     };
                     let v = vstate.check(&mut scratch, &mut late_end, &ctx, &mut walks);
@@ -911,6 +916,29 @@ fn analyse(a: &Args) -> Result<(), String> {
     if let (Some(fw), Some(p)) = (&forward, &a.forward_out) {
         fw.write(p).map_err(|e| e.to_string())?;
         eprintln!("{}", fw.summary());
+    }
+    #[cfg(feature = "variants")]
+    if let Some(p) = &a.variant_table {
+        let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
+        writeln!(f, "set\tframe\tprogram\tkind\tcall\tflags\tlate_stages\twalk_independent\tmodule_independent\tvariant_classes\tvariant_module_ids\tspirv_words_ratio").map_err(|e| e.to_string())?;
+        for (prog, ag) in &vstate.table {
+            let flags = if ag.call { a.flags & !psvi_gpudep::raw::GPU_DESCRIPTOR_WRITES } else { a.flags };
+            let ids: Vec<String> = ag.ids.iter().map(|i| format!("{i:016x}")).collect();
+            let ratio = if ag.words.0 > 0 { format!("{:.3}", ag.words.1 as f64 / ag.words.0 as f64) } else { "-".into() };
+            writeln!(
+                f,
+                "{set}\t{}\t{prog:016x}\t{}\t{}\t{flags}\t{}\t{}\t{}\t{}\t{}\t{ratio}",
+                a.frame.map_or("all".to_string(), |x| x.to_string()),
+                ag.kind,
+                u8::from(ag.call),
+                ag.late,
+                ag.walk_independent,
+                ag.module_independent,
+                class_letters(ag.classes),
+                if ids.is_empty() { "-".to_string() } else { ids.join(",") },
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     #[cfg(feature = "variants")]
     for (e, n) in &vstate.failures {
@@ -1095,6 +1123,8 @@ mod vcheck {
         pub max_loads: usize,
         pub spirv_dir: Option<&'a Path>,
         pub base_module: Option<u64>,
+        pub base_late: bool,
+        pub kind: &'static str,
         pub programs: &'a Programs,
     }
 
@@ -1119,7 +1149,21 @@ mod vcheck {
         emitted: BTreeSet<u64>,
     }
 
+    /// Per program, over the stages whose base walk depends on GPU-produced values.
+    #[derive(Default)]
+    pub struct Agg {
+        pub kind: &'static str,
+        pub call: bool,
+        pub late: u32,
+        pub walk_independent: u32,
+        pub module_independent: u32,
+        pub classes: u8,
+        pub ids: BTreeSet<u64>,
+        pub words: (u64, u64),
+    }
+
     pub struct State {
+        pub table: BTreeMap<u64, Agg>,
         flags: u32,
         profile: HostProfile,
         raw: Option<RawRecipes>,
@@ -1179,6 +1223,7 @@ mod vcheck {
                 cache: HashMap::new(),
                 failures: BTreeMap::new(),
                 emit_max: 1,
+                table: BTreeMap::new(),
             })
         }
 
@@ -1323,6 +1368,12 @@ mod vcheck {
                 return dash("no-variant");
             };
             let Some((vs, vl, vt, vlink)) = Self::vwalk(var, s, ctx) else {
+                if ctx.base_late {
+                    let a = self.table.entry(ctx.sd.code_hash).or_default();
+                    a.kind = ctx.kind;
+                    a.call = ctx.live_call;
+                    a.late += 1;
+                }
                 return dash("walk-failed");
             };
             *walks += 1;
@@ -1348,6 +1399,17 @@ mod vcheck {
                 match r {
                     Ok(m) => {
                         vmodule = format!("{:016x}", m.module_id);
+                        if ctx.base_late {
+                            let a = self.table.entry(ctx.sd.code_hash).or_default();
+                            a.ids.insert(m.module_id);
+                            if let Some(id) = ctx.base_module
+                                && let Ok(ix) = ctx.programs.store().find_module(id)
+                                && let Ok(bm) = ctx.programs.store().load_module(ix)
+                            {
+                                a.words.0 += bm.spirv().len() as u64;
+                                a.words.1 += m.spirv.len() as u64;
+                            }
+                        }
                         emit = "ok".into();
                         if let Some(dir) = ctx.spirv_dir {
                             let path = dir.join(format!("{:016x}-{:016x}-f{flags}.spv", ctx.sd.code_hash, m.module_id));
@@ -1453,6 +1515,15 @@ mod vcheck {
                 (Some((l, lk)), _) => (!same_core(l, &vs), l.specialization != vs.specialization, *lk != vlink),
                 (None, _) => (false, false, false),
             };
+            if ctx.base_late {
+                let a = self.table.entry(ctx.sd.code_hash).or_default();
+                a.kind = ctx.kind;
+                a.call = ctx.live_call;
+                a.late += 1;
+                a.walk_independent += u32::from(!late_differs);
+                a.module_independent += u32::from(!late_spec && !late_link);
+                a.classes |= classes;
+            }
             let projection = psvi_gpudep::spec_projection_detail(&ctx.base.specialization, &vs.specialization)
                 .unwrap_or("undecodable");
             let lib_projection = match &mut var.kind {
