@@ -277,6 +277,9 @@ pub struct FrameStats {
     pub late_flagged: usize,
     pub late_unflagged_differ: usize,
     pub late_unflagged_differ_cpu: usize,
+    /// Unflagged ops whose late walk differs only through later CP data writes (and late CPU
+    /// writes): ring reuse, not GPU results.
+    pub late_cp_explained: usize,
     pub late_examples: Vec<String>,
     /// Self-check failures per bit (`work::check`): all compared stages / stages that equal
     /// the oracle (false alarms).
@@ -1121,6 +1124,23 @@ pub fn run(
                 fstats.late_flagged += 1;
             } else {
                 lc_frame.set(*frame_end.get(&frame).unwrap_or(&last_call));
+                // Later CP writes with data in the stream (after this op's site).
+                let here = site_of[i].unwrap_or(usize::MAX);
+                let cp_later = |a: u64| {
+                    !cfg.cp_writes_gpu
+                        && chain.cp_writes.iter().any(|e| {
+                            e.before_site > here
+                                && match &e.write {
+                                    CpWrite::Data { address, bytes } => {
+                                        a >= *address && a < address + bytes.len() as u64
+                                    }
+                                    CpWrite::Fill { dst, bytes, .. } => {
+                                        a >= *dst && a < dst + u64::from(*bytes)
+                                    }
+                                    CpWrite::Copy { .. } => false,
+                                }
+                        })
+                };
                 let (mut gpu, mut cpu) = (false, false);
                 for st in &out.stages {
                     let (Some(plan), Some(Ok(w))) = (&st.plan, &st.walk) else {
@@ -1150,10 +1170,13 @@ pub fn run(
                             map.ordinal(),
                             last_release,
                             &rg.written,
+                            &cp_later,
                             &case,
                         );
                         if c.differs {
-                            if c.cpu_late < c.changed {
+                            fstats.late_cp_explained +=
+                                usize::from(c.cp_late > 0 && c.cpu_late + c.cp_late >= c.changed);
+                            if c.cpu_late + c.cp_late < c.changed {
                                 gpu = true;
                                 if fstats.late_examples.len() < ex {
                                     fstats.late_examples.push(format!(

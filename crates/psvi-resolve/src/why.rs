@@ -357,6 +357,9 @@ pub struct LateCheck {
     /// Of them, on pages a CPU memory record wrote after the op's memory point and before
     /// `cpu_until` (late CPU writes, not GPU results).
     pub cpu_late: usize,
+    /// Of them, inside a later command-processor write with data in the stream (ring reuse:
+    /// known at release, not GPU results) and not counted in `cpu_late`.
+    pub cp_late: usize,
 }
 
 /// Walks the stage again with every load's bytes (followed through path changes) as of
@@ -371,6 +374,7 @@ pub fn late_check(
     at: u32,
     cpu_until: u32,
     written: &HashMap<u64, Vec<u32>>,
+    cp_later: &dyn Fn(u64) -> bool,
     c: &StageCase<'_>,
 ) -> LateCheck {
     let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
@@ -410,13 +414,15 @@ pub fn late_check(
     let differs = cur.as_ref().is_some_and(|r| {
         r.core != c.ours.core || r.specialization_oracle != c.ours.specialization_oracle
     });
-    let cpu_late = saved
+    let is_cpu = |a: u64| {
+        written
+            .get(&(a & !(PAGE - 1)))
+            .is_some_and(|v| v.iter().any(|&o| o > at && o <= cpu_until))
+    };
+    let cpu_late = saved.iter().filter(|(a, _)| is_cpu(*a)).count();
+    let cp_late = saved
         .iter()
-        .filter(|(a, _)| {
-            written
-                .get(&(a & !(PAGE - 1)))
-                .is_some_and(|v| v.iter().any(|&o| o > at && o <= cpu_until))
-        })
+        .filter(|(a, _)| !is_cpu(*a) && cp_later(*a))
         .count();
     for &(a, x) in saved.iter().rev() {
         map.write(a, &x);
@@ -425,5 +431,6 @@ pub fn late_check(
         differs,
         changed: saved.len(),
         cpu_late,
+        cp_late,
     }
 }

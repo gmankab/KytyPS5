@@ -59,12 +59,13 @@ fn print_frame(f: u32, s: &FrameStats) {
     );
     if s.late_ops > 0 {
         println!(
-            "    late-memory check: {} ops, {} flagged GPU-dependent ({:.1}%); unflagged whose late walk differs: {} (GPU/other bytes), {} (late CPU writes only)",
+            "    late-memory check: {} ops, {} flagged GPU-dependent ({:.1}%); unflagged whose late walk differs: {} (GPU/other bytes), {} (late CPU writes only), {} (later CP data writes)",
             s.late_ops,
             s.late_flagged,
             pct(s.late_flagged, s.late_ops),
             s.late_unflagged_differ,
-            s.late_unflagged_differ_cpu
+            s.late_unflagged_differ_cpu,
+            s.late_cp_explained
         );
         for e in &s.late_examples {
             println!("        {e}");
