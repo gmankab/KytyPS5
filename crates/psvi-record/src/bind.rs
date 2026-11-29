@@ -30,6 +30,10 @@ pub const MAX_UNION: u64 = 2 << 30;
 /// Cap of an unbounded V# (NUM_RECORDS all ones; the reference clamps those to 256 MiB).
 pub const MAX_UNBOUNDED: u64 = 256 << 20;
 const RUNTIME_STRIDE: u32 = 1 << 31;
+/// Storage-buffer binding offsets are multiples of this (`minStorageBufferOffsetAlignment` of
+/// the target device, RADV: 4); the arena keeps the guest base's low bits, so an unaligned V#
+/// base binds below itself and passes the remainder in the shader's memory-offset byte.
+pub const STORAGE_OFFSET_ALIGN: u64 = 4;
 
 /// Plan-visible id of the upload arena.
 pub const ARENA: u32 = 50;
@@ -291,7 +295,16 @@ pub fn stage_descs_with(
         // (granules not yet on the GPU are read from guest memory, unreadable ones are zero).
         // `size` is clamped to readable memory already (binding_size).
         let (off, range, _) = arena.guest(bb.range.address, size, &mut |a, o| mem.read(a, o));
-        buf_desc[idx as usize] = Some((off, range));
+        // An unaligned guest base binds at the aligned offset below it; the shader adds the
+        // remainder from its memory-offset byte, and the size word covers it
+        // (descriptors.cpp NativeStorageBuffer / RebindBuffers).
+        let adj = off % STORAGE_OFFSET_ALIGN;
+        buf_desc[idx as usize] = Some((off - adj, range + adj));
+        if adj != 0
+            && let Some(w) = shader_data.get_mut(mem_off + idx as usize / 4)
+        {
+            *w |= (adj as u32) << ((idx % 4) * 8);
+        }
         out.buffers.push(BoundBuffer {
             guest: bb.range.address,
             bytes: size,
@@ -300,7 +313,7 @@ pub fn stage_descs_with(
             read: b.flags & buffer_flags::READ != 0,
         });
         if let Some(w) = shader_data.get_mut(mem_size + idx as usize) {
-            *w = size as u32;
+            *w = (size + adj) as u32;
         }
         // Runtime strides (PackBufferRuntimeStrides).
         if b.packed_stride & RUNTIME_STRIDE != 0 {
@@ -669,5 +682,48 @@ mod tests {
         // User data words, then the memory block (zeroed), the size word of buffer index 1.
         assert_eq!((w(0), w(1)), (0xaa, 0xbb));
         assert_eq!(w(2 + 1 + 1), 64);
+    }
+
+    /// An unaligned V# base binds at the aligned arena offset below it; the remainder goes into
+    /// the buffer's memory-offset byte and the size word (descriptors.cpp RebindBuffers).
+    #[test]
+    fn unaligned_buffer_base_binds_aligned_with_offset_byte() {
+        let bufs = [BufferBinding {
+            vsharp: [0x2002, 0, 64, 0],
+            range: psvi_ir::resolved::GuestRange {
+                address: 0x2002,
+                bytes: 64,
+            },
+            access: Default::default(),
+        }];
+        let sb = StageView {
+            slot: 0,
+            user_data: &[0xaa, 0xbb],
+            buffers: &bufs,
+            images: &[],
+            samplers: &[],
+            flat_srt: &[1, 2, 3],
+            vertex_resources: &[],
+        };
+        let mut a = Arena::new(256);
+        let d = stage_descs(&sb, &facts(), &mut a, &Mem).unwrap();
+        assert_eq!(d.buffers[0].guest, 0x2002);
+        // Buffer element 1 (element 0 is the null binding).
+        let DescKind::Buffer { offset, range, .. } = d.descs[1].kind else {
+            panic!()
+        };
+        assert_eq!(offset % STORAGE_OFFSET_ALIGN, 0);
+        assert_eq!(offset + 2, d.buffers[0].arena_offset);
+        assert!(range >= 64 + 2);
+        let DescKind::Buffer { offset: sd, .. } = d.descs.last().unwrap().kind else {
+            panic!()
+        };
+        let w = |i: usize| {
+            let o = sd as usize + i * 4;
+            u32::from_le_bytes(a.bytes[o..o + 4].try_into().unwrap())
+        };
+        // Memory-offset byte of index 1 = byte 1 of the first memory dword; size word 64 + 2.
+        assert_eq!(w(2), 2 << 8);
+        assert_eq!(w(2 + 1 + 1), 66);
     }
 }
