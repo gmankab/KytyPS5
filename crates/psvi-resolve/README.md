@@ -43,6 +43,27 @@ Memory must not change during a batch.
   data, so it is not complete). Completeness is checked by the harness `--late-check` (gated
   test): every unflagged op is walked again over frame-end and capture-end memory; zero may
   change other than through late CPU writes.
+- **Command-processor writes and CPU writes** (2026-11-29): a drive that applies CP writes to
+  its memory view in stream order reports them with `cp_wrote_applied(addr, n, CpData)`: data in
+  the packet (WRITE_DATA, RELEASE_MEM immediate data, DMA fill) and copies from CPU-known memory
+  are known at release and leave the GPU-written set (byte ranges: the newest writer counts);
+  copies from GPU-written memory stay GPU-written. `cp_wrote` (live path: bytes land at
+  completion) keeps counting them GPU-written. CPU writes no longer clear GPU-written pages
+  (`cpu_writes_clear_gpu`, `PSVI_RESOLVE_CPU_CLEARS=1` restores it): page-level records cleared
+  bytes the CPU never wrote, and a CPU write after the release does not order the GPU's writes
+  before it. psvi-gold-1b frame 0: flagged 51.5% -> 51.0%, unflagged ops that differ from the
+  oracle 58 -> 0.
+- **Live translation** (`crate::live`): programs neither store nor recipes know are translated
+  live (compute stages: guest code + the dispatch's input info) on the op's worker; known
+  programs under a specialization no compiled module has get a stored module by the key formula
+  or a module emitted from their recipe. Emitted modules are served by id from
+  `Programs::live_module` (SPIR-V, facts, translate inputs). `PSVI_RESOLVE_LIVE_TRANSLATE=0`
+  turns it off. Graphics stages without a stored program stay "no program".
+- **Variant table** (`crate::variant`, `Programs::set_variants`, harness `--variant-table`; off by
+  default): listed programs (`variant` / `variant-partial`) are translated with the table's
+  flags (call programs: `CallProgram::new_flags`) and walked with the variant plan; their module
+  ids are `module_id_variant` of the key formula; `LiveModule::{page_table_reads,
+  forwarded_words}` and the module facts (`address_writes`) are the planning facts.
 - **Image heap**: walks are answered by `psvi-imageheap-core`'s `Mirror` (default: placeholder
   slot address `heap::FAKE_SLOTS` for every view, so existing consumers that patch it keep
   working; `ResolveStage::set_heap` takes a mirror with a device slot store, whose slot

@@ -255,6 +255,12 @@ pub struct ResolveStage<'p> {
     /// live-linked call programs) counts as writing all guest memory
     /// (`PSVI_RESOLVE_PT_WRITES=all` at construction; measurement of the conservative rule).
     pub pt_writes_everywhere: bool,
+    /// A CPU write to a page clears the page's GPU-written state (off by default since
+    /// 2026-11-29; `PSVI_RESOLVE_CPU_CLEARS=1` at construction turns it on): a CPU write after
+    /// the release does not order the GPU's writes before it, and page-level records cleared
+    /// bytes the CPU never wrote (58 unflagged stages with stale descriptors on psvi-gold-1b
+    /// frame 0, now 0).
+    pub cpu_writes_clear_gpu: bool,
     windex: WriteIndex,
     locals: Vec<ResolvedSegment>,
 }
@@ -295,6 +301,7 @@ impl<'p> ResolveStage<'p> {
             canon_scratch: Vec::new(),
             serial_post: std::env::var_os("PSVI_RESOLVE_SERIAL_POST").is_some(),
             fast_post: false,
+            cpu_writes_clear_gpu: std::env::var("PSVI_RESOLVE_CPU_CLEARS").as_deref() == Ok("1"),
             pt_writes_everywhere: std::env::var("PSVI_RESOLVE_PT_WRITES").as_deref() == Ok("all"),
             windex: WriteIndex::default(),
             locals: Vec::new(),
@@ -389,7 +396,9 @@ impl<'p> ResolveStage<'p> {
     /// Guest pages (4 KiB addresses) the CPU wrote since the last call.
     pub fn cpu_wrote(&mut self, pages: &[u64]) {
         self.note_heap_pages(pages);
-        self.dirty.cpu_wrote_pages(pages);
+        if self.cpu_writes_clear_gpu {
+            self.dirty.cpu_wrote_pages(pages);
+        }
         for &p in pages {
             let c = self.canon_page(p & !0xfff);
             self.cpu_owned.insert(c);

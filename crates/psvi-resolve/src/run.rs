@@ -696,6 +696,16 @@ pub fn run(
     let mut flag_list = std::env::var_os("PSVI_FLAG_LIST")
         .and_then(|p| std::fs::File::create(p).ok())
         .map(std::io::BufWriter::new);
+    // Diagnostic: pages whose CPU memory records are reported (`PSVI_TRACE_PAGES=hex,hex`).
+    let trace_pages: HashSet<u64> = std::env::var("PSVI_TRACE_PAGES")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+                .map(|p| p & !0xfff)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut red = Redundancy::default();
     for (i, op) in ops.iter().enumerate() {
         if cfg.max_ops != 0 && done >= cfg.max_ops {
@@ -755,6 +765,12 @@ pub fn run(
                     pages.iter().partition(|p| wb.contains(&(*p & !0xfff)));
                 stage.memory_replaced(&gpu);
                 pages = cpu;
+            }
+            for p in pages
+                .iter()
+                .filter(|p| trace_pages.contains(&(*p & !0xfff)))
+            {
+                eprintln!("TRACE page {p:#x}: CPU memory record before op {i} (call {want})");
             }
             stage.cpu_wrote(&pages);
         }
@@ -1233,6 +1249,7 @@ pub fn run(
                 map.ordinal(),
                 op.call,
                 gpu_dep,
+                programs,
             );
             let args = match op.op {
                 Op::Dispatch(d) => match d.kind {
@@ -2181,6 +2198,7 @@ fn dump_op(
     at: u32,
     release: u32,
     gpu_dep: bool,
+    programs: &Programs,
 ) {
     eprintln!(
         "DUMP op {} (scan {i}) frame {} kind {} opcode {:#x} status {} flags {:#x} packet {:#x} memory at call {at} (release {release}) gpu_dependent {gpu_dep} derive {:?}",
@@ -2243,6 +2261,20 @@ fn dump_op(
             && let Ok(s) = psvi_shader::Specialization::decode(&w.specialization)
         {
             eprintln!("    spec {s:?}");
+        }
+        if let Some(Ok(w)) = &st.walk {
+            for (k, (b, r)) in w.buffers.iter().zip(&w.buffer_ranges).enumerate() {
+                eprintln!(
+                    "    buffer[{k}] {:08x?} range {:#x}+{:#x} read {} written {} atomic {}",
+                    b, r.address, r.bytes, r.access.read, r.access.written, r.access.atomic
+                );
+            }
+            if let Some(f) = w.module_id.and_then(|m| programs.facts(m)) {
+                eprintln!(
+                    "    module facts: device_address {} address_writes {} buffers {}",
+                    f.device_address, f.address_writes, f.buffer_count
+                );
+            }
         }
     }
 }
