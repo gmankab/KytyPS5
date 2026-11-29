@@ -295,7 +295,7 @@ mod tests {
         cx[reg::CB_COLOR0_ATTRIB2 + 1] = (1079) | (1919 << 14);
         cx[reg::CB_COLOR0_ATTRIB3 + 1] = (0x1b << 14) | (1 << 24);
         let c = ColorTarget::decode(&cx, 1).unwrap();
-        assert_eq!(c.base, 0x12_0123_4567_00);
+        assert_eq!(c.base, 0x1201_2345_6700);
         assert_eq!((c.width, c.height), (1920, 1080));
         assert_eq!(c.tile_mode, TileMode::RENDER_TARGET);
         assert_eq!(c.format(true).unwrap().1, BufferFormat::R8G8B8A8_UNORM);

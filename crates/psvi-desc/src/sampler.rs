@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn trilinear_aniso() {
         // clamp wrap/mirror/clamp-edge, aniso 8x, mag/min aniso-linear, mip linear, LOD 0..13.
-        let w0 = 0 | (1 << 3) | (2 << 6) | (3 << 9);
+        let w0 = (1 << 3) | (2 << 6) | (3 << 9);
         let w1 = (13 * 256) << 12;
         let w2 = (3 << 20) | (3 << 22) | (2 << 26) | 0x3F00; // bias -1.0 (14-bit two's complement)
         let s = SamplerDescriptor::decode(&[w0, w1, w2, 0]);

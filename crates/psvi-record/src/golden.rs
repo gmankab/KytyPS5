@@ -253,7 +253,7 @@ pub fn compare(format: i32, texel_bytes: usize, w: u32, h: u32, a: &[u8], b: &[u
     let mut sum = 0.0f64;
     let mut sq = 0.0f64;
     let mut cnt = 0u64;
-    let decodable = decode_texel(format, &vec![0u8; 16]).is_some_and(|(_, tb)| tb == texel_bytes);
+    let decodable = decode_texel(format, &[0u8; 16]).is_some_and(|(_, tb)| tb == texel_bytes);
     m.decoded = decodable;
     for i in 0..n {
         let (x, y) = (&a[i * texel_bytes..(i + 1) * texel_bytes], &b[i * texel_bytes..(i + 1) * texel_bytes]);

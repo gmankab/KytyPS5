@@ -15,15 +15,21 @@
 //! destroyed when the timeline passes the last submitted value.
 //!
 //! `unsafe` is used only for the raw Vulkan objects `psvi-vk` does not wrap yet (images, views,
-//! samplers, copy and dispatch commands); each block states its contract.
+//! samplers, copy and dispatch commands); each block states its contract. Only the modules that
+//! hold such objects allow it.
+#![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
 pub mod buffers;
 pub mod coherence;
+#[allow(unsafe_code)]
 pub mod gpu;
+#[allow(unsafe_code)]
 pub mod gpu_detile;
 pub mod map;
 pub mod samplers;
 pub mod stats;
+#[allow(unsafe_code)]
 pub mod textures;
 
 /// Errors of this crate.

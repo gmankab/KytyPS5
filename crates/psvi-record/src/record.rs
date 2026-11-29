@@ -24,6 +24,9 @@ use crate::resources::ResourceTable;
 use crate::vkmap::{self, LayoutCaps};
 use crate::vkx::Cmd;
 
+/// Cap on mesh work groups per draw (`maxMeshWorkGroupTotalCount` of RADV, 2^22).
+pub const MAX_MESH_GROUPS: u64 = 1 << 22;
+
 /// Largest number of set-0 descriptors pushed per op (scratch array size).
 pub const MAX_DESCS: usize = 256;
 
@@ -588,9 +591,15 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     return;
                 }
             }
-            DrawArgs::Mesh { .. } => {
+            DrawArgs::Mesh { x, y, z } => {
                 if !self.cmd.has_mesh() {
                     self.stats.reject(Reject::Unsupported);
+                    return;
+                }
+                // Guest-derived launch: per-dimension device limits and a total cap.
+                let total = u64::from(x) * u64::from(y) * u64::from(z);
+                if x > lim.max_workgroups[0] || y > lim.max_workgroups[1] || z > lim.max_workgroups[2] || total > MAX_MESH_GROUPS {
+                    self.stats.reject(Reject::BadCounts);
                     return;
                 }
             }

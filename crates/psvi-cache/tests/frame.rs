@@ -2,6 +2,8 @@
 //! oracle dump, with guest memory from the matching capture. Needs `PSVI_ORACLE` (dump
 //! directory), `PSVI_CAPTURE` (capture directory) and `VK_DRIVER_FILES` (lavapipe); skips
 //! otherwise. Prints coverage, memory and hit-cost numbers (`--nocapture`).
+// Publishing one range is the point of these calls.
+#![allow(clippy::single_range_in_vec_init)]
 
 mod common;
 

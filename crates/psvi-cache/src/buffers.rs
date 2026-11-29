@@ -360,6 +360,9 @@ struct PendingCopy {
     keep: Option<Arc<crate::map::Entry<GuestBuffer>>>,
 }
 
+/// A staging buffer in flight and the entry it fills (dropped when the GPU passed it).
+type InFlight = (Buffer, Option<Arc<crate::map::Entry<GuestBuffer>>>);
+
 /// Range-keyed guest buffers (class B).
 pub struct GuestBufferCache<'c> {
     ctx: &'c Context,
@@ -371,7 +374,7 @@ pub struct GuestBufferCache<'c> {
     /// Interval index for containment lookups (start -> end).
     index: RwLock<BTreeMap<u64, u64>>,
     pending: Mutex<Vec<PendingCopy>>,
-    in_flight: Mutex<Vec<(Buffer, Option<Arc<crate::map::Entry<GuestBuffer>>>)>>,
+    in_flight: Mutex<Vec<InFlight>>,
     pages: Option<Arc<PageTable>>,
     coherence: Arc<dyn Coherence>,
     counters: Counters,

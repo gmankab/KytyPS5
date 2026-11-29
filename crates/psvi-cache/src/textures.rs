@@ -225,7 +225,7 @@ impl<'c> TextureCache<'c> {
             .lock()
             .map(|f| f.clone().into_iter().collect())
             .unwrap_or_default();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
         v
     }
 

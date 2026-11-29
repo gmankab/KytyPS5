@@ -246,7 +246,6 @@ impl<'c> RecordStage<'c> {
             r
         });
         report.pipeline_wait_ns = pipelines.wait_ns();
-        drop(refs);
         sets.retire(self.ctx);
         report.wall_ns = t0.elapsed().as_nanos() as u64;
         // Pin every pipeline the recorded buffers reference until the GPU passed the last value

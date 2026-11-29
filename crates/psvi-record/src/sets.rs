@@ -10,7 +10,6 @@
 //! # Safety contract (applies to every `unsafe` block in this module)
 //! `device` is the live device the pools and layouts were created from; pool access is
 //! serialised by the mutex; layouts passed to [`SetPools::allocate`] are alive for the call.
-#![allow(unsafe_code)]
 
 use std::sync::Mutex;
 

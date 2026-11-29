@@ -96,6 +96,10 @@ impl TimestampPool {
                 size: u64::from(self.capacity),
             });
         }
+        if count == 0 {
+            // vkGetQueryPoolResults requires dataSize > 0.
+            return Ok(Vec::new());
+        }
         let mut data = vec![[0u64; 2]; count as usize];
         // SAFETY: range checked; each element holds value + availability (64-bit).
         let r = unsafe {

@@ -1,4 +1,6 @@
 //! Cache behaviour on lavapipe with synthetic guest memory (no captures needed).
+// Publishing one range is the point of these calls.
+#![allow(clippy::single_range_in_vec_init)]
 
 mod common;
 
