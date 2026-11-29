@@ -2,8 +2,27 @@
 //! image layouts (psvi-plan model.rs says the mapping is meant to be direct).
 
 use ash::vk;
-use psvi_plan::model::{Layout, access, stage};
-use psvi_plan::plan::{ImageBarrier, MemBarrier};
+use psvi_ir::plan::input::{Layout, Usage, access, aspect, stage};
+use psvi_ir::plan::output::{ImageBarrier, MemBarrier};
+
+/// The layout an image access of `usage` prefers (the planner's `preferred_layout`, psvi-plan
+/// model.rs; kept equal by the test `preferred_layout_matches_the_planner`).
+pub fn preferred_layout(usage: Usage, aspects: u8) -> Layout {
+    match usage {
+        Usage::Sampled => {
+            if aspects & aspect::COLOR != 0 {
+                Layout::ShaderReadOnly
+            } else {
+                Layout::DepthReadOnly
+            }
+        }
+        Usage::Storage => Layout::General,
+        Usage::TransferSrc => Layout::TransferSrc,
+        Usage::TransferDst => Layout::TransferDst,
+        Usage::Present => Layout::Present,
+        _ => Layout::General,
+    }
+}
 
 /// `stage::*` -> `VkPipelineStageFlags2`.
 pub fn stages(s: u16) -> vk::PipelineStageFlags2 {

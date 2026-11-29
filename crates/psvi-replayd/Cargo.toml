@@ -15,6 +15,12 @@ path = "src/bin/psvi-replayd.rs"
 name = "psvi-replay"
 path = "src/bin/psvi-replay.rs"
 
+# First-pixels baseline for one golden pass (moved from psvi-record: harness code does not
+# belong in a stage crate).
+[[bin]]
+name = "psvi-first-pixels"
+path = "src/bin/psvi-first-pixels.rs"
+
 [dependencies]
 psvi-host.workspace = true
 psvi-trace = { workspace = true, default-features = false }
@@ -23,6 +29,9 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+psvi-record = { path = "../psvi-record" }
+psvi-plan = { path = "../psvi-plan" }
+psvi-vk.workspace = true
 
 [dev-dependencies]
 psvi-trace.workspace = true

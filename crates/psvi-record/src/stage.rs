@@ -17,9 +17,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use psvi_plan::PlanInput;
-use psvi_plan::plan::{NodeKind, Plan};
-use psvi_sync::{LabelTable, LabelWrite, ReorderBuffer};
+use psvi_ir::plan::input::PlanInput;
+use psvi_ir::plan::output::{NodeKind, Plan};
 use psvi_vk::indirect::IndirectLimits;
 use psvi_vk::{Batch, Breadcrumbs, CommandList, CommandPool, Context, TimestampPool, VkError};
 
@@ -28,6 +27,7 @@ use crate::check::HostBuffers;
 use crate::input::{RecOp, RecordInput};
 use crate::pipelines::{PipelineSource, PipelineTable};
 use crate::record::{self, FrameRefs, OpStats};
+use crate::reorder::ReorderBuffer;
 use crate::resources::ResourceTable;
 use crate::vkmap::LayoutCaps;
 
@@ -80,14 +80,17 @@ pub struct FrameReport {
 }
 
 /// One node's GPU region: category, program hash, nanoseconds.
+#[cfg(feature = "gputime")]
 pub type NodeTime = (psvi_gputime::Category, u64, f64);
 
 /// Per-node GPU times of a frame (resolved after its last batch completed).
+#[cfg(feature = "gputime")]
 pub struct FrameTiming {
     pub pool: TimestampPool,
     pub nodes: Vec<(psvi_gputime::Category, u64)>,
 }
 
+#[cfg(feature = "gputime")]
 impl FrameTiming {
     /// (category, hash, ns) per node; `None` entries were not written (not complete).
     pub fn read(&self, period_ns: f64) -> Result<Vec<Option<NodeTime>>, VkError> {
@@ -133,6 +136,13 @@ impl FrameTiming {
     }
 }
 
+/// Where label ops of submitted batches go (`RecOp::Label`, scheduled against the batch's
+/// timeline value). Implemented by the host side (e.g. over psvi-sync's label table); record
+/// itself knows no label table.
+pub trait LabelSink: Sync {
+    fn schedule(&self, value: u64, address: u64, label: u64) -> Result<(), String>;
+}
+
 /// One frame's inputs.
 pub struct FrameIn<'a> {
     pub plan_input: &'a PlanInput,
@@ -142,8 +152,9 @@ pub struct FrameIn<'a> {
     pub source: &'a dyn PipelineSource,
     /// CPU access to host-written buffers (indirect record validation).
     pub host: Option<&'a dyn HostBuffers>,
-    /// Label writes go here when given.
-    pub labels: Option<&'a LabelTable>,
+    /// Label writes go here when given (deprecated path: labels belong to the backend's one
+    /// completion executor, REVIEW-2 D1; the shared renderer passes `None`).
+    pub labels: Option<&'a dyn LabelSink>,
 }
 
 enum JobKind {
@@ -307,6 +318,7 @@ impl<'c> RecordStage<'c> {
     }
 
     /// The node categories of a plan (for [`FrameTiming`]).
+    #[cfg(feature = "gputime")]
     pub fn timing_nodes(
         input: &RecordInput,
         plan_input: &PlanInput,
@@ -393,7 +405,7 @@ fn submit_loop(
     rob: &ReorderBuffer<JobOut>,
     queue: &psvi_vk::SubmitQueue,
     submit: bool,
-    labels: Option<&LabelTable>,
+    labels: Option<&dyn LabelSink>,
     report: &mut FrameReport,
 ) -> Result<(), RecordError> {
     let plan = refs.plan;
@@ -436,14 +448,8 @@ fn submit_loop(
                 for &op in plan.labels.get(s..s + b.labels_len as usize).unwrap_or(&[]) {
                     if let Some(RecOp::Label { address, value }) = refs.input.ops.get(op as usize) {
                         if let Some(t) = labels {
-                            t.schedule(
-                                v,
-                                LabelWrite {
-                                    address: *address,
-                                    value: *value,
-                                },
-                            )
-                            .map_err(|e| RecordError::Sync(e.to_string()))?;
+                            t.schedule(v, *address, *value)
+                                .map_err(RecordError::Sync)?;
                         }
                         report.labels += 1;
                     }

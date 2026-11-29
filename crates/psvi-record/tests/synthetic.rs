@@ -1019,7 +1019,7 @@ fn frame_plan_record_submit_matches_golden() {
                 resources: &scene.res,
                 source: &src,
                 host: Some(&scene.host_args),
-                labels: Some(&table),
+                labels: Some(&TableSink(&table)),
             },
             Some(&timer),
         )
@@ -1249,4 +1249,14 @@ fn first_seen_policies() {
     }
     scene.destroy(&ctx);
     after_gpu_check(&ctx);
+}
+
+/// psvi-sync's label table as record's label sink (test glue; the backend owns labels).
+struct TableSink<'a>(&'a LabelTable);
+impl psvi_record::LabelSink for TableSink<'_> {
+    fn schedule(&self, value: u64, address: u64, label: u64) -> Result<(), String> {
+        self.0
+            .schedule(value, psvi_sync::LabelWrite { address, value: label })
+            .map_err(|e| e.to_string())
+    }
 }

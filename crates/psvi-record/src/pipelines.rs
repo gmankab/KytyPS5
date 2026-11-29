@@ -11,7 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ash::vk;
+#[cfg(feature = "compile")]
 use psvi_compile::service::{Compiler, DrawDecision, Service};
+#[cfg(feature = "compile")]
 use psvi_compile::store::BuiltPipeline;
 
 use crate::input::PipelineKey;
@@ -116,7 +118,9 @@ impl PipelineTable {
     }
 }
 
-/// psvi-compile's built pipeline as a bound pipeline.
+/// psvi-compile's built pipeline as a bound pipeline (feature `compile`: the host side; the
+/// shared renderer takes bound pipelines from a host-provided source).
+#[cfg(feature = "compile")]
 pub fn bound_from_built(b: &BuiltPipeline) -> BoundPipeline {
     let d = b.layout();
     BoundPipeline {
@@ -135,6 +139,7 @@ pub trait AsBound: Send + Sync + 'static {
     fn bound(&self) -> BoundPipeline;
 }
 
+#[cfg(feature = "compile")]
 impl AsBound for BuiltPipeline {
     fn bound(&self) -> BoundPipeline {
         bound_from_built(self)
@@ -143,6 +148,7 @@ impl AsBound for BuiltPipeline {
 
 /// psvi-compile's service as a source: key `k` is request `requests[k]`; the service applies
 /// its first-seen policy (`for_draw`: wait, fast-link, or skip).
+#[cfg(feature = "compile")]
 pub struct ServiceSource<'s, C: Compiler>
 where
     C::Output: AsBound,
@@ -151,6 +157,7 @@ where
     pub requests: Vec<C::Request>,
 }
 
+#[cfg(feature = "compile")]
 impl<C: Compiler> PipelineSource for ServiceSource<'_, C>
 where
     C::Output: AsBound,

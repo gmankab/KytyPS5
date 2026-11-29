@@ -7,7 +7,7 @@ use std::thread;
 
 use psvi_sync::label::{LABEL_COUNTER_MASK, make_label, next_label};
 use psvi_sync::{
-    CompletionSource, GuestSyncSink, LabelTable, LabelTableConfig, LabelWrite, ReorderBuffer,
+    CompletionSource, GuestSyncSink, LabelTable, LabelTableConfig, LabelWrite,
     label_reached,
 };
 
@@ -32,31 +32,6 @@ impl CompletionSource for Timeline {
             g = self.cv.wait(g).unwrap();
         }
         Ok(*g)
-    }
-}
-
-#[test]
-fn reorder_many_producers() {
-    const N: u64 = 20_000;
-    const P: u64 = 8;
-    let rb = Arc::new(ReorderBuffer::new(0, 16));
-    let hs: Vec<_> = (0..P)
-        .map(|p| {
-            let rb = rb.clone();
-            thread::spawn(move || {
-                let mut s = p;
-                while s < N {
-                    rb.insert(s, s * 3).unwrap();
-                    s += P;
-                }
-            })
-        })
-        .collect();
-    for i in 0..N {
-        assert_eq!(rb.take(), Some(i * 3));
-    }
-    for h in hs {
-        h.join().unwrap();
     }
 }
 

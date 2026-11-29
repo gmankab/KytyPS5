@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ash.workspace = true
+psvi-ir.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 xxhash-rust.workspace = true

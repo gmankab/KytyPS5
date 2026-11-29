@@ -6,7 +6,7 @@
 use loom::sync::{Arc, Condvar, Mutex};
 use loom::thread;
 use psvi_sync::{
-    CompletionSource, GuestSyncSink, LabelTable, LabelTableConfig, LabelWrite, ReorderBuffer,
+    CompletionSource, GuestSyncSink, LabelTable, LabelTableConfig, LabelWrite,
 };
 
 /// A host-signalled timeline built from loom primitives.
@@ -54,49 +54,6 @@ impl GuestSyncSink for RecSink {
     fn write_label(&mut self, a: u64, v: u64) {
         self.writes.push((a, v));
     }
-}
-
-#[test]
-fn reorder_two_producers_backpressure() {
-    loom::model(|| {
-        let rb = Arc::new(ReorderBuffer::new(0, 1));
-        let a = {
-            let rb = rb.clone();
-            thread::spawn(move || rb.insert(1, 'b').unwrap())
-        };
-        let b = {
-            let rb = rb.clone();
-            thread::spawn(move || rb.insert(0, 'a').unwrap())
-        };
-        assert_eq!(rb.take(), Some('a'));
-        assert_eq!(rb.take(), Some('b'));
-        a.join().unwrap();
-        b.join().unwrap();
-    });
-}
-
-#[test]
-fn reorder_close_wakes_consumer() {
-    loom::model(|| {
-        let rb = Arc::new(ReorderBuffer::<u32>::new(0, 2));
-        let c = {
-            let rb = rb.clone();
-            thread::spawn(move || {
-                let mut got = Vec::new();
-                while let Some(x) = rb.take() {
-                    got.push(x);
-                }
-                got
-            })
-        };
-        rb.insert(1, 1).unwrap();
-        rb.insert(0, 0).unwrap();
-        rb.close();
-        let got = c.join().unwrap();
-        // Close may race with the consumer, but whatever was taken is an in-order prefix and
-        // both items were inserted before close, so both are delivered.
-        assert_eq!(got, vec![0, 1]);
-    });
 }
 
 #[test]

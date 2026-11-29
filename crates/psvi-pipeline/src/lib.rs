@@ -6,6 +6,8 @@
 //!   [`layout::ModuleFacts`] and the per-pipeline [`layout::PipelineLayoutDesc`].
 //! - [`key`] (pure data, `forbid(unsafe_code)`): the 548-byte graphics pipeline key with an
 //!   exact byte encoding and the builder from resolved inputs.
+//! - [`bind_facts`] (pure data): what descriptor binding needs of a compiled module.
+//! - [`contract`] (pure data): key inputs from the resolve contract's `DrawState`.
 //! - [`device`]: [`device::PipelineDevice`], a device that only creates layouts, modules and
 //!   pipelines (no queue is ever retrieved, nothing can be submitted); a compile-only device of
 //!   our own with the feature set the translated SPIR-V needs, or an adopted one.
@@ -15,6 +17,8 @@
 //! `unsafe` is confined to [`device`] and [`vk`] (Vulkan calls; each block states its contract).
 #![deny(unsafe_code)]
 
+pub mod bind_facts;
+pub mod contract;
 pub mod device;
 pub mod key;
 pub mod layout;

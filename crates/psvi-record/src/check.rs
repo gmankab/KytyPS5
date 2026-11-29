@@ -10,7 +10,7 @@
 //!   ([`crate::guard`], clamped on the GPU before use; counted as `indirect_gpu_written`);
 //!   otherwise the op is rejected ([`Reject::UnguardedIndirect`]).
 
-use psvi_plan::model::{AccessKind, PlanInput, Range, ResourceId};
+use psvi_ir::plan::input::{AccessKind, PlanInput, Range, ResourceId};
 use psvi_vk::indirect::{
     self, DispatchIndirect, DrawIndexedIndirect, DrawIndirect, IndirectLimits,
 };

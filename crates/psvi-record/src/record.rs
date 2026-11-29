@@ -11,11 +11,11 @@
 //! 1268-1300 and 1740-1780, bind/push order 1624-1660) and descriptors.cpp (`CommitBindings`).
 
 use ash::vk;
-use psvi_plan::PlanInput;
-use psvi_plan::model::{Layout, OpKind, Usage, aspect};
-use psvi_plan::plan::{
-    AttachmentPlan, BarrierSet, LoadOp, Node, NodeKind, PassInfo, Plan, StoreOp,
-};
+use psvi_ir::plan::input::PlanInput;
+use psvi_ir::plan::input::{Layout, Usage, aspect};
+#[cfg(feature = "gputime")]
+use psvi_ir::plan::{input::OpKind, output::Node};
+use psvi_ir::plan::output::{AttachmentPlan, BarrierSet, LoadOp, NodeKind, PassInfo, Plan, StoreOp};
 use psvi_vk::indirect::IndirectLimits;
 use psvi_vk::{
     Breadcrumbs, CommandList, CommandPool, RenderingInheritance, TimestampPool, VkError,
@@ -1022,14 +1022,14 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         let acc = pin.op_accesses(o);
         let mine = acc
             .iter()
-            .filter(|a| a.res == res && matches!(a.range, psvi_plan::model::Range::Image(_)))
+            .filter(|a| a.res == res && matches!(a.range, psvi_ir::plan::input::Range::Image(_)))
             .count();
         if mine > 1 {
             return vk::ImageLayout::GENERAL;
         }
         let aspects = self.f.res.image(res).map_or(aspect::COLOR, |i| i.aspects);
         vkmap::layout(
-            psvi_plan::model::preferred_layout(usage, aspects),
+            crate::vkmap::preferred_layout(usage, aspects),
             self.f.caps,
         )
     }
@@ -1494,6 +1494,7 @@ pub(crate) fn folded_clears(pass: &PassInfo) -> ([u32; 9], usize) {
 }
 
 /// GPU-timing category and program hash of a node.
+#[cfg(feature = "gputime")]
 pub(crate) fn node_category(
     input: &RecordInput,
     pin: &PlanInput,

@@ -5,7 +5,7 @@
 //! handles plus the facts recording needs (sizes for range checks, formats for attachments).
 
 use ash::vk;
-use psvi_plan::model::ResourceId;
+use psvi_ir::plan::input::ResourceId;
 
 /// A buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

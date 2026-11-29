@@ -13,7 +13,7 @@
 //! [`crate::resources::ResourceTable`]. This model is the boundary the resolve stage fills (see
 //! [`crate::resolve_boundary`] for what is assumed of psvi-resolve's output).
 
-use psvi_plan::model::ResourceId;
+use psvi_ir::plan::input::ResourceId;
 use serde::{Deserialize, Serialize};
 
 /// "None" marker for optional `u32` indices.
