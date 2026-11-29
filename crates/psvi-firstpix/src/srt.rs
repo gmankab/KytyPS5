@@ -45,9 +45,9 @@ pub fn reference_srts(oracle: &psvi_oracle::OracleDump) -> ReferenceSrts {
 
 /// The first pointer-like word at which `ours` differs from the reference's:
 /// `Some((word index, our address, reference address))` (addresses 0 where the pair is no
-/// guest pointer).
-pub fn pointer_diff(ours: &[u32], r: &ReferenceSrt) -> Option<(usize, u64, u64)> {
-    let i = psvi_backend::render::assist::srt_pointer_mismatch(ours, &r.flat, &r.masked)?;
+/// guest pointer). `mapped(a)`: `a` is mapped guest memory.
+pub fn pointer_diff(ours: &[u32], r: &ReferenceSrt, mapped: &dyn Fn(u64) -> bool) -> Option<(usize, u64, u64)> {
+    let i = psvi_backend::render::assist::srt_pointer_mismatch(ours, &r.flat, &r.masked, mapped)?;
     let ptr = |w: &[u32]| match (w.get(i), w.get(i + 1)) {
         (Some(&lo), Some(&hi)) => psvi_backend::render::assist::guest_pointer(lo, hi).unwrap_or(0),
         _ => 0,
@@ -76,13 +76,13 @@ mod tests {
 
     #[test]
     fn host_words_are_ignored() {
-        assert_eq!(pointer_diff(&[1, 2, 0, 0x5107], &r(&[1, 2, 0x6d73_2000, 0xffff_8002])), None);
+        assert_eq!(pointer_diff(&[1, 2, 0, 0x5107], &r(&[1, 2, 0x6d73_2000, 0xffff_8002]), &|_| true), None);
     }
 
     #[test]
     fn guest_pointer_difference_is_found() {
         // The op-1464 case: a V# base in guest memory against small bogus words.
-        let d = pointer_diff(&[0xda9, 0xdaa, 0x1c], &r(&[0x90d3_59dc, 0x10, 0x137]));
+        let d = pointer_diff(&[0xda9, 0xdaa, 0x1c], &r(&[0x90d3_59dc, 0x10, 0x137]), &|_| true);
         assert_eq!(d, Some((0, 0, 0x10_90d3_59dc)));
     }
 
@@ -90,6 +90,6 @@ mod tests {
     fn masked_words_are_ignored() {
         let mut x = r(&[7, 0x90d3_59dc, 0x10]);
         x.masked = vec![1, 2];
-        assert_eq!(pointer_diff(&[7, 0x1234, 0x20], &x), None);
+        assert_eq!(pointer_diff(&[7, 0x1234, 0x20], &x, &|_| true), None);
     }
 }

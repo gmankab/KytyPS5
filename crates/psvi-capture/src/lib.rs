@@ -79,6 +79,25 @@ pub struct OpenOptions {
     pub threads: usize,
 }
 
+impl OpenOptions {
+    /// Smaller decompression caches for whole-frame tools that hold much other data (the
+    /// offline replays): 128 MiB of snapshot chunks, 192 MiB of memory-record blobs, or
+    /// `PSVI_CAPTURE_CACHE_MIB` in total (2:3).
+    #[must_use]
+    pub fn lean() -> Self {
+        let total: usize = std::env::var("PSVI_CAPTURE_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(320)
+            << 20;
+        Self {
+            chunk_cache_bytes: total * 2 / 5,
+            blob_cache_bytes: total * 3 / 5,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
