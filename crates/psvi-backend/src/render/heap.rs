@@ -153,6 +153,15 @@ impl HeapCpu {
         let no_targets: [TargetRef; 0] = [];
         let tg: &[TargetRef] = if self.use_targets { targets } else { &no_targets };
         for k in &todo {
+            // Held: another image extent (a render target) at the element's address. The
+            // reference keeps the element null until an image of its own extent exists
+            // (descriptors.cpp:621-625, imageHeap.cpp "held"); building it from guest memory
+            // reads the target's bytes as another surface (gold-1b frame 0: 600 elements).
+            if self.use_targets && let Some(why) = held(k, targets) {
+                *self.stats.refused.entry("held: another image extent at the address".into()).or_default() += 1;
+                self.elements.insert(*k, Err(why));
+                continue;
+            }
             let r = self.tex.heap_element(
                 k,
                 &mut self.scratch,
@@ -201,6 +210,24 @@ impl HeapCpu {
         v.dedup();
         v
     }
+}
+
+/// `Some(reason)` when a render target of another extent occupies the element's address.
+fn held(k: &HeapKey, targets: &[TargetRef]) -> Option<String> {
+    let td = psvi_desc::texture::TextureDescriptor::decode(&k.dwords, if k.r128 { 4 } else { 8 });
+    if td.is_null() {
+        return None;
+    }
+    let b = td.binding(psvi_desc::texture::TextureUsage::default()).ok()?;
+    let (a, w, h) = (b.image.address, b.image.width, b.image.height);
+    if targets.iter().any(|t| t.address == a && t.width == w && t.height == h) {
+        return None;
+    }
+    let t = targets.iter().find(|t| t.address == a)?;
+    Some(format!(
+        "held: {a:#x} {w}x{h} is a render target of {}x{} (null until an image of its extent exists)",
+        t.width, t.height
+    ))
 }
 
 /// Bytes per staging chunk of the deferred uploads.

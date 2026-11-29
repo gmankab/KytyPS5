@@ -1155,13 +1155,109 @@ fn main() -> ExitCode {
         .unwrap_or_default()
     {
         let Some(po) = driven.ops.iter().find(|p| p.ordinal == ord) else { continue };
+        if let Some(o) = oracle.ops.get(ord as usize) {
+            println!("  op-info {ord}: oracle status {} flags {:#x} kind {}; uniform fill {:?}", o.status, o.flags, o.kind, po.uniform_fill);
+        }
         let Some(seg) = &po.contract else { continue };
         for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+            if let Some(t) = &w.targets {
+                let cs: Vec<String> = t
+                    .color
+                    .iter()
+                    .flatten()
+                    .map(|c| format!("slot {} {:#x} {}x{} fmt {}", c.slot, c.image.address, c.image.width, c.image.height, c.view_format))
+                    .collect();
+                println!("  op-info {ord}: targets [{}] depth {:?}", cs.join("; "), t.depth.as_ref().map(|d| d.image.address));
+            }
+            if let Some(st) = &w.state {
+                let (a, n) = (st.colors.start as usize, st.colors.len as usize);
+                for c in seg.color_states.get(a..a + n).unwrap_or(&[]) {
+                    println!(
+                        "  op-info {ord}: colour state slot {} fmt {} write mask {:#x} blend {} ({} {} {})",
+                        c.slot, c.view_format, c.write_mask, c.blend_enable, c.color_srcblend, c.color_comb_fcn, c.color_destblend
+                    );
+                }
+            }
+            if let Some(f) = po.regs.as_ref() {
+                println!(
+                    "  op-info {ord}: CB_TARGET_MASK {:#010x} CB_SHADER_MASK {:#010x} CB_COLOR_CONTROL {:#010x}",
+                    f.cx(0x8e),
+                    f.cx(0x8f),
+                    f.cx(0x202)
+                );
+            }
             for (i, a) in seg.op_accesses(w).iter().enumerate() {
                 println!(
                     "  op-info {ord}: access {i}: {:?} {:#x}+{:#x} read {} write {} (late {}, gpu-dependent {})",
                     a.usage, a.range.address, a.range.bytes, a.read, a.write, po.late, w.gpu_dependent
                 );
+            }
+        }
+    }
+    // Diagnostic `--writers <hex address>`: every op of the window whose write accesses or
+    // render targets cover the address.
+    if let Some(addr) = arg("--writers").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        for po in &driven.ops {
+            let Some(seg) = &po.contract else { continue };
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for (i, a) in seg.op_accesses(w).iter().enumerate() {
+                    if a.write && a.range.address <= addr && addr < a.range.address.saturating_add(a.range.bytes) {
+                        println!("  writers {addr:#x}: op {} access {i} {:?} {:#x}+{:#x}", po.ordinal, a.usage, a.range.address, a.range.bytes);
+                    }
+                }
+                if let Some(t) = &w.targets {
+                    for c in t.color.iter().flatten() {
+                        if c.image.address == addr {
+                            println!("  writers {addr:#x}: op {} colour slot {} fmt {}", po.ordinal, c.slot, c.view_format);
+                        }
+                    }
+                    if t.depth.as_ref().is_some_and(|d| d.image.address == addr) {
+                        println!("  writers {addr:#x}: op {} depth", po.ordinal);
+                    }
+                }
+            }
+            if let Some(f) = po.uniform_fill.as_ref()
+                && f.0 <= addr
+                && addr < f.0.saturating_add(f.1)
+            {
+                println!("  writers {addr:#x}: op {} is a uniform fill {:#x}+{:#x} value {:#x}", po.ordinal, f.0, f.1, f.2);
+            }
+        }
+    }
+    // Diagnostic `--target-buffer-writers`: ops that write a golden target's memory through a
+    // buffer (not as an attachment or image), with the target's first attachment use after it:
+    // the renderer's target image does not see such writes.
+    if flag("--target-buffer-writers") {
+        let mut tg: Vec<(u64, u64, u32, u32, u32)> = Vec::new();
+        for c in &chain {
+            for t in psvi_firstpix::gold::targets(c) {
+                let bytes = u64::from(t.layout.width) * u64::from(t.layout.height) * 4;
+                if !tg.iter().any(|x| x.0 == t.guest_address) {
+                    tg.push((t.guest_address, bytes, t.layout.width, t.layout.height, c.pass));
+                }
+            }
+        }
+        for po in &driven.ops {
+            let Some(seg) = &po.contract else { continue };
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for a in seg.op_accesses(w) {
+                    use psvi_ir::resolved::AccessUsage as U;
+                    if !a.write || !matches!(a.usage, U::StorageBuffer) {
+                        continue;
+                    }
+                    let (lo, hi) = (a.range.address, a.range.address.saturating_add(a.range.bytes));
+                    for &(ta, tb, tw, th, tp) in &tg {
+                        if lo < ta + tb && ta < hi {
+                            let pass = chain.iter().find(|c| c.ops().contains(&po.ordinal)).map(|c| c.pass);
+                            println!(
+                                "  target-buffer-writer: op {} (pass {pass:?}, oracle status {}, fill {:?}) writes {lo:#x}..{hi:#x} over target {ta:#x} {tw}x{th} (first golden pass {tp})",
+                                po.ordinal,
+                                oracle.ops.get(po.ordinal as usize).map_or(0, |o| o.status),
+                                po.uniform_fill
+                            );
+                        }
+                    }
+                }
             }
         }
     }
