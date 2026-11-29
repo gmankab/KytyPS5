@@ -1959,7 +1959,8 @@ impl Translator<'_> {
         } else {
             // loop-header Phis get their back-edge values only after translation: not followed
             let phi = self.ir.blocks.iter().filter(|b| self.phis_complete || !b.is_loop_header).find_map(|b| {
-                b.insts.iter().find(|i| i.id == v).and_then(|i| match &i.op {
+                // SHCBIND (speed only): Phis lead their block; search only that run
+                b.insts.iter().take_while(|i| matches!(i.op, IrOp::Phi { .. })).find(|i| i.id == v).and_then(|i| match &i.op {
                     IrOp::Phi { incoming } => Some(incoming.clone()),
                     _ => None,
                 })
@@ -1992,7 +1993,8 @@ impl Translator<'_> {
     }
 
     fn is_phi(&self, v: ValueId) -> bool {
-        self.ir.blocks.iter().any(|b| b.insts.iter().any(|i| i.id == v && matches!(i.op, IrOp::Phi { .. })))
+        // SHCBIND (speed only): Phis lead their block
+        self.ir.blocks.iter().any(|b| b.insts.iter().take_while(|i| matches!(i.op, IrOp::Phi { .. })).any(|i| i.id == v))
     }
 
     /// The constant a value is, when it is a `ConstU32` emitted so far.
