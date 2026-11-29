@@ -913,6 +913,13 @@ impl<'s> LiveRender<'s> {
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
         renderer.lower.descriptor_guard = std::env::var("PSVI_RENDER_DESC_GUARD").as_deref() != Ok("0");
+        // PSVI_RENDER_INDIRECT_CAP (default 2^22, 0 = global caps only): every guarded indirect
+        // record (draw elements, groups) is clamped to it while scenes are new.
+        renderer.lower.indirect_cap = match std::env::var("PSVI_RENDER_INDIRECT_CAP").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some(1 << 22),
+        };
         // Guest memory on the GPU at one place, kept across frames (GPU-written bytes stay;
         // CPU writes arrive through memory_changed).
         if cfg.arena_persist_mib > 0 {
@@ -1667,6 +1674,27 @@ impl<'s> LiveRender<'s> {
                 self.unrendered_all = true;
             }
             return;
+        }
+        // PSVI_RENDER_TRACE_ADDR=<hex address>: every op whose writes cover it (stderr).
+        if let Ok(v) = std::env::var("PSVI_RENDER_TRACE_ADDR")
+            && let Ok(x) = u64::from_str_radix(v.trim_start_matches("0x"), 16)
+        {
+            let mut r = Vec::new();
+            let all = op_writes(seg, w, &mut r);
+            if all || hits(&r, x, x + 1) {
+                let ord = self.oracle.as_ref().and_then(|g| g.ordinal(op.id.op));
+                let mods: Vec<String> = w
+                    .stages
+                    .get(&seg.stages)
+                    .iter()
+                    .map(|sb| format!("{:016x?}", sb.module.module_id))
+                    .collect();
+                eprintln!(
+                    "[trace-addr {x:#x}] tag {} oracle op {ord:?} rendered {rendered} page-table {all} modules {mods:?} ranges {:x?}",
+                    self.tag,
+                    r.iter().filter(|(a, b)| *a <= x && x < *b).collect::<Vec<_>>()
+                );
+            }
         }
         if rendered {
             op_writes(seg, w, &mut self.rendered_writes);

@@ -536,6 +536,9 @@ pub struct Lowering {
     /// (a walk that read stale or wrong descriptor words; a GPU run on such words wrote to
     /// bogus addresses and looped forever). Default on.
     pub descriptor_guard: bool,
+    /// Cap of every guarded indirect record (vertices/indices per draw and over its instances,
+    /// work groups / mesh groups in total); `None`: the global caps only.
+    pub indirect_cap: Option<u32>,
 }
 
 /// Largest plausible buffer extent of one V# with a stride (`stride * num_records`): larger
@@ -644,6 +647,7 @@ impl Lowering {
             rendered_tags: Vec::new(),
             thread_dims_from_memory: false,
             descriptor_guard: true,
+            indirect_cap: None,
         }
     }
 
@@ -819,6 +823,18 @@ impl Lowering {
         self.taint.all = None;
     }
 
+    /// Diagnostics: what is tainted now (ranges, images, all-memory) with a few examples.
+    pub fn taint_summary(&self) -> String {
+        format!(
+            "{} ranges {:x?}, {} images {:x?}, all {:?}",
+            self.taint.ranges.len(),
+            self.taint.ranges.iter().take(4).collect::<Vec<_>>(),
+            self.taint.images.len(),
+            self.taint.images.iter().take(4).collect::<Vec<_>>(),
+            self.taint.all
+        )
+    }
+
     /// [`Self::host_provided`] for an image a refused op wrote (canonical base), whose contents
     /// the host supplies (a target's end image, or guest memory the texture is read from).
     pub fn host_provided_image(&mut self, base: u64) {
@@ -970,6 +986,64 @@ impl Lowering {
         None
     }
 
+    /// Upstream-missing check of the ranges the command processor reads for `scan`: indirect
+    /// draw/dispatch records and index buffers (canonical where the segment knows the alias).
+    fn fixed_function_upstream(&self, seg: &ResolvedSegment, scan: &Op) -> Option<u64> {
+        if self.taint.ranges.is_empty() && self.taint.all.is_none() {
+            return None;
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        match scan {
+            Op::Draw(d) => {
+                let elem = u64::from(index_elem(d.index_type));
+                match d.kind {
+                    DrawKind::Index {
+                        index_address,
+                        index_count,
+                        ..
+                    } => ranges.push((index_address, u64::from(index_count) * elem)),
+                    DrawKind::IndexOffset {
+                        index_offset,
+                        index_count,
+                        ..
+                    } => ranges.push((
+                        d.index_base.wrapping_add(u64::from(index_offset) * elem),
+                        u64::from(index_count) * elem,
+                    )),
+                    DrawKind::Indirect { base, data_offset, .. } => {
+                        ranges.push((base.wrapping_add(u64::from(data_offset)), 16));
+                    }
+                    DrawKind::IndexIndirect { base, data_offset, .. } => {
+                        ranges.push((base.wrapping_add(u64::from(data_offset)), 20));
+                        ranges.push((d.index_base, u64::from(d.index_buffer_size) * elem));
+                    }
+                    DrawKind::IndexAuto { .. } => {}
+                }
+            }
+            Op::Dispatch(d) => match d.kind {
+                DispatchKind::Indirect { base, offset } => {
+                    ranges.push((base.wrapping_add(u64::from(offset)), 12));
+                }
+                DispatchKind::IndirectAddress { address } => ranges.push((address, 12)),
+                _ => {}
+            },
+            _ => {}
+        }
+        for (a, n) in ranges {
+            if n == 0 {
+                continue;
+            }
+            if let Some(op) = self.taint.all {
+                return Some(op);
+            }
+            let a = seg.canonical_base(a);
+            if let Some(op) = self.taint.hit_range(a, a.saturating_add(n)) {
+                return Some(op);
+            }
+        }
+        None
+    }
+
     /// The target-table index of a guest target, created on first sight.
     fn target(
         &mut self,
@@ -1082,6 +1156,12 @@ impl Lowering {
             return Err(self.refuse(op, Some(&w), Refusal::GpuDependent));
         }
         if let Some(o) = self.upstream(op.seg, &w) {
+            return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
+        }
+        // What the command processor reads (indirect records, index buffers) is not always in
+        // the contract's accesses: a draw whose record or indices a refused op should have
+        // written is refused too, never drawn with whatever bytes the arena holds.
+        if let Some(o) = self.fixed_function_upstream(op.seg, op.scan) {
             return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
         }
         if self.descriptor_guard {
@@ -1492,6 +1572,20 @@ impl Lowering {
                 });
             }
             _ => return Err(Refusal::NotShaderWork),
+        }
+        // Tighter caps of guarded indirect records (a GPU-produced record with garbage counts
+        // under the global caps can still run for seconds: a ring timeout).
+        if let (Some(cap), Some(g)) = (self.indirect_cap, p.guard.as_mut()) {
+            use psvi_record::guard::GuardJob as J;
+            match &mut g.job {
+                J::Draw { max_count, max_total, .. } => {
+                    *max_count = (*max_count).min(cap);
+                    *max_total = (*max_total).min(cap);
+                }
+                J::Mesh { max_total, .. } | J::Dispatch { max_total, .. } => {
+                    *max_total = (*max_total).min(cap);
+                }
+            }
         }
         Ok(p)
     }
@@ -3513,5 +3607,43 @@ mod tests {
             }
             j => panic!("{j:?}"),
         }
+        // A tighter indirect cap reaches the guard job.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.indirect_cap = Some(1000);
+        l.begin_frame(0);
+        let (s, op) = dispatch_segment(false, true);
+        l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds).unwrap();
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        assert!(matches!(
+            u.needs.guard.first().map(|g| g.job),
+            Some(psvi_record::guard::GuardJob::Dispatch { max_total: 1000, .. })
+        ));
+    }
+
+    /// An indirect record a refused op should have written refuses the indirect op, even when
+    /// the record is not among the op's contract accesses.
+    #[test]
+    fn indirect_records_of_refused_producers_refuse_the_op() {
+        let reqs = Reqs::default();
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        // A refused (GPU-dependent) producer writing 0x3000.. (the record of the next op).
+        let (mut s, op) = dispatch_segment(true, false);
+        s.accesses[0].range = GuestRange { address: 0x3000, bytes: 64 };
+        assert_eq!(
+            l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds),
+            Err(Refusal::GpuDependent)
+        );
+        // The indirect dispatch reads its record at 0x3000 (its accesses list only 0x2000).
+        let (s2, op2) = dispatch_segment(false, true);
+        assert_eq!(
+            l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, &super::super::NoSeeds),
+            Err(Refusal::Upstream(1))
+        );
+        assert_eq!(l.pending(), 0);
+        // Next frame (taint cleared): the indirect dispatch lowers.
+        l.begin_frame(1);
+        assert!(l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, &super::super::NoSeeds).is_ok());
     }
 }
