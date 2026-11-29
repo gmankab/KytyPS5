@@ -22,3 +22,8 @@ psvi-guestmap = { path = "../psvi-guestmap" }
 psvi-ir.workspace = true
 psvi-resolve = { path = "../psvi-resolve" }
 psvi-scan.workspace = true
+psvi-cache.workspace = true
+psvi-desc.workspace = true
+psvi-detile.workspace = true
+psvi-host.workspace = true
+psvi-title.workspace = true
