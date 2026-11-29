@@ -43,9 +43,34 @@ pub struct Programs {
     /// GPU-side selection (off without a table): programs listed `variant` / `variant-partial`
     /// are translated with the table's flags and walked with the variant plan.
     variants: Option<crate::variant::VariantTable>,
+    first_sight: FirstSight,
     /// Translate unknown programs live (default; `PSVI_RESOLVE_LIVE_TRANSLATE=0` at open turns
     /// it off: such stages stay "no program").
     pub live_translate: bool,
+}
+
+/// First-sight cost counters (count, ns, max ns) per kind.
+#[derive(Default)]
+struct FirstSight([[std::sync::atomic::AtomicU64; 3]; 3]);
+
+impl FirstSight {
+    fn note(&self, k: usize, ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0[k][0].fetch_add(1, Relaxed);
+        self.0[k][1].fetch_add(ns, Relaxed);
+        self.0[k][2].fetch_max(ns, Relaxed);
+    }
+    fn get(&self) -> [(u64, u64, u64); 3] {
+        use std::sync::atomic::Ordering::Relaxed;
+        let g = |k: usize| {
+            (
+                self.0[k][0].load(Relaxed),
+                self.0[k][1].load(Relaxed),
+                self.0[k][2].load(Relaxed),
+            )
+        };
+        [g(0), g(1), g(2)]
+    }
 }
 
 /// A recipe's translation and its input (module emission for new specializations).
@@ -191,6 +216,7 @@ impl Programs {
             live: crate::live::Live::default(),
             recipe_progs,
             variants: None,
+            first_sight: FirstSight::default(),
             live_translate: std::env::var("PSVI_RESOLVE_LIVE_TRANSLATE").map_or(true, |v| v != "0"),
         })
     }
@@ -270,9 +296,10 @@ impl Programs {
     pub fn capture_host(&self) -> crate::derive::HostConfig {
         let mut host = crate::derive::HostConfig::default();
         // Recipes may include variants collected on a different GPU.
-        let keys = self.by_hash.values().filter_map(|entry| {
-            matches!(entry.src, Source::Store(_)).then_some(&entry.key)
-        });
+        let keys = self
+            .by_hash
+            .values()
+            .filter_map(|entry| matches!(entry.src, Source::Store(_)).then_some(&entry.key));
         if let Some(size) = stored_compute_subgroup(keys) {
             host.compute_subgroup_size = size;
         }
@@ -314,7 +341,9 @@ impl Programs {
     fn entry_plan<'s>(&'s self, e: &'s Entry) -> Option<&'s Arc<Plan>> {
         e.plan
             .get_or_init(|| {
-                match e.src {
+                let t = std::time::Instant::now();
+                let recipe = matches!(e.src, Source::Recipe(_));
+                let r = match e.src {
                     Source::Store(i) => self.store.load_plan(i).ok(),
                     Source::Recipe(i) => self
                         .recipes
@@ -323,9 +352,18 @@ impl Programs {
                         .and_then(|r| r.translate(self.profile).ok())
                         .and_then(|p| p.plan().ok()),
                 }
-                .map(Arc::new)
+                .map(Arc::new);
+                self.first_sight
+                    .note(usize::from(recipe), t.elapsed().as_nanos() as u64);
+                r
             })
             .as_ref()
+    }
+
+    /// First-sight costs so far: (count, total ns, max ns) for store plan loads, recipe
+    /// translations, Rust walk-program lowerings.
+    pub fn first_sight(&self) -> [(u64, u64, u64); 3] {
+        self.first_sight.get()
     }
 
     /// The compiled Rust walk program of the program's plan (built on first use; `None` when
@@ -402,7 +440,12 @@ impl Programs {
         let plan = self.entry_plan(e)?;
         let f = if fast {
             e.fast
-                .get_or_init(|| crate::rwalk::lower_plan(plan).map(Arc::new))
+                .get_or_init(|| {
+                    let t = std::time::Instant::now();
+                    let r = crate::rwalk::lower_plan(plan).map(Arc::new);
+                    self.first_sight.note(2, t.elapsed().as_nanos() as u64);
+                    r
+                })
                 .as_ref()
         } else {
             None

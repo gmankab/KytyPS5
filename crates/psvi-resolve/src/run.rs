@@ -1002,12 +1002,8 @@ pub fn run(
                         } else {
                             "program_key"
                         },
-                        detail: key_diff(
-                            &st.key,
-                            theirs,
-                            slot.code_hash,
-                            slot.user_data_count,
-                        ) + if direct { MESH_DIRECT_REASON } else { "" },
+                        detail: key_diff(&st.key, theirs, slot.code_hash, slot.user_data_count)
+                            + if direct { MESH_DIRECT_REASON } else { "" },
                     });
                 }
                 if let Some(sn) = osnap {
@@ -1615,6 +1611,19 @@ pub fn run(
             l.serial_emits,
             l.emit_ns as f64 / 1e6
         );
+        let fs = programs.first_sight();
+        println!(
+            "FIRST SIGHT: store plan loads {} ({:.1} ms, max {:.1} ms), recipe translations {} ({:.1} ms, max {:.1} ms), Rust lowerings {} ({:.1} ms, max {:.1} ms)",
+            fs[0].0,
+            fs[0].1 as f64 / 1e6,
+            fs[0].2 as f64 / 1e6,
+            fs[1].0,
+            fs[1].1 as f64 / 1e6,
+            fs[1].2 as f64 / 1e6,
+            fs[2].0,
+            fs[2].1 as f64 / 1e6,
+            fs[2].2 as f64 / 1e6
+        );
         for (h, e) in programs.live().failures().iter().take(8) {
             println!("    live key {h:016x} failed: {e}");
         }
@@ -1691,10 +1700,12 @@ fn mesh_drawn_direct(ours: &ProgramKey, theirs: &ProgramKey) -> bool {
     ours.stage == theirs.stage
         && ours.hash == theirs.hash
         && a.len() == b.len()
-        && a.get(KEY_WORD_INDIRECT).zip(b.get(KEY_WORD_INDIRECT)).is_some_and(|(&x, &y)| {
-            x & KEY_INDIRECT_DRAW_BITS == KEY_INDIRECT_DRAW_BITS
-                && y == x & !KEY_INDIRECT_DRAW_BITS
-        })
+        && a.get(KEY_WORD_INDIRECT)
+            .zip(b.get(KEY_WORD_INDIRECT))
+            .is_some_and(|(&x, &y)| {
+                x & KEY_INDIRECT_DRAW_BITS == KEY_INDIRECT_DRAW_BITS
+                    && y == x & !KEY_INDIRECT_DRAW_BITS
+            })
         && a.iter()
             .zip(b)
             .enumerate()
