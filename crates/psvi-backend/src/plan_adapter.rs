@@ -27,7 +27,11 @@
 //! Two views of one image (other formats, mip / layer windows) share the id, and the window is
 //! the access range. The first sighting of an image emits `Define { layout: General, init: true }`
 //! before the op; different storage at an address that already has a live image emits `Retire`
-//! of the old id first (address reuse). Ids are never reused. Overlap between an image and buffer accesses
+//! of the old id first (address reuse). An image not used for [`IMAGE_MAX_AGE`] frames is retired
+//! at the next frame start, and retired ids are reused after [`ID_REUSE_DELAY`] frames, so live
+//! images and ids stay bounded over long play (the planner's state is bounded under id reuse).
+//! Guest buffer ranges from descriptors without a real size (`bytes >= UNBOUNDED_BYTES`) are
+//! capped at [`UNBOUNDED_CAP`], so they do not order unrelated ops. Overlap between an image and buffer accesses
 //! to the same bytes is not modelled yet (needs `psvi-cache` resource identity).
 
 use psvi_ir::plan::input::{
@@ -44,6 +48,14 @@ use serde::{Deserialize, Serialize};
 
 /// The buffer resource standing for all guest memory (ranges are guest addresses).
 pub const GUEST_MEMORY: ResourceId = 0;
+/// Frames an image may go unused before it is retired.
+pub const IMAGE_MAX_AGE: u32 = 8;
+/// Frames a retired id waits before it is reused.
+pub const ID_REUSE_DELAY: u32 = 4;
+/// A guest range at least this long comes from a descriptor without a real size.
+pub const UNBOUNDED_BYTES: u64 = 0xffff_ff00;
+/// What such a range is capped at (the binder's largest buffer copy).
+pub const UNBOUNDED_CAP: u64 = 64 << 20;
 
 /// Counters of the adapter.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,12 +76,23 @@ pub struct AdapterStats {
     /// Guest-memory reads marked host-only by [`PlanAdapter::mark_host_only`] / left tracked.
     pub host_only_reads: u64,
     pub tracked_reads: u64,
+    /// Images retired because they went unused for [`IMAGE_MAX_AGE`] frames.
+    pub aged_out: u64,
+    /// Ids handed out again after [`ID_REUSE_DELAY`] frames.
+    pub ids_reused: u64,
+    /// Guest ranges capped at [`UNBOUNDED_CAP`].
+    pub unbounded_capped: u64,
 }
 
 /// The adapter (keep one per stream: it carries image identities across frames).
 #[derive(Default)]
 pub struct PlanAdapter {
-    images: FxHashMap<StorageKey, ResourceId>,
+    /// Live images: id and the last frame that used them.
+    images: FxHashMap<StorageKey, (ResourceId, u32)>,
+    /// Retired ids with the frame they were retired in (reused after [`ID_REUSE_DELAY`]).
+    free: std::collections::VecDeque<(ResourceId, u32)>,
+    /// The frame of the ops being appended.
+    frame: Option<u32>,
     by_addr: FxHashMap<u64, StorageKey>,
     next: ResourceId,
     acc: Vec<Access>,
@@ -176,21 +199,34 @@ impl PlanAdapter {
     /// The id of an image, queueing Define / Retire ops (emitted before the op).
     fn image(&mut self, key: ImageKey, id: OpId) -> ResourceId {
         let key = StorageKey::from(key);
-        if let Some(&r) = self.images.get(&key) {
-            return r;
+        let frame = self.frame.unwrap_or(0);
+        if let Some(e) = self.images.get_mut(&key) {
+            e.1 = frame;
+            return e.0;
         }
         if let Some(old) = self.by_addr.insert(key.address, key)
-            && let Some(old_res) = self.images.remove(&old)
+            && let Some((old_res, _)) = self.images.remove(&old)
         {
             self.pending.push((OpKind::Retire { res: old_res }, id));
+            self.free.push_back((old_res, frame));
             self.stats.retires += 1;
         }
-        if self.next == GUEST_MEMORY {
-            self.next += 1;
-        }
-        let r = self.next;
-        self.next = self.next.wrapping_add(1);
-        self.images.insert(key, r);
+        let r = match self.free.front() {
+            Some(&(r, at)) if frame >= at.saturating_add(ID_REUSE_DELAY) => {
+                self.free.pop_front();
+                self.stats.ids_reused += 1;
+                r
+            }
+            _ => {
+                if self.next == GUEST_MEMORY {
+                    self.next += 1;
+                }
+                let r = self.next;
+                self.next = self.next.wrapping_add(1);
+                r
+            }
+        };
+        self.images.insert(key, (r, frame));
         self.pending.push((
             OpKind::Define {
                 res: r,
@@ -201,6 +237,28 @@ impl PlanAdapter {
         ));
         self.stats.defines += 1;
         r
+    }
+
+    /// Retires images unused for [`IMAGE_MAX_AGE`] frames (Retire ops queued before `id`).
+    fn age_out(&mut self, id: OpId) {
+        let frame = self.frame.unwrap_or(0);
+        let mut old: Vec<(StorageKey, ResourceId)> = self
+            .images
+            .iter()
+            .filter(|(_, (_, seen))| frame.saturating_sub(*seen) > IMAGE_MAX_AGE)
+            .map(|(k, (r, _))| (*k, *r))
+            .collect();
+        old.sort_by_key(|x| x.1);
+        for (k, r) in old {
+            self.images.remove(&k);
+            if self.by_addr.get(&k.address) == Some(&k) {
+                self.by_addr.remove(&k.address);
+            }
+            self.pending.push((OpKind::Retire { res: r }, id));
+            self.free.push_back((r, frame));
+            self.stats.retires += 1;
+            self.stats.aged_out += 1;
+        }
     }
 
     fn flush_pending(&mut self, out: &mut PlanInput) {
@@ -229,11 +287,17 @@ impl PlanAdapter {
             } else {
                 0
             };
+            let len = if a.range.bytes >= UNBOUNDED_BYTES {
+                self.stats.unbounded_capped += 1;
+                UNBOUNDED_CAP
+            } else {
+                a.range.bytes.max(1)
+            };
             let buffer = |usage| Access {
                 res: GUEST_MEMORY,
                 range: Range::Buffer {
                     offset: a.range.address,
-                    len: a.range.bytes.max(1),
+                    len,
                 },
                 kind,
                 usage,
@@ -344,6 +408,10 @@ impl PlanAdapter {
     pub fn append_ops(&mut self, seg: &ResolvedSegment, ops: &[ResolvedOp], out: &mut PlanInput) {
         for op in ops {
             self.stats.ops_in += 1;
+            if self.frame != Some(op.id.frame) {
+                self.frame = Some(op.id.frame);
+                self.age_out(op.id);
+            }
             let mut host = HostAction::None;
             let mut safe = op.safe;
             let kind = match op.kind {
@@ -871,5 +939,51 @@ mod tests {
         ));
         let t = c.targets.last().unwrap().depth.unwrap();
         assert_eq!(t.range.aspects, pi::aspect::DEPTH | pi::aspect::STENCIL);
+    }
+
+    #[test]
+    fn unused_images_age_out_and_ids_are_reused_after_the_delay() {
+        let mut a = PlanAdapter::new();
+        let mut out = PlanInput::default();
+        // Frame 0 samples image A; frames 1.. sample only image B.
+        let seg_of = |frame: u32, k: ImageKey| {
+            let mut s = ResolvedSegment {
+                frame,
+                ..Default::default()
+            };
+            let w = work(&mut s, &[sampled(k, win(0, 1))], None);
+            s.push_op(OpId::new(frame, 0, 0, frame), 0, ResolvedKind::Dispatch(w), &[]);
+            s
+        };
+        let ka = key(0x10_0000, 64);
+        let kb = key(0x20_0000, 64);
+        a.append(&seg_of(0, ka), &mut out);
+        for f in 1..=(IMAGE_MAX_AGE + ID_REUSE_DELAY + 2) {
+            a.append(&seg_of(f, kb), &mut out);
+        }
+        assert_eq!(a.stats.aged_out, 1);
+        assert_eq!(a.live_images(), 1);
+        // A new image after the delay takes A's id again.
+        let kc = key(0x30_0000, 64);
+        a.append(&seg_of(100, kc), &mut out);
+        assert_eq!(a.stats.ids_reused, 1);
+        assert!(a.next <= 3, "ids stay bounded");
+    }
+
+    #[test]
+    fn unbounded_ranges_are_capped() {
+        let mut a = PlanAdapter::new();
+        let mut out = PlanInput::default();
+        let mut s = ResolvedSegment::default();
+        let mut g = storage_buf(0x1000, true);
+        g.range.bytes = 0xffff_ff00;
+        let w = work(&mut s, &[g], None);
+        s.push_op(OpId::new(0, 0, 0, 0), 0, ResolvedKind::Dispatch(w), &[]);
+        a.append(&s, &mut out);
+        assert_eq!(a.stats.unbounded_capped, 1);
+        assert!(out.accesses.iter().all(|x| match x.range {
+            Range::Buffer { len, .. } => len == UNBOUNDED_CAP,
+            _ => true,
+        }));
     }
 }
