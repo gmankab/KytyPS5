@@ -415,6 +415,30 @@ impl GoldenPass {
     }
 }
 
+/// One GPU-written buffer range of a golden pass (`golden/buffers/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoldenBufferRange {
+    pub address: u64,
+    pub size: u64,
+    pub writer_ops: Vec<u64>,
+    pub status: DataStatus,
+    pub data: DataRef,
+    pub dedup: bool,
+}
+
+/// All GPU-written buffer ranges recorded at the end of a golden pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoldenPassBuffers {
+    pub pass: u32,
+    pub frame: u32,
+    pub frame_pass: u32,
+    pub first_op: i64,
+    pub last_op: i64,
+    pub end: PassEnd,
+    pub selected: bool,
+    pub ranges: Vec<GoldenBufferRange>,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Payload encoding: little-endian fields in declaration order behind a version word.
 
@@ -800,6 +824,77 @@ fn decode_golden_final(b: &[u8]) -> Result<(u32, u32)> {
     Ok((d.u32()?, d.u32()?))
 }
 
+const BUFFER_RANGE_MIN_BYTES: usize = 8 * 2 + 4 * 3 + 24;
+
+pub fn encode_golden_pass_buffers(p: &GoldenPassBuffers) -> Vec<u8> {
+    let mut e = Enc::default();
+    e.u32(GOLD_RECORD_VERSION);
+    e.u32(p.pass);
+    e.u32(p.frame);
+    e.u32(p.frame_pass);
+    e.i64(p.first_op);
+    e.i64(p.last_op);
+    e.u32(p.end.code());
+    e.u32(u32::from(p.selected));
+    e.u32(p.ranges.len() as u32);
+    for r in &p.ranges {
+        e.u64(r.address);
+        e.u64(r.size);
+        e.u32(r.status.code());
+        e.data(&r.data);
+        e.u32(u32::from(r.dedup));
+        e.u32(r.writer_ops.len() as u32);
+        for &op in &r.writer_ops {
+            e.u64(op);
+        }
+    }
+    e.0
+}
+
+pub fn decode_golden_pass_buffers(b: &[u8]) -> Result<GoldenPassBuffers> {
+    let mut d = Dec::new(b, "golden pass buffers");
+    d.version()?;
+    let pass = d.u32()?;
+    let frame = d.u32()?;
+    let frame_pass = d.u32()?;
+    let first_op = d.i64()?;
+    let last_op = d.i64()?;
+    let end = PassEnd::from_code(d.u32()?);
+    let selected = d.u32()? != 0;
+    let n = d.count(BUFFER_RANGE_MIN_BYTES)?;
+    let mut ranges = Vec::with_capacity(n);
+    for _ in 0..n {
+        let address = d.u64()?;
+        let size = d.u64()?;
+        let status = DataStatus::from_code(d.u32()?);
+        let data = d.data()?;
+        let dedup = d.u32()? != 0;
+        let ops_n = d.count(8)?;
+        let mut writer_ops = Vec::with_capacity(ops_n);
+        for _ in 0..ops_n {
+            writer_ops.push(d.u64()?);
+        }
+        ranges.push(GoldenBufferRange {
+            address,
+            size,
+            writer_ops,
+            status,
+            data,
+            dedup,
+        });
+    }
+    Ok(GoldenPassBuffers {
+        pass,
+        frame,
+        frame_pass,
+        first_op,
+        last_op,
+        end,
+        selected,
+        ranges,
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lookup.
 
@@ -860,6 +955,7 @@ pub struct GoldIndex {
     by_addr: Vec<usize>,
     max_end: Vec<u64>,
     passes: Vec<GoldenPass>,
+    pass_buffers: Vec<GoldenPassBuffers>,
     final_target: Option<(usize, usize)>,
     /// GPU-written buffer ranges at the start boundary, sorted, as (start, end).
     buffer_ranges: Vec<(u64, u64)>,
@@ -915,6 +1011,13 @@ impl GoldIndex {
                     gi.passes.push(pass);
                 }
                 section_kind::GOLDEN_FINAL => final_pass = Some(decode_golden_final(p)?),
+                section_kind::GOLDEN_PASS_BUFFERS => {
+                    let pb = decode_golden_pass_buffers(p)?;
+                    for r in &pb.ranges {
+                        check(&r.data, golden_data_len, "golden buffers")?;
+                    }
+                    gi.pass_buffers.push(pb);
+                }
                 _ => {}
             }
         }
@@ -942,7 +1045,7 @@ impl GoldIndex {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.gpu_images.is_empty() && self.passes.is_empty()
+        self.gpu_images.is_empty() && self.passes.is_empty() && self.pass_buffers.is_empty()
     }
 
     pub fn gpu_images(&self) -> &[GpuImage] {
@@ -951,6 +1054,16 @@ impl GoldIndex {
 
     pub fn passes(&self) -> &[GoldenPass] {
         &self.passes
+    }
+
+    /// Per-pass GPU-written buffer records (`golden/buffers/`).
+    pub fn pass_buffers(&self) -> &[GoldenPassBuffers] {
+        &self.pass_buffers
+    }
+
+    /// The GPU-written buffer record for golden pass `pass`, if recorded.
+    pub fn pass_buffers_for(&self, pass: u32) -> Option<&GoldenPassBuffers> {
+        self.pass_buffers.iter().find(|p| p.pass == pass)
     }
 
     /// Guest buffer ranges `(start, end)` the GPU had written at the start boundary.
@@ -1026,6 +1139,9 @@ impl GoldIndex {
         }
         for p in &self.passes {
             v.extend(p.targets.iter().map(|t| (1u8, t.data)));
+        }
+        for p in &self.pass_buffers {
+            v.extend(p.ranges.iter().map(|r| (1u8, r.data)));
         }
         v.retain(|(_, d)| d.is_some());
         v

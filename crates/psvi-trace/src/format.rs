@@ -94,6 +94,9 @@ pub mod section_kind {
     /// `gpu-state`: guest buffer ranges the GPU had written at the start boundary (their
     /// contents are in the pages); payload: version, count, then (address, bytes) u64 pairs.
     pub const GPU_BUFFER_RANGES: u32 = 7;
+    /// `golden`: GPU-written buffer ranges of one pass (address, size, writer_ops, status,
+    /// data reference into `golden.dat`); `a` = pass number.
+    pub const GOLDEN_PASS_BUFFERS: u32 = 8;
 }
 
 pub const IMAGE_FORMAT_RGBA8: u32 = 1;

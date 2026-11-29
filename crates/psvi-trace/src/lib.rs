@@ -25,8 +25,9 @@ mod writer;
 
 pub use format::{DeltaEntry, FrameEntry, PAGE_BYTES, PageEntry, SectionRecord};
 pub use gold::{
-    Aspect, DataRef, DataStatus, GoldIndex, GoldenPass, GoldenTarget, GpuImage, GpuSubresource,
-    ImageKey, ImageMatch, ImageQuery, PassEnd, PassKind, Role, TexelLayout,
+    Aspect, DataRef, DataStatus, GoldIndex, GoldenBufferRange, GoldenPass, GoldenPassBuffers,
+    GoldenTarget, GpuImage, GpuSubresource, ImageKey, ImageMatch, ImageQuery, PassEnd, PassKind,
+    Role, TexelLayout,
 };
 pub use reader::{
     Event, EventRecord, FileInfo, Header, Image, NotRecorded, OpenOptions, Sections, Trace,

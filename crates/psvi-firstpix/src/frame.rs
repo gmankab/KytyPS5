@@ -4662,6 +4662,26 @@ pub fn run(
                 }
                 outcome.targets.push(r);
             }
+            if let Some(gb) = trace.gold().pass_buffers_for(cp.pass) {
+                let br = report::compare_pass_buffers(
+                    cp.pass,
+                    gb,
+                    |addr, len| match arena.find_guest(addr, len) {
+                        Some(off) => keep_bufs[arena_buf]
+                            .read(off, len)
+                            .map(Some)
+                            .map_err(|e| Error::Stage(format!("buffer readback: {e}"))),
+                        None => Ok(None),
+                    },
+                    |d| trace.golden_bytes(d),
+                )?;
+                if !frame_mode || br.first_diff.is_some() {
+                    for l in &br.lines {
+                        rep.line(l.clone());
+                    }
+                }
+                outcome.buffers = Some(br);
+            }
             last_bufs.clear();
             if cfg.repeat > 0 {
                 last_bufs.extend(readbacks);
@@ -4958,6 +4978,8 @@ pub struct PassOutcome {
     /// Draws whose graphics pipeline key came from the oracle's key hash (oracle-assisted).
     pub oracle_keys: u32,
     pub targets: Vec<TargetResult>,
+    /// Per-pass GPU-written buffer comparison against `golden/buffers/`, if present in the trace.
+    pub buffers: Option<report::BufferReport>,
     pub executed: usize,
     pub rejected: u32,
     /// GPU time of the pass's nodes (timestamps; frame mode only), ns.
