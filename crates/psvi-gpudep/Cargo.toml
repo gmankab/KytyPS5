@@ -1,0 +1,29 @@
+[package]
+name = "psvi-gpudep"
+description = "Analysis tool (CPU only): which shader-walk values come from memory an earlier GPU op of the frame writes, and how the walk uses them (forwarded value, buffer or texture selection, branch, specialization)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "psvi-gpudep"
+path = "src/bin/psvi-gpudep.rs"
+
+[features]
+# Walker load tags (forwarded / branch-only) through `kyty_shader_set_walker_load_tags`
+# (translator library ABI >= 1.4). Off: the classification uses the perturbation diffs only.
+load-tags = []
+
+[dependencies]
+psvi-capture.workspace = true
+psvi-scan.workspace = true
+psvi-ir.workspace = true
+psvi-resolve = { path = "../psvi-resolve" }
+psvi-shader = { path = "../psvi-shader" }
+psvi-guestmap = { path = "../psvi-guestmap" }
+thiserror.workspace = true

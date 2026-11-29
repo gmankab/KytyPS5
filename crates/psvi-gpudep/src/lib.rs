@@ -1,0 +1,633 @@
+//! How shader walks depend on GPU-written memory.
+//!
+//! A stage's resources (descriptors, flattened-SRT words, specialization and so the module) come
+//! from the translator's walk over guest memory. When a dword the walk loads lies in a range an
+//! earlier GPU op of the frame writes, the CPU cannot know the walk's result at release. This
+//! crate classifies each such load by what it decides, from two sources:
+//!
+//! - the walker's own static tags (library ABI 1.4, feature `load-tags`): a load compiled as
+//!   FORWARDED only fills one flattened-SRT word; one compiled as BRANCH-ONLY reaches only branch
+//!   conditions;
+//! - perturbation: the walk is repeated with the dword replaced (the value the capture holds at
+//!   its end, value + 1, 0 or 0x7fff, all bits flipped) and the result compared with the base walk
+//!   ([`diff`]).
+//!
+//! The classes ([`UseClass`]) follow the remedies: (a) a forwarded value (the shader can load it
+//! itself), (b) a buffer descriptor selection (IndirectBuffer: the shader loads the V#), (c) an
+//! image or sampler selection, (d) a branch that decides which resources are active (branch
+//! union), (e) a specialization field other than a selected buffer's own fields.
+
+#![forbid(unsafe_code)]
+
+use psvi_resolve::resolve::ResolvedStage;
+use psvi_shader::Specialization;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Input(String),
+    #[error("{0}: {1}")]
+    Io(String, std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What changed between two walks of one stage (bit set).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Effect(pub u32);
+
+impl Effect {
+    pub const FLAT: u32 = 1 << 0;
+    pub const BUFFER: u32 = 1 << 1;
+    pub const IMAGE: u32 = 1 << 2;
+    pub const SAMPLER: u32 = 1 << 3;
+    /// Indirect descriptor tables (materializer).
+    pub const TABLE: u32 = 1 << 4;
+    /// A buffer's specialization fields changed together with its V#.
+    pub const SPEC_SELECTED_BUFFER: u32 = 1 << 5;
+    /// A buffer's specialization fields changed while its V# did not.
+    pub const SPEC_BUFFER_OTHER: u32 = 1 << 6;
+    pub const SPEC_IMAGE: u32 = 1 << 7;
+    pub const SPEC_SAMPLER: u32 = 1 << 8;
+    /// Resource counts in the specialization changed.
+    pub const SPEC_COUNT: u32 = 1 << 9;
+    /// Same number of loads, other addresses (an index or pointer moved them).
+    pub const LOADS_MOVED: u32 = 1 << 10;
+    /// Another number of loads (another path through the walk).
+    pub const LOADS_PATH: u32 = 1 << 11;
+    /// Branch-union / uniform-fill words.
+    pub const MISC: u32 = 1 << 12;
+    /// The perturbed walk failed.
+    pub const FAIL: u32 = 1 << 13;
+
+    pub const NAMES: [&'static str; 14] = [
+        "flat",
+        "buffer",
+        "image",
+        "sampler",
+        "table",
+        "spec-selected-buffer",
+        "spec-buffer-other",
+        "spec-image",
+        "spec-sampler",
+        "spec-count",
+        "loads-moved",
+        "loads-path",
+        "misc",
+        "fail",
+    ];
+
+    pub fn has(self, bits: u32) -> bool {
+        self.0 & bits != 0
+    }
+
+    /// Anything a consumer of the walk would see (not only which addresses it read).
+    pub fn visible(self) -> bool {
+        self.0 & !(Self::LOADS_MOVED | Self::LOADS_PATH) != 0
+    }
+
+    pub fn names(self) -> String {
+        let v: Vec<&str> = Self::NAMES
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| self.0 & (1 << b) != 0)
+            .map(|(_, n)| *n)
+            .collect();
+        if v.is_empty() {
+            "-".into()
+        } else {
+            v.join(",")
+        }
+    }
+}
+
+/// The walker's static tag of a load (library ABI 1.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Tag {
+    #[default]
+    None,
+    /// Only copied into one flattened-SRT word.
+    Forwarded,
+    /// Reaches only branch conditions (and flattened-SRT words that are the load itself).
+    BranchOnly,
+}
+
+/// Remedy classes, in the task's order. `Insensitive` loads change nothing visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UseClass {
+    Insensitive,
+    /// (a) value forwarded into the flattened SRT.
+    Forwarded,
+    /// (b) selects or is a buffer descriptor (incl. that buffer's own specialization fields).
+    Buffer,
+    /// (c) selects or is an image or sampler descriptor.
+    Texture,
+    /// (d) decides which resources are active (branch condition / another walk path).
+    Branch,
+    /// (e) a specialization field beyond a selected buffer's own fields.
+    Specialization,
+}
+
+impl UseClass {
+    pub const ALL: [UseClass; 6] = [
+        UseClass::Insensitive,
+        UseClass::Forwarded,
+        UseClass::Buffer,
+        UseClass::Texture,
+        UseClass::Branch,
+        UseClass::Specialization,
+    ];
+
+    pub fn letter(self) -> &'static str {
+        match self {
+            UseClass::Insensitive => "-",
+            UseClass::Forwarded => "a",
+            UseClass::Buffer => "b",
+            UseClass::Texture => "c",
+            UseClass::Branch => "d",
+            UseClass::Specialization => "e",
+        }
+    }
+
+    pub fn from_letter(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.letter() == s)
+    }
+
+    pub fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// Sorted, de-duplicated dword addresses.
+pub fn load_set(loads: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut v: Vec<u64> = loads.into_iter().map(|a| a & !3).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn spec_fields(a: &Specialization, b: &Specialization, out: &mut BTreeSet<String>) -> (Vec<usize>, bool, bool, bool) {
+    // (buffers whose fields differ, image fields, sampler fields, counts)
+    let mut bufs = Vec::new();
+    let counts = a.buffers.len() != b.buffers.len()
+        || a.images.len() != b.images.len()
+        || a.samplers.len() != b.samplers.len();
+    if counts {
+        out.insert("counts".into());
+    }
+    for (k, (x, y)) in a.buffers.iter().zip(&b.buffers).enumerate() {
+        let mut any = false;
+        let mut f = |n: &str, d: bool| {
+            if d {
+                out.insert(format!("buffer.{n}"));
+                any = true;
+            }
+        };
+        f("packed_stride", x.packed_stride != y.packed_stride);
+        f("descriptor_format", x.descriptor_format != y.descriptor_format);
+        f("descriptor_swizzle", x.descriptor_swizzle != y.descriptor_swizzle);
+        f("zero_stride_oob", x.zero_stride_oob != y.zero_stride_oob);
+        f("scalar_empty", x.scalar_empty != y.scalar_empty);
+        f("indirect_root", x.indirect_root != y.indirect_root);
+        f(
+            "indirect_mapping_offset",
+            x.indirect_mapping_offset != y.indirect_mapping_offset,
+        );
+        f(
+            "indirect_search_iterations",
+            x.indirect_search_iterations != y.indirect_search_iterations,
+        );
+        f("heap_rows", x.heap_rows != y.heap_rows);
+        if any {
+            bufs.push(k);
+        }
+    }
+    let mut img = false;
+    for (x, y) in a.images.iter().zip(&b.images) {
+        let mut f = |n: &str, d: bool| {
+            if d {
+                out.insert(format!("image.{n}"));
+                img = true;
+            }
+        };
+        f("numeric_class", x.numeric_class != y.numeric_class);
+        f("dimension", x.dimension != y.dimension);
+        f("mip_count", x.mip_count != y.mip_count);
+        f("conversion_format", x.conversion_format != y.conversion_format);
+        f("shader_swizzle", x.shader_swizzle != y.shader_swizzle);
+        f("srgb_decode", x.srgb_decode != y.srgb_decode);
+        f("indirect_root", x.indirect_root != y.indirect_root);
+        f(
+            "indirect_mapping_offset",
+            x.indirect_mapping_offset != y.indirect_mapping_offset,
+        );
+        f(
+            "indirect_search_iterations",
+            x.indirect_search_iterations != y.indirect_search_iterations,
+        );
+        f("cube", x.cube != y.cube);
+        f("skip_degamma", x.skip_degamma != y.skip_degamma);
+        f("fmask", x.fmask != y.fmask);
+        f("heap", x.heap != y.heap);
+        f("clamp_half_float", x.clamp_half_float != y.clamp_half_float);
+    }
+    let mut smp = false;
+    for (x, y) in a.samplers.iter().zip(&b.samplers) {
+        if x != y {
+            out.insert("sampler.indirect".into());
+            smp = true;
+        }
+    }
+    (bufs, img, smp, counts)
+}
+
+/// What differs between the base walk and a perturbed one. `base_loads` / `alt_loads` are the
+/// walks' load sets ([`load_set`]); the perturbed address itself is ignored. Specialization field
+/// names (`buffer.zero_stride_oob`, `image.mip_count`, ...) go to `fields`.
+pub fn diff(
+    base: &ResolvedStage,
+    base_loads: &[u64],
+    alt: &ResolvedStage,
+    alt_loads: &[u64],
+    perturbed: u64,
+    fields: &mut BTreeSet<String>,
+) -> Effect {
+    let mut e = 0u32;
+    if base.flat_srt != alt.flat_srt {
+        e |= Effect::FLAT;
+    }
+    let changed_buffers: BTreeSet<usize> = (0..base.buffers.len().max(alt.buffers.len()))
+        .filter(|&k| base.buffers.get(k) != alt.buffers.get(k))
+        .collect();
+    if !changed_buffers.is_empty() {
+        e |= Effect::BUFFER;
+    }
+    if base.images != alt.images {
+        e |= Effect::IMAGE;
+    }
+    if base.samplers != alt.samplers {
+        e |= Effect::SAMPLER;
+    }
+    if base.indirect_tables != alt.indirect_tables {
+        e |= Effect::TABLE;
+    }
+    if base.misc != alt.misc {
+        e |= Effect::MISC;
+    }
+    if base.specialization != alt.specialization {
+        match (
+            Specialization::decode(&base.specialization),
+            Specialization::decode(&alt.specialization),
+        ) {
+            (Ok(a), Ok(b)) => {
+                let (bufs, img, smp, counts) = spec_fields(&a, &b, fields);
+                for k in bufs {
+                    // A buffer whose V# came from an indirect table counts as selected when the
+                    // tables changed.
+                    if changed_buffers.contains(&k) || e & Effect::TABLE != 0 {
+                        e |= Effect::SPEC_SELECTED_BUFFER;
+                    } else {
+                        e |= Effect::SPEC_BUFFER_OTHER;
+                    }
+                }
+                if img {
+                    e |= Effect::SPEC_IMAGE;
+                }
+                if smp {
+                    e |= Effect::SPEC_SAMPLER;
+                }
+                if counts {
+                    e |= Effect::SPEC_COUNT;
+                }
+            }
+            _ => {
+                fields.insert("undecodable".into());
+                e |= Effect::SPEC_COUNT;
+            }
+        }
+    }
+    let p = perturbed & !3;
+    let a: Vec<u64> = base_loads.iter().copied().filter(|&x| x != p).collect();
+    let b: Vec<u64> = alt_loads.iter().copied().filter(|&x| x != p).collect();
+    if a.len() != b.len() {
+        e |= Effect::LOADS_PATH;
+    } else if a != b {
+        e |= Effect::LOADS_MOVED;
+    }
+    Effect(e)
+}
+
+/// The class of one load from its tag and the effects of its perturbations.
+pub fn classify(tag: Tag, effects: &[Effect]) -> UseClass {
+    let all = effects.iter().fold(0u32, |m, e| m | e.0);
+    let all = Effect(all);
+    if !effects.iter().any(|e| e.visible()) {
+        return UseClass::Insensitive;
+    }
+    if all.has(Effect::SPEC_IMAGE | Effect::SPEC_SAMPLER | Effect::SPEC_COUNT | Effect::SPEC_BUFFER_OTHER) {
+        return UseClass::Specialization;
+    }
+    if tag == Tag::BranchOnly {
+        return UseClass::Branch;
+    }
+    if all.has(Effect::IMAGE | Effect::SAMPLER) {
+        return UseClass::Texture;
+    }
+    if all.has(Effect::BUFFER | Effect::TABLE | Effect::SPEC_SELECTED_BUFFER) {
+        return UseClass::Buffer;
+    }
+    if tag == Tag::Forwarded || all.has(Effect::FLAT) && !all.has(Effect::LOADS_PATH) {
+        return UseClass::Forwarded;
+    }
+    // Only branch-union / uniform-fill words or the walk's path changed.
+    UseClass::Branch
+}
+
+/// Remedy sets in the order they would be built (cumulative), as class bit masks.
+pub const REMEDIES: [(&str, u8); 5] = [
+    ("a", 1 << 1),
+    ("a+b", (1 << 1) | (1 << 2)),
+    ("a+b+d", (1 << 1) | (1 << 2) | (1 << 4)),
+    ("a+b+c+d", (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
+    ("all", 0x3f),
+];
+
+/// A stage is covered by a remedy set when every class of its sensitive GPU-dependent loads is in
+/// the set (`classes`: [`UseClass::bit`] mask, insensitive loads ignored).
+pub fn covered(classes: u8, remedy: u8) -> bool {
+    let c = classes & !UseClass::Insensitive.bit();
+    c & !remedy == 0
+}
+
+/// One analysed stage (a TSV row).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StageRow {
+    pub set: String,
+    pub frame: u32,
+    pub op: u32,
+    pub kind: String,
+    pub program: u64,
+    /// The stage equals the oracle (no oracle: true).
+    pub oracle_equal: bool,
+    /// The module id equals the oracle's.
+    pub module_equal: bool,
+    pub loads: u32,
+    /// Loads inside ranges an earlier GPU op of the frame writes (range level).
+    pub dirty: u32,
+    /// Of them, on pages the capture's GPU write-back names (page level).
+    pub dirty_pages: u32,
+    /// Of them analysed (cap).
+    pub analysed: u32,
+    /// Classes of the analysed dirty loads ([`UseClass::bit`] mask).
+    pub classes: u8,
+    /// Same, only loads on write-back pages.
+    pub classes_pages: u8,
+    /// The walk with every dirty load at its capture-end value differs from the base walk.
+    pub late_differs: bool,
+    /// ... and then equals the oracle.
+    pub late_equals_oracle: bool,
+    pub fields: String,
+    /// Nearest producer: (op distance, program, kind).
+    pub producer: String,
+}
+
+impl StageRow {
+    pub const HEADER: &'static str = "set\tframe\top\tkind\tprogram\toracle_equal\tmodule_equal\tloads\tdirty\tdirty_pages\tanalysed\tclasses\tclasses_pages\tlate_differs\tlate_equals_oracle\tfields\tproducer";
+
+    pub fn to_tsv(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.set,
+            self.frame,
+            self.op,
+            self.kind,
+            self.program,
+            u8::from(self.oracle_equal),
+            u8::from(self.module_equal),
+            self.loads,
+            self.dirty,
+            self.dirty_pages,
+            self.analysed,
+            class_letters(self.classes),
+            class_letters(self.classes_pages),
+            u8::from(self.late_differs),
+            u8::from(self.late_equals_oracle),
+            if self.fields.is_empty() { "-" } else { &self.fields },
+            if self.producer.is_empty() { "-" } else { &self.producer },
+        )
+    }
+
+    pub fn from_tsv(line: &str) -> Option<Self> {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 17 || f[0] == "set" {
+            return None;
+        }
+        Some(Self {
+            set: f[0].into(),
+            frame: f[1].parse().ok()?,
+            op: f[2].parse().ok()?,
+            kind: f[3].into(),
+            program: u64::from_str_radix(f[4], 16).ok()?,
+            oracle_equal: f[5] == "1",
+            module_equal: f[6] == "1",
+            loads: f[7].parse().ok()?,
+            dirty: f[8].parse().ok()?,
+            dirty_pages: f[9].parse().ok()?,
+            analysed: f[10].parse().ok()?,
+            classes: parse_letters(f[11]),
+            classes_pages: parse_letters(f[12]),
+            late_differs: f[13] == "1",
+            late_equals_oracle: f[14] == "1",
+            fields: if f[15] == "-" { String::new() } else { f[15].into() },
+            producer: if f[16] == "-" { String::new() } else { f[16].into() },
+        })
+    }
+}
+
+pub fn class_letters(mask: u8) -> String {
+    let s: String = UseClass::ALL
+        .iter()
+        .filter(|c| mask & c.bit() != 0)
+        .map(|c| c.letter())
+        .collect();
+    if s.is_empty() { "none".into() } else { s }
+}
+
+pub fn parse_letters(s: &str) -> u8 {
+    if s == "none" {
+        return 0;
+    }
+    s.chars()
+        .filter_map(|c| UseClass::from_letter(&c.to_string()))
+        .fold(0, |m, c| m | c.bit())
+}
+
+/// Per-set summary of stage rows.
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub stages: usize,
+    pub dependent: usize,
+    pub dependent_pages: usize,
+    pub sensitive: usize,
+    pub late_differs: usize,
+    pub oracle_mismatch: usize,
+    /// Oracle mismatches with sensitive dirty loads.
+    pub oracle_mismatch_sensitive: usize,
+    /// class -> (stages, programs) over sensitive stages; per stage kind too.
+    pub by_class: BTreeMap<UseClass, (usize, BTreeSet<u64>)>,
+    pub by_class_kind: BTreeMap<(UseClass, String), (usize, BTreeSet<u64>)>,
+    /// remedy -> sensitive stages covered (all / of the late-differing ones).
+    pub coverage: Vec<(usize, usize)>,
+    pub fields: BTreeMap<String, usize>,
+}
+
+impl Summary {
+    pub fn add(&mut self, r: &StageRow) {
+        self.stages += 1;
+        if r.dirty > 0 {
+            self.dependent += 1;
+        }
+        if r.dirty_pages > 0 {
+            self.dependent_pages += 1;
+        }
+        if !r.oracle_equal {
+            self.oracle_mismatch += 1;
+        }
+        let sens = r.classes & !UseClass::Insensitive.bit();
+        if self.coverage.is_empty() {
+            self.coverage = vec![(0, 0); REMEDIES.len()];
+        }
+        if sens == 0 {
+            return;
+        }
+        self.sensitive += 1;
+        if r.late_differs {
+            self.late_differs += 1;
+        }
+        if !r.oracle_equal {
+            self.oracle_mismatch_sensitive += 1;
+        }
+        for c in UseClass::ALL {
+            if c != UseClass::Insensitive && sens & c.bit() != 0 {
+                let e = self.by_class.entry(c).or_default();
+                e.0 += 1;
+                e.1.insert(r.program);
+                let e = self.by_class_kind.entry((c, r.kind.clone())).or_default();
+                e.0 += 1;
+                e.1.insert(r.program);
+            }
+        }
+        for (i, (_, m)) in REMEDIES.iter().enumerate() {
+            if covered(sens, *m) {
+                self.coverage[i].0 += 1;
+                if r.late_differs {
+                    self.coverage[i].1 += 1;
+                }
+            }
+        }
+        for f in r.fields.split(',').filter(|f| !f.is_empty()) {
+            *self.fields.entry(f.to_string()).or_default() += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage() -> ResolvedStage {
+        ResolvedStage {
+            flat_srt: vec![1, 2, 3],
+            buffers: vec![[0x1000, 0, 16, 0]],
+            images: vec![([7; 8], 8)],
+            samplers: vec![[9; 4]],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn diff_detects_each_part() {
+        let b = stage();
+        let loads = load_set([0x100, 0x104, 0x108]);
+        let mut f = BTreeSet::new();
+        let mut a = b.clone();
+        a.flat_srt[1] = 5;
+        let e = diff(&b, &loads, &a, &loads, 0x104, &mut f);
+        assert_eq!(e.0, Effect::FLAT);
+        assert_eq!(classify(Tag::None, &[e]), UseClass::Forwarded);
+        let mut a = b.clone();
+        a.buffers[0][0] = 0x2000;
+        let moved = load_set([0x100, 0x104, 0x208]);
+        let e = diff(&b, &loads, &a, &moved, 0x104, &mut f);
+        assert!(e.has(Effect::BUFFER) && e.has(Effect::LOADS_MOVED));
+        assert_eq!(classify(Tag::None, &[e]), UseClass::Buffer);
+        let mut a = b.clone();
+        a.images[0].0[3] = 1;
+        let e = diff(&b, &loads, &a, &loads, 0x104, &mut f);
+        assert_eq!(classify(Tag::None, &[e]), UseClass::Texture);
+        // Only the path changed.
+        let e = diff(&b, &loads, &b, &load_set([0x100, 0x104]), 0x104, &mut f);
+        assert_eq!(e.0, Effect::LOADS_PATH);
+        assert!(!e.visible());
+        assert_eq!(classify(Tag::None, &[e]), UseClass::Insensitive);
+        // Branch-only tag wins over descriptor effects of the path change.
+        let mut a = b.clone();
+        a.buffers[0] = [0; 4];
+        let e = diff(&b, &loads, &a, &load_set([0x100]), 0x104, &mut f);
+        assert_eq!(classify(Tag::BranchOnly, &[e]), UseClass::Branch);
+        assert_eq!(classify(Tag::None, &[Effect::default()]), UseClass::Insensitive);
+    }
+
+    #[test]
+    fn spec_fields_split_selected_buffers() {
+        let mut s = Specialization::default();
+        s.buffers.push(Default::default());
+        s.buffers.push(Default::default());
+        let mut b = stage();
+        b.buffers.push([0x3000, 0, 4, 0]);
+        b.specialization = s.encode();
+        let mut s2 = s.clone();
+        s2.buffers[1].zero_stride_oob = true;
+        let mut a = b.clone();
+        a.specialization = s2.encode();
+        a.buffers[1] = [0; 4];
+        let mut f = BTreeSet::new();
+        let e = diff(&b, &[], &a, &[], 0, &mut f);
+        assert!(e.has(Effect::SPEC_SELECTED_BUFFER) && !e.has(Effect::SPEC_BUFFER_OTHER));
+        assert!(f.contains("buffer.zero_stride_oob"));
+        assert_eq!(classify(Tag::None, &[e]), UseClass::Buffer);
+        // Same field change without a V# change: specialization class.
+        let mut a = b.clone();
+        a.specialization = s2.encode();
+        let e = diff(&b, &[], &a, &[], 0, &mut f);
+        assert!(e.has(Effect::SPEC_BUFFER_OTHER));
+        assert_eq!(classify(Tag::None, &[e]), UseClass::Specialization);
+    }
+
+    #[test]
+    fn coverage_and_rows() {
+        let ab = UseClass::Forwarded.bit() | UseClass::Buffer.bit();
+        assert!(!covered(ab, REMEDIES[0].1));
+        assert!(covered(ab, REMEDIES[1].1));
+        assert!(covered(UseClass::Insensitive.bit(), REMEDIES[0].1));
+        let r = StageRow {
+            set: "s".into(),
+            kind: "mesh".into(),
+            program: 0xabc,
+            classes: ab,
+            classes_pages: 0,
+            dirty: 3,
+            fields: "buffer.zero_stride_oob".into(),
+            ..Default::default()
+        };
+        let t = r.to_tsv();
+        assert_eq!(StageRow::from_tsv(&t), Some(r.clone()));
+        let mut s = Summary::default();
+        s.add(&r);
+        assert_eq!(s.sensitive, 1);
+        assert_eq!(s.coverage[1].0, 1);
+        assert_eq!(s.coverage[0].0, 0);
+        assert_eq!(parse_letters("ab"), ab);
+    }
+}
