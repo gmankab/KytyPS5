@@ -272,6 +272,28 @@ impl GpuDirty {
         true
     }
 
+    /// The alias map the set is keyed under (`None`: guest addresses are canonical).
+    pub fn aliases(&self) -> Option<&Arc<AliasMap>> {
+        self.aliases.as_ref()
+    }
+
+    /// The GPU-written parts of the canonical range `[start, start + bytes)` (no translation)
+    /// as canonical ranges `(start, end)`, appended to `out`.
+    pub fn intersect_canonical(&self, start: u64, bytes: u64, out: &mut Vec<(u64, u64)>) {
+        let end = start.saturating_add(bytes);
+        let first = self
+            .ranges
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&a, _)| a);
+        for (&a, &b) in self.ranges.range(first..end) {
+            let (s, e) = (a.max(start), b.min(end));
+            if s < e {
+                out.push((s, e));
+            }
+        }
+    }
+
     fn raw_overlaps(&self, start: u64, bytes: u64) -> bool {
         let end = start.saturating_add(bytes);
         self.ranges
@@ -358,5 +380,27 @@ mod tests {
         assert!(v.is_empty());
         assert!(d.intersect(90, 20, &mut v));
         assert_eq!(v, vec![(100, 110)]);
+    }
+
+    #[test]
+    fn canonical_intersect_works_in_aliased_memory() {
+        use psvi_ir::alias::{AliasMap, PhysMapping};
+        let g = 0x1_0000u64;
+        let m = AliasMap::from_mappings([
+            PhysMapping { va: 0xfb00_0000, len: g, phys: 0 },
+            PhysMapping { va: 0xfc00_0000, len: g, phys: 0 },
+        ]);
+        let mut d = GpuDirty::default();
+        d.set_aliases(Some(Arc::new(m)));
+        // Written through the second address: the set holds the home (lowest) address.
+        d.add(0xfc00_0010, 0x10);
+        let mut v = Vec::new();
+        assert!(!d.intersect(0xfc00_0000, 0x40, &mut v), "guest ranges: refused in aliased memory");
+        let m = d.aliases().cloned().unwrap();
+        let mut c = Vec::new();
+        m.canonical(0xfc00_0000, 0x40, &mut c);
+        assert_eq!(c, vec![(0xfb00_0000, 0x40)]);
+        d.intersect_canonical(c[0].0, c[0].1, &mut v);
+        assert_eq!(v, vec![(0xfb00_0010, 0xfb00_0020)]);
     }
 }
