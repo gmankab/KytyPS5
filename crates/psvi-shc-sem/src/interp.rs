@@ -119,6 +119,8 @@ pub enum Space {
     Device,
     Image,
     Export,
+    /// mesh output slot (SHCMESH): `addr` = slot * 4 + component (`psvi_shc_ir::mesh::slot`)
+    Mesh,
 }
 
 /// Execution environment of one wave.
@@ -133,6 +135,10 @@ pub struct Env {
     pub lowering: Lowering,
     pub workgroup_id: [u32; 3],
     pub step_limit: usize,
+    /// mesh stage (SHCMESH): push dwords (draw parameters) and the local invocation index of
+    /// lane 0 (the wave's position in its workgroup)
+    pub push: Vec<u32>,
+    pub local_base: u32,
 }
 
 impl Env {
@@ -146,6 +152,8 @@ impl Env {
             lowering: Lowering::Emitter,
             workgroup_id: [0; 3],
             step_limit: 200_000,
+            push: Vec::new(),
+            local_base: 0,
         }
     }
 }
@@ -417,9 +425,8 @@ impl<'a> Wave<'a> {
                 Some(&v) => Val::U(v),
                 None => Val::X("user data register past the provided user data"),
             }),
-            IrOp::GetSubgroupLocalInvocationId | IrOp::GetLocalInvocationId(0) => {
-                (0..lanes as u32).map(Val::U).collect()
-            }
+            IrOp::GetSubgroupLocalInvocationId => (0..lanes as u32).map(Val::U).collect(),
+            IrOp::GetLocalInvocationId(0) => (0..lanes as u32).map(|l| Val::U(self.env.local_base + l)).collect(),
             IrOp::GetLocalInvocationId(_) => self.all(Val::U(0)),
             IrOp::GetWorkgroupId(a) => self.all(Val::U(self.env.workgroup_id[usize::from(a.min(2))])),
             IrOp::GetGlobalInvocationId(a) => {
@@ -956,6 +963,25 @@ impl<'a> Wave<'a> {
                 return Ok(None);
             }
             IrOp::ExportDepth(_) | IrOp::Discard => return Ok(None),
+            // mesh stage (SHCMESH), as psvi-shc-spirv's mesh.rs emits them: a push dword, and a
+            // store of four raw dwords into the invocation's private slot copy
+            IrOp::MeshDrawParameter(n) => self.all(match self.env.push.get(n as usize) {
+                Some(&v) => Val::U(v),
+                None => Val::X("push dword not provided"),
+            }),
+            IrOp::MeshExport { slot, values } => {
+                let vals: Vec<Vec<Val>> = values.iter().map(|v| self.get(*v).cloned()).collect::<Result<_, _>>()?;
+                for l in 0..lanes {
+                    if !active(l) || !self.lane_active(l) {
+                        continue;
+                    }
+                    for (c, v) in vals.iter().enumerate() {
+                        let x = v[l].u().map_err(|r| Trap(format!("mesh export of an undefined value ({r})")))?;
+                        self.writes.push(Write { space: Space::Mesh, lane: l, addr: u64::from(slot) * 4 + c as u64, value: x });
+                    }
+                }
+                return Ok(None);
+            }
             IrOp::PredBegin(_) | IrOp::PredEnd => return Ok(None),
             // ops added to the IR after this executor was written (the compiler crates move under
             // it): they produce no value here; a use of their result traps as "used before

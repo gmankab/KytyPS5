@@ -63,7 +63,7 @@ fn main() {
         }
     }
     let mut v: Vec<_> = hist.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
     println!("{n} stored mesh modules");
     for (k, c) in v.iter().take(60) {
         println!("{c:6}  {k}");

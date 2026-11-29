@@ -21,4 +21,5 @@ pub mod bugs;
 pub mod cases;
 pub mod harness;
 pub mod interp;
+pub mod mesh; // mesh/primitive stage cases (SHCMESH)
 pub mod model;
