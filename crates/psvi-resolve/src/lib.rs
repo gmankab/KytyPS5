@@ -20,6 +20,7 @@ pub mod oracle;
 pub mod output;
 pub mod overlay;
 pub mod post;
+pub mod prewarm;
 pub mod programs;
 pub mod regs;
 pub mod resolve;

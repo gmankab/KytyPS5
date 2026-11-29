@@ -201,6 +201,21 @@ fn main() -> ExitCode {
             }
         }
     }
+    // `--prewarm THREADS [--prewarm-head SECONDS]`: background plan prewarm.
+    let programs = std::sync::Arc::new(programs);
+    let prewarm = arg("--prewarm")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&t| t > 0)
+        .map(|t| {
+            std::sync::Arc::new(psvi_resolve::prewarm::Prewarm::start(
+                std::sync::Arc::clone(&programs),
+                t,
+                matches!(
+                    std::env::var("PSVI_WALK").as_deref(),
+                    Ok("rust") | Ok("verify")
+                ),
+            ))
+        });
     let mut unstable = HashSet::new();
     let mut alt_map = std::collections::HashMap::new();
     if let (Some(o), Some(alt)) = (&oracle, env_path("PSVI_ORACLE_ALT"))
@@ -257,6 +272,10 @@ fn main() -> ExitCode {
         cp_writes: !flag("--no-cp-writes"),
         cp_writes_gpu: flag("--cp-writes-gpu"),
         live_cp: flag("--live-cp"),
+        prewarm: prewarm.clone(),
+        prewarm_head_start: arg("--prewarm-head")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0),
         full_heap_refresh: flag("--full-heap-refresh"),
         alt: alt_map,
         stage_repeats: arg("--stage-repeats")

@@ -83,6 +83,9 @@ pub struct RunConfig {
     /// overlay supplies data/fill writes in stream order, copies count as GPU-written
     /// (`--live-cp`).
     pub live_cp: bool,
+    /// Background plan prewarm pool and head start (s) before the first op.
+    pub prewarm: Option<std::sync::Arc<crate::prewarm::Prewarm>>,
+    pub prewarm_head_start: f64,
 }
 
 impl Default for RunConfig {
@@ -116,6 +119,8 @@ impl Default for RunConfig {
             gpu_writes_pool: false,
             cp_writes_gpu: false,
             live_cp: false,
+            prewarm: None,
+            prewarm_head_start: 0.0,
         }
     }
 }
@@ -698,11 +703,18 @@ pub fn run(
     }
     // Timing passes resolve the timing frame's ops again: keep their snapshots.
     stage.keep_snapshots(cfg.timing_frame.is_some());
+    stage.prewarm = cfg.prewarm.clone();
     for m in registry.maps.values() {
         stage.register_shader(*m);
     }
     let first_call = ops.first().map_or(0, |o| o.call);
     let mut map = GuestMap::new(cap, first_call)?;
+    if cfg.prewarm.is_some() {
+        stage.prewarm_registered(&MapReader(&map));
+        if cfg.prewarm_head_start > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(cfg.prewarm_head_start));
+        }
+    }
     let _ = psvi_shader::install_walker_fault_handler();
     let mut next_cp = 0usize;
     let mut cur_frame: Option<u32> = ops.first().and_then(|o| o.frame);
@@ -1611,6 +1623,20 @@ pub fn run(
             l.serial_emits,
             l.emit_ns as f64 / 1e6
         );
+        if let Some(p) = &cfg.prewarm {
+            let s = p.stats();
+            let (fg, wait) = programs.foreground();
+            println!(
+                "PREWARM: queued {}, prewarmed {}, lowered {}, skipped {}, still queued {}; foreground first sights {}, foreground wait {:.1} ms",
+                s.queued,
+                s.prewarmed,
+                s.lowered,
+                s.skipped,
+                p.pending(),
+                fg,
+                wait
+            );
+        }
         let fs = programs.first_sight();
         println!(
             "FIRST SIGHT: store plan loads {} ({:.1} ms, max {:.1} ms), recipe translations {} ({:.1} ms, max {:.1} ms), Rust lowerings {} ({:.1} ms, max {:.1} ms)",

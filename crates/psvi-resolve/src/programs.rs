@@ -44,6 +44,12 @@ pub struct Programs {
     /// are translated with the table's flags and walked with the variant plan.
     variants: Option<crate::variant::VariantTable>,
     first_sight: FirstSight,
+    /// Code hash -> program key hashes (prewarm by registered shader).
+    by_code: HashMap<u64, Vec<u64>>,
+    /// Foreground first sights (plan loaded on a non-prewarm thread) and ns spent waiting for a
+    /// plan another thread was loading.
+    fg_first: std::sync::atomic::AtomicU64,
+    fg_wait_ns: std::sync::atomic::AtomicU64,
     /// Translate unknown programs live (default; `PSVI_RESOLVE_LIVE_TRANSLATE=0` at open turns
     /// it off: such stages stay "no program").
     pub live_translate: bool,
@@ -206,6 +212,13 @@ impl Programs {
                     .or_insert_with(|| entry(r.key.clone(), Source::Recipe(i)));
             }
         }
+        let mut by_code: HashMap<u64, Vec<u64>> = HashMap::default();
+        for (&h, e) in &by_hash {
+            by_code.entry(e.key.hash).or_default().push(h);
+        }
+        for v in by_code.values_mut() {
+            v.sort_unstable();
+        }
         Ok(Self {
             store,
             recipes,
@@ -217,6 +230,9 @@ impl Programs {
             recipe_progs,
             variants: None,
             first_sight: FirstSight::default(),
+            by_code,
+            fg_first: Default::default(),
+            fg_wait_ns: Default::default(),
             live_translate: std::env::var("PSVI_RESOLVE_LIVE_TRANSLATE").map_or(true, |v| v != "0"),
         })
     }
@@ -339,8 +355,16 @@ impl Programs {
     }
 
     fn entry_plan<'s>(&'s self, e: &'s Entry) -> Option<&'s Arc<Plan>> {
-        e.plan
+        if let Some(p) = e.plan.get() {
+            return p.as_ref();
+        }
+        let fg = !crate::prewarm::IN_PREWARM.with(|f| f.get());
+        let t0 = std::time::Instant::now();
+        let mut ran = false;
+        let r = e
+            .plan
             .get_or_init(|| {
+                ran = true;
                 let t = std::time::Instant::now();
                 let recipe = matches!(e.src, Source::Recipe(_));
                 let r = match e.src {
@@ -357,7 +381,38 @@ impl Programs {
                     .note(usize::from(recipe), t.elapsed().as_nanos() as u64);
                 r
             })
-            .as_ref()
+            .as_ref();
+        if fg {
+            use std::sync::atomic::Ordering::Relaxed;
+            if ran {
+                self.fg_first.fetch_add(1, Relaxed);
+            } else {
+                self.fg_wait_ns
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+        r
+    }
+
+    /// Whether the program's plan is loaded (or known to fail).
+    pub fn plan_loaded(&self, key_hash: u64) -> bool {
+        self.by_hash
+            .get(&key_hash)
+            .is_none_or(|e| e.plan.get().is_some())
+    }
+
+    /// Program key hashes of a shader code hash (store and recipes).
+    pub fn keys_of_code(&self, code_hash: u64) -> &[u64] {
+        self.by_code.get(&code_hash).map_or(&[], |v| v.as_slice())
+    }
+
+    /// (foreground first sights, ms waited for a plan another thread was loading).
+    pub fn foreground(&self) -> (u64, f64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.fg_first.load(Relaxed),
+            self.fg_wait_ns.load(Relaxed) as f64 / 1e6,
+        )
     }
 
     /// First-sight costs so far: (count, total ns, max ns) for store plan loads, recipe

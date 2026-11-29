@@ -271,6 +271,9 @@ pub struct ResolveStage<'p> {
     /// (`crate::overlay`; live path: they land in guest memory only at completion).
     /// `PSVI_RESOLVE_CP_OVERLAY=1` at construction, or set before the first segment.
     pub cp_overlay: bool,
+    /// Background plan prewarm (`crate::prewarm`; `None`: off).
+    pub prewarm: Option<Arc<crate::prewarm::Prewarm>>,
+    prewarm_new: Vec<u64>,
     ov_pending: Vec<crate::overlay::OvEntry>,
     ov_settled: crate::overlay::Settled,
     ov_trust: crate::overlay::Settled,
@@ -316,6 +319,8 @@ impl<'p> ResolveStage<'p> {
             fast_post: false,
             cpu_writes_clear_gpu: std::env::var("PSVI_RESOLVE_CPU_CLEARS").as_deref() == Ok("1"),
             cp_overlay: std::env::var("PSVI_RESOLVE_CP_OVERLAY").as_deref() == Ok("1"),
+            prewarm: None,
+            prewarm_new: Vec::new(),
             ov_pending: Vec::new(),
             ov_settled: Default::default(),
             ov_trust: Default::default(),
@@ -361,6 +366,36 @@ impl<'p> ResolveStage<'p> {
     pub fn register_shader(&mut self, m: ShaderMapping) {
         self.shaders.insert(m.address, m);
         self.hashes.remove(&m.address);
+        if self.prewarm.is_some() {
+            self.prewarm_new.push(m.address);
+        }
+    }
+
+    /// Queues the programs of the shaders registered since the last call on the prewarm pool
+    /// (most recently registered first); code hashes from `mem`. Called at every batch start;
+    /// a host may call it right after a burst of registrations.
+    pub fn prewarm_registered(&mut self, mem: &dyn StageMemory) {
+        let Some(pool) = self.prewarm.clone() else {
+            return;
+        };
+        let mut keys = Vec::new();
+        for a in std::mem::take(&mut self.prewarm_new).into_iter().rev() {
+            let h = match self.hashes.get(&a) {
+                Some(h) => *h,
+                None => {
+                    let h = self
+                        .shaders
+                        .get(&a)
+                        .and_then(|m| crate::derive::compute_code_hash(m, mem));
+                    self.hashes.insert(a, h);
+                    h
+                }
+            };
+            if let Some(h) = h {
+                keys.extend_from_slice(self.programs.keys_of_code(h));
+            }
+        }
+        pool.push_front(&keys);
     }
 
     pub fn shader_count(&self) -> usize {
@@ -631,6 +666,9 @@ impl<'p> ResolveStage<'p> {
         out: &mut ResolvedSegment,
         legacy: Option<&mut Vec<old::GuestAccess>>,
     ) -> Vec<OpResult> {
+        if !self.prewarm_new.is_empty() {
+            self.prewarm_registered(mem);
+        }
         let r = self.resolve_items_inner(mem, items, out, legacy);
         // Overlay entries before every op still to come become settled bytes.
         if let Some(last) = items.iter().map(|it| (it.id.segment, it.id.op)).max()
