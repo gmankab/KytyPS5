@@ -41,6 +41,7 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-pipeline", 2),
     ("psvi-desc", 2),
     ("psvi-detile", 2),
+    ("psvi-imageheap-core", 2),
     // 3. Stages
     ("psvi-scan", 3),
     ("psvi-resolve", 3),
@@ -70,6 +71,9 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-chainprobe", 5),
     ("psvi-firstpix", 5),
     ("psvi-window", 5),
+    ("psvi-shc-sem", 5),
+    ("psvi-gpudep", 5),
+    ("psvi-shc-review", 5),
 ];
 
 /// Layers each layer may depend on.
@@ -161,6 +165,12 @@ pub const OPEN_VIOLATIONS: &[(&str, &str, &str, &str)] = &[
         "psvi-shader",
         "IMAGEHEAP",
         "heap kinds through psvi_host::ShaderTranslator (host-implemented), like resolve",
+    ),
+    (
+        "psvi-imageheap-core",
+        "psvi-shader",
+        "FRAME5",
+        "heap request/view types and the heap-kind rule move to psvi-ir (or behind psvi_host::ShaderTranslator); the CPU mirror then needs no translator crate",
     ),
     (
         "psvi-record",
