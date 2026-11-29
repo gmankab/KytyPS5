@@ -106,6 +106,34 @@ pub struct HeapCpu {
     pub(crate) views_made: usize,
     scratch: Arena,
     pub stats: HeapStats,
+    /// Surfaces (address, width, height) some op binds as a storage image (host hint, before
+    /// [`Self::admit`]): their heap texture is created storage-capable in a colour format and
+    /// shared with the direct bindings ([`TexSource::Heap`]).
+    pub storage_hint: HashSet<(u64, u32, u32)>,
+    /// Shared heap textures: slot -> heap-table image index.
+    pub shared: Vec<usize>,
+    /// Slots whose plan resource was defined (the renderer's bookkeeping).
+    pub(crate) shared_defined: Vec<bool>,
+    /// Storage-written surfaces whose heap texture could not be shared, per reason.
+    pub shared_skipped: BTreeMap<String, u64>,
+}
+
+/// Most shared heap textures (plan resource ids `HEAP_SHARED_ID0 ..`).
+pub const MAX_SHARED: usize = 400;
+
+/// Colour format of the same texel bytes a storage binding of a depth texture uses (`None`:
+/// no such format, e.g. a depth/stencil format).
+pub(crate) fn storage_colour(f: vk::Format) -> Option<vk::Format> {
+    Some(match f {
+        vk::Format::D32_SFLOAT => vk::Format::R32_SFLOAT,
+        vk::Format::X8_D24_UNORM_PACK32 => vk::Format::R32_UINT,
+        vk::Format::D16_UNORM => vk::Format::R16_UNORM,
+        vk::Format::D16_UNORM_S8_UINT
+        | vk::Format::D24_UNORM_S8_UINT
+        | vk::Format::D32_SFLOAT_S8_UINT
+        | vk::Format::S8_UINT => return None,
+        f => f,
+    })
 }
 
 impl HeapCpu {
@@ -121,7 +149,77 @@ impl HeapCpu {
             views_made: 0,
             scratch: Arena::new(256),
             stats: HeapStats::default(),
+            storage_hint: HashSet::new(),
+            shared: Vec::new(),
+            shared_defined: Vec::new(),
+            shared_skipped: BTreeMap::new(),
         }
+    }
+
+    /// The element `key` resolved to `view`: when its image holds a surface some op binds as a
+    /// storage image, the image becomes a shared texture (colour format of the same texel
+    /// bytes, storage usage), unless it is on the device already, is not a texture of its own
+    /// (a render target), or a depth-compare element samples it (a colour image has no compare).
+    fn share_storage(&mut self, key: &HeapKey, view: usize) {
+        let ii = self.tex.views[view].image;
+        let t = &self.tex.images[ii];
+        let surface = (t.address, t.extent[0], t.extent[1]);
+        if !self.storage_hint.contains(&surface) || self.tex.storage_form.contains(&ii) {
+            return;
+        }
+        let compare = key.depth_view
+            || self.elements.iter().any(|(k, v)| {
+                k.depth_view && v.as_ref().is_ok_and(|&w| self.tex.views[w].image == ii)
+            });
+        let colour = storage_colour(t.format);
+        let why = if !matches!(t.source, TexSource::Seed | TexSource::Guest) {
+            Some("not a texture of its own")
+        } else if ii < self.tex.frozen {
+            Some("on the device already")
+        } else if compare {
+            Some("a depth-compare element samples it")
+        } else if colour.is_none() {
+            Some("depth/stencil format")
+        } else if self.shared.len() >= MAX_SHARED {
+            Some("shared texture limit")
+        } else {
+            None
+        };
+        if let Some(w) = why {
+            *self.shared_skipped.entry(w.into()).or_default() += 1;
+            return;
+        }
+        let img = &mut self.tex.images[ii];
+        img.format = colour.unwrap_or(img.format);
+        img.aspect = aspect::COLOR;
+        self.tex.storage_form.insert(ii);
+        self.shared.push(ii);
+        self.shared_defined.push(false);
+    }
+
+    /// The shared heap textures by surface: (slot, the image's shape without contents).
+    pub fn shared_shapes(&self) -> HashMap<(u64, u32, u32), (u32, TexImage)> {
+        self.shared
+            .iter()
+            .enumerate()
+            .map(|(slot, &ii)| {
+                let t = &self.tex.images[ii];
+                let shape = TexImage {
+                    address: t.address,
+                    format: t.format,
+                    aspect: t.aspect,
+                    volume: t.volume,
+                    extent: t.extent,
+                    levels: t.levels,
+                    layers: t.layers,
+                    cube: t.cube,
+                    regions: Vec::new(),
+                    source: t.source.clone(),
+                    deferred: None,
+                };
+                ((t.address, t.extent[0], t.extent[1]), (slot as u32, shape))
+            })
+            .collect()
     }
 
     /// Resolves the keys not seen before, in rank order (render targets, directly bound
@@ -187,6 +285,9 @@ impl HeapCpu {
                     let cat: String = e.split(':').next().unwrap_or("").chars().take(80).collect();
                     *self.stats.refused.entry(cat).or_default() += 1;
                 }
+            }
+            if let Ok(h) = &r {
+                self.share_storage(k, h.view);
             }
             self.elements.insert(*k, r.map(|h| h.view));
         }
@@ -318,7 +419,15 @@ impl HeapDevice {
                 TexSource::Target(ti) => target_image(ti),
                 _ => {
                     let host = self.vram_budget > 0 && self.vram_bytes + t.bytes() > self.vram_budget;
-                    let im = super::device::texture_image_in(ctx, t, false, host).map_err(|e| e.to_string())?;
+                    let storage = tex.storage_form.contains(&i);
+                    let im = super::device::texture_image_in(ctx, t, storage, host).map_err(|e| e.to_string())?;
+                    if storage {
+                        note(&format!(
+                            "heap texture {i} ({:#x} {}x{} {:?} levels {} layers {}) shared with storage bindings{}",
+                            t.address, t.extent[0], t.extent[1], t.format, t.levels, t.layers,
+                            if host { ", host memory" } else { "" }
+                        ));
+                    }
                     if host {
                         self.host_bytes += im.memory_bytes();
                         self.host_images += 1;

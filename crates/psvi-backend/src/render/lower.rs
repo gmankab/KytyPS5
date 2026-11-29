@@ -46,6 +46,9 @@ pub const MAX_TARGETS: u32 = 900;
 /// Unit-local staging buffers (target start contents) and readback buffers.
 pub const STAGING_ID0: u32 = 1000;
 pub const READBACK_ID0: u32 = 2000;
+/// Shared heap textures (`TexSource::Heap`; persistent, like targets): `HEAP_SHARED_ID0 +
+/// slot`, below [`TEX_IMG0`] (readbacks of a unit stay below it).
+pub const HEAP_SHARED_ID0: u32 = TEX_IMG0 - super::heap::MAX_SHARED as u32;
 /// First texture image resource id (frame-local).
 pub const TEX_IMG0: u32 = 3000;
 /// First view id of the persistent texture cache (frame views stay below it).
@@ -864,6 +867,24 @@ impl Lowering {
             // must not grow in the CPU table (tex.rs materialise).
             h.tex.frozen = h.tex.frozen.max(h.images_made);
             h.admit(keys, mem, &trefs, seeds);
+            self.textures.heap_shared = h.shared_shapes();
+        }
+    }
+
+    /// Surfaces some op binds as a storage image (T# words, dword count), before
+    /// [`Self::heap_admit`]: their heap textures are shared with the direct bindings, so heap
+    /// elements see what those ops write.
+    pub fn heap_hint_storage<'t>(&mut self, tsharps: impl IntoIterator<Item = (&'t [u32; 8], u32)>) {
+        if let Some(h) = self.heap.as_mut() {
+            for (t, n) in tsharps {
+                let d = psvi_desc::texture::TextureDescriptor::decode(t, n);
+                if d.is_null() {
+                    continue;
+                }
+                if let Ok(b) = d.binding(psvi_desc::texture::TextureUsage::default()) {
+                    h.storage_hint.insert((b.image.address, b.image.width, b.image.height));
+                }
+            }
         }
     }
 
@@ -974,7 +995,7 @@ impl Lowering {
             .filter(|&i| {
                 !matches!(
                     self.textures.images[i as usize].source,
-                    TexSource::Target(_)
+                    TexSource::Target(_) | TexSource::Heap(_)
                 )
             })
             .map(|i| TEX_IMG0 + i)
@@ -2297,6 +2318,28 @@ impl Lowering {
             if matches!(t.source, TexSource::Target(_)) {
                 continue;
             }
+            if let TexSource::Heap(slot) = t.source {
+                // A shared heap texture: uploaded by the heap (read-only layout, contents
+                // valid), defined once and tracked across frames like a target.
+                if let Some(h) = self.heap.as_mut()
+                    && let Some(d) = h.shared_defined.get_mut(slot as usize)
+                    && !*d
+                {
+                    *d = true;
+                    push_op(
+                        pi,
+                        ri,
+                        OpKind::Define {
+                            res: HEAP_SHARED_ID0 + slot,
+                            layout: Layout::ShaderReadOnly,
+                            init: true,
+                        },
+                        &[],
+                        RecOp::None,
+                    );
+                }
+                continue;
+            }
             let id = TEX_IMG0 + i as u32;
             push_op(
                 pi,
@@ -2467,6 +2510,7 @@ impl Lowering {
             .source
         {
             TexSource::Target(ti) => target_id(targets, ti).unwrap_or(0),
+            TexSource::Heap(slot) => HEAP_SHARED_ID0 + slot,
             _ => TEX_IMG0 + img as u32,
         };
 
@@ -2756,6 +2800,22 @@ impl Lowering {
             .into_iter()
             .filter_map(|(ti, a)| target_id(&self.targets, ti).map(|id| (id, a, ti)))
             .collect();
+        // Shared heap textures with a plan resource: (slot, mips, layers).
+        let heap_shared: Vec<(u32, u8, u16)> = self
+            .heap
+            .as_ref()
+            .map(|h| {
+                h.shared
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| h.shared_defined.get(*k).copied().unwrap_or(false))
+                    .map(|(k, &ii)| {
+                        let t = &h.tex.images[ii];
+                        (k as u32, t.levels.min(255) as u8, t.layers.min(u32::from(u16::MAX)) as u16)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         for (pidx, p) in preps.iter().enumerate() {
             while next_copy < arena_copies.len() && arena_copies[next_copy].0 <= pidx {
                 emit_copy(pi, ri, &arena_copies[next_copy].1);
@@ -3209,6 +3269,30 @@ impl Lowering {
                         flags: 0,
                     });
                 }
+                // Shared heap textures (defined ones), unless the op stores to them itself.
+                for &(slot, mips, layers) in &heap_shared {
+                    let stores_here = p.views.iter().any(|(w, _)| {
+                        let tv = &self.textures.views[*w];
+                        tv.storage && self.textures.images[tv.image].source == TexSource::Heap(slot)
+                    });
+                    if stores_here {
+                        continue;
+                    }
+                    acc.push(Access {
+                        res: HEAP_SHARED_ID0 + slot,
+                        range: Range::Image(ImageRange {
+                            aspects: aspect::COLOR,
+                            mip_base: 0,
+                            mip_count: mips,
+                            layer_base: 0,
+                            layer_count: layers,
+                        }),
+                        kind: AccessKind::Read,
+                        usage: Usage::Sampled,
+                        shader: sh,
+                        flags: 0,
+                    });
+                }
             }
             let depth_att = p
                 .targets
@@ -3385,6 +3469,13 @@ impl Lowering {
             .unwrap_or(4);
             let size = u64::from(t.width) * u64::from(t.height) * u64::from(tb);
             let rid = READBACK_ID0 + k as u32;
+            if rid >= HEAP_SHARED_ID0 {
+                self.textures.notes.push(format!(
+                    "readback {k} of target {ti} dropped: a unit holds at most {} readbacks",
+                    HEAP_SHARED_ID0 - READBACK_ID0
+                ));
+                continue;
+            }
             needs.readbacks.push((rid, ti, a, size));
             let range = ImageRange {
                 aspects: t.aspects,

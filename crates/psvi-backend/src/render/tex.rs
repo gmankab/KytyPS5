@@ -30,6 +30,11 @@ pub enum TexSource {
     Target(u32),
     /// A copy of a render target taken before the op that samples it while rendering into it.
     TargetCopy(u32),
+    /// The image-heap texture of a surface some op binds as a storage image (index into
+    /// `HeapCpu::shared`): direct bindings and heap elements are one image, as the reference's
+    /// texture cache holds one image per guest surface for both (imageHeap.cpp:877-883,
+    /// 1158-1185 resolve elements through it), so GPU writes reach the heap's readers.
+    Heap(u32),
 }
 
 /// A render target, for textures that sample it.
@@ -202,6 +207,11 @@ pub struct Textures {
     pub frozen_storage: Vec<bool>,
     /// (address, width, height) of every image key inserted (`has_surface`).
     surfaces: std::collections::HashSet<(u64, u32, u32)>,
+    /// Heap table: images created with storage usage (shared with direct storage bindings).
+    pub storage_form: std::collections::HashSet<usize>,
+    /// Frame table: surfaces whose image is a shared heap texture, (address, width, height) ->
+    /// (shared slot, the heap image's shape). Kept across frames (the owner refreshes it).
+    pub heap_shared: HashMap<(u64, u32, u32), (u32, TexImage)>,
 }
 
 fn aspect_of(f: vk::Format) -> u8 {
@@ -313,7 +323,7 @@ impl Textures {
             && image < self.frozen
             && !matches!(
                 self.images[image].source,
-                TexSource::Target(_) | TexSource::TargetCopy(_)
+                TexSource::Target(_) | TexSource::TargetCopy(_) | TexSource::Heap(_)
             )
             && (!self.frozen_storage.get(image).copied().unwrap_or(false)
                 || self.images[image].aspect != aspect::COLOR)
@@ -334,7 +344,7 @@ impl Textures {
             && self.images[image].aspect != aspect::COLOR
             && !matches!(
                 self.images[image].source,
-                TexSource::Target(_) | TexSource::TargetCopy(_)
+                TexSource::Target(_) | TexSource::TargetCopy(_) | TexSource::Heap(_)
             )
         {
             let img = &mut self.images[image];
@@ -424,6 +434,7 @@ impl Textures {
     /// Whether this table holds an image for a guest surface (any T# range).
     pub fn has_surface(&self, address: u64, width: u32, height: u32) -> bool {
         self.surfaces.contains(&(address, width, height))
+            || self.heap_shared.contains_key(&(address, width, height))
     }
 
     /// Forgets the images whose guest bytes overlap `[lo, hi)` (their memory changed): the next
@@ -661,6 +672,26 @@ impl Textures {
                 && matches!(self.images[i].source, TexSource::Target(_))
                 && self.images[i].aspect != aspect::COLOR)
         {
+            return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
+        }
+        // Frame table: a surface held by a shared heap texture binds that image (its levels and
+        // layers cover the T#'s), whatever the binding.
+        if !defer
+            && let Some((slot, shape)) = self.heap_shared.get(&(k.address, k.width, k.height))
+            && shape.levels >= k.levels
+            && shape.layers >= k.layers
+        {
+            let img = TexImage {
+                regions: Vec::new(),
+                source: TexSource::Heap(*slot),
+                deferred: None,
+                ..shape.clone()
+            };
+            let i = self.images.len();
+            self.images.push(img);
+            self.image_by_key.insert(ikey, i);
+            self.surfaces.insert((ikey.0, ikey.2, ikey.3));
+            self.image_log.push((ikey, i));
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
         // Heap textures: one image per guest surface whatever layer/level range a T# shows

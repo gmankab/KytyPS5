@@ -1837,11 +1837,31 @@ fn main() -> ExitCode {
                 .flat_map(|sb| sb.images.iter())
                 .map(|ib| ib.address),
         );
+        // Surfaces the window's ops store to: their heap textures are shared with those
+        // bindings (heap elements see the GPU's writes, as in the reference's texture cache).
+        r.lower.heap_hint_storage(
+            driven
+                .ops
+                .iter()
+                .filter_map(|po| po.resolved.as_ref())
+                .flat_map(|r| r.stages.iter())
+                .flat_map(|sb| sb.images.iter())
+                .filter(|ib| ib.access.written)
+                .map(|ib| (&ib.tsharp, ib.dword_count)),
+        );
         if let Some(h) = r.lower.heap.as_mut() {
             h.use_targets = frame.is_some();
         }
         let keys = psvi_replayd::render_heap::packet_keys(&heap_packets);
         r.lower.heap_admit(&keys, &mem, &seeds);
+        if let Some(h) = &r.lower.heap {
+            println!(
+                "image heap: {} storage-written surfaces hinted, {} heap textures shared with their bindings, not shared: {:?}",
+                h.storage_hint.len(),
+                h.shared.len(),
+                h.shared_skipped
+            );
+        }
         println!("{}", psvi_firstpix::safety::rss_line("after heap residency"));
         // Diagnostic `PSVI_RR_HEAP_LOG=<file>`: every element's resolution (key words, the image
         // and view it got), sorted by key, for comparing two runs' residency.
