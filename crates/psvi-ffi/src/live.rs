@@ -145,6 +145,17 @@ struct StoreFacts<'s> {
     cache: RefCell<HashMap<u64, Option<Arc<BindFacts>>>>,
     /// Call-program modules emitted live (not in the store).
     extra: RefCell<HashMap<u64, Arc<BindFacts>>>,
+    /// Stored modules that need host data PSVI does not write yet (why).
+    unsupported: RefCell<HashMap<u64, &'static str>>,
+}
+
+/// Why a module cannot run on PSVI's binding path yet: ray-query modules read the
+/// acceleration-structure mirror addresses from a shader-data dword (and TLAS pairs) that the
+/// reference's host writes (renderCompute) and PSVI does not: such a module would dereference a
+/// guest value as a device address.
+pub(crate) fn unsupported_module(i: &psvi_shader::ModuleInfo) -> Option<&'static str> {
+    (i.ray_query_dword != psvi_pipeline::layout::PUSH_NO_START || i.ray_query_tlas_count > 0)
+        .then_some("ray query (acceleration-structure shader data not written by PSVI)")
 }
 
 /// Binding facts of a module (the one shared conversion: [`psvi_compile::facts::bind_facts`]).
@@ -165,7 +176,12 @@ impl ModuleSource for StoreFacts<'_> {
             .find_module(id)
             .ok()
             .and_then(|i| self.store.load_module(i).ok())
-            .and_then(|m| facts_of(id, &m))
+            .and_then(|m| {
+                if let Some(why) = m.info().ok().as_ref().and_then(unsupported_module) {
+                    self.unsupported.borrow_mut().insert(id, why);
+                }
+                facts_of(id, &m)
+            })
             .map(Arc::new);
         self.cache.borrow_mut().insert(id, f.clone());
         f
@@ -480,6 +496,8 @@ pub struct LiveStats {
     pub assist_over_budget: u64,
     /// Modules of resolve's live translation served to the store compiler.
     pub live_modules: u64,
+    /// Ops refused for a module that needs host data PSVI does not write (ray query).
+    pub ops_unsupported_module: u64,
     /// Resolve derivation failures by kind, with the first examples.
     pub derive_no_mapping: u64,
     pub derive_unreadable_code: u64,
@@ -884,6 +902,7 @@ impl<'s> LiveRender<'s> {
                 store: programs.store(),
                 cache: RefCell::new(HashMap::new()),
                 extra: RefCell::new(HashMap::new()),
+                unsupported: RefCell::new(HashMap::new()),
             },
             pipes,
             resolved: ResolvedSegment::default(),
@@ -1363,6 +1382,27 @@ impl<'s> LiveRender<'s> {
             regs,
             fill: None,
         };
+        // Modules that need host data PSVI does not write (ray query) are refused.
+        for sb in w.stages.get(&seg.stages) {
+            let Some(id) = sb.module.module_id else { continue };
+            match self.resolve.programs().live_module(id) {
+                Some(lm) => {
+                    if let Some(why) = lm.module.info().ok().as_ref().and_then(unsupported_module) {
+                        self.facts.unsupported.borrow_mut().insert(id, why);
+                    }
+                }
+                None => {
+                    let _ = self.facts.facts(id);
+                }
+            }
+            let why = self.facts.unsupported.borrow().get(&id).copied();
+            if let Some(why) = why {
+                self.stats.ops_unsupported_module += 1;
+                let _ = self.renderer.lower.refuse_host(&inp, format!("module {id:016x}: {why}"));
+                self.note_writes(seg, op, false);
+                return;
+            }
+        }
         // Offline guard: modules, flattened-SRT pointer words and buffer bases equal the
         // reference's (PSVI_RENDER_ORACLE).
         let mapped = |a: u64| psvi_record::bind::GuestRead::readable_len(rd, a, 1) > 0;
@@ -2600,6 +2640,7 @@ impl RenderSide for LiveRender<'_> {
                 s.cpu_write_bytes >> 10,
             )
         };
+
         let line = match &self.oracle {
             // Cumulative counts of the offline oracle guard.
             Some(o) => {

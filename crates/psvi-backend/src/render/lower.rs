@@ -1185,6 +1185,18 @@ impl Lowering {
                 }
             }
         }
+        // The frame region (SRTs, shader data, staging, overflow extents) is nearly full: the op
+        // is refused (taints its writes) instead of the unit failing at upload time.
+        if let Some(cap) = self.arena.frame_capacity()
+            && self.arena.bytes.len() as u64 > cap - cap / 8
+        {
+            let r = Refusal::Lower(format!(
+                "frame region full ({} of {} MiB)",
+                self.arena.bytes.len() >> 20,
+                cap >> 20
+            ));
+            return Err(self.refuse(op, Some(&w), r));
+        }
         // Lowering works on copies; on refusal the arena/texture growth is rolled back.
         self.refresh_arena(mem);
         self.arena.unit_open = !self.preps.is_empty();
@@ -3737,5 +3749,18 @@ mod tests {
         // Next frame (taint cleared): the indirect dispatch lowers.
         l.begin_frame(1);
         assert!(l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, &super::super::NoSeeds).is_ok());
+    }
+
+    /// A nearly full frame region refuses the next op (no unit failing at upload time).
+    #[test]
+    fn full_frame_region_refuses_the_op() {
+        let reqs = Reqs::default();
+        let mut l = Lowering::new(LowerConfig::default());
+        l.configure_arena(4 << 20, 1 << 20);
+        l.begin_frame(0);
+        let (s, op) = dispatch_segment(false, false);
+        l.arena.put(&vec![0u8; 15 << 16]);
+        let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
+        assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("frame region full")), "{r:?}");
     }
 }
