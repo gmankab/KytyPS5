@@ -37,8 +37,9 @@
 //! ordinals and marks every populated page they touch (and every alias of a physical page)
 //! unpopulated again; it is refilled lazily at the new ordinal.
 //!
-//! Non-Linux targets build a stub whose constructor returns [`Error::Unsupported`]. (Windows
-//! would use placeholder mappings; not written yet.)
+//! On Windows the spans are `VirtualAlloc` reservations (rounded out to the 64 KiB allocation
+//! granularity) whose pages are committed one by one as they are populated. Other targets build
+//! a stub whose constructor returns [`Error::Unsupported`].
 
 use psvi_capture::{Call, Capture, format::iter_pages};
 pub use psvi_ir::alias::{AliasMap, AliasStats, PhysMapping};
@@ -169,6 +170,9 @@ pub struct GuestMap<'c> {
     cap: &'c Capture,
     ordinal: u32,
     regions: Vec<Region>,
+    /// OS reservations (start, length) made so far: the regions rounded out to [`os::GRANULE`]
+    /// and coalesced (identical to the regions where mappings are page granular).
+    reservations: Vec<(u64, u64)>,
     state: Vec<AtomicU8>,
     guard: Arc<[AtomicU16]>,
     locks: Vec<Mutex<()>>,
@@ -269,10 +273,20 @@ impl<'c> GuestMap<'c> {
                 a += PAGE;
             }
         }
+        let mut spans_os: Vec<(u64, u64)> = Vec::new();
+        for r in &regions {
+            let s = r.start & !(os::GRANULE - 1);
+            let e = (r.start + r.len).next_multiple_of(os::GRANULE);
+            match spans_os.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => spans_os.push((s, e)),
+            }
+        }
         let mut map = Self {
             cap,
             ordinal,
-            regions: Vec::new(),
+            regions,
+            reservations: Vec::with_capacity(spans_os.len()),
             state: (0..pages).map(|_| AtomicU8::new(0)).collect(),
             guard,
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
@@ -282,9 +296,9 @@ impl<'c> GuestMap<'c> {
             stats: Stats::default(),
         };
         // Map one by one so Drop unmaps exactly what was mapped.
-        for r in regions {
-            os::reserve(r.start, r.len)?;
-            map.regions.push(r);
+        for (s, e) in spans_os {
+            os::reserve(s, e - s)?;
+            map.reservations.push((s, e - s));
         }
         Ok(map)
     }
@@ -572,8 +586,8 @@ impl<'c> GuestMap<'c> {
 
 impl Drop for GuestMap<'_> {
     fn drop(&mut self) {
-        for r in &self.regions {
-            os::unmap(r.start, r.len);
+        for &(start, len) in &self.reservations {
+            os::unmap(start, len);
         }
     }
 }
@@ -581,6 +595,9 @@ impl Drop for GuestMap<'_> {
 #[cfg(target_os = "linux")]
 mod os {
     use super::{Error, Result};
+
+    /// Mappings are page granular: reservations are exactly the coalesced regions.
+    pub const GRANULE: u64 = super::PAGE;
 
     /// Maps `len` bytes of anonymous read-write memory exactly at `start`.
     pub fn reserve(start: u64, len: u64) -> Result<()> {
@@ -677,9 +694,107 @@ mod os {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod os {
+    //! Windows: one `VirtualAlloc` reservation (`MEM_RESERVE`, no commit charge, the analogue of
+    //! `MAP_NORESERVE`) per span; each page is committed when it is populated (`write_page`), so
+    //! untouched pages cost neither RAM nor commit. Reservations are aligned to the allocation
+    //! granularity (64 KiB), which is why [`GRANULE`] can merge neighbouring regions into one
+    //! reservation. Unpopulated pages are never read: the walker guard (nonzero count) and
+    //! `ensure` populate first, as on Linux.
+    use super::{Error, PAGE, Result};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, GetLastError};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
+    };
+
+    /// `VirtualAlloc` reservations start at multiples of the allocation granularity.
+    pub const GRANULE: u64 = 0x10000;
+
+    /// Reserves `len` bytes of address space exactly at `start` (granule-aligned).
+    pub fn reserve(start: u64, len: u64) -> Result<()> {
+        // SAFETY: MEM_RESERVE at a fixed address fails (ERROR_INVALID_ADDRESS) when any part of
+        // the range is already reserved: no memory of this process is clobbered.
+        let p = unsafe { VirtualAlloc(start as *const _, len as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() {
+            // SAFETY: plain thread-local error query.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_INVALID_ADDRESS {
+                return Err(Error::Collision {
+                    start,
+                    end: start + len,
+                });
+            }
+            return Err(Error::Map {
+                start,
+                end: start + len,
+                err: std::io::Error::from_raw_os_error(code as i32),
+            });
+        }
+        if p as u64 != start {
+            // SAFETY: p is the reservation just created.
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            return Err(Error::Collision {
+                start,
+                end: start + len,
+            });
+        }
+        Ok(())
+    }
+
+    /// Commits the page at `page` and copies a full page into it.
+    pub fn write_page(page: u64, data: &[u8; 4096]) {
+        // SAFETY: `page` is page-aligned inside a reservation this map owns (checked by the
+        // caller via page_index); committing an already committed page is a no-op.
+        let p = unsafe { VirtualAlloc(page as *const _, PAGE as usize, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            panic!(
+                "guest map: cannot commit page {page:#x}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: as on Linux; the page is now committed read-write.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), page as *mut u8, 4096) }
+    }
+
+    /// Copies bytes into a populated (committed) page of the mapping.
+    pub fn write_bytes(addr: u64, data: &[u8]) {
+        // SAFETY: as on Linux (populated pages are committed).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) }
+    }
+
+    /// Copies bytes out of a populated (committed) page of the mapping.
+    pub fn read_mapped(addr: u64, out: &mut [u8]) {
+        // SAFETY: as on Linux (populated pages are committed).
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) }
+    }
+
+    /// A populated page of the mapping as dwords.
+    pub fn page_ref<'a>(page: u64) -> Option<&'a [u32; 1024]> {
+        // SAFETY: as on Linux (populated pages are committed).
+        Some(unsafe { &*(page as *const [u32; 1024]) })
+    }
+
+    /// Drops the pages' contents and commit (RAM freed; they are committed again when
+    /// repopulated).
+    pub fn release(start: u64, len: u64) {
+        // SAFETY: the range lies inside one of our reservations; decommitting pages that were
+        // never committed is allowed.
+        unsafe { VirtualFree(start as *mut _, len as usize, MEM_DECOMMIT) };
+    }
+
+    /// Frees a whole reservation created by `reserve` (`start` is its base).
+    pub fn unmap(start: u64, _len: u64) {
+        // SAFETY: `start` is the base of a reservation created by `reserve` and owned by the map.
+        unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod os {
     use super::{Error, Result};
+    pub const GRANULE: u64 = super::PAGE;
     pub fn reserve(_start: u64, _len: u64) -> Result<()> {
         Err(Error::Unsupported)
     }
@@ -695,7 +810,7 @@ mod os {
     pub fn unmap(_start: u64, _len: u64) {}
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
     use psvi_capture::synth::{SynthCall, SynthCapture, direct_range};
