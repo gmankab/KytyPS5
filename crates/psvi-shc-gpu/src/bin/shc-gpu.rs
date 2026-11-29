@@ -70,11 +70,21 @@ fn run(
     groups: [u32; 3],
     repeat: usize,
 ) -> Result<()> {
-    if !matches!(mode, "create" | "diff" | "time") {
+    if !matches!(mode, "create" | "diff" | "time" | "dump") {
         return Err(Error::Input(format!("mode {mode}")));
     }
     psvi_shader::init(true, true).ok();
     let st = psvi_shader::Store::open(Path::new(store)).map_err(|e| Error::Input(format!("store: {e}")))?;
+    if mode == "dump" {
+        // CPU only: the stored reference modules as `<out>/<id>.ref.spv` (`--out` is a directory)
+        std::fs::create_dir_all(out)?;
+        for &id in ids {
+            let m = st.find_module(id).and_then(|ix| st.load_module(ix)).map_err(|e| Error::Input(format!("{id:016x}: {e}")))?;
+            let b: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(out.join(format!("{id:016x}.ref.spv")), b)?;
+        }
+        return Ok(());
+    }
     let mut gpu = Gpu::new(validation, log)?;
     let mut tsv = std::fs::OpenOptions::new().create(true).append(true).open(out)?;
     let header_needed = std::fs::metadata(out).map(|m| m.len() == 0).unwrap_or(true);
@@ -180,6 +190,12 @@ fn run(
         };
         let row = match one(&mut gpu) {
             Ok(r) => r,
+            Err(Error::Vk(e)) if e.to_string().to_lowercase().contains("device lost") || e.to_string().contains("DEVICE_LOST") => {
+                let w = format!("device lost: {e}");
+                writeln!(tsv, "{words}\tHANG\t0\t{}", clean(&w))?;
+                tsv.sync_all()?;
+                return Err(Error::Hang(w));
+            }
             Err(Error::Hang(w)) => {
                 writeln!(tsv, "{words}\tHANG\t0\t{}", clean(&w))?;
                 tsv.sync_all()?;

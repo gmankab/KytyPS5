@@ -31,6 +31,9 @@ const BUFFER_WRITTEN: u32 = 1 << 1;
 const MAX_BUF: u64 = 1 << 20;
 /// Fence timeout of one submit: a timeout means a hang; the caller stops.
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(8);
+/// A dispatch of a few groups that takes longer than this is treated as a hang (the kernel's ring
+/// timeout resets the queue after about 2 s and the timeline may still signal).
+const SLOW_DISPATCH: Duration = Duration::from_millis(500);
 /// VRAM ceiling (WORKER-RULES: ~12 GB).
 const VRAM_LIMIT: u64 = 12 << 30;
 
@@ -464,10 +467,20 @@ impl Gpu {
         });
         let list = rec.finish()?;
         self.note(&format!("submit {what} groups {:?}", s.groups))?;
-        let v = self.ctx.queue().submit(psvi_vk::Batch::new().with(list))?;
-        if self.ctx.queue().wait(v, Some(SUBMIT_TIMEOUT)).is_err() {
+        let t0 = std::time::Instant::now();
+        let v = self
+            .ctx
+            .queue()
+            .submit(psvi_vk::Batch::new().with(list))
+            .map_err(|e| Error::Hang(format!("{what}: submit: {e}")))?;
+        if let Err(e) = self.ctx.queue().wait(v, Some(SUBMIT_TIMEOUT)) {
             self.note(&format!("TIMEOUT {what}"))?;
-            return Err(Error::Hang(what.to_string()));
+            return Err(Error::Hang(format!("{what}: {e}")));
+        }
+        let dt = t0.elapsed();
+        if dt > SLOW_DISPATCH {
+            self.note(&format!("SLOW {what}: {} ms", dt.as_millis()))?;
+            return Err(Error::Hang(format!("{what}: dispatch took {} ms", dt.as_millis())));
         }
         self.note(&format!("done {what}"))?;
         self.vram_check()?;
