@@ -1599,6 +1599,9 @@ fn main() -> ExitCode {
         }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
+        // PSVI_RENDER_MESH_DRY=1 (diagnostics, as in the live path): one [mesh-dry] line per
+        // guarded indirect mesh record (the record as guest memory holds it, its groups).
+        r.lower.mesh_dump = std::env::var("PSVI_RENDER_MESH_DRY").as_deref() == Ok("1");
         println!(
             "renderer paths: arena {}, heap reads {}, arena reads {}",
             if r.lower.arena.persistent() { "persistent" } else { "per frame" },
