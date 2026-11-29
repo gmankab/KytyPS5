@@ -587,9 +587,19 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // built-ins are declared only when the program reads them (reference: inputs collected
     // from live uses, ShaderInfoCollection.cpp:436-487)
     let uses = |f: &dyn Fn(&IrOp) -> bool| ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| f(&i.op)));
-    let uses_lid = uses(&|o| matches!(o, IrOp::GetLocalInvocationId(_)));
-    let uses_wid = uses(&|o| matches!(o, IrOp::GetWorkgroupId(_)));
-    let uses_gid = uses(&|o| matches!(o, IrOp::GetGlobalInvocationId(_)));
+    // SHCBIND: and the compute built-ins the reference declares from the input info whether or
+    // not they are read (CollectComputeInputs, ShaderInfoCollection.cpp:120-132)
+    let ci = if ir.stage == Stage::Compute { ir.compute.inputs } else { None };
+    let uses_lid = uses(&|o| matches!(o, IrOp::GetLocalInvocationId(_))) || ci.is_some_and(|c| c.thread_ids_num > 0);
+    let uses_wid = uses(&|o| matches!(o, IrOp::GetWorkgroupId(_))) || ci.is_some_and(|c| c.group_id.iter().any(|&g| g));
+    let uses_gid = uses(&|o| matches!(o, IrOp::GetGlobalInvocationId(_))) || ci.is_some_and(|c| c.dispatch_thread_dimensions);
+    if ci.is_some_and(|c| c.thread_ids_num > 0 || c.tg_size_en) {
+        let ty_ptr_in_u32_li = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_u32]);
+        let v = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32_li, v, storage::INPUT]);
+        b.decorate(v, deco::BUILT_IN, &[builtin::LOCAL_INVOCATION_INDEX]);
+        interfaces.push(v);
+    }
     let uses_lane = uses(&|o| matches!(o, IrOp::GetSubgroupLocalInvocationId));
     if ir.stage == Stage::Compute && uses_lid {
         let lid = b.alloc_id();
