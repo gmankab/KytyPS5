@@ -1988,6 +1988,7 @@ fn main() -> ExitCode {
                     .wait(v, Some(std::time::Duration::from_secs(10)))
                     .map_err(|e| format!("unit wait after {label}: {e}"))?;
                 let vram = c.memory_budget().device_local_usage();
+                println!("    vram after pass {}: {} MiB", chain[ci].pass, vram >> 20);
                 if vram > VRAM_REFUSE {
                     let d = r.device.as_ref();
                     return Err(format!(
