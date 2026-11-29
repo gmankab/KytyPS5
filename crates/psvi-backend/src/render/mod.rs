@@ -25,7 +25,7 @@ use std::time::Instant;
 use psvi_record::bind::GuestRead;
 use psvi_record::pipelines::PipelineSource;
 
-pub use device::{DeviceConfig, DeviceError, DeviceHalf, UnitReport};
+pub use device::{DeviceConfig, DeviceError, DeviceHalf, UnitReport, z16_stencil_format};
 pub use lower::{
     GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn, PipelineDesc, PipelineRequests,
     Refusal, RegFacts, Unit,

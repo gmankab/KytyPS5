@@ -655,7 +655,7 @@ impl Shared<'_> {
                     d.kind,
                     DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
                 );
-                op.targets = crate::targets::render_targets(regs);
+                op.targets = crate::targets::render_targets(regs, self.host.z16_stencil_format);
                 OpKind::Draw { indirect, offsets }
             }
             _ => {
@@ -1452,7 +1452,7 @@ impl Shared<'_> {
                 d,
                 facts,
                 outputs,
-                self.host.max_viewport_dimensions,
+                &self.host,
                 &mut w.arena,
                 &mut notes,
             ));
