@@ -304,7 +304,10 @@ impl HeapDevice {
         *images_made = tex.images.len();
         self.upload(ctx, tex, first, mem, note)?;
         for t in tex.images.iter_mut().skip(first) {
-            if matches!(t.deferred, Some(Deferred::Linear(_))) {
+            // Uploaded host bytes are dropped (seed images kept ~2.1 GiB of RSS on gold-1b
+            // frame 0 after their upload); a later depth twin of such an image reads null
+            // (counted) instead of re-uploading.
+            if matches!(t.deferred, Some(Deferred::Linear(_) | Deferred::Bytes(_))) {
                 t.deferred = None;
             }
         }
