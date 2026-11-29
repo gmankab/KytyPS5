@@ -143,6 +143,17 @@ pub struct StageDescs {
     pub notes: Vec<String>,
     /// The module reads memory through the address page table (device addresses).
     pub page_table: bool,
+    /// Where the dispatch thread extent (three dwords) lives, when the module reads it.
+    pub dims_at: Option<DimsAt>,
+}
+
+/// Location of the dispatch thread extent words of a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DimsAt {
+    /// First dword in the op's 32-dword push block.
+    Push(u32),
+    /// Byte offset in the arena (shader data in a buffer).
+    Arena(u64),
 }
 
 /// Reads guest memory (the guest map as of the op).
@@ -509,6 +520,9 @@ pub fn stage_descs(
         )
     }) {
         let (offset, range) = arena.put_words(&shader_data);
+        if td != PUSH_NO_START {
+            out.dims_at = Some(DimsAt::Arena(offset + 4 * u64::from(td)));
+        }
         d.kind = DescKind::Buffer {
             res: ARENA,
             offset,
@@ -516,6 +530,9 @@ pub fn stage_descs(
         };
     }
     if info.push_data_start_dword != PUSH_NO_START {
+        if td != PUSH_NO_START {
+            out.dims_at = Some(DimsAt::Push(info.push_data_start_dword + td));
+        }
         out.push = Some((info.push_data_start_dword, shader_data));
     }
     Ok(out)

@@ -1209,6 +1209,7 @@ fn main() -> ExitCode {
                         omit_ops: Vec::new(),
                         // Buffers here hold the window-end memory (the drive's map).
                         late_cpu_memory: true,
+                        split_ops: 0,
                     };
                     if let Ok(cr) =
                         psvi_firstpix::report::compare_target(&pcfg, &t, got, &want, None, false)

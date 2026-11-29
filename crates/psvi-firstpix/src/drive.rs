@@ -76,6 +76,10 @@ pub struct PassOp {
     pub late_oracle_pick: bool,
     /// Call-program modules emitted live for this op (`crate::live`), one per stage.
     pub live: Vec<crate::live::LiveModule>,
+    /// Indirect thread-dimension dispatch: the guest address of its three argument dwords (thread
+    /// counts), read when the op executes (command-processor semantics); the op is resolved as
+    /// the direct variant.
+    pub cp_read_args: Option<u64>,
 }
 
 /// The image heap during the drive: the mirror answers every heap acquisition again (a re-walk
@@ -866,15 +870,17 @@ pub fn drive<'c>(
             changed_late = key(&out) != release_key;
             late_changed += u64::from(changed_late);
         }
-        // Indirect thread-dimension dispatch of a stored program whose indirect variant was never
-        // translated (no program for resolve's key): resolve it the reference's way (direct) for
-        // the bindings, translate the indirect variant live and keep it only when its walk equals
-        // the direct one (`live::indirect_variant`); the op stays indirect (guarded arguments).
-        let mut variant_live = Vec::new();
+        // Indirect thread-dimension dispatch (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS with an
+        // argument address): the command processor reads the arguments when it reaches the
+        // packet and dispatches directly (graphicsRun.cpp DispatchIndirect -> DispatchDirect), so
+        // the program is the direct variant the reference ran (thread counts bounded by the
+        // dispatch thread extent). Resolve it that way; the harness reads the arguments from the
+        // run's own memory when the work before the op completed (`cp_read_args`), not from the
+        // capture (GPU-written arguments: the capture holds stale bytes there).
+        let mut cp_read_args = None;
         if let (Some(ord), Op::Dispatch(d)) = (target, &op.op)
             && d.initiator & (1 << 5) != 0
             && !matches!(d.kind, psvi_ir::DispatchKind::Direct { .. })
-            && out.stages.iter().any(|s| s.walk.is_none() && !s.live_call)
         {
             let reader = MapReader(&map);
             let load = |a| map.guard_load(a);
@@ -884,64 +890,23 @@ pub fn drive<'c>(
             });
             stage.host.cpu_reads_thread_dimension_args = false;
             match direct {
-                Ok(mut dout) => {
-                    let mut ok = dout.op.is_some();
-                    for st in out.stages.iter().filter(|s| s.walk.is_none()) {
-                        let Some(Some(Ok(dw))) = dout
-                            .stages
-                            .iter()
-                            .find(|x| x.desc.slot == st.desc.slot)
-                            .map(|x| x.walk.as_ref())
-                        else {
-                            ok = false;
-                            notes.push(format!("indirect variant: op {ord}: no direct walk"));
-                            break;
-                        };
-                        let r = WalkerGuard::scoped(map.guard_counts(), &load, || {
-                            crate::live::indirect_variant(
-                                st,
-                                dw,
-                                registry.maps.get(&st.desc.code_addr),
-                                &reader,
-                                &mut scratch,
-                                programs.profile,
-                            )
-                        });
-                        match r {
-                            Ok(Ok(m)) => {
-                                if let Some(sb) = dout
-                                    .op
-                                    .as_mut()
-                                    .and_then(|o| o.stages.iter_mut().find(|b| b.slot == st.desc.slot))
-                                {
-                                    sb.module_id = Some(m.id);
-                                    sb.workgroup_counts = st.desc.workgroup_counts;
-                                    sb.indirect_args = st.desc.indirect_args;
-                                    sb.program_key_hash = st.key_hash;
-                                }
-                                variant_live.push(m);
-                            }
-                            Ok(Err(e)) => {
-                                ok = false;
-                                notes.push(format!("indirect variant: op {ord} slot {}: {e}", st.desc.slot));
-                            }
-                            Err(e) => {
-                                ok = false;
-                                notes.push(format!("indirect variant: op {ord}: walker guard: {e}"));
-                            }
+                Ok(dout) if dout.op.is_some() => {
+                    cp_read_args = Some(match d.kind {
+                        psvi_ir::DispatchKind::Indirect { base, offset } => {
+                            base.wrapping_add(u64::from(offset))
                         }
-                    }
-                    if ok {
-                        if let Some(o) = dout.op.as_mut() {
-                            o.class = psvi_resolve::output::OpClass::Dispatch { indirect: true };
-                        }
-                        live_variants += 1;
-                        out = dout;
-                    } else {
-                        variant_live.clear();
-                    }
+                        psvi_ir::DispatchKind::IndirectAddress { address } => address,
+                        psvi_ir::DispatchKind::Direct { .. } => 0,
+                    });
+                    live_variants += 1;
+                    out = dout;
                 }
-                Err(e) => notes.push(format!("indirect variant: op {ord}: walker guard: {e}")),
+                Ok(_) => notes.push(format!(
+                    "thread-dimension dispatch: op {ord}: the direct variant resolved to zero work"
+                )),
+                Err(e) => notes.push(format!(
+                    "thread-dimension dispatch: op {ord}: walker guard: {e}"
+                )),
             }
         }
         let resolve_ns = t_op.elapsed().as_nanos() as u64;
@@ -1102,7 +1067,7 @@ pub fn drive<'c>(
             }
         }
         // Call programs: link again over the memory resolve used and emit the module.
-        let mut live = variant_live;
+        let mut live = Vec::new();
         if target.is_some()
             && let Some(rop) = out.op.as_ref()
         {
@@ -1211,6 +1176,7 @@ pub fn drive<'c>(
             late_changed: changed_late,
             late_oracle_pick,
             live,
+            cp_read_args,
         });
     }
     if let (Some(h), Some(_)) = (heap, heap_batch)
@@ -1233,7 +1199,7 @@ pub fn drive<'c>(
     ));
     if live_variants > 0 {
         notes.push(format!(
-            "indirect variants: {live_variants} indirect thread-dimension dispatches with a live-translated indirect module (walk equal to the direct variant's)"
+            "thread-dimension dispatches: {live_variants} indirect ones resolved as the reference's direct variant (arguments read by the harness at execution time)"
         ));
     }
     if live_emitted > 0 {

@@ -94,6 +94,9 @@ pub struct RunConfig {
     /// Buffers hold the guest memory of the frame end for every op (the old behaviour; CLI
     /// `--late-cpu-memory`). Default: memory as of each pass's first op (versioned pages).
     pub late_cpu_memory: bool,
+    /// Cut every pass's submit every N plan ops (0: only where arguments are read at execution
+    /// time), one wait and one pre-submit log line naming the op range per submit.
+    pub split_ops: usize,
 }
 
 /// What a run produced.
@@ -665,6 +668,8 @@ pub fn run(
         mesh_params: Option<u64>,
         /// Indirect record executed through the indirect guard.
         guard: Option<GuardUse>,
+        /// Indirect thread-dimension dispatch: arguments read when it executes.
+        cp_read: Option<CpArgs>,
         /// Writes guest memory through the address page table (any guest range).
         writes_memory: bool,
         /// (stage slot, program hash, module id) of every stage.
@@ -861,6 +866,10 @@ pub fn run(
             let compute = matches!(r.class, OpClass::Dispatch { .. });
             let mut descs = Vec::new();
             let mut push = vec![0u32; 32];
+            // Indirect thread-dimension dispatch: where the program reads its thread extent and
+            // the group size (COMPUTE_NUM_THREAD_*), for the execution-time argument read.
+            let mut dims_at: Option<bind::DimsAt> = None;
+            let mut group_size: Option<[u32; 3]> = None;
             let mut any_push = false;
             let mut page_table = false;
             let mut uses_heap = false;
@@ -900,16 +909,7 @@ pub fn run(
                             Some(r) if r == mid => format!(
                                 "{e} (the reference ran this same module, translated live: call program, not in any store)"
                             ),
-                            Some(r) => format!(
-                                "{e} (the reference ran module {r:016x}{})",
-                                match &po.op {
-                                    Op::Dispatch(d)
-                                        if d.initiator & (1 << 5) != 0
-                                            && !matches!(d.kind, DispatchKind::Direct { .. }) =>
-                                        ": its direct variant of an indirect thread-dimension dispatch; PSVI's indirect variant is the right one, never compiled",
-                                    _ => "",
-                                }
-                            ),
+                            Some(r) => format!("{e} (the reference ran module {r:016x})"),
                             None => format!("{e} (no reference module recorded)"),
                         }));
                     }
@@ -954,6 +954,16 @@ pub fn run(
                     _ => None,
                 };
                 let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem, thread_dims)?;
+                if po.cp_read_args.is_some() {
+                    dims_at = sd.dims_at;
+                    if sb.slot == 0 {
+                        group_size = po.regs.as_ref().map(|r| {
+                            [0u32, 1, 2].map(|a| {
+                                (r.sh(psvi_pm4::regs::COMPUTE_NUM_THREAD_X + a) & 0xffff).max(1)
+                            })
+                        });
+                    }
+                }
                 if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
                     rep.line(format!(
                         "  op {} slot {} user data {:x?} push {:x?} flat srt {:x?} descs {:?}",
@@ -1223,6 +1233,7 @@ pub fn run(
             let mut vertex = Vec::new();
             let mut index = None;
             let mut guard: Option<GuardUse> = None;
+            let mut cp_read: Option<CpArgs> = None;
             match &po.op {
                 Op::Draw(d) => {
                     is_draw = true;
@@ -1523,6 +1534,7 @@ pub fn run(
                                 page_table,
                                 mesh_params: indirect_params,
                                 guard,
+                                cp_read,
                                 writes_memory: addr_writes,
                                 modules: stage_mods.clone(),
                                 oracle_key: cfg.oracle_key,
@@ -1600,6 +1612,7 @@ pub fn run(
                             page_table,
                             mesh_params: indirect_params,
                             guard,
+                            cp_read,
                             writes_memory: addr_writes,
                             modules: stage_mods.clone(),
                             oracle_key: cfg.oracle_key,
@@ -1821,6 +1834,23 @@ pub fn run(
                     draw_args = None;
                     st = None;
                     dispatch = Some(match d.kind {
+                        // Command-processor semantics: the arguments are read when the op
+                        // executes (submit_batch), the dispatch is direct.
+                        _ if po.cp_read_args.is_some() => {
+                            let (Some(a), Some(g)) = (po.cp_read_args, group_size) else {
+                                return Err(Error::Stage(format!(
+                                    "op {}: thread-dimension dispatch without a group size",
+                                    po.ordinal
+                                )));
+                            };
+                            let off = indirect_source(&mut arena, &mem, po.ordinal, a, 12)?;
+                            cp_read = Some(CpArgs {
+                                record: off,
+                                group: g,
+                                dims_at,
+                            });
+                            [0, 0, 0]
+                        }
                         // Group counts as resolve derived them (thread counts divided by the
                         // group size under USE_THREAD_DIMENSIONS).
                         DispatchKind::Direct { x, y, z } => r
@@ -1892,6 +1922,7 @@ pub fn run(
                 page_table,
                 mesh_params: indirect_params,
                 guard,
+                cp_read,
                 writes_memory: addr_writes,
                 modules: stage_mods.clone(),
                 oracle_key: is_draw && cfg.oracle_key,
@@ -2386,6 +2417,44 @@ pub fn run(
                 let at = po as usize + 12;
                 arena.bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
             }
+        }
+        // Shortcut (`PSVI_FP_GPU_MEMORY_CALL=C`): guest buffers the run's GPU ops write hold
+        // GPU-owned data the capture never saw at the frame's time (it records the emulator's
+        // write-backs later, e.g. at the next frame's start); their starting contents come from
+        // the capture's memory at call C (after the write-back) instead of the capture start's
+        // stale bytes. Counted as a memory shortcut.
+        if let Some(c) = std::env::var("PSVI_FP_GPU_MEMORY_CALL")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            let mem = cap.memory_at(c);
+            let mut seen = std::collections::HashSet::new();
+            let (mut ranges, mut changed, mut unreadable) = (0u64, 0u64, 0u64);
+            let mut tmp = vec![0u8; 1 << 20];
+            for b in preps.iter().flat_map(|p| p.buffers.iter()).filter(|b| b.written) {
+                if !seen.insert((b.guest, b.bytes, b.arena_offset)) {
+                    continue;
+                }
+                ranges += 1;
+                let mut o = 0u64;
+                while o < b.bytes {
+                    let n = (b.bytes - o).min(tmp.len() as u64) as usize;
+                    let at = (b.arena_offset + o) as usize;
+                    if at + n <= arena.bytes.len() && mem.read(b.guest + o, &mut tmp[..n]).is_ok() {
+                        let dst = &mut arena.bytes[at..at + n];
+                        changed += dst.iter().zip(&tmp[..n]).filter(|(x, y)| x != y).count() as u64;
+                        dst.copy_from_slice(&tmp[..n]);
+                    } else {
+                        unreadable += n as u64;
+                    }
+                    o += n as u64;
+                }
+            }
+            let l = format!(
+                "GPU-OWNED MEMORY (shortcut): {ranges} GPU-written guest ranges start from the capture's memory at call {c}: {changed} bytes differ from the frame-time bytes, {unreadable} bytes unreadable"
+            );
+            rep.line(l.clone());
+            rep.assist(l);
         }
         if !arena.bytes.is_empty() {
             ab.write(0, &arena.bytes)
@@ -3099,15 +3168,14 @@ pub fn run(
             },
         )
         .map_err(|e| Error::Stage(format!("record stage: {e}")))?;
-        let period = f64::from(ctx.caps().limits.timestamp_period_ns);
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
-        let (_, _, mut plan_ns) = submit_batch(
+        let mut plan_ns = submit_batch(
             &ctx,
             &mut planner,
             &mut stage,
-            &pi,
-            &ri,
+            &mut pi,
+            &mut ri,
             &res,
             &src,
             &mut plan,
@@ -3115,10 +3183,17 @@ pub fn run(
             "setup (defines, start contents, texture uploads)",
             &ArenaHost(&arena.bytes),
             &plog,
-        )?;
+            &Split::none(),
+            None,
+        )?
+        .plan_ns;
         let mut worker_ns = 0u64;
         let mut wall_ns = 0u64;
         let mut last: Option<(PlanInput, RecordInput, Plan)> = None;
+        // Buffers the last batch names (readbacks, golden staging): `--repeat` submits that
+        // batch again, so they must outlive it (dropping them made the repeat copy into freed
+        // memory: a GPU fault at address 0 in "repeat timing run 2").
+        let mut last_bufs: Vec<Buffer> = Vec::new();
         for ci in 0..chain.len() {
             let cp = &chain[ci];
             if cfg.validation {
@@ -3127,6 +3202,8 @@ pub fn run(
             }
             let mut pi = PlanInput::default();
             let mut ri = RecordInput::default();
+            let mut cp_reads: Vec<CpRead> = Vec::new();
+            let mut op_ords: Vec<(usize, u64)> = Vec::new();
             pi.targets.extend_from_slice(&tsets);
             ri.pipelines = (0..src.0.len() as u64).collect();
             let mut pass_bufs: Vec<Buffer> = Vec::new();
@@ -3782,6 +3859,7 @@ pub fn run(
                     } else {
                         DepthUse::None
                     };
+                    op_ords.push((pi.ops.len(), p.ordinal));
                     push_op(
                         &mut pi,
                         &mut ri,
@@ -3804,6 +3882,15 @@ pub fn run(
                     );
                 } else {
                     let [x, y, z] = p.dispatch.expect("grid");
+                    op_ords.push((pi.ops.len(), p.ordinal));
+                    if let Some(args) = p.cp_read {
+                        cp_reads.push(CpRead {
+                            plan_op: pi.ops.len(),
+                            ordinal: p.ordinal,
+                            args,
+                            push_start: push.start,
+                        });
+                    }
                     push_op(
                         &mut pi,
                         &mut ri,
@@ -4002,12 +4089,18 @@ pub fn run(
                     heap_prepared += 1;
                 }
             }
-            let (fr, pool, pns) = submit_batch(
+            let range_timeout = Duration::from_millis(
+                std::env::var("PSVI_FP_RANGE_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(20_000),
+            );
+            let bo = submit_batch(
                 &ctx,
                 &mut planner,
                 &mut stage,
-                &pi,
-                &ri,
+                &mut pi,
+                &mut ri,
                 &res,
                 &src,
                 &mut plan,
@@ -4025,8 +4118,16 @@ pub fn run(
                 ),
                 &ArenaHost(&arena.bytes),
                 &plog,
+                &Split {
+                    ops: cfg.split_ops,
+                    cp_reads: &cp_reads,
+                    ordinals: &op_ords,
+                    timeout: range_timeout,
+                },
+                Some(&mut keep_bufs[arena_buf]),
             )?;
-            plan_ns += pns;
+            let fr = &bo.fr;
+            plan_ns += bo.plan_ns;
             if let (Some(h), Ok(mut m)) = (gpu_heap.as_mut(), mirror.lock()) {
                 h.gpu_completed(ci as u64 + 1, &mut m);
             }
@@ -4048,25 +4149,22 @@ pub fn run(
             };
             rep.rejected_ops += fr.ops.rejected_total();
             rep.executed_ops += outcome.executed;
-            if let Some(pool) = pool {
-                let nodes = RecordStage::timing_nodes(&ri, &pi, &plan);
-                let ft = psvi_record::stage::FrameTiming {
-                    pool,
-                    nodes: nodes.clone(),
-                };
-                if let Ok(times) = ft.read(period) {
-                    for (n, t) in times.iter().enumerate() {
-                        if let (Some((_, _, ns)), Some((cat, hash))) = (t, nodes.get(n)) {
-                            outcome.gpu_ns += ns;
-                            if matches!(
-                                cat,
-                                psvi_gputime::Category::GuestDraw
-                                    | psvi_gputime::Category::GuestDispatch
-                            ) {
-                                outcome.programs.push((*hash, *ns));
-                            }
-                        }
-                    }
+            if bo.chunks > 1 {
+                rep.line(format!(
+                    "  pass {}: {} submits ({} execution-time argument reads, split every {} plan ops)",
+                    cp.pass,
+                    bo.chunks,
+                    cp_reads.len(),
+                    cfg.split_ops
+                ));
+            }
+            for &(cat, hash, ns) in &bo.times {
+                outcome.gpu_ns += ns;
+                if matches!(
+                    cat,
+                    psvi_gputime::Category::GuestDraw | psvi_gputime::Category::GuestDispatch
+                ) {
+                    outcome.programs.push((hash, ns));
                 }
             }
             let vram = ctx.memory_budget();
@@ -4130,8 +4228,14 @@ pub fn run(
                 }
                 outcome.targets.push(r);
             }
-            drop(readbacks);
-            drop(pass_bufs);
+            last_bufs.clear();
+            if cfg.repeat > 0 {
+                last_bufs.extend(readbacks);
+                last_bufs.extend(pass_bufs);
+            } else {
+                drop(readbacks);
+                drop(pass_bufs);
+            }
             // Diagnostic: guest ranges (`PSVI_FP_DUMP_GUEST=addr:len,...`, hex) as the GPU left
             // them in the arena after this pass, against the uploaded bytes.
             if let Ok(spec) = std::env::var("PSVI_FP_DUMP_GUEST") {
@@ -4193,7 +4297,8 @@ pub fn run(
                 }
             }
             rep.passes.push(outcome);
-            last = Some((pi, ri, std::mem::take(&mut plan)));
+            // A split batch has one plan per submit: `--repeat` needs the last pass unsplit.
+            last = (bo.chunks == 1).then(|| (pi, ri, std::mem::take(&mut plan)));
         }
         // Indirect guard report: every slot of an executed pass, with what the guard changed and
         // a cross-check against the reference's outcome (oracle status: zero work / instances).
@@ -4371,6 +4476,7 @@ pub fn run(
                 &ArenaHost(&arena.bytes),
             )?;
         }
+        drop(last_bufs);
         drop(stage);
         drop(gpu_heap.take());
         drop(keep_bufs);
@@ -4583,9 +4689,209 @@ pub struct CpuTimes {
     pub ops: usize,
 }
 
-/// Plans, records, submits and waits for one batch; transfer writes made host-visible.
+/// What one (possibly split) batch did.
+struct BatchOut {
+    fr: psvi_record::stage::FrameReport,
+    /// Per timed node: (category, program hash, ns); empty without timing.
+    times: Vec<(psvi_gputime::Category, u64, f64)>,
+    plan_ns: u64,
+    /// Submits the batch was split into.
+    chunks: usize,
+}
+
+/// How a batch is cut into submits: every `ops` plan ops (0: no cut) and before every op
+/// whose arguments are read at execution time; one wait per submit (`timeout`).
+struct Split<'a> {
+    ops: usize,
+    cp_reads: &'a [CpRead],
+    /// (plan op, oracle ordinal) of the guest draws and dispatches, ascending.
+    ordinals: &'a [(usize, u64)],
+    timeout: Duration,
+}
+
+impl Split<'_> {
+    fn none() -> Split<'static> {
+        Split {
+            ops: 0,
+            cp_reads: &[],
+            ordinals: &[],
+            timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// The command processor's read of an indirect thread-dimension dispatch's arguments
+/// (graphicsRun.cpp DispatchIndirect: thread counts -> DispatchDirect), from the arena after
+/// every earlier submit completed: group counts into the op, thread counts into the program's
+/// extent words. Counts over the dispatch caps make the op empty (noted).
+fn cp_read_apply(
+    c: &CpRead,
+    rec: &mut RecOp,
+    push: &mut [u32],
+    arena: &mut Buffer,
+    log: &safety::PresubmitLog,
+) -> Result<(), Error> {
+    let e = |w: &str, x: psvi_vk::VkError| Error::Stage(format!("op {}: {w}: {x}", c.ordinal));
+    let b = arena.read(c.args.record, 12).map_err(|x| e("argument read", x))?;
+    let t: [u32; 3] = [0, 1, 2].map(|k| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]));
+    let mut g: [u32; 3] = [0, 1, 2].map(|k| t[k].div_ceil(c.args.group[k].max(1)));
+    let total = g.iter().map(|&v| u64::from(v)).product::<u64>();
+    let over = g[0] > safety::MAX_GROUPS_X
+        || g[1] > safety::MAX_GROUPS
+        || g[2] > safety::MAX_GROUPS
+        || total > safety::MAX_TOTAL_GROUPS;
+    if over {
+        g = [0; 3];
+    }
+    let dims = if over { [0; 3] } else { t };
+    match c.args.dims_at {
+        Some(bind::DimsAt::Push(i)) => {
+            for (k, v) in dims.iter().enumerate() {
+                if let Some(w) = push.get_mut(c.push_start as usize + i as usize + k) {
+                    *w = *v;
+                }
+            }
+        }
+        Some(bind::DimsAt::Arena(off)) => {
+            let bytes: Vec<u8> = dims.iter().flat_map(|v| v.to_le_bytes()).collect();
+            arena.write(off, &bytes).map_err(|x| e("extent write", x))?;
+        }
+        None => {}
+    }
+    if let RecOp::Dispatch(d) = rec {
+        d.args = DispatchArgs::Direct {
+            x: g[0],
+            y: g[1],
+            z: g[2],
+        };
+    }
+    log.note(&format!(
+        "op {}: thread-dimension arguments read at execution: threads {t:?}, group {:?} -> groups {g:?}{}",
+        c.ordinal,
+        c.args.group,
+        if over { " (over the dispatch caps: empty)" } else { "" }
+    ));
+    Ok(())
+}
+
+/// Plans, records, submits and waits for one batch, cut into several submits by `split`;
+/// transfer writes made host-visible after each.
 #[allow(clippy::too_many_arguments)]
 fn submit_batch(
+    ctx: &Context,
+    planner: &mut Planner,
+    stage: &mut RecordStage<'_>,
+    pi: &mut PlanInput,
+    ri: &mut RecordInput,
+    res: &ResourceTable,
+    src: &dyn psvi_record::pipelines::PipelineSource,
+    plan: &mut Plan,
+    timing: bool,
+    label: &str,
+    host: &dyn psvi_record::check::HostBuffers,
+    log: &safety::PresubmitLog,
+    split: &Split<'_>,
+    mut arena: Option<&mut Buffer>,
+) -> Result<BatchOut, Error> {
+    ri.validate(pi.ops.len())
+        .map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
+    let n = pi.ops.len();
+    let mut cuts: Vec<usize> = vec![0];
+    if split.ops > 0 {
+        cuts.extend((split.ops..n).step_by(split.ops));
+    }
+    cuts.extend(split.cp_reads.iter().map(|c| c.plan_op).filter(|&o| o < n));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let all_ops = std::mem::take(&mut pi.ops);
+    let all_meta = std::mem::take(&mut pi.meta);
+    let mut all_rec = std::mem::take(&mut ri.ops);
+    let mut out = BatchOut {
+        fr: psvi_record::stage::FrameReport::default(),
+        times: Vec::new(),
+        plan_ns: 0,
+        chunks: cuts.len(),
+    };
+    let mut result = Ok(());
+    // Diagnostic (`PSVI_FP_STOP_BEFORE_OP=N`): no submit of the batch from the one holding
+    // oracle op N on (the rest of the run sees what the GPU left; dumps still run).
+    let stop_at: Option<u64> = std::env::var("PSVI_FP_STOP_BEFORE_OP")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    for (ci, &a) in cuts.iter().enumerate() {
+        let b = cuts.get(ci + 1).copied().unwrap_or(n);
+        if let Some(stop) = stop_at
+            && split
+                .ordinals
+                .iter()
+                .any(|&(o, ord)| (a..b).contains(&o) && ord >= stop)
+        {
+            log.note(&format!(
+                "{label}: stopped before plan op {a} (PSVI_FP_STOP_BEFORE_OP={stop}): {} of {} submits done",
+                ci,
+                cuts.len()
+            ));
+            break;
+        }
+        if let Some(c) = split.cp_reads.iter().find(|c| c.plan_op == a) {
+            let Some(buf) = arena.as_deref_mut() else {
+                result = Err(Error::Stage(format!("{label}: op {}: no arena for the argument read", c.ordinal)));
+                break;
+            };
+            if let Err(e) = cp_read_apply(c, &mut all_rec[a], &mut ri.push, buf, log) {
+                result = Err(e);
+                break;
+            }
+        }
+        pi.ops = all_ops[a..b].to_vec();
+        pi.meta = if all_meta.is_empty() {
+            Vec::new()
+        } else {
+            all_meta[a..b].to_vec()
+        };
+        ri.ops = all_rec[a..b].to_vec();
+        let ords: Vec<u64> = split
+            .ordinals
+            .iter()
+            .filter(|(o, _)| (a..b).contains(o))
+            .map(|x| x.1)
+            .collect();
+        let sub = if cuts.len() > 1 {
+            format!(
+                "{label} [submit {}/{}: plan ops {a}..{b}, oracle ops {}]",
+                ci + 1,
+                cuts.len(),
+                match (ords.iter().min(), ords.iter().max()) {
+                    (Some(x), Some(y)) => format!("{x}..={y}"),
+                    _ => "none".into(),
+                }
+            )
+        } else {
+            label.to_string()
+        };
+        match submit_one(ctx, planner, stage, pi, ri, res, src, plan, timing, &sub, host, log, split.timeout) {
+            Ok((fr, times, pns)) => {
+                out.fr.ops.add(&fr.ops);
+                out.fr.worker_ns += fr.worker_ns;
+                out.fr.wall_ns += fr.wall_ns;
+                out.fr.batch_values = fr.batch_values;
+                out.times.extend(times);
+                out.plan_ns += pns;
+            }
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    pi.ops = all_ops;
+    pi.meta = all_meta;
+    ri.ops = all_rec;
+    result.map(|()| out)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn submit_one(
     ctx: &Context,
     planner: &mut Planner,
     stage: &mut RecordStage<'_>,
@@ -4598,16 +4904,15 @@ fn submit_batch(
     label: &str,
     host: &dyn psvi_record::check::HostBuffers,
     log: &safety::PresubmitLog,
+    timeout: Duration,
 ) -> Result<
     (
         psvi_record::stage::FrameReport,
-        Option<psvi_vk::TimestampPool>,
+        Vec<(psvi_gputime::Category, u64, f64)>,
         u64,
     ),
     Error,
 > {
-    ri.validate(pi.ops.len())
-        .map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
     let tp = Instant::now();
     planner
         .plan(pi, plan)
@@ -4675,16 +4980,33 @@ fn submit_batch(
         )
         .map_err(|e| Error::Stage(format!("{label}: record: {e}")))?;
     if let Some(&v) = fr.batch_values.last()
-        && let Err(e) = ctx.queue().wait(v, Some(Duration::from_secs(20)))
+        && let Err(e) = ctx.queue().wait(v, Some(timeout))
     {
         return Err(Error::Stage(format!(
-            "{label}: GPU wait failed: {e}; breadcrumbs: {:?}; VRAM in use {} MiB",
+            "{label}: GPU wait failed ({} ms): {e}; breadcrumbs: {:?}; VRAM in use {} MiB",
+            timeout.as_millis(),
             stage.breadcrumbs().map(|b| b.read()),
             ctx.memory_budget().device_local_usage() >> 20
         )));
     }
     safety::host_visibility(ctx)?;
-    Ok((fr, pool, plan_ns))
+    let mut times = Vec::new();
+    if let Some(pool) = pool {
+        let nodes = RecordStage::timing_nodes(ri, pi, plan);
+        let period = f64::from(ctx.caps().limits.timestamp_period_ns);
+        let ft = psvi_record::stage::FrameTiming {
+            pool,
+            nodes: nodes.clone(),
+        };
+        if let Ok(t) = ft.read(period) {
+            for (k, x) in t.iter().enumerate() {
+                if let (Some((_, _, ns)), Some((cat, hash))) = (x, nodes.get(k)) {
+                    times.push((*cat, *hash, *ns));
+                }
+            }
+        }
+    }
+    Ok((fr, times, plan_ns))
 }
 
 /// `--repeat`: the last batch submitted again with per-node timestamps (median after the first).
@@ -5086,6 +5408,27 @@ fn indirect_source(
         )));
     }
     Ok(off)
+}
+
+/// Arguments of an indirect thread-dimension dispatch, read when the op executes.
+#[derive(Clone, Copy, Debug)]
+struct CpArgs {
+    /// Arena byte offset of the three argument dwords (thread counts).
+    record: u64,
+    /// COMPUTE_NUM_THREAD_X/Y/Z.
+    group: [u32; 3],
+    /// Where the program reads its thread extent.
+    dims_at: Option<bind::DimsAt>,
+}
+
+/// A plan op whose dispatch arguments are read before its batch is submitted.
+#[derive(Clone, Copy, Debug)]
+struct CpRead {
+    plan_op: usize,
+    ordinal: u64,
+    args: CpArgs,
+    /// Start of the op's push span in `RecordInput::push`.
+    push_start: u32,
 }
 
 /// An indirect record executed through the indirect guard.

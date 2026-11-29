@@ -80,3 +80,25 @@ stage ids != resolved ids at op 9212: resolved mesh module 424fc4c85e8ca1ff, ref
 f58e272fda2b1dab) was executed for the first time; the ring timed out and the driver performed
 a full GPU reset. The module-mismatch refusal and the upstream-missing rule were added after
 that and have NOT run on the GPU; neither has the contract path itself beyond pass 60.
+
+## Split submits, execution-time arguments, GPU-owned memory (2026-11-29, FRAME7)
+
+- `--split-ops N`: every pass's batch is cut into submits of N plan ops, each waited for
+  (`PSVI_FP_RANGE_TIMEOUT_MS`, default 20000) with a pre-submit line naming its plan-op and
+  oracle-op range, so a hang names its ops. `PSVI_FP_STOP_BEFORE_OP=N` submits nothing from the
+  op range holding oracle op N on (dumps still run: inputs of a suspect op as the GPU left them).
+- Indirect thread-dimension dispatches (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS with an argument
+  address) follow the command processor: resolved as the direct variant (the reference's module;
+  its program bounds invocations by the thread extent), and the batch is cut before each of them:
+  the three thread counts are read from the run's arena after every earlier submit completed,
+  divided by COMPUTE_NUM_THREAD_* into group counts (over the dispatch caps: empty) and written
+  into the program's extent words. The live indirect variants (their key has no thread extent:
+  thread counts launched as groups, unbounded) are no longer used.
+- `PSVI_FP_GPU_MEMORY_CALL=C` (shortcut, listed as assisted): guest buffers the run's GPU ops write
+  start from the capture's memory at call C. The capture sees GPU-owned buffers only when the
+  emulator writes them back (gold-1b: call 19462, in frame 1); before that it holds the capture
+  start's bytes, which the frame's GPU work never saw (pass 15 alone hung the ring in ops
+  1513..1520 reading such bytes).
+- `--repeat`: the readback and staging buffers of the last batch are kept until the repeats
+  finished (they were freed before: GPU fault at address 0 in "repeat timing run 2"); a split
+  last pass is not repeated.

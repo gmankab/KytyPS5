@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory] [--accept-modules ID,...] [--omit-ops A-B,...] [--late-cpu-memory]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory] [--accept-modules ID,...] [--omit-ops A-B,...] [--late-cpu-memory] [--split-ops N]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -172,6 +172,7 @@ fn main() -> ExitCode {
             })
             .unwrap_or_default(),
         late_cpu_memory: flag("--late-cpu-memory"),
+        split_ops: arg("--split-ops").and_then(|v| v.parse().ok()).unwrap_or(0),
         omit_ops: arg("--omit-ops")
             .map(|v| {
                 v.split(',')
