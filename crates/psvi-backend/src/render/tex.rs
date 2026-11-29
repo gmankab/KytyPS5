@@ -188,6 +188,11 @@ pub struct Textures {
     /// Guest textures keep their detiled bytes in the image (`Deferred::Linear`) instead of the
     /// upload arena (the persistent texture cache).
     pub linear: bool,
+    /// Seed textures keep their bytes in the image (`Deferred::Bytes`) instead of the upload
+    /// arena's frame region; the unit that creates the image uploads them through unit-local
+    /// staging buffers (the renderer's frame table: a frame's seed textures filled the frame
+    /// region, 1.1 GiB on gold-1b frame 0).
+    pub stage_seeds: bool,
     /// Images `[0, frozen)` exist on the device already; `frozen_storage[i]`: created with
     /// storage usage.
     pub frozen: usize,
@@ -752,18 +757,19 @@ impl Textures {
         }
         // 1. A seed image (GPU-written texture not rendered by this run).
         let ti = if let Some(s) = seeds.texture(k.address, k.width, k.height) {
+            let keep = defer || self.stage_seeds;
             let mut regions = Vec::new();
             let mut blobs = Vec::new();
             for (l, (base_layer, layers, extent, bytes)) in s.levels.into_iter().enumerate() {
                 let r = Region {
-                    arena_offset: if defer { 0 } else { arena.put(&bytes).0 },
+                    arena_offset: if keep { 0 } else { arena.put(&bytes).0 },
                     mip: l as u32,
                     layer: base_layer,
                     layers: layers.max(1),
                     extent,
                 };
                 regions.push(r);
-                if defer {
+                if keep {
                     blobs.push((r, bytes));
                 }
             }
@@ -778,7 +784,7 @@ impl Textures {
                 cube: s.layers >= 6 && s.layers % 6 == 0 && s.extent[0] == s.extent[1],
                 regions,
                 source: TexSource::Seed,
-                deferred: defer.then_some(Deferred::Bytes(blobs)),
+                deferred: keep.then_some(Deferred::Bytes(blobs)),
             }
         } else {
             // 2. CPU-written: detile guest memory.

@@ -123,6 +123,8 @@ struct FcStats {
     ranges: u64,
     bytes: u64,
     uncovered: u64,
+    /// Supplied bytes equal to the run's memory (not re-read by the arena).
+    same: u64,
     examples: Vec<String>,
 }
 
@@ -180,11 +182,30 @@ fn provide_writes(
             st.ranges += 1;
             st.bytes += bytes;
             mem.provide(addr, addr + bytes);
+            // Only granules whose capture bytes differ from the run's memory are re-read by the
+            // arena (the page-table rule's comparison): re-reading all of a pass's outputs
+            // staged ~1.1 GiB in the frame region (gold-1b frame 0, pass 15) and overflowed it.
+            const G: u64 = 64 << 10;
+            let (mut x, mut y) = (vec![0u8; G as usize], vec![0u8; G as usize]);
             for cr in op.seg.canonical_ranges(first + i) {
-                mem.provide(cr.address, cr.address + cr.bytes);
-                lower.host_provided(cr.address, cr.address + cr.bytes);
+                let (a, b) = (cr.address, cr.address + cr.bytes);
+                mem.provide(a, b);
+                let mut g = a & !(G - 1);
+                while g < b {
+                    let (lo, hi) = (g.max(a), (g + G).min(b));
+                    g += G;
+                    let n = (hi - lo) as usize;
+                    let same = mem.base.read(lo, &mut x[..n])
+                        && late.read(lo, &mut y[..n]).is_ok()
+                        && x[..n] == y[..n];
+                    if same {
+                        st.same += n as u64;
+                        lower.untaint(lo, hi);
+                    } else {
+                        lower.host_provided(lo, hi);
+                    }
+                }
             }
-            lower.memory_changed(addr, addr + bytes);
             if image {
                 lower.host_provided_image(op.seg.canonical_base(addr));
             }
@@ -438,6 +459,8 @@ struct TraceSeeds<'t> {
     targets: Vec<(u32, GoldenTarget)>,
     frame_mode: bool,
     first_pass: u32,
+    /// Bytes of seed textures handed out (staged in the arena's frame region): count, bytes.
+    texture_bytes: std::cell::Cell<(u64, u64)>,
 }
 
 impl Seeds for TraceSeeds<'_> {
@@ -551,6 +574,9 @@ impl Seeds for TraceSeeds<'_> {
             if levels.is_empty() {
                 continue;
             }
+            let (n, b) = self.texture_bytes.get();
+            let add: usize = levels.iter().map(|l| l.3.len()).sum();
+            self.texture_bytes.set((n + 1, b + add as u64));
             return Some(SeedImage {
                 format: f,
                 extent: [
@@ -1187,6 +1213,7 @@ fn main() -> ExitCode {
         targets: targets.clone(),
         frame_mode: frame.is_some(),
         first_pass: chain[0].pass,
+        texture_bytes: Default::default(),
     };
 
     let atomic = !flag("--op-refusals");
@@ -1752,11 +1779,12 @@ fn main() -> ExitCode {
                 }
                 println!("  taint after pass {} from capture: {}", c.pass, r.lower.taint_summary());
                 println!(
-                    "  PASS {} FROM CAPTURE (shortcut): {} written ranges ({} MiB) supplied from the capture's memory at call {}; {} outputs not covered {:?}",
+                    "  PASS {} FROM CAPTURE (shortcut): {} written ranges ({} MiB) supplied from the capture's memory at call {} ({} MiB equal to the run's memory, not re-read); {} outputs not covered {:?}",
                     c.pass,
                     fc.ranges,
                     fc.bytes >> 20,
                     gpu_memory_call.unwrap_or(0),
+                    fc.same >> 20,
                     fc.uncovered,
                     fc.examples
                 );
@@ -1769,6 +1797,17 @@ fn main() -> ExitCode {
                 o.refused,
                 if o.skipped { ", SKIPPED (golden end images copied)" } else { "" },
                 o.first.map_or(String::new(), |f| format!(" (first: {f})"))
+            );
+            let s = &r.lower.arena.stats;
+            println!(
+                "    arena after pass {}: frame region {:.1} MiB so far (refreshed {:.1} MiB, new extents {:.1} MiB, overflow extents {:.1} MiB; seed textures {} handed out, {:.1} MiB)",
+                c.pass,
+                r.lower.arena.bytes.len() as f64 / 1048576.0,
+                s.refresh_bytes as f64 / 1048576.0,
+                s.guest_new_bytes as f64 / 1048576.0,
+                s.overflow_bytes as f64 / 1048576.0,
+                seeds.texture_bytes.get().0,
+                seeds.texture_bytes.get().1 as f64 / 1048576.0
             );
             }
             let last = ci + 1 == chain.len();

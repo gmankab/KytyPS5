@@ -34,7 +34,7 @@ use psvi_record::upload::Arena;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::tex::{Seeds, TargetRef, TexSource, Textures, format_aspects};
+use super::tex::{Deferred, Region, Seeds, TargetRef, TexSource, Textures, format_aspects};
 
 /// The indirect guard's slot buffer (clamped records) and job buffer.
 pub const GUARD: u32 = 53;
@@ -300,7 +300,8 @@ impl Prep {
 pub struct UnitNeeds {
     /// Targets to create (indices into the target table).
     pub new_targets: Vec<u32>,
-    /// Target start contents: (staging id, target index, aspect, bytes).
+    /// Target start contents and seed textures of the frame table: (staging id, target index
+    /// or `u32::MAX` for a texture, aspect, bytes).
     pub target_starts: Vec<(u32, u32, u8, Vec<u8>)>,
     /// Texture images `[first, len)` of the frame table to create (views likewise).
     pub new_images: std::ops::Range<usize>,
@@ -608,7 +609,11 @@ impl Lowering {
         Self {
             cfg,
             arena,
-            textures: Textures::default(),
+            textures: {
+                let mut t = Textures::default();
+                t.stage_seeds = true;
+                t
+            },
             targets: Vec::new(),
             free_target_ids: Vec::new(),
             next_target_id: TARGET_ID0,
@@ -2130,6 +2135,36 @@ impl Lowering {
                 }
             }
         }
+        // Seed textures of the frame table (`Textures::stage_seeds`): unit-local staging buffers
+        // (as target start contents), the arena's frame region only when the unit's staging ids
+        // run short (a margin stays for the target contents emitted below).
+        let mut staged: HashMap<usize, Vec<(Region, u32)>> = HashMap::new();
+        for i in self.images_made..self.textures.images.len() {
+            let t = &mut self.textures.images[i];
+            if !matches!(t.deferred, Some(Deferred::Bytes(_))) {
+                continue;
+            }
+            let Some(Deferred::Bytes(blobs)) = t.deferred.take() else {
+                continue;
+            };
+            let mut via = Vec::new();
+            let mut regions = Vec::with_capacity(blobs.len());
+            for (mut r, bytes) in blobs {
+                if STAGING_ID0 + staging + 256 < READBACK_ID0 {
+                    let sid = STAGING_ID0 + staging;
+                    staging += 1;
+                    needs.target_starts.push((sid, u32::MAX, t.aspect, bytes));
+                    via.push((r, sid));
+                } else {
+                    r.arena_offset = self.arena.put(&bytes).0;
+                    regions.push(r);
+                }
+            }
+            t.regions = regions;
+            if !via.is_empty() {
+                staged.insert(i, via);
+            }
+        }
         let target_id = |targets: &[TargetSlot], i: u32| targets.get(i as usize).map(|t| t.id);
         let arena_size = self.arena.whole_len();
         let cpu_region = self.arena.cpu_region();
@@ -2193,6 +2228,57 @@ impl Lowering {
                         layer_count: 1,
                         offset: 0,
                         size: 0,
+                    }),
+                );
+            }
+            for &(r, sid) in staged.get(&i).map_or(&[][..], |v| &v[..]) {
+                let range = ImageRange {
+                    aspects: t.aspect,
+                    mip_base: r.mip as u8,
+                    mip_count: 1,
+                    layer_base: r.layer as u16,
+                    layer_count: r.layers as u16,
+                };
+                let len = needs
+                    .target_starts
+                    .iter()
+                    .find(|s| s.0 == sid)
+                    .map_or(0, |s| s.3.len() as u64);
+                push_op(
+                    pi,
+                    ri,
+                    OpKind::Copy,
+                    &[
+                        Access {
+                            res: sid,
+                            range: Range::Buffer { offset: 0, len },
+                            kind: AccessKind::Read,
+                            usage: Usage::TransferSrc,
+                            shader: 0,
+                            flags: access_flags::CPU_ONLY,
+                        },
+                        Access {
+                            res: id,
+                            range: Range::Image(range),
+                            kind: AccessKind::Write,
+                            usage: Usage::TransferDst,
+                            shader: 0,
+                            flags: 0,
+                        },
+                    ],
+                    RecOp::Copy(Copy {
+                        src: sid,
+                        dst: id,
+                        region: CopyRegion::BufferToImage {
+                            buffer_offset: 0,
+                            row_length: 0,
+                            aspect: t.aspect,
+                            mip: r.mip as u8,
+                            layer: r.layer as u16,
+                            layers: r.layers as u16,
+                            offset: [0; 3],
+                            extent: r.extent,
+                        },
                     }),
                 );
             }
