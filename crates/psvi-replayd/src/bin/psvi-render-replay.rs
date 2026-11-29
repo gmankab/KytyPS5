@@ -2123,6 +2123,15 @@ fn main() -> ExitCode {
                 if !h.is_empty() {
                     return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
                 }
+                // An op the recorder dropped wrote nothing on the GPU: the arena holds the
+                // capture's words where it would have written, not PSVI's output. Nothing is
+                // read back then (the words file would claim GPU results that are not).
+                if r.stats.rejected > 0 {
+                    return Err(format!(
+                        "GPU-RESOLVE: the recorder dropped {} ops up to {label}; the arena is not this run's GPU output there, nothing read back",
+                        r.stats.rejected
+                    ));
+                }
                 let take = d.take();
                 let tainted = |a: u64| {
                     let mut cv = Vec::new();
