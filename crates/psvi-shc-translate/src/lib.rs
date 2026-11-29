@@ -2415,7 +2415,6 @@ impl Translator<'_> {
             Opcode::SNop
             | Opcode::VNop
             | Opcode::SWaitcnt
-            | Opcode::SWaitcntVscnt
             | Opcode::SWaitcntDepctr
             | Opcode::SSleep
             | Opcode::SSetprio
@@ -2423,8 +2422,6 @@ impl Translator<'_> {
             | Opcode::SSendmsg
             | Opcode::SClause
             | Opcode::SDcacheInv
-            | Opcode::BufferGl0Inv
-            | Opcode::BufferGl1Inv
             | Opcode::SEndpgm
             | Opcode::SBranch
             | Opcode::SCbranchScc0
@@ -3970,6 +3967,19 @@ impl Translator<'_> {
                 Ok(())
             }
 
+            // SHCWAVE: memory ordering the reference emits (store completion: S_WAITCNT_VSCNT
+            // null, 0, Control.cpp:184-190 -> spirvEmitterFlow.cpp:703-709; GL0/GL1 invalidate:
+            // Memory.cpp:946-949 -> spirvEmitterFlow.cpp:711-717); see `IrOp::Barrier`
+            Opcode::SWaitcntVscnt => {
+                if inst.src0.kind == OperandKind::Null && inst.src1.value & 63 == 0 {
+                    self.ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: false, memory: true });
+                }
+                Ok(())
+            }
+            Opcode::BufferGl0Inv | Opcode::BufferGl1Inv => {
+                self.ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: false, memory: false });
+                Ok(())
+            }
             Opcode::SBarrier => {
                 self.ir.emit(
                     bb,

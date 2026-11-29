@@ -88,3 +88,58 @@ fn buffer_elements_only_for_live_buffers() {
     // one element: one offset dword, one size dword, one stride dword
     assert_eq!(m.shader_data_dwords, 3);
 }
+
+/// (opcode, operands) of every instruction after the 5-word header.
+fn insts(w: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    let mut out = Vec::new();
+    let mut i = 5;
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        if n == 0 || i + n > w.len() {
+            break;
+        }
+        out.push((w[i] & 0xffff, w[i + 1..i + n].to_vec()));
+        i += n;
+    }
+    out
+}
+
+/// SHCWAVE: memory ordering as the reference emits it: S_BARRIER with buffer/image memory
+/// semantics when the program writes a buffer (EmitBarrier, spirvEmitterFlow.cpp:719-739), a
+/// memory barrier after each atomic (EmitAtomicMemoryBarrier, spirvEmitterMemoryHelpers.cpp:829-842),
+/// store completion and cache invalidate (spirvEmitterFlow.cpp:703-717), and DS_CMPST as a
+/// compare-exchange (it was emitted as an add).
+#[test]
+fn memory_ordering_follows_reference() {
+    use psvi_shc_ir::{AccessFlags, AtomicOp, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x53, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_shared_memory = true;
+    ir.resources.shared_memory_bytes = 256;
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::READ, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    let old = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset: off, op: AtomicOp::CmpSwap, value: one, compare: Some(off) });
+    ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: true, memory: true });
+    ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: false, memory: true });
+    ir.emit(bb, IrType::Void, Uniformity::Uniform, IrOp::Barrier { workgroup: false, memory: false });
+    let r = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferAtomic { buffer: b0, dword_offset: off, op: AtomicOp::Add, value: old, compare: None });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: off, values: vec![r] });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    let consts: std::collections::HashMap<u32, u32> =
+        is.iter().filter(|(op, a)| *op == 43 && a.len() == 3).map(|(_, a)| (a[1], a[2])).collect();
+    let val = |id: u32| consts.get(&id).copied();
+    assert!(is.iter().any(|(op, _)| *op == 230), "DS_CMPST is an OpAtomicCompareExchange");
+    assert!(!is.iter().any(|(op, a)| *op == 234 && val(a[3]) == Some(2)), "no workgroup-scope add for DS_CMPST");
+    let ctrl: Vec<(Option<u32>, Option<u32>, Option<u32>)> =
+        is.iter().filter(|(op, _)| *op == 224).map(|(_, a)| (val(a[0]), val(a[1]), val(a[2]))).collect();
+    assert!(ctrl.contains(&(Some(2), Some(2), Some(0x948))), "S_BARRIER with buffer/image semantics: {ctrl:?}");
+    assert!(ctrl.contains(&(Some(3), Some(1), Some(0x844))), "store completion: {ctrl:?}");
+    let mem: Vec<(Option<u32>, Option<u32>)> = is.iter().filter(|(op, _)| *op == 225).map(|(_, a)| (val(a[0]), val(a[1]))).collect();
+    assert!(mem.contains(&(Some(1), Some(0x842))), "cache invalidate: {mem:?}");
+    assert!(mem.contains(&(Some(2), Some(0x108))), "LDS atomic fence: {mem:?}");
+    assert!(mem.contains(&(Some(1), Some(0x48))), "buffer atomic fence: {mem:?}");
+}
