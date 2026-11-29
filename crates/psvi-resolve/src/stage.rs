@@ -168,10 +168,15 @@ pub struct ResolveStage<'p> {
     /// Worker threads of the parallel phase (1 = the calling thread only).
     pub threads: usize,
     pub counters: StageCounters,
-    /// Nanoseconds in the parallel phase and in the post-pass (cumulative).
-    pub phase_ns: [u64; 2],
+    /// Nanoseconds in the parallel phase, in the post-pass, and in serial redos inside the
+    /// post-pass (cumulative).
+    pub phase_ns: [u64; 3],
     /// Frame of the last committed op (image-heap ageing by `OpId::frame`).
     last_frame: Option<psvi_ir::FrameIndex>,
+    /// The current batch produces stage detail.
+    detail: bool,
+    /// Called with "enable" / "disable" around each post-pass (measurement hook).
+    pub post_pass_hook: Option<fn(&str)>,
 }
 
 impl<'p> ResolveStage<'p> {
@@ -192,8 +197,10 @@ impl<'p> ResolveStage<'p> {
             direct_reads: false,
             threads: 1,
             counters: StageCounters::default(),
-            phase_ns: [0; 2],
+            phase_ns: [0; 3],
             last_frame: None,
+            detail: false,
+            post_pass_hook: None,
         })
     }
 
@@ -357,6 +364,7 @@ impl<'p> ResolveStage<'p> {
         }
         let threads = threads.min(self.workers.len().saturating_sub(1)).max(1);
         let detail = self.verify || legacy.is_some();
+        self.detail = detail;
         let t_par = std::time::Instant::now();
         // ---- parallel phase (workers 0..threads; the last worker is kept for serial redos) ----
         let heap_answers = &self.heap_answers;
@@ -405,6 +413,9 @@ impl<'p> ResolveStage<'p> {
             });
         }
         drop(rows_guard);
+        if let Some(h) = self.post_pass_hook {
+            h("enable");
+        }
         let t_post = std::time::Instant::now();
         self.phase_ns[0] += (t_post - t_par).as_nanos() as u64;
         // ---- post-pass, in item order ----
@@ -431,6 +442,9 @@ impl<'p> ResolveStage<'p> {
             ));
         }
         self.phase_ns[1] += t_post.elapsed().as_nanos() as u64;
+        if let Some(h) = self.post_pass_hook {
+            h("disable");
+        }
         results
     }
 
@@ -537,7 +551,13 @@ impl<'p> ResolveStage<'p> {
 
     /// Resolves `it` serially on worker `w` with the real heap/row state and the call linker.
     fn redo(&mut self, mem: &dyn StageMemory, it: &Item<'_>, k: u32, w: usize) {
-        let detail = true;
+        let t = std::time::Instant::now();
+        self.redo_inner(mem, it, k, w);
+        self.phase_ns[2] += t.elapsed().as_nanos() as u64;
+    }
+
+    fn redo_inner(&mut self, mem: &dyn StageMemory, it: &Item<'_>, k: u32, w: usize) {
+        let detail = self.detail;
         let mut calls = Calls {
             calls: &mut self.calls,
             shaders: &self.shaders,
@@ -659,8 +679,15 @@ impl<'p> ResolveStage<'p> {
             ResolvedKind::Draw(work)
         };
         res.out = Some(out.ops.len() as u32);
-        let reasons: Vec<psvi_ir::SafeReason> = reasons.to_vec();
-        out.push_op(it.id, it.packet, kind, &reasons);
+        let before = out.reasons.len();
+        out.reasons.extend_from_slice(reasons);
+        out.ops.push(psvi_ir::resolved::ResolvedOp {
+            id: it.id,
+            packet: it.packet,
+            kind,
+            safe: reasons.first().copied(),
+            reasons: Span32::since(&out.reasons, before),
+        });
         res
     }
 

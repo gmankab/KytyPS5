@@ -910,12 +910,26 @@ fn scale(
         let mut best = Duration::MAX;
         let mut best_pre = Duration::ZERO;
         let mut same = true;
+        // Thread count whose passes an outside perf counts (PSVI_PERF_N, default 1).
+        let counted = std::env::var("PSVI_PERF_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1usize)
+            == n
+            && std::env::var_os("PSVI_PERF_POST").is_none();
+        stage.post_pass_hook = (std::env::var_os("PSVI_PERF_POST").is_some()
+            && std::env::var("PSVI_PERF_N")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1usize)
+                == n)
+            .then_some(perf_ctl as fn(&str));
         for _ in 0..reps {
-            if n == 1 {
+            if counted {
                 perf_ctl("enable");
             }
             let (e, pre) = pass(stage, &mut out);
-            if n == 1 {
+            if counted {
                 perf_ctl("disable");
             }
             same &= out == reference;
@@ -929,12 +943,13 @@ fn scale(
         let ph = stage.phase_ns;
         let k = (reps * idx.len()).max(1) as f64;
         println!(
-            "  {n} thread(s): best wall {:.2} ms/frame = {:.2} us/op; pre-pass {:.3} us/op (best pass), parallel {:.2} us/op, post-pass {:.3} us/op (means); serial redos/op: calls {:.4} unknown {:.4} mismatch {:.4}; output identical to 1 thread: {same}",
+            "  {n} thread(s): best wall {:.2} ms/frame = {:.2} us/op; pre-pass {:.3} us/op (best pass), parallel {:.2} us/op, post-pass {:.3} us/op of which serial redos {:.3} (means); serial redos/op: calls {:.4} unknown {:.4} mismatch {:.4}; output identical to 1 thread: {same}",
             best.as_secs_f64() * 1e3,
             best.as_secs_f64() * 1e6 / idx.len().max(1) as f64,
             best_pre.as_secs_f64() * 1e6 / idx.len().max(1) as f64,
             (ph[0] - ph0[0]) as f64 / 1e3 / k,
             (ph[1] - ph0[1]) as f64 / 1e3 / k,
+            (ph[2] - ph0[2]) as f64 / 1e3 / k,
             (c.serial_calls - c0.serial_calls) as f64 / k,
             (c.serial_unknown - c0.serial_unknown) as f64 / k,
             (c.serial_mismatch - c0.serial_mismatch) as f64 / k,
