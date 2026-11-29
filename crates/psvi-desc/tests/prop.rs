@@ -110,7 +110,10 @@ fn targets_random_registers() {
             let _ = c.key();
         }
         let d = DepthTarget::decode(&cx);
-        let _ = (d.host_format(), d.key());
+        let _ = (
+            d.host_format(ash::vk::Format::D16_UNORM_S8_UINT),
+            d.key(),
+        );
         // Short register files are fine too.
         let _ = ColorTarget::decode(&cx[..r.w() as usize % 1024], 3);
         let _ = DepthTarget::decode(&cx[..r.w() as usize % 64]);

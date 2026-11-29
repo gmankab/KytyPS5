@@ -10,8 +10,9 @@ use psvi_ir::resolved::{ColorAttachment, DepthAttachment, ImageKey, ImageWindow,
 
 const DB_DEPTH_CONTROL: u32 = psvi_pm4::regs::DB_DEPTH_CONTROL;
 
-/// `None` when the draw has no attachment.
-pub fn render_targets(f: &RegFile) -> Option<RenderTargets> {
+/// `None` when the draw has no attachment. `z16_s8`: the host's format for Z16 with S8
+/// (`HostConfig::z16_stencil_format`).
+pub fn render_targets(f: &RegFile, z16_s8: ash::vk::Format) -> Option<RenderTargets> {
     let mut rt = RenderTargets::default();
     let mut extent = [u32::MAX; 2];
     let mask = f.cx(reg::CB_TARGET_MASK);
@@ -85,7 +86,7 @@ pub fn render_targets(f: &RegFile) -> Option<RenderTargets> {
             image,
             window,
             stencil_address: if has_stencil { d.stencil_read } else { 0 },
-            view_format: d.host_format().as_raw(),
+            view_format: d.host_format(z16_s8).as_raw(),
             has_depth,
             has_stencil,
             depth_read_only: d.z_read_only || !(z_enable && z_write),
@@ -105,6 +106,22 @@ mod tests {
 
     #[test]
     fn no_attachments_without_targets() {
-        assert_eq!(render_targets(&RegFile::default()), None);
+        let f = ash::vk::Format::D16_UNORM_S8_UINT;
+        assert_eq!(render_targets(&RegFile::default(), f), None);
+    }
+
+    #[test]
+    fn z16_stencil_view_format_is_the_hosts() {
+        use ash::vk::Format as F;
+        let mut r = RegFile::default();
+        // DB_Z_INFO (0x10) Z16, DB_STENCIL_INFO (0x11) S8, a 64x64 target.
+        r.cx[0x10] = 1;
+        r.cx[0x11] = 1;
+        r.cx[0x7] = 63 | (63 << 16);
+        for host in [F::D16_UNORM_S8_UINT, F::D24_UNORM_S8_UINT] {
+            let d = render_targets(&r, host).unwrap().depth.unwrap();
+            assert_eq!(d.view_format, host.as_raw());
+            assert!(d.has_depth && d.has_stencil);
+        }
     }
 }

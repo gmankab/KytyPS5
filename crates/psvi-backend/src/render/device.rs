@@ -29,6 +29,18 @@ use super::heap::{HeapDevice, HeapHost};
 use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
 use super::tex::{TexImage, TexSource, TexView, format_aspects};
 
+/// The device's host format for a Z16 target with S8, probed as the reference does
+/// (`psvi_desc::vkmap::z16_s8_host_format`: the first of D16S8, D24S8, D32S8 the device
+/// supports as a single-sampled 2D optimal depth target): D16S8 on RADV, D24S8 on NVIDIA.
+/// `UNDEFINED` when none is.
+pub fn z16_stencil_format(ctx: &Context) -> vk::Format {
+    psvi_desc::vkmap::z16_s8_host_format(|f| {
+        let d = ImageDesc::new_2d("z16-s8", f, 1, 1, psvi_desc::vkmap::DEPTH_TARGET_USAGE);
+        ctx.image_format_limits(&d)
+            .is_some_and(|l| l.sample_counts & vk::SampleCountFlags::TYPE_1.as_raw() != 0)
+    })
+}
+
 /// Errors of the device half.
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {

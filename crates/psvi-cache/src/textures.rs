@@ -614,10 +614,12 @@ impl<'c> TextureCache<'c> {
         Ok(e.value.obj.raw)
     }
 
-    /// The image of a depth target.
+    /// The image of a depth target. `z16_s8`: the host's format for Z16 with S8
+    /// (`psvi_desc::vkmap::z16_s8_host_format`).
     pub fn depth_target(
         &self,
         d: &psvi_desc::DepthTarget,
+        z16_s8: vk::Format,
         frame: u64,
         local: &mut LocalCounters,
     ) -> Result<vk::Image, Error> {
@@ -630,7 +632,7 @@ impl<'c> TextureCache<'c> {
             local.hits += 1;
             return Ok(h);
         }
-        let format = d.host_format();
+        let format = d.host_format(z16_s8);
         if format == vk::Format::UNDEFINED {
             return Err(self.fail(Error::Unsupported("depth format".into())));
         }

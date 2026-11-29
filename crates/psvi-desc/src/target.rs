@@ -243,8 +243,9 @@ impl DepthTarget {
         self.z_format == 0 && self.stencil_format == 0
     }
 
-    pub fn host_format(&self) -> ash::vk::Format {
-        depth_host_format(self.z_format, self.stencil_format == 1)
+    /// `z16_s8`: the host's format for Z16 with S8 (`vkmap::z16_s8_host_format`).
+    pub fn host_format(&self, z16_s8: ash::vk::Format) -> ash::vk::Format {
+        depth_host_format(self.z_format, self.stencil_format == 1, z16_s8)
     }
 
     /// Cache key of the depth surface.
@@ -312,7 +313,10 @@ mod tests {
         cx[reg::DB_DEPTH_SIZE_XY] = 1919 | (1079 << 16);
         let d = DepthTarget::decode(&cx);
         assert_eq!(d.z_read, 0x1000_0000);
-        assert_eq!(d.host_format(), ash::vk::Format::D32_SFLOAT_S8_UINT);
+        // Z32F with stencil does not depend on the host's Z16-with-stencil format.
+        for z16_s8 in crate::vkmap::Z16_S8_FORMATS {
+            assert_eq!(d.host_format(z16_s8), ash::vk::Format::D32_SFLOAT_S8_UINT);
+        }
         assert_eq!((d.width, d.height), (1920, 1080));
         assert!(d.htile_enable);
     }

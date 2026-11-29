@@ -114,6 +114,10 @@ pub struct HostConfig {
     /// (`CommandProcessor::DispatchIndirect`). Only for parity with the oracle: the arguments are
     /// GPU-written (memory class C), so production keeps such dispatches indirect (default).
     pub cpu_reads_thread_dimension_args: bool,
+    /// The host format of a Z16 target with S8 (`psvi_desc::vkmap::z16_s8_host_format`: the
+    /// device's first supported of D16S8, D24S8, D32S8). Default D16S8 (RADV); a capture
+    /// recorded on NVIDIA has D24S8 in its stored pipeline keys (`Programs::capture_host`).
+    pub z16_stencil_format: ash::vk::Format,
 }
 
 impl Default for HostConfig {
@@ -127,6 +131,7 @@ impl Default for HostConfig {
             max_mesh_payload_and_shared_memory: MIN_MESH_PAYLOAD_AND_SHARED_MEMORY,
             mesh_indirect_gpu: true,
             cpu_reads_thread_dimension_args: false,
+            z16_stencil_format: ash::vk::Format::D16_UNORM_S8_UINT,
         }
     }
 }
