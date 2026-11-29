@@ -60,6 +60,7 @@ pub mod op {
     pub const U_CONVERT: u16 = 113;
     pub const CONVERT_U_TO_PTR: u16 = 120;
     pub const BITCAST: u16 = 124;
+    pub const IS_NAN: u16 = 156;
     pub const F_NEGATE: u16 = 127;
     pub const I_ADD: u16 = 128;
     pub const F_ADD: u16 = 129;
@@ -85,6 +86,7 @@ pub mod op {
     pub const S_LESS_THAN_EQUAL: u16 = 179;
     pub const F_ORD_EQUAL: u16 = 180;
     pub const F_UNORD_NOT_EQUAL: u16 = 183;
+    pub const F_ORD_NOT_EQUAL: u16 = 182;
     pub const F_ORD_LESS_THAN: u16 = 184;
     pub const F_ORD_GREATER_THAN: u16 = 186;
     pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;
@@ -103,6 +105,9 @@ pub mod op {
     pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_EXCHANGE: u16 = 229;
     pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    pub const BIT_FIELD_INSERT: u16 = 201;
+    pub const U_MUL_EXTENDED: u16 = 151;
+    pub const S_MUL_EXTENDED: u16 = 152;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const ATOMIC_I_SUB: u16 = 235;
     pub const ATOMIC_S_MIN: u16 = 236;
@@ -146,6 +151,7 @@ pub mod glsl {
     pub const U_MAX: u32 = 41;
     pub const S_MAX: u32 = 42;
     pub const F_CLAMP: u32 = 43;
+    pub const N_CLAMP: u32 = 81;
     pub const FMA: u32 = 50;
     pub const PACK_HALF_2X16: u32 = 58;
     pub const UNPACK_HALF_2X16: u32 = 62;

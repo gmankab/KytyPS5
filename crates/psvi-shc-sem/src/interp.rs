@@ -2,7 +2,8 @@
 //
 // Every IR op is given the meaning of the SPIR-V that psvi-shc-spirv emits for it at the tested
 // commit (`Lowering::Emitter`), or the op's evident meaning (`Lowering::Intent`) for the ops the
-// emitter does not lower (it falls back to the constant 0 there, psvi-shc-spirv lib.rs `_ => c0`).
+// emitter does not lower (an unlowered op is a compile error there since bug 12 was fixed; the
+// emitter's pixel input attributes read 0 and carry a gap).
 // Results that SPIR-V / GLSL.std.450 leave undefined (shift counts >= 32, bit-field ranges past 32,
 // float-to-int conversion of NaN or out-of-range values, FMin/FMax/FClamp with a NaN operand,
 // Sqrt/InverseSqrt/Log2 of negative inputs, ...) become `Val::X(reason)` in that lane; an
@@ -55,7 +56,7 @@ impl Val {
 /// How IR ops without an emitter lowering are executed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lowering {
-    /// what psvi-shc-spirv emits (unlowered ops are the constant 0)
+    /// what psvi-shc-spirv emits
     Emitter,
     /// the op's evident meaning
     Intent,
@@ -397,14 +398,10 @@ impl<'a> Wave<'a> {
         }
     }
 
-    /// The atomic the emitter actually emits (psvi-shc-spirv lib.rs BufferAtomic: CmpSwap,
-    /// FMin, FMax fall back to OpAtomicIAdd and the comparator is dropped).
+    /// The atomic the emitter emits: the op itself (CmpSwap as OpAtomicCompareExchange; float
+    /// min/max are rejected at compile time, bug 32 fixed).
     fn emitted_buffer_atomic(&self, op: AtomicOp) -> AtomicOp {
-        if self.env.lowering == Lowering::Emitter && matches!(op, AtomicOp::CmpSwap | AtomicOp::FMin | AtomicOp::FMax) {
-            AtomicOp::Add
-        } else {
-            op
-        }
+        op
     }
 
     fn eval(&mut self, op: &IrOp, prev: Option<BlockId>, pred: Option<&[bool]>) -> Result<Option<Vec<Val>>, Trap> {
@@ -440,22 +437,11 @@ impl<'a> Wave<'a> {
             IrOp::IAdd(a, b) => self.bin(a, b, &|x, y| Val::U(u(x).wrapping_add(u(y))))?,
             IrOp::ISub(a, b) => self.bin(a, b, &|x, y| Val::U(u(x).wrapping_sub(u(y))))?,
             IrOp::IMul(a, b) => self.bin(a, b, &|x, y| Val::U(u(x).wrapping_mul(u(y))))?,
-            IrOp::IMulHiU32(a, b) => {
-                if emitter {
-                    self.all(Val::U(0))
-                } else {
-                    self.bin(a, b, &|x, y| Val::U(((u64::from(u(x)) * u64::from(u(y))) >> 32) as u32))?
-                }
-            }
-            IrOp::IMulHiI32(a, b) => {
-                if emitter {
-                    self.all(Val::U(0))
-                } else {
-                    self.bin(a, b, &|x, y| {
-                        Val::U(((i64::from(u(x) as i32) * i64::from(u(y) as i32)) >> 32) as u32)
-                    })?
-                }
-            }
+            // OpUMulExtended / OpSMulExtended high word (emitter, bug 12 fixed)
+            IrOp::IMulHiU32(a, b) => self.bin(a, b, &|x, y| Val::U(((u64::from(u(x)) * u64::from(u(y))) >> 32) as u32))?,
+            IrOp::IMulHiI32(a, b) => self.bin(a, b, &|x, y| {
+                Val::U(((i64::from(u(x) as i32) * i64::from(u(y) as i32)) >> 32) as u32)
+            })?,
             IrOp::UMin(a, b) => self.bin(a, b, &|x, y| Val::U(u(x).min(u(y))))?,
             IrOp::UMax(a, b) => self.bin(a, b, &|x, y| Val::U(u(x).max(u(y))))?,
             IrOp::SMin(a, b) => self.bin(a, b, &|x, y| Val::U((u(x) as i32).min(u(y) as i32) as u32))?,
@@ -504,9 +490,7 @@ impl<'a> Wave<'a> {
                 }
             })?,
             IrOp::BitFieldInsert { base, insert, offset, count } => {
-                if emitter {
-                    self.all(Val::U(0))
-                } else {
+                {
                     let (bs, is, os, cs) = (self.get(base)?, self.get(insert)?, self.get(offset)?, self.get(count)?);
                     (0..lanes)
                         .map(|l| match (bs[l].u(), is[l].u(), os[l].u(), cs[l].u()) {
@@ -532,26 +516,15 @@ impl<'a> Wave<'a> {
             IrOp::FMul(a, b) => self.bin(a, b, &|x, y| fb(fl(u(x)) * fl(u(y))))?,
             IrOp::FFma(a, b, c) => self.tri(a, b, c, &|x, y, z| fb(fl(u(x)).mul_add(fl(u(y)), fl(u(z)))))?,
             IrOp::FMad(a, b, c) => self.tri(a, b, c, &|x, y, z| fb(fl(u(x)) * fl(u(y)) + fl(u(z))))?,
-            // GLSL.std.450 FMin(x, y) = y < x ? y : x, FMax(x, y) = x < y ? y : x; "undefined if
-            // one of the operands is a NaN"
-            IrOp::FMin(a, b) => self.bin(a, b, &|x, y| {
-                let (p, q) = (fl(u(x)), fl(u(y)));
-                if p.is_nan() || q.is_nan() { Val::X("GLSL FMin with a NaN operand") } else if q < p { y } else { x }
-            })?,
-            IrOp::FMax(a, b) => self.bin(a, b, &|x, y| {
-                let (p, q) = (fl(u(x)), fl(u(y)));
-                if p.is_nan() || q.is_nan() { Val::X("GLSL FMax with a NaN operand") } else if p < q { y } else { x }
-            })?,
+            // the emitter's guest min/max (EmitMinMaxF32, spirvEmitterAluHelpers.cpp:96-113)
+            IrOp::FMin(a, b) => self.bin(a, b, &|x, y| Val::U(crate::model::fminmax(u(x), u(y), false)))?,
+            IrOp::FMax(a, b) => self.bin(a, b, &|x, y| Val::U(crate::model::fminmax(u(x), u(y), true)))?,
             IrOp::FAbs(a) => self.un(a, &|x| Val::U(u(x) & 0x7fff_ffff))?,
             IrOp::FNeg(a) => self.un(a, &|x| Val::U(u(x) ^ 0x8000_0000))?,
-            // GLSL FClamp(x, 0, 1): undefined for NaN
+            // NClamp(x, 0, 1): NaN -> 0 (EmitFPSaturate32, spirvEmitterAlu.cpp:291-295)
             IrOp::FClamp(a) => self.un(a, &|x| {
                 let p = fl(u(x));
-                if p.is_nan() {
-                    Val::X("GLSL FClamp of NaN")
-                } else {
-                    fb(p.clamp(0.0, 1.0))
-                }
+                if p.is_nan() { Val::U(0) } else { fb(p.clamp(0.0, 1.0)) }
             })?,
             IrOp::FRcp(a) => self.un(a, &|x| fb(1.0 / fl(u(x))))?,
             // Sqrt / InverseSqrt / Log2 outside their domain: GLSL leaves them undefined, the reference
@@ -571,23 +544,10 @@ impl<'a> Wave<'a> {
                 let p = fl(u(x));
                 fb(p - p.floor())
             })?,
-            // OpConvertFToS/U: undefined when the value does not fit (incl. NaN, inf)
-            IrOp::F32ToI32(a) => self.un(a, &|x| {
-                let p = fl(u(x));
-                if p.is_nan() || p.trunc() < -2_147_483_648.0 || p.trunc() > 2_147_483_647.0 {
-                    Val::X("OpConvertFToS of NaN or out-of-range value")
-                } else {
-                    Val::U((p.trunc() as i32) as u32)
-                }
-            })?,
-            IrOp::F32ToU32(a) => self.un(a, &|x| {
-                let p = fl(u(x));
-                if p.is_nan() || p.trunc() < 0.0 || p.trunc() > 4_294_967_295.0 {
-                    Val::X("OpConvertFToU of NaN or out-of-range value")
-                } else {
-                    Val::U(p.trunc() as u32)
-                }
-            })?,
+            // the emitter clamps before OpConvertFTo* (saturating, NaN -> 0; EmitF32ToU32,
+            // spirvEmitterAlu.cpp:61-79)
+            IrOp::F32ToI32(a) => self.un(a, &|x| Val::U(crate::model::cvt_f32_to_int(u(x), true)))?,
+            IrOp::F32ToU32(a) => self.un(a, &|x| Val::U(crate::model::cvt_f32_to_int(u(x), false)))?,
             IrOp::I32ToF32(a) => self.un(a, &|x| fb(u(x) as i32 as f32))?,
             IrOp::U32ToF32(a) => self.un(a, &|x| fb(u(x) as f32))?,
             IrOp::F32ToF16(a) => {
@@ -714,9 +674,11 @@ impl<'a> Wave<'a> {
                     let mut bad = None;
                     for (i, wi) in w.iter_mut().enumerate().take(usize::from(count.max(1))) {
                         let byte = (u64::from(o) + i as u64) * 4;
+                        // the emitter checks each element against the bound range: 0 past it
+                        // (spirvEmitterMemory.cpp:510-520, ReadConstBuffer :2232-2237)
                         if byte + 4 > size {
-                            bad = Some("buffer load past the descriptor's range (SPIR-V runtime-array access out of bounds)");
-                            break;
+                            *wi = 0;
+                            continue;
                         }
                         match self.env.mem.read_u32(base + byte) {
                             Some(v) => *wi = v,
@@ -750,7 +712,11 @@ impl<'a> Wave<'a> {
                     let o = off[l].u().map_err(|r| Trap(format!("buffer store at an undefined offset ({r})")))?;
                     for (i, v) in vals.iter().enumerate() {
                         let byte = (u64::from(o) + i as u64) * 4;
-                        if byte + 4 > size || !self.env.mem.mapped(base + byte) {
+                        // past the bound range the emitter skips the store
+                        if byte + 4 > size {
+                            continue;
+                        }
+                        if !self.env.mem.mapped(base + byte) {
                             self.faults.push(format!("lane {l}: buffer store out of range (buffer {}, dword {})", buffer.0, u64::from(o) + i as u64));
                             continue;
                         }
@@ -767,8 +733,8 @@ impl<'a> Wave<'a> {
                 let off = self.get(dword_offset)?.clone();
                 let val = self.get(value)?.clone();
                 let cmp = match compare {
-                    Some(c) if !emitter => Some(self.get(c)?.clone()),
-                    _ => None,
+                    Some(c) => Some(self.get(c)?.clone()),
+                    None => None,
                 };
                 let mut out = vec![Val::U(0); lanes];
                 for l in 0..lanes {
@@ -777,9 +743,9 @@ impl<'a> Wave<'a> {
                     }
                     let o = off[l].u().map_err(|r| Trap(format!("buffer atomic at an undefined offset ({r})")))?;
                     let byte = u64::from(o) * 4;
+                    // past the bound range the emitter skips the atomic and returns 0
                     if byte + 4 > size {
-                        self.faults.push(format!("lane {l}: buffer atomic out of range"));
-                        out[l] = Val::X("buffer atomic out of range");
+                        out[l] = Val::U(0);
                         continue;
                     }
                     let old = self.env.mem.read_u32(base + byte).unwrap_or(0);
@@ -789,6 +755,34 @@ impl<'a> Wave<'a> {
                     out[l] = Val::U(old);
                 }
                 out
+            }
+            // a flattened-SRT word: the walker's read of the slot's address (48-bit, as scalar
+            // reads address memory)
+            IrOp::SrtRead { slot } => {
+                let mut vals: Vec<u32> = Vec::new();
+                let mut res = Val::X("flattened-SRT slot not evaluable");
+                for (k, sl) in self.ir.srt_slots.iter().enumerate().take(slot as usize + 1) {
+                    let user = |r: u32| self.env.user.get(r as usize).copied().unwrap_or(0);
+                    let (Some(lo), Some(hi)) = (sl.lo.eval(&user, &vals), sl.hi.eval(&user, &vals)) else { break };
+                    let addr = ((u64::from(hi & 0xffff) << 32) | u64::from(lo)).wrapping_add(u64::from(sl.byte_offset));
+                    let Some(v) = self.env.mem.read_u32(addr) else {
+                        res = Val::X("flattened-SRT read from unmapped guest memory");
+                        break;
+                    };
+                    vals.push(v);
+                    if k == slot as usize {
+                        res = Val::U(v);
+                    }
+                }
+                self.all(res)
+            }
+            // the specialization's stride, which matches the bound V#'s (dword1 [29:16])
+            IrOp::BufferStride { buffer } => {
+                let res = self.ir.resources.buffers.get(buffer.0 as usize).map(|r| r.source.clone());
+                match res.map(|src| self.descriptor(&src, 4)) {
+                    Some(Ok(d)) => self.all(Val::U((d[1] >> 16) & 0x3fff)),
+                    _ => self.all(Val::X("buffer stride: descriptor not readable")),
+                }
             }
             IrOp::DeviceAddrLoad { addr_lo, addr_hi, byte_offset, count } => {
                 let (lo, hi) = (self.get(addr_lo)?.clone(), self.get(addr_hi)?.clone());

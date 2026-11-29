@@ -61,6 +61,56 @@ pub struct EmittedModule {
 }
 
 /// Emits SPIR-V 1.5 binary from an [`IrProgram`] under `profile`.
+/// Guest V_MIN/V_MAX_F32: a NaN source gives the other source (src0 when both are NaN), -0 is
+/// below +0, and the result is always the exact bits of one source (reference EmitMinMaxF32,
+/// spirvEmitterAluHelpers.cpp:96-113). GLSL FMin/FMax are undefined for NaN operands.
+#[allow(clippy::too_many_arguments)]
+fn emit_guest_min_max(
+    b: &mut SpirvBuilder,
+    ty_f32: u32,
+    ty_u32: u32,
+    ty_bool: u32,
+    c0: u32,
+    c_abs: u32,
+    lhs: u32,
+    rhs: u32,
+    max: bool,
+) -> u32 {
+    let un = |b: &mut SpirvBuilder, opc: u16, ty: u32, a: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, a]);
+        id
+    };
+    let lb = un(b, op::BITCAST, ty_u32, lhs);
+    let rb = un(b, op::BITCAST, ty_u32, rhs);
+    let bin = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x, y]);
+        id
+    };
+    let either = bin(b, op::BITWISE_OR, ty_u32, lb, rb);
+    let mag = bin(b, op::BITWISE_AND, ty_u32, either, c_abs);
+    let both_zero = bin(b, op::I_EQUAL, ty_bool, mag, c0);
+    let zero_bits = if max { bin(b, op::BITWISE_AND, ty_u32, lb, rb) } else { either };
+    let keep = bin(b, if max { op::F_ORD_GREATER_THAN_EQUAL } else { op::F_ORD_LESS_THAN }, ty_bool, lhs, rhs);
+    let sel = |b: &mut SpirvBuilder, ty: u32, c: u32, t: u32, f: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty, id, c, t, f]);
+        id
+    };
+    let ordered = sel(b, ty_u32, keep, lb, rb);
+    let numeric = sel(b, ty_u32, both_zero, zero_bits, ordered);
+    let rnan = {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::IS_NAN, &[ty_bool, id, rhs]);
+        id
+    };
+    let bits = sel(b, ty_u32, rnan, lb, numeric);
+    let id = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, bits]);
+    id
+}
+
 pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule, SafeReason> {
     let model = match ir.stage {
         Stage::Compute => exec_model::GL_COMPUTE,
@@ -118,6 +168,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
     let ty_v4f32 = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v4f32, ty_f32, 4]);
+    // result of OpUMulExtended / OpSMulExtended
+    let ty_u32_pair = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[ty_u32_pair, ty_u32, ty_u32]);
     let ty_fn_void = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FUNCTION, &[ty_fn_void, ty_void]);
 
@@ -1118,15 +1171,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     b.decorate(id, deco::NO_CONTRACTION, &[]);
                     id
                 }
-                IrOp::FMin(a, rhs) => {
-                    let id = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_MIN, get(*a, &val_map), get(*rhs, &val_map)]);
-                    id
-                }
-                IrOp::FMax(a, rhs) => {
-                    let id = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_MAX, get(*a, &val_map), get(*rhs, &val_map)]);
-                    id
+                IrOp::FMin(a, rhs) | IrOp::FMax(a, rhs) => {
+                    let c_abs = get_const_u32(&mut b, &mut u32_consts, 0x7fff_ffff);
+                    let max = matches!(inst.op, IrOp::FMax(..));
+                    emit_guest_min_max(&mut b, ty_f32, ty_u32, ty_bool, c0, c_abs, get(*a, &val_map), get(*rhs, &val_map), max)
                 }
                 IrOp::FAbs(a) => {
                     let id = b.alloc_id();
@@ -1140,7 +1188,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 }
                 IrOp::FClamp(a) => {
                     let id = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_CLAMP, get(*a, &val_map), c_f0, c_f1]);
+                    // DX10 clamp: NaN -> 0 (reference EmitFPSaturate32, spirvEmitterAlu.cpp:291-295)
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::N_CLAMP, get(*a, &val_map), c_f0, c_f1]);
                     id
                 }
                 IrOp::FRcp(a) => {
@@ -1203,16 +1252,33 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::FRACT, get(*a, &val_map)]);
                     id
                 }
-                IrOp::F32ToI32(a) => {
-                    let si = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_F_TO_S, &[ty_i32, si, get(*a, &val_map)]);
+                IrOp::F32ToI32(a) | IrOp::F32ToU32(a) => {
+                    // saturating truncation, NaN -> 0 (reference EmitF32ToU32,
+                    // spirvEmitterAlu.cpp:61-79): clamp keeps OpConvertFTo* defined
+                    let signed = matches!(inst.op, IrOp::F32ToI32(_));
+                    let src = get(*a, &val_map);
+                    let lo = get_f32_const(&mut b, &mut f32_consts, if signed { 0xcf00_0000 } else { 0 });
+                    let hi = get_f32_const(&mut b, &mut f32_consts, if signed { 0x4eff_ffff } else { 0x4f7f_ffff });
+                    let lim = get_f32_const(&mut b, &mut f32_consts, if signed { 0x4f00_0000 } else { 0x4f80_0000 });
+                    let sat = get_const_u32(&mut b, &mut u32_consts, if signed { 0x7fff_ffff } else { 0xffff_ffff });
+                    let clamped = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, clamped, glsl_ext, glsl::N_CLAMP, src, lo, hi]);
+                    let conv = b.alloc_id();
+                    if signed {
+                        let si = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_F_TO_S, &[ty_i32, si, clamped]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, conv, si]);
+                    } else {
+                        SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_F_TO_U, &[ty_u32, conv, clamped]);
+                    }
+                    let above = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_GREATER_THAN_EQUAL, &[ty_bool, above, src, lim]);
+                    let high = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, high, above, sat, conv]);
+                    let nan = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::IS_NAN, &[ty_bool, nan, src]);
                     let id = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, id, si]);
-                    id
-                }
-                IrOp::F32ToU32(a) => {
-                    let id = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_F_TO_U, &[ty_u32, id, get(*a, &val_map)]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, nan, c0, high]);
                     id
                 }
                 IrOp::I32ToF32(a) => {
@@ -1535,12 +1601,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         AtomicOp::And => Some(op::ATOMIC_AND),
                         AtomicOp::Or => Some(op::ATOMIC_OR),
                         AtomicOp::Xor => Some(op::ATOMIC_XOR),
+                        AtomicOp::CmpSwap => Some(op::ATOMIC_COMPARE_EXCHANGE),
                         _ => None,
                     };
-                    let Some(spv_op) = spv_op.filter(|_| compare.is_none()) else {
-                        gaps.insert(format!("buffer atomic {atomic_op:?} not lowered (bug 32)"));
-                        val_map.insert(inst.id, c0);
-                        continue;
+                    let Some(spv_op) = spv_op else {
+                        // float min/max need a CAS loop: never an integer substitute
+                        return Err(SafeReason::SpirvEmit(format!("buffer atomic {atomic_op:?} has no lowering")));
                     };
                     let elem = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
                     let c_buf = get_const_u32(&mut b, &mut u32_consts, buffer.0);
@@ -1552,7 +1618,13 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let ptr = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
                     let v = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, v, ptr, c1, c0, get(*value, &val_map)]);
+                    if *atomic_op == AtomicOp::CmpSwap {
+                        // OpAtomicCompareExchange: Value = new data, Comparator = compare
+                        let cmp = compare.map_or(c0, |c| get(c, &val_map));
+                        SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, v, ptr, c1, c0, c0, get(*value, &val_map), cmp]);
+                    } else {
+                        SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, v, ptr, c1, c0, get(*value, &val_map)]);
+                    }
                     close_selection(&mut b, merge_l);
                     let r = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
@@ -1704,7 +1776,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     dword_offset,
                     op: atomic_op,
                     value,
-                    ..
+                    compare,
                 } => {
                     let off = get(*dword_offset, &val_map);
                     let ptr = b.alloc_id();
@@ -1738,14 +1810,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         AtomicOp::And => op::ATOMIC_AND,
                         AtomicOp::Or => op::ATOMIC_OR,
                         AtomicOp::Xor => op::ATOMIC_XOR,
-                        _ => op::ATOMIC_I_ADD,
+                        AtomicOp::CmpSwap => op::ATOMIC_COMPARE_EXCHANGE,
+                        // float min/max need a CAS loop or SPV_EXT_shader_atomic_float_min_max;
+                        // never an integer add
+                        other => {
+                            return Err(SafeReason::SpirvEmit(format!("buffer atomic {other:?} has no lowering")));
+                        }
                     };
                     let id = b.alloc_id();
-                    SpirvBuilder::emit_into(
-                        &mut b.functions,
-                        spv_op,
-                        &[ty_u32, id, ptr, c1, c0, get(*value, &val_map)], // Device=1, Relaxed=0
-                    );
+                    if *atomic_op == AtomicOp::CmpSwap {
+                        // OpAtomicCompareExchange: Value = new data, Comparator = compare
+                        let cmp = compare.map(|c| get(c, &val_map)).unwrap_or(c0);
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            spv_op,
+                            &[ty_u32, id, ptr, c1, c0, c0, get(*value, &val_map), cmp],
+                        );
+                    } else {
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            spv_op,
+                            &[ty_u32, id, ptr, c1, c0, get(*value, &val_map)], // Device=1, Relaxed=0
+                        );
+                    }
                     id
                 }
                 IrOp::SharedLoad { byte_offset } => {
@@ -2350,12 +2437,33 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::KILL, &[]);
                     0
                 }
+                IrOp::IMulHiU32(a, rhs) | IrOp::IMulHiI32(a, rhs) => {
+                    // high word of the 64-bit product (reference EmitMulHigh,
+                    // spirvEmitterAlu.cpp:40-55); was the constant 0
+                    let opc = if matches!(inst.op, IrOp::IMulHiI32(..)) { op::S_MUL_EXTENDED } else { op::U_MUL_EXTENDED };
+                    let pair = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_u32_pair, pair, get(*a, &val_map), get(*rhs, &val_map)]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, id, pair, 1]);
+                    id
+                }
+                IrOp::BitFieldInsert { base, insert, offset, count } => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_INSERT, &[ty_u32, id, get(*base, &val_map), get(*insert, &val_map), get(*offset, &val_map), get(*count, &val_map)]);
+                    id
+                }
+                // Pixel inputs are not lowered yet (the input info's interpolation layout is not
+                // consumed): an explicit gap, so the module is never used, but its resources and
+                // interface still measure. Not silent: the module carries the gap.
+                IrOp::LoadInputAttr { .. } => {
+                    gaps.insert("pixel input attribute not lowered (reads 0)".into());
+                    c_f0
+                }
+                // an IR op without a lowering must not silently become the constant 0 (bug 12)
                 other => {
-                    // no lowering: the value reads as 0 (bug 12 class)
                     let name = format!("{other:?}");
                     let name = name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string();
-                    gaps.insert(format!("IR op without a lowering: {name}"));
-                    c0
+                    return Err(SafeReason::SpirvEmit(format!("IR op without a SPIR-V lowering: {name}")));
                 }
             };
 
