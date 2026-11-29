@@ -1941,7 +1941,9 @@ impl Translator<'_> {
     /// The value lane `lane` of `v` holds when a chain of V_WRITELANEs (through Phis whose
     /// incoming chains all agree) wrote it; `None` when unknown.
     fn written_lane(&self, v: ValueId, lane: u32, memo: &mut HashMap<ValueId, Option<ValueId>>, depth: u32) -> Option<ValueId> {
-        if depth > 64 {
+        // SHCBIND (speed only): without any V_WRITELANE nothing resolves to a written lane; the
+        // Phi search below scans the whole program per call (quadratic on large programs)
+        if depth > 64 || self.writelanes.is_empty() {
             return None;
         }
         if let Some(&r) = memo.get(&v) {
