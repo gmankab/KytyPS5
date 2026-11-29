@@ -164,6 +164,7 @@ pub mod cap {
 /// SPIR-V storage classes.
 pub mod storage {
     pub const UNIFORM_CONSTANT: u32 = 0;
+    pub const FUNCTION: u32 = 7;
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 3;
     pub const WORKGROUP: u32 = 4;

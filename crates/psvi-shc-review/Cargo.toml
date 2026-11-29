@@ -1,0 +1,13 @@
+[package]
+name = "psvi-shc-review"
+description = "Review harness: corpus parity, dumps and structural comparison of psvi-shc against the reference translator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+psvi-shader = { path = "../psvi-shader" }
+psvi-shc = { path = "../psvi-shc" }
+psvi-capture = { path = "../psvi-capture" }
