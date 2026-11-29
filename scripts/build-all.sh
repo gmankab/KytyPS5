@@ -51,27 +51,20 @@ if [ ! -f "$build/build.ninja" ]; then
     -DKYTY_ENABLE_LTO=$lto "${launch[@]}" "${linker[@]}"
 fi
 
-run nice -n 19 ninja -C "$build" -j"$jobs" kyty_emulator
-
-# The translator library goes into the backend's shared library, so it is built position-independent
-# in its own build directory (same sources; the emulator binary itself is not affected).
-libbuild=$build-pic
+# The translator library is built position-independent by default on emulator versions that carry it
+# (it goes into the backend's shared library); the list is captured first because with pipefail
+# `grep -q` closing the pipe early would fail the test.
+targets=(kyty_emulator)
 have_lib=0
-# The list is captured first: with pipefail, `grep -q` closing the pipe early would fail the test.
 if [ $print = 0 ]; then
   all_targets=$(ninja -C "$build" -t targets all 2>/dev/null || true)
-  grep -q '^kyty_shader_bundle:' <<<"$all_targets" && have_lib=1
+  if grep -q '^kyty_shader_bundle:' <<<"$all_targets"; then targets+=(kyty_shader_bundle); have_lib=1; fi
 fi
+run nice -n 19 ninja -C "$build" -j"$jobs" "${targets[@]}"
+
 cargo_env=()
 if [ $have_lib = 1 ]; then
-  if [ ! -f "$libbuild/build.ninja" ]; then
-    run cmake -S "$src" -B "$libbuild" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-      -DKYTY_ENABLE_LTO=OFF "${launch[@]}" "${linker[@]}"
-  fi
-  run nice -n 19 ninja -C "$libbuild" -j"$jobs" kyty_shader_bundle
-  inc=$src/src/graphics/shader_capi
-  cargo_env=(KYTY_SHADER_LIB_DIR="$libbuild" KYTY_SHADER_INCLUDE_DIR="$inc")
+  cargo_env=(KYTY_SHADER_LIB_DIR="$build" KYTY_SHADER_INCLUDE_DIR="$src/src/graphics/shader_capi")
 else
   echo "note: this emulator checkout has no translator library target; PSVI is built without it"
 fi
