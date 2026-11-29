@@ -253,6 +253,8 @@ pub struct HeapDevice {
     pub vram_bytes: u64,
     pub host_bytes: u64,
     pub host_images: u64,
+    /// The upload staging buffer in system RAM ([`MemoryClass::UploadSystem`]).
+    pub staging_system_ram: bool,
 }
 
 impl HeapDevice {
@@ -373,6 +375,11 @@ impl HeapDevice {
         let images = &self.images;
         let texs = &table.images;
         let mut chunks = 0u64;
+        let staging_class = if self.staging_system_ram {
+            MemoryClass::UploadSystem
+        } else {
+            MemoryClass::Upload
+        };
         let mut flush = |staging: &Option<Buffer>,
                          pending: &mut Vec<(usize, Vec<vk::BufferImageCopy>)>,
                          fill: &mut u64|
@@ -547,7 +554,7 @@ impl HeapDevice {
                                 name: "heap-staging",
                                 size: need.max(UPLOAD_CHUNK),
                                 usage: vk::BufferUsageFlags::TRANSFER_SRC,
-                                class: MemoryClass::Upload,
+                                class: staging_class,
                             },
                         )
                         .map_err(|x| e("staging", x.to_string()))?,
