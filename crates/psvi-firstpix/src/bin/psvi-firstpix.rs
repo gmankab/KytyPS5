@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>]
-//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--bda-pages FILE] [--list]`
+//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--bda-pages FILE] [--list]`
 //!
 //! Runs golden pass N of the trace through PSVI's own stages (scan, resolve, pipelines from the
 //! shader store, descriptors, plan, record) on the device and compares every target with the
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory] [--accept-modules ID,...] [--omit-ops A-B,...] [--late-cpu-memory] [--split-ops N]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory] [--accept-modules ID,...] [--omit-ops A-B,...] [--late-cpu-memory] [--split-ops N]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -142,6 +142,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The harness's own repeat timing (last batch submitted again) faulted the GPU at "repeat
+    // timing run 2" and times the harness's rendering path, which the shared renderer replaced:
+    // timing runs go through `psvi-render-replay --repeat N` (and its GPU timestamps).
+    if flag("--repeat") {
+        eprintln!("--repeat was removed from psvi-firstpix: use psvi-render-replay --repeat N (the shared renderer)");
+        return ExitCode::from(2);
+    }
     let cfg = RunConfig {
         pass,
         out: arg("--out").map(PathBuf::from),
@@ -149,7 +156,7 @@ fn main() -> ExitCode {
         validation: !flag("--no-validation"),
         resolve_prefix: flag("--prefix"),
         tolerance: arg("--tolerance"),
-        repeat: arg("--repeat").and_then(|v| v.parse().ok()).unwrap_or(0),
+        repeat: 0,
         from,
         frame,
         bda_pages: arg("--bda-pages")

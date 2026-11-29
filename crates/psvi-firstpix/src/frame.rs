@@ -874,38 +874,28 @@ pub fn run(
     // a difference means resolve's walk read other memory than the reference's did (e.g. a
     // descriptor table the GPU writes earlier in the frame, which the CPU walk cannot see).
     let srt_diff: std::collections::HashMap<u64, String> = {
-        let mut flat: std::collections::HashMap<(u64, u32), Vec<u32>> = std::collections::HashMap::new();
-        if let Ok(b) = oracle.snapshot_bytes() {
-            let _ = psvi_oracle::for_each_snapshot(&b, |s| {
-                if let Ok(c) = s.decode_core() {
-                    flat.insert((s.op, s.slot), c.flat);
-                }
-            });
-        }
+        let flat = crate::srt::reference_srts(oracle);
         let mut out = std::collections::HashMap::new();
-        let (mut cmp, mut per_pass) = (0u32, std::collections::BTreeMap::<u32, u32>::new());
+        let (mut cmp, mut any, mut per_pass) = (0u32, 0u32, std::collections::BTreeMap::<u32, u32>::new());
         for po in &driven.ops {
             let Some(r) = &po.resolved else { continue };
+            let mut differs = false;
             for sb in &r.stages {
                 let Some(f) = flat.get(&(po.ordinal, u32::from(sb.slot))) else { continue };
                 cmp += 1;
-                if f.as_slice() != sb.flat_srt.as_slice() {
-                    let i = f.iter().zip(&sb.flat_srt).position(|(a, b)| a != b).unwrap_or(f.len().min(sb.flat_srt.len()));
+                differs |= f.flat.as_slice() != sb.flat_srt.as_slice();
+                if out.contains_key(&po.ordinal) {
+                    continue;
+                }
+                if let Some(d) = crate::srt::pointer_diff(&sb.flat_srt, f) {
                     *per_pass.entry(chain[chain_of(po.ordinal)].pass).or_default() += 1;
-                    out.entry(po.ordinal).or_insert_with(|| format!(
-                        "slot {} flat SRT differs from the reference's at word {i} of {}/{} (ours {:x?}, reference {:x?}){}",
-                        sb.slot,
-                        sb.flat_srt.len(),
-                        f.len(),
-                        &sb.flat_srt[i..sb.flat_srt.len().min(i + 6)],
-                        &f[i.min(f.len())..f.len().min(i + 6)],
-                        if po.late { ", GPU-dependent walk" } else { "" }
-                    ));
+                    out.insert(po.ordinal, crate::srt::describe(sb.slot, d, po.late));
                 }
             }
+            any += u32::from(differs);
         }
         rep.line(format!(
-            "SRT vs REFERENCE: {cmp} resolved stages compared with the oracle's flattened SRT, {} ops differ; per pass {per_pass:?}",
+            "SRT vs REFERENCE: {cmp} resolved stages compared with the oracle's flattened SRT; {any} ops differ in some word, {} in a POINTER-LIKE word (guest address); per pass {per_pass:?}",
             out.len()
         ));
         let mut v: Vec<_> = out.iter().collect();
@@ -915,7 +905,9 @@ pub fn run(
         }
         out
     };
-    let srt_strict = std::env::var_os("PSVI_FP_SRT_STRICT").is_some();
+    // On by default (a stage whose pointer words differ from the reference's can walk or write
+    // wild memory: the 2026-11-29 full device resets); `PSVI_FP_SRT_STRICT=0` turns it off.
+    let srt_strict = std::env::var("PSVI_FP_SRT_STRICT").as_deref() != Ok("0");
     for po in &driven.ops {
         let ci0 = chain_of(po.ordinal);
         if skipped[ci0].is_some() {
@@ -2250,6 +2242,7 @@ pub fn run(
     for n in &textures.notes {
         rep.line(format!("  texture note: {n}"));
     }
+    rep.line(safety::rss_line("after textures"));
     for (i, t) in textures.images.iter().enumerate() {
         rep.line(format!(
             "  texture {i} @ {:#x}: {:?} {}x{}x{} levels {} layers {} from {}",
@@ -2635,6 +2628,7 @@ pub fn run(
                 ..Default::default()
             });
         }
+        rep.line(safety::rss_line("end (no GPU)"));
         return Ok(rep);
     }
     let ctx = dev.ok_or_else(|| Error::Stage("no device".into()))?;
@@ -4941,6 +4935,7 @@ pub fn run(
         }
         rep.line("kernel log clean");
     }
+    rep.line(safety::rss_line("end"));
     Ok(rep)
 }
 

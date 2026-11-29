@@ -24,6 +24,7 @@ psvi-detile.workspace = true
 psvi-resolve = { path = "../psvi-resolve" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 psvi-shader = { path = "../psvi-shader" }
+psvi-backend = { path = "../psvi-backend", features = ["render"] }
 psvi-compile = { path = "../psvi-compile" }
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-plan = { path = "../psvi-plan" }
