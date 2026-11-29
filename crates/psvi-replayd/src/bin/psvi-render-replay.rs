@@ -2332,6 +2332,14 @@ fn main() -> ExitCode {
                                         "    buffer DIFF pass {}: {:#x}+{:#x} writers {:?}: {d} bytes differ{rv}",
                                         chain[ci].pass, x.address, x.size, x.writer_ops
                                     );
+                                    // Diagnostic `PSVI_RR_BUF_DUMP=<dir>`: both sides of every
+                                    // differing range (passNNN-<address>-psvi.bin / -gold.bin).
+                                    if let Ok(dir) = std::env::var("PSVI_RR_BUF_DUMP") {
+                                        let stem = format!("{dir}/pass{:03}-{:x}", chain[ci].pass, x.address);
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let _ = std::fs::write(format!("{stem}-psvi.bin"), g);
+                                        let _ = std::fs::write(format!("{stem}-gold.bin"), w);
+                                    }
                                 }
                             }
                         }
