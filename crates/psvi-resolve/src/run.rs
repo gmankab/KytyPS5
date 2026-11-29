@@ -1451,6 +1451,7 @@ fn scale(
 ) -> Result<bool> {
     stage.verify = false;
     stage.direct_reads = cfg.direct_stage_timing;
+    stage.skip_loads = std::env::var_os("PSVI_SKIP_LOADS").is_some();
     let mut all_same = true;
     let reader = MapReader(map);
     let idx: Vec<usize> = (0..ops.len())
@@ -1490,6 +1491,17 @@ fn scale(
     pass(stage, &mut reference);
     pass(stage, &mut reference);
     pass(stage, &mut out);
+    println!(
+        "  output per op: {:.0} spec bytes, {:.0} words, {:.1} accesses ({} B each), {:.1} stages ({} B each), {:.1} images ({} B each)",
+        out.bytes.len() as f64 / idx.len().max(1) as f64,
+        out.words.len() as f64 / idx.len().max(1) as f64,
+        out.accesses.len() as f64 / idx.len().max(1) as f64,
+        std::mem::size_of::<psvi_ir::resolved::GuestAccess>(),
+        out.stages.len() as f64 / idx.len().max(1) as f64,
+        std::mem::size_of::<psvi_ir::resolved::StageBinding>(),
+        out.images.len() as f64 / idx.len().max(1) as f64,
+        std::mem::size_of::<psvi_ir::resolved::ImageBinding>(),
+    );
     println!(
         "SCALING frame {tf}: {} ops ({} emitted); 1-thread passes repeat exactly: {}",
         idx.len(),

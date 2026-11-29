@@ -190,6 +190,9 @@ pub struct ResolveStage<'p> {
     /// Guest memory is mapped, resident and unprotected: the materializer dereferences table
     /// addresses directly instead of calling the reader.
     pub direct_reads: bool,
+    /// Measurement only: walks without the load list (GPU dependence is not computed; never
+    /// set this where `gpu_dependent` is consumed).
+    pub skip_loads: bool,
     /// Worker threads of the parallel phase (1 = the calling thread only).
     pub threads: usize,
     pub counters: StageCounters,
@@ -233,6 +236,7 @@ impl<'p> ResolveStage<'p> {
             workers: vec![Worker::new()?],
             verify: false,
             direct_reads: false,
+            skip_loads: false,
             threads: 1,
             counters: StageCounters::default(),
             phase_ns: [0; 3],
@@ -472,6 +476,7 @@ impl<'p> ResolveStage<'p> {
             detail,
             oracle_bytes: self.verify,
             direct_reads: self.direct_reads,
+            skip_loads: self.skip_loads,
         };
         for w in self.workers.iter_mut() {
             w.heap_ns = 0;
@@ -670,6 +675,7 @@ impl<'p> ResolveStage<'p> {
             detail,
             oracle_bytes: self.verify,
             direct_reads: self.direct_reads,
+            skip_loads: self.skip_loads,
         };
         let worker = &mut self.workers[w];
         if worker.ops.len() > 4096 {
@@ -677,8 +683,8 @@ impl<'p> ResolveStage<'p> {
         }
         shared.resolve(worker, mem, it, k, Some(&mut calls));
         // Answers the serial walk got are the latest ones.
-        let o = worker.ops.last().cloned().unwrap_or_default();
-        for e in o.heap.get(&worker.heap_log) {
+        let heap = worker.ops.last().map(|o| o.heap).unwrap_or_default();
+        for e in heap.get(&worker.heap_log) {
             if let Some(a) = &e.answer {
                 self.heap_answers
                     .insert(heap_key(&e.request), (a.clone(), e.slots));
@@ -723,7 +729,8 @@ impl<'p> ResolveStage<'p> {
         mut res: OpResult,
     ) -> OpResult {
         let w = &mut self.workers[wi];
-        let o = w.ops[oi].clone();
+        // Taken, not cloned (a WorkOp carries the draw state): each op is finished once.
+        let o = std::mem::take(&mut w.ops[oi]);
         for &(a, h) in o.hashes.get(&w.hashes) {
             self.hashes.entry(a).or_insert(h);
         }
@@ -731,7 +738,7 @@ impl<'p> ResolveStage<'p> {
         self.counters.no_program += u64::from(o.counters.no_program);
         self.counters.walk_failed += u64::from(o.counters.walk_failed);
         self.counters.live_links += u64::from(o.counters.live_links);
-        res.derive_error = o.derive_error.clone();
+        res.derive_error = o.derive_error;
         res.checks = o.checks;
         if !o.details.is_empty() {
             let s = o.details.start as usize;

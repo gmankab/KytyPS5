@@ -28,9 +28,27 @@ Memory must not change during a batch.
   module differs from the reference's is flagged (harness `--why`: the reference read values an
   earlier GPU op produced). Not a safe-lane reason (ordering is unaffected); a tier-2 GPU run
   must refuse or defer such ops until the producers completed. The flag is range-level (a
-  compute binding can cover a whole heap): `ResolveStage::gpu_pages` narrows it to pages a
-  GPU-side dirty record names (harness `--gpu-pages` uses the capture's final write-back, which
-  misses transient GPU data, so it is not complete).
+  compute binding can cover a whole heap). `ResolveStage::cpu_only` (host-provided title facts:
+  the command-chunk pool, memory class A) clips shader write ranges, which takes the flagged
+  share from 80-95% to 53-58% of ops on the five reference sets; without it the stage stays
+  conservative. `ResolveStage::gpu_pages` narrows further to pages a GPU-side dirty record
+  names (harness `--gpu-pages` uses the capture's final write-back, which misses transient GPU
+  data, so it is not complete). Completeness is checked by the harness `--late-check` (gated
+  test): every unflagged op is walked again over frame-end and capture-end memory; zero may
+  change other than through late CPU writes.
+- **Image heap**: walks are answered by `psvi-imageheap-core`'s `Mirror` (default: placeholder
+  slot address `heap::FAKE_SLOTS` for every view, so existing consumers that patch it keep
+  working; `ResolveStage::set_heap` takes a mirror with a device slot store, whose slot
+  addresses then land in the flattened SRT directly). Table changes reported through
+  `cpu_wrote` / `cp_wrote` / `memory_replaced` are applied at the next batch.
+- **Indirect dispatches with thread-dimension arguments** (production config,
+  `HostConfig::cpu_reads_thread_dimension_args = false`): the program key differs from the
+  reference's (the reference's command processor read the group counts on the CPU and
+  translated a direct dispatch), so module ids differ from the oracle by design (harness
+  `--indirect-args-gpu` shows them); an oracle-equality refusal must not apply to them.
+- **Call programs** (`StageBinding::call_link != 0`): the module is linked and compiled live by
+  the reference and never stored; a consumer has to translate it itself (library entry point
+  for emitting a linked call program still missing).
 - **Self-checks** (`SafeReason::SelfCheckFailed`, `work::check` bits): the selected module's
   stage, buffer/image counts, wave size and the mesh launch info against the op. Sampler counts
   and stage linkage from the module info are not checked (measured false alarms).
@@ -52,7 +70,12 @@ resolve every op, compare with the oracle. Env: `PSVI_CAPTURE`, `PSVI_SHADER_STO
 over frame F (memory resident) with wall time, pre/post-pass shares and byte comparison against
 the 1-thread output. `PSVI_PERF_CTL`/`PSVI_PERF_ACK` (fifo paths) bracket the measured passes for
 `perf stat --control` (`PSVI_PERF_N` picks the thread count, `PSVI_PERF_POST=1` counts only the
-post-pass). `PSVI_PROFILE_JOBS=all|heap|nonheap` replays the walks alone. `--why`: every stage
+post-pass). `PSVI_PROFILE_JOBS=all|heap|nonheap` replays the walks alone. Diagnostics: `PSVI_DUMP_OPS=ord,..`
+(oracle record, our stages, specialization diff, loads that change by the frame end with their
+newest writer, indirect-argument provenance), `PSVI_DEP_LOG=1` (which writes make ops
+GPU-dependent: writer ranges, regions), `PSVI_REDUNDANCY=1` (binding tuples equal to the
+previous op / unique per frame / recurring from the previous frame), `PSVI_SKIP_LOADS=1`
+(measurement: walks without the load list). `--why`: every stage
 that differs from the oracle is walked again over late memory (path changes followed) and
 classified by cause (`why`): late memory reproduces the oracle (region of the changed bytes:
 GPU-written by an earlier op, descriptor pools, chunk pool, other), GPU-written in the frame

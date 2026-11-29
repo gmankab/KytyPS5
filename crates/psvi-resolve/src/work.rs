@@ -80,6 +80,8 @@ pub struct Shared<'a> {
     pub oracle_bytes: bool,
     /// Memory is mapped, resident and unprotected: table reads dereference guest addresses.
     pub direct_reads: bool,
+    /// Measurement only: walks without the load list (GPU dependence is then not computed).
+    pub skip_loads: bool,
 }
 
 /// Detail of one stage (verification, timing jobs).
@@ -662,6 +664,10 @@ impl Shared<'_> {
             let input = WalkInput {
                 flags: if self.direct_reads {
                     psvi_shader::WALK_DIRECT_TABLE_READS
+                } else {
+                    0
+                } | if self.skip_loads {
+                    psvi_shader::WALK_SKIP_LOADS
                 } else {
                     0
                 },

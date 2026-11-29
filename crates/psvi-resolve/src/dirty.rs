@@ -34,15 +34,11 @@ impl GpuDirty {
         }
         let mut s = start;
         let mut e = start.saturating_add(bytes);
-        // Merge with every range that touches [s, e].
-        let touching: Vec<(u64, u64)> = self
-            .ranges
-            .range(..=e)
-            .rev()
-            .take_while(|(_, re)| **re >= s)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        for (a, b) in touching {
+        // Merge with every range that touches [s, e] (one at a time: no allocation).
+        while let Some((&a, &b)) = self.ranges.range(..=e).next_back() {
+            if b < s {
+                break;
+            }
             self.ranges.remove(&a);
             s = s.min(a);
             e = e.max(b);
