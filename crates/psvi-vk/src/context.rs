@@ -970,6 +970,22 @@ impl Context {
         self.shared.physical
     }
 
+    /// Property flags of the device's memory types, by type index (for code that allocates
+    /// outside the wrapper's allocator: [`crate::device_local_type_index`]).
+    #[must_use]
+    pub fn memory_type_flags(&self) -> Vec<vk::MemoryPropertyFlags> {
+        // SAFETY: instance and physical device are valid for the context's lifetime.
+        let mp = unsafe {
+            self.shared
+                .instance
+                .get_physical_device_memory_properties(self.shared.physical)
+        };
+        mp.memory_types_as_slice()
+            .iter()
+            .map(|t| t.property_flags)
+            .collect()
+    }
+
     /// The raw `ash` device, for code that needs a call the wrapper does not cover.
     #[must_use]
     pub fn raw_device(&self) -> &ash::Device {

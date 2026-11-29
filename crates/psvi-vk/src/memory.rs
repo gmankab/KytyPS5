@@ -22,6 +22,23 @@ pub enum MemoryClass {
     Readback,
 }
 
+/// Memory type for an optimal-tiling image allocated outside the allocator (raw
+/// `vkAllocateMemory`): the first type of `type_bits` that is device-local, the lowest allowed
+/// type when none is (software devices, where every type works). The lowest allowed bit alone
+/// is not device-local everywhere: NVIDIA lists its plain system-RAM type (heap 1, no property
+/// flags) as type 0 and allows optimal images in it. `types`: [`Context::memory_type_flags`].
+#[must_use]
+pub fn device_local_type_index(type_bits: u32, types: &[vk::MemoryPropertyFlags]) -> u32 {
+    types
+        .iter()
+        .enumerate()
+        .take(32)
+        .find(|(i, f)| {
+            type_bits & (1 << i) != 0 && f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .map_or(type_bits.trailing_zeros(), |(i, _)| i as u32)
+}
+
 /// How to create a buffer.
 #[derive(Debug, Clone)]
 pub struct BufferDesc<'a> {
@@ -403,5 +420,51 @@ impl MirrorBuffer {
     #[must_use]
     pub fn buffer(&self) -> &Buffer {
         &self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::MemoryPropertyFlags as F;
+
+    /// RTX 4070 Ti / 5060 Ti (Windows, Resizable BAR): 0 system RAM (no flags), 1 VRAM,
+    /// 2 and 3 host-visible system RAM, 4 host-visible VRAM.
+    const NVIDIA: [F; 5] = [
+        F::empty(),
+        F::DEVICE_LOCAL,
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw()),
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw() | F::HOST_CACHED.as_raw()),
+        F::from_raw(
+            F::DEVICE_LOCAL.as_raw() | F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw(),
+        ),
+    ];
+    /// RADV: 0 VRAM, 1 GTT, 2 host-visible VRAM, 3 cached GTT.
+    const RADV: [F; 4] = [
+        F::DEVICE_LOCAL,
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw()),
+        F::from_raw(
+            F::DEVICE_LOCAL.as_raw() | F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw(),
+        ),
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw() | F::HOST_CACHED.as_raw()),
+    ];
+
+    #[test]
+    fn device_local_type_skips_nvidia_system_ram_type_0() {
+        assert_eq!(device_local_type_index(0b00011, &NVIDIA), 1);
+        assert_eq!(device_local_type_index(0b10011, &NVIDIA), 1);
+        // Only system RAM allowed: the lowest allowed type, as before.
+        assert_eq!(device_local_type_index(0b00001, &NVIDIA), 0);
+    }
+
+    #[test]
+    fn device_local_type_unchanged_where_the_lowest_type_is_device_local() {
+        assert_eq!(device_local_type_index(0b1111, &RADV), 0);
+        assert_eq!(device_local_type_index(0b1110, &RADV), 2);
+        // lavapipe: one type with every flag.
+        let lvp = [F::from_raw(0xf)];
+        assert_eq!(device_local_type_index(0b1, &lvp), 0);
+        // No property list: the lowest allowed bit.
+        assert_eq!(device_local_type_index(0b100, &[]), 2);
     }
 }

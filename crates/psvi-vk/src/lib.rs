@@ -85,7 +85,7 @@ pub use image::{
     Image, ImageDesc, ImageKind, ImageView, OffscreenTarget, ViewDesc, full_mip_count, mip_extent,
 };
 pub use lifetime::{Adopted, RawObject};
-pub use memory::{Buffer, BufferDesc, MemoryClass, MirrorBuffer};
+pub use memory::{Buffer, BufferDesc, MemoryClass, MirrorBuffer, device_local_type_index};
 pub use pipeline::{
     BlendAttachment, CacheLoad, ComputePipeline, DepthState, ExecutableStats, GraphicsDesc,
     GraphicsPipeline, GraphicsPipelineDesc, Layout, MultisampleState, PipelineCache, PipelineFlags,
