@@ -790,6 +790,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // Entry point & execution mode
     let fn_main = b.alloc_id();
     b.entry_point(model, fn_main, "main", &interfaces);
+    // GCN/RDNA arithmetic preserves 32-bit signed zero, infinity and NaN (reference
+    // spirvEmitterModule.cpp:893-910: SPV_KHR_float_controls, SignedZeroInfNanPreserve 32, and 64
+    // when the program uses doubles)
+    b.extension("SPV_KHR_float_controls");
+    b.capability(4466); // SignedZeroInfNanPreserve
+    b.execution_mode(fn_main, 4461, &[32]);
+    if ir.resources.uses_float64 {
+        b.execution_mode(fn_main, 4461, &[64]);
+    }
     if ir.stage == Stage::Compute {
         b.execution_mode(
             fn_main,

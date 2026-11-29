@@ -263,6 +263,27 @@ renders correctly, pipeline creation only, validation layer on; (2) the same dra
 golden data, outputs (positions, primitive indices, counts) read back and compared with the
 reference module's for the same inputs; (3) an indirect (parameter block) module the same way.
 
+## Resource discovery fixes (SHC4, later the same day)
+
+- User data starts at the stage's user-data base SGPR (`GetUserData` carries the register; the
+  NGG/primitive vertex programs have their user SGPRs from s8): vertex resource lists 5.8% -> 72.8%.
+- A web of Phis whose only non-Phi operands are one value is that value (loop headers merge every
+  register into Phi cycles; one descriptor became several buffers), in descriptor equivalence and
+  flattened-SRT addresses.
+- V_READLANE of a lane an earlier V_WRITELANE wrote reads the written value (SGPRs spilled to VGPR
+  lanes; ReadLaneElimination.cpp), resolved after the loop Phis are complete.
+- Open: images selected from a descriptor table / the resident image heap as ONE indirect or heap
+  resource (pixel), descriptors computed in several blocks, waterfall loops.
+
+## MODE register
+
+The reference ignores the shader MODE bits. `ModeSemantics::Hardware` (`ShaderCompiler::semantics`,
+`TranslateConfig::mode`) assumes IEEE_MODE = DX10_CLAMP = 1 (the recipes do not carry the program's
+RSRC1 MODE bits) and then: no output modifier, exact round-half-up V_CVT_RPI_I32_F32 (XREF D2, D4).
+The default is the reference's. `shc-modes` (corpus census): no program writes MODE with S_SETREG
+(only hwregs 20/21 in 7 compute and 25 in 5 pixel programs), no S_DENORM_MODE / S_ROUND_MODE, and
+every compute and pixel input info has float_mode 0xc0.
+
 ## Known semantic gaps (open)
 
 Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet the reference's semantics):

@@ -20,6 +20,8 @@ pub struct Interface {
     pub push: Vec<String>,
     /// "in"/"out" + location or builtin -> type
     pub io: BTreeMap<String, String>,
+    /// the LocalSize execution mode, when declared
+    pub local_size: Option<[u32; 3]>,
 }
 
 pub fn interface(spv: &[u32]) -> Interface {
@@ -28,6 +30,7 @@ pub fn interface(spv: &[u32]) -> Interface {
     let mut types: HashMap<u32, Vec<u32>> = HashMap::new(); // id -> [opcode, operands after id]
     let mut consts: HashMap<u32, u32> = HashMap::new();
     let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // (id, ptr type, storage class)
+    let mut local_size = None;
     let mut i = 5;
     while i < spv.len() {
         let wc = (spv[i] >> 16) as usize;
@@ -50,6 +53,7 @@ pub fn interface(spv: &[u32]) -> Interface {
                 consts.insert(w[2], w[3]);
             }
             59 if wc >= 4 => vars.push((w[2], w[1], w[3])),
+            16 if wc >= 6 && w[2] == 17 => local_size = Some([w[3], w[4], w[5]]),
             _ => {}
         }
         i += wc;
@@ -81,7 +85,7 @@ pub fn interface(spv: &[u32]) -> Interface {
         }
     }
     let get = |id: u32, d: u32| deco.get(&id).and_then(|v| v.iter().find(|x| x.0 == d)).map(|x| x.1);
-    let mut out = Interface::default();
+    let mut out = Interface { local_size, ..Interface::default() };
     for (id, pty, sc) in vars {
         let pointee = types.get(&pty).and_then(|v| v.get(2)).copied().unwrap_or(0);
         match sc {
@@ -212,7 +216,9 @@ impl OwnedRecipe {
             let x = le_u32(&self.input_info, 0).unwrap_or(0);
             let y = le_u32(&self.input_info, 4).unwrap_or(0);
             let z = le_u32(&self.input_info, 8).unwrap_or(0);
-            if x > 0 && y > 0 && z > 0 && x.saturating_mul(y).saturating_mul(z) <= 1024 {
+            // each axis as given, 0 meaning 1 (reference spirvEmitterModule.cpp:912-918)
+            let [x, y, z] = [x, y, z].map(|v| v.max(1));
+            if x.saturating_mul(y).saturating_mul(z) <= 1024 {
                 compute.workgroup_size = [x, y, z];
             }
             compute.lds_size_dwords = le_u32(&self.input_info, 12).unwrap_or(0);
@@ -436,6 +442,13 @@ fn split_array(v: &str) -> (&str, Option<u32>) {
 /// the reference with the same type (built-in inputs may be omitted or added; built-in outputs
 /// must exist in the reference). Returns the first reason it is not, as a class.
 pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
+    // the backend dispatches the reference's workgroups: the local size must be the reference's
+    // (it differs where the reference runs a wave64 program as 32-lane halves)
+    if let (Some(a), Some(b)) = (pr.local_size, rf.local_size) {
+        if a != b {
+            return Some("workgroup size differs".into());
+        }
+    }
     for (k, v) in &pr.descriptors {
         let Some(r) = rf.descriptors.get(k) else {
             return Some(format!("binding (set {}, kind {}) not bound by the backend", k.0, k.1 % 58));
