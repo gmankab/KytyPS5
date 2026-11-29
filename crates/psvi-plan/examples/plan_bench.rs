@@ -59,6 +59,51 @@ fn split(f: &PlanInput, k: usize) -> Vec<PlanInput> {
     v
 }
 
+/// Redo the backend's host-only marking per batch (as the backend does when it plans per
+/// released batch): a buffer read is host-only when no GPU write up to the end of its own
+/// batch overlaps it (the written set only grows). A later batch may then write a range an
+/// earlier batch read host-only: the cross-batch case the planner must order.
+fn mark_host_only_per_batch(batches: &mut [PlanInput]) {
+    use psvi_plan::model::{Range, access_flags};
+    use std::collections::BTreeMap;
+    // Disjoint written intervals: start -> end.
+    let mut written: BTreeMap<u64, u64> = BTreeMap::new();
+    let overlaps = |w: &BTreeMap<u64, u64>, lo: u64, hi: u64| {
+        w.range(..hi).next_back().is_some_and(|(_, &e)| e > lo)
+    };
+    for b in batches.iter_mut() {
+        for x in &b.accesses {
+            if let Range::Buffer { offset, len } = x.range
+                && x.kind.writes()
+            {
+                let (mut lo, mut hi) = (offset, offset.saturating_add(len));
+                let keys: Vec<u64> = written
+                    .range(..=hi)
+                    .filter(|(_, e)| **e >= lo)
+                    .map(|(s, _)| *s)
+                    .collect();
+                for k in keys {
+                    let e = written.remove(&k).unwrap_or(k);
+                    lo = lo.min(k);
+                    hi = hi.max(e);
+                }
+                written.insert(lo, hi);
+            }
+        }
+        for x in &mut b.accesses {
+            if let Range::Buffer { offset, len } = x.range
+                && !x.kind.writes()
+            {
+                if overlaps(&written, offset, offset.saturating_add(len)) {
+                    x.flags &= !access_flags::CPU_ONLY;
+                } else {
+                    x.flags |= access_flags::CPU_ONLY;
+                }
+            }
+        }
+    }
+}
+
 /// The access distribution of one input (what the tracking structures must be sized for).
 fn print_stats(name: &str, fi: usize, f: &PlanInput) {
     use psvi_plan::model::{Range, access_flags};
@@ -254,6 +299,9 @@ fn main() {
         let mut frames = codec::decode_stream(&bytes).expect("decode stream");
         if let Some(k) = batch {
             frames = frames.iter().flat_map(|f| split(f, k)).collect();
+            if a.iter().any(|x| x == "--batch-host-only") {
+                mark_host_only_per_batch(&mut frames);
+            }
         }
         if a.iter().any(|x| x == "--no-heap") {
             // Diagnostic: the image-heap reads turned into nothing (a sampled read of no image).

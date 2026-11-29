@@ -216,6 +216,8 @@ struct OpInfo {
     buf_r: u16,
     buf_w: u16,
     heap: u16,
+    /// Stages of host-only (untracked) buffer reads.
+    host_r: u16,
     image_write: bool,
     invalid: bool,
 }
@@ -325,6 +327,15 @@ pub struct Planner {
     /// title epoch of the earliest heap read in stage `r` not ordered before stage `d` (0:
     /// none). A write of the same epoch needs no ordering (`trust`, see `heap_war_same_epoch`).
     heap_r_ep: [[u64; stage::COUNT]; stage::COUNT],
+    /// Host-only (untracked) buffer reads of earlier inputs not yet ordered before later first
+    /// GPU writes: stages, last node, and per (read stage, later stage) the epoch of the
+    /// earliest unordered one (0: none). `host_cur_*`: those of the current input.
+    host_prev_stage: u16,
+    host_prev_node: u64,
+    host_prev_ep: [[u64; stage::COUNT]; stage::COUNT],
+    host_cur_stage: u16,
+    host_cur_node: u64,
+    host_cur_ep: [u64; stage::COUNT],
     wild: Wild,
     full_node: u64,
     node_base: u64,
@@ -384,6 +395,12 @@ impl Planner {
             heap_r_stage: 0,
             heap_r_node: NO_NODE,
             heap_r_ep: [[0; stage::COUNT]; stage::COUNT],
+            host_prev_stage: 0,
+            host_prev_node: 0,
+            host_prev_ep: [[0; stage::COUNT]; stage::COUNT],
+            host_cur_stage: 0,
+            host_cur_node: 0,
+            host_cur_ep: [0; stage::COUNT],
             wild: Wild::default(),
             full_node: 0,
             node_base: 0,
@@ -484,6 +501,7 @@ impl Planner {
             self.push_empty(n, out);
         }
         self.cut(out);
+        self.carry_host_reads();
         self.node_base += out.nodes.len() as u64;
         out.stats.ops = n;
         out.count_barriers();
@@ -1510,7 +1528,11 @@ impl Planner {
                     }
                 }
                 Range::ImageHeap => info.heap |= sem.stage,
-                _ if a.flags & access_flags::CPU_ONLY != 0 && !sem.write => {}
+                _ if a.flags & access_flags::CPU_ONLY != 0 && !sem.write => {
+                    if matches!(a.range, Range::Buffer { .. }) {
+                        info.host_r |= sem.stage;
+                    }
+                }
                 Range::Buffer { offset, len } => {
                     let t = self.track(a.res, BUFFER_PLANE, false);
                     let res = a.res;
@@ -1692,6 +1714,52 @@ impl Planner {
         })
     }
 
+    /// Order a first GPU write `s` after the host-only reads of earlier inputs it is not yet
+    /// ordered after (same-epoch reads excepted under `trust`); returns the source stages.
+    fn host_war(&mut self, s: &Sub, full: u64) -> u16 {
+        if self.host_prev_node < full {
+            self.host_prev_ep = [[0; stage::COUNT]; stage::COUNT];
+        }
+        let e = self.epoch;
+        let ep = &mut self.host_prev_ep;
+        let same = self.trust
+            && stage_indices(self.host_prev_stage)
+                .all(|r| stage_indices(s.stage).all(|d| ep[r][d] == 0 || ep[r][d] == e));
+        if same {
+            return 0;
+        }
+        let mut un = 0;
+        for r in stage_indices(self.host_prev_stage) {
+            for d in stage_indices(s.stage) {
+                if ep[r][d] != 0 {
+                    un |= 1 << r;
+                    ep[r][d] = 0;
+                }
+            }
+        }
+        un
+    }
+
+    /// At the end of an input: its host-only reads become "earlier input" reads. Within one
+    /// input they cannot alias a GPU write (the backend marks a read host-only only when no
+    /// GPU write of the input or before overlaps it); a later input's first write may.
+    fn carry_host_reads(&mut self) {
+        if self.host_cur_stage == 0 {
+            return;
+        }
+        for st in stage_indices(self.host_cur_stage) {
+            for e in &mut self.host_prev_ep[st] {
+                if *e == 0 {
+                    *e = self.host_cur_ep[st];
+                }
+            }
+        }
+        self.host_prev_stage |= self.host_cur_stage;
+        self.host_prev_node = self.host_cur_node;
+        self.host_cur_stage = 0;
+        self.host_cur_ep = [0; stage::COUNT];
+    }
+
     fn apply(&mut self, i: u32, op: &Op, info: OpInfo, need_full: bool, out: &mut Plan) {
         if let Some(n) = self.open.as_mut() {
             n.gpu_ops += 1;
@@ -1762,6 +1830,29 @@ impl Planner {
                     dst_usage: s.usage,
                 },
             };
+            if s.write && !s.image && self.host_prev_stage != 0 {
+                // A first GPU write of a range (never written before): an earlier input may
+                // have read it host-only (untracked). Order it after those reads.
+                if self.tracks[s.track as usize]
+                    .segs
+                    .range(s.lo, s.hi)
+                    .any(|g| !g.written)
+                {
+                    let un = self.host_war(&s, full);
+                    if un != 0 {
+                        g.src_stage |= un;
+                        g.dst_stage |= s.stage;
+                        if explain {
+                            let seg = Seg {
+                                lo: s.lo,
+                                hi: s.hi,
+                                ..Seg::fresh(Layout::Undefined, false)
+                            };
+                            parts.push(part(HazardKind::War, &seg, un, 0, false));
+                        }
+                    }
+                }
+            }
             let tr = &mut self.tracks[s.track as usize];
             let (res, pl) = (tr.res, tr.plane);
             // Fast path: nothing to do for this access (common for repeated reads).
@@ -2060,6 +2151,15 @@ impl Planner {
                     if *e == 0 {
                         *e = epoch;
                     }
+                }
+            }
+        }
+        if info.host_r != 0 {
+            self.host_cur_stage |= info.host_r;
+            self.host_cur_node = cur;
+            for st in stage_indices(info.host_r) {
+                if self.host_cur_ep[st] == 0 {
+                    self.host_cur_ep[st] = epoch;
                 }
             }
         }
