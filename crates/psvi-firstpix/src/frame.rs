@@ -82,6 +82,18 @@ pub struct RunConfig {
     /// rendered with that result (harness shortcut, counted per pass as late-memory assisted
     /// when the result changed). Off: such ops are rendered as resolved at release.
     pub late_memory: bool,
+    /// PSVI modules that intentionally differ from the reference's (indirect thread-dimension
+    /// dispatches: indirect-argument variant) and passed the replacement rule (spirv-val, the
+    /// pass alone with validation, picture comparison): accepted despite the module mismatch.
+    /// CLI `--accept-modules id,...`.
+    pub accept_modules: Vec<u64>,
+    /// Diagnostic for single-pass runs: oracle ops left out (inclusive ranges; CLI
+    /// `--omit-ops A-B,C`). The pass's picture is then not the reference's; used to run one new
+    /// module kind alone while another kind in the same pass is still unvalidated.
+    pub omit_ops: Vec<(u64, u64)>,
+    /// Buffers hold the guest memory of the frame end for every op (the old behaviour; CLI
+    /// `--late-cpu-memory`). Default: memory as of each pass's first op (versioned pages).
+    pub late_cpu_memory: bool,
 }
 
 /// What a run produced.
@@ -186,10 +198,36 @@ impl RunReport {
     }
 }
 
-struct MapRead<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
+/// Guest memory for the arena and every other CPU read of guest bytes: the drive's map (memory
+/// as of the last op) with the first version of every page that changed during the run
+/// (`Driven::versions`), i.e. memory as of the first op; later versions are written into the
+/// arena before the pass whose first op sees them (`--late-cpu-memory`: off, frame-end memory).
+struct MapRead<'a, 'c>(
+    &'a psvi_guestmap::GuestMap<'c>,
+    Option<&'a crate::drive::MemVersions>,
+);
 impl GuestRead for MapRead<'_, '_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
-        self.0.read(addr, out)
+        let Some(v) = self.1.filter(|v| !v.is_empty()) else {
+            return self.0.read(addr, out);
+        };
+        let mut done = 0usize;
+        while done < out.len() {
+            let a = addr + done as u64;
+            let page = a & !4095;
+            let o = (a - page) as usize;
+            let n = (4096 - o).min(out.len() - done);
+            match v.get(&page).and_then(|l| l.first()) {
+                Some((_, b)) => out[done..done + n].copy_from_slice(&b[o..o + n]),
+                None => {
+                    if !self.0.read(a, &mut out[done..done + n]) {
+                        return false;
+                    }
+                }
+            }
+            done += n;
+        }
+        true
     }
 }
 
@@ -428,7 +466,10 @@ pub fn run(
     for n in &driven.notes {
         rep.line(format!("  note: {n}"));
     }
-    let mem = MapRead(&driven.map);
+    let mem = MapRead(
+        &driven.map,
+        (!cfg.late_cpu_memory).then_some(&driven.versions),
+    );
 
     let late_count = |ci: usize| {
         let r = chain.get(ci).map(|c| c.ops());
@@ -541,6 +582,57 @@ pub fn run(
     let align = 256u64;
     let mut arena = Arena::new(align);
     let mut modules = Modules::default();
+    // Call programs emitted live in the drive: spirv-val clean modules become known to binding
+    // and to the store compiler (by id); the others stay refused as missing.
+    let mut live_tr = crate::live::LiveTranslator::default();
+    let mut live_reqs: std::collections::HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>> =
+        Default::default();
+    {
+        let dir = cfg.out.as_ref().map(|o| o.join("live-spirv"));
+        if let Some(d) = &dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let (mut ok, mut bad) = (0u32, 0u32);
+        for m in driven.ops.iter().flat_map(|po| po.live.iter()) {
+            if live_reqs.contains_key(&m.id) {
+                continue;
+            }
+            let path = dir
+                .clone()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(format!("{:016x}.spv", m.id));
+            let bytes: Vec<u8> = m.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let valid = std::fs::write(&path, &bytes).is_ok()
+                && std::process::Command::new("spirv-val")
+                    .args(["--target-env", "vulkan1.3"])
+                    .arg(&path)
+                    .output()
+                    .map(|o| {
+                        if !o.status.success() {
+                            rep.line(format!(
+                                "  live module {:016x}: spirv-val failed: {}",
+                                m.id,
+                                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                            ));
+                        }
+                        o.status.success()
+                    })
+                    .unwrap_or(false);
+            if valid && live_tr.add(m) {
+                modules.insert_live(m.facts.clone());
+                live_reqs.insert(m.id, Arc::clone(&m.request));
+                ok += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        if ok + bad > 0 {
+            rep.line(format!(
+                "live call programs: {ok} modules spirv-val clean and registered, {bad} refused (SPIR-V in {})",
+                dir.as_ref().map_or("<tmp>".into(), |d| d.display().to_string())
+            ));
+        }
+    }
     let keys = pipes::store_keys(programs.store())?;
     struct Prep {
         ordinal: u64,
@@ -724,6 +816,7 @@ pub fn run(
         ));
     }
     let mut preps: Vec<Prep> = Vec::new();
+    let mut omitted = 0u32;
     let mut guard_slots: u32 = 0;
     // Frame mode: chain passes that cannot run (first reason); their targets come from golden.
     let mut skipped: Vec<Option<String>> = vec![None; chain.len()];
@@ -736,6 +829,10 @@ pub fn run(
     for po in &driven.ops {
         let ci0 = chain_of(po.ordinal);
         if skipped[ci0].is_some() {
+            continue;
+        }
+        if cfg.omit_ops.iter().any(|&(a, b)| (a..=b).contains(&po.ordinal)) {
+            omitted += 1;
             continue;
         }
         let r: Result<Option<Prep>, Error> = (|| {
@@ -975,6 +1072,9 @@ pub fn run(
                         && d.initiator & (1 << 5) != 0
                         && !matches!(d.kind, DispatchKind::Direct { .. })
                     {
+                        if cfg.accept_modules.contains(&stage_ids[i]) {
+                            continue;
+                        }
                         return Err(Error::Stage(format!(
                             "op {}: indirect thread-dimension dispatch: PSVI's indirect-argument module {:016x} differs from the reference's direct variant {:016x} by design; not yet validated alone (replacement rule)",
                             po.ordinal, stage_ids[i], sl.module_id
@@ -1750,7 +1850,7 @@ pub fn run(
                             [0, 0, 0]
                         }
                     });
-                    req = pipes::compute_request(stage_ids[0]);
+                    req = pipes::compute_request(stage_ids[0], live_reqs.get(&stage_ids[0]));
                 }
                 _ => return Ok(None),
             }
@@ -1822,6 +1922,40 @@ pub fn run(
                 preps.retain(|p| p.chain != ci0);
             }
             Err(e) => return Err(e),
+        }
+    }
+    if omitted > 0 {
+        rep.line(format!(
+            "OMITTED {omitted} ops (--omit-ops, diagnostic: pictures are not the reference's)"
+        ));
+        // GPU safety (upstream-missing at op granularity): no op left in the run may read what
+        // an omitted op writes (2026-11-29: a pass-15 run with its thread-dimension dispatches
+        // omitted timed out the gfx ring; their consumers ran on inputs nobody produced).
+        let omitted_op = |o: u64| cfg.omit_ops.iter().any(|&(a, b)| (a..=b).contains(&o));
+        let t: Vec<crate::upstream::OpTouches> = driven
+            .ops
+            .iter()
+            .filter_map(|po| {
+                po.contract
+                    .as_ref()
+                    .map(|seg| crate::upstream::touches(chain_of(po.ordinal), po.ordinal, seg))
+            })
+            .collect();
+        let lost: Vec<(u64, crate::upstream::Touch)> = t
+            .iter()
+            .filter(|o| omitted_op(o.op))
+            .flat_map(|o| o.writes.iter().map(move |w| (o.op, *w)))
+            .collect();
+        for o in t.iter().filter(|o| !omitted_op(o.op)) {
+            if let Some(r) = o.reads.iter().find_map(|r| {
+                lost.iter().find(|(wo, w)| *wo < o.op && w.overlaps(r)).map(|x| x.0)
+            }) && preps.iter().any(|p| p.ordinal == o.op)
+            {
+                return Err(Error::Stage(format!(
+                    "--omit-ops refused: op {} reads what omitted op {r} writes (upstream-missing)",
+                    o.op
+                )));
+            }
         }
     }
     // Depth textures later bound as storage were moved to their colour equivalent: sampled
@@ -2172,7 +2306,12 @@ pub fn run(
 
     let frame_mode = cfg.frame.is_some();
     let (res, end) = with_pipeline_device(&ctx, info, |pdev| -> Result<(), Error> {
-        let mut pipes = Pipes::new(Arc::clone(pdev), store2, cfg.spirv_override.clone())?;
+        let mut pipes = Pipes::new(
+            Arc::clone(pdev),
+            store2,
+            cfg.spirv_override.clone(),
+            Some(Box::new(std::mem::take(&mut live_tr))),
+        )?;
         // Pipelines (slot per distinct request).
         let mut slots: Vec<psvi_compile::store::PipelineRequest> = Vec::new();
         let mut built = Vec::new();
@@ -2252,6 +2391,37 @@ pub fn run(
             ab.write(0, &arena.bytes)
                 .map_err(|e| Error::Stage(format!("arena write: {e}")))?;
         }
+        // Versioned pages inside arena copies: (page, versions, [(arena offset of the first
+        // covered byte, first covered byte, end byte within the page)]).
+        type VerTarget<'v> = (u64, &'v Vec<(u64, Box<[u8; 4096]>)>, Vec<(u64, usize, usize)>);
+        let mut ver_targets: Vec<VerTarget<'_>> = Vec::new();
+        if !cfg.late_cpu_memory {
+            let mut copies: Vec<(u64, u64, u64)> = arena.guest_copies().to_vec();
+            copies.sort_unstable();
+            let max_len = copies.iter().map(|c| c.1).max().unwrap_or(0);
+            for (&page, list) in &driven.versions {
+                if list.len() < 2 {
+                    continue;
+                }
+                let lo = copies.partition_point(|c| c.0 + max_len <= page);
+                let mut t = Vec::new();
+                for &(a, n, off) in copies[lo..].iter().take_while(|c| c.0 < page + 4096) {
+                    if a + n <= page {
+                        continue;
+                    }
+                    let s0 = a.max(page);
+                    let e0 = (a + n).min(page + 4096);
+                    t.push((off + (s0 - a), (s0 - page) as usize, (e0 - page) as usize));
+                }
+                if !t.is_empty() {
+                    ver_targets.push((page, list, t));
+                }
+            }
+            ver_targets.sort_unstable_by_key(|t| t.0);
+        }
+        // Version applied per entry of `ver_targets` (index into its list).
+        let mut ver_applied: Vec<usize> = vec![0; ver_targets.len()];
+        let (mut ver_pages, mut ver_bytes, mut ver_inside) = (0u64, 0u64, 0u64);
         res.set_buffer(
             ARENA,
             BufferEntry {
@@ -3742,6 +3912,55 @@ pub fn run(
                 );
                 readbacks.push(rb);
             }
+            // Memory as of the pass's first op: CPU / CP changes since the version applied are
+            // written into the arena copies (the previous batch completed: host writes are
+            // safe); only the bytes that changed between the two versions, so GPU writes of
+            // earlier ops to other bytes of the page stay.
+            {
+                let first = cp.ops().start;
+                let last = cp.ops().end.saturating_sub(1);
+                let (mut pages_now, mut bytes_now) = (0u64, 0u64);
+                for (k, (_, list, tgts)) in ver_targets.iter().enumerate() {
+                    let want = list.partition_point(|v| v.0 <= first).saturating_sub(1);
+                    if list.iter().any(|v| v.0 > first && v.0 <= last) {
+                        ver_inside += 1;
+                    }
+                    let have = ver_applied[k];
+                    if want == have {
+                        continue;
+                    }
+                    let (old, new) = (&list[have].1, &list[want].1);
+                    ver_applied[k] = want;
+                    pages_now += 1;
+                    for &(off, s0, e0) in tgts {
+                        let mut j = s0;
+                        while j < e0 {
+                            if old[j] == new[j] {
+                                j += 1;
+                                continue;
+                            }
+                            let st = j;
+                            while j < e0 && old[j] != new[j] {
+                                j += 1;
+                            }
+                            let o = off + (st - s0) as u64;
+                            keep_bufs[arena_buf]
+                                .write(o, &new[st..j])
+                                .map_err(|e| Error::Stage(format!("arena version write: {e}")))?;
+                            arena.bytes[o as usize..o as usize + (j - st)].copy_from_slice(&new[st..j]);
+                            bytes_now += (j - st) as u64;
+                        }
+                    }
+                }
+                if pages_now > 0 {
+                    plog.note(&format!(
+                        "pass {} memory versions: {pages_now} pages, {bytes_now} bytes written into the arena",
+                        cp.pass
+                    ));
+                }
+                ver_pages += pages_now;
+                ver_bytes += bytes_now;
+            }
             // Image heap: descriptors of the batch's new elements, then its slot words (own
             // submit, waited: every earlier batch completed, so in-place slot writes are safe).
             if let Some(h) = gpu_heap.as_mut() {
@@ -4108,6 +4327,12 @@ pub fn run(
         ));
         if fills_applied > 0 {
             rep.line(format!("plane fills applied at draws: {fills_applied}"));
+            if !cfg.late_cpu_memory {
+                rep.line(format!(
+                    "MEMORY VERSIONS: {} versioned pages inside arena copies; {ver_pages} page updates ({ver_bytes} bytes) written at pass starts; {ver_inside} (page, pass) pairs change inside a pass (those ops see the pass-start version)",
+                    ver_targets.len()
+                ));
+            }
         }
         if meta_consumed > 0 {
             rep.line(format!(

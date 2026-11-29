@@ -74,6 +74,8 @@ pub struct PassOp {
     /// The memory point (release, frame end, capture end) was chosen by the reference's module
     /// (oracle-assisted).
     pub late_oracle_pick: bool,
+    /// Call-program modules emitted live for this op (`crate::live`), one per stage.
+    pub live: Vec<crate::live::LiveModule>,
 }
 
 /// The image heap during the drive: the mirror answers every heap acquisition again (a re-walk
@@ -197,6 +199,86 @@ pub fn mesh_from_static_key(k: &[u32]) -> (Option<MeshLaunch>, u32) {
     )
 }
 
+/// One line comparing the production (indirect-argument) result of an indirect thread-dimension
+/// dispatch with the reference's way (CPU-read arguments, direct dispatch): module ids, the
+/// static-state words that differ, and whether specialization, buffers, images, samplers and
+/// flattened SRT are equal.
+fn indirect_proof_line(
+    ord: u64,
+    ind: &psvi_resolve::stage::OpOutcome,
+    dir: &psvi_resolve::stage::OpOutcome,
+    reference: &[u64],
+) -> String {
+    let mut parts = Vec::new();
+    for a in &ind.stages {
+        let Some(b) = dir.stages.iter().find(|s| s.desc.slot == a.desc.slot) else {
+            parts.push(format!("slot {}: no direct stage", a.desc.slot));
+            continue;
+        };
+        let mid = |o: &psvi_resolve::stage::OpOutcome| {
+            o.op.as_ref()
+                .and_then(|r| r.stages.iter().find(|s| s.slot == a.desc.slot))
+                .and_then(|s| s.module_id)
+                .unwrap_or(0)
+        };
+        let (mi, md) = (mid(ind), mid(dir));
+        let r = reference.get(a.desc.slot as usize).copied().unwrap_or(0);
+        let ks: Vec<String> = (0..a.key.static_state.len().max(b.key.static_state.len()))
+            .filter(|&k| a.key.static_state.get(k) != b.key.static_state.get(k))
+            .map(|k| {
+                format!(
+                    "{k}:{:#x}->{:#x}",
+                    a.key.static_state.get(k).copied().unwrap_or(0),
+                    b.key.static_state.get(k).copied().unwrap_or(0)
+                )
+            })
+            .collect();
+        let (wa, wb) = (
+            a.walk.as_ref().and_then(|w| w.as_ref().ok()),
+            b.walk.as_ref().and_then(|w| w.as_ref().ok()),
+        );
+        let same = |f: &dyn Fn(&psvi_resolve::resolve::ResolvedStage) -> String| match (wa, wb) {
+            (Some(x), Some(y)) => {
+                if f(x) == f(y) {
+                    "="
+                } else {
+                    "DIFF"
+                }
+            }
+            _ => "n/a",
+        };
+        let rops = |o: &psvi_resolve::stage::OpOutcome| {
+            o.op.as_ref()
+                .and_then(|r| r.stages.iter().find(|s| s.slot == a.desc.slot))
+                .map(|s| {
+                    (
+                        format!("{:?}", s.buffers.iter().map(|b| (b.range.address, b.range.bytes, b.vsharp)).collect::<Vec<_>>()),
+                        format!("{:?}", s.images.iter().map(|i| i.tsharp).collect::<Vec<_>>()),
+                        format!("{:?}{:?}", s.samplers, s.flat_srt),
+                        (s.workgroup_counts, s.indirect_args),
+                    )
+                })
+        };
+        let (ra, rb) = (rops(ind), rops(dir));
+        let eq = |x: bool| if x { "=" } else { "DIFF" };
+        parts.push(format!(
+            "slot {}: indirect {mi:016x} (live call {}) / direct {md:016x} (live call {}) / reference {r:016x} [direct==reference: {}]; key words differing {:?}; specialization {}, bindings: buffers {}, images {}, samplers+flat SRT {}; dims indirect {:?} direct {:?}",
+            a.desc.slot,
+            a.live_call,
+            b.live_call,
+            md == r,
+            ks,
+            same(&|w| format!("{:?}", w.specialization)),
+            eq(ra.as_ref().map(|x| &x.0) == rb.as_ref().map(|x| &x.0)),
+            eq(ra.as_ref().map(|x| &x.1) == rb.as_ref().map(|x| &x.1)),
+            eq(ra.as_ref().map(|x| &x.2) == rb.as_ref().map(|x| &x.2)),
+            ra.as_ref().map(|x| x.3),
+            rb.as_ref().map(|x| x.3),
+        ));
+    }
+    format!("indirect proof: op {ord}: {}", parts.join("; "))
+}
+
 /// What the drive produced.
 pub struct Driven<'c> {
     pub ops: Vec<PassOp>,
@@ -207,6 +289,61 @@ pub struct Driven<'c> {
     pub notes: Vec<String>,
     /// Image-heap packets, one per batch, in order (empty without a heap).
     pub heap_packets: Vec<Packet>,
+    /// Memory as of each op: every guest page the capture's memory records or the command
+    /// processor changed from the first pass op on, with its contents before the first change
+    /// (ordinal 0) and after each change ((oracle ordinal of the first op that sees it,
+    /// contents)). `map` holds the last version.
+    pub versions: MemVersions,
+}
+
+/// Page -> versions (see [`Driven::versions`]).
+pub type MemVersions = HashMap<u64, Vec<(u64, Box<[u8; 4096]>)>>;
+
+/// Cap on the bytes kept in [`MemVersions`] (recording stops beyond it, noted).
+const VERSION_BYTES_MAX: u64 = 2 << 30;
+
+/// Records the contents of `page` before (`old`, when the page has no version yet) and after a
+/// change seen first by op `ord`.
+fn version_page(
+    v: &mut MemVersions,
+    bytes: &mut u64,
+    page: u64,
+    ord: u64,
+    old: impl FnOnce() -> Option<Box<[u8; 4096]>>,
+    new: Option<Box<[u8; 4096]>>,
+) {
+    let Some(new) = new else { return };
+    let list = v.entry(page).or_default();
+    if list.is_empty() {
+        match old() {
+            Some(o) => {
+                list.push((0, o));
+                *bytes += 4096;
+            }
+            None => {
+                v.remove(&page);
+                return;
+            }
+        }
+    }
+    let last = list.last().map(|l| (l.0, l.1 == new));
+    match last {
+        Some((_, true)) => {}
+        Some((o, false)) if o == ord && list.len() > 1 => {
+            if let Some(l) = list.last_mut() {
+                l.1 = new;
+            }
+        }
+        _ => {
+            list.push((ord, new));
+            *bytes += 4096;
+        }
+    }
+}
+
+fn read_page(map: &GuestMap<'_>, page: u64) -> Option<Box<[u8; 4096]>> {
+    let mut b = Box::new([0u8; 4096]);
+    map.read(page, &mut b[..]).then_some(b)
 }
 
 fn apply_cp(map: &GuestMap<'_>, w: &CpWrite) -> Option<(u64, u64)> {
@@ -352,6 +489,10 @@ pub fn drive<'c>(
     for m in registry.maps.values() {
         stage.register_shader(*m);
     }
+    // Memory identity (canonical addresses of aliased physical pages; `PSVI_NO_ALIASES=1`: off).
+    if std::env::var_os("PSVI_NO_ALIASES").is_none() {
+        stage.set_aliases(Some(Arc::new(psvi_guestmap::alias_map(cap))));
+    }
     // The command-chunk pool: memory no shader writes (shader write ranges are clipped against
     // it, so a binding spanning the pool does not make its constants GPU-written).
     if let Some(p) =
@@ -396,6 +537,10 @@ pub fn drive<'c>(
     let mut scratch = WalkScratch::new().map_err(|e| Error::Stage(format!("walk scratch: {e}")))?;
     let rows = psvi_resolve::heap::HeapRows::default();
     let (mut heap_stages, mut heap_row_diffs) = (0u64, 0u64);
+    let (mut live_emitted, mut live_ns, mut live_variants) = (0u64, 0u64, 0u64);
+    let mut versions: MemVersions = HashMap::new();
+    let mut versions_bytes = 0u64;
+    let indirect_proof = std::env::var_os("PSVI_FP_INDIRECT_PROOF").is_some();
     for (i, op) in ops.iter().enumerate().take(last + 1) {
         while next_seg < segs.len() && segs[next_seg].0 <= i {
             stage.add_segment(&segs[next_seg].1);
@@ -440,10 +585,28 @@ pub fn drive<'c>(
             }
             None => op.call,
         };
+        let record_ord = target.filter(|_| versions_bytes < VERSION_BYTES_MAX);
         if want_call > map.ordinal() {
+            let old_ord = map.ordinal();
             let pages = map
                 .advance(want_call)
                 .map_err(|e| Error::Stage(format!("guest map advance: {e}")))?;
+            if let Some(ord) = record_ord {
+                let before = cap.memory_at(old_ord);
+                for &p in &pages {
+                    version_page(
+                        &mut versions,
+                        &mut versions_bytes,
+                        p,
+                        ord,
+                        || {
+                            let mut b = Box::new([0u8; 4096]);
+                            before.read(p, &mut b[..]).ok().map(|_| b)
+                        },
+                        read_page(&map, p),
+                    );
+                }
+            }
             stage.cpu_wrote(&pages);
             if let Some(h) = heap {
                 heap_written(h, &map, &pages);
@@ -451,7 +614,26 @@ pub fn drive<'c>(
         }
         if let Some(si) = site_of[i] {
             while next_cp < chain.cp_writes.len() && chain.cp_writes[next_cp].before_site <= si {
-                if let Some((a, n)) = apply_cp(&map, &chain.cp_writes[next_cp].write) {
+                // Pages the write will touch: their contents before it (first change only).
+                let (wa, wn) = match &chain.cp_writes[next_cp].write {
+                    CpWrite::Data { address, bytes } => (*address, bytes.len() as u64),
+                    CpWrite::Fill { dst, bytes, .. } => (*dst, u64::from(*bytes)),
+                    CpWrite::Copy { dst, bytes, .. } => (*dst, u64::from(*bytes)),
+                };
+                let cp_pages: Vec<u64> = if record_ord.is_some() && wn > 0 && wn <= 64 << 20 {
+                    (wa & !4095..wa + wn).step_by(4096).collect()
+                } else {
+                    Vec::new()
+                };
+                let olds: Vec<Option<Box<[u8; 4096]>>> =
+                    cp_pages.iter().map(|&p| read_page(&map, p)).collect();
+                let applied = apply_cp(&map, &chain.cp_writes[next_cp].write);
+                if let (Some(ord), Some(_)) = (record_ord, applied) {
+                    for (p, o) in cp_pages.iter().zip(olds) {
+                        version_page(&mut versions, &mut versions_bytes, *p, ord, || o, read_page(&map, *p));
+                    }
+                }
+                if let Some((a, n)) = applied {
                     stage.cp_wrote(a, n);
                     if let Some(h) = heap
                         && let Ok(mut m) = h.mirror.lock()
@@ -684,6 +866,84 @@ pub fn drive<'c>(
             changed_late = key(&out) != release_key;
             late_changed += u64::from(changed_late);
         }
+        // Indirect thread-dimension dispatch of a stored program whose indirect variant was never
+        // translated (no program for resolve's key): resolve it the reference's way (direct) for
+        // the bindings, translate the indirect variant live and keep it only when its walk equals
+        // the direct one (`live::indirect_variant`); the op stays indirect (guarded arguments).
+        let mut variant_live = Vec::new();
+        if let (Some(ord), Op::Dispatch(d)) = (target, &op.op)
+            && d.initiator & (1 << 5) != 0
+            && !matches!(d.kind, psvi_ir::DispatchKind::Direct { .. })
+            && out.stages.iter().any(|s| s.walk.is_none() && !s.live_call)
+        {
+            let reader = MapReader(&map);
+            let load = |a| map.guard_load(a);
+            stage.host.cpu_reads_thread_dimension_args = true;
+            let direct = WalkerGuard::scoped(map.guard_counts(), &load, || {
+                stage.resolve_op(&reader, &inp)
+            });
+            stage.host.cpu_reads_thread_dimension_args = false;
+            match direct {
+                Ok(mut dout) => {
+                    let mut ok = dout.op.is_some();
+                    for st in out.stages.iter().filter(|s| s.walk.is_none()) {
+                        let Some(Some(Ok(dw))) = dout
+                            .stages
+                            .iter()
+                            .find(|x| x.desc.slot == st.desc.slot)
+                            .map(|x| x.walk.as_ref())
+                        else {
+                            ok = false;
+                            notes.push(format!("indirect variant: op {ord}: no direct walk"));
+                            break;
+                        };
+                        let r = WalkerGuard::scoped(map.guard_counts(), &load, || {
+                            crate::live::indirect_variant(
+                                st,
+                                dw,
+                                registry.maps.get(&st.desc.code_addr),
+                                &reader,
+                                &mut scratch,
+                                programs.profile,
+                            )
+                        });
+                        match r {
+                            Ok(Ok(m)) => {
+                                if let Some(sb) = dout
+                                    .op
+                                    .as_mut()
+                                    .and_then(|o| o.stages.iter_mut().find(|b| b.slot == st.desc.slot))
+                                {
+                                    sb.module_id = Some(m.id);
+                                    sb.workgroup_counts = st.desc.workgroup_counts;
+                                    sb.indirect_args = st.desc.indirect_args;
+                                    sb.program_key_hash = st.key_hash;
+                                }
+                                variant_live.push(m);
+                            }
+                            Ok(Err(e)) => {
+                                ok = false;
+                                notes.push(format!("indirect variant: op {ord} slot {}: {e}", st.desc.slot));
+                            }
+                            Err(e) => {
+                                ok = false;
+                                notes.push(format!("indirect variant: op {ord}: walker guard: {e}"));
+                            }
+                        }
+                    }
+                    if ok {
+                        if let Some(o) = dout.op.as_mut() {
+                            o.class = psvi_resolve::output::OpClass::Dispatch { indirect: true };
+                        }
+                        live_variants += 1;
+                        out = dout;
+                    } else {
+                        variant_live.clear();
+                    }
+                }
+                Err(e) => notes.push(format!("indirect variant: op {ord}: walker guard: {e}")),
+            }
+        }
         let resolve_ns = t_op.elapsed().as_nanos() as u64;
         let use_map: &GuestMap<'_> = &map;
         let reader = MapReader(use_map);
@@ -841,6 +1101,72 @@ pub fn drive<'c>(
                 }
             }
         }
+        // Call programs: link again over the memory resolve used and emit the module.
+        let mut live = variant_live;
+        if target.is_some()
+            && let Some(rop) = out.op.as_ref()
+        {
+            for st in out.stages.iter().filter(|s| s.live_call) {
+                let Some(id) = rop
+                    .stages
+                    .iter()
+                    .find(|s| s.slot == st.desc.slot)
+                    .and_then(|s| s.module_id)
+                else {
+                    continue;
+                };
+                let t_emit = std::time::Instant::now();
+                let r = WalkerGuard::scoped(use_map.guard_counts(), &load, || {
+                    crate::live::emit(
+                        st,
+                        id,
+                        registry.maps.get(&st.desc.code_addr),
+                        &reader,
+                        programs.profile,
+                    )
+                });
+                match r {
+                    Ok(Ok(m)) => {
+                        live_emitted += 1;
+                        live_ns += t_emit.elapsed().as_nanos() as u64;
+                        live.push(m);
+                    }
+                    Ok(Err(e)) => notes.push(format!(
+                        "live call program: op {} slot {} module {id:016x}: {e}",
+                        target.unwrap_or(0),
+                        st.desc.slot
+                    )),
+                    Err(e) => notes.push(format!(
+                        "live call program: op {} slot {}: walker guard: {e}",
+                        target.unwrap_or(0),
+                        st.desc.slot
+                    )),
+                }
+            }
+        }
+        // Diagnostic (`PSVI_FP_INDIRECT_PROOF=1`): an indirect thread-dimension dispatch resolved
+        // again as the reference did it (arguments read on the CPU, direct dispatch) and the two
+        // results compared stage by stage. Resolving twice touches the stage's GPU-written set
+        // with the same ranges (idempotent); not for production use.
+        if let (Some(ord), Op::Dispatch(d)) = (target, &op.op)
+            && indirect_proof
+            && d.initiator & (1 << 5) != 0
+            && !matches!(d.kind, psvi_ir::DispatchKind::Direct { .. })
+        {
+            stage.host.cpu_reads_thread_dimension_args = true;
+            let direct = WalkerGuard::scoped(use_map.guard_counts(), &load, || {
+                stage.resolve_op(&reader, &inp)
+            });
+            stage.host.cpu_reads_thread_dimension_args = false;
+            let reference: Vec<u64> = oracle_ops
+                .get(ord as usize)
+                .map(|r| r.slots.iter().map(|s| s.module_id).collect())
+                .unwrap_or_default();
+            match direct {
+                Ok(dout) => notes.push(indirect_proof_line(ord, &out, &dout, &reference)),
+                Err(e) => notes.push(format!("indirect proof: op {ord}: walker guard: {e}")),
+            }
+        }
         for &(a, x) in saved.iter().rev() {
             map.write(a, &x);
         }
@@ -884,6 +1210,7 @@ pub fn drive<'c>(
             late: used_late,
             late_changed: changed_late,
             late_oracle_pick,
+            live,
         });
     }
     if let (Some(h), Some(_)) = (heap, heap_batch)
@@ -895,6 +1222,24 @@ pub fn drive<'c>(
             m.table_count(),
             m.view_count(),
             m.live_elements()
+        ));
+    }
+    notes.push(format!(
+        "memory versions: {} pages changed by the capture's memory records or the CP from the first pass op on, {} versions, {} MiB{}",
+        versions.len(),
+        versions.values().map(|v| v.len()).sum::<usize>(),
+        versions_bytes >> 20,
+        if versions_bytes >= VERSION_BYTES_MAX { " (cap reached: later changes not recorded)" } else { "" }
+    ));
+    if live_variants > 0 {
+        notes.push(format!(
+            "indirect variants: {live_variants} indirect thread-dimension dispatches with a live-translated indirect module (walk equal to the direct variant's)"
+        ));
+    }
+    if live_emitted > 0 {
+        notes.push(format!(
+            "live call programs: {live_emitted} modules emitted from resolve's call link ({:.1} ms)",
+            live_ns as f64 / 1e6
         ));
     }
     if late_at.is_some() {
@@ -910,5 +1255,6 @@ pub fn drive<'c>(
         resolved_before,
         notes,
         heap_packets,
+        versions,
     })
 }

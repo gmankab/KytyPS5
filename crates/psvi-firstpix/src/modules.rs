@@ -50,7 +50,7 @@ pub struct ModFacts {
     pub rect: Vec<(u32, u32, bool)>,
 }
 
-fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
+pub(crate) fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
     let info = m
         .info()
         .map_err(|e| Error::Stage(format!("module {id:016x} info: {e}")))?;
@@ -106,6 +106,11 @@ pub struct Modules {
 }
 
 impl Modules {
+    /// Registers a module emitted live (call programs): later `get`s find it without the store.
+    pub fn insert_live(&mut self, facts: ModFacts) {
+        self.by_id.entry(facts.id).or_insert(facts);
+    }
+
     pub fn get(&mut self, store: &Store, id: u64) -> Result<&ModFacts, Error> {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.by_id.entry(id) {
             let idx = store

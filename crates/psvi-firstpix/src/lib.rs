@@ -4,6 +4,7 @@
 //!
 //! - [`drive`]: scan + resolve up to the pass (adapter to psvi-scan / psvi-resolve).
 //! - [`modules`]: compiled-module facts from the store (adapter to psvi-shader).
+//! - [`live`]: call programs emitted live from resolve's call link (feature `call-link-emit`).
 //! - [`bind`]: descriptor materialisation of a resolved stage (descriptors.cpp semantics).
 //! - [`pipes`]: pipelines through psvi-compile's store compiler.
 //! - [`contract`]: pipeline key and dynamic state from resolve's contract output.
@@ -21,6 +22,7 @@ pub mod contract;
 pub mod drive;
 pub mod frame;
 pub mod gold;
+pub mod live;
 pub mod modules;
 pub mod pipes;
 pub mod report;

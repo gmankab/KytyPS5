@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu] [--no-late-memory] [--accept-modules ID,...] [--omit-ops A-B,...] [--late-cpu-memory]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -164,6 +164,24 @@ fn main() -> ExitCode {
         oracle_key: flag("--oracle-key"),
         no_gpu: flag("--no-gpu"),
         late_memory: !flag("--no-late-memory"),
+        accept_modules: arg("--accept-modules")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        late_cpu_memory: flag("--late-cpu-memory"),
+        omit_ops: arg("--omit-ops")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|r| {
+                        let (a, b) = r.split_once('-').unwrap_or((r, r));
+                        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     // GPU shader clock sampled during the run (sysfs, every 100 ms, side thread).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

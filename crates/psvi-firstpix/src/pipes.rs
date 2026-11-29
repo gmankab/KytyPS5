@@ -49,11 +49,15 @@ impl Pipes {
         dev: Arc<PipelineDevice>,
         store: Store,
         spirv_override: Option<std::path::PathBuf>,
+        translator: Option<Box<dyn psvi_compile::translate::ModuleTranslator>>,
     ) -> Result<Self, Error> {
         let mut compiler = StoreCompiler::new(dev, store, DriverCacheConfig::default())
             .map_err(|e| Error::Stage(format!("store compiler: {e}")))?;
         if let Some(d) = spirv_override {
             compiler = compiler.with_spirv_override(d);
+        }
+        if let Some(t) = translator {
+            compiler = compiler.with_translator(t);
         }
         Ok(Self {
             compiler,
@@ -101,10 +105,13 @@ pub fn graphics_request(key: GraphicsPipelineKey, rect: &[(u32, u32, bool)]) -> 
     }
 }
 
-/// A compute request for a resolved module id.
-pub fn compute_request(module_id: u64) -> PipelineRequest {
+/// A compute request for a resolved module id (`live`: a module emitted live, see `crate::live`).
+pub fn compute_request(
+    module_id: u64,
+    live: Option<&std::sync::Arc<psvi_compile::translate::TranslateRequest>>,
+) -> PipelineRequest {
     PipelineRequest::Compute {
         module_id,
-        translate: None,
+        translate: live.cloned(),
     }
 }

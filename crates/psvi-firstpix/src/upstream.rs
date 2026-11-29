@@ -29,7 +29,7 @@ pub enum Touch {
 }
 
 impl Touch {
-    fn overlaps(&self, o: &Touch) -> bool {
+    pub fn overlaps(&self, o: &Touch) -> bool {
         match (*self, *o) {
             (Touch::AllMemory, _) | (_, Touch::AllMemory) => true,
             (Touch::AllImages, Touch::AllImages) => true,

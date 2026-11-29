@@ -33,3 +33,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 xxhash-rust.workspace = true
+
+[features]
+# Call programs emitted from resolve's call link (translator library ABI >= 1.5). Off: ABI 1.3 bundles.
+call-link-emit = ["psvi-shader/call-link-emit"]
