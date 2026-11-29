@@ -1039,6 +1039,8 @@ impl RenderSide for LiveRender<'_> {
     fn wait(&self, value: u64, timeout: Duration) -> u64 {
         match self.ctx.queue().wait(value, Some(timeout)) {
             Ok(v) => v,
+            // A bounded wait that ran out is normal (the caller polls the intake again).
+            Err(psvi_vk::VkError::Timeout(_)) => self.completed(),
             Err(e) => {
                 self.intake
                     .set_fatal(format!("live rendering: timeline wait failed: {e}"));
