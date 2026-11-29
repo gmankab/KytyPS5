@@ -3099,6 +3099,35 @@ impl RenderSide for LiveRender<'_> {
             }
             None => line,
         };
+        let line = {
+            // Cumulative: program lookups resolve could not answer and the live translations
+            // (background mode: queued / finished jobs, lookups answered "not ready").
+            let c = &self.resolve.counters;
+            let l = self.resolve.programs().live().stats();
+            format!(
+                "{line} | resolve stages={} no_program={} live_programs={} live_new_spec={} live_emit_none={} \
+                 | xlate programs={} translated={} call={} failed={} emitted={} emit_failed={} store_probes={} queued={} finished={} not_ready={} translate_ms={:.0} translate_max_ms={:.0} emit_ms={:.0} emit_max_ms={:.0}",
+                c.stages,
+                c.no_program,
+                c.live_programs,
+                c.live_new_spec,
+                c.live_emit_failed,
+                l.programs,
+                l.translated,
+                l.call_programs,
+                l.failed,
+                l.emitted,
+                l.emit_failed,
+                l.store_probes,
+                l.queued,
+                l.finished,
+                l.not_ready,
+                l.translate_ns as f64 / 1e6,
+                l.translate_max_ns as f64 / 1e6,
+                l.emit_ns as f64 / 1e6,
+                l.emit_max_ns as f64 / 1e6,
+            )
+        };
         let line = match &self.oracle {
             // Cumulative counts of the offline oracle guard.
             Some(o) => {
@@ -3264,7 +3293,21 @@ pub fn with_live<R>(
     // Ballot guards in live translations as the reference sets them for this driver.
     let ballot_guards = crate::hostfacts::ballot_guards_default(ctx);
     psvi_shader::init(ballot_guards, true).map_err(|e| format!("translator init: {e:?}"))?;
-    let programs = Programs::open(&rc.store).map_err(|e| format!("shader store: {e}"))?;
+    let mut programs = Programs::open(&rc.store).map_err(|e| format!("shader store: {e}"))?;
+    // Live translations off the resolving thread: the title cannot wait for them (its GPU
+    // watchdog ends it after about 30 s without GPU progress); a stage whose program or module
+    // is still translating is refused like a pipeline that is not compiled yet.
+    // PSVI_RESOLVE_LIVE_BACKGROUND=<threads> (default 4; 0: on the resolving thread).
+    let bg_threads = std::env::var("PSVI_RESOLVE_LIVE_BACKGROUND")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4);
+    programs.set_live_background(bg_threads);
+    log.line(&format!(
+        "PSVI-RENDER: live translation {}, background translator threads {}",
+        if programs.live_translate { "on" } else { "off" },
+        programs.live().background_threads()
+    ));
     let store_file = psvi_shader::files::store_file(&rc.store).ok_or("no .shaders file in the store")?;
     let heap_cap = programs
         .store()

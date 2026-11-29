@@ -14,12 +14,20 @@
 //!
 //! Graphics stages are not translated live: the translation input of a graphics stage (its
 //! stage input info) is not derivable from the registers yet; they stay "no program".
+//!
+//! Background mode ([`Live::set_background`], the live renderer): translations and emissions
+//! run on a pool of translator threads instead of the resolving thread; until one is done the
+//! lookup answers "not ready" (the stage has no program / module yet: the op is refused, its
+//! outputs tainted, exactly like a pipeline that is not compiled yet). A live title cannot wait:
+//! one new area brings hundreds of translations of up to seconds each, and the title's GPU
+//! watchdog ends the process after about 30 s without GPU progress. Without it (offline tools)
+//! every translation runs on the calling thread, as the reference does.
 
 use crate::programs::ModuleFacts;
 use psvi_shader::{HostProfile, Module, Plan, Program, ProgramKey, PushWindow, TranslateInput};
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 
 /// Owned translation input of a live program (what [`TranslateInput`] borrows).
 #[derive(Clone, Debug, Default)]
@@ -72,9 +80,16 @@ pub struct LiveProgram {
     pub key: ProgramKey,
     kind: OnceLock<LiveKind>,
     fast: OnceLock<Option<Arc<psvi_walk::fast::Fast>>>,
+    /// Background mode: the classification was handed to the translator pool.
+    queued: AtomicBool,
 }
 
 impl LiveProgram {
+    /// Background mode: not classified yet (the translator pool is still on it).
+    pub fn is_pending(&self) -> bool {
+        self.kind.get().is_none()
+    }
+
     pub fn kind(&self) -> Option<&LiveKind> {
         self.kind.get()
     }
@@ -140,10 +155,31 @@ pub struct LiveStats {
     /// Known programs under a specialization FindModule had no module for, answered by a
     /// stored module with the key formula's id (no emission).
     pub store_probes: u64,
+    /// Background mode: translations / emissions handed to the pool, finished by it, and
+    /// lookups answered "not ready yet".
+    pub queued: u64,
+    pub finished: u64,
+    pub not_ready: u64,
+    /// Longest single translation / emission.
+    pub translate_max_ns: u64,
+    pub emit_max_ns: u64,
+}
+
+impl Counters {
+    /// A finished pool job that translated a recipe ([`crate::programs::Programs`]).
+    pub(crate) fn recipe_job_done(&self, translate_ns: u64) {
+        self.finished.fetch_add(1, Ordering::Relaxed);
+        self.translate_max_ns.fetch_max(translate_ns, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
-struct Counters {
+pub(crate) struct Counters {
+    queued: AtomicU64,
+    finished: AtomicU64,
+    not_ready: AtomicU64,
+    translate_max_ns: AtomicU64,
+    emit_max_ns: AtomicU64,
     programs: AtomicU64,
     translated: AtomicU64,
     call_programs: AtomicU64,
@@ -159,14 +195,82 @@ struct Counters {
 
 type EmitKey = (u64, u32, u64, u32, u32);
 
+/// What an emission translates from: a program and its translation input, once known.
+pub trait ProgramSource: Send + Sync + 'static {
+    fn program(&self) -> Option<(&Program, &LiveInput)>;
+}
+
+impl ProgramSource for LiveProgram {
+    fn program(&self) -> Option<(&Program, &LiveInput)> {
+        match self.kind.get()? {
+            LiveKind::Program { program, input, .. } => Some((program, input)),
+            _ => None,
+        }
+    }
+}
+
+/// One emission (module id once emitted; `None` inside: it failed).
+#[derive(Default)]
+struct EmitCell {
+    id: OnceLock<Option<u64>>,
+    queued: AtomicBool,
+}
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// The translator threads of background mode.
+struct Pool {
+    tx: Mutex<mpsc::Sender<Job>>,
+    threads: usize,
+}
+
+impl Pool {
+    fn start(threads: usize) -> Option<Pool> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut started = 0;
+        for i in 0..threads {
+            let rx = Arc::clone(&rx);
+            let r = std::thread::Builder::new()
+                .name(format!("psvi-translate-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = match rx.lock() {
+                            Ok(g) => g.recv(),
+                            Err(e) => e.into_inner().recv(),
+                        };
+                        let Ok(job) = job else { break };
+                        // A panicking translation leaves its cell unset (the stage stays not
+                        // ready); the thread keeps serving.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+            if r.is_ok() {
+                started += 1;
+            }
+        }
+        (started > 0).then(|| Pool {
+            tx: Mutex::new(tx),
+            threads: started,
+        })
+    }
+
+    fn spawn(&self, job: Job) -> bool {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        tx.send(job).is_ok()
+    }
+}
+
 /// The live programs and the module table (owned by [`crate::programs::Programs`]).
 #[derive(Default)]
 pub struct Live {
     programs: RwLock<FxHashMap<(u64, u32), Arc<LiveProgram>>>,
     /// (key hash, flags, specialization hash, window) -> emitted module id.
-    emits: RwLock<FxHashMap<EmitKey, Arc<OnceLock<Option<u64>>>>>,
-    modules: RwLock<FxHashMap<u64, Arc<LiveModule>>>,
-    counters: Counters,
+    emits: RwLock<FxHashMap<EmitKey, Arc<EmitCell>>>,
+    modules: Arc<RwLock<FxHashMap<u64, Arc<LiveModule>>>>,
+    counters: Arc<Counters>,
+    /// Background mode (`None`: translations run on the calling thread).
+    pool: Option<Pool>,
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -177,9 +281,48 @@ fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 impl Live {
+    /// Background mode: translations and emissions run on `threads` translator threads, and
+    /// lookups answer "not ready" until they are done (0: off, on the calling thread).
+    pub fn set_background(&mut self, threads: usize) {
+        self.pool = (threads > 0).then(|| Pool::start(threads)).flatten();
+    }
+
+    /// Translator threads of background mode (0: off).
+    pub fn background_threads(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.threads)
+    }
+
+    /// Whether background mode is on.
+    pub fn background(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// Runs `job` on the translator pool (background mode); `false`: no pool, or it stopped.
+    pub(crate) fn spawn(&self, job: Job) -> bool {
+        match &self.pool {
+            Some(p) => {
+                let ok = p.spawn(job);
+                if ok {
+                    self.counters.queued.fetch_add(1, Ordering::Relaxed);
+                }
+                ok
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn note_not_ready(&self) {
+        self.counters.not_ready.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn counters_handle(&self) -> Arc<Counters> {
+        Arc::clone(&self.counters)
+    }
+
     /// The live program of this key, classified and translated on first use (by the calling
-    /// thread; concurrent callers of the same key wait for it). `input` builds the translation
-    /// input (`Err`: why there is none).
+    /// thread, concurrent callers of the same key wait for it; background mode: by the
+    /// translator pool, the program is pending until then). `input` builds the translation
+    /// input (`Err`: why there is none); it reads guest memory, so it runs on the caller.
     pub fn program(
         &self,
         key_hash: u64,
@@ -200,50 +343,62 @@ impl Live {
                         key: key(),
                         kind: OnceLock::new(),
                         fast: OnceLock::new(),
+                        queued: AtomicBool::new(false),
                     })
                 })
                 .clone()
         });
-        lp.kind.get_or_init(|| {
-            let c = &self.counters;
-            c.programs.fetch_add(1, Ordering::Relaxed);
-            let t = std::time::Instant::now();
-            let kind = classify(&lp.key, input, profile);
-            c.translate_ns
-                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            match &kind {
-                LiveKind::Program { .. } => &c.translated,
-                LiveKind::Call => &c.call_programs,
-                LiveKind::Failed(_) => &c.failed,
+        if lp.kind.get().is_some() {
+            return lp;
+        }
+        if self.pool.is_some() {
+            if !lp.queued.swap(true, Ordering::AcqRel) {
+                let inp = input();
+                let (job_lp, c) = (Arc::clone(&lp), Arc::clone(&self.counters));
+                let queued = self.spawn(Box::new(move || {
+                    job_lp
+                        .kind
+                        .get_or_init(|| classify_counted(&c, &job_lp.key, || inp, profile));
+                    c.finished.fetch_add(1, Ordering::Relaxed);
+                }));
+                if !queued {
+                    lp.kind
+                        .get_or_init(|| LiveKind::Failed("translator pool stopped".into()));
+                    return lp;
+                }
             }
-            .fetch_add(1, Ordering::Relaxed);
-            kind
-        });
+            if lp.kind.get().is_none() {
+                self.note_not_ready();
+            }
+            return lp;
+        }
+        lp.kind
+            .get_or_init(|| classify_counted(&self.counters, &lp.key, input, profile));
         lp
     }
 
     /// The module id of a translated live program under this walk's specialization and push
-    /// window, emitting the module on first use (by the calling thread). `None`: the emission
-    /// failed.
+    /// window, emitting the module on first use (by the calling thread; background mode: by the
+    /// translator pool, `None` until then). `None`: not translated, or the emission failed.
     #[allow(clippy::too_many_arguments)]
     pub fn module(
         &self,
         key_hash: u64,
-        lp: &LiveProgram,
+        lp: &Arc<LiveProgram>,
         specialization: &[u8],
         specialization_hash: u64,
         window: (u32, u32),
         profile: HostProfile,
         serial: bool,
     ) -> Option<u64> {
-        let LiveKind::Program { program, input, .. } = lp.kind.get()? else {
+        if lp.is_pending() {
+            self.note_not_ready();
             return None;
-        };
+        }
         self.module_of(
             key_hash,
             &lp.key,
-            program,
-            input,
+            lp,
             specialization,
             specialization_hash,
             window,
@@ -255,18 +410,18 @@ impl Live {
     /// [`Self::module`] for any translated program (e.g. a stored program translated from its
     /// recipe, under a specialization the store has no module for).
     #[allow(clippy::too_many_arguments)]
-    pub fn module_of(
+    pub fn module_of<S: ProgramSource>(
         &self,
         key_hash: u64,
         key: &ProgramKey,
-        program: &Program,
-        input: &LiveInput,
+        src: &Arc<S>,
         specialization: &[u8],
         specialization_hash: u64,
         window: (u32, u32),
         profile: HostProfile,
         serial: bool,
     ) -> Option<u64> {
+        let (program, input) = src.program()?;
         let ek = (
             key_hash,
             input.flags,
@@ -279,32 +434,47 @@ impl Live {
             g.get(&ek).cloned()
         };
         let cell = cell.unwrap_or_else(|| write(&self.emits).entry(ek).or_default().clone());
-        *cell.get_or_init(|| {
-            let c = &self.counters;
-            if serial {
-                c.serial_emits.fetch_add(1, Ordering::Relaxed);
-            }
-            let t = std::time::Instant::now();
-            let r = emit(key, program, input, specialization, window, profile);
-            c.emit_ns
-                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            match r {
-                Some((m, formula_ok)) => {
-                    c.emitted.fetch_add(1, Ordering::Relaxed);
-                    if !formula_ok {
-                        c.id_formula_mismatch.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let id = m.id;
-                    write(&self.modules)
-                        .entry(id)
-                        .or_insert_with(|| Arc::new(m));
-                    Some(id)
+        if let Some(id) = cell.id.get() {
+            return *id;
+        }
+        if self.pool.is_some() {
+            if !cell.queued.swap(true, Ordering::AcqRel) {
+                let (job_cell, job_src) = (Arc::clone(&cell), Arc::clone(src));
+                let (c, modules) = (Arc::clone(&self.counters), Arc::clone(&self.modules));
+                let (key, spec) = (key.clone(), specialization.to_vec());
+                let queued = self.spawn(Box::new(move || {
+                    job_cell.id.get_or_init(|| {
+                        let (program, input) = job_src.program()?;
+                        emit_counted(
+                            &c, &modules, &key, program, input, &spec, window, profile, serial,
+                        )
+                    });
+                    c.finished.fetch_add(1, Ordering::Relaxed);
+                }));
+                if !queued {
+                    return *cell.id.get_or_init(|| None);
                 }
+            }
+            return match cell.id.get() {
+                Some(id) => *id,
                 None => {
-                    c.emit_failed.fetch_add(1, Ordering::Relaxed);
+                    self.note_not_ready();
                     None
                 }
-            }
+            };
+        }
+        *cell.id.get_or_init(|| {
+            emit_counted(
+                &self.counters,
+                &self.modules,
+                key,
+                program,
+                input,
+                specialization,
+                window,
+                profile,
+                serial,
+            )
         })
     }
 
@@ -376,6 +546,71 @@ impl Live {
             emit_ns: l(&c.emit_ns),
             serial_emits: l(&c.serial_emits),
             store_probes: l(&c.store_probes),
+            queued: l(&c.queued),
+            finished: l(&c.finished),
+            not_ready: l(&c.not_ready),
+            translate_max_ns: l(&c.translate_max_ns),
+            emit_max_ns: l(&c.emit_max_ns),
+        }
+    }
+}
+
+/// [`classify`] with the session counters.
+fn classify_counted(
+    c: &Counters,
+    key: &ProgramKey,
+    input: impl FnOnce() -> Result<LiveInput, String>,
+    profile: HostProfile,
+) -> LiveKind {
+    c.programs.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let kind = classify(key, input, profile);
+    let ns = t.elapsed().as_nanos() as u64;
+    c.translate_ns.fetch_add(ns, Ordering::Relaxed);
+    c.translate_max_ns.fetch_max(ns, Ordering::Relaxed);
+    match &kind {
+        LiveKind::Program { .. } => &c.translated,
+        LiveKind::Call => &c.call_programs,
+        LiveKind::Failed(_) => &c.failed,
+    }
+    .fetch_add(1, Ordering::Relaxed);
+    kind
+}
+
+/// [`emit`] with the session counters; the module goes into the module table.
+#[allow(clippy::too_many_arguments)]
+fn emit_counted(
+    c: &Counters,
+    modules: &RwLock<FxHashMap<u64, Arc<LiveModule>>>,
+    key: &ProgramKey,
+    program: &Program,
+    input: &LiveInput,
+    specialization: &[u8],
+    window: (u32, u32),
+    profile: HostProfile,
+    serial: bool,
+) -> Option<u64> {
+    if serial {
+        c.serial_emits.fetch_add(1, Ordering::Relaxed);
+    }
+    let t = std::time::Instant::now();
+    let r = emit(key, program, input, specialization, window, profile);
+    let ns = t.elapsed().as_nanos() as u64;
+    c.emit_ns.fetch_add(ns, Ordering::Relaxed);
+    c.emit_max_ns.fetch_max(ns, Ordering::Relaxed);
+    match r {
+        Some((m, formula_ok)) => {
+            c.emitted.fetch_add(1, Ordering::Relaxed);
+            if !formula_ok {
+                c.id_formula_mismatch.fetch_add(1, Ordering::Relaxed);
+            }
+            let id = m.id;
+            write(modules).entry(id).or_insert_with(|| Arc::new(m));
+            Some(id)
+        }
+        None => {
+            c.emit_failed.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 }
