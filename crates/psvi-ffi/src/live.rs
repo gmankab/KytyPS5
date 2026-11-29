@@ -164,6 +164,10 @@ pub(crate) fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
         push_data_start_dword: i.push_data_start_dword,
         memory_offset_dword: i.memory_offset_dword,
         shader_data_dwords: i.shader_data_dwords,
+        // The dispatch thread extent (USE_THREAD_DIMENSIONS dispatches): without it the
+        // translated program saw a zero extent and wrote nothing (the live entry's thread-
+        // dimension dispatches were silent no-ops: oracle op 1315 of psvi-gold-1b).
+        dispatch_thread_dword: Some(i.dispatch_thread_dword),
         buffers: m
             .buffers()
             .iter()
@@ -1501,6 +1505,39 @@ impl<'s> LiveRender<'s> {
                 st.join("; ")
             ));
         }
+        // PSVI_RENDER_TRACE_RB=<oracle ordinals> (with PSVI_RENDER_ORACLE): after such an op, its
+        // unit is submitted and waited for, and the first words of every range it writes are
+        // read back from the arena (all copies) and printed with guest memory's words.
+        if pushed.is_ok()
+            && let Some(ord) = self.oracle.as_ref().and_then(|g| g.ordinal(op.id.op))
+            && std::env::var("PSVI_RENDER_TRACE_RB")
+                .is_ok_and(|v| v.split(',').any(|x| x.trim().parse::<u64>().ok() == Some(ord)))
+        {
+            self.submit("trace readback");
+            let ok = self.wait_idle();
+            let mut r = Vec::new();
+            op_writes(seg, &w, &mut r);
+            for (a, b) in r {
+                let n = (b - a).min(64);
+                let mut g = vec![0u8; n as usize];
+                let gok = rd.bytes(a, &mut g);
+                let words = |v: &[u8]| -> String {
+                    v.chunks_exact(4)
+                        .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                eprintln!("[trace-rb {ord}] wait {ok:?} write range {a:#x}..{b:#x}: guest({gok}) {}", words(&g));
+                match self.renderer.read_back_guest(a, n) {
+                    Some(copies) => {
+                        for (k, c) in copies.iter().enumerate() {
+                            eprintln!("[trace-rb {ord}]   arena copy {k}: {}", words(c));
+                        }
+                    }
+                    None => eprintln!("[trace-rb {ord}]   not in the arena"),
+                }
+            }
+        }
         if pushed.is_ok() && self.renderer.pending() >= self.cfg.unit_ops.max(1) {
             // Units stay at most PSVI_RENDER_UNIT_OPS ops inside a segment too (the drive loop
             // splits only between segments): with PSVI_RENDER_SUBMIT_WAIT a hang names its
@@ -2373,6 +2410,16 @@ impl RenderSide for LiveRender<'_> {
                 ResolvedKind::MemWrite(m) if !barrier_only => {
                     // Lands in guest memory only at completion: GPU-written for later walks.
                     self.stats.cp_writes += 1;
+                    if let Ok(v) = std::env::var("PSVI_RENDER_TRACE_ADDR")
+                        && let Ok(x) = u64::from_str_radix(v.trim_start_matches("0x"), 16)
+                        && m.dst <= x
+                        && x < m.dst + u64::from(m.bytes)
+                    {
+                        eprintln!(
+                            "[trace-addr {x:#x}] command-processor write {:#x}+{:#x} source {:?} (tag {})",
+                            m.dst, m.bytes, m.source, self.tag
+                        );
+                    }
                     // CPU-known data (immediate payload, or a copy from memory no GPU op
                     // wrote): applied at its point of the stream to the memory resolve walks
                     // (overlay) and to the arena (queue-ordered refresh); not a source of GPU

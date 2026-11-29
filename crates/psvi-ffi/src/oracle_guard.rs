@@ -167,6 +167,21 @@ impl OracleGuard {
                 }
             }
             let flat = sb.flat_srt.get(&seg.words);
+            if std::env::var("PSVI_RENDER_TRACE_ORD")
+                .is_ok_and(|v| v.split(',').any(|x| x.trim().parse::<u64>().ok() == Some(ord)))
+            {
+                let ud = sb.user_data.get(&seg.words);
+                eprintln!(
+                    "[trace-ord {ord}] slot {} module {:016x?} (reference {:016x}) user data {:x?}\n[trace-ord {ord}]   flat ours {:x?}\n[trace-ord {ord}]   flat ref  {:x?}\n[trace-ord {ord}]   V# ours {:x?}",
+                    sb.slot,
+                    sb.module.module_id,
+                    s.module_id,
+                    ud,
+                    &flat[..flat.len().min(64)],
+                    &s.flat[..s.flat.len().min(64)],
+                    sb.buffers.get(&seg.buffers).iter().map(|b| b.vsharp).collect::<Vec<_>>()
+                );
+            }
             all_equal &= flat.len() == s.flat.len()
                 && flat
                     .iter()
