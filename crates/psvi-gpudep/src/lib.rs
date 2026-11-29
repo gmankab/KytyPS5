@@ -383,21 +383,28 @@ pub struct StageRow {
     pub classes: u8,
     /// Same, only loads on write-back pages.
     pub classes_pages: u8,
-    /// The walk with every dirty load at its capture-end value differs from the base walk.
+    /// Dirty loads on write-back pages whose capture-end value differs from the release-time
+    /// value (GPU-produced values the release-time walk did not see).
+    pub changed: u32,
+    /// Classes of those loads.
+    pub classes_changed: u8,
+    /// The walk with every changed load at its capture-end value differs from the base walk.
     pub late_differs: bool,
     /// ... and then equals the oracle.
     pub late_equals_oracle: bool,
     pub fields: String,
+    /// Specialization fields the changed loads decide.
+    pub fields_changed: String,
     /// Nearest producer: (op distance, program, kind).
     pub producer: String,
 }
 
 impl StageRow {
-    pub const HEADER: &'static str = "set\tframe\top\tkind\tprogram\toracle_equal\tmodule_equal\tloads\tdirty\tdirty_pages\tanalysed\tclasses\tclasses_pages\tlate_differs\tlate_equals_oracle\tfields\tproducer";
+    pub const HEADER: &'static str = "set\tframe\top\tkind\tprogram\toracle_equal\tmodule_equal\tloads\tdirty\tdirty_pages\tanalysed\tclasses\tclasses_pages\tchanged\tclasses_changed\tlate_differs\tlate_equals_oracle\tfields\tfields_changed\tproducer";
 
     pub fn to_tsv(&self) -> String {
         format!(
-            "{}\t{}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.set,
             self.frame,
             self.op,
@@ -411,16 +418,19 @@ impl StageRow {
             self.analysed,
             class_letters(self.classes),
             class_letters(self.classes_pages),
+            self.changed,
+            class_letters(self.classes_changed),
             u8::from(self.late_differs),
             u8::from(self.late_equals_oracle),
             if self.fields.is_empty() { "-" } else { &self.fields },
+            if self.fields_changed.is_empty() { "-" } else { &self.fields_changed },
             if self.producer.is_empty() { "-" } else { &self.producer },
         )
     }
 
     pub fn from_tsv(line: &str) -> Option<Self> {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 17 || f[0] == "set" {
+        if f.len() != 20 || f[0] == "set" {
             return None;
         }
         Some(Self {
@@ -437,12 +447,19 @@ impl StageRow {
             analysed: f[10].parse().ok()?,
             classes: parse_letters(f[11]),
             classes_pages: parse_letters(f[12]),
-            late_differs: f[13] == "1",
-            late_equals_oracle: f[14] == "1",
-            fields: if f[15] == "-" { String::new() } else { f[15].into() },
-            producer: if f[16] == "-" { String::new() } else { f[16].into() },
+            changed: f[13].parse().ok()?,
+            classes_changed: parse_letters(f[14]),
+            late_differs: f[15] == "1",
+            late_equals_oracle: f[16] == "1",
+            fields: opt(f[17]),
+            fields_changed: opt(f[18]),
+            producer: opt(f[19]),
         })
     }
+}
+
+fn opt(s: &str) -> String {
+    if s == "-" { String::new() } else { s.into() }
 }
 
 pub fn class_letters(mask: u8) -> String {
@@ -463,51 +480,99 @@ pub fn parse_letters(s: &str) -> u8 {
         .fold(0, |m, c| m | c.bit())
 }
 
-/// Per-set summary of stage rows.
+/// Which stages a summary counts and which class mask it uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Population {
+    /// Some load in a range an earlier GPU op of the frame writes (range level); all such loads.
+    Range,
+    /// Some such load on a page the capture's GPU write-back names; those loads.
+    Page,
+    /// The walk changes when the GPU-produced values (write-back pages, value differs at the end
+    /// of the capture) replace the release-time ones; those loads.
+    Late,
+    /// The stage differs from the oracle and reads GPU-written ranges; changed loads (else the
+    /// page-level ones).
+    OracleMismatch,
+}
+
+impl Population {
+    pub const ALL: [Population; 4] = [
+        Population::Range,
+        Population::Page,
+        Population::Late,
+        Population::OracleMismatch,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Population::Range => "range-level GPU-dependent",
+            Population::Page => "page-level GPU-dependent",
+            Population::Late => "release differs from late memory",
+            Population::OracleMismatch => "oracle mismatch (GPU-dependent)",
+        }
+    }
+
+    /// (counted, class mask, specialization fields) of a row.
+    pub fn select(self, r: &StageRow) -> Option<(u8, &str)> {
+        match self {
+            Population::Range => (r.dirty > 0).then_some((r.classes, r.fields.as_str())),
+            Population::Page => (r.dirty_pages > 0).then_some((r.classes_pages, r.fields.as_str())),
+            Population::Late => r
+                .late_differs
+                .then_some((r.classes_changed, r.fields_changed.as_str())),
+            Population::OracleMismatch => (!r.oracle_equal && r.dirty > 0).then(|| {
+                if r.classes_changed & !UseClass::Insensitive.bit() != 0 {
+                    (r.classes_changed, r.fields_changed.as_str())
+                } else {
+                    (r.classes_pages, r.fields.as_str())
+                }
+            }),
+        }
+    }
+}
+
+/// Per-set summary of stage rows for one population.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
     pub stages: usize,
-    pub dependent: usize,
-    pub dependent_pages: usize,
+    /// Stages in the population.
+    pub members: usize,
+    /// Of them with at least one load that changes the walk (class other than insensitive).
     pub sensitive: usize,
-    pub late_differs: usize,
-    pub oracle_mismatch: usize,
-    /// Oracle mismatches with sensitive dirty loads.
-    pub oracle_mismatch_sensitive: usize,
-    /// class -> (stages, programs) over sensitive stages; per stage kind too.
+    pub programs: BTreeSet<u64>,
+    /// class -> (stages, programs); per stage kind too.
     pub by_class: BTreeMap<UseClass, (usize, BTreeSet<u64>)>,
     pub by_class_kind: BTreeMap<(UseClass, String), (usize, BTreeSet<u64>)>,
-    /// remedy -> sensitive stages covered (all / of the late-differing ones).
-    pub coverage: Vec<(usize, usize)>,
-    pub fields: BTreeMap<String, usize>,
+    /// remedy -> members covered.
+    pub coverage: Vec<usize>,
+    pub fields: BTreeMap<String, (usize, BTreeSet<u64>)>,
+    /// Producer kinds of the members (nearest producer).
+    pub producers: BTreeMap<String, usize>,
+    /// Distance in ops to the nearest producer: (sum, n, max).
+    pub distance: (u64, u64, u64),
 }
 
 impl Summary {
-    pub fn add(&mut self, r: &StageRow) {
+    pub fn add(&mut self, r: &StageRow, pop: Population) {
         self.stages += 1;
-        if r.dirty > 0 {
-            self.dependent += 1;
-        }
-        if r.dirty_pages > 0 {
-            self.dependent_pages += 1;
-        }
-        if !r.oracle_equal {
-            self.oracle_mismatch += 1;
-        }
-        let sens = r.classes & !UseClass::Insensitive.bit();
         if self.coverage.is_empty() {
-            self.coverage = vec![(0, 0); REMEDIES.len()];
+            self.coverage = vec![0; REMEDIES.len()];
+        }
+        let Some((classes, fields)) = pop.select(r) else {
+            return;
+        };
+        self.members += 1;
+        self.programs.insert(r.program);
+        let sens = classes & !UseClass::Insensitive.bit();
+        for (i, (_, m)) in REMEDIES.iter().enumerate() {
+            if covered(sens, *m) {
+                self.coverage[i] += 1;
+            }
         }
         if sens == 0 {
             return;
         }
         self.sensitive += 1;
-        if r.late_differs {
-            self.late_differs += 1;
-        }
-        if !r.oracle_equal {
-            self.oracle_mismatch_sensitive += 1;
-        }
         for c in UseClass::ALL {
             if c != UseClass::Insensitive && sens & c.bit() != 0 {
                 let e = self.by_class.entry(c).or_default();
@@ -518,16 +583,20 @@ impl Summary {
                 e.1.insert(r.program);
             }
         }
-        for (i, (_, m)) in REMEDIES.iter().enumerate() {
-            if covered(sens, *m) {
-                self.coverage[i].0 += 1;
-                if r.late_differs {
-                    self.coverage[i].1 += 1;
-                }
-            }
+        for f in fields.split(',').filter(|f| !f.is_empty()) {
+            let e = self.fields.entry(f.to_string()).or_default();
+            e.0 += 1;
+            e.1.insert(r.program);
         }
-        for f in r.fields.split(',').filter(|f| !f.is_empty()) {
-            *self.fields.entry(f.to_string()).or_default() += 1;
+        if let Some((d, rest)) = r.producer.split_once(':') {
+            let kind = rest.rsplit(':').next().unwrap_or("?");
+            let prog = rest.split(':').next().unwrap_or("?");
+            *self.producers.entry(format!("{kind}:{prog}")).or_default() += 1;
+            if let Ok(d) = d.parse::<u64>() {
+                self.distance.0 += d;
+                self.distance.1 += 1;
+                self.distance.2 = self.distance.2.max(d);
+            }
         }
     }
 }
@@ -624,10 +693,13 @@ mod tests {
         let t = r.to_tsv();
         assert_eq!(StageRow::from_tsv(&t), Some(r.clone()));
         let mut s = Summary::default();
-        s.add(&r);
+        s.add(&r, Population::Range);
         assert_eq!(s.sensitive, 1);
-        assert_eq!(s.coverage[1].0, 1);
-        assert_eq!(s.coverage[0].0, 0);
+        assert_eq!(s.coverage[1], 1);
+        assert_eq!(s.coverage[0], 0);
+        let mut s = Summary::default();
+        s.add(&r, Population::Late);
+        assert_eq!(s.members, 0);
         assert_eq!(parse_letters("ab"), ab);
     }
 }

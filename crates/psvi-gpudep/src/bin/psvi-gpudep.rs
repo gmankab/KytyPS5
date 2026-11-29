@@ -11,7 +11,8 @@
 
 use psvi_capture::Capture;
 use psvi_gpudep::{
-    Effect, REMEDIES, StageRow, Summary, Tag, UseClass, class_letters, classify, diff, load_set,
+    Effect, Population, REMEDIES, StageRow, Summary, Tag, UseClass, class_letters, classify, diff,
+    load_set,
 };
 use psvi_guestmap::GuestMap;
 use psvi_ir::Op;
@@ -100,6 +101,10 @@ impl<'c> LatePages<'c> {
     fn dword(&mut self, a: u64) -> Option<u32> {
         let p = a & !(PAGE - 1);
         let (cap, at) = (self.cap, self.at);
+        // Bounded (~256 MiB): the capture is the backing store.
+        if self.pages.len() >= 65536 && !self.pages.contains_key(&p) {
+            self.pages.clear();
+        }
         let e = self.pages.entry(p).or_insert_with(|| {
             let mut b = Box::new([0u8; 4096]);
             cap.memory_at(at).read(p, &mut b[..]).ok().map(|_| b)
@@ -161,6 +166,12 @@ struct Case<'a> {
     heap: &'a [HeapAnswer],
 }
 
+/// A walk's stage, load set and walker load tags.
+type Walked = (ResolvedStage, Vec<u64>, Vec<(u64, u32)>);
+
+/// Per (set frame, program): kind, classes, stages, specialization fields.
+type ProgramClasses = BTreeMap<(String, u64), (String, u8, usize, BTreeSet<String>)>;
+
 /// One walk under an all-pages guard (every load reports its tag); returns the stage, its load
 /// set (walker loads + table reads) and the tags.
 fn walk(
@@ -168,7 +179,7 @@ fn walk(
     map: &GuestMap<'_>,
     all: &Arc<[AtomicU16]>,
     c: &Case<'_>,
-) -> Option<(ResolvedStage, Vec<u64>, Vec<(u64, u32)>)> {
+) -> Option<Walked> {
     let reader = RecReader {
         map,
         log: Mutex::new(Vec::new()),
@@ -207,6 +218,11 @@ fn walk(
     let t = tags::take();
     rec.extend(reader.log.into_inner().unwrap_or_default());
     Some((r, load_set(rec), t))
+}
+
+fn xxh(b: &[u8]) -> u64 {
+    // FNV-1a (file names only).
+    b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100000001b3))
 }
 
 fn same_core(a: &ResolvedStage, b: &ResolvedStage) -> bool {
@@ -267,6 +283,34 @@ struct Args {
     max_loads: usize,
     out: Option<PathBuf>,
     loads_out: Option<PathBuf>,
+    /// Variant check: TSV path (needs KYTY_GPU_DESCRIPTORS=1 in the environment).
+    variant: Option<PathBuf>,
+    /// Directory for the variant modules' SPIR-V (one per program and specialization).
+    spirv_dir: Option<PathBuf>,
+}
+
+/// The GPU-descriptor variant of a program, from its recipe (translated in this process, whose
+/// environment selects the variant).
+struct Variant {
+    program: psvi_shader::Program,
+    plan: Arc<Plan>,
+    window: psvi_shader::PushWindow,
+    emitted: usize,
+}
+
+/// One variant check row.
+#[derive(Default)]
+struct VariantRow {
+    loads: u32,
+    dirty: u32,
+    dirty_pages: u32,
+    changed: u32,
+    classes: u8,
+    buffers: u32,
+    flat: u32,
+    removed_fields: BTreeSet<String>,
+    late_differs: bool,
+    emit: String,
 }
 
 fn kind_name(stage: u32) -> &'static str {
@@ -297,6 +341,8 @@ fn main() -> ExitCode {
             "--max-loads" => a.max_loads = v().parse().unwrap_or(64),
             "--out" => a.out = Some(PathBuf::from(v())),
             "--loads-out" => a.loads_out = Some(PathBuf::from(v())),
+            "--variant" => a.variant = Some(PathBuf::from(v())),
+            "--spirv-dir" => a.spirv_dir = Some(PathBuf::from(v())),
             o => {
                 eprintln!("unknown argument {o}");
                 return ExitCode::from(2);
@@ -428,6 +474,30 @@ fn analyse(a: &Args) -> Result<(), String> {
     let mut late_end = LatePages::new(&cap, last_call);
     let mut scratch = WalkScratch::new().map_err(|e| e.to_string())?;
     let mut writers = Writers::default();
+    // Variant check: recipes by program key, variants translated on first use.
+    let variant_on = a.variant.is_some();
+    if variant_on && !psvi_shader::store_variant().unwrap_or_default().contains("sw2") {
+        return Err("--variant needs KYTY_GPU_DESCRIPTORS=1 (store variant -sw2...)".into());
+    }
+    let recipes = if variant_on {
+        psvi_shader::files::recipes_file(&sp).and_then(|p| psvi_shader::Recipes::open(&p).ok())
+    } else {
+        None
+    };
+    let mut rmap: HashMap<u64, u32> = HashMap::new();
+    if let Some(rc) = &recipes {
+        let n = rc.info().map_or(0, |i| i.variant_count);
+        for k in 0..n {
+            if let Ok(r) = rc.get(k)
+                && !r.code.is_empty()
+                && r.input_info_usable
+            {
+                rmap.entry(r.key.packed_hash()).or_insert(k);
+            }
+        }
+    }
+    let mut vcache: HashMap<u64, Option<Variant>> = HashMap::new();
+    let mut vrows: Vec<String> = Vec::new();
     let mut next_cp = 0usize;
     let mut next_seg = 0usize;
     let mut cur_frame = ops.first().and_then(|o| o.frame);
@@ -570,11 +640,25 @@ fn analyse(a: &Args) -> Result<(), String> {
                     rewalk_differs += 1;
                 }
                 row.loads = base_loads.len() as u32;
-                let dirty: Vec<u64> = base_loads
+                let mut dirty: Vec<u64> = base_loads
                     .iter()
                     .copied()
                     .filter(|&x| dirty_before.overlaps(x, 4))
                     .collect();
+                // GPU-produced values the release-time walk did not see: on a write-back page and
+                // different at the end of the capture. Analysed first (the cap may cut the rest).
+                let on_wb = |x: u64| wb_pages.contains(&(x & !(PAGE - 1)));
+                let mut changed_set: HashSet<u64> = HashSet::new();
+                for &x in &dirty {
+                    let mut c = [0u8; 4];
+                    if on_wb(x)
+                        && map.read(x, &mut c)
+                        && late_end.dword(x).is_some_and(|l| l != u32::from_le_bytes(c))
+                    {
+                        changed_set.insert(x);
+                    }
+                }
+                dirty.sort_by_key(|&x| (!changed_set.contains(&x), !on_wb(x), x));
                 let _ = pre_dirty;
                 row.dirty = dirty.len() as u32;
                 row.dirty_pages = dirty
@@ -601,7 +685,9 @@ fn analyse(a: &Args) -> Result<(), String> {
                 if dirty.len() > a.max_loads {
                     truncated += 1;
                 }
+                row.changed = changed_set.len() as u32;
                 let mut fields = BTreeSet::new();
+                let mut fields_changed = BTreeSet::new();
                 let mut best_producer: Option<(u32, u64, &str)> = None;
                 for &ad in dirty.iter().take(a.max_loads) {
                     let mut cur = [0u8; 4];
@@ -637,10 +723,17 @@ fn analyse(a: &Args) -> Result<(), String> {
                     if wb_pages.contains(&(ad & !(PAGE - 1))) {
                         row.classes_pages |= class.bit();
                     }
+                    let is_changed = changed_set.contains(&ad);
+                    if is_changed {
+                        row.classes_changed |= class.bit();
+                    }
                     if class == UseClass::Insensitive {
                         continue;
                     }
                     fields.extend(lf.iter().cloned());
+                    if is_changed {
+                        fields_changed.extend(lf.iter().cloned());
+                    }
                     let prod = writers.find(ad);
                     if let Some(p) = prod
                         && best_producer.is_none_or(|b| p.0 > b.0)
@@ -649,10 +742,11 @@ fn analyse(a: &Args) -> Result<(), String> {
                     }
                     let all_e = effects.iter().fold(0, |m, e| m | e.0);
                     load_rows.push(format!(
-                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{ad:#x}\t{v:#x}\t{}\t{:?}\t{}\t{}\t{}\t{}",
+                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{ad:#x}\t{v:#x}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}",
                         row.op,
                         row.kind,
                         row.program,
+                        u8::from(is_changed),
                         class.letter(),
                         tag,
                         Effect(all_e).names(),
@@ -671,18 +765,20 @@ fn analyse(a: &Args) -> Result<(), String> {
                     ));
                 }
                 row.fields = fields.into_iter().collect::<Vec<_>>().join(",");
+                row.fields_changed = fields_changed.into_iter().collect::<Vec<_>>().join(",");
                 row.producer = best_producer.map_or(String::new(), |p| {
                     format!("{}:{:016x}:{}", i as u32 - p.0, p.1, p.2)
                 });
                 // Late walk: every dirty load at its capture-end value (path changes followed).
                 let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
                 let mut seen: HashSet<u64> = HashSet::new();
-                let mut loads = dirty.clone();
+                let mut loads: Vec<u64> = changed_set.iter().copied().collect();
+                loads.sort_unstable();
                 let mut last: Option<ResolvedStage> = None;
                 for _ in 0..4 {
                     let mut changed = false;
                     for &x in &loads {
-                        if !seen.insert(x) || !dirty_before.overlaps(x, 4) {
+                        if !seen.insert(x) || !dirty_before.overlaps(x, 4) || !on_wb(x) {
                             continue;
                         }
                         let mut c = [0u8; 4];
@@ -721,6 +817,141 @@ fn analyse(a: &Args) -> Result<(), String> {
                         _ => false,
                     };
                 }
+                if variant_on && row.classes & !UseClass::Insensitive.bit() != 0 {
+                    let entry = vcache.entry(st.key_hash).or_insert_with(|| {
+                        let rc = recipes.as_ref()?;
+                        let r = rc.get(*rmap.get(&st.key_hash)?).ok()?;
+                        let program = r.translate(programs.profile).ok()?;
+                        let plan = Arc::new(program.plan().ok()?);
+                        Some(Variant {
+                            program,
+                            plan,
+                            window: r.window,
+                            emitted: 0,
+                        })
+                    });
+                    let mut vr = VariantRow::default();
+                    match entry {
+                        None => vr.emit = "no-variant".into(),
+                        Some(var) => {
+                            let vcase = Case {
+                                plan: &var.plan,
+                                ..case
+                            };
+                            match walk(&mut scratch, &map, &all, &vcase) {
+                                None => vr.emit = "walk-failed".into(),
+                                Some((vs, vl, vt)) => {
+                                    walks += 1;
+                                    vr.loads = vl.len() as u32;
+                                    vr.buffers = vs.buffers.len() as u32;
+                                    vr.flat = vs.flat_srt.len() as u32;
+                                    let vd: Vec<u64> = vl
+                                        .iter()
+                                        .copied()
+                                        .filter(|&x| dirty_before.overlaps(x, 4))
+                                        .collect();
+                                    vr.dirty = vd.len() as u32;
+                                    vr.dirty_pages = vd.iter().filter(|&&x| on_wb(x)).count() as u32;
+                                    let vtag: HashMap<u64, Tag> = vt
+                                        .iter()
+                                        .map(|&(ad, k)| {
+                                            (ad, if k == 1 { Tag::Forwarded } else { Tag::BranchOnly })
+                                        })
+                                        .collect();
+                                    for &ad in vd.iter().take(a.max_loads) {
+                                        let mut cur = [0u8; 4];
+                                        if !map.read(ad, &mut cur) {
+                                            continue;
+                                        }
+                                        let v = u32::from_le_bytes(cur);
+                                        if changed_set.contains(&ad) {
+                                            vr.changed += 1;
+                                        }
+                                        let mut effects = Vec::new();
+                                        let mut lf = BTreeSet::new();
+                                        for nv in [v.wrapping_add(1), if v != 0 { 0 } else { 0x7fff }, !v] {
+                                            map.write(ad, &nv.to_le_bytes());
+                                            effects.push(match walk(&mut scratch, &map, &all, &vcase) {
+                                                Some((alt, al, _)) => diff(&vs, &vl, &alt, &al, ad, &mut lf),
+                                                None => Effect(Effect::FAIL),
+                                            });
+                                            walks += 1;
+                                            map.write(ad, &cur);
+                                        }
+                                        vr.classes |= classify(vtag.get(&ad).copied().unwrap_or_default(), &effects).bit();
+                                    }
+                                    // Specialization fields the base had and the variant lost.
+                                    let fl = |sp: &[u8]| -> BTreeSet<String> {
+                                        let mut o = BTreeSet::new();
+                                        if let Ok(d) = psvi_shader::Specialization::decode(sp) {
+                                            for (k, b) in d.buffers.iter().enumerate() {
+                                                o.insert(format!("buffer[{k}]:{}/{}/{}", b.packed_stride, u8::from(b.zero_stride_oob), u8::from(b.scalar_empty)));
+                                            }
+                                        }
+                                        o
+                                    };
+                                    let (bf, vf) = (fl(&base.specialization), fl(&vs.specialization));
+                                    vr.removed_fields = bf.difference(&vf).cloned().collect();
+                                    // Late values on the variant: does its walk still change?
+                                    let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
+                                    for &x in &vd {
+                                        let mut c = [0u8; 4];
+                                        if changed_set.contains(&x) && map.read(x, &mut c)
+                                            && let Some(l) = late_end.dword(x)
+                                        {
+                                            saved.push((x, c));
+                                            map.write(x, &l.to_le_bytes());
+                                        }
+                                    }
+                                    if !saved.is_empty()
+                                        && let Some((ls, _, _)) = walk(&mut scratch, &map, &all, &vcase)
+                                    {
+                                        walks += 1;
+                                        vr.late_differs = !same_core(&ls, &vs);
+                                    }
+                                    for &(x, c) in saved.iter().rev() {
+                                        map.write(x, &c);
+                                    }
+                                    // Emit the variant module for this specialization (once per
+                                    // program and specialization, at most 4 per program).
+                                    vr.emit = "-".into();
+                                    if let Some(dir) = &a.spirv_dir
+                                        && var.emitted < 4
+                                    {
+                                        let h = xxh(&vs.specialization);
+                                        let path = dir.join(format!("{:016x}-{h:016x}.spv", sd.code_hash));
+                                        if !path.exists() {
+                                            match var.program.emit(&vs.specialization, var.window, programs.profile) {
+                                                Ok(m) => {
+                                                    let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+                                                    vr.emit = if std::fs::write(&path, bytes).is_ok() {
+                                                        var.emitted += 1;
+                                                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                                                    } else {
+                                                        "write-failed".into()
+                                                    };
+                                                }
+                                                Err(e) => vr.emit = format!("emit-failed:{}", e.to_string().replace('\t', " ").chars().take(80).collect::<String>()),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    vrows.push(format!(
+                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        row.op, row.kind, row.program,
+                        row.loads, vr.loads, row.dirty, vr.dirty, row.dirty_pages, vr.dirty_pages,
+                        row.changed, vr.changed,
+                        class_letters(row.classes), class_letters(vr.classes),
+                        u8::from(row.late_differs), u8::from(vr.late_differs),
+                        base.buffers.len(), vr.buffers, base.flat_srt.len(), vr.flat,
+                        class_letters(row.classes_changed),
+                        if vr.removed_fields.is_empty() { "-".to_string() } else { vr.removed_fields.iter().cloned().collect::<Vec<_>>().join(",") },
+                        vr.emit
+                    ));
+                }
                 rows.push(row);
             }
         }
@@ -750,37 +981,53 @@ fn analyse(a: &Args) -> Result<(), String> {
             writeln!(f, "{}", r.to_tsv()).map_err(|e| e.to_string())?;
         }
     }
+    if let Some(p) = &a.variant {
+        let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
+        writeln!(f, "set\tframe\top\tkind\tprogram\tloads\tv_loads\tdirty\tv_dirty\tdirty_pages\tv_dirty_pages\tchanged\tv_changed\tclasses\tv_classes\tlate_differs\tv_late_differs\tbuffers\tv_buffers\tflat\tv_flat\tclasses_changed\tremoved_buffer_specs\temit").map_err(|e| e.to_string())?;
+        for r in &vrows {
+            writeln!(f, "{r}").map_err(|e| e.to_string())?;
+        }
+    }
     if let Some(p) = &a.loads_out {
         let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
         writeln!(
             f,
-            "set\tframe\top\tkind\tprogram\taddress\tvalue\tclass\ttag\teffects\twb_page\tproducer(dist:prog:kind)\tfields"
+            "set\tframe\top\tkind\tprogram\taddress\tvalue\tchanged\tclass\ttag\teffects\twb_page\tproducer(dist:prog:kind)\tfields"
         )
         .map_err(|e| e.to_string())?;
         for r in &load_rows {
             writeln!(f, "{r}").map_err(|e| e.to_string())?;
         }
     }
-    let mut by_frame: BTreeMap<(String, u32), Summary> = BTreeMap::new();
+    let mut keys: BTreeSet<(String, u32)> = BTreeSet::new();
     for r in &rows {
-        by_frame.entry((r.set.clone(), r.frame)).or_default().add(r);
+        keys.insert((r.set.clone(), r.frame));
     }
-    for ((s, f), sm) in &by_frame {
-        print_summary(&format!("{s} frame {f}"), sm);
+    for (st, f) in keys {
+        let sel: Vec<&StageRow> = rows.iter().filter(|r| r.set == st && r.frame == f).collect();
+        print_all(&format!("{st} f{f}"), &sel);
     }
     Ok(())
 }
 
-fn print_summary(title: &str, s: &Summary) {
+fn print_all(title: &str, rows: &[&StageRow]) {
+    for pop in Population::ALL {
+        let mut s = Summary::default();
+        for r in rows {
+            s.add(r, pop);
+        }
+        print_summary(title, pop, &s);
+    }
+}
+
+fn print_summary(title: &str, pop: Population, s: &Summary) {
     println!(
-        "== {title}: stages {}, GPU-dependent {} (page level {}), sensitive {} (late values change the walk: {}); oracle mismatches {} (sensitive {})",
+        "== {title} [{}]: {} of {} stages, {} programs; {} with a load that changes the walk",
+        pop.name(),
+        s.members,
         s.stages,
-        s.dependent,
-        s.dependent_pages,
-        s.sensitive,
-        s.late_differs,
-        s.oracle_mismatch,
-        s.oracle_mismatch_sensitive
+        s.programs.len(),
+        s.sensitive
     );
     for (c, (n, p)) in &s.by_class {
         let kinds: Vec<String> = s
@@ -790,7 +1037,7 @@ fn print_summary(title: &str, s: &Summary) {
             .map(|((_, k), (n, p))| format!("{k} {n}/{}", p.len()))
             .collect();
         println!(
-            "  class ({}) {:?}: {n} stages, {} programs [{}]",
+            "  ({}) {:?}: {n} stages / {} programs [{}]",
             c.letter(),
             c,
             p.len(),
@@ -800,38 +1047,70 @@ fn print_summary(title: &str, s: &Summary) {
     let cov: Vec<String> = REMEDIES
         .iter()
         .zip(&s.coverage)
-        .map(|((n, _), (c, l))| format!("{n} {c} ({l} of the late-differing)"))
+        .map(|((n, _), c)| {
+            format!(
+                "{n} {c} ({:.1}%)",
+                if s.members == 0 {
+                    0.0
+                } else {
+                    100.0 * *c as f64 / s.members as f64
+                }
+            )
+        })
         .collect();
-    println!("  remedy coverage of sensitive stages: {}", cov.join(", "));
-    let fl: Vec<String> = s.fields.iter().map(|(k, v)| format!("{k} {v}")).collect();
-    println!("  specialization fields (stages): {}", fl.join(", "));
+    println!("  covered (all its loads in the remedy set): {}", cov.join(", "));
+    let fl: Vec<String> = s
+        .fields
+        .iter()
+        .map(|(k, (n, p))| format!("{k} {n}/{}", p.len()))
+        .collect();
+    println!("  specialization fields (stages/programs): {}", fl.join(", "));
+    let mut pr: Vec<(&String, &usize)> = s.producers.iter().collect();
+    pr.sort_by(|a, b| b.1.cmp(a.1));
+    let top: Vec<String> = pr.iter().take(8).map(|(k, v)| format!("{k} {v}")).collect();
+    if s.distance.1 > 0 {
+        println!(
+            "  nearest producer (op kind:program stages): {}; distance mean {:.1} max {} ops",
+            top.join(", "),
+            s.distance.0 as f64 / s.distance.1 as f64,
+            s.distance.2
+        );
+    }
 }
 
 fn summarize(files: &[String]) -> ExitCode {
-    let mut by: BTreeMap<String, Summary> = BTreeMap::new();
-    let mut progs: BTreeMap<(String, u64), (String, u8, usize)> = BTreeMap::new();
+    let mut rows: Vec<StageRow> = Vec::new();
     for f in files {
         let Ok(t) = std::fs::read_to_string(f) else {
             eprintln!("cannot read {f}");
             return ExitCode::FAILURE;
         };
-        for r in t.lines().filter_map(StageRow::from_tsv) {
-            let key = format!("{} f{}", r.set, r.frame);
-            by.entry(key.clone()).or_default().add(&r);
-            let sens = r.classes & !UseClass::Insensitive.bit();
-            if sens != 0 {
-                let e = progs.entry((key, r.program)).or_insert((r.kind.clone(), 0, 0));
-                e.1 |= sens;
-                e.2 += 1;
-            }
-        }
+        rows.extend(t.lines().filter_map(StageRow::from_tsv));
     }
-    for (k, s) in &by {
-        print_summary(k, s);
+    let mut keys: BTreeSet<(String, u32)> = BTreeSet::new();
+    for r in &rows {
+        keys.insert((r.set.clone(), r.frame));
     }
-    println!("== programs with sensitive GPU-dependent loads (set frame, program, kind, classes, stages)");
-    for ((k, p), (kind, c, n)) in &progs {
-        println!("{k}\t{p:016x}\t{kind}\t{}\t{n}", class_letters(*c));
+    for (st, f) in &keys {
+        let sel: Vec<&StageRow> = rows.iter().filter(|r| &r.set == st && r.frame == *f).collect();
+        print_all(&format!("{st} f{f}"), &sel);
+    }
+    println!("== programs in the late-differing population (set frame, program, kind, classes, stages, fields)");
+    let mut progs: ProgramClasses = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.late_differs) {
+        let e = progs
+            .entry((format!("{} f{}", r.set, r.frame), r.program))
+            .or_insert((r.kind.clone(), 0, 0, BTreeSet::new()));
+        e.1 |= r.classes_changed;
+        e.2 += 1;
+        e.3.extend(r.fields_changed.split(',').filter(|x| !x.is_empty()).map(String::from));
+    }
+    for ((k, p), (kind, c, n, fl)) in &progs {
+        println!(
+            "{k}\t{p:016x}\t{kind}\t{}\t{n}\t{}",
+            class_letters(*c),
+            fl.iter().cloned().collect::<Vec<_>>().join(",")
+        );
     }
     ExitCode::SUCCESS
 }
