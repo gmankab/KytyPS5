@@ -52,7 +52,7 @@ use psvi_host::MemoryTimeline;
 use psvi_backend::complete::CompleteHost;
 use psvi_ir::resolved::{FlipRequest, GuestRange, ResolvedKind, ResolvedOp, ResolvedSegment, ShaderWork};
 use psvi_ir::{Op, SegmentOutput};
-use psvi_pipeline::bind_facts::{BindFacts, BufferFact, ImageFact, SamplerFact};
+use psvi_pipeline::bind_facts::BindFacts;
 use psvi_record::lower::DbRegs;
 use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_resolve::derive::ShaderMapping;
@@ -147,67 +147,9 @@ struct StoreFacts<'s> {
     extra: RefCell<HashMap<u64, Arc<BindFacts>>>,
 }
 
+/// Binding facts of a module (the one shared conversion: [`psvi_compile::facts::bind_facts`]).
 pub(crate) fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
-    let i = m.info().ok()?;
-    Some(BindFacts {
-        module_id: id,
-        shader_hash: i.shader_hash,
-        stage: i.stage,
-        user_data_base: i.user_data_base,
-        info_flags: i.info_flags,
-        has_address_writes: i.has_address_writes != 0,
-        mesh_task: i.mesh_task != 0,
-        vertex_offset_sgpr: i.vertex_offset_sgpr,
-        instance_offset_sgpr: i.instance_offset_sgpr,
-        descriptor_counts: i.descriptor_counts.to_vec(),
-        descriptor_mask: i.descriptor_mask,
-        push_data_start_dword: i.push_data_start_dword,
-        memory_offset_dword: i.memory_offset_dword,
-        shader_data_dwords: i.shader_data_dwords,
-        // The dispatch thread extent (USE_THREAD_DIMENSIONS dispatches): without it the
-        // translated program saw a zero extent and wrote nothing (the live entry's thread-
-        // dimension dispatches were silent no-ops: oracle op 1315 of psvi-gold-1b).
-        dispatch_thread_dword: Some(i.dispatch_thread_dword),
-        buffers: m
-            .buffers()
-            .iter()
-            .map(|b| BufferFact {
-                descriptor_index: b.descriptor_index,
-                flags: b.flags,
-                max_byte_extent: b.max_byte_extent,
-                packed_stride: b.packed_stride,
-                indirect_root: b.indirect_root,
-            })
-            .collect(),
-        images: m
-            .images()
-            .iter()
-            .map(|x| ImageFact {
-                descriptor_index: x.descriptor_index,
-                binding_kind: x.binding_kind,
-                resource_class: x.resource_class,
-                numeric_class: x.numeric_class,
-                dimension: x.dimension,
-                mip_mode: x.mip_mode,
-                mip_count: x.mip_count,
-                flags: x.flags,
-            })
-            .collect(),
-        samplers: m
-            .samplers()
-            .iter()
-            .map(|s| SamplerFact {
-                snapshot_index: s.snapshot_index,
-                flags: s.flags,
-            })
-            .collect(),
-        user_data_registers: m.user_data_registers().to_vec(),
-        rect: m
-            .rect_parameters()
-            .iter()
-            .map(|r| (r.input_location, r.output_location, r.flat != 0))
-            .collect(),
-    })
+    psvi_compile::facts::bind_facts(id, m)
 }
 
 impl ModuleSource for StoreFacts<'_> {

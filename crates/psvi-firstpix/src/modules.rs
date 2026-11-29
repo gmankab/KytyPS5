@@ -7,35 +7,14 @@ use psvi_shader::{Module, ModuleInfo, Store};
 
 use crate::Error;
 
-/// One buffer resource (walk-resource order).
-#[derive(Clone, Copy, Debug)]
-pub struct Buf {
-    pub descriptor_index: u32,
-    pub flags: u32,
-    pub max_byte_extent: u32,
-    pub packed_stride: u32,
-    pub indirect_root: u32,
-}
+/// One buffer resource (walk-resource order): the shared binding-fact type.
+pub type Buf = psvi_pipeline::bind_facts::BufferFact;
 
 /// One image resource (walk-resource order).
-#[derive(Clone, Copy, Debug)]
-pub struct Img {
-    pub descriptor_index: u32,
-    pub binding_kind: u32,
-    pub resource_class: u32,
-    pub numeric_class: u32,
-    pub dimension: u32,
-    pub mip_mode: u32,
-    pub mip_count: u32,
-    pub flags: u32,
-}
+pub type Img = psvi_pipeline::bind_facts::ImageFact;
 
 /// One sampler resource.
-#[derive(Clone, Copy, Debug)]
-pub struct Smp {
-    pub snapshot_index: u32,
-    pub flags: u32,
-}
+pub type Smp = psvi_pipeline::bind_facts::SamplerFact;
 
 /// What binding needs of one module.
 #[derive(Clone, Debug)]
@@ -54,49 +33,37 @@ pub(crate) fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
     let info = m
         .info()
         .map_err(|e| Error::Stage(format!("module {id:016x} info: {e}")))?;
+    // The resource reading every host shares (psvi-compile), so the harness cannot drift from
+    // the live entry and the offline replay.
+    let r = psvi_compile::facts::module_resources(m);
     Ok(ModFacts {
         id,
         info,
-        buffers: m
-            .buffers()
-            .iter()
-            .map(|b| Buf {
-                descriptor_index: b.descriptor_index,
-                flags: b.flags,
-                max_byte_extent: b.max_byte_extent,
-                packed_stride: b.packed_stride,
-                indirect_root: b.indirect_root,
-            })
-            .collect(),
-        images: m
-            .images()
-            .iter()
-            .map(|i| Img {
-                descriptor_index: i.descriptor_index,
-                binding_kind: i.binding_kind,
-                resource_class: i.resource_class,
-                numeric_class: i.numeric_class,
-                dimension: i.dimension,
-                mip_mode: i.mip_mode,
-                mip_count: i.mip_count,
-                flags: i.flags,
-            })
-            .collect(),
-        samplers: m
-            .samplers()
-            .iter()
-            .map(|s| Smp {
-                snapshot_index: s.snapshot_index,
-                flags: s.flags,
-            })
-            .collect(),
-        user_data_registers: m.user_data_registers().to_vec(),
-        rect: m
-            .rect_parameters()
-            .iter()
-            .map(|r| (r.input_location, r.output_location, r.flat != 0))
-            .collect(),
+        buffers: r.buffers,
+        images: r.images,
+        samplers: r.samplers,
+        user_data_registers: r.user_data_registers,
+        rect: r.rect,
     })
+}
+
+impl ModFacts {
+    /// The binding facts of this module (the shared conversion,
+    /// [`psvi_compile::facts::bind_facts_from`]).
+    #[must_use]
+    pub fn bind_facts(&self) -> psvi_pipeline::bind_facts::BindFacts {
+        psvi_compile::facts::bind_facts_from(
+            self.id,
+            &self.info,
+            psvi_compile::facts::ModuleResources {
+                buffers: self.buffers.clone(),
+                images: self.images.clone(),
+                samplers: self.samplers.clone(),
+                user_data_registers: self.user_data_registers.clone(),
+                rect: self.rect.clone(),
+            },
+        )
+    }
 }
 
 /// Module facts by id, loaded once.

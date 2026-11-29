@@ -8,7 +8,7 @@
 //! - [`store::StoreCompiler`]: the real [`service::Compiler`]: modules from the shader store ->
 //!   layouts -> Vulkan pipelines (`psvi-pipeline`), with module/layout caches and the driver
 //!   pipeline cache (load/save with a size budget).
-//! - [`facts`]: translator module info -> pipeline facts.
+//! - [`facts`]: translator module info -> pipeline facts and the binding facts every host uses.
 //!
 //! No global state: everything hangs off the service value.
 #![forbid(unsafe_code)]
