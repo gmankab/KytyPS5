@@ -46,6 +46,31 @@ golden image. Paths come from CLI args / env (`PSVI_SHADER_STORE`); `--device re
 - Indexed indirect draws (index-offset register unset) go through the indirect guard.
 - Pre-submit log: `<out>/presubmit.log` (synced) before every submit.
 
+## Arena coherence, thread dimensions, DCC clears (2026-11-29, FRAME5)
+
+- One arena copy per overlapping group of guest buffer ranges: the union of every resolved
+  buffer range is reserved before any binding (`bind::reserve_union`, groups up to 2 GiB), so a
+  GPU write through one binding reaches every reader of the same bytes and the page table maps
+  each page to that copy. Before, a range bound first and a larger overlapping range bound later
+  got separate copies (gold-1b depth prepass: culling inputs stale, depth PSNR 22 -> 52 dB).
+  The run prints the overlapping copy pairs left (`ARENA ALIAS`).
+- Buffer cap as the reference: a bounded V# is bound whole below 1 GiB, an unbounded one
+  (NUM_RECORDS all ones) clamped to 256 MiB (was 64 MiB for both).
+- DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS: group counts from resolve, the packet's thread
+  counts in the shader data at `dispatch_thread_dword` (the translated fill programs bound their
+  invocations by them; without it every DCC/stencil/HTile fill wrote nothing).
+- DCC colour clears at target binding (`clear.rs`, textureCache.cpp MaterializeColorClear): when
+  an earlier pass wrote a colour target's DCC run and it holds one key naming a clear (0x00 zero,
+  0x10/0x20 CB_COLOR_CLEAR_WORD), the target is cleared and the keys expanded to 0xff.
+- GUARD line: only records with CPU-known contents are compared with the oracle (the reference
+  issues GPU-written records without knowing their count; "executed" says nothing about it).
+- Diagnostics: `PSVI_FP_DUMP_GUEST=addr:len,...` (guest ranges from the arena after each pass),
+  `PSVI_FP_NULL_TEX=addr,...`; examples `gs_stats` (gpu-state image statistics) and `mem_track`
+  (how a guest range changes over the capture's calls).
+- Known gaps: buffer contents are the guest memory at the chain's last op (frame end in frame
+  mode), not as of each op; device-address reads of pages no binding covers fault and read zero
+  (`--bda-pages` from an earlier run's `page-faults.txt` maps them: a counted second-run shortcut).
+
 ## Incident (real GPU) and what is untested
 
 The first frame run with the contract path (before the module-mismatch refusal existed) hung
