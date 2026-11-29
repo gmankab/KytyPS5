@@ -261,6 +261,8 @@ struct Sub {
     feedback_ok: bool,
     discard: bool,
     heap: bool,
+    /// The read was recorded together with its phase-A work (`apply_inner`).
+    fused: bool,
     usage: Usage,
     aspect: u8,
     mip: u8,
@@ -415,6 +417,7 @@ pub struct Planner {
     buf_memo: Vec<BufMemo>,
     buf_memo_live: Vec<u16>,
     buf_memo_node: u64,
+    fused_scratch: Vec<u32>,
     target_ok: Vec<bool>,
     force_full: bool,
     hint_open: bool,
@@ -486,6 +489,7 @@ impl Planner {
             buf_memo: vec![BufMemo::default(); BUF_MEMO_SLOTS],
             buf_memo_live: Vec::new(),
             buf_memo_node: NO_NODE,
+            fused_scratch: Vec::new(),
             target_ok: Vec::new(),
             force_full: false,
             hint_open: false,
@@ -1222,6 +1226,7 @@ impl Planner {
                     feedback_ok: false,
                     discard: false,
                     heap: true,
+                    fused: false,
                     usage: Usage::Sampled,
                     aspect: ab,
                     mip,
@@ -1483,6 +1488,7 @@ impl Planner {
                         feedback_ok: false,
                         discard,
                         heap: false,
+                        fused: false,
                         usage: Usage::Storage,
                         aspect: ab,
                         mip: a.range.mip_base,
@@ -2073,6 +2079,7 @@ impl Planner {
                         feedback_ok: false,
                         discard: false,
                         heap: false,
+                        fused: false,
                         usage: a.usage,
                         aspect: 0,
                         mip: 0,
@@ -2110,6 +2117,7 @@ impl Planner {
                         feedback_ok: false,
                         discard: false,
                         heap: false,
+                        fused: false,
                         usage: a.usage,
                         aspect: 0,
                         mip: 0,
@@ -2137,6 +2145,7 @@ impl Planner {
                                 feedback_ok: false,
                                 discard: false,
                                 heap: false,
+                                fused: false,
                                 usage: a.usage,
                                 aspect: ab,
                                 mip,
@@ -2366,7 +2375,16 @@ impl Planner {
         if info.heap != 0 {
             heap_keep.extend_from_slice(&self.heap_pre_keep);
         }
-        // Phase A.
+        // Phase A. A read on a track no write of the op touches is recorded right after its
+        // phase-A work (one visit instead of two; phase B skips it).
+        let gw = self.marks.next_gen();
+        for s in &self.subs {
+            if s.write {
+                self.marks.stamp[s.track as usize] = gw;
+            }
+        }
+        let mut fused_tracks = std::mem::take(&mut self.fused_scratch);
+        fused_tracks.clear();
         for si in 0..self.subs.len() {
             let s = self.subs[si];
             let part = |kind, seg: &Seg, src_stage: u16, src_access: u16, transition| BarrierPart {
@@ -2412,14 +2430,19 @@ impl Planner {
                     }
                 }
             }
+            let fuse = s.read && !s.write && !s.heap && !self.marks.is(s.track, gw);
             let tr = &mut self.tracks[s.track as usize];
             let (res, pl, ridx) = (tr.res, tr.plane, tr.ridx);
             // Fast path: nothing to do for this access (common for repeated reads).
             {
                 let mut need = false;
+                let mut done = true;
                 let p = tr.segs.seek(s.lo);
                 for g in tr.segs.range_mut_at(p, s.hi) {
                     g.norm(full);
+                    done &= g.r_node == cur
+                        && g.r_stage & s.stage == s.stage
+                        && stage_indices(s.stage).all(|st| g.r_ord[st] == 0);
                     let w_exists = g.w_node != NO_NODE;
                     let w_in = w_exists && g.w_node == cur && !g.w_pre;
                     let unseen = w_exists
@@ -2443,6 +2466,17 @@ impl Planner {
                 }
                 let heap_war = s.image && s.write && self.heap_r_stage != 0;
                 if !need && !heap_war {
+                    if fuse {
+                        self.subs[si].fused = true;
+                        if !done {
+                            self.res[ridx as usize].version += 1;
+                            let tr = &mut self.tracks[s.track as usize];
+                            let p = tr.segs.split_range(s.lo, s.hi, &mut self.seg_pool);
+                            record_read(&mut tr.segs, p, &s, cur, epoch);
+                            tr.segs.merge_around_at(p, s.hi, &mut self.seg_pool);
+                            fused_tracks.push(s.track);
+                        }
+                    }
                     continue;
                 }
             }
@@ -2551,6 +2585,13 @@ impl Planner {
                     }
                 }
             }
+            if fuse {
+                self.subs[si].fused = true;
+                let tr = &mut self.tracks[s.track as usize];
+                record_read(&mut tr.segs, p, &s, cur, epoch);
+                tr.segs.merge_around_at(p, s.hi, &mut self.seg_pool);
+                fused_tracks.push(s.track);
+            }
             if s.image && s.write && self.heap_r_stage != 0 {
                 if self.heap_r_node < full {
                     self.heap_r_ep = [[0; stage::COUNT]; stage::COUNT];
@@ -2606,7 +2647,7 @@ impl Planner {
         for pass_writes in [true, false] {
             for si in 0..self.subs.len() {
                 let s = self.subs[si];
-                if s.write != pass_writes || (!s.write && !s.read) || s.heap {
+                if s.write != pass_writes || (!s.write && !s.read) || s.heap || s.fused {
                     // Heap reads are recorded globally (`heap_r_*`), not per range.
                     continue;
                 }
@@ -2695,6 +2736,20 @@ impl Planner {
                 }
             }
         }
+        // Fused reads: the heap-dirty check phase B would have made.
+        for &t in &fused_tracks {
+            let tr = &mut self.tracks[t as usize];
+            if tr.image && !tr.dirty {
+                let ab = aspect_bit_of_plane(tr.plane);
+                if !tr.segs.iter().all(|g| {
+                    g.lo >= MAX_LAYERS as u64 || untouched(g) || sampleable(g.layout, ab)
+                }) {
+                    tr.dirty = true;
+                    self.heap_dirty.push(t);
+                }
+            }
+        }
+        self.fused_scratch = fused_tracks;
         // Transitions without a write (layout changes for reads) can also make a track dirty.
         for si in 0..self.subs.len() {
             let s = self.subs[si];
@@ -2965,6 +3020,21 @@ impl Planner {
         self.batch_node_start = node_end;
         self.batch_labels_start = le;
         self.ops_since_cut = 0;
+    }
+}
+
+/// Record the read `s` on the segments from `p` (exactly covering `[s.lo, s.hi)`).
+#[inline]
+fn record_read(segs: &mut SegList, p: Pos, s: &Sub, cur: u64, epoch: u64) {
+    for seg in segs.range_mut_at(p, s.hi) {
+        if seg.r_stage == 0 {
+            seg.r_epoch = epoch;
+        }
+        seg.r_stage |= s.stage;
+        seg.r_node = cur;
+        for st in stage_indices(s.stage) {
+            seg.r_ord[st] = 0;
+        }
     }
 }
 
