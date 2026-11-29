@@ -104,6 +104,11 @@ pub struct UnitReport {
     pub record_worker_ns: u64,
     /// Readback bytes: (target index, aspect, bytes).
     pub readbacks: Vec<(u32, u8, Vec<u8>)>,
+    /// The target whose colour readback went into the present slot
+    /// ([`DeviceHalf::set_present_slot`]): copied on the GPU, not waited for, not read.
+    pub present_slot_target: Option<u32>,
+    /// Time waiting for and reading the host readbacks (ns).
+    pub readback_ns: u64,
     /// The planner's counters of the unit (splits by cause, barrier kinds).
     pub plan_stats: psvi_ir::plan::output::PlanStats,
 }
@@ -173,7 +178,15 @@ pub struct DeviceHalf<'c> {
     pub tex_host_bytes: u64,
     /// Instruction meter of the calling thread (measurements only).
     pub meter: Option<super::InstrMeter>,
+    /// GPU present: the next unit's colour readback of this target goes into this device
+    /// buffer (taken by the next unit, used or not).
+    present_slot: Option<(u32, Arc<Buffer>)>,
+    /// Host readback buffers of completed units, kept for reuse (same size).
+    readback_spare: Vec<Buffer>,
 }
+
+/// Host readback buffers kept for reuse.
+const READBACK_SPARE: usize = 4;
 
 fn srgb_twin(f: vk::Format) -> vk::Format {
     match f {
@@ -233,7 +246,39 @@ impl<'c> DeviceHalf<'c> {
             tex_vram_bytes: 0,
             tex_host_bytes: 0,
             meter: None,
+            present_slot: None,
+            readback_spare: Vec::new(),
         })
+    }
+
+    /// GPU present (live window): the next unit's colour readback of `target` is copied into
+    /// `buf` (a device buffer the window presenter reads later on the same queue) instead of a
+    /// host readback buffer, and is neither waited for nor read; the unit reports it in
+    /// [`UnitReport::present_slot_target`]. The copy is the planned readback op, so the planner
+    /// orders it against the target's writes and keeps the target's layout. Applies to the next
+    /// unit only (a slot smaller than the readback, or no readback of `target`: not used).
+    pub fn set_present_slot(&mut self, target: u32, buf: Arc<Buffer>) {
+        self.present_slot = Some((target, buf));
+    }
+
+    /// Drops a present slot no unit took (the flush ran nothing): a later unit must not write
+    /// into a slot its flip no longer owns.
+    pub fn clear_present_slot(&mut self) {
+        self.present_slot = None;
+    }
+
+    /// A host readback buffer of `size` bytes: a spare one of a completed unit, or a new one.
+    fn readback_buffer(&mut self, size: u64) -> Result<Buffer, DeviceError> {
+        // `buffer` rounds tiny sizes up to 16 bytes.
+        if let Some(i) = self.readback_spare.iter().position(|b| b.size() == size.max(16)) {
+            return Ok(self.readback_spare.swap_remove(i));
+        }
+        self.buffer(
+            "readback",
+            size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryClass::Readback,
+        )
     }
 
     /// Installs the host's image heap (set 1, element descriptors, slot words).
@@ -382,6 +427,8 @@ impl<'c> DeviceHalf<'c> {
         let i0 = instr(&self.meter);
         let mut rep = UnitReport::default();
         let mut keep: Vec<Buffer> = Vec::new();
+        // The present slot applies to this unit only, whatever happens below.
+        let present_slot = self.present_slot.take();
         // The unit's guard buffer (read back once the unit completed: guard_summary) and the
         // pre-submit line naming its caps.
         let mut guard_buf: Option<(Buffer, u32)> = None;
@@ -824,12 +871,23 @@ impl<'c> DeviceHalf<'c> {
         // ---- readbacks ----
         let mut readbacks: Vec<(u32, u8, Buffer)> = Vec::new();
         for &(rid, ti, a, size) in &unit.needs.readbacks {
-            let rb = self.buffer(
-                "readback",
-                size,
-                vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryClass::Readback,
-            )?;
+            if let Some((_, pb)) = present_slot.as_ref().filter(|(pt, pb)| {
+                *pt == ti && a == aspect::COLOR && pb.size() >= size && rep.present_slot_target.is_none()
+            }) {
+                // GPU present: the presenter reads the slot after this unit, on this queue.
+                self.res.set_buffer(
+                    rid,
+                    BufferEntry {
+                        raw: pb.raw(),
+                        size,
+                        host_readable: false,
+                        guarded: false,
+                    },
+                );
+                rep.present_slot_target = Some(ti);
+                continue;
+            }
+            let rb = self.readback_buffer(size)?;
             self.res.set_buffer(
                 rid,
                 BufferEntry {
@@ -926,12 +984,19 @@ impl<'c> DeviceHalf<'c> {
         if !readbacks.is_empty()
             && let Some(v) = rep.last_value()
         {
+            let tw = Instant::now();
             self.ctx.queue().wait(v, Some(Duration::from_secs(20)))?;
             for (ti, a, rb) in readbacks {
                 let n = rb.size();
                 rep.readbacks.push((ti, a, rb.read(0, n)?));
+                // The unit completed: the buffer is free for a later unit's readback.
+                self.readback_spare.push(rb);
             }
+            let extra = self.readback_spare.len().saturating_sub(READBACK_SPARE);
+            self.readback_spare.drain(..extra);
+            rep.readback_ns = tw.elapsed().as_nanos() as u64;
         }
+        drop(present_slot);
         Ok(rep)
     }
 
