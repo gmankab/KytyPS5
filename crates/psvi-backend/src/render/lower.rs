@@ -835,6 +835,9 @@ impl Lowering {
     ) {
         let trefs = self.target_refs();
         if let Some(h) = self.heap.as_mut() {
+            // The heap table's images up to the device watermark exist on the device: they
+            // must not grow in the CPU table (tex.rs materialise).
+            h.tex.frozen = h.tex.frozen.max(h.images_made);
             h.admit(keys, mem, &trefs, seeds);
         }
     }

@@ -196,6 +196,9 @@ pub struct Textures {
     /// Images `[0, frozen)` exist on the device already; `frozen_storage[i]`: created with
     /// storage usage.
     pub frozen: usize,
+    /// Heap images that a wider T# would have grown after their device creation (a new image
+    /// was made instead).
+    pub grow_blocked: u64,
     pub frozen_storage: Vec<bool>,
     /// (address, width, height) of every image key inserted (`has_surface`).
     surfaces: std::collections::HashSet<(u64, u32, u32)>,
@@ -672,6 +675,18 @@ impl Textures {
                     && matches!(t.deferred, Some(Deferred::Guest { .. }))
             })
         {
+            if i < self.frozen
+                && let Some(Deferred::Guest { key, .. }) = &self.images[i].deferred
+                && (k.layers > key.layers || k.levels > key.levels)
+            {
+                self.grow_blocked += 1;
+                if std::env::var_os("PSVI_RENDER_GROW_LOG").is_some() {
+                    eprintln!(
+                        "[grow-blocked] heap image {i} {:#x} {}x{} levels {} layers {} -> T# levels {} layers {}",
+                        k.address, k.width, k.height, key.levels, key.layers, k.levels, k.layers
+                    );
+                }
+            }
             if let Some(Deferred::Guest { key, floor }) = self.images[i].deferred.clone()
                 && key.format == k.format
                 && key.tile_mode == k.tile_mode

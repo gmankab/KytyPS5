@@ -294,7 +294,15 @@ impl CompleteHost for DriveHost {
         self.flips.count.fetch_add(1, Relaxed);
         self.flips.last_index.store(f.buffer_index as u64, Relaxed);
         self.flips.last_arg.store(f.flip_arg, Relaxed);
-        if let Some(w) = self.window.get() {
+        // With live rendering the window shows PSVI's own images only: a diagnostic frame
+        // handed over at every flip raced with the rendered image (newest wins), so the window
+        // showed the black diagnostic frame between images (flicker) and only it once flips
+        // were no longer presented (black screen).
+        #[cfg(feature = "render")]
+        let rendering = self.render_ctx.get().is_some();
+        #[cfg(not(feature = "render"))]
+        let rendering = false;
+        if let Some(w) = self.window.get().filter(|_| !rendering) {
             let n = self.flips.count.load(Relaxed);
             let stalls = self.host_counters[host_counter::POOL_STALLS].load(Relaxed);
             let mut d = self.diag.lock().map(|d| *d).unwrap_or_default();

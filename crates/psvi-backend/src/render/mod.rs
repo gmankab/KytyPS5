@@ -333,8 +333,63 @@ impl<'c> Renderer<'c> {
                 let ps = self.dry_plan.stats.clone();
                 self.stats.add_plan(&ps);
                 self.lower.arena.mark_uploaded();
+                // The device would create the heap table's new images now (dry runs keep the
+                // same watermark, so CPU-table rules that depend on it behave as on a device).
+                if let Some(h) = self.lower.heap.as_mut() {
+                    if std::env::var_os("PSVI_RENDER_HEAP_UPLOAD_CHECK").is_some() {
+                        heap_upload_check(&h.tex.images[h.images_made.min(h.tex.images.len())..], label);
+                    }
+                    h.images_made = h.tex.images.len();
+                }
                 Ok(None)
             }
         }
+    }
+}
+
+/// Dry-run diagnostics (`PSVI_RENDER_HEAP_UPLOAD_CHECK`): the copies the device would make for
+/// the unit's new heap images, each checked against its image (mip, layers, extent at the mip)
+/// and against the image's linear source bytes (region offset inside the detiled size).
+fn heap_upload_check(new: &[tex::TexImage], label: &str) {
+    let mut bad = 0usize;
+    let mut bytes = 0u64;
+    for t in new {
+        let linear = match &t.deferred {
+            Some(tex::Deferred::Guest { key, .. }) => psvi_cache::textures::surface_of(key)
+                .ok()
+                .and_then(|d| psvi_detile::surface_layout(&d).ok())
+                .map(|l| l.linear().size),
+            Some(tex::Deferred::Linear(l)) => Some(l.len() as u64),
+            Some(tex::Deferred::Bytes(b)) => Some(b.iter().map(|(_, v)| v.len() as u64).sum()),
+            None => None,
+        };
+        bytes += linear.unwrap_or(0);
+        for g in &t.regions {
+            let ext = |d: usize| (t.extent[d] >> g.mip).max(1);
+            let why = if g.mip >= t.levels {
+                Some("mip >= image levels")
+            } else if g.layer + g.layers.max(1) > t.layers.max(1) {
+                Some("layers outside the image")
+            } else if g.extent[0] > ext(0) || g.extent[1] > ext(1) || g.extent[2].max(1) > ext(2).max(1) {
+                Some("extent larger than the mip")
+            } else if linear.is_some_and(|n| g.arena_offset >= n) {
+                Some("source offset past the linear bytes")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                bad += 1;
+                if bad <= 20 {
+                    eprintln!(
+                        "[heap-upload-check] {label}: image {:#x} {:?} {}x{}x{} levels {} layers {}: region mip {} layer {}+{} extent {:?} offset {:#x} (linear {:?}): {why}",
+                        t.address, t.format, t.extent[0], t.extent[1], t.extent[2], t.levels, t.layers,
+                        g.mip, g.layer, g.layers, g.extent, g.arena_offset, linear
+                    );
+                }
+            }
+        }
+    }
+    if !new.is_empty() {
+        eprintln!("[heap-upload-check] {label}: {} new heap images, {:.1} MiB linear, {bad} bad regions", new.len(), bytes as f64 / 1048576.0);
     }
 }

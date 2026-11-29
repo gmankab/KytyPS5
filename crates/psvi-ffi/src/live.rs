@@ -1023,8 +1023,10 @@ impl<'s> LiveRender<'s> {
             }
         }
         self.log.line(&format!(
-            "PSVI-RENDER: toggles at frame {:?}: dcc={} precise={}",
+            "PSVI-RENDER: toggles at t={:.1} frame {:?} flip {}: dcc={} precise={}",
+            self.intake_seconds(),
             self.frame,
+            self.stats.flips,
             u8::from(self.dcc_facts),
             u8::from(self.renderer.lower.precise_arena_reads)
         ));
@@ -2753,12 +2755,28 @@ impl RenderSide for LiveRender<'_> {
         let line = match self.renderer.device.as_ref() {
             // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
             Some(d) if self.cfg.heap => format!(
-                "{line} | heap_tex uploaded_mib={:.1} failed={} first_failure={:?}",
+                "{line} | heap_tex uploaded_mib={:.1} failed={} grow_blocked={} first_failure={:?}",
                 d.heap.uploaded_bytes as f64 / 1048576.0,
                 d.heap.failed.len(),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.tex.grow_blocked),
                 d.heap.notes.first().map(|n| n.chars().take(120).collect::<String>())
             ),
             _ => line,
+        };
+        let line = match self.host.window.get() {
+            // What the window presenter put on screen (cumulative): images vs all presents.
+            Some(w) => {
+                let st = &w.stats;
+                format!(
+                    "{line} | window images_in={} images_presented={} presented={} dropped={} errors={}",
+                    st.images_in.load(Relaxed),
+                    st.images_presented.load(Relaxed),
+                    st.presented.load(Relaxed),
+                    st.frames_dropped.load(Relaxed),
+                    st.errors.load(Relaxed)
+                )
+            }
+            None => line,
         };
         let line = match &self.oracle {
             // Cumulative counts of the offline oracle guard.
