@@ -278,7 +278,7 @@ fn run(a: &Args) -> Result<()> {
             let groups = format!("{:?}\t{:?}", p.groups_real, s.groups);
             let res = if a.mode == "diff" { diff(gpu, &c, (rp, rw), (op, ow), &s, &p) } else { time(gpu, &c, (rp, rw), (op, ow), &s, a, rs, os) };
             let sg = if rs.subgroup == pair.facts.wave_size && os.subgroup == pair.facts.wave_size {
-                String::new()
+                format!("; wave {}", pair.facts.wave_size)
             } else {
                 format!("; SUBGROUP guest wave {} vs executable reference {} rust {}", pair.facts.wave_size, rs.subgroup, os.subgroup)
             };
