@@ -2866,6 +2866,7 @@ pub fn run(
         let n_slots = guard_slots.max(1);
         let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
         let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
+
         let mut gbuf = Buffer::new(
             &ctx,
             &BufferDesc {
@@ -2900,14 +2901,22 @@ pub fn run(
         .map_err(|e| Error::Stage(format!("guard jobs: {e}")))?;
         {
             let mut words = vec![0u32; n_slots as usize * psvi_record::guard::JOB_WORDS];
+            // The unit's budgets shared out over its records (psvi_record::guard::UnitCaps, the
+            // same rule as the shared renderer's device half).
+            let mut jobs: Vec<(u32, GuardJob)> = Vec::new();
             for p in &preps {
                 let Some(g) = &p.guard else { continue };
                 let mut job = g.job;
                 if let (GuardJob::Mesh { index_address, .. }, Some(o)) = (&mut job, g.index_arena) {
                     *index_address = arena_address + o;
                 }
-                let w = job.encode(g.slot);
-                let b = g.slot as usize * psvi_record::guard::JOB_WORDS;
+                jobs.push((g.slot, job));
+            }
+            let mut only: Vec<GuardJob> = jobs.iter().map(|j| j.1).collect();
+            psvi_record::guard::apply_unit_caps(&mut only, &psvi_record::guard::UnitCaps::default());
+            for ((slot, _), job) in jobs.iter().zip(&only) {
+                let w = job.encode(*slot);
+                let b = *slot as usize * psvi_record::guard::JOB_WORDS;
                 words[b..b + w.len()].copy_from_slice(&w);
             }
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

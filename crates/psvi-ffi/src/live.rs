@@ -504,6 +504,15 @@ pub struct LiveStats {
     /// refused op of this frame wrote it.
     pub flips_stale: u64,
     pub flips_incomplete: u64,
+    /// Guarded indirect records read back after waited units: zeroed / clamped / out of
+    /// range, the largest single launch, mesh groups launched.
+    pub guard_zeroed: u64,
+    pub guard_clamped: u64,
+    pub guard_out_of_range: u64,
+    pub guard_max_launch: u64,
+    pub guard_mesh_groups: u64,
+    /// Incomplete / stale display buffers shown after no complete frame for a while.
+    pub flips_incomplete_shown: u64,
     /// Resolve derivation failures by kind, with the first examples.
     pub derive_no_mapping: u64,
     pub derive_unreadable_code: u64,
@@ -599,6 +608,8 @@ struct PendingFlip {
     shot: bool,
     /// Not the flipped buffer: `PSVI_RENDER_FLIP_FALLBACK=1` read back another target.
     fallback: Option<u64>,
+    /// Shown although not complete ("stale" / "incomplete"): no complete frame for a while.
+    partial: Option<&'static str>,
 }
 
 /// The live renderer (one per drive-mode run, on the scan thread).
@@ -677,6 +688,8 @@ pub struct LiveRender<'s> {
     unit_guard_base: (u64, u64),
     /// DCC facts of the colour targets passed to the renderer (PSVI_RENDER_DCC_FACTS=0: none).
     dcc_facts: bool,
+    /// When the last complete display buffer was queued for presentation.
+    last_complete: Instant,
     /// PSVI_RENDER_TOGGLE_FILE: switches re-read at frame changes (one run, several arms):
     /// lines `dcc=0|1`, `precise=0|1`; (path, last contents).
     toggles: Option<(std::path::PathBuf, String)>,
@@ -909,6 +922,18 @@ impl<'s> LiveRender<'s> {
             (!dry).then_some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        // Per-unit budgets of the guarded indirect records: PSVI_RENDER_GUARD_MESH_GROUPS,
+        // PSVI_RENDER_GUARD_DRAW_ELEMENTS, PSVI_RENDER_GUARD_DISPATCH_GROUPS (defaults:
+        // psvi_record::guard::UnitCaps).
+        {
+            let n = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).filter(|v| *v > 0).unwrap_or(d);
+            let d = psvi_record::guard::UnitCaps::default();
+            renderer.lower.guard_caps = psvi_record::guard::UnitCaps {
+                mesh_groups: n("PSVI_RENDER_GUARD_MESH_GROUPS", d.mesh_groups),
+                draw_elements: n("PSVI_RENDER_GUARD_DRAW_ELEMENTS", d.draw_elements),
+                dispatch_groups: n("PSVI_RENDER_GUARD_DISPATCH_GROUPS", d.dispatch_groups),
+            };
+        }
         // PSVI_RENDER_MESH_DRY=1: every guarded indirect mesh record printed ([mesh-dry]).
         renderer.lower.mesh_dump = std::env::var("PSVI_RENDER_MESH_DRY").as_deref() == Ok("1");
         // The render replay's planner declarations: ops declare their buffers' arena ranges
@@ -1001,6 +1026,7 @@ impl<'s> LiveRender<'s> {
             },
             unit_guard_base: (0, 0),
             dcc_facts: std::env::var("PSVI_RENDER_DCC_FACTS").as_deref() != Ok("0"),
+            last_complete: Instant::now(),
             toggles: std::env::var_os("PSVI_RENDER_TOGGLE_FILE").map(|p| (p.into(), String::new())),
             assist_frame: Vec::new(),
             writer_log: Vec::new(),
@@ -1153,7 +1179,16 @@ impl<'s> LiveRender<'s> {
         // Only a display buffer this frame rendered completely is presented (the window keeps
         // the last good image): not one last drawn in an earlier frame (stale or reused memory),
         // not one a refused / not-compiled op of this frame should have drawn into.
+        // After PSVI_RENDER_INCOMPLETE_AFTER seconds (2; 0 = never) without a complete frame,
+        // the newest incomplete one is shown instead (counted, PNG marked) so progress is
+        // visible and the pictures show what is missing.
         let fr = self.frame.unwrap_or(0);
+        let after = std::env::var("PSVI_RENDER_INCOMPLETE_AFTER")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(2.0);
+        let overdue = after > 0.0 && self.last_complete.elapsed().as_secs_f64() >= after;
+        let mut partial: Option<&'static str> = None;
         let found = match found {
             Some((ti, _, _))
                 if self
@@ -1164,14 +1199,22 @@ impl<'s> LiveRender<'s> {
                     .is_some_and(|t| t.last_frame != fr) =>
             {
                 self.stats.flips_stale += 1;
-                None
+                partial = Some("stale");
+                found.filter(|_| overdue)
             }
             Some(_) if self.renderer.lower.image_tainted(fb.address) => {
                 self.stats.flips_incomplete += 1;
-                None
+                partial = Some("incomplete");
+                found.filter(|_| overdue)
             }
             f => f,
         };
+        let partial = if found.is_some() { partial } else { None };
+        if partial.is_some() {
+            self.stats.flips_incomplete_shown += 1;
+        } else if found.is_some() {
+            self.last_complete = Instant::now();
+        }
         // PSVI_RENDER_FLIP_FALLBACK=1 (diagnostics): the flipped buffer was not rendered; the
         // largest defined colour target PSVI rendered in this frame is read back instead.
         let fallback = (found.is_none()
@@ -1210,6 +1253,7 @@ impl<'s> LiveRender<'s> {
             flip_no: self.stats.flips,
             shot,
             fallback: fb_addr,
+            partial,
         });
         true
     }
@@ -1227,7 +1271,12 @@ impl<'s> LiveRender<'s> {
             self.stats.screenshots += 1;
             let t = self.intake_seconds();
             let stem = match pf.fallback {
-                None => format!("psvi-own-output-flip{:06}-t{:05.1}", pf.flip_no, t),
+                None => format!(
+                    "psvi-own-output-flip{:06}-t{:05.1}{}",
+                    pf.flip_no,
+                    t,
+                    pf.partial.map_or(String::new(), |p| format!("-{p}"))
+                ),
                 Some(a) => format!(
                     "psvi-own-output-flip{:06}-t{:05.1}-NOT-FLIPPED-largest-target-{a:x}",
                     pf.flip_no, t
@@ -1326,6 +1375,14 @@ impl<'s> LiveRender<'s> {
                         if let Err(e) = r {
                             self.stop(format!("unit wait after {label}: {e}"), true);
                             return;
+                        }
+                        // What the guard launched in this unit (pre-submit log, counters).
+                        if let Some(g) = self.renderer.device.as_mut().and_then(|d| d.guard_summary()) {
+                            self.stats.guard_zeroed += u64::from(g.zeroed);
+                            self.stats.guard_clamped += u64::from(g.clamped);
+                            self.stats.guard_out_of_range += u64::from(g.out_of_range);
+                            self.stats.guard_max_launch = self.stats.guard_max_launch.max(g.max_launch);
+                            self.stats.guard_mesh_groups += g.mesh_groups;
                         }
                     }
                 }
@@ -2681,7 +2738,8 @@ impl RenderSide for LiveRender<'_> {
             "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
              | units={} submits={} cmdbufs={} passes={} draws={} disp={} rec_rejected={} \
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
-             | flip_readback={} presented={} not_rendered={} stale={} incomplete={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
+             | guard zeroed={} clamped={} oor={} max_launch={} mesh_groups={} \
+             | flip_readback={} presented={} not_rendered={} stale={} incomplete={} partial_shown={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
              | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} stopped={}",
             s.flips - ls.flips,
             s.ops_released - ls.ops_released,
@@ -2708,11 +2766,17 @@ impl RenderSide for LiveRender<'_> {
             p.skipped - lp.skipped,
             p.safe_lane - lp.safe_lane,
             p.failed,
+            s.guard_zeroed,
+            s.guard_clamped,
+            s.guard_out_of_range,
+            s.guard_max_launch,
+            s.guard_mesh_groups,
             s.flips_read_back - ls.flips_read_back,
             s.images_presented - ls.images_presented,
             s.flips_not_rendered - ls.flips_not_rendered,
             s.flips_stale - ls.flips_stale,
             s.flips_incomplete - ls.flips_incomplete,
+            s.flips_incomplete_shown - ls.flips_incomplete_shown,
             s.flips_unknown_buffer - ls.flips_unknown_buffer,
             s.screenshots,
             self.renderer.lower.dcc_checked,
@@ -2755,9 +2819,12 @@ impl RenderSide for LiveRender<'_> {
         let line = match self.renderer.device.as_ref() {
             // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
             Some(d) if self.cfg.heap => format!(
-                "{line} | heap_tex uploaded_mib={:.1} failed={} grow_blocked={} first_failure={:?}",
+                "{line} | heap_tex uploaded_mib={:.1} failed={} elements={} null={} used_mib={} grow_blocked={} first_failure={:?}",
                 d.heap.uploaded_bytes as f64 / 1048576.0,
                 d.heap.failed.len(),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.elements.len()),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.stats.refused.values().sum::<u64>()),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.used >> 20),
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.tex.grow_blocked),
                 d.heap.notes.first().map(|n| n.chars().take(120).collect::<String>())
             ),

@@ -165,6 +165,121 @@ impl GuardJob {
     }
 }
 
+/// Budgets of ONE unit's guarded records, shared out over the unit's records of each kind:
+/// GPU-written records are bounded per unit, not only per record (the device limits alone let
+/// 64 garbage mesh records launch ~2^28 mesh groups in one submit, a gfx ring timeout). Each
+/// record's total cap becomes `min(its own cap, budget / records of its kind)` (at least 1);
+/// a mesh record over it is zeroed, a draw's instances are clamped, a dispatch over it zeroed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitCaps {
+    /// Mesh work groups x instances of all mesh records of the unit.
+    pub mesh_groups: u32,
+    /// Vertices/indices x instances of all draw records of the unit.
+    pub draw_elements: u32,
+    /// Work groups of all dispatch records of the unit.
+    pub dispatch_groups: u32,
+}
+
+impl Default for UnitCaps {
+    /// Mesh 2^22 (one draw's device total, maxMeshWorkGroupTotalCount on RADV), draws 2^31
+    /// elements, dispatches 2^26 groups per unit (generous: a unit of a whole pass shares them
+    /// over hundreds of records, and real records must not be cut).
+    fn default() -> Self {
+        Self {
+            mesh_groups: 1 << 22,
+            draw_elements: 1 << 31,
+            dispatch_groups: 1 << 26,
+        }
+    }
+}
+
+/// Applies `caps` to the jobs of one unit; returns how many jobs got a lower total cap.
+pub fn apply_unit_caps(jobs: &mut [GuardJob], caps: &UnitCaps) -> u32 {
+    let (mut nm, mut nd, mut nx) = (0u32, 0u32, 0u32);
+    for j in jobs.iter() {
+        match j {
+            GuardJob::Mesh { .. } => nm += 1,
+            GuardJob::Draw { .. } => nd += 1,
+            GuardJob::Dispatch { .. } => nx += 1,
+        }
+    }
+    let share = |budget: u32, n: u32| (budget / n.max(1)).max(1);
+    let mut lowered = 0;
+    for j in jobs.iter_mut() {
+        let (t, cap) = match j {
+            GuardJob::Mesh { max_total, .. } => (max_total, share(caps.mesh_groups, nm)),
+            GuardJob::Draw { max_total, .. } => (max_total, share(caps.draw_elements, nd)),
+            GuardJob::Dispatch { max_total, .. } => (max_total, share(caps.dispatch_groups, nx)),
+        };
+        if cap < *t {
+            *t = cap;
+            lowered += 1;
+        }
+    }
+    lowered
+}
+
+/// What the guard did in one unit (its slots read back after the unit completed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuardSummary {
+    pub slots: u32,
+    pub unchanged: u32,
+    pub clamped: u32,
+    pub zeroed: u32,
+    pub out_of_range: u32,
+    pub not_run: u32,
+    /// Launched mesh groups x instances / draw elements x instances / dispatch groups, summed.
+    pub mesh_groups: u64,
+    pub draw_elements: u64,
+    pub dispatch_groups: u64,
+    /// Largest single launch (any kind, groups or elements x instances).
+    pub max_launch: u64,
+}
+
+/// Sums the slots `0..slots` of a guard buffer's words (kind word 11: 0 dispatch, 1/2 draw,
+/// 3 mesh).
+#[must_use]
+pub fn summarize(words: &[u32], slots: u32) -> GuardSummary {
+    let mut g = GuardSummary {
+        slots,
+        ..Default::default()
+    };
+    for s in 0..slots {
+        let Some(r) = decode_slot(words, s) else { break };
+        let kind = words[s as usize * SLOT_WORDS + 11];
+        match r.verdict {
+            Verdict::Unchanged => g.unchanged += 1,
+            Verdict::Clamped => g.clamped += 1,
+            Verdict::Zeroed => g.zeroed += 1,
+            Verdict::OutOfRange | Verdict::BadJob => g.out_of_range += 1,
+            Verdict::NotRun => {
+                g.not_run += 1;
+                continue;
+            }
+        }
+        let e = r.executed.map(u64::from);
+        let n = match kind {
+            0 => {
+                let n = e[0] * e[1] * e[2];
+                g.dispatch_groups += n;
+                n
+            }
+            1 | 2 => {
+                let n = e[0] * e[1];
+                g.draw_elements += n;
+                n
+            }
+            _ => {
+                let n = e[0] * e[1];
+                g.mesh_groups += n;
+                n
+            }
+        };
+        g.max_launch = g.max_launch.max(n);
+    }
+    g
+}
+
 /// What the guard did to a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Verdict {
@@ -324,6 +439,58 @@ mod tests {
         };
         let w = m.encode(0);
         assert_eq!((w[10], w[11]), (0x2345_6789, 1));
+    }
+
+    #[test]
+    fn unit_caps_share_the_budget_per_kind() {
+        let mesh = GuardJob::Mesh {
+            source_word: 0,
+            index_limit: 0,
+            index_size: 0,
+            primitive_size: 1,
+            group_step: 1,
+            max_groups: 65_535,
+            max_instances: 65_535,
+            max_total: 1 << 22,
+            index_address: 0,
+        };
+        let draw = GuardJob::Draw {
+            source_word: 0,
+            indexed: false,
+            capacity: u32::MAX,
+            max_count: 1 << 24,
+            max_instances: 1 << 16,
+            max_total: 1 << 26,
+            instance_capacity: u32::MAX,
+        };
+        let mut jobs = vec![mesh; 64];
+        jobs.push(draw);
+        let n = apply_unit_caps(&mut jobs, &UnitCaps::default());
+        // 64 mesh records share 2^22 groups; the single draw keeps its own (lower) cap.
+        assert_eq!(n, 64);
+        assert!(jobs.iter().take(64).all(|j| matches!(j, GuardJob::Mesh { max_total: 65_536, .. })));
+        assert!(matches!(jobs[64], GuardJob::Draw { max_total, .. } if max_total == 1 << 26));
+        // The sum over the unit stays within the budget.
+        let sum: u64 = jobs.iter().take(64).map(|j| match j {
+            GuardJob::Mesh { max_total, .. } => u64::from(*max_total),
+            _ => 0,
+        }).sum();
+        assert!(sum <= 1 << 22);
+    }
+
+    #[test]
+    fn summary_counts_verdicts_and_launches() {
+        let mut v = initial_slots(3);
+        // slot 0: mesh, 3 groups x 2 instances, unchanged; slot 1: draw zeroed; slot 2: not run.
+        v[11] = 3;
+        v[0] = 3;
+        v[1] = 2;
+        v[5] = 0;
+        v[SLOT_WORDS + 11] = 1;
+        v[SLOT_WORDS + 5] = 2;
+        let g = summarize(&v, 3);
+        assert_eq!((g.unchanged, g.zeroed, g.not_run), (1, 1, 1));
+        assert_eq!((g.mesh_groups, g.max_launch), (6, 6));
     }
 
     #[test]

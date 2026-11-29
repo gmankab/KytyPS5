@@ -149,6 +149,8 @@ pub struct DeviceHalf<'c> {
     samplers: Vec<psvi_vk::Sampler>,
     log: Option<std::sync::Mutex<std::fs::File>>,
     heap_host: Option<Box<dyn HeapHost + 'c>>,
+    /// The last unit's guard buffer: (buffer, slots, timeline value, pre-submit label).
+    last_guard: Option<(Buffer, u32, u64, String)>,
     pub heap: HeapDevice,
     /// The texture cache's device images and views.
     pub cache: HeapDevice,
@@ -205,6 +207,7 @@ impl<'c> DeviceHalf<'c> {
             samplers: Vec::new(),
             log,
             heap_host: None,
+            last_guard: None,
             heap: HeapDevice::default(),
             cache: HeapDevice::default(),
             tex_vram_budget: 0,
@@ -225,6 +228,25 @@ impl<'c> DeviceHalf<'c> {
     }
 
     /// Writes a pre-submit line (stderr and the log file, synced).
+    /// What the guard did in the last unit that had guarded records, once that unit
+    /// completed (`None` before, or when already taken): read from its host-visible guard
+    /// buffer and written to the pre-submit log.
+    pub fn guard_summary(&mut self) -> Option<psvi_record::guard::GuardSummary> {
+        let (_, _, v, _) = self.last_guard.as_ref()?;
+        if self.ctx.queue().timeline().completed().ok()? < *v {
+            return None;
+        }
+        let (b, n, _, label) = self.last_guard.take()?;
+        let bytes = b.read(0, u64::from(n) * psvi_record::guard::SLOT_BYTES).ok()?;
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let g = psvi_record::guard::summarize(&words, n);
+        self.note(&format!("guard after {label}: {g:?}"));
+        Some(g)
+    }
+
     pub fn note(&self, line: &str) {
         note_to(&self.log, line);
     }
@@ -341,6 +363,10 @@ impl<'c> DeviceHalf<'c> {
         let i0 = instr(&self.meter);
         let mut rep = UnitReport::default();
         let mut keep: Vec<Buffer> = Vec::new();
+        // The unit's guard buffer (read back once the unit completed: guard_summary) and the
+        // pre-submit line naming its caps.
+        let mut guard_buf: Option<(Buffer, u32)> = None;
+        let mut guard_note: Option<String> = None;
         // ---- frame resources ----
         // Per-frame arena: one buffer per frame. Persistent arena (class B guest copies kept
         // across frames): one buffer; the frame region of this frame's parity is rewritten only
@@ -528,11 +554,21 @@ impl<'c> DeviceHalf<'c> {
                 MemoryClass::Upload,
             )?;
             let mut words = vec![0u32; n_slots as usize * psvi_record::guard::JOB_WORDS];
-            for g in &unit.needs.guard {
-                let w = g.job_at(arena_address).encode(g.slot);
+            // The unit's budgets shared out over its records (Lowering::guard_caps).
+            let mut jobs: Vec<psvi_record::guard::GuardJob> =
+                unit.needs.guard.iter().map(|g| g.job_at(arena_address)).collect();
+            let lowered = psvi_record::guard::apply_unit_caps(&mut jobs, &low.guard_caps);
+            for (g, job) in unit.needs.guard.iter().zip(&jobs) {
+                let w = job.encode(g.slot);
                 let b = g.slot as usize * psvi_record::guard::JOB_WORDS;
                 words[b..b + w.len()].copy_from_slice(&w);
             }
+            guard_note = Some(format!(
+                "guard: {} records ({} mesh), unit caps {:?}, {lowered} record caps lowered",
+                jobs.len(),
+                jobs.iter().filter(|j| matches!(j, psvi_record::guard::GuardJob::Mesh { .. })).count(),
+                low.guard_caps
+            ));
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             jbuf.write(0, &bytes)?;
             self.res.set_buffer(
@@ -553,7 +589,7 @@ impl<'c> DeviceHalf<'c> {
                     guarded: false,
                 },
             );
-            keep.push(gbuf);
+            guard_buf = Some((gbuf, n_slots));
             keep.push(jbuf);
         }
         // ---- push words with device addresses ----
@@ -810,6 +846,9 @@ impl<'c> DeviceHalf<'c> {
             unit.needs.tags.first(),
             unit.needs.tags.last()
         ));
+        if let Some(n) = &guard_note {
+            self.note(&format!("  {n}"));
+        }
         if self.cfg.presubmit_ops {
             for chunk in unit.needs.op_info.chunks(12) {
                 let l: Vec<String> = chunk.iter().map(ToString::to_string).collect();
@@ -844,6 +883,9 @@ impl<'c> DeviceHalf<'c> {
             self.half_value[(low.arena.frame_half() & 1) as usize] = v;
         }
         drop(keep);
+        if let (Some((b, n)), Some(v)) = (guard_buf, rep.last_value()) {
+            self.last_guard = Some((b, n, v, label.to_string()));
+        }
         if !readbacks.is_empty()
             && let Some(v) = rep.last_value()
         {

@@ -544,6 +544,8 @@ pub struct Lowering {
     /// groups the guard launches from the record's CPU-visible words, with the group step
     /// before and after d63b0b4, against the device limits.
     pub mesh_dump: bool,
+    /// Budgets of one unit's guarded indirect records (shared out over its records).
+    pub guard_caps: psvi_record::guard::UnitCaps,
 }
 
 /// One `[mesh-dry]` line: the indirect mesh record at `a` as guest memory holds it, its groups
@@ -694,6 +696,7 @@ impl Lowering {
             descriptor_guard: true,
             indirect_cap: None,
             mesh_dump: false,
+            guard_caps: psvi_record::guard::UnitCaps::default(),
         }
     }
 
