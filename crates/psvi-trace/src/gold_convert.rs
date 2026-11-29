@@ -13,9 +13,10 @@
 
 use crate::format::{hash, section_kind};
 use crate::gold::{
-    Aspect, Backing, DataRef, DataStatus, GoldenPass, GoldenTarget, GpuImage, GpuSubresource,
-    ImageKey, PassEnd, PassKind, Role, TexelLayout, encode_golden_final, encode_golden_pass,
-    encode_gpu_image, image_flags,
+    Aspect, Backing, DataRef, DataStatus, GoldenBufferRange, GoldenPass, GoldenPassBuffers,
+    GoldenTarget, GpuImage, GpuSubresource, ImageKey, PassEnd, PassKind, Role, TexelLayout,
+    encode_golden_final, encode_golden_pass, encode_golden_pass_buffers, encode_gpu_image,
+    image_flags,
 };
 use crate::reader::{Bytes, map_file};
 use crate::writer::{BlobStats, SectionInput, TraceWriter};
@@ -57,6 +58,9 @@ pub struct GoldReport {
     pub flips: u64,
     pub targets: u64,
     pub targets_without_data: u64,
+    pub buffer_passes: u64,
+    pub buffer_ranges: u64,
+    pub buffer_ranges_without_data: u64,
     pub golden: BlobStats,
     pub final_frame: bool,
     pub t_gpu_state: Duration,
@@ -68,6 +72,7 @@ pub fn has_gold(capture_dir: &Path) -> bool {
     capture_dir.join("gpu-state/images.jsonl").is_file()
         || capture_dir.join("flushed.txt").is_file()
         || capture_dir.join("golden/passes.jsonl").is_file()
+        || capture_dir.join("golden/buffers/passes.jsonl").is_file()
 }
 
 fn bad(s: impl Into<String>) -> Error {
@@ -499,6 +504,74 @@ pub fn add_gold(capture_dir: &Path, w: &mut TraceWriter, opts: &GoldOptions) -> 
                 });
                 rep.final_frame = true;
             }
+        }
+    }
+    let bd = gd.join("buffers");
+    if bd.join("passes.jsonl").is_file() {
+        let bpasses = jsonl(&bd.join("passes.jsonl"))?;
+        let ok = |r: &Value| r["status"].as_str() == Some("ok");
+        let jobs: Vec<Job> = bpasses
+            .iter()
+            .flat_map(|p| p["ranges"].as_array().into_iter().flatten())
+            .filter(|r| ok(r))
+            .map(|r| Job {
+                offset: num(r, "offset"),
+                raw: num(r, "size"),
+                xxh3: hex_hash(r, "xxh3"),
+            })
+            .collect();
+        let refs = if jobs.is_empty() {
+            HashMap::new()
+        } else {
+            let src = map(&bd.join("data.bin"))?;
+            copy_blobs(&src, &jobs, opts.threads, |d| w.put_golden_blob(d))?
+        };
+        for p in &bpasses {
+            let mut ranges = Vec::new();
+            for r in p["ranges"].as_array().into_iter().flatten() {
+                let status = DataStatus::parse(r["status"].as_str().unwrap_or(""));
+                let data = if status == DataStatus::Ok {
+                    refs.get(&num(r, "offset"))
+                        .copied()
+                        .unwrap_or(DataRef::NONE)
+                } else {
+                    rep.buffer_ranges_without_data += 1;
+                    DataRef::NONE
+                };
+                let writer_ops: Vec<u64> = r["writer_ops"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .collect();
+                ranges.push(GoldenBufferRange {
+                    address: num(r, "address"),
+                    size: num(r, "size"),
+                    writer_ops,
+                    status,
+                    data,
+                    dedup: flag(r, "dedup"),
+                });
+            }
+            rep.buffer_passes += 1;
+            rep.buffer_ranges += ranges.len() as u64;
+            let pb = GoldenPassBuffers {
+                pass: u32f(p, "pass"),
+                frame: u32f(p, "frame"),
+                frame_pass: u32f(p, "frame_pass"),
+                first_op: int(p, "first_op"),
+                last_op: int(p, "last_op"),
+                end: PassEnd::parse(p["end"].as_str().unwrap_or("")),
+                selected: flag(p, "selected"),
+                ranges,
+            };
+            w.add_golden(SectionInput {
+                kind: section_kind::GOLDEN_PASS_BUFFERS,
+                flags: 0,
+                frame: pb.frame,
+                a: u64::from(pb.pass),
+                payload: encode_golden_pass_buffers(&pb),
+            });
         }
     }
     rep.golden = w.blob_stats().1;

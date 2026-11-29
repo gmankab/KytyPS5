@@ -399,3 +399,74 @@ fn real_golden_set_matches_reference_reader() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+fn pack_kglb(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x424C_474Bu32.to_le_bytes());
+    let chunk_max = 4usize << 20;
+    let chunks = raw.len().div_ceil(chunk_max);
+    out.extend_from_slice(&(chunks as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    for part in raw.chunks(chunk_max) {
+        let packed = zstd::bulk::compress(part, 1).unwrap();
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+    }
+    out
+}
+
+#[test]
+fn golden_pass_buffers_round_trip() {
+    let base = tmp("pass_buffers");
+    let cap = base.join("cap");
+    let bdir = cap.join("golden").join("buffers");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let d0: Vec<u8> = (0..1024u32).map(|i| (i * 7) as u8).collect();
+    let d1: Vec<u8> = (0..64u32).map(|i| (i ^ 0x5A) as u8).collect();
+    let mut data_bin = Vec::new();
+    let off0 = data_bin.len() as u64;
+    let b0 = pack_kglb(&d0);
+    data_bin.extend_from_slice(&b0);
+    let off1 = data_bin.len() as u64;
+    let b1 = pack_kglb(&d1);
+    data_bin.extend_from_slice(&b1);
+    std::fs::write(bdir.join("data.bin"), &data_bin).unwrap();
+    let h0 = psvi_trace::format::hash(&d0);
+    let h1 = psvi_trace::format::hash(&d1);
+    let jsonl = format!(
+        "{{\"pass\":0,\"frame\":0,\"frame_pass\":0,\"first_op\":0,\"last_op\":5,\"end\":\"targets\",\"selected\":true,\"ranges\":[\
+         {{\"address\":\"0x10000000\",\"size\":{},\"writer_ops\":[1,3],\"offset\":{},\"packed_bytes\":{},\"xxh3\":\"{:016x}\",\"dedup\":false,\"status\":\"ok\"}},\
+         {{\"address\":\"0x20000000\",\"size\":4096,\"writer_ops\":[4],\"status\":\"cap\"}}]}}\n\
+         {{\"pass\":1,\"frame\":0,\"frame_pass\":1,\"first_op\":6,\"last_op\":6,\"end\":\"targets\",\"selected\":true,\"ranges\":[]}}\n\
+         {{\"pass\":2,\"frame\":0,\"frame_pass\":2,\"first_op\":7,\"last_op\":9,\"end\":\"suspend\",\"selected\":true,\"ranges\":[\
+         {{\"address\":\"0x10000000\",\"size\":{},\"writer_ops\":[8],\"offset\":{},\"packed_bytes\":{},\"xxh3\":\"{:016x}\",\"dedup\":true,\"status\":\"ok\"}},\
+         {{\"address\":\"0x30000000\",\"size\":{},\"writer_ops\":[],\"offset\":{},\"packed_bytes\":{},\"xxh3\":\"{:016x}\",\"dedup\":false,\"status\":\"ok\"}}]}}\n",
+        d0.len(), off0, b0.len(), h0,
+        d0.len(), off0, b0.len(), h0,
+        d1.len(), off1, b1.len(), h1,
+    );
+    std::fs::write(bdir.join("passes.jsonl"), jsonl).unwrap();
+
+    let rep = trace_with_gold(&cap, &base.join("trace"));
+    assert_eq!(rep.buffer_passes, 3);
+    assert_eq!(rep.buffer_ranges, 4);
+    assert_eq!(rep.buffer_ranges_without_data, 1);
+
+    let t = Trace::open(base.join("trace")).unwrap();
+    let g = t.gold();
+    assert_eq!(g.pass_buffers().len(), 3);
+    let p0 = g.pass_buffers_for(0).unwrap();
+    assert_eq!(p0.ranges.len(), 2);
+    assert_eq!(p0.ranges[0].address, 0x1000_0000);
+    assert_eq!(p0.ranges[0].writer_ops, vec![1, 3]);
+    assert_eq!(t.golden_bytes(&p0.ranges[0].data), Some(d0.as_slice()));
+    assert_eq!(p0.ranges[1].status, DataStatus::Cap);
+    assert!(!p0.ranges[1].data.is_some());
+    assert!(g.pass_buffers_for(1).unwrap().ranges.is_empty());
+    let p2 = g.pass_buffers_for(2).unwrap();
+    assert!(p2.ranges[0].dedup);
+    assert_eq!(p2.ranges[0].data, p0.ranges[0].data);
+    assert_eq!(t.golden_bytes(&p2.ranges[1].data), Some(d1.as_slice()));
+    assert!(p2.ranges[1].writer_ops.is_empty());
+}

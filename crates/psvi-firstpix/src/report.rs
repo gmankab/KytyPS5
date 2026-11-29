@@ -1,6 +1,6 @@
 //! Comparison of one target with its golden image (psvi-verify presets) and the PNGs.
 
-use psvi_trace::gold::GoldenTarget;
+use psvi_trace::gold::{DataRef, DataStatus, GoldenPassBuffers, GoldenTarget};
 use psvi_verify::export::{ToneMap, write_side_by_side};
 use psvi_verify::{CompareResult, ImageRef, Tolerance, TolerancePolicy, compare};
 
@@ -130,4 +130,174 @@ pub fn compare_target(
         png,
         lines,
     })
+}
+
+/// First differing GPU-written buffer range of a pass against `golden/buffers/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferDiff {
+    pub address: u64,
+    pub size: u64,
+    pub writer_ops: Vec<u64>,
+    pub first_offset: u64,
+    pub got_byte: u8,
+    pub want_byte: u8,
+    pub diff_bytes: u64,
+}
+
+/// Per-pass buffer output comparison against `golden/buffers/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BufferReport {
+    pub total_ranges: usize,
+    pub compared: usize,
+    pub matching: usize,
+    pub missing_in_arena: usize,
+    pub first_diff: Option<BufferDiff>,
+    pub lines: Vec<String>,
+}
+
+/// Compares each golden GPU-written buffer range of `pass` against PSVI's buffer contents,
+/// recording the first differing range (if any).
+pub fn compare_pass_buffers<'a>(
+    pass: u32,
+    golden: &GoldenPassBuffers,
+    mut read_range: impl FnMut(u64, u64) -> Result<Option<Vec<u8>>, Error>,
+    golden_bytes: impl Fn(&DataRef) -> Option<&'a [u8]>,
+) -> Result<BufferReport, Error> {
+    let mut rep = BufferReport {
+        total_ranges: golden.ranges.len(),
+        ..Default::default()
+    };
+    for r in &golden.ranges {
+        if r.status != DataStatus::Ok || !r.data.is_some() {
+            continue;
+        }
+        let Some(want) = golden_bytes(&r.data) else {
+            continue;
+        };
+        let Some(got) = read_range(r.address, r.size)? else {
+            rep.missing_in_arena += 1;
+            continue;
+        };
+        rep.compared += 1;
+        if got.as_slice() == want {
+            rep.matching += 1;
+            continue;
+        }
+        if rep.first_diff.is_none() {
+            let mut first_offset = 0u64;
+            let mut got_byte = 0u8;
+            let mut want_byte = 0u8;
+            let mut found = false;
+            let mut diff_bytes = 0u64;
+            let n = got.len().min(want.len());
+            for i in 0..n {
+                if got[i] != want[i] {
+                    if !found {
+                        first_offset = i as u64;
+                        got_byte = got[i];
+                        want_byte = want[i];
+                        found = true;
+                    }
+                    diff_bytes += 1;
+                }
+            }
+            diff_bytes += got.len().abs_diff(want.len()) as u64;
+            rep.first_diff = Some(BufferDiff {
+                address: r.address,
+                size: r.size,
+                writer_ops: r.writer_ops.clone(),
+                first_offset,
+                got_byte,
+                want_byte,
+                diff_bytes,
+            });
+        }
+    }
+    if rep.compared > 0 || rep.missing_in_arena > 0 {
+        rep.lines.push(format!(
+            "  buffers vs golden (pass {pass}): {}/{} matching ({} missing from arena, {} total recorded)",
+            rep.matching, rep.compared, rep.missing_in_arena, rep.total_ranges
+        ));
+        if let Some(d) = &rep.first_diff {
+            rep.lines.push(format!(
+                "    first differing range: {:#x}+{} (writer_ops={:?}), first diff at +{:#x} (got {:#04x}, want {:#04x}), {} differing bytes",
+                d.address, d.size, d.writer_ops, d.first_offset, d.got_byte, d.want_byte, d.diff_bytes
+            ));
+        }
+    }
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_trace::gold::{GoldenBufferRange, PassEnd};
+
+    #[test]
+    fn compare_pass_buffers_reports_first_diff() {
+        let b0 = vec![1u8, 2, 3, 4];
+        let b1 = vec![10u8, 20, 30, 40];
+        let b2 = vec![99u8, 98];
+        let gb = GoldenPassBuffers {
+            pass: 7,
+            frame: 0,
+            frame_pass: 7,
+            first_op: 10,
+            last_op: 15,
+            end: PassEnd::Targets,
+            selected: true,
+            ranges: vec![
+                GoldenBufferRange {
+                    address: 0x1000,
+                    size: 4,
+                    writer_ops: vec![11],
+                    status: DataStatus::Ok,
+                    data: DataRef { offset: 0, bytes: 4, hash: 1 },
+                    dedup: false,
+                },
+                GoldenBufferRange {
+                    address: 0x2000,
+                    size: 4,
+                    writer_ops: vec![12, 13],
+                    status: DataStatus::Ok,
+                    data: DataRef { offset: 4096, bytes: 4, hash: 2 },
+                    dedup: false,
+                },
+                GoldenBufferRange {
+                    address: 0x3000,
+                    size: 2,
+                    writer_ops: vec![14],
+                    status: DataStatus::Ok,
+                    data: DataRef { offset: 8192, bytes: 2, hash: 3 },
+                    dedup: false,
+                },
+            ],
+        };
+        let rep = compare_pass_buffers(
+            7,
+            &gb,
+            |addr, _| match addr {
+                0x1000 => Ok(Some(vec![1, 2, 3, 4])),
+                0x2000 => Ok(Some(vec![10, 20, 99, 40])),
+                0x3000 => Ok(Some(vec![0, 0])),
+                _ => Ok(None),
+            },
+            |d| match d.offset {
+                0 => Some(b0.as_slice()),
+                4096 => Some(b1.as_slice()),
+                8192 => Some(b2.as_slice()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.compared, 3);
+        assert_eq!(rep.matching, 1);
+        let diff = rep.first_diff.as_ref().unwrap();
+        assert_eq!(diff.address, 0x2000);
+        assert_eq!(diff.writer_ops, vec![12, 13]);
+        assert_eq!(diff.first_offset, 2);
+        assert_eq!(diff.got_byte, 99);
+        assert_eq!(diff.want_byte, 30);
+        assert_eq!(diff.diff_bytes, 1);
+    }
 }
