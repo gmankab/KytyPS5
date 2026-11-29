@@ -181,6 +181,9 @@ pub struct Textures {
     pub images: Vec<TexImage>,
     pub views: Vec<TexView>,
     pub samplers: Vec<vk::SamplerCreateInfo<'static>>,
+    /// Each sampler's S# FILTER_MODE reduction (1 min, 2 max; `None` weighted average),
+    /// applied as `VkSamplerReductionModeCreateInfo` (reference samplerCache.cpp:151-157).
+    pub sampler_reduction: Vec<Option<u8>>,
     image_by_key: HashMap<ImageIdentity, usize>,
     view_by_key: HashMap<ViewIdentity, usize>,
     sampler_by_words: HashMap<([u32; 4], u32), usize>,
@@ -1074,11 +1077,9 @@ impl Textures {
             integer_border: req.flags & sampler_flags::INTEGER_BORDER != 0,
         };
         let p = d.params(usage, max_lod_bias);
-        if p.reduction.is_some() {
-            self.notes.push("sampler reduction mode not applied".into());
-        }
         let i = self.samplers.len();
         self.samplers.push(p.to_vk());
+        self.sampler_reduction.push(p.reduction);
         self.sampler_by_words.insert(key, i);
         i
     }

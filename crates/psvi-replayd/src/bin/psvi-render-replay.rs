@@ -2924,6 +2924,13 @@ fn main() -> ExitCode {
                 Err(e) => println!("planner on the same ops: {e}"),
             }
         }
+        let red = &r.lower.textures.sampler_reduction;
+        println!(
+            "samplers: {} ({} min, {} max reduction)",
+            red.len(),
+            red.iter().filter(|x| **x == Some(1)).count(),
+            red.iter().filter(|x| **x == Some(2)).count()
+        );
         let s = &r.stats;
         let ops = s.rendered_ops.max(1) as f64;
         println!(

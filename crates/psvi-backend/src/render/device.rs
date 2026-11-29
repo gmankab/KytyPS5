@@ -849,9 +849,21 @@ impl<'c> DeviceHalf<'c> {
                 max_lod: ci.max_lod,
                 border_color: ci.border_color,
                 unnormalized_coordinates: ci.unnormalized_coordinates != 0,
-                reduction: None,
+                reduction: low
+                    .textures
+                    .sampler_reduction
+                    .get(si)
+                    .copied()
+                    .flatten()
+                    .map(|r| vk::SamplerReductionMode::from_raw(i32::from(r))),
             };
-            let (d, _) = d.adapt(&self.ctx.caps().enabled, &self.ctx.caps().limits);
+            let (d, fb) = d.adapt(&self.ctx.caps().enabled, &self.ctx.caps().limits);
+            if fb.reduction_dropped {
+                note_to(
+                    &self.log,
+                    &format!("sampler {si}: min/max reduction dropped (device lacks samplerFilterMinmax)"),
+                );
+            }
             let s = psvi_vk::Sampler::new(self.ctx, "sampler", &d)?;
             self.res.set_sampler(si as u32, s.raw());
             self.samplers.push(s);
