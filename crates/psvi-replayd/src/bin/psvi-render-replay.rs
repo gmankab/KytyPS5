@@ -279,6 +279,63 @@ fn untaint_target_writes(lower: &mut psvi_backend::render::Lowering, ops: &[OpIn
     n
 }
 
+/// `--isolate`: how the golden bytes `w` of one recorded GPU-written range become the run's
+/// memory, per 64 KiB canonical granule: (canonical start, end, offset into `w`, same). `canon`
+/// is the range's canonical split (pieces in range order). `same` granules hold what the run
+/// read back (`got`) already, so only their taint is dropped; the others are supplied (the
+/// arena reads them again). Without a read-back (a skipped pass, or `--no-gpu` where nothing
+/// is read back) every granule is supplied.
+fn gold_granules(canon: &[(u64, u64)], w: &[u8], got: Option<&[u8]>) -> Vec<(u64, u64, usize, bool)> {
+    const G: u64 = 64 << 10;
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    for &(c0, cn) in canon {
+        let mut a = 0u64;
+        while a < cn {
+            let n = (cn - a).min(G - ((c0 + a) & (G - 1)));
+            let (lo, hi) = (off + a as usize, off + (a + n) as usize);
+            let same = got.is_some_and(|g| g.get(lo..hi).is_some() && g.get(lo..hi) == w.get(lo..hi));
+            out.push((c0 + a, c0 + a + n, lo, same));
+            a += n;
+        }
+        off += cn as usize;
+    }
+    out
+}
+
+/// `--isolate`: the golden bytes `w` of the recorded range at `address` become the run's memory
+/// (guest and canonical addresses) and are untainted (see [`gold_granules`]). Returns the bytes
+/// supplied to the arena.
+fn gold_supply<'a>(
+    mem: &FcMem<'a, '_>,
+    amap: &psvi_ir::alias::AliasMap,
+    lower: &mut psvi_backend::render::Lowering,
+    address: u64,
+    w: &'a [u8],
+    got: Option<&[u8]>,
+) -> u64 {
+    mem.gold_put(address, w);
+    let mut canon = Vec::new();
+    amap.canonical(address, w.len() as u64, &mut canon);
+    let mut off = 0usize;
+    for &(c0, cn) in &canon {
+        if c0 != address + off as u64 {
+            mem.gold_put(c0, &w[off..off + cn as usize]);
+        }
+        off += cn as usize;
+    }
+    let mut supplied = 0;
+    for (lo, hi, _, same) in gold_granules(&canon, w, got) {
+        if same {
+            lower.untaint(lo, hi);
+        } else {
+            lower.host_provided(lo, hi);
+            supplied += hi - lo;
+        }
+    }
+    supplied
+}
+
 /// Outputs supplied from the capture (counters).
 #[derive(Default)]
 struct FcStats {
@@ -2596,8 +2653,6 @@ fn main() -> ExitCode {
                         let (mut eq, mut ne, mut absent, mut supplied) = (0u32, 0u32, 0u32, 0u64);
                         let mut reordered = 0u32;
                         let mut first: Option<String> = None;
-                        let mut canon = Vec::new();
-                        const G: u64 = 64 << 10;
                         for (x, g) in gb.ranges.iter().zip(&got) {
                             let Some(w) = trace.golden_bytes(&x.data).filter(|_| x.status == DataStatus::Ok) else {
                                 continue;
@@ -2639,29 +2694,7 @@ fn main() -> ExitCode {
                             }
                             // The golden bytes become the run's memory (guest and canonical
                             // addresses); only granules that differ are read again by the arena.
-                            mem.gold_put(x.address, w);
-                            canon.clear();
-                            amap.canonical(x.address, x.size, &mut canon);
-                            let mut off = 0usize;
-                            for &(c0, cn) in &canon {
-                                if c0 != x.address + off as u64 {
-                                    mem.gold_put(c0, &w[off..off + cn as usize]);
-                                }
-                                let mut a = 0u64;
-                                while a < cn {
-                                    let n = (cn - a).min(G - ((c0 + a) & (G - 1)));
-                                    let (lo, hi) = (off + a as usize, off + (a + n) as usize);
-                                    let same = g.as_ref().is_some_and(|g| g.get(lo..hi) == w.get(lo..hi));
-                                    if same {
-                                        r.lower.untaint(c0 + a, c0 + a + n);
-                                    } else {
-                                        r.lower.host_provided(c0 + a, c0 + a + n);
-                                        supplied += n;
-                                    }
-                                    a += n;
-                                }
-                                off += cn as usize;
-                            }
+                            supplied += gold_supply(&mem, &amap, &mut r.lower, x.address, w, g.as_deref());
                         }
                         // Device-address stores are in the record too: the "all memory" taint
                         // of a refused page-table writer is covered.
@@ -2692,32 +2725,61 @@ fn main() -> ExitCode {
             }
             // Isolation: the pass's targets hold the golden end images for the passes after it.
             if isolate && it == 0 {
-                if trace.gold().pass_buffers_for(c.pass).is_none() {
-                    iso_rows.push(format!(
-                        "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: no buffer record",
-                        c.pass,
-                        c.first_op,
-                        c.last_op,
-                        meter[ci].ops,
-                        meter[ci].refused,
-                        if meter[ci].skipped.is_some() { " (SKIPPED)" } else { "" },
-                    ));
+                let skipped = if meter[ci].skipped.is_some() { " (SKIPPED)" } else { "" };
+                match trace.gold().pass_buffers_for(c.pass) {
+                    None => iso_rows.push(format!(
+                        "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{skipped}: no buffer record",
+                        c.pass, c.first_op, c.last_op, meter[ci].ops, meter[ci].refused,
+                    )),
+                    // Without a GPU nothing is read back (the block above needs one): the
+                    // golden buffer ranges of every pass, rendered or skipped, are supplied and
+                    // untainted here, so readers of a refused writer's outputs are not refused
+                    // as upstream-missing in a dry run either.
+                    Some(gb) if ctx.is_none() => {
+                        let (mut n, mut supplied) = (0u32, 0u64);
+                        for x in &gb.ranges {
+                            let Some(w) = trace.golden_bytes(&x.data).filter(|_| x.status == DataStatus::Ok) else {
+                                continue;
+                            };
+                            n += 1;
+                            supplied += gold_supply(&mem, &amap, &mut r.lower, x.address, w, None);
+                        }
+                        r.lower.host_provided_page_table();
+                        iso_rows.push(format!(
+                            "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{skipped}: ranges {n:3} supplied (no GPU: not compared)",
+                            c.pass, c.first_op, c.last_op, meter[ci].ops, meter[ci].refused,
+                        ));
+                        println!(
+                            "  isolation after pass {}: {} MiB of golden bytes supplied without a read-back ({} MiB golden overlay in all)",
+                            c.pass,
+                            supplied >> 20,
+                            mem.gold_bytes() >> 20
+                        );
+                    }
+                    Some(_) => {}
                 }
-                if meter[ci].skipped.is_none() {
-                    let mut tgt = Vec::new();
+                // The golden end images become the targets' contents (a skipped pass's were
+                // copied when it was skipped). They are the reference's contents: what a refused
+                // op of the pass wrote into them (storage-image writes, gold run-06 pass 49 op
+                // 2322; every op of a skipped pass) is supplied, so its taint must not refuse
+                // later readers.
+                let mut tgt = Vec::new();
+                if meter[ci].skipped.is_some() {
+                    tgt.extend(psvi_firstpix::gold::targets(c).iter().map(|t| t.guest_address));
+                } else {
                     for (t, a, bytes) in assist.skipped_group(ci as u64) {
                         if let Ok(ti) = r.lower.ensure_target(t.address, t.width, t.height, t.format, t.color) {
                             r.lower.host_contents(ti, a, bytes);
                             tgt.push(t.address);
                         }
                     }
-                    // The golden end images are the reference's contents of these targets: what
-                    // a refused op of the pass wrote into them (storage-image writes, gold run-06
-                    // pass 49 op 2322) is supplied, so its taint must not refuse later readers.
-                    let n = untaint_target_writes(&mut r.lower, &pass_inputs, &tgt);
-                    if n > 0 {
-                        println!("  isolation after pass {}: {n} refused-op writes into golden targets supplied by their end images (untainted)", c.pass);
-                    }
+                }
+                let n = untaint_target_writes(&mut r.lower, &pass_inputs, &tgt);
+                if n > 0 {
+                    println!("  isolation after pass {}: {n} refused-op writes into golden targets supplied by their end images (untainted)", c.pass);
+                }
+                if meter[ci].refused > 0 {
+                    println!("  isolation after pass {}: still tainted: {}", c.pass, r.lower.taint_summary());
                 }
             }
             if let Some(rep) = rep {
@@ -3014,5 +3076,50 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => fail("run", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gold_granules;
+
+    const G: u64 = 64 << 10;
+
+    #[test]
+    fn no_read_back_supplies_every_granule() {
+        // A skipped pass or `--no-gpu`: nothing read back, every byte is supplied.
+        let w = vec![7u8; (2 * G + 100) as usize];
+        let canon = [(0x10_0000_0000 - 50, w.len() as u64)];
+        let g = gold_granules(&canon, &w, None);
+        assert!(g.iter().all(|x| !x.3));
+        assert_eq!(g.iter().map(|x| x.1 - x.0).sum::<u64>(), w.len() as u64);
+        assert_eq!((g[0].0, g[0].1), (0x10_0000_0000 - 50, 0x10_0000_0000), "granules stop at 64 KiB boundaries");
+        assert!(g.windows(2).all(|p| p[0].1 == p[1].0));
+    }
+
+    #[test]
+    fn equal_granules_only_drop_taint() {
+        let w: Vec<u8> = (0..3 * G).map(|i| i as u8).collect();
+        let mut got = w.clone();
+        got[(G + 5) as usize] ^= 1;
+        let g = gold_granules(&[(0x20_0000_0000, 3 * G)], &w, Some(&got));
+        assert_eq!(g.iter().map(|x| x.3).collect::<Vec<_>>(), [true, false, true]);
+        // A short read-back is not "same".
+        let g = gold_granules(&[(0x20_0000_0000, 3 * G)], &w, Some(&got[..G as usize]));
+        assert_eq!(g.iter().map(|x| x.3).collect::<Vec<_>>(), [true, false, false]);
+    }
+
+    #[test]
+    fn canonical_pieces_keep_their_offsets() {
+        // An aliased range: two canonical pieces, the second elsewhere.
+        let w: Vec<u8> = (0..2 * G).map(|i| (i / 7) as u8).collect();
+        let canon = [(0x30_0000_0000, G), (0x40_0000_8000, G)];
+        let g = gold_granules(&canon, &w, Some(&w));
+        assert!(g.iter().all(|x| x.3));
+        assert_eq!(g.iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(), [
+            (0x30_0000_0000, 0),
+            (0x40_0000_8000, G as usize),
+            (0x40_0001_0000, (G + 0x8000) as usize)
+        ]);
     }
 }
