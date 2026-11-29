@@ -68,7 +68,7 @@ fn dump(
     let programs = psvi_resolve::programs::Programs::open(store).expect("store");
     let host = psvi_resolve::derive::HostConfig {
         cpu_reads_thread_dimension_args: true,
-        ..Default::default()
+        ..programs.capture_host()
     };
     let mut stage = psvi_resolve::stage::ResolveStage::new(&programs, host).expect("stage");
     let registry = psvi_resolve::run::Registry::from_capture(cap);

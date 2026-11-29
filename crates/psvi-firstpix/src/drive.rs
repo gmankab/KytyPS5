@@ -540,7 +540,7 @@ pub fn drive_with<'c>(
 
     // ---- resolve ----
     let registry = Registry::from_capture(cap);
-    let mut stage = ResolveStage::new(programs, psvi_resolve::derive::HostConfig::default())
+    let mut stage = ResolveStage::new(programs, programs.capture_host())
         .map_err(|e| Error::Stage(format!("resolve stage: {e}")))?;
     for m in registry.maps.values() {
         stage.register_shader(*m);

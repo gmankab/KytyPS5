@@ -51,6 +51,50 @@ pub struct Programs {
 /// A recipe's translation and its input (module emission for new specializations).
 type RecipeProgram = (psvi_shader::Program, crate::live::LiveInput);
 
+// BuildStageStaticKey records the host compute subgroup in word 2, independently
+// of the guest wave size in word 1. Only use it when the stored programs agree.
+fn stored_compute_subgroup<'a>(keys: impl Iterator<Item = &'a ProgramKey>) -> Option<u32> {
+    let mut sizes = keys
+        .filter(|key| key.stage == crate::derive::stage::COMPUTE)
+        .map(|key| key.static_state.get(2).copied());
+    let size = sizes.next()??;
+    (matches!(size, 32 | 64) && sizes.all(|other| other == Some(size))).then_some(size)
+}
+
+#[cfg(test)]
+mod subgroup_tests {
+    use super::*;
+    use crate::derive::stage;
+
+    fn key(stage: u32, state: &[u32]) -> ProgramKey {
+        ProgramKey {
+            stage,
+            hash: 0,
+            user_data_count: 0,
+            static_state: state.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reads_the_host_size_only_from_agreeing_compute_keys() {
+        let pixel = key(stage::PIXEL, &[0, 0, 64]);
+        for size in [32, 64] {
+            let a = key(stage::COMPUTE, &[0, 32, size]);
+            let b = key(stage::COMPUTE, &[0, 64, size]);
+            assert_eq!(
+                stored_compute_subgroup([&pixel, &a, &b].into_iter()),
+                Some(size)
+            );
+        }
+        let a = key(stage::COMPUTE, &[0, 64, 32]);
+        for state in [&[0, 32, 64][..], &[], &[0, 32, 0]] {
+            let b = key(stage::COMPUTE, state);
+            assert_eq!(stored_compute_subgroup([&a, &b].into_iter()), None);
+        }
+        assert_eq!(stored_compute_subgroup([&pixel].into_iter()), None);
+    }
+}
+
 /// What the resolve output needs of a compiled module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModuleFacts {
@@ -220,6 +264,19 @@ impl Programs {
 
     pub fn known_programs(&self) -> usize {
         self.by_hash.len()
+    }
+
+    /// Host settings for replaying a capture with its compiled shader store.
+    pub fn capture_host(&self) -> crate::derive::HostConfig {
+        let mut host = crate::derive::HostConfig::default();
+        // Recipes may include variants collected on a different GPU.
+        let keys = self.by_hash.values().filter_map(|entry| {
+            matches!(entry.src, Source::Store(_)).then_some(&entry.key)
+        });
+        if let Some(size) = stored_compute_subgroup(keys) {
+            host.compute_subgroup_size = size;
+        }
+        host
     }
 
     /// Every known program key (store and recipes).

@@ -319,7 +319,7 @@ pub fn probe(
     let programs = psvi_resolve::programs::Programs::open(store)?;
     let host = psvi_resolve::derive::HostConfig {
         cpu_reads_thread_dimension_args: true,
-        ..Default::default()
+        ..programs.capture_host()
     };
     let mut stage = psvi_resolve::stage::ResolveStage::new(&programs, host)?;
     // Memory identity (canonical addresses for aliased memory); `PSVI_NO_ALIASES=1`: off.
