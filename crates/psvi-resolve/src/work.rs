@@ -185,6 +185,15 @@ pub struct OpCounters {
     pub no_program: u32,
     pub walk_failed: u32,
     pub live_links: u32,
+    /// Stages whose program was translated live (neither stored nor in the recipes) / whose
+    /// live module could not be emitted.
+    pub live_programs: u32,
+    pub live_emit_failed: u32,
+    /// Stages of known programs under a specialization no compiled module has, answered by
+    /// a stored module with the formula's id or a module emitted live.
+    pub live_new_spec: u32,
+    /// Stages walked with a variant plan (variant table).
+    pub variant_stages: u32,
     /// `PSVI_WALK`: stages the Rust walker resolved / left to the C walker (uncovered, too
     /// deep) / compared with the C walker (verify) / found different.
     pub rust_walks: u32,
@@ -314,6 +323,29 @@ impl Worker {
         self.cwrites.clear();
         self.load_flags.clear();
     }
+}
+
+/// The translation input of a stage whose program is translated live.
+fn live_input(
+    sd: &StageDesc,
+    shaders: &FxHashMap<u64, ShaderMapping>,
+    mem: &dyn StageMemory,
+) -> Result<crate::live::LiveInput, String> {
+    let cf = sd
+        .compute
+        .ok_or("graphics stage (no live translation input)")?;
+    let map = shaders
+        .get(&sd.code_addr)
+        .ok_or("no shader registration at the code address")?;
+    let code = derive::code_words(map, mem).ok_or("shader code unreadable")?;
+    let input_info = cf.input_info().map_err(|e| format!("input info: {e}"))?;
+    Ok(crate::live::LiveInput {
+        code,
+        input_info,
+        user_data: sd.user_data.clone(),
+        wave_size: sd.wave_size,
+        ..Default::default()
+    })
 }
 
 struct Lookup<'a> {
@@ -677,14 +709,34 @@ impl Shared<'_> {
             // a live call-program link.
             let linked_plan: Arc<Plan>;
             let want_fast = self.walk != WalkMode::C;
+            let stored = self.programs.plan_and_fast(key_hash, want_fast);
+            // Neither stored nor in the recipes: translated live on this worker (compute
+            // stages; a program with GPU-selected calls stays with the serial linker).
+            let live = match stored {
+                None if sd.compute.is_some() => self
+                    .programs
+                    .live_program(key_hash, key, || live_input(&sd, self.shaders, mem)),
+                _ => None,
+            };
+            let live_plan = live.as_ref().and_then(|l| l.plan());
+            let live_failed = live
+                .as_ref()
+                .is_some_and(|l| live_plan.is_none() && !l.is_call());
             let mut fast = None;
-            let plan: &Arc<Plan> = match self.programs.plan_and_fast(key_hash, want_fast) {
-                Some((p, f)) => {
+            let plan: &Arc<Plan> = match (stored, live_plan) {
+                (Some((p, f)), _) => {
                     fast = f;
                     p
                 }
-                None => {
-                    let linked = if sd.compute.is_some() {
+                (None, Some(p)) => {
+                    if want_fast {
+                        fast = live.as_ref().and_then(|l| l.fast());
+                    }
+                    op.counters.live_programs += 1;
+                    p
+                }
+                (None, None) => {
+                    let linked = if sd.compute.is_some() && !live_failed {
                         match calls.as_deref_mut() {
                             Some(c) => c.link(&sd, &key(), key_hash, mem),
                             None => {
@@ -733,6 +785,28 @@ impl Shared<'_> {
                         }
                     }
                 }
+            };
+            // GPU-side selection (variant table, off by default): the variant translation's
+            // plan replaces the default one (not for live-linked call programs).
+            let variant = if function_code.is_none() {
+                self.programs
+                    .variant_program(key_hash, sd.code_hash, key, || {
+                        live_input(&sd, self.shaders, mem)
+                    })
+            } else {
+                None
+            };
+            let plan: &Arc<Plan> = match variant.as_ref().and_then(|v| v.plan()) {
+                Some(p) => {
+                    fast = if want_fast {
+                        variant.as_ref().and_then(|v| v.fast())
+                    } else {
+                        None
+                    };
+                    op.counters.variant_stages += 1;
+                    p
+                }
+                None => plan,
             };
             let mut heap = RecordingHeap::new(self.heap);
             let rows = RecordingRows::new(self.rows);
@@ -805,7 +879,9 @@ impl Shared<'_> {
                         op.counters.verify_diffs += 1;
                         if self.detail {
                             let (a, b) = match (&c, r) {
-                                (Ok(c), Ok(r)) => (c.specialization().to_vec(), r.specialization().to_vec()),
+                                (Ok(c), Ok(r)) => {
+                                    (c.specialization().to_vec(), r.specialization().to_vec())
+                                }
                                 _ => (Vec::new(), Vec::new()),
                             };
                             let k = a.iter().zip(&b).position(|(x, y)| x != y);
@@ -874,15 +950,54 @@ impl Shared<'_> {
             // module is compiled live: its id includes the linked function code.
             let spec = out.specialization();
             let spec_hash = out.specialization_hash();
-            let (module_id, facts) = match &function_code {
-                Some((_, code)) => {
+            let live = variant.clone().or_else(|| live.clone());
+            let (module_id, facts) = match (&function_code, &live) {
+                (Some((_, code)), _) => {
                     let m = key().module_id_with_code(sd.push_window.0, spec, code).ok();
                     (m, m.and_then(|m| self.programs.facts(m)))
                 }
-                None => self
-                    .programs
-                    .module_and_facts(key_hash, sd.stage, sd.push_window, spec_hash)
-                    .map_or((None, None), |(m, f)| (Some(m), f)),
+                // Translated live: the module is emitted for this specialization on first use.
+                (None, Some(lp)) => {
+                    let m = self.programs.live().module(
+                        key_hash,
+                        lp,
+                        spec,
+                        spec_hash,
+                        sd.push_window,
+                        self.programs.profile,
+                        calls.is_some(),
+                    );
+                    if m.is_none() {
+                        op.counters.live_emit_failed += 1;
+                    }
+                    (m, m.and_then(|m| self.programs.facts(m)))
+                }
+                (None, None) => match self.programs.module_and_facts(
+                    key_hash,
+                    sd.stage,
+                    sd.push_window,
+                    spec_hash,
+                ) {
+                    Some((m, f)) => (Some(m), f),
+                    // No compiled module for this specialization: the reference compiles one.
+                    None => {
+                        let r = self.programs.module_new_spec(
+                            key_hash,
+                            key,
+                            sd.stage,
+                            sd.push_window,
+                            spec,
+                            spec_hash,
+                            || live_input(&sd, self.shaders, mem),
+                            sd.compute.is_some(),
+                            calls.is_some(),
+                        );
+                        if r.is_some() {
+                            op.counters.live_new_spec += 1;
+                        }
+                        r.map_or((None, None), |(m, f)| (Some(m), f))
+                    }
+                },
             };
             let mut checks = 0u32;
             if let Some(f) = facts {
@@ -1238,7 +1353,10 @@ fn post_facts(pf: &PostFacts<'_>, w: &mut Worker, op: &mut WorkOp) {
     if let Some(m) = pf.aliases {
         let mut rel = 0u32;
         let scratch = &mut w.scratch_pieces;
-        let mut one = |g: &GuestAccess, rel: u32, canon: &mut Vec<psvi_ir::resolved::CanonRange>, bases: &mut Vec<psvi_ir::resolved::CanonBase>| {
+        let mut one = |g: &GuestAccess,
+                       rel: u32,
+                       canon: &mut Vec<psvi_ir::resolved::CanonRange>,
+                       bases: &mut Vec<psvi_ir::resolved::CanonBase>| {
             let bytes = canon_bytes(g.range.bytes);
             if !m.may_alias(g.range.address, bytes) {
                 return;
@@ -1341,7 +1459,10 @@ fn post_facts(pf: &PostFacts<'_>, w: &mut Worker, op: &mut WorkOp) {
             let mut f = 0u8;
             if in_pages {
                 f |= load_flag::IN_GPU_PAGES;
-                if pf.dirty.overlaps_with(r.address, r.bytes, &mut w.scratch_pieces) {
+                if pf
+                    .dirty
+                    .overlaps_with(r.address, r.bytes, &mut w.scratch_pieces)
+                {
                     f |= load_flag::DIRTY_AT_START;
                 }
             }

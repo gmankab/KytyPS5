@@ -855,6 +855,38 @@ pub mod abi_1_5 {
         ) -> kyty_shader_status;
     }
 
+    #[cfg(all(kyty_abi_1_5, not(kyty_shader_stub)))]
+    unsafe extern "C" {
+        /// ABI 1.4: module id of a program translated with `translate_flags` (pure).
+        pub fn kyty_shader_module_id_variant(id: u64, translate_flags: u32) -> u64;
+        /// ABI 1.5: static FORWARDED flattened-SRT words of a plan (pointer valid while the plan
+        /// lives).
+        pub fn kyty_shader_plan_forwarded_words(
+            plan: *const kyty_shader_plan,
+            count: *mut u32,
+        ) -> *const u32;
+    }
+
+    /// Stub mode or an older bundle: the id itself for flags 0, else 0 (unknown).
+    #[cfg(any(not(kyty_abi_1_5), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_module_id_variant(id: u64, translate_flags: u32) -> u64 {
+        if translate_flags == 0 { id } else { 0 }
+    }
+
+    /// Stub mode or an older bundle: none (count 0, null).
+    #[cfg(any(not(kyty_abi_1_5), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_plan_forwarded_words(
+        plan: *const kyty_shader_plan,
+        count: *mut u32,
+    ) -> *const u32 {
+        let _ = plan;
+        if !count.is_null() {
+            // SAFETY: the caller passes a writable count.
+            unsafe { *count = 0 };
+        }
+        core::ptr::null()
+    }
+
     /// Stub mode or an older bundle: unsupported.
     #[cfg(any(not(kyty_abi_1_5), kyty_shader_stub))]
     #[allow(unused_variables, clippy::too_many_arguments)]

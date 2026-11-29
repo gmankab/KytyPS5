@@ -1,5 +1,5 @@
 //! `psvi-resolve [--frames N] [--max-ops N] [--timing-frame F] [--threads 1,4,6] [--repeats N]
-//! [--census] [--full-heap-refresh] [--examples N] [--no-late-memory] [--no-cp-writes] [--indirect-args-gpu] [--late-check]`
+//! [--census] [--full-heap-refresh] [--examples N] [--no-late-memory] [--no-cp-writes] [--cp-writes-gpu] [--variant-table FILE] [--indirect-args-gpu] [--late-check]`
 //! Paths from the environment: PSVI_CAPTURE (KytyPS5 capture dir), PSVI_SHADER_STORE
 //! (pipeline-cache dir), optional PSVI_ORACLE (oracle dump: comparison target) and
 //! PSVI_ORACLE_ALT (a second oracle run: ops whose records differ are reported as unstable).
@@ -163,13 +163,30 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    let programs = match Programs::open(&store_dir) {
+    let mut programs = match Programs::open(&store_dir) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
+    // `--variant-table FILE`: GPU-side selection (variant plans for the listed programs).
+    if let Some(p) = arg("--variant-table") {
+        match psvi_resolve::variant::VariantTable::load(std::path::Path::new(&p)) {
+            Ok(t) => {
+                println!(
+                    "variant table: {} programs, {} selectable (variant / variant-partial)",
+                    t.len(),
+                    t.selectable()
+                );
+                programs.set_variants(Some(t));
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut unstable = HashSet::new();
     let mut alt_map = std::collections::HashMap::new();
     if let (Some(o), Some(alt)) = (&oracle, env_path("PSVI_ORACLE_ALT"))
@@ -223,6 +240,7 @@ fn main() -> ExitCode {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
         cp_writes: !flag("--no-cp-writes"),
+        cp_writes_gpu: flag("--cp-writes-gpu"),
         full_heap_refresh: flag("--full-heap-refresh"),
         alt: alt_map,
         stage_repeats: arg("--stage-repeats")

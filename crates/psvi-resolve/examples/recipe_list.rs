@@ -8,8 +8,11 @@ fn main() {
     for i in 0..rc.info().unwrap().variant_count {
         let r = rc.get(i).unwrap();
         if r.key.hash == code {
+            let profile = psvi_shader::default_profile();
+            let tr = r.translate(profile).and_then(|p| p.plan().map(|_| ()));
+            println!("  translate (default profile): {tr:?}");
             println!(
-                "key {:016x} stage {} udc {} window {}..{} spec {:016x} ({} bytes) module {:016x} static {:x?}",
+                "key {:016x} stage {} udc {} window {}..{} spec {:016x} ({} bytes) module {:016x} input info {} bytes usable {} code {} dwords static {:x?}",
                 r.key.packed_hash(),
                 r.key.stage,
                 r.key.user_data_count,
@@ -18,6 +21,9 @@ fn main() {
                 xxhash_rust::xxh3::xxh3_64(r.specialization),
                 r.specialization.len(),
                 r.module_id,
+                r.input_info.len(),
+                r.input_info_usable,
+                r.code.len(),
                 r.key.static_state
             );
         }

@@ -247,6 +247,67 @@ impl CallPrograms {
     }
 }
 
+impl CallPrograms {
+    /// A module resolve translated live (a program neither stored nor in the recipes:
+    /// `Programs::live_module`), served like a call-program module through the same tables:
+    /// spirv-val (when `dump` is set), the translator hook, the request, the binding facts.
+    /// Ok(Some(facts)) when it became ready now (the caller adds the facts to its extra facts),
+    /// Ok(None) when it was ready before, Err after a failure.
+    pub fn serve_live(
+        &mut self,
+        lm: &psvi_resolve::live::LiveModule,
+    ) -> Result<Option<BindFacts>, String> {
+        match self.state.get(&lm.id) {
+            Some(CallState::Ready) => return Ok(None),
+            Some(CallState::Failed(e)) => return Err(e.clone()),
+            Some(CallState::Pending) | None => {}
+        }
+        let r = (|| {
+            let spirv = lm.module.spirv();
+            if let Some(dir) = &self.dump {
+                validate_spirv(dir, lm.id, spirv)?;
+            }
+            let mi = lm.module.info().map_err(|e| format!("module info: {e}"))?;
+            let facts = crate::live::facts_of(lm.id, &lm.module).ok_or("module facts unreadable")?;
+            let pfacts = psvi_compile::facts::module_facts(&mi).ok_or("module stage unknown")?;
+            let request = Arc::new(TranslateRequest {
+                module_id: lm.id,
+                key: lm.key.clone(),
+                code: lm.input.code.clone(),
+                back_code: lm.input.back_code.clone(),
+                input_info: lm.input.input_info.clone(),
+                user_data: lm.input.user_data.clone(),
+                user_data_base: lm.input.user_data_base,
+                wave_size: lm.input.wave_size,
+                specialization: lm.specialization.clone(),
+                window: lm.window,
+            });
+            Ok::<_, String>((facts, (Arc::new(spirv.to_vec()), pfacts), request))
+        })();
+        match r {
+            Ok((facts, spirv, request)) => {
+                self.stats.emitted += 1;
+                if let Ok(mut g) = self.translator.modules.lock() {
+                    g.insert(lm.id, spirv);
+                }
+                if let Ok(mut g) = self.requests.lock() {
+                    g.insert(lm.id, request);
+                }
+                self.state.insert(lm.id, CallState::Ready);
+                Ok(Some(facts))
+            }
+            Err(why) => {
+                self.stats.failed += 1;
+                if self.stats.examples.len() < 12 {
+                    self.stats.examples.push(format!("{:016x}: {why}", lm.id));
+                }
+                self.state.insert(lm.id, CallState::Failed(why.clone()));
+                Err(why)
+            }
+        }
+    }
+}
+
 impl Drop for CallPrograms {
     fn drop(&mut self) {
         self.tx = None;

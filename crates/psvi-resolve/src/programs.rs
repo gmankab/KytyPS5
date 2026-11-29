@@ -34,7 +34,22 @@ pub struct Programs {
     modules: HashMap<(u64, u64), Vec<u64>>,
     /// Module id -> facts from the store's module info (every module id the recipes know).
     layouts: HashMap<u64, OnceLock<Option<ModuleFacts>>>,
+    /// Programs neither store nor recipes know, translated live, and their emitted modules
+    /// ([`crate::live`]).
+    live: crate::live::Live,
+    /// Program key hash -> its first usable recipe and (on first use) that recipe's
+    /// translation: emits modules for specializations none of the compiled modules has.
+    recipe_progs: HashMap<u64, (u32, OnceLock<Option<RecipeProgram>>)>,
+    /// GPU-side selection (off without a table): programs listed `variant` / `variant-partial`
+    /// are translated with the table's flags and walked with the variant plan.
+    variants: Option<crate::variant::VariantTable>,
+    /// Translate unknown programs live (default; `PSVI_RESOLVE_LIVE_TRANSLATE=0` at open turns
+    /// it off: such stages stay "no program").
+    pub live_translate: bool,
 }
+
+/// A recipe's translation and its input (module emission for new specializations).
+type RecipeProgram = (psvi_shader::Program, crate::live::LiveInput);
 
 /// What the resolve output needs of a compiled module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +110,7 @@ impl Programs {
         let recipes = files::recipes_file(dir).and_then(|p| Recipes::open(&p).ok());
         let mut modules = HashMap::default();
         let mut layouts = HashMap::default();
+        let mut recipe_progs = HashMap::default();
         if let Some(rc) = &recipes {
             let ri = rc.info()?;
             for i in 0..ri.variant_count {
@@ -112,6 +128,9 @@ impl Programs {
                 if r.code.is_empty() || !r.input_info_usable {
                     continue;
                 }
+                recipe_progs
+                    .entry(r.key.packed_hash())
+                    .or_insert_with(|| (i, OnceLock::new()));
                 by_hash
                     .entry(r.key.packed_hash())
                     .or_insert_with(|| entry(r.key.clone(), Source::Recipe(i)));
@@ -124,7 +143,78 @@ impl Programs {
             by_hash,
             modules,
             layouts,
+            live: crate::live::Live::default(),
+            recipe_progs,
+            variants: None,
+            live_translate: std::env::var("PSVI_RESOLVE_LIVE_TRANSLATE").map_or(true, |v| v != "0"),
         })
+    }
+
+    /// Hands in a variant table (GPU-side selection; `None` = off, the default).
+    pub fn set_variants(&mut self, table: Option<crate::variant::VariantTable>) {
+        self.variants = table;
+    }
+
+    pub fn variants(&self) -> Option<&crate::variant::VariantTable> {
+        self.variants.as_ref()
+    }
+
+    /// The translation input a program's first usable recipe gives.
+    fn recipe_input(&self, key_hash: u64) -> Option<crate::live::LiveInput> {
+        let (i, _) = self.recipe_progs.get(&key_hash)?;
+        let r = self.recipes.as_ref()?.get(*i).ok()?;
+        Some(crate::live::LiveInput {
+            code: r.code.to_vec(),
+            back_code: r.back_code.to_vec(),
+            input_info: r.input_info.to_vec(),
+            user_data: r.user_data.to_vec(),
+            user_data_base: r.user_data_base,
+            wave_size: r.wave_size,
+            flags: 0,
+        })
+    }
+
+    /// The variant translation of a program the variant table selects (status `variant` or
+    /// `variant-partial`, flags != 0): translated with the table's flags from its recipe (or,
+    /// without one, from the guest code: `input`) on first use, cached per (key, flags).
+    /// `None` without a table, for unlisted programs, or when the variant does not translate.
+    pub fn variant_program(
+        &self,
+        key_hash: u64,
+        code_hash: u64,
+        key: impl Fn() -> ProgramKey,
+        input: impl FnOnce() -> std::result::Result<crate::live::LiveInput, String>,
+    ) -> Option<Arc<crate::live::LiveProgram>> {
+        let e = self.variants.as_ref()?.lookup(code_hash)?;
+        if e.flags == 0 || e.status == crate::variant::VariantStatus::Default {
+            return None;
+        }
+        let lp = self.live.program(
+            key_hash,
+            e.flags,
+            &key,
+            || {
+                let mut i = match self.recipe_input(key_hash) {
+                    Some(i) => i,
+                    None => input()?,
+                };
+                i.flags = e.flags;
+                Ok(i)
+            },
+            self.profile,
+        );
+        lp.plan().is_some().then_some(lp)
+    }
+
+    /// The live translations and their module table.
+    pub fn live(&self) -> &crate::live::Live {
+        &self.live
+    }
+
+    /// A module that is not in the store but was emitted live (a program translated live), by
+    /// module id: what the store compiler's translator hook serves for such ids.
+    pub fn live_module(&self, module_id: u64) -> Option<Arc<crate::live::LiveModule>> {
+        self.live.module_by_id(module_id)
     }
 
     pub fn known_programs(&self) -> usize {
@@ -276,44 +366,149 @@ impl Programs {
                 .find_module(module_id)
                 .ok()
                 .and_then(|i| self.store.load_module(i).ok())
-                .and_then(|m| {
-                    let i = m.info().ok()?;
-                    let mut f = ModuleFacts {
-                        push_start: i.push_data_start_dword,
-                        shader_data_dwords: i.shader_data_dwords,
-                        device_address: i.info_flags & psvi_shader::INFO_USES_DEVICE_ADDRESS != 0,
-                        address_writes: i.has_address_writes != 0,
-                        stage: i.stage,
-                        wave_size: i.wave_size,
-                        buffer_count: i.buffer_count,
-                        image_count: i.image_count,
-                        sampler_count: i.sampler_count,
-                        param_export_mask: i.param_export_mask,
-                        input_count: i.input_count,
-                        output_count: i.output_count,
-                        ..Default::default()
-                    };
-                    use psvi_shader::output_kind as k;
-                    for o in m.outputs().unwrap_or_default() {
-                        match o.kind {
-                            k::MRT | k::OBJECT_PRIMITIVE_ID if o.location < 32 => {
-                                f.mrt_mask |= 1 << o.location
-                            }
-                            k::VIEWPORT_INDEX => f.viewport_index = true,
-                            _ => {}
-                        }
-                    }
-                    Some(f)
-                })
+                .and_then(|m| module_facts(&m))
         };
         match self.layouts.get(&module_id) {
             Some(cell) => *cell.get_or_init(load),
-            None => load(),
+            None => self.live.facts(module_id).or_else(load),
         }
+    }
+
+    /// The live program of a key neither store nor recipes know (translated on first use by
+    /// the calling thread; `None` when live translation is off). `input` builds the translation
+    /// input.
+    pub fn live_program(
+        &self,
+        key_hash: u64,
+        key: impl FnOnce() -> ProgramKey,
+        input: impl FnOnce() -> std::result::Result<crate::live::LiveInput, String>,
+    ) -> Option<Arc<crate::live::LiveProgram>> {
+        self.live_translate
+            .then(|| self.live.program(key_hash, 0, key, input, self.profile))
+    }
+
+    /// The module of a known program under a specialization for which FindModule found no
+    /// compiled module (the reference compiles one then): a stored module with the key
+    /// formula's id when the push-data start fits, else a module emitted live from the
+    /// program's recipe translation (compute stages without a recipe: from the guest code,
+    /// `input`). `None` when live translation is off or nothing could be emitted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn module_new_spec(
+        &self,
+        key_hash: u64,
+        key: impl Fn() -> ProgramKey,
+        stage: u32,
+        window: (u32, u32),
+        specialization: &[u8],
+        specialization_hash: u64,
+        input: impl FnOnce() -> std::result::Result<crate::live::LiveInput, String>,
+        compute: bool,
+        serial: bool,
+    ) -> Option<(u64, Option<ModuleFacts>)> {
+        if !self.live_translate {
+            return None;
+        }
+        let k = key();
+        if stage != 2 {
+            for start in [window.0, u32::MAX] {
+                let Ok(id) = k.module_id(start, specialization) else {
+                    continue;
+                };
+                if self.store.find_module(id).is_err() {
+                    continue;
+                }
+                if let Some(f) = self.facts(id) {
+                    let size = f.shader_data_dwords;
+                    let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
+                        u32::MAX
+                    } else {
+                        window.0
+                    };
+                    if f.push_start == expected {
+                        self.live.note_store_probe();
+                        return Some((id, Some(f)));
+                    }
+                }
+            }
+        }
+        let id = if let Some((i, cell)) = self.recipe_progs.get(&key_hash) {
+            let rp = cell.get_or_init(|| {
+                let rc = self.recipes.as_ref()?;
+                let r = rc.get(*i).ok()?;
+                let p = r.translate(self.profile).ok()?;
+                Some((
+                    p,
+                    crate::live::LiveInput {
+                        code: r.code.to_vec(),
+                        back_code: r.back_code.to_vec(),
+                        input_info: r.input_info.to_vec(),
+                        user_data: r.user_data.to_vec(),
+                        user_data_base: r.user_data_base,
+                        wave_size: r.wave_size,
+                        flags: 0,
+                    },
+                ))
+            });
+            let (p, inp) = rp.as_ref()?;
+            self.live.module_of(
+                key_hash,
+                &k,
+                p,
+                inp,
+                specialization,
+                specialization_hash,
+                window,
+                self.profile,
+                serial,
+            )?
+        } else if compute {
+            let lp = self.live.program(key_hash, 0, &key, input, self.profile);
+            self.live.module(
+                key_hash,
+                &lp,
+                specialization,
+                specialization_hash,
+                window,
+                self.profile,
+                serial,
+            )?
+        } else {
+            return None;
+        };
+        Some((id, self.facts(id)))
     }
 
     /// Push-data start of the stored module with this id (needed for module ids).
     pub fn push_start(&self, module_id: u64) -> Option<u32> {
         self.facts(module_id).map(|f| f.push_start)
     }
+}
+
+/// [`ModuleFacts`] of a compiled module.
+pub fn module_facts(m: &psvi_shader::Module) -> Option<ModuleFacts> {
+    let i = m.info().ok()?;
+    let mut f = ModuleFacts {
+        push_start: i.push_data_start_dword,
+        shader_data_dwords: i.shader_data_dwords,
+        device_address: i.info_flags & psvi_shader::INFO_USES_DEVICE_ADDRESS != 0,
+        address_writes: i.has_address_writes != 0,
+        stage: i.stage,
+        wave_size: i.wave_size,
+        buffer_count: i.buffer_count,
+        image_count: i.image_count,
+        sampler_count: i.sampler_count,
+        param_export_mask: i.param_export_mask,
+        input_count: i.input_count,
+        output_count: i.output_count,
+        ..Default::default()
+    };
+    use psvi_shader::output_kind as k;
+    for o in m.outputs().unwrap_or_default() {
+        match o.kind {
+            k::MRT | k::OBJECT_PRIMITIVE_ID if o.location < 32 => f.mrt_mask |= 1 << o.location,
+            k::VIEWPORT_INDEX => f.viewport_index = true,
+            _ => {}
+        }
+    }
+    Some(f)
 }

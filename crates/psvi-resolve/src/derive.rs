@@ -290,6 +290,30 @@ pub struct ComputeFields {
     pub tg_size_en: bool,
 }
 
+impl ComputeFields {
+    /// This build's `ShaderComputeInputInfo` bytes (the translation input of a dispatch).
+    pub fn input_info(&self) -> Result<Vec<u8>, psvi_shader::Error> {
+        let fields = psvi_shader::ComputeInputFields {
+            threads_num: self.threads_num,
+            lds_size_dwords: self.lds_size_dwords,
+            scratch_size_dwords: self.scratch_size_dwords,
+            host_subgroup_size: self.host_subgroup_size,
+            wave_size: self.wave_size,
+            workgroup_counts: self.workgroup_counts,
+            indirect_args_address: self.indirect_args_address,
+            thread_ids_num: self.thread_ids_num as i32,
+            workgroup_register: self.workgroup_register as i32,
+            float_mode: self.float_mode as u8,
+            group_id: self.group_id.map(|g| g as u8),
+            dispatch_thread_dimensions: u8::from(self.dispatch_thread_dimensions),
+            lds_storage: u8::from(self.lds_storage),
+            tg_size_en: u8::from(self.tg_size_en),
+            ..Default::default()
+        };
+        psvi_shader::compute_input_info(&fields)
+    }
+}
+
 /// `PushData::GraphicsWindow`.
 pub fn graphics_window(mesh: bool, object_id: bool, user_clip_planes: u32) -> (u32, u32) {
     let mut w = (if mesh { 5 } else { 0 }, if object_id { 31 } else { 32 });

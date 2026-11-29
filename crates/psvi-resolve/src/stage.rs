@@ -25,9 +25,9 @@ use crate::derive::{DeriveError, HostConfig, ShaderMapping, StageDesc};
 use crate::dirty::GpuDirty;
 use crate::heap::{HeapAnswers, HeapSource, RowSource, RowState, Tables, heap_key, same_answer};
 use crate::output::{self as old};
+use crate::post::{Emit, View, WriteIndex};
 use crate::programs::Programs;
 use crate::regs::{RegFile, SnapshotStore};
-use crate::post::{Emit, View, WriteIndex};
 use crate::work::{
     CallLinker, Item, PostFacts, Shared, StageDetail, StageMemory, Worker, ZeroCheck,
 };
@@ -79,6 +79,13 @@ pub struct StageCounters {
     pub no_program: u64,
     pub walk_failed: u64,
     pub live_links: u64,
+    /// Stages whose program was translated live / whose live module could not be emitted.
+    pub live_programs: u64,
+    pub live_emit_failed: u64,
+    pub live_new_spec: u64,
+    pub variant_stages: u64,
+    /// Command-processor writes with CPU-known data (not GPU-written).
+    pub cp_known: u64,
     /// `PSVI_WALK` counters (see `work::OpCounters`).
     pub rust_walks: u64,
     pub rust_fallback: u64,
@@ -94,6 +101,17 @@ pub struct StageCounters {
     /// Indirect dispatches whose arguments read zero on the CPU but may be GPU-written: executed
     /// (through the indirect clamp) instead of skipped.
     pub zero_work_unknown: u64,
+}
+
+/// Where the data of a command-processor write comes from ([`ResolveStage::cp_wrote_applied`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpData {
+    /// In the packet (immediate data, fill value): known at release.
+    Known,
+    /// Copied from guest memory at `src` (GPU-written iff the source is).
+    Copy { src: u64 },
+    /// Produced by the GPU (timestamp, query result, unknown source).
+    Gpu,
 }
 
 /// Per-op result of a batch beyond the output segment.
@@ -129,24 +147,7 @@ impl CallLinker for Calls<'_> {
         let cp = self.calls.entry(key_hash).or_insert_with(|| {
             let map = self.shaders.get(&sd.code_addr)?;
             let code = crate::derive::code_words(map, mem)?;
-            let fields = psvi_shader::ComputeInputFields {
-                threads_num: cf.threads_num,
-                lds_size_dwords: cf.lds_size_dwords,
-                scratch_size_dwords: cf.scratch_size_dwords,
-                host_subgroup_size: cf.host_subgroup_size,
-                wave_size: cf.wave_size,
-                workgroup_counts: cf.workgroup_counts,
-                indirect_args_address: cf.indirect_args_address,
-                thread_ids_num: cf.thread_ids_num as i32,
-                workgroup_register: cf.workgroup_register as i32,
-                float_mode: cf.float_mode as u8,
-                group_id: cf.group_id.map(|g| g as u8),
-                dispatch_thread_dimensions: u8::from(cf.dispatch_thread_dimensions),
-                lds_storage: u8::from(cf.lds_storage),
-                tg_size_en: u8::from(cf.tg_size_en),
-                ..Default::default()
-            };
-            let info = psvi_shader::compute_input_info(&fields).ok()?;
+            let info = cf.input_info().ok()?;
             let input = psvi_shader::TranslateInput {
                 stage: sd.stage,
                 code: &code,
@@ -315,6 +316,12 @@ impl<'p> ResolveStage<'p> {
         "resolve"
     }
 
+    /// The programs this stage resolves with (store, recipes, live translations and their
+    /// module table: [`Programs::live_module`]).
+    pub fn programs(&self) -> &'p Programs {
+        self.programs
+    }
+
     /// A shader registration (intake event / capture record).
     pub fn register_shader(&mut self, m: ShaderMapping) {
         self.shaders.insert(m.address, m);
@@ -397,6 +404,42 @@ impl<'p> ResolveStage<'p> {
         if let Some(log) = &mut self.write_log {
             log.push((address, address + bytes, u32::MAX));
         }
+        let mut p = address & !0xfff;
+        while p < address.saturating_add(bytes) {
+            let c = self.canon_page(p);
+            self.cpu_owned.remove(&c);
+            p += 0x1000;
+        }
+    }
+
+    /// A command-processor write whose bytes the caller's memory view ALREADY holds (applied
+    /// in stream order before the next op, as the offline drives do), by where its data comes
+    /// from. Data in the packet (WRITE_DATA, RELEASE_MEM immediate data, DMA fill) and copies
+    /// from memory no earlier GPU op writes are known when the commands are released: the
+    /// range is not GPU-written (and bytes it overwrites stop being GPU-written). A copy from
+    /// GPU-written memory, or data the GPU produces (timestamps, query results), is
+    /// GPU-written as with [`Self::cp_wrote`]. A view that does NOT hold the bytes (the live
+    /// path: they land at completion) must keep using [`Self::cp_wrote`].
+    pub fn cp_wrote_applied(&mut self, address: u64, bytes: u64, data: CpData) {
+        let gpu = match data {
+            CpData::Known => false,
+            CpData::Gpu => true,
+            CpData::Copy { src } => self.dirty.overlaps(src, bytes),
+        };
+        if gpu {
+            self.cp_wrote(address, bytes);
+            return;
+        }
+        self.counters.cp_known += 1;
+        if bytes != 0 {
+            self.heap_changes
+                .push((address, address.saturating_add(bytes)));
+        }
+        self.dirty.remove(address, bytes);
+        if let Some(log) = &mut self.write_log {
+            log.push((address, address + bytes, u32::MAX - 1));
+        }
+        // (CPU-owned pages: unchanged; the zero-work decision stays as conservative as before.)
         let mut p = address & !0xfff;
         while p < address.saturating_add(bytes) {
             let c = self.canon_page(p);
@@ -652,7 +695,17 @@ impl<'p> ResolveStage<'p> {
         let mut zw = ZeroWork::default();
         for (k, it) in items.iter().enumerate() {
             let (wi, oi) = at[k];
-            let r = self.sweep_one(mem, it, k as u32, wi as usize, oi as usize, threads, &mut emits, &mut bw, &mut zw);
+            let r = self.sweep_one(
+                mem,
+                it,
+                k as u32,
+                wi as usize,
+                oi as usize,
+                threads,
+                &mut emits,
+                &mut bw,
+                &mut zw,
+            );
             results.push(r);
         }
         let mut ix = std::mem::take(&mut self.windex);
@@ -797,6 +850,10 @@ impl<'p> ResolveStage<'p> {
         c.no_program += u64::from(o.counters.no_program);
         c.walk_failed += u64::from(o.counters.walk_failed);
         c.live_links += u64::from(o.counters.live_links);
+        c.live_programs += u64::from(o.counters.live_programs);
+        c.live_emit_failed += u64::from(o.counters.live_emit_failed);
+        c.live_new_spec += u64::from(o.counters.live_new_spec);
+        c.variant_stages += u64::from(o.counters.variant_stages);
         c.rust_walks += u64::from(o.counters.rust_walks);
         c.rust_fallback += u64::from(o.counters.rust_fallback);
         c.verify_compared += u64::from(o.counters.verify_compared);
@@ -1074,6 +1131,10 @@ impl<'p> ResolveStage<'p> {
         self.counters.no_program += u64::from(o.counters.no_program);
         self.counters.walk_failed += u64::from(o.counters.walk_failed);
         self.counters.live_links += u64::from(o.counters.live_links);
+        self.counters.live_programs += u64::from(o.counters.live_programs);
+        self.counters.live_emit_failed += u64::from(o.counters.live_emit_failed);
+        self.counters.live_new_spec += u64::from(o.counters.live_new_spec);
+        self.counters.variant_stages += u64::from(o.counters.variant_stages);
         self.counters.rust_walks += u64::from(o.counters.rust_walks);
         self.counters.rust_fallback += u64::from(o.counters.rust_fallback);
         self.counters.verify_compared += u64::from(o.counters.verify_compared);

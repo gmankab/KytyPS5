@@ -392,6 +392,44 @@ pub fn translate(input: &TranslateInput<'_>, profile: HostProfile) -> Result<Pro
     translate_raw(&raw, profile)
 }
 
+/// [`translate`] with translate flags (`KYTY_SHADER_TRANSLATE_*`, library ABI >= 1.4; 0 = the
+/// reference's translation, identical to [`translate`]). Unknown bits are rejected by the library.
+pub fn translate_flags(
+    input: &TranslateInput<'_>,
+    flags: u32,
+    profile: HostProfile,
+) -> Result<Program> {
+    need_lib()?;
+    let mut raw = raw_translate_input(input);
+    raw.reserved = flags; // ABI >= 1.4: `flags`.
+    translate_raw(&raw, profile)
+}
+
+/// `KYTY_SHADER_TRANSLATE_GPU_DESCRIPTORS`: buffer loads through V#s the shader loads resolve on
+/// the GPU (library ABI >= 1.4).
+pub const TRANSLATE_GPU_DESCRIPTORS: u32 = 1 << 0;
+/// `KYTY_SHADER_TRANSLATE_GPU_DESCRIPTOR_WRITES` (with GPU_DESCRIPTORS only).
+pub const TRANSLATE_GPU_DESCRIPTOR_WRITES: u32 = 1 << 1;
+
+/// Module id of a program translated with `flags` from the default formula's id (the id itself
+/// for flags 0). `Err(Unavailable)` / `Unsupported` without an ABI >= 1.5 bundle and flags != 0.
+pub fn module_id_variant(id: u64, flags: u32) -> Result<u64> {
+    if flags == 0 {
+        return Ok(id);
+    }
+    need_lib()?;
+    // SAFETY: pure function of two integers.
+    let v = unsafe { sys::abi_1_5::kyty_shader_module_id_variant(id, flags) };
+    if v == 0 {
+        Err(Error::Library {
+            status: Status::Unsupported,
+            message: "kyty_shader_module_id_variant needs library ABI >= 1.4".into(),
+        })
+    } else {
+        Ok(v)
+    }
+}
+
 fn raw_translate_input(input: &TranslateInput<'_>) -> sys::kyty_shader_translate_input {
     sys::kyty_shader_translate_input {
         struct_size: std::mem::size_of::<sys::kyty_shader_translate_input>() as u32,
@@ -724,6 +762,14 @@ impl Plan {
                 atomic: m.flags & sys::KYTY_SHADER_IMAGE_ATOMIC != 0,
             })
             .collect()
+    }
+
+    /// Static FORWARDED flattened-SRT words (dword offsets; library ABI >= 1.5, empty before).
+    pub fn forwarded_words(&self) -> Vec<u32> {
+        let mut n = 0u32;
+        // SAFETY: self.0 live; the returned array lives as long as the plan and is copied now.
+        let p = unsafe { sys::abi_1_5::kyty_shader_plan_forwarded_words(self.0, &mut n) };
+        module_slice(p, n as usize).to_vec()
     }
 
     pub fn info(&self) -> Result<PlanInfo> {

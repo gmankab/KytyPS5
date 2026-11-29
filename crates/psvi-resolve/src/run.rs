@@ -76,6 +76,9 @@ pub struct RunConfig {
     pub late_check: bool,
     /// Do not hand the command-chunk pool to the stage as memory no shader writes.
     pub gpu_writes_pool: bool,
+    /// Count every command-processor write as GPU-written (the behaviour before the
+    /// data-source model; `--cp-writes-gpu`).
+    pub cp_writes_gpu: bool,
 }
 
 impl Default for RunConfig {
@@ -107,6 +110,7 @@ impl Default for RunConfig {
             walk: None,
             late_check: false,
             gpu_writes_pool: false,
+            cp_writes_gpu: false,
         }
     }
 }
@@ -681,6 +685,14 @@ pub fn run(
         .ok()
         .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_default();
+    let find_dispatch: Option<[u32; 3]> = std::env::var("PSVI_FIND_DISPATCH").ok().and_then(|v| {
+        let p: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (p.len() == 3).then(|| [p[0], p[1], p[2]])
+    });
+    // Diagnostic: per compared op "ordinal gpu_dependent exact" (`PSVI_FLAG_LIST=<file>`).
+    let mut flag_list = std::env::var_os("PSVI_FLAG_LIST")
+        .and_then(|p| std::fs::File::create(p).ok())
+        .map(std::io::BufWriter::new);
     let mut red = Redundancy::default();
     for (i, op) in ops.iter().enumerate() {
         if cfg.max_ops != 0 && done >= cfg.max_ops {
@@ -747,8 +759,21 @@ pub fn run(
             && let Some(si) = site_of[i]
         {
             while next_cp < chain.cp_writes.len() && chain.cp_writes[next_cp].before_site <= si {
-                if let Some((a, n)) = apply_cp(&map, &chain.cp_writes[next_cp].write) {
-                    stage.cp_wrote(a, n);
+                let w = &chain.cp_writes[next_cp].write;
+                // Data source before the write lands (a copy reads its source first).
+                let data = match w {
+                    CpWrite::Data { .. } | CpWrite::Fill { .. } => crate::stage::CpData::Known,
+                    CpWrite::Copy { src, .. } => crate::stage::CpData::Copy { src: *src },
+                };
+                match apply_cp(&map, w) {
+                    Some((a, n)) if !cfg.cp_writes_gpu => stage.cp_wrote_applied(a, n, data),
+                    Some((a, n)) => stage.cp_wrote(a, n),
+                    None => {
+                        // Not applied (copy too large / source unreadable): unknown bytes.
+                        if let CpWrite::Copy { dst, bytes, .. } = w {
+                            stage.cp_wrote(*dst, u64::from(*bytes));
+                        }
+                    }
                 }
                 next_cp += 1;
             }
@@ -1146,6 +1171,33 @@ pub fn run(
                 fstats.late_unflagged_differ_cpu += usize::from(cpu && !gpu);
             }
         }
+        // Diagnostic: direct dispatches with these group counts (`PSVI_FIND_DISPATCH=x,y,z`):
+        // our keys and module ids against the oracle record.
+        if let (Some(g), Op::Dispatch(d)) = (&find_dispatch, &op.op)
+            && let psvi_ir::DispatchKind::Direct { x, y, z } = d.kind
+            && [x, y, z] == *g
+        {
+            eprintln!(
+                "FIND op {i} oracle {:?} frame {frame} initiator {:#x}: ours {:?}; oracle {:?}",
+                orec.map(|r| r.ordinal),
+                d.initiator,
+                out.stages
+                    .iter()
+                    .map(|st| format!(
+                        "key {:016x} module {:x?}",
+                        st.key_hash,
+                        st.walk
+                            .as_ref()
+                            .and_then(|w| w.as_ref().ok())
+                            .and_then(|w| w.module_id)
+                    ))
+                    .collect::<Vec<_>>(),
+                orec.map(|r| format!(
+                    "key {:016x} module {:016x}",
+                    r.slots[0].program_key_hash, r.slots[0].module_id
+                ))
+            );
+        }
         if let Some(r) = orec
             && dump_ops.contains(&r.ordinal)
         {
@@ -1282,6 +1334,16 @@ pub fn run(
                 fstats.gpu_dependent_ops += 1;
                 fstats.gpu_dependent_exact += usize::from(op_exact);
             }
+            if let (Some(f), Some(r)) = (flag_list.as_mut(), orec) {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "{} {} {}",
+                    r.ordinal,
+                    u8::from(gpu_dep),
+                    u8::from(op_exact)
+                );
+            }
         }
         if let Some(seg) = &out.segment {
             pt_writer |= seg
@@ -1404,6 +1466,48 @@ pub fn run(
             "WALKER {:?}: stages walked by Rust {}, left to C (uncovered/too deep) {}, verify compared {} differing {}",
             stage.walk, c.rust_walks, c.rust_fallback, c.verify_compared, c.verify_diffs
         );
+    }
+    {
+        let c = &stage.counters;
+        let l = programs.live().stats();
+        println!(
+            "VARIANT stages (variant table): {}\nCP WRITES with CPU-known data (not GPU-written): {}{}\nLIVE TRANSLATION: stages no program {}, translated-live stages {} (module not emitted {}), known programs under a new specialization {} (stored module by formula {}); live keys {}: translated {}, call programs {}, failed {} ({:.1} ms); modules emitted {} (failed {}, id != key formula {}, by serial walks {}; {:.1} ms)",
+            c.variant_stages,
+            c.cp_known,
+            if cfg.cp_writes_gpu {
+                " (--cp-writes-gpu: all counted GPU-written)"
+            } else {
+                ""
+            },
+            c.no_program,
+            c.live_programs,
+            c.live_emit_failed,
+            c.live_new_spec,
+            l.store_probes,
+            l.programs,
+            l.translated,
+            l.call_programs,
+            l.failed,
+            l.translate_ns as f64 / 1e6,
+            l.emitted,
+            l.emit_failed,
+            l.id_formula_mismatch,
+            l.serial_emits,
+            l.emit_ns as f64 / 1e6
+        );
+        for (h, e) in programs.live().failures().iter().take(8) {
+            println!("    live key {h:016x} failed: {e}");
+        }
+        let keys = programs.live().keys();
+        if !keys.is_empty() {
+            println!(
+                "    live keys: {}",
+                keys.iter()
+                    .map(|(h, f, k)| format!("{h:016x}/{f}:{k}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
     }
     rep.map_populated_bytes = map.populated_bytes();
     if !cfg.timing_threads.is_empty() && !rep.jobs.is_empty() {

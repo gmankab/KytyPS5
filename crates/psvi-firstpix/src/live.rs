@@ -233,6 +233,32 @@ pub fn emit(
     })
 }
 
+/// A module resolve translated live (a program neither stored nor in the recipes:
+/// `psvi_resolve::programs::Programs::live_module`) as a [`LiveModule`] of stage `slot`.
+pub fn from_resolve(slot: u8, lm: &psvi_resolve::live::LiveModule) -> Result<LiveModule, String> {
+    let facts = crate::modules::facts(lm.id, &lm.module).map_err(|e| e.to_string())?;
+    let request = Arc::new(TranslateRequest {
+        module_id: lm.id,
+        key: lm.key.clone(),
+        code: lm.input.code.clone(),
+        back_code: lm.input.back_code.clone(),
+        input_info: lm.input.input_info.clone(),
+        user_data: lm.input.user_data.clone(),
+        user_data_base: lm.input.user_data_base,
+        wave_size: lm.input.wave_size,
+        specialization: lm.specialization.clone(),
+        window: lm.window,
+    });
+    Ok(LiveModule {
+        slot,
+        id: lm.id,
+        link_id: 0,
+        spirv: Arc::new(lm.module.spirv().to_vec()),
+        facts,
+        request,
+    })
+}
+
 /// SPIR-V and pipeline facts of one live module.
 pub type LiveSpirv = (Arc<Vec<u32>>, psvi_pipeline::layout::ModuleFacts);
 
