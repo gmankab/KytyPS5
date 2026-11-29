@@ -12,6 +12,19 @@
 //! `WildcardOrdering::TitleSyncPoints` the title is trusted to be race-free between its own
 //! barrier packets, so a wildcard hazard needs a barrier only across a title sync point; it is
 //! then resolved by one full barrier. `Strict` puts a sync point after every op.
+//!
+//! Cost structure (most ops need nothing for most of their accesses):
+//! - Resources are found through a dense id table and a per-resource plane array.
+//! - An op that may join the open node leaves out reads that need nothing in it (no layout
+//!   change, no barrier, no hazard with the node, read already recorded in the node): images
+//!   through a per-resource memo (node, epoch, resource version), buffer reads through a memo
+//!   that overlapping writes invalidate. An op that opens a node takes every access.
+//! - The image-heap wildcard is not expanded over images: only heap-dirty images (pending
+//!   write or a layout that does not allow sampling) and images the op itself transitions are
+//!   visited, and only their segments that need a transition or a barrier become accesses.
+//!   Heap reads are recorded globally (`heap_r_*`), not per range.
+//! - A read on a track no write of the op touches is recorded in the same visit as its
+//!   barrier work.
 
 use crate::PlanError;
 use crate::explain::{BarrierPart, Boundary, Explain, Hazard, HazardKind, Split};
