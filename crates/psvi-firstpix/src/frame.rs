@@ -593,6 +593,8 @@ pub fn run(
         fill: Option<(u64, u64, u32)>,
         /// Draws: guest bases of the depth and stencil planes (DB_Z/STENCIL_READ_BASE).
         planes: (u64, u64),
+        /// Draws: colour targets with DCC: (slot, metadata address, CB_COLOR_CLEAR_WORD1:0).
+        dcc: Vec<(u8, u64, u64)>,
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
@@ -818,7 +820,16 @@ pub fn run(
                 if sb.slot == 3 || program == 0 {
                     program = m.info.shader_hash;
                 }
-                let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
+                // DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS (bit 5) of a direct dispatch: the
+                // packet's sizes are thread counts.
+                let thread_dims = match &po.op {
+                    Op::Dispatch(d) if d.initiator & (1 << 5) != 0 => match d.kind {
+                        DispatchKind::Direct { x, y, z } => Some([x, y, z]),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem, thread_dims)?;
                 if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
                     rep.line(format!(
                         "  op {} slot {} user data {:x?} push {:x?} flat srt {:x?} descs {:?}",
@@ -967,7 +978,35 @@ pub fn run(
                 }
                 _ => None,
             };
+            let mut dcc_targets: Vec<(u8, u64, u64)> = Vec::new();
             if let (Op::Draw(_), Some(r)) = (&po.op, po.regs.as_ref()) {
+                let cx: Vec<u32> = (0..0x400u32).map(|i| r.cx(i)).collect();
+                for s in 0..8 {
+                    if let Some(c) = psvi_desc::target::ColorTarget::decode(&cx, s)
+                        && !c.is_disabled()
+                        && (c.dcc_enable || c.fast_clear)
+                    {
+                        if c.dcc_enable && c.dcc != 0 {
+                            dcc_targets.push((
+                                s as u8,
+                                c.dcc,
+                                u64::from(cx[0x323 + s * 15]) | (u64::from(cx[0x324 + s * 15]) << 32),
+                            ));
+                        }
+                        rep.line(format!(
+                            "  op {} cb{s} @ {:#x}: dcc {} @ {:#x} (control {:#x}), fast clear {} cmask {:#x}, clear word {:#x}/{:#x}",
+                            po.ordinal,
+                            c.base,
+                            c.dcc_enable,
+                            c.dcc,
+                            c.dcc_control,
+                            c.fast_clear,
+                            c.cmask,
+                            cx[0x323 + s * 15],
+                            cx[0x324 + s * 15]
+                        ));
+                    }
+                }
                 rep.line(format!(
                     "  op {} db: render control {:#x} depth control {:#x} z info {:#x} stencil info {:#x} htile base {:#x}/{:#x} clear depth {} stencil {}",
                     po.ordinal,
@@ -1353,6 +1392,7 @@ pub fn run(
                                 xor: any_xor,
                                 fill: po.uniform_fill,
                                 planes,
+                                dcc: dcc_targets.clone(),
                             }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
@@ -1429,6 +1469,7 @@ pub fn run(
                             xor: any_xor,
                             fill: po.uniform_fill,
                             planes,
+                            dcc: dcc_targets.clone(),
                         }));
                     }
                     if regs.uc(0x242) & 0x3f == 19 {
@@ -1632,11 +1673,20 @@ pub fn run(
                     st = Some(dec);
                 }
                 Op::Dispatch(d) => {
+                    if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
+                        rep.line(format!("  op {} dispatch {d:?}", po.ordinal));
+                    }
                     is_draw = false;
                     draw_args = None;
                     st = None;
                     dispatch = Some(match d.kind {
-                        DispatchKind::Direct { x, y, z } => [x, y, z],
+                        // Group counts as resolve derived them (thread counts divided by the
+                        // group size under USE_THREAD_DIMENSIONS).
+                        DispatchKind::Direct { x, y, z } => r
+                            .stages
+                            .first()
+                            .and_then(|s| s.workgroup_counts)
+                            .unwrap_or([x, y, z]),
                         DispatchKind::Indirect { base, offset } => {
                             let a = base.wrapping_add(u64::from(offset));
                             guard = Some(dispatch_guard(
@@ -1711,6 +1761,7 @@ pub fn run(
                 xor: any_xor,
                 fill: po.uniform_fill,
                 planes,
+                dcc: dcc_targets.clone(),
             }))
         })();
         match r {
@@ -2797,6 +2848,31 @@ pub fn run(
             std::collections::HashMap::new();
         let mut fills_applied = 0u32;
         let (mut meta_consumed, mut meta_applied) = (0u32, 0u32);
+        // DCC colour clears (textureCache.cpp MaterializeColorClear): metadata ranges of colour
+        // targets that an op of the run writes, with the written size; per range the chain pass
+        // of its last executed writer, and whether its keys were checked since.
+        let mut dcc_meta: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for p in preps.iter().filter(|p| p.is_draw) {
+            for &(_, d, _) in &p.dcc {
+                let n = preps
+                    .iter()
+                    .flat_map(|q| q.buffers.iter())
+                    .filter(|b| b.written && b.guest == d)
+                    .map(|b| b.bytes)
+                    .max();
+                if let Some(n) = n {
+                    dcc_meta.insert(d, n);
+                }
+            }
+        }
+        let color_fmt: std::collections::HashMap<(usize, u8), vk::Format> = all_targets
+            .iter()
+            .filter(|(_, t)| t.role == Role::Color)
+            .map(|(ci, t)| ((*ci, t.slot as u8), vk::Format::from_raw(t.format as i32)))
+            .collect();
+        let mut dcc_writer: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        let (mut dcc_cleared, mut dcc_checked) = (0u32, 0u32);
         pi.targets.extend_from_slice(&tsets);
         ri.pipelines = (0..bound.len() as u64).collect();
         let mut planner = Planner::new(PlanConfig::default());
@@ -3119,6 +3195,74 @@ pub fn run(
                         p.ordinal, b.guest
                     ));
                     continue;
+                }
+                for b in p.buffers.iter().filter(|b| b.written) {
+                    if dcc_meta.contains_key(&b.guest) {
+                        dcc_writer.insert(b.guest, ci);
+                    }
+                }
+                // A draw binding a DCC colour target whose metadata an earlier pass wrote: when
+                // the whole run holds one key naming a clear, clear the target and expand the
+                // keys (0xff), as the reference does at binding time.
+                if p.is_draw {
+                    for &(cslot, d, words) in &p.dcc {
+                        let (Some(&n), Some(&wci)) = (dcc_meta.get(&d), dcc_writer.get(&d)) else {
+                            continue;
+                        };
+                        if wci == ci {
+                            rep.line(format!("  op {}: DCC {d:#x} written in the same pass: clear not materialised", p.ordinal));
+                            dcc_writer.remove(&d);
+                            continue;
+                        }
+                        dcc_writer.remove(&d);
+                        let Some(off) = arena.find_guest(d, n) else { continue };
+                        dcc_checked += 1;
+                        let keys = keep_bufs[arena_buf]
+                            .read(off, n)
+                            .map_err(|x| Error::Stage(format!("DCC read: {x}")))?;
+                        let code = keys.first().copied().unwrap_or(0xff);
+                        let fmt = color_fmt.get(&(ci, cslot)).copied();
+                        let value = (keys.iter().all(|k| *k == code))
+                            .then(|| fmt.and_then(|f| crate::clear::dcc_clear(f, code, words)))
+                            .flatten();
+                        let att = tsets[p.chain].color[cslot as usize & 7];
+                        rep.line(format!(
+                            "  op {}: cb{cslot} DCC {d:#x}+{n:#x}: key {code:#04x} uniform {}, format {fmt:?}, clear {value:?}{}",
+                            p.ordinal,
+                            keys.iter().all(|k| *k == code),
+                            if att.is_none() { " (no golden target: not applied)" } else { "" }
+                        ));
+                        if let (Some(v), Some(att)) = (value, att) {
+                            push_op(
+                                &mut pi,
+                                &mut ri,
+                                OpKind::Clear { value: 0 },
+                                &[Access {
+                                    res: att.res,
+                                    range: Range::Image(att.range),
+                                    kind: AccessKind::Write,
+                                    usage: Usage::TransferDst,
+                                    shader: 0,
+                                    flags: 0,
+                                }],
+                                RecOp::Clear(psvi_record::input::Clear {
+                                    res: att.res,
+                                    value: v,
+                                    aspects: att.range.aspects,
+                                    mip_base: 0,
+                                    mip_count: 1,
+                                    layer_base: 0,
+                                    layer_count: 1,
+                                    offset: 0,
+                                    size: 0,
+                                }),
+                            );
+                            dcc_cleared += 1;
+                            keep_bufs[arena_buf]
+                                .write(off, &vec![0xffu8; n as usize])
+                                .map_err(|x| Error::Stage(format!("DCC expand: {x}")))?;
+                        }
+                    }
                 }
                 let slot = slots.iter().position(|s| *s == p.req).expect("slot") as u32;
                 let dstart = ri.descs.len() as u32;
@@ -3754,7 +3898,7 @@ pub fn run(
                     let nz = g.iter().filter(|x| **x != 0).count();
                     let head: Vec<String> = g.iter().take(24).map(|x| format!("{x:08x}")).collect();
                     rep.line(format!(
-                        "  dump after pass {} {a:#x}+{n:#x}: {changed} of {} dwords changed by the GPU, {nz} nonzero: {}",
+                        "  dump after pass {} {a:#x}+{n:#x} (arena {off:#x}): {changed} of {} dwords changed by the GPU, {nz} nonzero: {}",
                         cp.pass,
                         g.len(),
                         head.join(" ")
@@ -3805,6 +3949,7 @@ pub fn run(
                 std::collections::BTreeMap::new();
             let mut lines = Vec::new();
             let (mut empty_ours, mut agree_empty, mut disagree) = (0u32, 0u32, 0u32);
+            let (mut gpu_records, mut gpu_empty) = (0u32, 0u32);
             for p in preps.iter().filter(|p| skipped[p.chain].is_none()) {
                 let Some(g) = &p.guard else { continue };
                 let Some(r) = psvi_record::guard::decode_slot(&words, g.slot) else {
@@ -3837,7 +3982,20 @@ pub fn run(
                         agree_empty += 1;
                     }
                 }
-                if empty != oracle_empty && ostat != u32::MAX {
+                // The reference issues a record an earlier GPU op wrote without knowing its
+                // contents: its status says "executed" whatever the count, so only records with
+                // CPU-known contents can be compared.
+                let (ga, gn) = g.source;
+                let gpu_record = preps
+                    .iter()
+                    .any(|q| q.ordinal < p.ordinal && q.writes(ga, gn));
+                if gpu_record {
+                    gpu_records += 1;
+                    if empty {
+                        gpu_empty += 1;
+                    }
+                }
+                if empty != oracle_empty && ostat != u32::MAX && !gpu_record {
                     disagree += 1;
                     lines.push(format!("  guard op {} ({kind}): empty {empty} but oracle status {} (record {:?} -> {:?})", p.ordinal, psvi_oracle::status::name(ostat), r.original, r.executed));
                 }
@@ -3857,7 +4015,7 @@ pub fn run(
                     ));
                 }
             }
-            rep.line(format!("GUARD: {} guarded indirect records in executed passes, verdicts {counts:?}; {empty_ours} executed empty ({agree_empty} of them empty in the reference too); {disagree} disagree with the oracle's empty/non-empty status", counts.values().sum::<u32>()));
+            rep.line(format!("GUARD: {} guarded indirect records in executed passes, verdicts {counts:?}; {empty_ours} executed empty ({agree_empty} of them empty in the reference too); {disagree} CPU-known records disagree with the oracle's empty/non-empty status; {gpu_records} records written by an earlier GPU op ({gpu_empty} empty here; the reference's count is not recorded)", counts.values().sum::<u32>()));
             for l in lines.iter().take(60) {
                 rep.line(l.clone());
             }
@@ -3904,6 +4062,9 @@ pub fn run(
                 Err(e) => rep.line(format!("modules.tsv: {e}")),
             }
         }
+        rep.line(format!(
+            "DCC colour clears: {dcc_checked} metadata runs checked at a binding, {dcc_cleared} targets cleared"
+        ));
         if fills_applied > 0 {
             rep.line(format!("plane fills applied at draws: {fills_applied}"));
         }

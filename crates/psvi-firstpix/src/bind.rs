@@ -236,6 +236,7 @@ pub fn stage_descs(
     m: &ModFacts,
     arena: &mut Arena,
     mem: &dyn GuestRead,
+    thread_dims: Option<[u32; 3]>,
 ) -> Result<StageDescs, Error> {
     let stage = stage_of(m.info.stage)?;
     let info = &m.info;
@@ -261,6 +262,18 @@ pub fn stage_descs(
     let stride_dw = mem_size + nbuf as usize;
     for w in shader_data.iter_mut().skip(mem_off) {
         *w = 0;
+    }
+    // Dispatch thread dimensions (renderCompute.cpp: `dispatch_threads_num`, the DISPATCH_DIRECT
+    // sizes in threads when DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS is set, else zero): the
+    // translated program bounds its invocations by them.
+    let td = info.dispatch_thread_dword;
+    if td != PUSH_NO_START {
+        let dims = thread_dims.unwrap_or([0; 3]);
+        for (k, v) in dims.iter().enumerate() {
+            if let Some(w) = shader_data.get_mut(td as usize + k) {
+                *w = *v;
+            }
+        }
     }
 
     // ---- buffers (FindBuffers / RebindBuffers) ----

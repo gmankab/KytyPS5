@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bind;
+pub mod clear;
 pub mod contract;
 pub mod drive;
 pub mod frame;
