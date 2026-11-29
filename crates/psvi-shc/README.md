@@ -1,8 +1,8 @@
 # `psvi-shc` — Pure-Rust Shader Compiler Pipeline for PSVI
 
-> **Status (2026-11-29, evening): experimental, not used by any stage. 459 compute modules are
-> READY (see below) and written as override files by `shc-override`; nothing else may replace a
-> stored module.**
+> **Status (2026-11-29, night, SHC5): experimental, not used by any stage. 563 modules are READY
+> (460 compute, 56 pixel, 47 vertex; see below) and written as override files by `shc-override`;
+> nothing else may replace a stored module.**
 >
 > The meter is `shc-meter` (crate `psvi-shc-review`): for every stored reference module of the
 > corpus (10,785 stored modules of 3,211 programs in the measured snapshot) it compiles exactly the
@@ -23,22 +23,26 @@
 >   dword a hash of its address, all loads served by the walker guard) and our slots, evaluated on
 >   the same inputs, must give the same words in the same order (up to eight seeds; a word the walker
 >   skips under a branch counts only once another seed verifies it).
-> - **READY** = compute, spirv-val clean, bindable, resource lists equal, no gaps, same layout, same
->   flattened SRT. `shc-override` writes only READY modules (`--bindable-only` for the old gate).
+> - **READY** = spirv-val clean, bindable, resource lists equal, no gaps, same layout, same
+>   flattened SRT; for pixel and vertex modules also the stage I/O of the stored module (outputs
+>   equal, located inputs a subset with the same interpolation decorations, built-in inputs equal:
+>   `psvi_shc_review::pixel_io_diff`). Mesh modules are never READY (mesh LDS gap; GPU rule).
+>   `shc-override` writes only READY modules (`--bindable-only` for the old gate) and records each
+>   module's guest wave size (sidecar first line, `waves.tsv`).
 >
 > | stage | modules | compiled | spirv-val clean | interface equal | bindable | resource lists equal | no gaps | READY |
 > |---|---|---|---|---|---|---|---|---|
-> | compute | 5354 | 5340 | 5340 | 0 | 716 | 2684 (50.3%) | 626 | 459 |
-> | pixel | 3869 | 3869 | 3869 | 1 | 66 | 376 (9.7%) | 11 | 0 |
-> | vertex | 327 | 327 | 327 | 0 | 0 | 238 (72.8%) | 200 | 0 |
-> | mesh/primitive | 1235 | 1235 | 1235 | 0 | 62 | 524 (42.4%) | 0 | 0 |
+> | compute | 5354 | 5340 | 5340 | 1081 | 1873 | 2778 (52.0%) | 615 | 460 |
+> | pixel | 3869 | 3869 | 3869 | 126 | 474 | 482 (12.5%) | 66 | 56 |
+> | vertex | 327 | 327 | 327 | 70 | 229 | 239 (73.1%) | 200 | 47 |
+> | mesh/primitive | 1235 | 1235 | 1235 | 0 | 156 | 541 (43.8%) | 0 | 0 |
 >
 > Mesh rows (branch shc-mesh, see "Mesh stage"): mesh structure equal to the stored module (execution
 > model, topology, max vertices/primitives, local size, outputs by location/built-in with types and
 > per-primitive decoration, built-ins written): 1235 / 1235.
 >
 > Proven: decoder boundaries equal the reference decoder; every compiled module passes spirv-val;
-> the IR's instruction semantics pass the CPU suite `psvi-shc-sem` (1,404 of 1,412 cases, 8 cannot be
+> the IR's instruction semantics pass the CPU suite `psvi-shc-sem` (1,418 of 1,426 cases, 8 cannot be
 > translated: v_frexp_*, v_perm_b32, v_mad_u64_u32); READY modules read the same flattened-SRT words
 > and shader data as the stored module. Not proven: whole-program results on a GPU (nothing here
 > runs on a GPU; READY is the strongest CPU-side statement) and instructions the suite does not cover.
@@ -104,6 +108,7 @@ cargo test -p psvi-xtask --test deps
 | SHC4: flattened SRT, buffer path, formats, compute inputs, semantic fixes 1-32 (READY 462 compute) | 5340 / 5340 / 0 (bindable 846) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 | SHC4: Phi webs, lane reads, user-data base, LocalSize gate (READY 459 compute) | 5340 / 5340 / 0 (bindable 716) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 1235 / 1235 / 0 (bindable 62) |
 | M1 (shc-mesh): mesh stage (entry registers, GS allocation, exports, MeshEXT module pass) | - | - | - | 1235 / 1235 / 0 (bindable 62, structure 1235) |
+| SHC5: emitter branch merged (SHCBIND), GPU-selected descriptors (runtime validity; loads by device address), table-selected images, F3 lane test, READY pixel/vertex (READY 460 / 56 / 47) | 5340 / 5340 / 1081 (bindable 1873) | 3869 / 3869 / 126 (bindable 474) | 327 / 327 / 70 (bindable 229) | 1235 / 1235 / 0 (bindable 156) |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
 length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
@@ -273,8 +278,16 @@ reference module's for the same inputs; (3) an indirect (parameter block) module
   flattened-SRT addresses.
 - V_READLANE of a lane an earlier V_WRITELANE wrote reads the written value (SGPRs spilled to VGPR
   lanes; ReadLaneElimination.cpp), resolved after the loop Phis are complete.
-- Open: images selected from a descriptor table / the resident image heap as ONE indirect or heap
-  resource (pixel), descriptors computed in several blocks, waterfall loops.
+- SHC5 (`psvi_shc_ir::descriptor`): descriptor runtime validity (RuntimeValidator,
+  SrtWalker.cpp:274-460); buffer loads through a descriptor that is not a valid runtime value read
+  memory by its base address and register no buffer (IndirectBuffer, ResourceTracking.cpp:5789-5795;
+  carries the device-address gap); writes through such a V# take the carried bound buffer
+  (CarriedBufferSource :5536-5555); images and samplers read from a descriptor table at a
+  GPU-selected key are one resource per table position (MatchDescriptorReads / MatchTableOffset /
+  InternSource, :3746-3832, :1961-1995, :1713-1767; gap: indirect selection not lowered).
+- Open (full meter): compute buffer count higher 2365, pixel buffer count higher 1626 and sampler
+  count lower 1574 (finite sampler descriptors, :4681, not ported), mesh buffer count higher 481,
+  NativeDescriptorSource (:836-959) and the Phi-to-Select lowering (:1379-1418) not ported.
 
 ## MODE register
 
