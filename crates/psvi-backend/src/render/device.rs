@@ -152,6 +152,11 @@ pub struct DeviceHalf<'c> {
     pub heap: HeapDevice,
     /// The texture cache's device images and views.
     pub cache: HeapDevice,
+    /// Device-local bytes the frame table's textures (seed images, guest textures bound
+    /// directly) may take (0: no limit); beyond it they are created in host memory.
+    pub tex_vram_budget: u64,
+    pub tex_vram_bytes: u64,
+    pub tex_host_bytes: u64,
     /// Instruction meter of the calling thread (measurements only).
     pub meter: Option<super::InstrMeter>,
 }
@@ -202,6 +207,9 @@ impl<'c> DeviceHalf<'c> {
             heap_host: None,
             heap: HeapDevice::default(),
             cache: HeapDevice::default(),
+            tex_vram_budget: 0,
+            tex_vram_bytes: 0,
+            tex_host_bytes: 0,
             meter: None,
         })
     }
@@ -606,6 +614,8 @@ impl<'c> DeviceHalf<'c> {
             // A new frame's table: the previous frame's images and views go (deferred).
             self.tex_images.clear();
             self.tex_views.clear();
+            self.tex_vram_bytes = 0;
+            self.tex_host_bytes = 0;
         }
         let storage_imgs: Vec<bool> = (0..low.textures.images.len())
             .map(|i| low.textures.views.iter().any(|v| v.image == i && v.storage))
@@ -621,9 +631,15 @@ impl<'c> DeviceHalf<'c> {
                 self.tex_images.push(img);
                 continue;
             }
-            let im = Arc::new(texture_image(self.ctx, t, storage_imgs[i]).map_err(|e| {
+            let host = self.tex_vram_budget > 0 && self.tex_vram_bytes + t.bytes() > self.tex_vram_budget;
+            let im = Arc::new(texture_image_in(self.ctx, t, storage_imgs[i], host).map_err(|e| {
                 DeviceError::Other(format!("texture {i} ({:#x} {:?}): {e}", t.address, t.format))
             })?);
+            if host {
+                self.tex_host_bytes += im.memory_bytes();
+            } else {
+                self.tex_vram_bytes += im.memory_bytes();
+            }
             self.res.set_image(
                 TEX_IMG0 + i as u32,
                 ImageEntry {
@@ -998,15 +1014,7 @@ impl psvi_record::bind::GuestRead for NoMem {
 }
 
 /// The device image of a texture of the CPU tables.
-pub(crate) fn texture_image(
-    ctx: &Context,
-    t: &TexImage,
-    storage: bool,
-) -> Result<Image, DeviceError> {
-    texture_image_in(ctx, t, storage, false)
-}
-
-/// [`texture_image`], in host memory when `host` (heap textures beyond the VRAM budget).
+/// In host memory when `host` (textures beyond a VRAM budget).
 pub(crate) fn texture_image_in(
     ctx: &Context,
     t: &TexImage,

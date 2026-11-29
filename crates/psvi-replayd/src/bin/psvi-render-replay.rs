@@ -53,7 +53,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -1320,6 +1320,19 @@ fn main() -> ExitCode {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(6144)
                 << 20;
+            // The texture cache (directly bound textures) likewise beyond PSVI_CACHE_VRAM_MIB.
+            d.cache.vram_budget = std::env::var("PSVI_CACHE_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1536)
+                << 20;
+            // The frame table's textures (seed images: ~2.1 GiB on gold-1b frame 0) beyond
+            // PSVI_TEX_VRAM_MIB.
+            d.tex_vram_budget = std::env::var("PSVI_TEX_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1024)
+                << 20;
         }
         // Persistent guest copies (class B); --per-frame-arena: everything copied again every
         // frame (the harness's model).
@@ -1544,7 +1557,7 @@ fn main() -> ExitCode {
             }
         }
         let mapped = |a: u64| driven.map.contains(a);
-        let assist = ReplayAssist::new(
+        let mut assist = ReplayAssist::new(
             &driven.ops,
             &oracle,
             &facts,
@@ -1556,6 +1569,26 @@ fn main() -> ExitCode {
             srt_strict.then_some((&srt_refs, &mapped as &dyn Fn(u64) -> bool)),
             flag("--omit-srt-refused"),
         );
+        // `--omit-ops a-b,c` (bisection): these ops are left out of their pass; their buffer
+        // outputs come from the capture's memory at the write-back call (as for SRT-guard
+        // omissions), their target writes are simply missing.
+        let mut omitted_by_flag = 0u32;
+        for part in arg("--omit-ops").unwrap_or_default().split(',').filter(|x| !x.is_empty()) {
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            if let (Ok(a), Ok(b)) = (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+                for po in driven.ops.iter().filter(|po| (a..=b).contains(&po.ordinal)) {
+                    if !assist.refuse.contains_key(&po.ordinal) && assist.omit.insert(po.ordinal) {
+                        omitted_by_flag += 1;
+                    }
+                }
+            }
+        }
+        if omitted_by_flag > 0 {
+            if gpu_memory_call.is_none() {
+                return Err("--omit-ops needs --gpu-memory-call C (omitted ops' buffer outputs come from the capture)".into());
+            }
+            println!("omit-ops: {omitted_by_flag} ops left out (diagnostic)");
+        }
         println!(
             "assist: {} ops refused up front ({} by the SRT guard); SRT vs REFERENCE (pointer-like words) ops per pass: {:?}",
             assist.refuse.len(),
@@ -1956,7 +1989,16 @@ fn main() -> ExitCode {
                     .map_err(|e| format!("unit wait after {label}: {e}"))?;
                 let vram = c.memory_budget().device_local_usage();
                 if vram > VRAM_REFUSE {
-                    return Err(format!("VRAM {} MiB over the limit: stopping", vram >> 20));
+                    let d = r.device.as_ref();
+                    return Err(format!(
+                        "VRAM {} MiB over the limit after {label}: stopping (heap textures {} MiB device-local, texture cache {} MiB device-local + {} MiB host, frame textures {} MiB device-local + {} MiB host)",
+                        vram >> 20,
+                        d.map_or(0, |d| d.heap.vram_bytes >> 20),
+                        d.map_or(0, |d| d.cache.vram_bytes >> 20),
+                        d.map_or(0, |d| d.cache.host_bytes >> 20),
+                        d.map_or(0, |d| d.tex_vram_bytes >> 20),
+                        d.map_or(0, |d| d.tex_host_bytes >> 20)
+                    ));
                 }
                 let h = psvi_firstpix::safety::kernel_hits();
                 if !h.is_empty() {
