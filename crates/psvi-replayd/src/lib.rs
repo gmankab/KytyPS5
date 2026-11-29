@@ -12,6 +12,7 @@
 #![deny(unsafe_code)]
 
 pub mod backend_lib;
+pub mod gpu_resolve;
 pub mod load;
 pub mod perf;
 pub mod render_heap;

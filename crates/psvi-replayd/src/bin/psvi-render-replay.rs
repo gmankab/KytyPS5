@@ -26,6 +26,12 @@
 //!   reference's in a pointer-like word (`psvi_firstpix::srt`) is refused.
 //! - Units of at most `--unit-ops` (default 64) ops, each waited for, so a hang names its unit.
 //!
+//! `--gpu-resolve FILE` (opt-in, iterations; [`psvi_replayd::gpu_resolve`]): ops whose walks
+//! load words an earlier op of the window writes resolve on the words earlier runs read back
+//! from their arena (FILE). The first op not covered yet is a deferral point: the run stops
+//! before it, appends the words and exits with status 3 ("run again"). Without a device
+//! (`--no-gpu`) FILE's words are used and the deferral point is only reported.
+//!
 //! Memory as of the op (default; `--window-end-memory` off): pages no op of the window writes
 //! are read as the unit's first op saw them (the drive's page versions) and reported changed
 //! between units. Image-heap textures beyond `PSVI_HEAP_VRAM_MIB` (6144) of VRAM go to host
@@ -50,10 +56,11 @@ use psvi_pipeline::bind_facts::BindFacts;
 use psvi_record::bind::GuestRead;
 use psvi_record::lower::DbRegs;
 use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
+use psvi_replayd::gpu_resolve::{self, RunWords};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--append-list ADDR:RECORD_BYTES]...";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -908,6 +915,9 @@ fn print_meter(
     );
 }
 
+/// The run stopped at a `--gpu-resolve` deferral point (exit status 3: run again).
+const GPU_RESOLVE_DEFERRED: &str = "GPU-RESOLVE DEFERRED";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: &str| {
@@ -1099,6 +1109,13 @@ fn main() -> ExitCode {
     // (`--no-srt-judge` off) and the SRT guard.
     let srt_all = psvi_firstpix::srt::reference_srts(&oracle);
     let gold_words = flag("--isolate").then(|| GoldWords::new(&trace));
+    // `--gpu-resolve FILE`: GPU-dependent walks on words earlier runs read back from their own
+    // arena (psvi_replayd::gpu_resolve); a missing file is the first iteration.
+    let gpu_resolve: Option<PathBuf> = arg("--gpu-resolve").map(PathBuf::from);
+    let run_words = match gpu_resolve.as_deref().map(RunWords::load).transpose() {
+        Ok(w) => w,
+        Err(e) => return fail("--gpu-resolve", e.to_string()),
+    };
     let mut driven = match psvi_firstpix::drive::drive_late(
         &cap,
         &oracle.ops,
@@ -1110,7 +1127,7 @@ fn main() -> ExitCode {
             batch_of: &heap_batch_of,
         }),
         true,
-        None,
+        run_words.as_ref().map(|w| &w.words),
         (!flag("--no-srt-judge")).then_some(&srt_all),
         gold_words.as_ref().map(|g| g as &dyn psvi_firstpix::drive::LateWords),
     ) {
@@ -1838,6 +1855,51 @@ fn main() -> ExitCode {
             assist.srt_refused,
             assist.srt_per_pass
         );
+        // `--gpu-resolve`: the ops (execution order) whose GPU-dependent walks load words an
+        // earlier op of the window writes and FILE does not hold yet; the first is the deferral
+        // point.
+        let deferral = run_words.as_ref().map(|rw| {
+            let io: Vec<gpu_resolve::OpIo<'_>> = pass_ops
+                .iter()
+                .flatten()
+                .map(|&k| &driven.ops[k])
+                .filter(|po| po.resolved.is_some())
+                .filter_map(|po| {
+                    let seg = po.contract.as_ref()?;
+                    let mut writes = Vec::new();
+                    for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                        for a in seg.op_accesses(w) {
+                            use psvi_ir::resolved::AccessUsage as U;
+                            if a.write && a.range.bytes > 0 && !matches!(a.usage, U::PageTable | U::ImageHeap) {
+                                writes.push((a.range.address, a.range.address.saturating_add(a.range.bytes)));
+                            }
+                        }
+                    }
+                    // Loads count only for the walks resolve flagged GPU-dependent (the drive
+                    // re-resolved them over late memory) or that ran on run words: words the
+                    // capture's memory records after their GPU write are not needed.
+                    let loads: &[u64] = if po.late || po.run_data { &po.loads } else { &[] };
+                    Some(gpu_resolve::OpIo { ordinal: po.ordinal, loads, writes })
+                })
+                .collect();
+            let d = gpu_resolve::plan(&io, rw);
+            let rounds = d.rounds();
+            println!(
+                "GPU-RESOLVE: {} ops resolved on run words ({} words, {} unreadable); {} ops load words an earlier op of the window writes and are not covered yet{}; deferral points if the loads stay: {} {:?}",
+                driven.ops.iter().filter(|po| po.run_data).count(),
+                rw.words.values().map(Vec::len).sum::<usize>(),
+                rw.unreadable.len(),
+                d.needs.len(),
+                d.at.map_or(String::new(), |(_, o)| format!(
+                    "; deferral point before op {o}{}",
+                    if ctx.is_none() { " (not taken: no device)" } else { "" }
+                )),
+                rounds.len(),
+                &rounds[..rounds.len().min(24)]
+            );
+            d
+        });
+        let stop_before: Option<u64> = deferral.as_ref().and_then(|d| d.at).filter(|_| ctx.is_some()).map(|a| a.1);
         // Strict = no shortcut: no pass from the capture, no up-front refusal, no late memory.
         let shortcut_free = from_capture.is_empty()
             && assist.refuse.is_empty()
@@ -1963,6 +2025,16 @@ fn main() -> ExitCode {
                 );
                 pass_inputs.retain(|op| !assist.omit.contains(&op.tag));
             }
+            // `--gpu-resolve` deferral point in this pass: only the ops before it run; the run
+            // stops after them (below).
+            let stop_here = it == 0
+                && stop_before.is_some_and(|d| match pass_inputs.iter().position(|op| op.tag == d) {
+                    Some(p) => {
+                        pass_inputs.truncate(p);
+                        true
+                    }
+                    None => false,
+                });
             let known = pass_inputs.iter().any(|op| assist.refuse.contains_key(&op.tag));
             let chunk = if known || per_frame { pass_inputs.len().max(1) } else { unit_ops };
             let mut o = psvi_backend::render::GroupOutcome::default();
@@ -2032,6 +2104,62 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+            }
+            if stop_here
+                && let (Some(c), Some(d), Some(f)) = (&ctx, &deferral, &gpu_resolve)
+            {
+                // Flush and wait for everything before the deferral op, then read its words (and
+                // every later op's whose newest writer ran before it) back from the arena. A word
+                // a refused op wrote (tainted) or outside the arena is recorded as unreadable.
+                let label = format!("pass {} (chain {ci}) up to the GPU-resolve deferral point", chain[ci].pass);
+                if r.pending() > 0 {
+                    r.flush_mem(&seeds, &pipes, &label, Some(&mem)).map_err(|e| e.to_string())?;
+                }
+                let v = c.queue().timeline().last_submitted();
+                c.queue()
+                    .wait(v, Some(std::time::Duration::from_secs(10)))
+                    .map_err(|e| format!("unit wait after {label}: {e}"))?;
+                let h = psvi_firstpix::safety::kernel_hits();
+                if !h.is_empty() {
+                    return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
+                }
+                let take = d.take();
+                let tainted = |a: u64| {
+                    let mut cv = Vec::new();
+                    amap.canonical(a, 4, &mut cv);
+                    cv.iter().any(|&(c0, cn)| r.lower.tainted(c0, c0 + cn).is_some())
+                };
+                let clean: Vec<bool> = take.iter().map(|&(_, a)| !tainted(a)).collect();
+                let want: Vec<(u64, u64)> =
+                    take.iter().zip(&clean).filter(|x| *x.1).map(|(&(_, a), _)| (a, 4)).collect();
+                let mut got = r.read_back_guest_many(&want).into_iter();
+                let mut lines = String::new();
+                let (mut words, mut unreadable) = (0usize, 0usize);
+                for (&(o, a), ok) in take.iter().zip(&clean) {
+                    let w = if *ok { got.next().flatten() } else { None }
+                        .filter(|b| b.len() >= 4)
+                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    words += usize::from(w.is_some());
+                    unreadable += usize::from(w.is_none());
+                    lines.push_str(&gpu_resolve::line(o, a, w));
+                }
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(f)
+                    .and_then(|mut fh| fh.write_all(lines.as_bytes()))
+                    .map_err(|e| format!("--gpu-resolve {}: {e}", f.display()))?;
+                let ops_n = {
+                    let mut o: Vec<u64> = take.iter().map(|x| x.0).collect();
+                    o.dedup();
+                    o.len()
+                };
+                return Err(format!(
+                    "{GPU_RESOLVE_DEFERRED} before op {} (pass {}): {words} words of {ops_n} ops read back from the run's arena ({unreadable} unreadable or written by refused ops); run again to resolve on them",
+                    d.at.map_or(0, |a| a.1),
+                    chain[ci].pass
+                ));
             }
             module_refusals += o.checks_failed;
             refused_ops += o.refused;
@@ -2751,6 +2879,10 @@ fn main() -> ExitCode {
         println!("kernel log clean");
     }
     match result {
+        Err(e) if e.starts_with(GPU_RESOLVE_DEFERRED) => {
+            println!("{e}");
+            ExitCode::from(3)
+        }
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => fail("run", e),

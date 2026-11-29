@@ -901,6 +901,13 @@ impl Lowering {
         self.taint.remove_range(lo, hi);
     }
 
+    /// The refused op whose writes cover some byte of `[lo, hi)` (canonical), page-table
+    /// writes included: the arena's bytes there are not what the reference's GPU left (a host
+    /// reading them back for a GPU-dependent resolve must not use them).
+    pub fn tainted(&self, lo: u64, hi: u64) -> Option<u64> {
+        self.taint.hit_range(lo, hi)
+    }
+
     /// Diagnostics: what is tainted now (ranges, images, all-memory) with a few examples.
     /// Whether a refused op of the open frame wrote the image at `address` (its contents are
     /// incomplete: a host should not present it).
@@ -3670,6 +3677,9 @@ mod tests {
             l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds),
             Err(Refusal::GpuDependent)
         );
+        // Its write is tainted for a host reading GPU bytes back; memory beside it is not.
+        assert_eq!(l.tainted(0x20fc, 0x2100), Some(1));
+        assert_eq!(l.tainted(0x2100, 0x2104), None);
         // The same (non-dependent) op reads the range the refused one wrote: upstream-missing.
         let (s2, op2) = dispatch_segment(false, false);
         assert!(matches!(
