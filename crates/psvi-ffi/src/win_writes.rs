@@ -44,9 +44,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Guest range the tracker covers (as the Linux audit's window): the title's direct memory, the
-/// heap tables and the command-chunk pool. Reads outside are counted (`outside_reads`).
-pub const WINDOW: std::ops::Range<u64> = 0x2_0000_0000..0x40_0000_0000;
+/// Guest range the tracker covers: every address the emulator can hand to the title for a
+/// mapping it did not place in the low system range. Bounds from the emulator's address-space
+/// layout (kyty src/kernel): the start is GUEST_DEFAULT_MAP_BASE (memory.cpp: hint-less guest
+/// mappings are at or above 0x2_0000_0000), the end is HOST_USER_MAX + 1 = 0xfc_0000_0000
+/// (memoryAddressSpace.inc; FindGuestFreeRange never returns a range beyond it, and the PRT
+/// aperture ends there too). That holds the title's direct and flexible memory, the heap tables,
+/// the command-chunk pool, and the title's own heap of direct memory, which it reserves at the
+/// top (GTA VI: 0xfb2c3d0000 + 0xd3c30000, direct memory mapped in 64 KiB pieces; the intro
+/// movie's frames and most loading-screen data are read from there).
+///
+/// The window used to end at 0x40_0000_0000 (the Linux audit's window): a read above it was
+/// uploaded once and never refreshed (the intro movie showed one frame for its whole length).
+/// The tables are zeroed lazily and collect scans them through their summary, so the wide window
+/// costs only the pages touched. Reads outside are counted (`outside_reads`, with the first, the
+/// lowest and the highest address): a remaining gap shows in the status line at once.
+pub const WINDOW: std::ops::Range<u64> = 0x2_0000_0000..0xfc_0000_0000;
 
 /// Fault window inside the command-chunk pool.
 pub const POOL_FAULT_WINDOW: u64 = 64 << 10;
@@ -71,6 +84,9 @@ struct Counters {
     armed_by_sight: AtomicU64,
     outside_reads: AtomicU64,
     first_outside: AtomicU64,
+    /// Lowest start (stored inverted, so 0 = none) and highest end of the reads outside.
+    outside_lo_inv: AtomicU64,
+    outside_hi: AtomicU64,
     marked: AtomicU64,
 }
 
@@ -168,6 +184,8 @@ impl WinWrites {
             if self.n.outside_reads.fetch_add(1, Relaxed) == 0 {
                 self.n.first_outside.store(lo, Relaxed);
             }
+            self.n.outside_lo_inv.fetch_max(!lo, Relaxed);
+            self.n.outside_hi.fetch_max(hi, Relaxed);
             if hi <= WINDOW.start || lo >= WINDOW.end {
                 return;
             }
@@ -269,7 +287,8 @@ impl WinWrites {
              armed_mib={:.2} volatile_mib={:.2} private_mib={:.2} collects={} scans={} \
              reported_mib={:.2} reprotected_mib={:.2} protect_calls={} protect_failures={} \
              ops={} open_ops={open} skipped_sightings={} marked={} sightings={} armed_by_sight_mib={:.2} \
-             outside_reads={} first_outside={:#x} collect_ms={:.1} sight_ms={:.1} window_kib={}",
+             outside_reads={} first_outside={:#x} outside_lo={:#x} outside_hi={:#x} collect_ms={:.1} \
+             sight_ms={:.1} window_kib={}",
             u8::from(self.active()),
             mib(st.armed_now),
             mib(st.volatile_now),
@@ -287,6 +306,11 @@ impl WinWrites {
             mib(self.n.armed_by_sight.load(Relaxed)),
             self.n.outside_reads.load(Relaxed),
             self.n.first_outside.load(Relaxed),
+            match self.n.outside_lo_inv.load(Relaxed) {
+                0 => 0,
+                v => !v,
+            },
+            self.n.outside_hi.load(Relaxed),
             self.n.collect_ns.load(Relaxed) as f64 / 1e6,
             self.n.sight_ns.load(Relaxed) as f64 / 1e6,
             self.fault_window >> 10,
