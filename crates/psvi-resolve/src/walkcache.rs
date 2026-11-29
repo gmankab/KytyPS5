@@ -83,6 +83,30 @@ pub fn cache_path(store_file: &Path, stamp: u64) -> PathBuf {
     dir.join(format!("walkcache-{stamp:016x}-v{LOWERING_VERSION}.bin"))
 }
 
+/// A positional read of exactly `buf.len()` bytes at `off` (no shared cursor on Unix; on Windows
+/// `seek_read` moves the cursor, which this file never uses otherwise).
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            match file.seek_read(&mut buf[done..], off + done as u64) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// An open cache file (index in memory, entries read per first sight with positional reads).
 pub struct WalkCache {
     file: std::fs::File,
@@ -93,14 +117,13 @@ impl WalkCache {
     /// Opens and validates the cache; `None` (with one warning on stderr when a file exists but
     /// does not validate) otherwise.
     pub fn open(path: &Path, stamp: u64) -> Option<Self> {
-        use std::os::unix::fs::FileExt;
         let file = std::fs::File::open(path).ok()?;
         let flen = file.metadata().ok()?.len();
         let warn = |why: &str| {
             eprintln!("psvi-resolve: walk cache {} ignored: {why}", path.display());
         };
         let mut head = [0u8; HEADER];
-        if file.read_exact_at(&mut head, 0).is_err() || &head[..8] != MAGIC {
+        if read_exact_at(&file, &mut head, 0).is_err() || &head[..8] != MAGIC {
             warn("not a walk cache");
             return None;
         }
@@ -121,7 +144,7 @@ impl WalkCache {
             return None;
         };
         let mut idx = vec![0u8; isize as usize];
-        if file.read_exact_at(&mut idx, HEADER as u64).is_err() {
+        if read_exact_at(&file, &mut idx, HEADER as u64).is_err() {
             warn("unreadable index");
             return None;
         }
@@ -147,10 +170,9 @@ impl WalkCache {
 
     /// The cached program of a key, checksummed and decoded; `None` on a miss.
     pub fn get(&self, key_hash: u64) -> Option<CachedWalk> {
-        use std::os::unix::fs::FileExt;
         let &(off, len, sum) = self.index.get(&key_hash)?;
         let mut blob = vec![0u8; len];
-        self.file.read_exact_at(&mut blob, off).ok()?;
+        read_exact_at(&self.file, &mut blob, off).ok()?;
         if xxhash_rust::xxh3::xxh3_64(&blob) != sum {
             return None;
         }
