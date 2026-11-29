@@ -273,6 +273,7 @@ pub struct ResolveStage<'p> {
     pub cp_overlay: bool,
     ov_pending: Vec<crate::overlay::OvEntry>,
     ov_settled: crate::overlay::Settled,
+    ov_trust: crate::overlay::Settled,
     windex: WriteIndex,
     locals: Vec<ResolvedSegment>,
 }
@@ -317,6 +318,7 @@ impl<'p> ResolveStage<'p> {
             cp_overlay: std::env::var("PSVI_RESOLVE_CP_OVERLAY").as_deref() == Ok("1"),
             ov_pending: Vec::new(),
             ov_settled: Default::default(),
+            ov_trust: Default::default(),
             pt_writes_everywhere: std::env::var("PSVI_RESOLVE_PT_WRITES").as_deref() == Ok("all"),
             windex: WriteIndex::default(),
             locals: Vec::new(),
@@ -639,6 +641,11 @@ impl<'p> ResolveStage<'p> {
                 .partition(|e| e.pos <= last);
             for e in done {
                 self.ov_settled.insert(e.address, &e.data);
+                if e.trusted {
+                    self.ov_trust.insert(e.address, &e.data);
+                } else {
+                    self.ov_trust.remove(e.address, e.end());
+                }
             }
             self.ov_pending = rest;
         }
@@ -651,9 +658,13 @@ impl<'p> ResolveStage<'p> {
         if !self.cp_overlay || a >= b {
             return;
         }
-        self.ov_settled.remove(a, b);
-        self.ov_pending
-            .retain(|e| !(e.pos < writer && e.address < b && a < e.end()));
+        // The bytes stay the walks' view; they stop being CPU-known.
+        self.ov_trust.remove(a, b);
+        for e in self.ov_pending.iter_mut() {
+            if e.pos < writer && e.address < b && a < e.end() {
+                e.trusted = false;
+            }
+        }
     }
 
     /// The consumer's report that the real command-processor writes of every segment up to
@@ -663,6 +674,7 @@ impl<'p> ResolveStage<'p> {
         self.ov_pending.retain(|e| e.pos.0 > segment);
         if self.ov_pending.is_empty() {
             self.ov_settled = Default::default();
+            self.ov_trust = Default::default();
         }
     }
 
@@ -715,6 +727,7 @@ impl<'p> ResolveStage<'p> {
             }),
             overlay: self.cp_overlay.then_some(crate::overlay::OvRefs {
                 settled: &self.ov_settled,
+                trust: &self.ov_trust,
                 pending: &self.ov_pending,
             }),
         };
@@ -1202,6 +1215,7 @@ impl<'p> ResolveStage<'p> {
             }),
             overlay: self.cp_overlay.then_some(crate::overlay::OvRefs {
                 settled: &self.ov_settled,
+                trust: &self.ov_trust,
                 pending: &self.ov_pending,
             }),
         };
@@ -1369,10 +1383,12 @@ impl<'p> ResolveStage<'p> {
                             pos, r.address, r.bytes
                         );
                     }
-                    self.ov_settled.remove(r.address, r.address + r.bytes);
-                    self.ov_pending.retain(|e| {
-                        !(e.pos < pos && e.address < r.address + r.bytes && r.address < e.end())
-                    });
+                    self.ov_trust.remove(r.address, r.address + r.bytes);
+                    for e in self.ov_pending.iter_mut() {
+                        if e.pos < pos && e.address < r.address + r.bytes && r.address < e.end() {
+                            e.trusted = false;
+                        }
+                    }
                 }
                 if let Some(log) = &mut self.write_log {
                     log.push((r.address, r.address + r.bytes, it.index));

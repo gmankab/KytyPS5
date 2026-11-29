@@ -32,6 +32,8 @@ pub struct OvEntry {
     pub pos: (u32, u32),
     pub address: u64,
     pub data: Vec<u8>,
+    /// No shader write committed after it overlaps it (its bytes are CPU-known).
+    pub trusted: bool,
 }
 
 impl OvEntry {
@@ -71,6 +73,7 @@ pub fn collect(seg: &SegmentOutput) -> Vec<OvEntry> {
                     pos,
                     address,
                     data: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    trusted: true,
                 });
             }
             Op::LabelWrite { address, data, .. } if address != 0 => {
@@ -79,7 +82,12 @@ pub fn collect(seg: &SegmentOutput) -> Vec<OvEntry> {
                     DataSource::Imm64(x) => x.to_le_bytes().to_vec(),
                     _ => continue,
                 };
-                v.push(OvEntry { pos, address, data });
+                v.push(OvEntry {
+                    pos,
+                    address,
+                    data,
+                    trusted: true,
+                });
             }
             Op::DmaData {
                 src_sel: 2,
@@ -94,6 +102,7 @@ pub fn collect(seg: &SegmentOutput) -> Vec<OvEntry> {
                     pos,
                     address: dst,
                     data: (0..bytes as usize).map(|i| value[i % 4]).collect(),
+                    trusted: true,
                 });
             }
             _ => {}
@@ -161,6 +170,8 @@ impl Settled {
 #[derive(Clone, Copy)]
 pub struct OvRefs<'a> {
     pub settled: &'a Settled,
+    /// Settled bytes no later shader write overlaps (CPU-known).
+    pub trust: &'a Settled,
     pub pending: &'a [OvEntry],
 }
 
@@ -272,7 +283,7 @@ pub fn uncovered(
         .collect();
     let pending = entries
         .iter()
-        .filter(|e| e.pos < upto)
+        .filter(|e| e.pos < upto && e.trusted)
         .map(|e| (e.address, e.end()));
     for (ea, eb) in settled_iv.into_iter().chain(pending) {
         let mut next = Vec::with_capacity(pieces.len() + 1);
@@ -340,6 +351,7 @@ mod tests {
             pos,
             address,
             data: v.to_le_bytes().to_vec(),
+            trusted: true,
         };
         let entries = vec![e((1, 2), 8, 0x11), e((1, 5), 8, 0x22), e((2, 0), 12, 0x33)];
         let settled = Settled::default();

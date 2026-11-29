@@ -1324,7 +1324,7 @@ impl Shared<'_> {
                 for r in &w.loads[loads_before..] {
                     let mut p = Vec::new();
                     crate::overlay::uncovered(
-                        o.settled, o.pending, upto, r.address, r.bytes, &mut p,
+                        o.trust, o.pending, upto, r.address, r.bytes, &mut p,
                     );
                     keep.extend(
                         p.into_iter()
@@ -1559,7 +1559,7 @@ fn post_facts(
                     Some(o) => {
                         let mut p = Vec::new();
                         crate::overlay::uncovered(
-                            o.settled, o.pending, upto, r.address, r.bytes, &mut p,
+                            o.trust, o.pending, upto, r.address, r.bytes, &mut p,
                         );
                         p.iter()
                             .any(|&(a, n)| pf.dirty.overlaps_with(a, n, &mut w.scratch_pieces))
