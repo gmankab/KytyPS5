@@ -1052,9 +1052,10 @@ fn main() -> ExitCode {
                     );
                 }
                 println!(
-                    "device: {} ({})",
+                    "device: {} ({}); maxStorageBufferRange {} bytes",
                     c.caps().device_name,
-                    c.caps().driver_name
+                    c.caps().driver_name,
+                    c.caps().limits.max_storage_buffer_range
                 );
                 Some(c)
             }
@@ -2098,6 +2099,8 @@ fn main() -> ExitCode {
                         if !h.is_empty() {
                             return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
                         }
+                        // What the indirect guard did in this unit (pre-submit log).
+                        let _ = r.device.as_mut().and_then(|d| d.guard_summary());
                         let vram = c.memory_budget().device_local_usage();
                         if vram > VRAM_REFUSE {
                             return Err(format!("VRAM {} MiB over the limit after {label}: stopping", vram >> 20));
@@ -2370,6 +2373,7 @@ fn main() -> ExitCode {
                 c.queue()
                     .wait(v, Some(std::time::Duration::from_secs(10)))
                     .map_err(|e| format!("unit wait after {label}: {e}"))?;
+                let _ = r.device.as_mut().and_then(|d| d.guard_summary());
                 let vram = c.memory_budget().device_local_usage();
                 println!("    vram after pass {}: {} MiB", chain[ci].pass, vram >> 20);
                 if vram > VRAM_REFUSE {
