@@ -16,6 +16,7 @@ pub mod assist;
 pub mod chain_slot;
 pub mod clear;
 pub mod device;
+pub mod faults;
 mod hang;
 pub mod heap;
 pub mod lower;
@@ -100,6 +101,9 @@ pub struct Renderer<'c> {
     pub stats: RenderStats,
     /// Instruction meter of the calling thread (measurements only).
     pub meter: Option<InstrMeter>,
+    /// Guest pages kept in the arena because shaders read them by device address
+    /// ([`faults`]; [`Self::enter_fault_pages`]).
+    pub fault_pages: faults::FaultPages,
 }
 
 impl<'c> Renderer<'c> {
@@ -119,7 +123,57 @@ impl<'c> Renderer<'c> {
             frame: 0,
             stats: RenderStats::default(),
             meter: None,
+            fault_pages: faults::FaultPages::default(),
         }
+    }
+
+    /// The page faults since the last call: guest pages (16 KiB) shaders read by device address
+    /// that the page table did not show (they read zeros), from the device's fault bitmap, which
+    /// is cleared. Call after the submitted work completed (a unit or frame end). `None` without
+    /// a device or before any op used the page table.
+    pub fn take_page_faults(&mut self) -> Option<faults::PageFaults> {
+        self.device.as_mut()?.take_page_faults()
+    }
+
+    /// Remembers faulted pages that guest memory maps and enters them into the arena, so the
+    /// page table shows them to the units built from now on (the reference's "mapped after the
+    /// fault"; the faulting read itself returned zero). Returns the pages remembered by this
+    /// call. Call between units (after a flush): with ops prepared the pages are remembered and
+    /// entered by the next [`Self::ensure_fault_pages`]. A live host must report CPU writes to
+    /// the returned pages (`Lowering::memory_changed`) like for every other guest copy.
+    pub fn enter_fault_pages(&mut self, faulted: &[u64], mem: &dyn GuestRead) -> Vec<u64> {
+        let probe = |a: u64| {
+            let mut b = [0u8; 1];
+            mem.read(a, &mut b)
+        };
+        let new = self.fault_pages.admit(faulted, probe);
+        self.ensure_fault_pages(mem);
+        new
+    }
+
+    /// Enters the remembered fault pages the arena does not hold (new ones; all of them after the
+    /// arena dropped its extents: region full, per-frame mode). Cheap when nothing is missing.
+    /// Returns (extents created, bytes). Nothing is entered while ops are prepared (an extent
+    /// merge must not move bytes under an open unit's page-table readers).
+    pub fn ensure_fault_pages(&mut self, mem: &dyn GuestRead) -> (usize, u64) {
+        if self.fault_pages.is_empty() || self.lower.pending() > 0 {
+            return (0, 0);
+        }
+        let arena = &self.lower.arena;
+        let mut ranges = self.fault_pages.missing_ranges(
+            |a, n| arena.locate(a, n).is_some(),
+            |a| {
+                let mut b = [0u8; 1];
+                mem.read(a, &mut b)
+            },
+        );
+        if ranges.is_empty() {
+            return (0, 0);
+        }
+        let (k, bytes) = self.lower.reserve_ranges(&mut ranges, mem);
+        self.fault_pages.stats.extents += k as u64;
+        self.fault_pages.stats.extent_bytes += bytes;
+        (k, bytes)
     }
 
     /// Starts `frame` (call before pushing its first op; flush the previous frame's unit first).
