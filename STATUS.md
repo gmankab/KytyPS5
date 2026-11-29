@@ -70,6 +70,12 @@ Self-contained pieces, roughly in order of how much they unblock:
   instructions per walk, the contract aims at about 2k.
 - **Multiple queues**: one older capture uses seven compute queues with their own labels; the sync
   layer has a single completion timeline (`psvi-sync`, `psvi-backend/src/gpu_sync.rs`).
+- **GPU-written buffers in golden captures** (emulator side, capture code; being handed to an outside
+  contributor): captures hold reference images per pass but no reference for buffers the GPU writes, so
+  compute-only passes cannot be checked and replays read stale bytes for GPU-owned ranges. The capture
+  format with GPU start state v2 and its tests are on the emulator's main.
+- **Image heap in the Rust compiler's emitter** (`psvi-shc-spirv`; reserved for an outside contributor):
+  about 3,500 modules sample the bindless texture table and read 0 today.
 - **Capture time**: recording a capture hashes all tracked memory per call (minutes); that is on the
   emulator side.
 
