@@ -25,6 +25,7 @@ use psvi_vk::{
     Buffer, BufferDesc, Context, DeviceContext, Image, ImageDesc, ImageView, MemoryClass, ViewDesc,
 };
 
+use super::hang::{LastUnit, crumb_line, guard_record_line};
 use super::heap::{HeapDevice, HeapHost};
 use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
 use super::tex::{TexImage, TexSource, TexView, format_aspects};
@@ -163,6 +164,8 @@ pub struct DeviceHalf<'c> {
     heap_host: Option<Box<dyn HeapHost + 'c>>,
     /// The last unit's guard buffer: (buffer, slots, timeline value, pre-submit label).
     last_guard: Option<(Buffer, u32, u64, String)>,
+    /// The last submitted unit, for [`Self::hang_report`].
+    last_unit: Option<LastUnit>,
     pub heap: HeapDevice,
     /// The texture cache's device images and views.
     pub cache: HeapDevice,
@@ -227,6 +230,7 @@ impl<'c> DeviceHalf<'c> {
             log,
             heap_host: None,
             last_guard: None,
+            last_unit: None,
             heap: HeapDevice::default(),
             cache: HeapDevice::default(),
             tex_vram_budget: 0,
@@ -264,6 +268,60 @@ impl<'c> DeviceHalf<'c> {
         let g = psvi_record::guard::summarize(&words, n);
         self.note(&format!("guard after {label}: {g:?}"));
         Some(g)
+    }
+
+    /// While a unit's wait runs late or after it failed (device lost: host-visible memory stays
+    /// mapped): the running plan node and its ops from the breadcrumbs, and the guard's slots as
+    /// the GPU wrote them so far (verdicts, the largest launches with their op tags). Written to
+    /// the pre-submit log; returns the lines.
+    pub fn hang_report(&mut self, why: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(u) = self.last_unit.clone() else {
+            out.push(format!("hang report ({why}): no unit submitted"));
+            return self.noted(out);
+        };
+        let done = self.ctx.queue().timeline().completed().ok();
+        out.push(format!(
+            "hang report ({why}): {} value {} completed {done:?}",
+            u.label, u.value
+        ));
+        match self.stage.breadcrumbs().map(psvi_vk::Breadcrumbs::read) {
+            Some(Ok(s)) => out.push(crumb_line(&u, s.last_begun, s.last_ended)),
+            Some(Err(e)) => out.push(format!("breadcrumbs unreadable: {e}")),
+            None => out.push("breadcrumbs off".into()),
+        }
+        if let Some((b, n, v, label)) = &self.last_guard
+            && *v == u.value
+        {
+            match b.read(0, u64::from(*n) * psvi_record::guard::SLOT_BYTES) {
+                Ok(bytes) => {
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let g = psvi_record::guard::summarize(&words, *n);
+                    out.push(format!("guard so far in {label}: {g:?}"));
+                    for (slot, verdict, e, l) in psvi_record::guard::largest_launches(&words, *n, 4) {
+                        let tag = u.guard_tags.iter().find(|t| t.0 == slot).map(|t| t.1);
+                        out.push(format!(
+                            "  guard slot {slot} tag {tag:?}: {verdict:?} launched {:?} = {l}",
+                            &e[..3]
+                        ));
+                    }
+                }
+                Err(e) => out.push(format!("guard buffer unreadable: {e}")),
+            }
+        } else if !u.guard_tags.is_empty() {
+            out.push("guard buffer of the unit not kept".into());
+        }
+        self.noted(out)
+    }
+
+    fn noted(&self, lines: Vec<String>) -> Vec<String> {
+        for l in &lines {
+            self.note(l);
+        }
+        lines
     }
 
     pub fn note(&self, line: &str) {
@@ -533,6 +591,7 @@ impl<'c> DeviceHalf<'c> {
         }
         // ---- indirect guard ----
         let mut guard_address = 0u64;
+        let mut guard_tags: Vec<(u32, u64)> = Vec::new();
         let n_slots = unit
             .needs
             .guard
@@ -586,12 +645,46 @@ impl<'c> DeviceHalf<'c> {
                 let b = g.slot as usize * psvi_record::guard::JOB_WORDS;
                 words[b..b + w.len()].copy_from_slice(&w);
             }
+            // Per record, BEFORE the submit: what the guard will launch if it reads the guest
+            // words of lowering time (records the CPU wrote), so a hang names its record.
+            let lines: Vec<String> = unit
+                .needs
+                .guard
+                .iter()
+                .zip(&jobs)
+                .enumerate()
+                .map(|(i, (g, job))| {
+                    guard_record_line(
+                        g,
+                        job,
+                        unit.needs.guard_source_word,
+                        unit.needs.guard_written.get(i).copied().unwrap_or(false),
+                    )
+                })
+                .collect();
+            let predicted = unit
+                .needs
+                .guard
+                .iter()
+                .zip(&jobs)
+                .map(|(g, job)| {
+                    let (_, e) = psvi_record::guard::predict(job, g.guest_words);
+                    (psvi_record::guard::launch(job, e), g.tag)
+                })
+                .max()
+                .unwrap_or((0, 0));
             guard_note = Some(format!(
-                "guard: {} records ({} mesh), unit caps {:?}, {lowered} record caps lowered",
+                "guard: {} records ({} mesh), unit caps {:?}, {lowered} record caps lowered, \
+                 source window word {} (largest launch from guest words {} groups/elements, tag {})\n  {}",
                 jobs.len(),
                 jobs.iter().filter(|j| matches!(j, psvi_record::guard::GuardJob::Mesh { .. })).count(),
-                low.guard_caps
+                low.guard_caps,
+                unit.needs.guard_source_word,
+                predicted.0,
+                predicted.1,
+                lines.join("\n  ")
             ));
+            guard_tags = unit.needs.guard.iter().map(|g| (g.slot, g.tag)).collect();
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             jbuf.write(0, &bytes)?;
             self.res.set_buffer(
@@ -880,6 +973,7 @@ impl<'c> DeviceHalf<'c> {
             }
         }
         let tr = Instant::now();
+        let crumb0 = self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued);
         let fr = self.stage.run(
             &FrameIn {
                 plan_input: &unit.pi,
@@ -894,6 +988,15 @@ impl<'c> DeviceHalf<'c> {
         )?;
         rep.record_ns = tr.elapsed().as_nanos() as u64;
         rep.record_instr = instr(&self.meter) - i2;
+        // What a hang report names of this unit (breadcrumb nodes -> ops, guard slots -> tags).
+        self.last_unit = Some(LastUnit {
+            label: label.to_string(),
+            value: rep.last_value().unwrap_or(0),
+            crumbs: (crumb0, self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued)),
+            nodes: self.plan.nodes.iter().map(|n| (n.ops_start, n.ops_end)).collect(),
+            ops: unit.needs.op_info.clone(),
+            guard_tags,
+        });
         rep.record_worker_ns = fr.worker_ns;
         rep.batch_values = fr.batch_values.clone();
         rep.draws = u64::from(fr.ops.draws);

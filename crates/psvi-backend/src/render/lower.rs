@@ -313,6 +313,8 @@ pub struct UnitNeeds {
     pub guard: Vec<GuardUse>,
     /// First arena word of the guard's source binding (job source words are relative to it).
     pub guard_source_word: u32,
+    /// Per guard record: an op of the unit writes it (pre-submit log).
+    pub guard_written: Vec<bool>,
     /// Ops reading through the page table: the device half keeps the table current.
     pub page_table: bool,
     /// (op index in the unit's plan input, arena offset of the 6-dword block, index offset)
@@ -333,6 +335,8 @@ pub struct UnitNeeds {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpInfo {
     pub tag: u64,
+    /// Index of the op in the unit's plan input (maps breadcrumb nodes to ops).
+    pub op_index: u32,
     pub modules: [u64; 4],
     pub compute: bool,
     pub indirect: bool,
@@ -1685,6 +1689,9 @@ impl Lowering {
             }
             _ => return Err(Refusal::NotShaderWork),
         }
+        if let Some(g) = p.guard.as_mut() {
+            g.tag = p.tag;
+        }
         // Tighter caps of guarded indirect records (a GPU-produced record with garbage counts
         // under the global caps can still run for seconds: a ring timeout).
         if let (Some(cap), Some(g)) = (self.indirect_cap, p.guard.as_mut()) {
@@ -2556,6 +2563,12 @@ impl Lowering {
         let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
         let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
         needs.guard = self.preps.iter().filter_map(|p| p.guard).collect();
+        // Records an op of this unit writes (their guest words are not what the guard reads).
+        needs.guard_written = needs
+            .guard
+            .iter()
+            .map(|g| self.preps.iter().any(|w| w.writes(g.source.0, g.source.1)))
+            .collect();
         // The source binding covers only the unit's records (a whole-arena binding of 2 GiB
         // or more breaks the guard's bounds check on NVIDIA: guard::MAX_SOURCE_BINDING).
         let jobs: Vec<psvi_record::guard::GuardJob> = needs.guard.iter().map(|g| g.job).collect();
@@ -3368,6 +3381,7 @@ impl Lowering {
             out.ops += 1;
             needs.op_info.push(OpInfo {
                 tag: p.tag,
+                op_index: pi.ops.len().saturating_sub(1) as u32,
                 modules: p.modules,
                 compute: p.compute,
                 indirect: p.guard.is_some(),
@@ -3757,6 +3771,19 @@ mod tests {
         let mut u = Unit::default();
         l.build_unit(&super::super::NoSeeds, &mut u);
         assert_eq!(u.needs.guard.len(), 1);
+        // The pre-submit log's facts: the op's tag, the guest words of lowering time, whether
+        // an op of the unit writes the record, the op's plan-input index.
+        let g = u.needs.guard[0];
+        assert_eq!(g.tag, 1);
+        // The harness memory reads as bytes of 1.
+        assert_eq!(g.guest_words, [0x0101_0101, 0x0101_0101, 0x0101_0101, 0, 0]);
+        assert_eq!(u.needs.guard_written, vec![false]);
+        assert_eq!(u.needs.op_info.len(), 1);
+        let i = u.needs.op_info[0].op_index as usize;
+        assert!(
+            matches!(&u.ri.ops[i], RecOp::Dispatch(d) if d.pipeline != GUARD_PIPELINE_SLOT),
+            "op_index {i} names the guarded dispatch"
+        );
         // Guard dispatch (slot 0 pipeline) before the guarded dispatch.
         let d: Vec<_> =
             u.ri.ops
