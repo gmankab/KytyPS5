@@ -224,6 +224,10 @@ impl Seeds for TraceSeeds<'_> {
                         && t.aspect != Aspect::Stencil
                 }) && let Some(b) = self.trace.golden_bytes(&t.data)
                 {
+                    println!(
+                        "  seed: texture {address:#x} {width}x{height} from golden pass {} (vk {})",
+                        p.pass, t.format
+                    );
                     return Some(SeedImage {
                         format: vk::Format::from_raw(t.format as i32),
                         extent: [width, height, 1],
@@ -301,7 +305,17 @@ impl Seeds for TraceSeeds<'_> {
                 && t.layout.height == height
                 && t.aspect == want
         })?;
-        let (_, tex) = psvi_firstpix::gold::start(self.trace, *pass, t, self.frame_mode);
+        let (src, tex) = psvi_firstpix::gold::start(self.trace, *pass, t, self.frame_mode);
+        println!(
+            "  seed: target {address:#x} {width}x{height} aspect {aspect}: start {src:?} ({} bytes)",
+            tex.as_ref().map_or(0, |t| t.bytes.len())
+        );
+        if let (Some(d), Some(t)) = (std::env::var_os("PSVI_RENDER_DUMP_SEEDS"), &tex) {
+            let _ = std::fs::write(
+                std::path::Path::new(&d).join(format!("start-{address:x}-{aspect}.raw")),
+                t.bytes,
+            );
+        }
         // Undefined starts are zero (the renderer clears to zero).
         tex.map(|t| t.bytes.to_vec())
     }
@@ -582,6 +596,44 @@ fn main() -> ExitCode {
                 let Some(rop) = seg.ops.iter().find(|o| o.kind.is_shader_work()) else {
                     continue;
                 };
+                if std::env::var_os("PSVI_RENDER_CMP_LEGACY").is_some()
+                    && let (Some(lr), Some(w)) = (&po.resolved, rop.kind.shader_work())
+                {
+                    for sb in w.stages.get(&seg.stages) {
+                        let v = psvi_record::bind::StageView::of(seg, sb);
+                        let Some(l) = lr.stages.iter().find(|x| x.slot == sb.slot) else {
+                            println!("  cmp op {} slot {}: no legacy stage", po.ordinal, sb.slot);
+                            continue;
+                        };
+                        let lb: Vec<_> = l
+                            .buffers
+                            .iter()
+                            .map(|b| (b.vsharp, b.range.address, b.range.bytes))
+                            .collect();
+                        let cb: Vec<_> = v
+                            .buffers
+                            .iter()
+                            .map(|b| (b.vsharp, b.range.address, b.range.bytes))
+                            .collect();
+                        let li: Vec<_> =
+                            l.images.iter().map(|b| (b.tsharp, b.dword_count)).collect();
+                        let ci: Vec<_> =
+                            v.images.iter().map(|b| (b.tsharp, b.dword_count)).collect();
+                        println!(
+                            "  cmp op {} slot {}: user_data {} buffers {} images {} samplers {} srt {} vres {} module {:?}/{:?}",
+                            po.ordinal,
+                            sb.slot,
+                            l.user_data == v.user_data,
+                            lb == cb,
+                            li == ci,
+                            l.samplers == v.samplers,
+                            l.flat_srt == v.flat_srt,
+                            l.vertex_resources == v.vertex_resources,
+                            l.module_id,
+                            sb.module.module_id
+                        );
+                    }
+                }
                 let regs = po.regs.as_ref().map(|f| RegFacts {
                     db: DbRegs::from_cx(|o| f.cx(o)),
                     index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
@@ -725,6 +777,31 @@ fn main() -> ExitCode {
                         diff,
                         n
                     );
+                    // The harness's own metrics on our bytes (same tolerance policy and lines).
+                    let pcfg = psvi_firstpix::frame::RunConfig {
+                        pass,
+                        out: None,
+                        real_gpu: true,
+                        validation: false,
+                        resolve_prefix: true,
+                        tolerance: None,
+                        from: None,
+                        repeat: 0,
+                        bda_pages: Vec::new(),
+                        frame,
+                        spirv_override: None,
+                        list_modules: false,
+                        oracle_key: false,
+                        no_gpu: false,
+                        late_memory: true,
+                    };
+                    if let Ok(cr) =
+                        psvi_firstpix::report::compare_target(&pcfg, &t, got, &want, None, false)
+                    {
+                        for l in cr.lines.iter().take(2) {
+                            println!("    {l}");
+                        }
+                    }
                     if let Some(o) = &out {
                         let _ = std::fs::write(
                             o.join(format!(
@@ -734,6 +811,19 @@ fn main() -> ExitCode {
                                 t.aspect.name()
                             )),
                             &got[..n],
+                        );
+                        let _ = std::fs::write(
+                            o.join(format!(
+                                "pass{pass:03}-{}{}-{}.golden.raw",
+                                t.role.name(),
+                                t.slot,
+                                t.aspect.name()
+                            )),
+                            want.bytes,
+                        );
+                        println!(
+                            "    target vk format {} (view {}), {}x{}",
+                            t.format, t.view_format, t.layout.width, t.layout.height
                         );
                     }
                 }
@@ -784,6 +874,12 @@ fn main() -> ExitCode {
             println!("  {f}");
         }
         drop(r);
+        drop(pipes);
+        if let Some(c) = &ctx {
+            let v = c.queue().timeline().last_submitted();
+            let _ = c.queue().wait(v, Some(std::time::Duration::from_secs(20)));
+            let _ = c.queue().timeline().collect();
+        }
         Ok(all_ok)
     };
     let result = match &ctx {
