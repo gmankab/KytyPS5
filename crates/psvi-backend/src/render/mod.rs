@@ -28,8 +28,8 @@ use psvi_record::pipelines::PipelineSource;
 
 pub use device::{DeviceConfig, DeviceError, DeviceHalf, UnitReport, z16_stencil_format};
 pub use lower::{
-    GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn, PipelineDesc, PipelineRequests,
-    Refusal, RegFacts, Unit,
+    CarriedFrame, CarryStats, GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn,
+    PipelineDesc, PipelineRequests, Refusal, RegFacts, TaintCarry, Unit,
 };
 pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};
 pub use heap::{HeapElementView, HeapHost, HeapKey};
