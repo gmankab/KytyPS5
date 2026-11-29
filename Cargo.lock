@@ -628,7 +628,14 @@ name = "psvi-plan"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "psvi-backend",
+ "psvi-capture",
+ "psvi-chainprobe",
+ "psvi-guestmap",
  "psvi-ir",
+ "psvi-resolve",
+ "psvi-scan",
+ "psvi-shader",
  "rustc-hash",
  "serde",
  "thiserror",

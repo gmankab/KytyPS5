@@ -174,7 +174,7 @@ struct Track {
     image: bool,
     live: bool,
     dirty: bool,
-    segs: Vec<Seg>,
+    segs: SegList,
 }
 
 struct ResEntry {
@@ -308,6 +308,10 @@ pub struct Planner {
     track_map: FxMap<u64, u32>,
     heap_dirty: Vec<u32>,
     heap_scratch: Vec<u32>,
+    /// Per-track scratch marks (`Marks`), sized like `tracks`.
+    marks: Marks,
+    /// Free segment chunks (`SegList`), so steady-state splits do not allocate.
+    seg_pool: Vec<Vec<Seg>>,
     heap_r_stage: u16,
     heap_r_node: u64,
     heap_r_ord: [u16; stage::COUNT],
@@ -364,6 +368,8 @@ impl Planner {
             track_map: FxMap::default(),
             heap_dirty: Vec::new(),
             heap_scratch: Vec::new(),
+            marks: Marks::default(),
+            seg_pool: Vec::new(),
             heap_r_stage: 0,
             heap_r_node: NO_NODE,
             heap_r_ord: [0; stage::COUNT],
@@ -510,19 +516,27 @@ impl Planner {
             (if image { e.layout } else { Layout::Undefined }, e.init)
         };
         let dirty = image && !sampleable(layout, aspect_bit_of_plane(plane));
-        let t = Track {
-            res,
-            plane,
-            image,
-            live: true,
-            dirty,
-            segs: vec![Seg::fresh(layout, init)],
-        };
         let idx = if let Some(i) = self.free_tracks.pop() {
-            self.tracks[i as usize] = t;
+            let t = &mut self.tracks[i as usize];
+            t.res = res;
+            t.plane = plane;
+            t.image = image;
+            t.live = true;
+            t.dirty = dirty;
+            t.segs.reset(Seg::fresh(layout, init), &mut self.seg_pool);
             i
         } else {
-            self.tracks.push(t);
+            let mut segs = SegList::default();
+            segs.reset(Seg::fresh(layout, init), &mut self.seg_pool);
+            self.tracks.push(Track {
+                res,
+                plane,
+                image,
+                live: true,
+                dirty,
+                segs,
+            });
+            self.marks.grow(self.tracks.len());
             (self.tracks.len() - 1) as u32
         };
         if dirty {
@@ -556,8 +570,7 @@ impl Planner {
             let t = self.res[r as usize].planes[k].1 as usize;
             let tr = &mut self.tracks[t];
             let l = if tr.image { layout } else { Layout::Undefined };
-            tr.segs.clear();
-            tr.segs.push(Seg::fresh(l, init));
+            tr.segs.reset(Seg::fresh(l, init), &mut self.seg_pool);
             if tr.image && !sampleable(l, aspect_bit_of_plane(tr.plane)) && !tr.dirty {
                 tr.dirty = true;
                 self.heap_dirty.push(t as u32);
@@ -574,7 +587,7 @@ impl Planner {
             self.track_map.remove(&(((res as u64) << 8) | plane as u64));
             let tr = &mut self.tracks[t as usize];
             tr.live = false;
-            tr.segs.clear();
+            tr.segs.clear(&mut self.seg_pool);
             if tr.dirty {
                 tr.dirty = false;
                 self.heap_dirty.retain(|&x| x != t);
@@ -784,7 +797,18 @@ impl Planner {
 
     /// Adjust draw subs that overlap attachments of `ps` to the attachment's layout, then make
     /// overlapping subs agree (FeedbackLoop wins over General). False if incompatible.
-    fn fit_subs_to_pass(subs: &mut [Sub], ps: &PassState, feedback: bool) -> bool {
+    ///
+    /// Only image subs on one track can conflict, so the pairwise fixpoint runs per track (the
+    /// outcome and, on success, the result do not depend on the visiting order). `exact`: visit
+    /// all pairs in sub order, so the partial result on failure is the original one (the safe
+    /// lane records it).
+    fn fit_subs_to_pass(
+        subs: &mut [Sub],
+        marks: &mut Marks,
+        ps: &PassState,
+        feedback: bool,
+        exact: bool,
+    ) -> bool {
         for s in subs.iter_mut() {
             if !s.image || s.attach || s.heap {
                 continue;
@@ -802,50 +826,65 @@ impl Planner {
                 }
             }
         }
-        let n = subs.len();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for x in 0..n {
-                for y in x + 1..n {
-                    let (a, b) = (subs[x], subs[y]);
-                    if !a.image
-                        || !b.image
-                        || a.attach
-                        || b.attach
-                        || a.track != b.track
-                        || a.layout == b.layout
-                        || a.hi <= b.lo
-                        || b.hi <= a.lo
-                    {
-                        continue;
-                    }
-                    if a.layout == Layout::DepthReadOnly || b.layout == Layout::DepthReadOnly {
-                        return false;
-                    }
-                    let l = if a.layout == Layout::FeedbackLoop || b.layout == Layout::FeedbackLoop
-                    {
-                        if !feedback {
-                            return false;
+        let (cand, groups) = if marks.cached && !exact {
+            (
+                std::mem::take(&mut marks.cand),
+                std::mem::take(&mut marks.groups),
+            )
+        } else {
+            marks.shared_image_subs(subs, !exact)
+        };
+        let mut ok = true;
+        'groups: for w in groups.windows(2) {
+            let g = &cand[w[0] as usize..w[1] as usize];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (cx, &x) in g.iter().enumerate() {
+                    let x = x as usize;
+                    for &y in &g[cx + 1..] {
+                        let y = y as usize;
+                        let (a, b) = (subs[x], subs[y]);
+                        if a.track != b.track
+                            || a.layout == b.layout
+                            || a.hi <= b.lo
+                            || b.hi <= a.lo
+                        {
+                            continue;
                         }
-                        Layout::FeedbackLoop
-                    } else {
-                        Layout::General
-                    };
-                    for k in [x, y] {
-                        subs[k].layout = l;
-                        subs[k].feedback_ok |= l == Layout::FeedbackLoop;
+                        if a.layout == Layout::DepthReadOnly || b.layout == Layout::DepthReadOnly {
+                            ok = false;
+                            break 'groups;
+                        }
+                        let l = if a.layout == Layout::FeedbackLoop
+                            || b.layout == Layout::FeedbackLoop
+                        {
+                            if !feedback {
+                                ok = false;
+                                break 'groups;
+                            }
+                            Layout::FeedbackLoop
+                        } else {
+                            Layout::General
+                        };
+                        for k in [x, y] {
+                            subs[k].layout = l;
+                            subs[k].feedback_ok |= l == Layout::FeedbackLoop;
+                        }
+                        changed = true;
                     }
-                    changed = true;
                 }
             }
         }
-        true
+        marks.cand = cand;
+        marks.groups = groups;
+        ok
     }
 
     /// Rebuild the op's sub-accesses (op accesses, heap wildcard expansion, op-level layouts).
     fn rebuild(&mut self, input: &PlanInput, op: &Op) -> OpInfo {
         self.subs.clear();
+        self.marks.cached = false;
         let info = self.build_subs(input, op);
         if info.heap != 0 {
             let target = match op.kind {
@@ -866,8 +905,13 @@ impl Planner {
         let mut cand = std::mem::take(&mut self.heap_scratch);
         cand.clear();
         cand.extend_from_slice(&self.heap_dirty);
+        let g = self.marks.next_gen();
+        for &t in &cand {
+            self.marks.set(t, g);
+        }
         for s in &self.subs {
-            if s.image && !s.attach && !cand.contains(&s.track) {
+            if s.image && !s.attach && !self.marks.is(s.track, g) {
+                self.marks.set(s.track, g);
                 cand.push(s.track);
             }
         }
@@ -889,7 +933,7 @@ impl Planner {
             if own {
                 continue;
             }
-            for g in &tr.segs {
+            for g in tr.segs.iter() {
                 if g.lo >= MAX_LAYERS as u64 || untouched(g) {
                     continue;
                 }
@@ -938,7 +982,10 @@ impl Planner {
             let depth_ok =
                 !(depth == DepthUse::ReadWrite && ps.depth_layout == Some(Layout::DepthReadOnly));
             let same = Self::same_target(input, ps.target, target);
-            if same && depth_ok && Self::fit_subs_to_pass(&mut self.subs, &ps, feedback) {
+            if same
+                && depth_ok
+                && Self::fit_subs_to_pass(&mut self.subs, &mut self.marks, &ps, feedback, false)
+            {
                 if need && !self.full_hoistable(out) {
                     out.stats.split_full += 1;
                     self.note_split(Boundary::Full, None);
@@ -976,7 +1023,7 @@ impl Planner {
         let ps = match self.pass_layouts(input, target, depth, feedback, false, &[]) {
             Ok(ps) => {
                 let mut trial = std::mem::take(&mut self.subs);
-                let ok = Self::fit_subs_to_pass(&mut trial, &ps, feedback);
+                let ok = Self::fit_subs_to_pass(&mut trial, &mut self.marks, &ps, feedback, false);
                 self.subs = trial;
                 if ok { Some(ps) } else { None }
             }
@@ -1226,6 +1273,7 @@ impl Planner {
         self.pass = Some(ps);
         // Attachment subs go first so op subs see their layouts.
         let base = self.subs.len();
+        self.marks.cached = false;
         for s in att_subs[..na].iter().flatten() {
             self.subs.push(*s);
         }
@@ -1236,17 +1284,10 @@ impl Planner {
     fn range_written(&mut self, res: ResourceId, r: &ImageRange) -> bool {
         for ab in aspect_bits(r.aspects) {
             let t = self.track(res, plane(aspect_index(ab), r.mip_base), true) as usize;
-            let segs = &self.tracks[t].segs;
             let lo = r.layer_base as u64;
             let hi = r.layer_end();
-            let a = segs.partition_point(|s| s.hi <= lo);
-            for s in &segs[a..] {
-                if s.lo >= hi {
-                    break;
-                }
-                if s.written {
-                    return true;
-                }
+            if self.tracks[t].segs.range(lo, hi).any(|s| s.written) {
+                return true;
             }
         }
         false
@@ -1313,6 +1354,7 @@ impl Planner {
                         }
                         self.maybe_size_cut(out);
                         self.subs.clear();
+                        self.marks.cached = false;
                         self.open_pass(input, ps, Some((&clears[..nc], i)), out);
                         let need = self.need_full(&info);
                         // Only the attachment subs: the clear itself is the load op.
@@ -1412,10 +1454,11 @@ impl Planner {
                     .pass_layouts(input, target, depth, true, true, &[])
                     .unwrap_or_else(|_| unreachable_ps(target));
                 self.open_pass(input, ps, None, out);
-                let _ = Self::fit_subs_to_pass(&mut self.subs, &ps, true);
+                let _ = Self::fit_subs_to_pass(&mut self.subs, &mut self.marks, &ps, true, true);
             }
             OpKind::Draw { .. } => {
                 self.subs.clear();
+                self.marks.cached = false;
                 self.open_node(NodeKind::Empty, None, out);
             }
             OpKind::Present => self.open_node(NodeKind::Present, None, out),
@@ -1516,30 +1559,31 @@ impl Planner {
 
     /// Two accesses of one op on overlapping image ranges with different layouts: General.
     fn resolve_op_layouts(&mut self) {
-        let n = self.subs.len();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for x in 0..n {
-                if !self.subs[x].image || self.subs[x].attach {
-                    continue;
-                }
-                for y in x + 1..n {
-                    let (a, b) = (self.subs[x], self.subs[y]);
-                    if b.image
-                        && !b.attach
-                        && a.track == b.track
-                        && a.lo < b.hi
-                        && b.lo < a.hi
-                        && a.layout != b.layout
-                    {
-                        self.subs[x].layout = Layout::General;
-                        self.subs[y].layout = Layout::General;
-                        changed = true;
+        // Per track (see `fit_subs_to_pass`): the result does not depend on the order.
+        let (cand, groups) = self.marks.shared_image_subs(&self.subs, true);
+        self.marks.cached = true;
+        for w in groups.windows(2) {
+            let g = &cand[w[0] as usize..w[1] as usize];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (cx, &x) in g.iter().enumerate() {
+                    let x = x as usize;
+                    for &y in &g[cx + 1..] {
+                        let y = y as usize;
+                        let (a, b) = (self.subs[x], self.subs[y]);
+                        if a.track == b.track && a.lo < b.hi && b.lo < a.hi && a.layout != b.layout
+                        {
+                            self.subs[x].layout = Layout::General;
+                            self.subs[y].layout = Layout::General;
+                            changed = true;
+                        }
                     }
                 }
             }
         }
+        self.marks.cand = cand;
+        self.marks.groups = groups;
     }
 
     // ------------------------------------------------------------------ probe and apply
@@ -1550,7 +1594,6 @@ impl Planner {
         let cur = self.cur_id(out);
         for s in &self.subs {
             let segs = &self.tracks[s.track as usize].segs;
-            let a = segs.partition_point(|g| g.hi <= s.lo);
             let hz = |kind, g: &Seg, src_stage: u16, src_access: u16| Hazard {
                 kind,
                 res: s.res,
@@ -1563,10 +1606,7 @@ impl Planner {
                 dst_access: s.access,
                 dst_usage: s.usage,
             };
-            for g in &segs[a..] {
-                if g.lo >= s.hi {
-                    break;
-                }
+            for g in segs.range(s.lo, s.hi) {
                 let w_exists = g.w_node != NO_NODE;
                 let w_in = w_exists && g.w_node == cur && !g.w_pre;
                 let r_in = g.r_stage != 0 && g.r_node == cur;
@@ -1683,12 +1723,9 @@ impl Planner {
             let (res, pl) = (tr.res, tr.plane);
             // Fast path: nothing to do for this access (common for repeated reads).
             {
-                let a0 = tr.segs.partition_point(|g| g.hi <= s.lo);
                 let mut need = false;
-                for g in &mut tr.segs[a0..] {
-                    if g.lo >= s.hi {
-                        break;
-                    }
+                let p = tr.segs.seek(s.lo);
+                for g in tr.segs.range_mut_at(p, s.hi) {
                     g.norm(full);
                     let w_exists = g.w_node != NO_NODE;
                     let w_in = w_exists && g.w_node == cur && !g.w_pre;
@@ -1711,9 +1748,8 @@ impl Planner {
                     continue;
                 }
             }
-            let (a, b) = split_range(&mut tr.segs, s.lo, s.hi);
-            for gi in a..b {
-                let seg = &mut tr.segs[gi];
+            let p = tr.segs.split_range(s.lo, s.hi, &mut self.seg_pool);
+            for seg in tr.segs.range_mut_at(p, s.hi) {
                 seg.norm(full);
                 let w_exists = seg.w_node != NO_NODE;
                 if s.image && seg.layout != s.layout {
@@ -1841,10 +1877,16 @@ impl Planner {
         self.node_parts = parts;
         if info.heap != 0 {
             // Heap-read tracks are clean now (sampleable, visible to every shader stage).
-            let subs = &self.subs;
+            let g = self.marks.next_gen();
+            for s in &self.subs {
+                if s.heap {
+                    self.marks.set(s.track, g);
+                }
+            }
+            let marks = &self.marks;
             let tracks = &mut self.tracks;
             self.heap_dirty.retain(|&t| {
-                let cleaned = subs.iter().any(|s| s.heap && s.track == t);
+                let cleaned = marks.is(t, g);
                 if cleaned {
                     tracks[t as usize].dirty = false;
                 }
@@ -1862,8 +1904,7 @@ impl Planner {
                 let tr = &mut self.tracks[t];
                 if !s.write {
                     // Fast path: already recorded as an unordered read of this node.
-                    let a0 = tr.segs.partition_point(|g| g.hi <= s.lo);
-                    let done = tr.segs[a0..].iter().take_while(|g| g.lo < s.hi).all(|g| {
+                    let done = tr.segs.range(s.lo, s.hi).all(|g| {
                         g.r_node == cur
                             && g.r_stage & s.stage == s.stage
                             && stage_indices(s.stage).all(|st| g.r_ord[st] == 0)
@@ -1872,8 +1913,8 @@ impl Planner {
                         continue;
                     }
                 }
-                let (a, b) = split_range(&mut tr.segs, s.lo, s.hi);
-                for seg in &mut tr.segs[a..b] {
+                let p = tr.segs.split_range(s.lo, s.hi, &mut self.seg_pool);
+                for seg in tr.segs.range_mut_at(p, s.hi) {
                     if s.write && s.feedback_ok && seg.w_attach && seg.w_node == cur && !seg.w_pre {
                         // Feedback write onto an attachment of this pass: the attachment write
                         // (and the store at pass end) stays the last write; widen it.
@@ -1927,7 +1968,7 @@ impl Planner {
                         }
                     }
                 }
-                merge_around(&mut tr.segs, a, b);
+                tr.segs.merge_around_at(p, s.hi, &mut self.seg_pool);
                 if tr.image && !tr.dirty {
                     let ab = aspect_bit_of_plane(tr.plane);
                     if s.write
@@ -2243,39 +2284,365 @@ fn unreachable_ps(target: u32) -> PassState {
     }
 }
 
-/// Split segments so that `[lo, hi)` is covered exactly by `segs[a..b]`.
-fn split_range(segs: &mut Vec<Seg>, lo: u64, hi: u64) -> (usize, usize) {
-    let mut a = segs.partition_point(|s| s.hi <= lo);
-    if segs[a].lo < lo {
-        let mut s2 = segs[a];
-        s2.lo = lo;
-        segs[a].hi = lo;
-        segs.insert(a + 1, s2);
-        a += 1;
-    }
-    let mut b = a;
-    while b < segs.len() && segs[b].lo < hi {
-        b += 1;
-    }
-    if segs[b - 1].hi > hi {
-        let mut s2 = segs[b - 1];
-        s2.lo = hi;
-        segs[b - 1].hi = hi;
-        segs.insert(b, s2);
-    }
-    (a, b)
+/// Per-track scratch marks with generation stamps (no clearing between uses).
+#[derive(Default)]
+struct Marks {
+    cur_gen: u32,
+    stamp: Vec<u32>,
+    count: Vec<u32>,
+    /// Scratch lists (returned by `shared_image_subs`, handed back after use).
+    cand: Vec<u32>,
+    /// `cand` / `groups` hold the grouped result for the current `Planner::subs`.
+    cached: bool,
+    groups: Vec<u32>,
+    group_of: Vec<u32>,
+    fill: Vec<u32>,
 }
 
-fn merge_around(segs: &mut Vec<Seg>, a: usize, b: usize) {
-    let mut i = a.saturating_sub(1);
-    let mut end = (b + 1).min(segs.len());
-    while i + 1 < end {
-        if segs[i].same_state(&segs[i + 1]) {
-            segs[i].hi = segs[i + 1].hi;
-            segs.remove(i + 1);
-            end -= 1;
+impl Marks {
+    fn grow(&mut self, n: usize) {
+        if self.stamp.len() < n {
+            self.stamp.resize(n, 0);
+            self.count.resize(n, 0);
+            self.group_of.resize(n, 0);
+        }
+    }
+    #[inline]
+    fn next_gen(&mut self) -> u32 {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.stamp.fill(0);
+            self.cur_gen = 1;
+        }
+        self.cur_gen
+    }
+    #[inline]
+    fn set(&mut self, t: u32, g: u32) {
+        self.stamp[t as usize] = g;
+    }
+    #[inline]
+    fn is(&self, t: u32, g: u32) -> bool {
+        self.stamp[t as usize] == g
+    }
+    /// The non-attachment image subs whose track is shared with another such sub (the only
+    /// subs between which layout conflicts exist), as `(indices, group bounds)`: with
+    /// `grouped`, one group per track (in order of first appearance, indices ascending inside),
+    /// else one group holding all of them in sub order.
+    fn shared_image_subs(&mut self, subs: &[Sub], grouped: bool) -> (Vec<u32>, Vec<u32>) {
+        self.cached = false;
+        let mut cand = std::mem::take(&mut self.cand);
+        let mut groups = std::mem::take(&mut self.groups);
+        cand.clear();
+        groups.clear();
+        let g = self.next_gen();
+        let mut shared = false;
+        for s in subs {
+            if s.image && !s.attach {
+                let t = s.track as usize;
+                if self.stamp[t] != g {
+                    self.stamp[t] = g;
+                    self.count[t] = 1;
+                } else {
+                    self.count[t] += 1;
+                    shared = true;
+                }
+            }
+        }
+        if !shared {
+            return (cand, groups);
+        }
+        if !grouped {
+            for (i, s) in subs.iter().enumerate() {
+                if s.image && !s.attach && self.count[s.track as usize] >= 2 {
+                    cand.push(i as u32);
+                }
+            }
+            groups.extend_from_slice(&[0, cand.len() as u32]);
+            return (cand, groups);
+        }
+        // Counting sort by group: `group_of[t]` = group index (valid while `stamp[t] == g2`).
+        let g2 = self.next_gen();
+        let mut fill = std::mem::take(&mut self.fill);
+        fill.clear();
+        let mut total = 0u32;
+        for s in subs {
+            if !s.image || s.attach {
+                continue;
+            }
+            let t = s.track as usize;
+            if self.count[t] < 2 || self.stamp[t] == g2 {
+                continue;
+            }
+            self.stamp[t] = g2;
+            self.group_of[t] = fill.len() as u32;
+            groups.push(total);
+            fill.push(total);
+            total += self.count[t];
+        }
+        groups.push(total);
+        cand.resize(total as usize, 0);
+        for (i, s) in subs.iter().enumerate() {
+            if s.image && !s.attach && self.stamp[s.track as usize] == g2 {
+                let k = self.group_of[s.track as usize] as usize;
+                cand[fill[k] as usize] = i as u32;
+                fill[k] += 1;
+            }
+        }
+        self.fill = fill;
+        (cand, groups)
+    }
+}
+
+/// Segments of one track: disjoint, sorted, covering `[0, u64::MAX)`. Up to `SEG_CHUNK`
+/// segments live in one vector (`small`: image tracks); beyond that in chunks of at most
+/// `SEG_CHUNK`, so a split or merge moves a few segments, not the whole list (the buffer track
+/// of guest memory holds thousands). `keys[c]` = `hi` of the last segment of chunk `c`.
+#[derive(Default)]
+struct SegList {
+    small: Vec<Seg>,
+    chunks: Vec<Vec<Seg>>,
+    keys: Vec<u64>,
+    len: usize,
+}
+
+const SEG_CHUNK: usize = 32;
+
+/// Position of a segment in a `SegList`: (chunk, index).
+type Pos = (usize, usize);
+
+/// Iterator over the segments from a position while `lo < hi`.
+struct SegIter<'a> {
+    chunks: &'a [Vec<Seg>],
+    c: usize,
+    i: usize,
+    hi: u64,
+}
+
+impl<'a> Iterator for SegIter<'a> {
+    type Item = &'a Seg;
+    #[inline]
+    fn next(&mut self) -> Option<&'a Seg> {
+        loop {
+            let ch = self.chunks.get(self.c)?;
+            if let Some(s) = ch.get(self.i) {
+                if s.lo >= self.hi {
+                    self.c = usize::MAX;
+                    return None;
+                }
+                self.i += 1;
+                return Some(s);
+            }
+            self.c += 1;
+            self.i = 0;
+        }
+    }
+}
+
+impl SegList {
+    #[inline]
+    fn view(&self) -> &[Vec<Seg>] {
+        if self.chunks.is_empty() {
+            std::slice::from_ref(&self.small)
         } else {
-            i += 1;
+            &self.chunks
+        }
+    }
+
+    #[inline]
+    fn view_mut(&mut self) -> &mut [Vec<Seg>] {
+        if self.chunks.is_empty() {
+            std::slice::from_mut(&mut self.small)
+        } else {
+            &mut self.chunks
+        }
+    }
+
+    fn clear(&mut self, pool: &mut Vec<Vec<Seg>>) {
+        for mut c in self.chunks.drain(..) {
+            c.clear();
+            pool.push(c);
+        }
+        self.small.clear();
+        self.keys.clear();
+        self.len = 0;
+    }
+
+    fn reset(&mut self, seg: Seg, pool: &mut Vec<Vec<Seg>>) {
+        self.clear(pool);
+        self.small.push(seg);
+        self.len = 1;
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Position of the first segment with `hi > lo`.
+    #[inline]
+    fn seek(&self, lo: u64) -> Pos {
+        let v = self.view();
+        let c = if self.keys.len() <= 1 {
+            0
+        } else {
+            self.keys.partition_point(|&h| h <= lo)
+        };
+        match v.get(c) {
+            Some(ch) => {
+                // Image tracks hold a handful of segments: scan; the buffer track: search.
+                let i = if ch.len() <= 4 {
+                    ch.iter().position(|s| s.hi > lo).unwrap_or(ch.len())
+                } else {
+                    ch.partition_point(|s| s.hi <= lo)
+                };
+                (c, i)
+            }
+            None => (c, 0),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Seg> {
+        self.view().iter().flatten()
+    }
+
+    /// The segments overlapping `[lo, hi)`, in order.
+    #[inline]
+    fn range(&self, lo: u64, hi: u64) -> SegIter<'_> {
+        self.range_at(self.seek(lo), hi)
+    }
+
+    #[inline]
+    fn range_at(&self, p: Pos, hi: u64) -> SegIter<'_> {
+        SegIter {
+            chunks: self.view(),
+            c: p.0,
+            i: p.1,
+            hi,
+        }
+    }
+
+    /// The segments from `p` while `lo < hi`, mutably.
+    #[inline]
+    fn range_mut_at(&mut self, p: Pos, hi: u64) -> impl Iterator<Item = &mut Seg> {
+        let v = self.view_mut();
+        let n = v.len();
+        v[p.0.min(n)..]
+            .iter_mut()
+            .enumerate()
+            .flat_map(move |(k, ch)| ch[if k == 0 { p.1 } else { 0 }..].iter_mut())
+            .take_while(move |s| s.lo < hi)
+    }
+
+    /// Split the segment containing `x` (if `x` lies strictly inside it); the position of the
+    /// segment starting at `x` (or of the first one with `hi > x`).
+    fn split_at(&mut self, x: u64, pool: &mut Vec<Vec<Seg>>) -> Pos {
+        let (c, i) = self.seek(x);
+        let Some(seg) = self.view_mut().get_mut(c).and_then(|ch| ch.get_mut(i)) else {
+            return (c, i);
+        };
+        if seg.lo >= x {
+            return (c, i);
+        }
+        let mut s2 = *seg;
+        s2.lo = x;
+        seg.hi = x;
+        self.insert(c, i + 1, s2, pool)
+    }
+
+    fn insert(&mut self, c: usize, i: usize, seg: Seg, pool: &mut Vec<Vec<Seg>>) -> Pos {
+        if self.chunks.is_empty() {
+            if self.small.len() < SEG_CHUNK {
+                self.small.insert(i, seg);
+                self.len += 1;
+                return (0, i);
+            }
+            // Switch to chunks.
+            let mut ch = pool.pop().unwrap_or_else(|| Vec::with_capacity(SEG_CHUNK));
+            ch.append(&mut self.small);
+            self.chunks.push(ch);
+            self.keys.push(0);
+            self.fix_key(0);
+        }
+        let (c, i) = if self.chunks[c].len() >= SEG_CHUNK {
+            // Split the full chunk in halves.
+            let half = SEG_CHUNK / 2;
+            let mut nc = pool.pop().unwrap_or_else(|| Vec::with_capacity(SEG_CHUNK));
+            nc.extend(self.chunks[c].drain(half..));
+            self.chunks.insert(c + 1, nc);
+            self.keys.insert(c + 1, 0);
+            self.fix_key(c + 1);
+            self.fix_key(c);
+            if i > half { (c + 1, i - half) } else { (c, i) }
+        } else {
+            (c, i)
+        };
+        self.chunks[c].insert(i, seg);
+        self.fix_key(c);
+        self.len += 1;
+        (c, i)
+    }
+
+    #[inline]
+    fn fix_key(&mut self, c: usize) {
+        if let Some(s) = self.chunks.get(c).and_then(|ch| ch.last()) {
+            self.keys[c] = s.hi;
+        }
+    }
+
+    /// Split segments so that `[lo, hi)` is covered exactly by whole segments; the position
+    /// of the first of them.
+    fn split_range(&mut self, lo: u64, hi: u64, pool: &mut Vec<Vec<Seg>>) -> Pos {
+        self.split_at(hi, pool);
+        self.split_at(lo, pool)
+    }
+
+    /// Merge equal neighbours among the segments of `[lo, hi)` (whole segments starting at
+    /// `p`, as returned by `split_range`) plus the one before and the one after.
+    fn merge_around_at(&mut self, p: Pos, hi: u64, pool: &mut Vec<Vec<Seg>>) {
+        let (mut c, mut i) = p;
+        let small = self.chunks.is_empty();
+        // Step back to the previous segment.
+        if i > 0 {
+            i -= 1;
+        } else if c > 0 {
+            c -= 1;
+            i = self.chunks[c].len() - 1;
+        }
+        loop {
+            let v = self.view_mut();
+            // Next position after (c, i).
+            let (nc, ni) = if i + 1 < v[c].len() {
+                (c, i + 1)
+            } else if c + 1 < v.len() {
+                (c + 1, 0)
+            } else {
+                return;
+            };
+            // The window ends with the segment starting at `hi`.
+            let next = &v[nc][ni];
+            if next.lo > hi {
+                return;
+            }
+            if v[c][i].same_state(next) {
+                let nhi = next.hi;
+                v[c][i].hi = nhi;
+                v[nc].remove(ni);
+                self.len -= 1;
+                if small {
+                    continue;
+                }
+                if self.chunks[nc].is_empty() {
+                    let mut e = self.chunks.remove(nc);
+                    e.clear();
+                    pool.push(e);
+                    self.keys.remove(nc);
+                } else {
+                    self.fix_key(nc);
+                }
+                self.fix_key(c);
+            } else {
+                c = nc;
+                i = ni;
+            }
         }
     }
 }

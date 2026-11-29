@@ -13,3 +13,14 @@ psvi-ir.workspace = true
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+
+# Only for the `real_dump` example (plans real frames through the resolve stage and saves the
+# planner input streams); not linked into the stage.
+[dev-dependencies]
+psvi-backend = { path = "../psvi-backend" }
+psvi-capture.workspace = true
+psvi-chainprobe = { path = "../psvi-chainprobe" }
+psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-resolve = { path = "../psvi-resolve", default-features = false }
+psvi-scan.workspace = true
+psvi-shader = { path = "../psvi-shader" }
