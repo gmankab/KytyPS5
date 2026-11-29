@@ -62,7 +62,11 @@ pub enum ScopeEnd {
 
 /// Runs `f` with a [`PipelineDevice`] adopting `ctx`'s device. Everything made through it must
 /// be dropped inside `f` (otherwise the wrapper is leaked, never destroyed early).
-pub fn with_pipeline_device<R>(ctx: &Context, info: DeviceInfo, f: impl FnOnce(&Arc<PipelineDevice>) -> R) -> (R, ScopeEnd) {
+pub fn with_pipeline_device<R>(
+    ctx: &Context,
+    info: DeviceInfo,
+    f: impl FnOnce(&Arc<PipelineDevice>) -> R,
+) -> (R, ScopeEnd) {
     // SAFETY: the wrapper lives only in this scope; `ctx` (owner of the device) is borrowed for
     // the whole scope, so the device outlives it. After `f` the queue is drained, so the GPU is
     // idle for this context's work when the last reference is dropped; if any other reference
@@ -70,7 +74,13 @@ pub fn with_pipeline_device<R>(ctx: &Context, info: DeviceInfo, f: impl FnOnce(&
     // context enables the features the translator's SPIR-V needs (psvi-vk requested set).
     let dev = unsafe { PipelineDevice::from_external(ctx.raw_device().clone(), info) };
     let r = f(&dev);
-    let drained = ctx.queue().wait(ctx.queue().timeline().last_submitted(), Some(Duration::from_secs(30))).is_ok();
+    let drained = ctx
+        .queue()
+        .wait(
+            ctx.queue().timeline().last_submitted(),
+            Some(Duration::from_secs(30)),
+        )
+        .is_ok();
     if drained && Arc::strong_count(&dev) == 1 {
         drop(dev);
         (r, ScopeEnd::Dropped)

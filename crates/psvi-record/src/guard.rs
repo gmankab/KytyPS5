@@ -16,7 +16,10 @@
 use std::sync::Arc;
 
 use ash::vk;
-use psvi_vk::{BindingDesc, ComputePipeline, DescriptorSetLayout, DeviceContext, Layout, SetLayoutKind, VkError};
+use psvi_vk::{
+    BindingDesc, ComputePipeline, DescriptorSetLayout, DeviceContext, Layout, SetLayoutKind,
+    VkError,
+};
 
 use crate::pipelines::BoundPipeline;
 
@@ -49,10 +52,22 @@ pub const MAX_DISPATCH_TOTAL: u32 = 1 << 22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardJob {
     /// `VkDispatchIndirectCommand`: counts past a per-dimension or total limit dispatch nothing.
-    Dispatch { source_word: u32, max: [u32; 3], max_total: u32 },
+    Dispatch {
+        source_word: u32,
+        max: [u32; 3],
+        max_total: u32,
+    },
     /// `VkDrawIndirectCommand` (`indexed` false) or `VkDrawIndexedIndirectCommand`.
     /// `capacity`: vertices (non-indexed) or indices addressable by the bound buffers.
-    Draw { source_word: u32, indexed: bool, capacity: u32, max_count: u32, max_instances: u32, max_total: u32, instance_capacity: u32 },
+    Draw {
+        source_word: u32,
+        indexed: bool,
+        capacity: u32,
+        max_count: u32,
+        max_instances: u32,
+        max_total: u32,
+        instance_capacity: u32,
+    },
     /// An indirect mesh record (task-less prepass): the launch and the six draw parameters.
     Mesh {
         source_word: u32,
@@ -75,13 +90,25 @@ impl GuardJob {
         let mut w = [0u32; JOB_WORDS];
         w[2] = slot.saturating_mul(SLOT_WORDS as u32);
         match *self {
-            Self::Dispatch { source_word, max, max_total } => {
+            Self::Dispatch {
+                source_word,
+                max,
+                max_total,
+            } => {
                 w[0] = 0;
                 w[1] = source_word;
                 w[3..6].copy_from_slice(&max);
                 w[6] = max_total;
             }
-            Self::Draw { source_word, indexed, capacity, max_count, max_instances, max_total, instance_capacity } => {
+            Self::Draw {
+                source_word,
+                indexed,
+                capacity,
+                max_count,
+                max_instances,
+                max_total,
+                instance_capacity,
+            } => {
                 w[0] = if indexed { 2 } else { 1 };
                 w[1] = source_word;
                 w[3] = capacity;
@@ -90,7 +117,17 @@ impl GuardJob {
                 w[6] = max_total;
                 w[7] = instance_capacity;
             }
-            Self::Mesh { source_word, index_limit, index_size, primitive_size, group_step, max_groups, max_instances, max_total, index_address } => {
+            Self::Mesh {
+                source_word,
+                index_limit,
+                index_size,
+                primitive_size,
+                group_step,
+                max_groups,
+                max_instances,
+                max_total,
+                index_address,
+            } => {
                 w[0] = 3;
                 w[1] = source_word;
                 w[3] = index_limit;
@@ -111,7 +148,9 @@ impl GuardJob {
     #[must_use]
     pub fn source_word(&self) -> u32 {
         match *self {
-            Self::Dispatch { source_word, .. } | Self::Draw { source_word, .. } | Self::Mesh { source_word, .. } => source_word,
+            Self::Dispatch { source_word, .. }
+            | Self::Draw { source_word, .. }
+            | Self::Mesh { source_word, .. } => source_word,
         }
     }
 
@@ -164,7 +203,12 @@ pub fn decode_slot(words: &[u32], slot: u32) -> Option<SlotReport> {
         3 => Verdict::OutOfRange,
         _ => Verdict::BadJob,
     };
-    let mut r = SlotReport { verdict, executed: [0; 5], original: [0; 5], mesh_params: [0; 6] };
+    let mut r = SlotReport {
+        verdict,
+        executed: [0; 5],
+        original: [0; 5],
+        mesh_params: [0; 6],
+    };
     r.executed.copy_from_slice(&s[0..5]);
     r.original.copy_from_slice(&s[6..11]);
     r.mesh_params.copy_from_slice(&s[12..18]);
@@ -203,12 +247,29 @@ impl IndirectGuard {
             ctx,
             "indirect-guard",
             SetLayoutKind::Push,
-            &[BindingDesc::new(0, ty, st), BindingDesc::new(1, ty, st), BindingDesc::new(2, ty, st)],
+            &[
+                BindingDesc::new(0, ty, st),
+                BindingDesc::new(1, ty, st),
+                BindingDesc::new(2, ty, st),
+            ],
         )?);
-        let range = vk::PushConstantRange { stage_flags: st, offset: 0, size: 8 };
-        let layout = Arc::new(Layout::with_sets(ctx, "indirect-guard", std::slice::from_ref(&set), &[range])?);
+        let range = vk::PushConstantRange {
+            stage_flags: st,
+            offset: 0,
+            size: 8,
+        };
+        let layout = Arc::new(Layout::with_sets(
+            ctx,
+            "indirect-guard",
+            std::slice::from_ref(&set),
+            &[range],
+        )?);
         let pipeline = ComputePipeline::new(ctx, Arc::clone(&layout), "indirect-guard", SPIRV)?;
-        Ok(Some(Self { _set: set, layout, pipeline }))
+        Ok(Some(Self {
+            _set: set,
+            layout,
+            pipeline,
+        }))
     }
 
     /// The bound form for a frame's pipeline table.
@@ -238,11 +299,29 @@ mod tests {
 
     #[test]
     fn jobs_encode_slot_words_and_limits() {
-        let j = GuardJob::Draw { source_word: 7, indexed: true, capacity: 100, max_count: 1 << 24, max_instances: 4, max_total: 1 << 26, instance_capacity: u32::MAX };
+        let j = GuardJob::Draw {
+            source_word: 7,
+            indexed: true,
+            capacity: 100,
+            max_count: 1 << 24,
+            max_instances: 4,
+            max_total: 1 << 26,
+            instance_capacity: u32::MAX,
+        };
         let w = j.encode(3);
         assert_eq!((w[0], w[1], w[2], w[3]), (2, 7, 3 * SLOT_WORDS as u32, 100));
         assert_eq!(j.record_words(), 5);
-        let m = GuardJob::Mesh { source_word: 1, index_limit: 9, index_size: 2, primitive_size: 3, group_step: 3, max_groups: 10, max_instances: 1, max_total: 10, index_address: 0x1_2345_6789 };
+        let m = GuardJob::Mesh {
+            source_word: 1,
+            index_limit: 9,
+            index_size: 2,
+            primitive_size: 3,
+            group_step: 3,
+            max_groups: 10,
+            max_instances: 1,
+            max_total: 10,
+            index_address: 0x1_2345_6789,
+        };
         let w = m.encode(0);
         assert_eq!((w[10], w[11]), (0x2345_6789, 1));
     }

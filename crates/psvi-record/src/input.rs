@@ -134,12 +134,23 @@ pub struct Desc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DescKind {
     /// Storage buffer range (every buffer kind of the translator's scheme is a storage buffer).
-    Buffer { res: ResourceId, offset: u64, range: u64 },
+    Buffer {
+        res: ResourceId,
+        offset: u64,
+        range: u64,
+    },
     /// Sampled image view, in `SHADER_READ_ONLY` / depth read-only / general layout as named.
-    SampledImage { view: u32, layout: ImageUseLayout },
+    SampledImage {
+        view: u32,
+        layout: ImageUseLayout,
+    },
     /// Storage image view (always `GENERAL`).
-    StorageImage { view: u32 },
-    Sampler { sampler: u32 },
+    StorageImage {
+        view: u32,
+    },
+    Sampler {
+        sampler: u32,
+    },
 }
 
 /// The layout a sampled descriptor names (must match the plan's layout for the access).
@@ -170,14 +181,36 @@ pub struct IndexBuffer {
 /// Draw arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DrawArgs {
-    Direct { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 },
-    Indexed { index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32 },
+    Direct {
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
+    Indexed {
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    },
     /// Quad list without indices: drawn indexed through the shared quad index buffer
     /// (6 indices per quad), the way the reference avoids its per-quad fan loop
     /// (renderDraw.cpp:1289-1300 draws one 4-vertex fan per quad).
-    Quads { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 },
+    Quads {
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
     /// `vkCmdDraw(Indexed)Indirect`: `count` records of `stride` bytes at `res + offset`.
-    Indirect { res: ResourceId, offset: u64, count: u32, stride: u32, indexed: bool },
+    Indirect {
+        res: ResourceId,
+        offset: u64,
+        count: u32,
+        stride: u32,
+        indexed: bool,
+    },
     /// `vkCmdDraw(Indexed)IndirectCount`: at most `max_count` records, count read at
     /// `count_res + count_offset` (needs `drawIndirectCount`).
     IndirectCount {
@@ -237,11 +270,43 @@ pub struct Dispatch {
 /// One copy region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CopyRegion {
-    Buffer { src_offset: u64, dst_offset: u64, size: u64 },
+    Buffer {
+        src_offset: u64,
+        dst_offset: u64,
+        size: u64,
+    },
     /// Buffer -> image (tightly packed rows unless `row_length` is set, in texels).
-    BufferToImage { buffer_offset: u64, row_length: u32, aspect: u8, mip: u8, layer: u16, layers: u16, offset: [i32; 3], extent: [u32; 3] },
-    ImageToBuffer { buffer_offset: u64, row_length: u32, aspect: u8, mip: u8, layer: u16, layers: u16, offset: [i32; 3], extent: [u32; 3] },
-    Image { aspect: u8, src_mip: u8, dst_mip: u8, src_layer: u16, dst_layer: u16, layers: u16, src_offset: [i32; 3], dst_offset: [i32; 3], extent: [u32; 3] },
+    BufferToImage {
+        buffer_offset: u64,
+        row_length: u32,
+        aspect: u8,
+        mip: u8,
+        layer: u16,
+        layers: u16,
+        offset: [i32; 3],
+        extent: [u32; 3],
+    },
+    ImageToBuffer {
+        buffer_offset: u64,
+        row_length: u32,
+        aspect: u8,
+        mip: u8,
+        layer: u16,
+        layers: u16,
+        offset: [i32; 3],
+        extent: [u32; 3],
+    },
+    Image {
+        aspect: u8,
+        src_mip: u8,
+        dst_mip: u8,
+        src_layer: u16,
+        dst_layer: u16,
+        layers: u16,
+        src_offset: [i32; 3],
+        dst_offset: [i32; 3],
+        extent: [u32; 3],
+    },
 }
 
 /// A copy (an upload through the mirror buffer is a copy from the mirror resource).
@@ -257,7 +322,10 @@ pub struct Copy {
 pub enum ClearValue {
     ColorF32([f32; 4]),
     ColorU32([u32; 4]),
-    DepthStencil { depth: f32, stencil: u32 },
+    DepthStencil {
+        depth: f32,
+        stencil: u32,
+    },
     /// Buffer fill word.
     Fill(u32),
 }
@@ -288,7 +356,10 @@ pub enum RecOp {
     Copy(Copy),
     Clear(Clear),
     /// A label write (`SyncKind::Label` / `Drain` of the plan input): guest address and value.
-    Label { address: u64, value: u64 },
+    Label {
+        address: u64,
+        value: u64,
+    },
 }
 
 /// Identity of a pipeline slot (resolved per frame by a [`crate::pipelines::PipelineSource`]).
@@ -323,7 +394,12 @@ impl RecordInput {
     /// Structural validation: every index is inside its table. Guest-derived content
     /// (argument values, ranges) is checked when recording against the resource table.
     pub fn validate(&self, plan_ops: usize) -> Result<(), crate::RecordError> {
-        let bad = |op: usize, what: &'static str| Err(crate::RecordError::Input { op: op as u32, what });
+        let bad = |op: usize, what: &'static str| {
+            Err(crate::RecordError::Input {
+                op: op as u32,
+                what,
+            })
+        };
         if self.ops.len() != plan_ops {
             return bad(self.ops.len(), "op count differs from the plan input");
         }
@@ -333,8 +409,12 @@ impl RecordInput {
                     if d.pipeline as usize >= self.pipelines.len() {
                         return bad(i, "pipeline slot");
                     }
-                    let Some(st) = self.states.get(d.state as usize) else { return bad(i, "state index") };
-                    if st.viewports.get(&self.viewports).is_none() || st.viewports.get(&self.scissors).is_none() {
+                    let Some(st) = self.states.get(d.state as usize) else {
+                        return bad(i, "state index");
+                    };
+                    if st.viewports.get(&self.viewports).is_none()
+                        || st.viewports.get(&self.scissors).is_none()
+                    {
                         return bad(i, "viewport span");
                     }
                     if st.viewports.len == 0 || st.viewports.len > 16 {

@@ -51,7 +51,9 @@ pub struct ModFacts {
 }
 
 fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
-    let info = m.info().map_err(|e| Error::Stage(format!("module {id:016x} info: {e}")))?;
+    let info = m
+        .info()
+        .map_err(|e| Error::Stage(format!("module {id:016x} info: {e}")))?;
     Ok(ModFacts {
         id,
         info,
@@ -80,9 +82,20 @@ fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
                 flags: i.flags,
             })
             .collect(),
-        samplers: m.samplers().iter().map(|s| Smp { snapshot_index: s.snapshot_index, flags: s.flags }).collect(),
+        samplers: m
+            .samplers()
+            .iter()
+            .map(|s| Smp {
+                snapshot_index: s.snapshot_index,
+                flags: s.flags,
+            })
+            .collect(),
         user_data_registers: m.user_data_registers().to_vec(),
-        rect: m.rect_parameters().iter().map(|r| (r.input_location, r.output_location, r.flat != 0)).collect(),
+        rect: m
+            .rect_parameters()
+            .iter()
+            .map(|r| (r.input_location, r.output_location, r.flat != 0))
+            .collect(),
     })
 }
 
@@ -95,12 +108,19 @@ pub struct Modules {
 impl Modules {
     pub fn get(&mut self, store: &Store, id: u64) -> Result<&ModFacts, Error> {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.by_id.entry(id) {
-            let idx = store.find_module(id).map_err(|e| Error::Stage(format!("module {id:016x} not in the store: {e}")))?;
-            let m = store.load_module(idx).map_err(|e| Error::Stage(format!("module {id:016x} load: {e}")))?;
+            let idx = store
+                .find_module(id)
+                .map_err(|e| Error::Stage(format!("module {id:016x} not in the store: {e}")))?;
+            let m = store
+                .load_module(idx)
+                .map_err(|e| Error::Stage(format!("module {id:016x} load: {e}")))?;
             // Diagnostic: SPIR-V of every module used, for spirv-dis.
             if let Some(dir) = std::env::var_os("PSVI_FP_DUMP_SPIRV") {
                 let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{id:016x}.spv")), bytes);
+                let _ = std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{id:016x}.spv")),
+                    bytes,
+                );
             }
             slot.insert(facts(id, &m)?);
         }

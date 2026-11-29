@@ -734,7 +734,8 @@ impl ImageView {
             ));
         }
         let format = d.format.unwrap_or(image.format);
-        let mut usage_ci = vk::ImageViewUsageCreateInfo::default().usage(d.usage.unwrap_or_default());
+        let mut usage_ci =
+            vk::ImageViewUsageCreateInfo::default().usage(d.usage.unwrap_or_default());
         let mut ci = vk::ImageViewCreateInfo::default()
             .image(image.raw)
             .view_type(view_type)

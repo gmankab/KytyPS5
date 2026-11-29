@@ -48,7 +48,13 @@ pub struct RecordConfig {
 
 impl Default for RecordConfig {
     fn default() -> Self {
-        RecordConfig { threads: 4, split_draws: 256, breadcrumbs: false, timing: false, submit: true }
+        RecordConfig {
+            threads: 4,
+            split_draws: 256,
+            breadcrumbs: false,
+            timing: false,
+            submit: true,
+        }
     }
 }
 
@@ -108,7 +114,16 @@ impl FrameTiming {
                 out.push(psvi_gputime::ResolvedBuffer {
                     kind: psvi_gputime::BufferKind::Main,
                     marks: true,
-                    ops: vec![psvi_gputime::Op { category: *c, hash: *h }, psvi_gputime::Op { category: psvi_gputime::Category::EmuOther, hash: 0 }],
+                    ops: vec![
+                        psvi_gputime::Op {
+                            category: *c,
+                            hash: *h,
+                        },
+                        psvi_gputime::Op {
+                            category: psvi_gputime::Category::EmuOther,
+                            hash: 0,
+                        },
+                    ],
                     ticks: vec![a, b],
                     dropped: 0,
                 });
@@ -164,10 +179,16 @@ pub struct RecordStage<'c> {
 impl<'c> RecordStage<'c> {
     pub fn new(ctx: &'c Context, config: RecordConfig) -> Result<Self, RecordError> {
         let threads = config.threads.max(1);
-        let pools = (0..threads).map(|i| CommandPool::new(ctx, &format!("psvi-record.w{i}"))).collect::<Result<Vec<_>, _>>()?;
+        let pools = (0..threads)
+            .map(|i| CommandPool::new(ctx, &format!("psvi-record.w{i}")))
+            .collect::<Result<Vec<_>, _>>()?;
         let submit_pool = CommandPool::new(ctx, "psvi-record.submit")?;
         let caps = ctx.caps();
-        let breadcrumbs = if config.breadcrumbs { Some(Breadcrumbs::new(ctx, "psvi-record.crumbs")?) } else { None };
+        let breadcrumbs = if config.breadcrumbs {
+            Some(Breadcrumbs::new(ctx, "psvi-record.crumbs")?)
+        } else {
+            None
+        };
         Ok(RecordStage {
             ctx,
             config: RecordConfig { threads, ..config },
@@ -176,7 +197,11 @@ impl<'c> RecordStage<'c> {
             breadcrumbs,
             crumb_names: 0,
             limits: IndirectLimits::from_caps(caps),
-            caps: LayoutCaps { feedback_loop_layout: false, present: caps.enabled.swapchain, separate_depth_stencil: caps.enabled.separate_depth_stencil_layouts },
+            caps: LayoutCaps {
+                feedback_loop_layout: false,
+                present: caps.enabled.swapchain,
+                separate_depth_stencil: caps.enabled.separate_depth_stencil_layouts,
+            },
             storage_align: caps.limits.min_storage_buffer_offset_alignment.max(1),
             draw_indirect_count: caps.enabled.draw_indirect_count,
         })
@@ -196,7 +221,11 @@ impl<'c> RecordStage<'c> {
     }
 
     /// Records (and, with `config.submit`, submits) one frame.
-    pub fn run(&mut self, f: &FrameIn<'_>, timer: Option<&TimestampPool>) -> Result<FrameReport, RecordError> {
+    pub fn run(
+        &mut self,
+        f: &FrameIn<'_>,
+        timer: Option<&TimestampPool>,
+    ) -> Result<FrameReport, RecordError> {
         let t0 = Instant::now();
         f.input.validate(f.plan_input.ops.len())?;
         if let Some(b) = &self.breadcrumbs {
@@ -229,7 +258,11 @@ impl<'c> RecordStage<'c> {
             sets: &sets,
         };
         let jobs = make_jobs(f.plan, self.config.split_draws.max(1));
-        let mut report = FrameReport { nodes: f.plan.nodes.len() as u32, jobs: jobs.len() as u32, ..Default::default() };
+        let mut report = FrameReport {
+            nodes: f.plan.nodes.len() as u32,
+            jobs: jobs.len() as u32,
+            ..Default::default()
+        };
         if jobs.is_empty() {
             return Ok(report);
         }
@@ -243,7 +276,16 @@ impl<'c> RecordStage<'c> {
                 let (refs, jobs, rob, next) = (&refs, &jobs, &rob, &next);
                 s.spawn(move || worker(refs, pool, jobs, rob, next));
             }
-            let r = submit_loop(&refs, submit_pool, &jobs, &rob, queue, submit, f.labels, &mut report);
+            let r = submit_loop(
+                &refs,
+                submit_pool,
+                &jobs,
+                &rob,
+                queue,
+                submit,
+                f.labels,
+                &mut report,
+            );
             rob.close();
             r
         });
@@ -265,8 +307,15 @@ impl<'c> RecordStage<'c> {
     }
 
     /// The node categories of a plan (for [`FrameTiming`]).
-    pub fn timing_nodes(input: &RecordInput, plan_input: &PlanInput, plan: &Plan) -> Vec<(psvi_gputime::Category, u64)> {
-        plan.nodes.iter().map(|n| record::node_category(input, plan_input, n)).collect()
+    pub fn timing_nodes(
+        input: &RecordInput,
+        plan_input: &PlanInput,
+        plan: &Plan,
+    ) -> Vec<(psvi_gputime::Category, u64)> {
+        plan.nodes
+            .iter()
+            .map(|n| record::node_category(input, plan_input, n))
+            .collect()
     }
 }
 
@@ -280,29 +329,55 @@ fn make_jobs(plan: &Plan, split: u32) -> Vec<Job> {
             let mut s = n.ops_start;
             while s < n.ops_end {
                 let e = (s + step).min(n.ops_end);
-                jobs.push(Job { node: i as u32, kind: JobKind::Chunk { start: s, end: e, last: e == n.ops_end } });
+                jobs.push(Job {
+                    node: i as u32,
+                    kind: JobKind::Chunk {
+                        start: s,
+                        end: e,
+                        last: e == n.ops_end,
+                    },
+                });
                 s = e;
             }
         } else {
-            jobs.push(Job { node: i as u32, kind: JobKind::Node });
+            jobs.push(Job {
+                node: i as u32,
+                kind: JobKind::Node,
+            });
         }
     }
     jobs
 }
 
-fn worker(refs: &FrameRefs<'_>, pool: &mut CommandPool, jobs: &[Job], rob: &ReorderBuffer<JobOut>, next: &AtomicUsize) {
+fn worker(
+    refs: &FrameRefs<'_>,
+    pool: &mut CommandPool,
+    jobs: &[Job],
+    rob: &ReorderBuffer<JobOut>,
+    next: &AtomicUsize,
+) {
     loop {
         let j = next.fetch_add(1, Ordering::Relaxed);
         let Some(job) = jobs.get(j) else { return };
         let t = Instant::now();
         let r = match job.kind {
             JobKind::Node => record::record_node(refs, pool, job.node),
-            JobKind::Chunk { start, end, .. } => record::record_chunk(refs, pool, job.node, start, end),
+            JobKind::Chunk { start, end, .. } => {
+                record::record_chunk(refs, pool, job.node, start, end)
+            }
         };
         let ns = t.elapsed().as_nanos() as u64;
         let out = match r {
-            Ok((list, stats)) => JobOut { list: Ok(list), stats, ns },
-            Err(e) => JobOut { list: Err(e), stats: OpStats::default(), ns },
+            Ok((list, stats)) => JobOut {
+                list: Ok(list),
+                stats,
+                ns,
+            },
+            Err(e) => JobOut {
+                list: Err(e),
+                stats: OpStats::default(),
+                ns,
+            },
         };
         if rob.insert(j as u64, out).is_err() {
             return; // closed: the submit side gave up
@@ -338,7 +413,8 @@ fn submit_loop(
                 if !last {
                     continue;
                 }
-                let (p, st) = record::record_split_pass(refs, pool, node, std::mem::take(&mut chunks))?;
+                let (p, st) =
+                    record::record_split_pass(refs, pool, node, std::mem::take(&mut chunks))?;
                 report.ops.add(&st);
                 report.split_passes += 1;
                 batch.push(p);
@@ -360,7 +436,14 @@ fn submit_loop(
                 for &op in plan.labels.get(s..s + b.labels_len as usize).unwrap_or(&[]) {
                     if let Some(RecOp::Label { address, value }) = refs.input.ops.get(op as usize) {
                         if let Some(t) = labels {
-                            t.schedule(v, LabelWrite { address: *address, value: *value }).map_err(|e| RecordError::Sync(e.to_string()))?;
+                            t.schedule(
+                                v,
+                                LabelWrite {
+                                    address: *address,
+                                    value: *value,
+                                },
+                            )
+                            .map_err(|e| RecordError::Sync(e.to_string()))?;
                         }
                         report.labels += 1;
                     }

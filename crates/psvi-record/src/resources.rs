@@ -46,7 +46,12 @@ pub struct ImageEntry {
 }
 
 impl ImageEntry {
-    pub fn attachment_view(&self, mip: u8, layer_base: u16, layer_count: u16) -> Option<vk::ImageView> {
+    pub fn attachment_view(
+        &self,
+        mip: u8,
+        layer_base: u16,
+        layer_count: u16,
+    ) -> Option<vk::ImageView> {
         self.views
             .iter()
             .find(|v| v.mip == mip && v.layer_base == layer_base && v.layer_count == layer_count)
@@ -146,6 +151,9 @@ impl ResourceTable {
     }
     #[inline]
     pub fn sampler(&self, id: u32) -> Option<vk::Sampler> {
-        self.samplers.get(id as usize).copied().filter(|s| *s != vk::Sampler::null())
+        self.samplers
+            .get(id as usize)
+            .copied()
+            .filter(|s| *s != vk::Sampler::null())
     }
 }

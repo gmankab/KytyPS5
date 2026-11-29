@@ -36,7 +36,13 @@ impl<'d> Cmd<'d> {
         mesh: Option<&'d ash::ext::mesh_shader::Device>,
         cb: vk::CommandBuffer,
     ) -> Self {
-        Cmd { d: device, push, mesh, cb, calls: 0 }
+        Cmd {
+            d: device,
+            push,
+            mesh,
+            cb,
+            calls: 0,
+        }
     }
 
     #[inline]
@@ -63,7 +69,13 @@ impl<'d> Cmd<'d> {
 
     /// Pushes set `set` descriptors. Returns false when push descriptors are unavailable.
     #[inline]
-    pub fn push_descriptors(&mut self, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> bool {
+    pub fn push_descriptors(
+        &mut self,
+        bp: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set: u32,
+        writes: &[vk::WriteDescriptorSet<'_>],
+    ) -> bool {
         let Some(p) = self.push else { return false };
         if writes.is_empty() {
             return true;
@@ -75,14 +87,29 @@ impl<'d> Cmd<'d> {
     }
 
     #[inline]
-    pub fn bind_set(&mut self, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, ds: vk::DescriptorSet) {
+    pub fn bind_set(
+        &mut self,
+        bp: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set: u32,
+        ds: vk::DescriptorSet,
+    ) {
         self.calls += 1;
         // SAFETY: module contract.
-        unsafe { self.d.cmd_bind_descriptor_sets(self.cb, bp, layout, set, &[ds], &[]) }
+        unsafe {
+            self.d
+                .cmd_bind_descriptor_sets(self.cb, bp, layout, set, &[ds], &[])
+        }
     }
 
     #[inline]
-    pub fn push_constants(&mut self, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, offset_bytes: u32, words: &[u32]) {
+    pub fn push_constants(
+        &mut self,
+        layout: vk::PipelineLayout,
+        stages: vk::ShaderStageFlags,
+        offset_bytes: u32,
+        words: &[u32],
+    ) {
         if words.is_empty() {
             return;
         }
@@ -93,7 +120,10 @@ impl<'d> Cmd<'d> {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
         // SAFETY: module contract; offset + size <= 128 checked by the caller (input validation).
-        unsafe { self.d.cmd_push_constants(self.cb, layout, stages, offset_bytes, &bytes[..n * 4]) }
+        unsafe {
+            self.d
+                .cmd_push_constants(self.cb, layout, stages, offset_bytes, &bytes[..n * 4])
+        }
     }
 
     #[inline]
@@ -161,9 +191,18 @@ impl<'d> Cmd<'d> {
         let op = |v: u8| vk::StencilOp::from_raw(i32::from(v));
         // SAFETY: module contract.
         unsafe {
-            self.d.cmd_set_stencil_op(self.cb, face, op(f.fail_op), op(f.pass_op), op(f.depth_fail_op), vk::CompareOp::from_raw(i32::from(f.compare_op)));
-            self.d.cmd_set_stencil_compare_mask(self.cb, face, f.compare_mask);
-            self.d.cmd_set_stencil_write_mask(self.cb, face, f.write_mask);
+            self.d.cmd_set_stencil_op(
+                self.cb,
+                face,
+                op(f.fail_op),
+                op(f.pass_op),
+                op(f.depth_fail_op),
+                vk::CompareOp::from_raw(i32::from(f.compare_op)),
+            );
+            self.d
+                .cmd_set_stencil_compare_mask(self.cb, face, f.compare_mask);
+            self.d
+                .cmd_set_stencil_write_mask(self.cb, face, f.write_mask);
             self.d.cmd_set_stencil_reference(self.cb, face, f.reference);
         }
     }
@@ -207,12 +246,20 @@ impl<'d> Cmd<'d> {
     }
 
     #[inline]
-    pub fn draw_indirect(&mut self, b: vk::Buffer, offset: u64, count: u32, stride: u32, indexed: bool) {
+    pub fn draw_indirect(
+        &mut self,
+        b: vk::Buffer,
+        offset: u64,
+        count: u32,
+        stride: u32,
+        indexed: bool,
+    ) {
         self.calls += 1;
         // SAFETY: module contract; buffer range, alignment and count checked by the caller.
         unsafe {
             if indexed {
-                self.d.cmd_draw_indexed_indirect(self.cb, b, offset, count, stride)
+                self.d
+                    .cmd_draw_indexed_indirect(self.cb, b, offset, count, stride)
             } else {
                 self.d.cmd_draw_indirect(self.cb, b, offset, count, stride)
             }
@@ -221,14 +268,25 @@ impl<'d> Cmd<'d> {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn draw_indirect_count(&mut self, b: vk::Buffer, offset: u64, cb_: vk::Buffer, coff: u64, max: u32, stride: u32, indexed: bool) {
+    pub fn draw_indirect_count(
+        &mut self,
+        b: vk::Buffer,
+        offset: u64,
+        cb_: vk::Buffer,
+        coff: u64,
+        max: u32,
+        stride: u32,
+        indexed: bool,
+    ) {
         self.calls += 1;
         // SAFETY: module contract; both ranges checked by the caller; drawIndirectCount enabled.
         unsafe {
             if indexed {
-                self.d.cmd_draw_indexed_indirect_count(self.cb, b, offset, cb_, coff, max, stride)
+                self.d
+                    .cmd_draw_indexed_indirect_count(self.cb, b, offset, cb_, coff, max, stride)
             } else {
-                self.d.cmd_draw_indirect_count(self.cb, b, offset, cb_, coff, max, stride)
+                self.d
+                    .cmd_draw_indirect_count(self.cb, b, offset, cb_, coff, max, stride)
             }
         }
     }
@@ -273,7 +331,9 @@ impl<'d> Cmd<'d> {
             return;
         }
         self.calls += 1;
-        let di = vk::DependencyInfo::default().memory_barriers(mem).image_memory_barriers(img);
+        let di = vk::DependencyInfo::default()
+            .memory_barriers(mem)
+            .image_memory_barriers(img);
         // SAFETY: module contract; outside rendering (plan barriers precede the pass).
         unsafe { self.d.cmd_pipeline_barrier2(self.cb, &di) }
     }
@@ -296,19 +356,44 @@ impl<'d> Cmd<'d> {
         unsafe { self.d.cmd_copy_buffer(self.cb, src, dst, r) }
     }
 
-    pub fn copy_buffer_to_image(&mut self, src: vk::Buffer, dst: vk::Image, layout: vk::ImageLayout, r: &[vk::BufferImageCopy]) {
+    pub fn copy_buffer_to_image(
+        &mut self,
+        src: vk::Buffer,
+        dst: vk::Image,
+        layout: vk::ImageLayout,
+        r: &[vk::BufferImageCopy],
+    ) {
         self.calls += 1;
         // SAFETY: module contract; regions checked by the caller.
-        unsafe { self.d.cmd_copy_buffer_to_image(self.cb, src, dst, layout, r) }
+        unsafe {
+            self.d
+                .cmd_copy_buffer_to_image(self.cb, src, dst, layout, r)
+        }
     }
 
-    pub fn copy_image_to_buffer(&mut self, src: vk::Image, layout: vk::ImageLayout, dst: vk::Buffer, r: &[vk::BufferImageCopy]) {
+    pub fn copy_image_to_buffer(
+        &mut self,
+        src: vk::Image,
+        layout: vk::ImageLayout,
+        dst: vk::Buffer,
+        r: &[vk::BufferImageCopy],
+    ) {
         self.calls += 1;
         // SAFETY: module contract; regions checked by the caller.
-        unsafe { self.d.cmd_copy_image_to_buffer(self.cb, src, layout, dst, r) }
+        unsafe {
+            self.d
+                .cmd_copy_image_to_buffer(self.cb, src, layout, dst, r)
+        }
     }
 
-    pub fn copy_image(&mut self, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, r: &[vk::ImageCopy]) {
+    pub fn copy_image(
+        &mut self,
+        src: vk::Image,
+        sl: vk::ImageLayout,
+        dst: vk::Image,
+        dl: vk::ImageLayout,
+        r: &[vk::ImageCopy],
+    ) {
         self.calls += 1;
         // SAFETY: module contract; regions checked by the caller.
         unsafe { self.d.cmd_copy_image(self.cb, src, sl, dst, dl, r) }
@@ -320,16 +405,31 @@ impl<'d> Cmd<'d> {
         unsafe { self.d.cmd_fill_buffer(self.cb, b, offset, size, value) }
     }
 
-    pub fn clear_color_image(&mut self, img: vk::Image, layout: vk::ImageLayout, v: &vk::ClearColorValue, r: &[vk::ImageSubresourceRange]) {
+    pub fn clear_color_image(
+        &mut self,
+        img: vk::Image,
+        layout: vk::ImageLayout,
+        v: &vk::ClearColorValue,
+        r: &[vk::ImageSubresourceRange],
+    ) {
         self.calls += 1;
         // SAFETY: module contract.
         unsafe { self.d.cmd_clear_color_image(self.cb, img, layout, v, r) }
     }
 
-    pub fn clear_depth_image(&mut self, img: vk::Image, layout: vk::ImageLayout, v: &vk::ClearDepthStencilValue, r: &[vk::ImageSubresourceRange]) {
+    pub fn clear_depth_image(
+        &mut self,
+        img: vk::Image,
+        layout: vk::ImageLayout,
+        v: &vk::ClearDepthStencilValue,
+        r: &[vk::ImageSubresourceRange],
+    ) {
         self.calls += 1;
         // SAFETY: module contract.
-        unsafe { self.d.cmd_clear_depth_stencil_image(self.cb, img, layout, v, r) }
+        unsafe {
+            self.d
+                .cmd_clear_depth_stencil_image(self.cb, img, layout, v, r)
+        }
     }
 
     pub fn clear_attachments(&mut self, a: &[vk::ClearAttachment], r: &[vk::ClearRect]) {

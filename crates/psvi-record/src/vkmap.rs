@@ -56,7 +56,10 @@ pub fn accesses(a: u16) -> vk::AccessFlags2 {
         (access::INDIRECT_READ, A::INDIRECT_COMMAND_READ),
         (access::INDEX_READ, A::INDEX_READ),
         (access::VERTEX_READ, A::VERTEX_ATTRIBUTE_READ),
-        (access::UNIFORM_READ, A::from_raw(A::UNIFORM_READ.as_raw() | A::SHADER_STORAGE_READ.as_raw())),
+        (
+            access::UNIFORM_READ,
+            A::from_raw(A::UNIFORM_READ.as_raw() | A::SHADER_STORAGE_READ.as_raw()),
+        ),
         (access::SAMPLED_READ, A::SHADER_SAMPLED_READ),
         (access::STORAGE_READ, A::SHADER_STORAGE_READ),
         (access::STORAGE_WRITE, A::SHADER_STORAGE_WRITE),
@@ -130,10 +133,19 @@ pub fn memory_barrier(m: &MemBarrier) -> vk::MemoryBarrier2<'static> {
 
 /// One plan image barrier on `image`. `image_aspects` are the format's aspects: a depth/stencil
 /// image transitions both aspects together (combined layouts, see [`layout`]).
-pub fn image_barrier(b: &ImageBarrier, image: vk::Image, image_aspects: u8, caps: LayoutCaps) -> vk::ImageMemoryBarrier2<'static> {
+pub fn image_barrier(
+    b: &ImageBarrier,
+    image: vk::Image,
+    image_aspects: u8,
+    caps: LayoutCaps,
+) -> vk::ImageMemoryBarrier2<'static> {
     let mut aspect = b.aspect as u32;
     if aspect & 1 == 0 {
-        aspect = if caps.separate_depth_stencil && aspect & u32::from(image_aspects) & 6 != 0 { aspect & u32::from(image_aspects) & 6 } else { u32::from(image_aspects) & 6 };
+        aspect = if caps.separate_depth_stencil && aspect & u32::from(image_aspects) & 6 != 0 {
+            aspect & u32::from(image_aspects) & 6
+        } else {
+            u32::from(image_aspects) & 6
+        };
     }
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(stages(b.src_stage))
@@ -161,9 +173,18 @@ mod tests {
     #[test]
     fn full_masks_map_to_all() {
         assert_eq!(stages(stage::ALL), vk::PipelineStageFlags2::ALL_COMMANDS);
-        assert_eq!(accesses(access::ALL), vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
-        assert_eq!(stages(stage::COMPUTE), vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(
+            accesses(access::ALL),
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+        );
+        assert_eq!(
+            stages(stage::COMPUTE),
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
         assert!(accesses(access::UNIFORM_READ).contains(vk::AccessFlags2::SHADER_STORAGE_READ));
-        assert_eq!(layout(Layout::FeedbackLoop, LayoutCaps::default()), vk::ImageLayout::GENERAL);
+        assert_eq!(
+            layout(Layout::FeedbackLoop, LayoutCaps::default()),
+            vk::ImageLayout::GENERAL
+        );
     }
 }

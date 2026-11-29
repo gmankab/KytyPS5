@@ -70,14 +70,29 @@ pub struct Sc {
 
 impl Sc {
     fn offset(self, x: i32, y: i32) -> Sc {
-        Sc { l: self.l + x, t: self.t + y, r: self.r + x, b: self.b + y }
+        Sc {
+            l: self.l + x,
+            t: self.t + y,
+            r: self.r + x,
+            b: self.b + y,
+        }
     }
     fn intersect(self, o: Sc) -> Sc {
-        Sc { l: self.l.max(o.l), t: self.t.max(o.t), r: self.r.min(o.r), b: self.b.min(o.b) }
+        Sc {
+            l: self.l.max(o.l),
+            t: self.t.max(o.t),
+            r: self.r.min(o.r),
+            b: self.b.min(o.b),
+        }
     }
     fn clamp(self, w: u32, h: u32) -> Sc {
         let (w, h) = (w.min(16384) as i32, h.min(16384) as i32);
-        let mut s = Sc { l: self.l.clamp(0, w), r: self.r.clamp(0, w), t: self.t.clamp(0, h), b: self.b.clamp(0, h) };
+        let mut s = Sc {
+            l: self.l.clamp(0, w),
+            r: self.r.clamp(0, w),
+            t: self.t.clamp(0, h),
+            b: self.b.clamp(0, h),
+        };
         if !(s.r > s.l && s.b > s.t) {
             s.r = s.l;
             s.b = s.t;
@@ -93,7 +108,10 @@ fn xy15(v: u32) -> (i32, i32) {
 
 /// 16-bit signed coordinate pair (screen scissor, window offset).
 fn xy16(v: u32) -> (i32, i32) {
-    (i32::from(v as u16 as i16), i32::from((v >> 16) as u16 as i16))
+    (
+        i32::from(v as u16 as i16),
+        i32::from((v >> 16) as u16 as i16),
+    )
 }
 
 /// A TL/BR register pair; bit 31 of TL is WINDOW_OFFSET_DISABLE.
@@ -113,16 +131,17 @@ fn rect15(r: &RegFile, tl: u32) -> (Sc, bool) {
 /// Clip-rule -> intersection mask (the reference's `MakeScissorIntersectionRules`): rule
 /// `candidate` is "inside every rectangle of the mask".
 fn clip_rule_mask(rule: u16) -> Option<u8> {
-    (0..16u32).find(|&cand| {
-        let mut bits = 0u16;
-        for comb in 0..16u32 {
-            if comb & cand == cand {
-                bits |= 1 << comb;
+    (0..16u32)
+        .find(|&cand| {
+            let mut bits = 0u16;
+            for comb in 0..16u32 {
+                if comb & cand == cand {
+                    bits |= 1 << comb;
+                }
             }
-        }
-        bits == rule
-    })
-    .map(|c| c as u8)
+            bits == rule
+        })
+        .map(|c| c as u8)
 }
 
 /// `calc_final_scissor` for viewport `index`, clamped to the framebuffer extent.
@@ -152,7 +171,12 @@ pub fn final_scissor(r: &RegFile, extent: (u32, u32), index: u32, notes: &mut Ve
         v => v,
     };
     if rule == 0 {
-        fin = Sc { l: 0, t: 0, r: 0, b: 0 };
+        fin = Sc {
+            l: 0,
+            t: 0,
+            r: 0,
+            b: 0,
+        };
     } else if rule != 0xffff {
         match clip_rule_mask(rule) {
             Some(m) => {
@@ -163,7 +187,9 @@ pub fn final_scissor(r: &RegFile, extent: (u32, u32), index: u32, notes: &mut Ve
                     }
                 }
             }
-            None => notes.push(format!("unsupported clip-rect rule {rule:#06x}: scissor unchanged")),
+            None => notes.push(format!(
+                "unsupported clip-rect rule {rule:#06x}: scissor unchanged"
+            )),
         }
     }
     fin.clamp(extent.0, extent.1)
@@ -198,7 +224,14 @@ fn stencil_op(v: u32, write_mask: u32, op_value: u32) -> Option<vk::StencilOp> {
 }
 
 /// `ConvertStencilState`. `ops` = (fail, zpass, zfail) guest ops.
-fn stencil_face(compare: u32, ops: [u32; 3], op_value: u32, compare_mask: u32, write_mask: u32, test_value: u32) -> Result<StencilFace, String> {
+fn stencil_face(
+    compare: u32,
+    ops: [u32; 3],
+    op_value: u32,
+    compare_mask: u32,
+    write_mask: u32,
+    test_value: u32,
+) -> Result<StencilFace, String> {
     let mut reference = test_value;
     let mut required = compare_mask;
     if compare == 7 || compare == 0 {
@@ -206,13 +239,20 @@ fn stencil_face(compare: u32, ops: [u32; 3], op_value: u32, compare_mask: u32, w
     }
     let mut conv = [vk::StencilOp::KEEP; 3];
     for i in 0..3 {
-        conv[i] = stencil_op(ops[i], write_mask, op_value).ok_or_else(|| format!("unsupported stencil op {:#x} (write mask {write_mask:#x}, op value {op_value:#x})", ops[i]))?;
+        conv[i] = stencil_op(ops[i], write_mask, op_value).ok_or_else(|| {
+            format!(
+                "unsupported stencil op {:#x} (write mask {write_mask:#x}, op value {op_value:#x})",
+                ops[i]
+            )
+        })?;
         if conv[i] != vk::StencilOp::REPLACE {
             continue;
         }
         let replacement = if ops[i] == 4 { op_value } else { test_value };
         if (reference ^ replacement) & required & write_mask != 0 {
-            return Err(format!("unsupported stencil replacement (compare {compare}, masks {compare_mask:#x}/{write_mask:#x}, op value {op_value:#x}, test {test_value:#x})"));
+            return Err(format!(
+                "unsupported stencil replacement (compare {compare}, masks {compare_mask:#x}/{write_mask:#x}, op value {op_value:#x}, test {test_value:#x})"
+            ));
         }
         reference = (reference & !write_mask) | (replacement & write_mask);
         required |= write_mask;
@@ -244,7 +284,13 @@ fn bias_constant(guest: f32, fmt_cntl: u32, host: vk::Format) -> f32 {
 
 /// Decodes the draw state. `extent`: the framebuffer (render area) size; `rect_list`: no
 /// culling. `oracle`: cross-check only.
-pub fn decode(r: &RegFile, oracle: Option<&psvi_oracle::OpRecord>, depth: DepthTarget, extent: (u32, u32), rect_list: bool) -> Decoded {
+pub fn decode(
+    r: &RegFile,
+    oracle: Option<&psvi_oracle::OpRecord>,
+    depth: DepthTarget,
+    extent: (u32, u32),
+    rect_list: bool,
+) -> Decoded {
     let mut notes = Vec::new();
     let clip = r.cx(PA_CL_CLIP_CNTL);
     let dx_clip = clip & (1 << 19) != 0;
@@ -258,14 +304,33 @@ pub fn decode(r: &RegFile, oracle: Option<&psvi_oracle::OpRecord>, depth: DepthT
         f(r, PA_CL_VPORT_XSCALE + 5),
     );
     let mut viewport = if clip_disable {
-        Viewport { x: 0.0, y: 0.0, width: 16384.0, height: 16384.0, min_depth: 0.0, max_depth: 1.0 }
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 16384.0,
+            height: 16384.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }
     } else {
-        Viewport { x: xo - xs, y: yo - ys, width: xs * 2.0, height: ys * 2.0, min_depth: 0.0, max_depth: 0.0 }
+        Viewport {
+            x: xo - xs,
+            y: yo - ys,
+            width: xs * 2.0,
+            height: ys * 2.0,
+            min_depth: 0.0,
+            max_depth: 0.0,
+        }
     };
     viewport.min_depth = zo - if dx_clip { 0.0 } else { zs };
     viewport.max_depth = zs + zo;
     let sc = final_scissor(r, extent, 0, &mut notes);
-    let mut scissor = Rect { x: sc.l, y: sc.t, width: (sc.r - sc.l) as u32, height: (sc.b - sc.t) as u32 };
+    let mut scissor = Rect {
+        x: sc.l,
+        y: sc.t,
+        width: (sc.r - sc.l) as u32,
+        height: (sc.b - sc.t) as u32,
+    };
     if viewport.width == 0.0 {
         viewport.width = 1.0;
         scissor.width = 0;
@@ -274,16 +339,29 @@ pub fn decode(r: &RegFile, oracle: Option<&psvi_oracle::OpRecord>, depth: DepthT
     let mut scissor_mismatch = false;
     if let Some(o) = oracle {
         let ov = o.viewport;
-        if !clip_disable && (ov[0] != viewport.x || ov[1] != viewport.y || ov[2] != viewport.width || ov[3] != viewport.height) {
-            notes.push(format!("viewport decode {viewport:?} differs from oracle {ov:?}"));
+        if !clip_disable
+            && (ov[0] != viewport.x
+                || ov[1] != viewport.y
+                || ov[2] != viewport.width
+                || ov[3] != viewport.height)
+        {
+            notes.push(format!(
+                "viewport decode {viewport:?} differs from oracle {ov:?}"
+            ));
         }
         let (sx, sy, sw, sh) = o.scissor;
         if (sx, sy, sw, sh) != (scissor.x, scissor.y, scissor.width, scissor.height) {
             scissor_mismatch = true;
-            notes.push(format!("scissor decode {scissor:?} differs from oracle {:?}", o.scissor));
+            notes.push(format!(
+                "scissor decode {scissor:?} differs from oracle {:?}",
+                o.scissor
+            ));
         }
         if o.viewport_count > 1 {
-            notes.push(format!("oracle used {} viewports (indexed viewports): only viewport 0 decoded", o.viewport_count));
+            notes.push(format!(
+                "oracle used {} viewports (indexed viewports): only viewport 0 decoded",
+                o.viewport_count
+            ));
         }
     }
 
@@ -308,9 +386,23 @@ pub fn decode(r: &RegFile, oracle: Option<&psvi_oracle::OpRecord>, depth: DepthT
         let bw = if disabled { 0 } else { (mb >> 16) & 0xff };
         let func = (dc >> 8) & 7;
         let func_bf = (dc >> 20) & 7;
-        let front = stencil_face(func, [sc & 0xf, (sc >> 4) & 0xf, (sc >> 8) & 0xf], (m >> 24) & 0xff, (m >> 8) & 0xff, fw, m & 0xff);
+        let front = stencil_face(
+            func,
+            [sc & 0xf, (sc >> 4) & 0xf, (sc >> 8) & 0xf],
+            (m >> 24) & 0xff,
+            (m >> 8) & 0xff,
+            fw,
+            m & 0xff,
+        );
         let back = if dc & (1 << 7) != 0 {
-            stencil_face(func_bf, [(sc >> 12) & 0xf, (sc >> 16) & 0xf, (sc >> 20) & 0xf], (mb >> 24) & 0xff, (mb >> 8) & 0xff, bw, mb & 0xff)
+            stencil_face(
+                func_bf,
+                [(sc >> 12) & 0xf, (sc >> 16) & 0xf, (sc >> 20) & 0xf],
+                (mb >> 24) & 0xff,
+                (mb >> 8) & 0xff,
+                bw,
+                mb & 0xff,
+            )
         } else {
             front.clone()
         };
@@ -320,7 +412,9 @@ pub fn decode(r: &RegFile, oracle: Option<&psvi_oracle::OpRecord>, depth: DepthT
                 st.stencil_front = fr;
                 st.stencil_back = bk;
             }
-            (Err(e), _) | (_, Err(e)) => notes.push(format!("stencil not representable, test off: {e}")),
+            (Err(e), _) | (_, Err(e)) => {
+                notes.push(format!("stencil not representable, test off: {e}"))
+            }
         }
     }
     let cull_front = mode & 1 != 0;
@@ -339,8 +433,19 @@ pub fn decode(r: &RegFile, oracle: Option<&psvi_oracle::OpRecord>, depth: DepthT
         let constant = bias_constant(offset, r.cx(PA_SU_POLY_OFFSET_DB_FMT_CNTL), depth.format);
         st.depth_bias = [constant, f(r, PA_SU_POLY_OFFSET_CLAMP), scale / 16.0];
     }
-    st.blend_constants = [f(r, CB_BLEND_RED), f(r, CB_BLEND_RED + 1), f(r, CB_BLEND_RED + 2), f(r, CB_BLEND_RED + 3)];
-    Decoded { state: st, viewport, scissor, notes, scissor_mismatch }
+    st.blend_constants = [
+        f(r, CB_BLEND_RED),
+        f(r, CB_BLEND_RED + 1),
+        f(r, CB_BLEND_RED + 2),
+        f(r, CB_BLEND_RED + 3),
+    ];
+    Decoded {
+        state: st,
+        viewport,
+        scissor,
+        notes,
+        scissor_mismatch,
+    }
 }
 
 #[cfg(test)]
@@ -348,7 +453,10 @@ mod tests {
     use super::*;
 
     fn regs(set: &[(u32, u32)]) -> RegFile {
-        let mut r = RegFile { cx: vec![0; 0x400], ..Default::default() };
+        let mut r = RegFile {
+            cx: vec![0; 0x400],
+            ..Default::default()
+        };
         for &(o, v) in set {
             r.cx[o as usize] = v;
         }
@@ -369,14 +477,38 @@ mod tests {
             (PA_SC_CLIPRECT_RULE, 0xffff),
         ]);
         let s = final_scissor(&r, (2560, 1440), 0, &mut Vec::new());
-        assert_eq!(s, Sc { l: 25, t: 15, r: 125, b: 65 });
+        assert_eq!(
+            s,
+            Sc {
+                l: 25,
+                t: 15,
+                r: 125,
+                b: 65
+            }
+        );
         // Never-written window scissor BR / clip rule (raw 0) stand for the reset values.
         let mut r0 = r.clone();
         r0.cx[PA_SC_CLIPRECT_RULE as usize] = 0;
         r0.cx[PA_SC_WINDOW_SCISSOR_TL as usize + 1] = 0;
-        assert_eq!(final_scissor(&r0, (2560, 1440), 0, &mut Vec::new()), Sc { l: 25, t: 15, r: 125, b: 65 });
+        assert_eq!(
+            final_scissor(&r0, (2560, 1440), 0, &mut Vec::new()),
+            Sc {
+                l: 25,
+                t: 15,
+                r: 125,
+                b: 65
+            }
+        );
         // Clamp to the extent, and empty rectangles collapse.
-        assert_eq!(final_scissor(&r, (100, 40), 0, &mut Vec::new()), Sc { l: 25, t: 15, r: 100, b: 40 });
+        assert_eq!(
+            final_scissor(&r, (100, 40), 0, &mut Vec::new()),
+            Sc {
+                l: 25,
+                t: 15,
+                r: 100,
+                b: 40
+            }
+        );
     }
 
     #[test]
@@ -396,7 +528,13 @@ mod tests {
         let k = stencil_face(3, [1, 3, 5], 0, 0xff, 0, 1).unwrap();
         assert_eq!((k.fail_op, k.pass_op, k.depth_fail_op), (0, 0, 0));
         // Unorm 24-bit bias: 2^(24-24) = 1.
-        assert_eq!(bias_constant(3.0, (-24i8) as u8 as u32, vk::Format::D24_UNORM_S8_UINT), 3.0);
-        assert_eq!(bias_constant(3.0, 0x100, vk::Format::D24_UNORM_S8_UINT), 3.0);
+        assert_eq!(
+            bias_constant(3.0, (-24i8) as u8 as u32, vk::Format::D24_UNORM_S8_UINT),
+            3.0
+        );
+        assert_eq!(
+            bias_constant(3.0, 0x100, vk::Format::D24_UNORM_S8_UINT),
+            3.0
+        );
     }
 }

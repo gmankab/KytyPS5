@@ -10,8 +10,9 @@
 //! the capture's write-back). Textures are a separate step ([`crate::tex`]).
 
 use psvi_pipeline::layout::{
-    self as pl, KIND_BDA_PAGETABLE, KIND_BUFFERS, KIND_FAULT_BUFFER, KIND_FIRST_IMAGE, KIND_FLATTENED_SRT, KIND_GDS,
-    KIND_SAMPLERS, KIND_SHADER_DATA, KIND_SHARED_MEMORY, PUSH_NO_START, Stage,
+    self as pl, KIND_BDA_PAGETABLE, KIND_BUFFERS, KIND_FAULT_BUFFER, KIND_FIRST_IMAGE,
+    KIND_FLATTENED_SRT, KIND_GDS, KIND_SAMPLERS, KIND_SHADER_DATA, KIND_SHARED_MEMORY,
+    PUSH_NO_START, Stage,
 };
 use psvi_record::input::{Desc, DescKind, ImageUseLayout};
 use psvi_resolve::output::StageBinding;
@@ -44,7 +45,11 @@ pub struct Arena {
 
 impl Arena {
     pub fn new(align: u64) -> Self {
-        Self { bytes: Vec::new(), align: align.max(16), guest: Vec::new() }
+        Self {
+            bytes: Vec::new(),
+            align: align.max(16),
+            guest: Vec::new(),
+        }
     }
     /// Appends `data` at an aligned offset (at least 16 bytes reserved); returns (offset, range).
     pub fn put(&mut self, data: &[u8]) -> (u64, u64) {
@@ -58,7 +63,11 @@ impl Arena {
     /// Returns (offset, bytes, shared).
     pub fn put_guest(&mut self, address: u64, data: &[u8]) -> (u64, u64, bool) {
         let n = data.len() as u64;
-        if let Some(&(a, _, o)) = self.guest.iter().find(|(a, l, _)| address >= *a && address + n <= a + l) {
+        if let Some(&(a, _, o)) = self
+            .guest
+            .iter()
+            .find(|(a, l, _)| address >= *a && address + n <= a + l)
+        {
             let off = o + (address - a);
             return (off, n.max(16).min((self.bytes.len() as u64) - off), true);
         }
@@ -72,7 +81,10 @@ impl Arena {
     }
     /// Arena offset of a guest range that is already in the arena.
     pub fn find_guest(&self, address: u64, len: u64) -> Option<u64> {
-        self.guest.iter().find(|(a, l, _)| address >= *a && address + len <= a + l).map(|(a, _, o)| o + (address - a))
+        self.guest
+            .iter()
+            .find(|(a, l, _)| address >= *a && address + len <= a + l)
+            .map(|(a, _, o)| o + (address - a))
     }
     pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {
         let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -133,12 +145,24 @@ fn stage_of(raw: u32) -> Result<Stage, Error> {
 }
 
 /// `BufferBindingSize` + the clamps of `FindBuffers` (unbounded V#s, unreadable memory).
-fn binding_size(b: &crate::modules::Buf, v: &[u32; 4], raw_size: u64, mem: &dyn GuestRead, addr: u64) -> u64 {
+fn binding_size(
+    b: &crate::modules::Buf,
+    v: &[u32; 4],
+    raw_size: u64,
+    mem: &dyn GuestRead,
+    addr: u64,
+) -> u64 {
     let stride = (v[1] >> 16) & 0x3fff;
     let oob = (v[3] >> 28) & 3;
     let scalar = b.flags & psvi_shader::BUFFER_SCALAR != 0;
     let written = b.flags & psvi_shader::BUFFER_WRITTEN != 0;
-    if b.packed_stride & RUNTIME_STRIDE != 0 && b.indirect_root == u32::MAX && !scalar && !written && stride == 0 && oob == 0 {
+    if b.packed_stride & RUNTIME_STRIDE != 0
+        && b.indirect_root == u32::MAX
+        && !scalar
+        && !written
+        && stride == 0
+        && oob == 0
+    {
         return 0;
     }
     let mut size = raw_size;
@@ -159,7 +183,12 @@ fn binding_size(b: &crate::modules::Buf, v: &[u32; 4], raw_size: u64, mem: &dyn 
 }
 
 /// Materialises one stage.
-pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn GuestRead) -> Result<StageDescs, Error> {
+pub fn stage_descs(
+    sb: &StageBinding,
+    m: &ModFacts,
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+) -> Result<StageDescs, Error> {
     let stage = stage_of(m.info.stage)?;
     let info = &m.info;
     let counts = &info.descriptor_counts;
@@ -171,7 +200,12 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
     let mut shader_data: Vec<u32> = m
         .user_data_registers
         .iter()
-        .map(|&r| sb.user_data.get(r.wrapping_sub(base) as usize).copied().unwrap_or(0))
+        .map(|&r| {
+            sb.user_data
+                .get(r.wrapping_sub(base) as usize)
+                .copied()
+                .unwrap_or(0)
+        })
         .collect();
     shader_data.resize(info.shader_data_dwords as usize, 0);
     let mem_off = info.memory_offset_dword as usize;
@@ -184,7 +218,12 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
     // ---- buffers (FindBuffers / RebindBuffers) ----
     let mut buf_desc: Vec<Option<(u64, u64)>> = vec![None; nbuf as usize];
     if sb.buffers.len() < m.buffers.len() {
-        out.notes.push(format!("slot {}: resolve gave {} buffers, module has {}", sb.slot, sb.buffers.len(), m.buffers.len()));
+        out.notes.push(format!(
+            "slot {}: resolve gave {} buffers, module has {}",
+            sb.slot,
+            sb.buffers.len(),
+            m.buffers.len()
+        ));
     }
     for (i, b) in m.buffers.iter().enumerate() {
         let idx = b.descriptor_index;
@@ -192,21 +231,37 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
             continue;
         }
         if idx >= nbuf {
-            return Err(Error::Input(format!("buffer {i} descriptor index {idx} >= {nbuf}")));
+            return Err(Error::Input(format!(
+                "buffer {i} descriptor index {idx} >= {nbuf}"
+            )));
         }
-        let Some(bb) = sb.buffers.get(i) else { continue };
-        let size = if bb.range.address == 0 { 0 } else { binding_size(b, &bb.vsharp, bb.range.bytes, mem, bb.range.address) };
+        let Some(bb) = sb.buffers.get(i) else {
+            continue;
+        };
+        let size = if bb.range.address == 0 {
+            0
+        } else {
+            binding_size(b, &bb.vsharp, bb.range.bytes, mem, bb.range.address)
+        };
         if size == 0 {
             // Null binding: reads zero, drops writes (size word 0).
             continue;
         }
         let mut data = vec![0u8; size as usize];
         if !mem.read(bb.range.address, &mut data) {
-            out.notes.push(format!("slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable", sb.slot, bb.range.address));
+            out.notes.push(format!(
+                "slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable",
+                sb.slot, bb.range.address
+            ));
         }
         let (off, range, _) = arena.put_guest(bb.range.address, &data);
         buf_desc[idx as usize] = Some((off, range));
-        out.buffers.push(BoundBuffer { guest: bb.range.address, bytes: size, arena_offset: off, written: b.flags & psvi_shader::BUFFER_WRITTEN != 0 });
+        out.buffers.push(BoundBuffer {
+            guest: bb.range.address,
+            bytes: size,
+            arena_offset: off,
+            written: b.flags & psvi_shader::BUFFER_WRITTEN != 0,
+        });
         if let Some(w) = shader_data.get_mut(mem_size + idx as usize) {
             *w = size as u32;
         }
@@ -235,33 +290,85 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
                         Some(r) => r,
                         None => arena.put(&[0u8; 16]),
                     };
-                    out.descs.push(Desc { binding, element: e as u16, kind: DescKind::Buffer { res: ARENA, offset, range } });
+                    out.descs.push(Desc {
+                        binding,
+                        element: e as u16,
+                        kind: DescKind::Buffer {
+                            res: ARENA,
+                            offset,
+                            range,
+                        },
+                    });
                 }
             }
             KIND_FLATTENED_SRT => {
                 let (offset, range) = arena.put_words(&sb.flat_srt);
-                out.descs.push(Desc { binding, element: 0, kind: DescKind::Buffer { res: ARENA, offset, range } });
+                out.descs.push(Desc {
+                    binding,
+                    element: 0,
+                    kind: DescKind::Buffer {
+                        res: ARENA,
+                        offset,
+                        range,
+                    },
+                });
             }
             KIND_SHADER_DATA => {
                 // Filled after the loop (shader data is final only then); placeholder index.
-                out.descs.push(Desc { binding, element: 0, kind: DescKind::Buffer { res: ARENA, offset: u64::MAX, range: 0 } });
+                out.descs.push(Desc {
+                    binding,
+                    element: 0,
+                    kind: DescKind::Buffer {
+                        res: ARENA,
+                        offset: u64::MAX,
+                        range: 0,
+                    },
+                });
             }
             KIND_SAMPLERS => {
                 for (e, s) in m.samplers.iter().enumerate().take(count as usize) {
-                    let ssharp = sb.samplers.get(s.snapshot_index as usize).copied().unwrap_or([0; 4]);
-                    out.samplers.push(SamplerReq { desc: out.descs.len(), ssharp, flags: s.flags });
-                    out.descs.push(Desc { binding, element: e as u16, kind: DescKind::Sampler { sampler: u32::MAX } });
+                    let ssharp = sb
+                        .samplers
+                        .get(s.snapshot_index as usize)
+                        .copied()
+                        .unwrap_or([0; 4]);
+                    out.samplers.push(SamplerReq {
+                        desc: out.descs.len(),
+                        ssharp,
+                        flags: s.flags,
+                    });
+                    out.descs.push(Desc {
+                        binding,
+                        element: e as u16,
+                        kind: DescKind::Sampler { sampler: u32::MAX },
+                    });
                 }
             }
             KIND_BDA_PAGETABLE | KIND_FAULT_BUFFER => {
                 // The reference binds the whole page table / fault bitmap (descriptors.cpp
                 // CommitBindings); the buffers are created at device time.
-                let res = if kind == KIND_BDA_PAGETABLE { PAGE_TABLE } else { FAULT_BUFFER };
+                let res = if kind == KIND_BDA_PAGETABLE {
+                    PAGE_TABLE
+                } else {
+                    FAULT_BUFFER
+                };
                 out.page_table = true;
-                out.descs.push(Desc { binding, element: 0, kind: DescKind::Buffer { res, offset: 0, range: WHOLE } });
+                out.descs.push(Desc {
+                    binding,
+                    element: 0,
+                    kind: DescKind::Buffer {
+                        res,
+                        offset: 0,
+                        range: WHOLE,
+                    },
+                });
             }
             KIND_GDS | KIND_SHARED_MEMORY => {
-                return Err(Error::Input(format!("slot {}: binding kind {} not wired yet", sb.slot, pl::kind_name(kind))));
+                return Err(Error::Input(format!(
+                    "slot {}: binding kind {} not wired yet",
+                    sb.slot,
+                    pl::kind_name(kind)
+                )));
             }
             k if (KIND_FIRST_IMAGE..KIND_SAMPLERS).contains(&k) => {
                 let storage = pl::descriptor_class(k) == Some(pl::DescriptorClass::StorageImage);
@@ -272,28 +379,69 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
                         continue;
                     }
                     let Some(ib) = sb.images.get(ri) else {
-                        return Err(Error::Input(format!("slot {}: image {ri} missing in resolve output", sb.slot)));
+                        return Err(Error::Input(format!(
+                            "slot {}: image {ri} missing in resolve output",
+                            sb.slot
+                        )));
                     };
                     for mip in 0..r.mip_count.max(1) {
                         let e = r.descriptor_index + mip;
                         if (e as usize) < placed.len() {
                             placed[e as usize] = true;
-                            out.images.push(ImageReq { desc: out.descs.len(), tsharp: ib.tsharp, dword_count: ib.dword_count, storage, mip, resource: *r });
-                            let kind = if storage { DescKind::StorageImage { view: u32::MAX } } else { DescKind::SampledImage { view: u32::MAX, layout: ImageUseLayout::ShaderReadOnly } };
-                            out.descs.push(Desc { binding, element: e as u16, kind });
+                            out.images.push(ImageReq {
+                                desc: out.descs.len(),
+                                tsharp: ib.tsharp,
+                                dword_count: ib.dword_count,
+                                storage,
+                                mip,
+                                resource: *r,
+                            });
+                            let kind = if storage {
+                                DescKind::StorageImage { view: u32::MAX }
+                            } else {
+                                DescKind::SampledImage {
+                                    view: u32::MAX,
+                                    layout: ImageUseLayout::ShaderReadOnly,
+                                }
+                            };
+                            out.descs.push(Desc {
+                                binding,
+                                element: e as u16,
+                                kind,
+                            });
                         }
                     }
                 }
                 if placed.iter().any(|p| !p) {
-                    out.notes.push(format!("slot {}: image binding kind {k} has unplaced elements", sb.slot));
+                    out.notes.push(format!(
+                        "slot {}: image binding kind {k} has unplaced elements",
+                        sb.slot
+                    ));
                 }
             }
-            _ => return Err(Error::Input(format!("slot {}: binding kind {kind} unknown", sb.slot))),
+            _ => {
+                return Err(Error::Input(format!(
+                    "slot {}: binding kind {kind} unknown",
+                    sb.slot
+                )));
+            }
         }
     }
-    if let Some(d) = out.descs.iter_mut().find(|d| matches!(d.kind, DescKind::Buffer { offset: u64::MAX, .. })) {
+    if let Some(d) = out.descs.iter_mut().find(|d| {
+        matches!(
+            d.kind,
+            DescKind::Buffer {
+                offset: u64::MAX,
+                ..
+            }
+        )
+    }) {
         let (offset, range) = arena.put_words(&shader_data);
-        d.kind = DescKind::Buffer { res: ARENA, offset, range };
+        d.kind = DescKind::Buffer {
+            res: ARENA,
+            offset,
+            range,
+        };
     }
     if info.push_data_start_dword != PUSH_NO_START {
         out.push = Some((info.push_data_start_dword, shader_data));
@@ -315,7 +463,11 @@ pub fn vertex_buffers(
     let nb = vi.binding_count as usize;
     let na = (vi.attribute_count as usize).min(resources.len());
     if (vi.attribute_count as usize) > resources.len() {
-        return Err(Error::Input(format!("vertex input has {} attributes, resolve gave {} fetch resources", vi.attribute_count, resources.len())));
+        return Err(Error::Input(format!(
+            "vertex input has {} attributes, resolve gave {} fetch resources",
+            vi.attribute_count,
+            resources.len()
+        )));
     }
     let mut out = Vec::with_capacity(nb);
     for b in 0..nb {
@@ -331,7 +483,11 @@ pub fn vertex_buffers(
             let records = u64::from(r[2]);
             let bb = rbase.wrapping_sub(u64::from(a.offset));
             base = Some(base.map_or(bb, |x: u64| x.min(bb)));
-            let s = if stride != 0 || records == 0 { stride * records } else { records.max(u64::from(a.offset) + 16) };
+            let s = if stride != 0 || records == 0 {
+                stride * records
+            } else {
+                records.max(u64::from(a.offset) + 16)
+            };
             size = size.max(s);
         }
         let size = size.min(MAX_BUFFER);
@@ -339,7 +495,9 @@ pub fn vertex_buffers(
             Some(g) if g != 0 && size != 0 => {
                 let mut data = vec![0u8; size as usize];
                 if !mem.read(g, &mut data) {
-                    return Err(Error::Input(format!("vertex binding {b}: guest range {g:#x}+{size:#x} unreadable")));
+                    return Err(Error::Input(format!(
+                        "vertex binding {b}: guest range {g:#x}+{size:#x} unreadable"
+                    )));
                 }
                 let (o, n, _) = arena.put_guest(g, &data);
                 (o, n, g)
@@ -349,7 +507,15 @@ pub fn vertex_buffers(
                 (o, n, 0)
             }
         };
-        out.push((off, BoundBuffer { guest, bytes, arena_offset: off, written: false }));
+        out.push((
+            off,
+            BoundBuffer {
+                guest,
+                bytes,
+                arena_offset: off,
+                written: false,
+            },
+        ));
     }
     Ok(out)
 }
@@ -378,10 +544,22 @@ mod tests {
 
     #[test]
     fn vertex_binding_base_is_resource_minus_offset() {
-        let mut vi = psvi_pipeline::key::VertexInputState { binding_count: 1, attribute_count: 2, ..Default::default() };
+        let mut vi = psvi_pipeline::key::VertexInputState {
+            binding_count: 1,
+            attribute_count: 2,
+            ..Default::default()
+        };
         vi.bindings[0].stride = 16;
-        vi.attributes[0] = psvi_pipeline::key::VertexAttribute { offset: 0, binding: 0, format: 0 };
-        vi.attributes[1] = psvi_pipeline::key::VertexAttribute { offset: 8, binding: 0, format: 0 };
+        vi.attributes[0] = psvi_pipeline::key::VertexAttribute {
+            offset: 0,
+            binding: 0,
+            format: 0,
+        };
+        vi.attributes[1] = psvi_pipeline::key::VertexAttribute {
+            offset: 8,
+            binding: 0,
+            format: 0,
+        };
         // Two V#s into one interleaved buffer at 0x2000: stride 16, 4 records.
         let v = |base: u64| [base as u32, ((base >> 32) as u32) | (16 << 16), 4, 0];
         let mut a = Arena::new(256);
@@ -390,6 +568,18 @@ mod tests {
         assert_eq!(out[0].1.guest, 0x2000);
         assert_eq!(out[0].1.bytes, 64);
         // Unreadable memory is refused, not bound.
-        assert!(vertex_buffers(&[v(0x10)], &{ let mut x = vi; x.attribute_count = 1; x }, &mut a, &Mem).is_err());
+        assert!(
+            vertex_buffers(
+                &[v(0x10)],
+                &{
+                    let mut x = vi;
+                    x.attribute_count = 1;
+                    x
+                },
+                &mut a,
+                &Mem
+            )
+            .is_err()
+        );
     }
 }

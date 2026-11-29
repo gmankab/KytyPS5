@@ -11,7 +11,9 @@
 //!   otherwise the op is rejected ([`Reject::UnguardedIndirect`]).
 
 use psvi_plan::model::{AccessKind, PlanInput, Range, ResourceId};
-use psvi_vk::indirect::{self, DispatchIndirect, DrawIndexedIndirect, DrawIndirect, IndirectLimits};
+use psvi_vk::indirect::{
+    self, DispatchIndirect, DrawIndexedIndirect, DrawIndirect, IndirectLimits,
+};
 
 /// CPU access to the contents of host-readable buffers (indirect argument validation).
 pub trait HostBuffers: Sync {
@@ -81,7 +83,9 @@ impl GpuWrites {
                 continue;
             }
             match a.range {
-                Range::Buffer { offset, len } => w.ranges.push((a.res, offset, offset.saturating_add(len))),
+                Range::Buffer { offset, len } => {
+                    w.ranges.push((a.res, offset, offset.saturating_add(len)))
+                }
                 Range::Memory => w.wildcard = true,
                 _ => {}
             }
@@ -93,7 +97,11 @@ impl GpuWrites {
     #[must_use]
     pub fn writes(&self, res: ResourceId, offset: u64, len: u64) -> bool {
         let end = offset.saturating_add(len);
-        self.wildcard || self.ranges.iter().any(|&(r, s, e)| r == res && s < end && offset < e)
+        self.wildcard
+            || self
+                .ranges
+                .iter()
+                .any(|&(r, s, e)| r == res && s < end && offset < e)
     }
 }
 
@@ -118,13 +126,20 @@ pub fn indirect_draw(
     indexed: bool,
     index_capacity: Option<u64>,
 ) -> Result<bool, Reject> {
-    let rec = if indexed { indirect::DRAW_INDEXED_RECORD_SIZE } else { indirect::DRAW_RECORD_SIZE };
+    let rec = if indexed {
+        indirect::DRAW_INDEXED_RECORD_SIZE
+    } else {
+        indirect::DRAW_RECORD_SIZE
+    };
     let stride = if count <= 1 { stride.max(rec) } else { stride };
-    indirect::check_indirect_call(size, offset, count, stride, rec, limits.max_draw_count).map_err(|_| Reject::BadIndirectCall)?;
+    indirect::check_indirect_call(size, offset, count, stride, rec, limits.max_draw_count)
+        .map_err(|_| Reject::BadIndirectCall)?;
     if guarded {
         return Ok(false);
     }
-    let Some(h) = host.filter(|_| host_readable) else { return Err(Reject::UnguardedIndirect) };
+    let Some(h) = host.filter(|_| host_readable) else {
+        return Err(Reject::UnguardedIndirect);
+    };
     let mut l = *limits;
     l.index_capacity = index_capacity;
     let mut buf = [0u8; 20];
@@ -136,10 +151,21 @@ pub fn indirect_draw(
         }
         let w = |k: usize| u32::from_le_bytes([b[k * 4], b[k * 4 + 1], b[k * 4 + 2], b[k * 4 + 3]]);
         let ok = if indexed {
-            let d = DrawIndexedIndirect { index_count: w(0), instance_count: w(1), first_index: w(2), vertex_offset: w(3) as i32, first_instance: w(4) };
+            let d = DrawIndexedIndirect {
+                index_count: w(0),
+                instance_count: w(1),
+                first_index: w(2),
+                vertex_offset: w(3) as i32,
+                first_instance: w(4),
+            };
             indirect::validate_draw_indexed(&d, &l).is_ok()
         } else {
-            let d = DrawIndirect { vertex_count: w(0), instance_count: w(1), first_vertex: w(2), first_instance: w(3) };
+            let d = DrawIndirect {
+                vertex_count: w(0),
+                instance_count: w(1),
+                first_vertex: w(2),
+                first_instance: w(3),
+            };
             indirect::validate_draw(&d, &l).is_ok()
         };
         if !ok {
@@ -150,20 +176,34 @@ pub fn indirect_draw(
 }
 
 /// Checks an indirect dispatch call and its record (as [`indirect_draw`]).
-pub fn indirect_dispatch(limits: &IndirectLimits, host: Option<&dyn HostBuffers>, res: ResourceId, size: u64, host_readable: bool, guarded: bool, offset: u64) -> Result<bool, Reject> {
+pub fn indirect_dispatch(
+    limits: &IndirectLimits,
+    host: Option<&dyn HostBuffers>,
+    res: ResourceId,
+    size: u64,
+    host_readable: bool,
+    guarded: bool,
+    offset: u64,
+) -> Result<bool, Reject> {
     if offset % 4 != 0 || !range_ok(offset, u64::from(indirect::DISPATCH_RECORD_SIZE), size) {
         return Err(Reject::BadIndirectCall);
     }
     if guarded {
         return Ok(false);
     }
-    let Some(h) = host.filter(|_| host_readable) else { return Err(Reject::UnguardedIndirect) };
+    let Some(h) = host.filter(|_| host_readable) else {
+        return Err(Reject::UnguardedIndirect);
+    };
     let mut b = [0u8; 12];
     if !h.read(res, offset, &mut b) {
         return Err(Reject::BadIndirectRecord);
     }
     let w = |k: usize| u32::from_le_bytes([b[k * 4], b[k * 4 + 1], b[k * 4 + 2], b[k * 4 + 3]]);
-    let d = DispatchIndirect { x: w(0), y: w(1), z: w(2) };
+    let d = DispatchIndirect {
+        x: w(0),
+        y: w(1),
+        z: w(2),
+    };
     indirect::validate_dispatch(&d, limits).map_err(|_| Reject::BadIndirectRecord)?;
     Ok(true)
 }
@@ -223,16 +263,40 @@ mod tests {
             v.extend_from_slice(&w.to_le_bytes());
         }
         let m = Mem(v);
-        assert_eq!(indirect_draw(&l, Some(&m), 0, 32, true, false, 0, 1, 16, false, None), Ok(true));
-        assert_eq!(indirect_draw(&l, Some(&m), 0, 32, true, false, 16, 1, 16, false, None), Err(Reject::BadIndirectRecord));
-        assert_eq!(indirect_draw(&l, Some(&m), 0, 32, true, false, 0, 3, 16, false, None), Err(Reject::BadIndirectCall));
+        assert_eq!(
+            indirect_draw(&l, Some(&m), 0, 32, true, false, 0, 1, 16, false, None),
+            Ok(true)
+        );
+        assert_eq!(
+            indirect_draw(&l, Some(&m), 0, 32, true, false, 16, 1, 16, false, None),
+            Err(Reject::BadIndirectRecord)
+        );
+        assert_eq!(
+            indirect_draw(&l, Some(&m), 0, 32, true, false, 0, 3, 16, false, None),
+            Err(Reject::BadIndirectCall)
+        );
         // Not CPU-readable (or written by the frame): only a guard buffer is accepted.
-        assert_eq!(indirect_draw(&l, Some(&m), 0, 32, false, false, 16, 1, 16, false, None), Err(Reject::UnguardedIndirect));
-        assert_eq!(indirect_draw(&l, Some(&m), 0, 32, false, true, 16, 1, 16, false, None), Ok(false));
-        assert_eq!(indirect_draw(&l, None, 0, 32, true, false, 2, 1, 16, false, None), Err(Reject::BadIndirectCall));
-        assert_eq!(indirect_dispatch(&l, None, 0, 12, false, false, 0), Err(Reject::UnguardedIndirect));
+        assert_eq!(
+            indirect_draw(&l, Some(&m), 0, 32, false, false, 16, 1, 16, false, None),
+            Err(Reject::UnguardedIndirect)
+        );
+        assert_eq!(
+            indirect_draw(&l, Some(&m), 0, 32, false, true, 16, 1, 16, false, None),
+            Ok(false)
+        );
+        assert_eq!(
+            indirect_draw(&l, None, 0, 32, true, false, 2, 1, 16, false, None),
+            Err(Reject::BadIndirectCall)
+        );
+        assert_eq!(
+            indirect_dispatch(&l, None, 0, 12, false, false, 0),
+            Err(Reject::UnguardedIndirect)
+        );
         assert!(indirect_dispatch(&l, None, 0, 12, false, true, 0).is_ok());
-        assert_eq!(indirect_dispatch(&l, None, 0, 12, false, true, 4), Err(Reject::BadIndirectCall));
+        assert_eq!(
+            indirect_dispatch(&l, None, 0, 12, false, true, 4),
+            Err(Reject::BadIndirectCall)
+        );
         assert!(dispatch_counts(&l, 70000, 1, 1).is_err());
     }
 }

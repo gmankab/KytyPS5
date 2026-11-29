@@ -85,12 +85,20 @@ impl MeshLaunch {
     }
     pub fn input_primitive_count(&self, vertices: u32) -> u32 {
         let s = self.input_primitive_size();
-        if vertices < s { 0 } else { (vertices - s) / self.input_primitive_step() + 1 }
+        if vertices < s {
+            0
+        } else {
+            (vertices - s) / self.input_primitive_step() + 1
+        }
     }
     /// Mesh workgroups for `vertices` input vertices (indices).
     pub fn groups(&self, vertices: u32) -> u32 {
         let p = self.input_primitive_count(vertices);
-        if p == 0 || self.primitives_per_group == 0 { 0 } else { (p - 1) / self.primitives_per_group + 1 }
+        if p == 0 || self.primitives_per_group == 0 {
+            0
+        } else {
+            (p - 1) / self.primitives_per_group + 1
+        }
     }
 }
 
@@ -110,7 +118,12 @@ pub fn mesh_from_static_key(k: &[u32]) -> (Option<MeshLaunch>, u32) {
     }
     let m = &k[i..i + 15];
     (
-        Some(MeshLaunch { input_primitive: m[5], primitives_per_group: m[7], fast_launch: m[12] != 0, indirect_buffer: indirect & (1 << 17) != 0 }),
+        Some(MeshLaunch {
+            input_primitive: m[5],
+            primitives_per_group: m[7],
+            fast_launch: m[12] != 0,
+            indirect_buffer: indirect & (1 << 17) != 0,
+        }),
         clip_planes,
     )
 }
@@ -132,7 +145,9 @@ fn apply_cp(map: &GuestMap<'_>, w: &CpWrite) -> Option<(u64, u64)> {
             Some((*address, bytes.len() as u64))
         }
         CpWrite::Fill { dst, value, bytes } => {
-            let b: Vec<u8> = (0..*bytes as usize).map(|i| value.to_le_bytes()[i % 4]).collect();
+            let b: Vec<u8> = (0..*bytes as usize)
+                .map(|i| value.to_le_bytes()[i % 4])
+                .collect();
             map.write(*dst, &b);
             Some((*dst, u64::from(*bytes)))
         }
@@ -161,11 +176,16 @@ pub fn drive<'c>(
 ) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
     // ---- scan ----
-    let events = psvi_scan::capture::intake_events(cap).map_err(|e| Error::Stage(format!("intake: {e}")))?;
+    let events =
+        psvi_scan::capture::intake_events(cap).map_err(|e| Error::Stage(format!("intake: {e}")))?;
     let mut ops: Vec<ScanOp> = Vec::new();
     let mut ud: Vec<u32> = Vec::new();
     let opts = psvi_scan::capture::RunOptions {
-        scan: psvi_scan::ScanConfig { hash_segments: false, self_containment: false, ..Default::default() },
+        scan: psvi_scan::ScanConfig {
+            hash_segments: false,
+            self_containment: false,
+            ..Default::default()
+        },
         max_frames: None,
         measure: false,
         replay_repeat: 1,
@@ -179,7 +199,9 @@ pub fn drive<'c>(
             keep.payload.clear();
             segs.push((ops.len(), keep));
         }
-        let call = events.get(out.segment.event_seq as usize).map_or(0, |e| e.origin);
+        let call = events
+            .get(out.segment.event_seq as usize)
+            .map_or(0, |e| e.origin);
         for op in &out.ops {
             let (snapshot, r) = match op {
                 Op::Draw(d) => (d.snapshot, d.user_data),
@@ -189,7 +211,15 @@ pub fn drive<'c>(
             let start = ud.len();
             let s = r.start as usize;
             ud.extend_from_slice(out.user_data.get(s..s + r.total() as usize).unwrap_or(&[]));
-            ops.push(ScanOp { frame, queue: out.segment.queue, call, op: *op, snapshot, ud_start: start, ud: r });
+            ops.push(ScanOp {
+                frame,
+                queue: out.segment.queue,
+                call,
+                op: *op,
+                snapshot,
+                ud_start: start,
+                ud: r,
+            });
         }
     })
     .map_err(|e| Error::Stage(format!("scan: {e}")))?;
@@ -207,7 +237,9 @@ pub fn drive<'c>(
         if !(r.is_draw() || r.is_dispatch()) {
             continue;
         }
-        if let Some(i) = by_packet.get_mut(&r.packet_addr).and_then(|q| q.pop_front())
+        if let Some(i) = by_packet
+            .get_mut(&r.packet_addr)
+            .and_then(|q| q.pop_front())
             && want.contains(&r.ordinal)
         {
             scan_of.insert(r.ordinal, i);
@@ -221,16 +253,22 @@ pub fn drive<'c>(
         }
     }
     let Some(&(_, last)) = targets.iter().max_by_key(|t| t.1) else {
-        return Err(Error::Stage("no scan op matches the pass's oracle ops".into()));
+        return Err(Error::Stage(
+            "no scan op matches the pass's oracle ops".into(),
+        ));
     };
     let first_target = targets.iter().map(|t| t.1).min().unwrap_or(0);
     let target_frame = ops[first_target].frame;
 
     // ---- memory pacing (the capture-replay model of psvi-resolve's harness) ----
-    let chain = chain::scan(cap, cap.num_calls(), None).map_err(|e| Error::Stage(format!("chain: {e}")))?;
+    let chain =
+        chain::scan(cap, cap.num_calls(), None).map_err(|e| Error::Stage(format!("chain: {e}")))?;
     let mut by_addr = chain.by_address();
-    let site_of: Vec<Option<usize>> =
-        ops.iter().take(last + 1).map(|o| by_addr.get_mut(&o.op.packet()).and_then(|q| q.pop_front())).collect();
+    let site_of: Vec<Option<usize>> = ops
+        .iter()
+        .take(last + 1)
+        .map(|o| by_addr.get_mut(&o.op.packet()).and_then(|q| q.pop_front()))
+        .collect();
     let waits = memory_waits(cap);
     let no_waits = Vec::new();
 
@@ -243,7 +281,8 @@ pub fn drive<'c>(
     }
     let mut snaps = SnapshotStore::default();
     let first_call = ops.first().map_or(0, |o| o.call);
-    let mut map = GuestMap::new(cap, first_call).map_err(|e| Error::Stage(format!("guest map: {e}")))?;
+    let mut map =
+        GuestMap::new(cap, first_call).map_err(|e| Error::Stage(format!("guest map: {e}")))?;
     let _ = psvi_shader::install_walker_fault_handler();
     let mut next_cp = 0usize;
     let mut next_seg = 0usize;
@@ -258,7 +297,11 @@ pub fn drive<'c>(
             next_seg += 1;
         }
         if op.frame != cur_frame {
-            let steps = op.frame.unwrap_or(0).saturating_sub(cur_frame.unwrap_or(0)).max(1);
+            let steps = op
+                .frame
+                .unwrap_or(0)
+                .saturating_sub(cur_frame.unwrap_or(0))
+                .max(1);
             for _ in 0..steps {
                 stage.suspend_point();
             }
@@ -272,13 +315,24 @@ pub fn drive<'c>(
         let site = site_of[i].map(|s| &chain.sites[s]);
         let want_call = match site {
             Some(s) => {
-                let q = if s.queue == 0 { 0 } else { s.queue.saturating_sub(0x20) + 1 };
-                late_ordinal(cap, waits.get(&q).unwrap_or(&no_waits), s.call, s.packets_before)
+                let q = if s.queue == 0 {
+                    0
+                } else {
+                    s.queue.saturating_sub(0x20) + 1
+                };
+                late_ordinal(
+                    cap,
+                    waits.get(&q).unwrap_or(&no_waits),
+                    s.call,
+                    s.packets_before,
+                )
             }
             None => op.call,
         };
         if want_call > map.ordinal() {
-            let pages = map.advance(want_call).map_err(|e| Error::Stage(format!("guest map advance: {e}")))?;
+            let pages = map
+                .advance(want_call)
+                .map_err(|e| Error::Stage(format!("guest map advance: {e}")))?;
             stage.cpu_wrote(&pages);
         }
         if let Some(si) = site_of[i] {
@@ -300,8 +354,10 @@ pub fn drive<'c>(
             counts: op.ud.counts,
         };
         let t_op = std::time::Instant::now();
-        let out = WalkerGuard::scoped(map.guard_counts(), &load, || stage.resolve_op(&reader, &inp))
-            .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
+        let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
+            stage.resolve_op(&reader, &inp)
+        })
+        .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
         let resolve_ns = t_op.elapsed().as_nanos() as u64;
         let Some(ordinal) = target else {
             resolved_before += 1;
@@ -309,12 +365,19 @@ pub fn drive<'c>(
         };
         let mut stage_errors = Vec::new();
         let (mut mesh, mut user_clip_planes) = (None, 0);
-        if let Some(st) = out.stages.iter().find(|s| s.desc.slot == 0 && matches!(op.op, Op::Draw(_))) {
+        if let Some(st) = out
+            .stages
+            .iter()
+            .find(|s| s.desc.slot == 0 && matches!(op.op, Op::Draw(_)))
+        {
             (mesh, user_clip_planes) = mesh_from_static_key(&st.desc.static_state);
         }
         for st in &out.stages {
             match &st.walk {
-                None => stage_errors.push((st.desc.slot, "no program (neither stored nor a call program)".to_string())),
+                None => stage_errors.push((
+                    st.desc.slot,
+                    "no program (neither stored nor a call program)".to_string(),
+                )),
                 Some(Err(e)) => stage_errors.push((st.desc.slot, e.clone())),
                 Some(Ok(_)) => {}
             }
@@ -333,5 +396,11 @@ pub fn drive<'c>(
         });
     }
     out_ops.sort_by_key(|o| o.ordinal);
-    Ok(Driven { ops: out_ops, map, scan_ops: ops.len(), resolved_before, notes })
+    Ok(Driven {
+        ops: out_ops,
+        map,
+        scan_ops: ops.len(),
+        resolved_before,
+        notes,
+    })
 }

@@ -28,18 +28,38 @@ pub struct SetPools<'d> {
 
 impl<'d> SetPools<'d> {
     pub fn new(device: &'d ash::Device) -> Self {
-        SetPools { device, pools: Mutex::new(Vec::new()) }
+        SetPools {
+            device,
+            pools: Mutex::new(Vec::new()),
+        }
     }
 
     fn new_pool(&self) -> Option<vk::DescriptorPool> {
         let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: PER_TYPE },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: PER_TYPE },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: PER_TYPE / 4 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: PER_TYPE / 4 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: PER_TYPE / 16 },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: PER_TYPE,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: PER_TYPE,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: PER_TYPE / 4,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: PER_TYPE / 4,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: PER_TYPE / 16,
+            },
         ];
-        let ci = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
+        let ci = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(SETS)
+            .pool_sizes(&sizes);
         // SAFETY: module contract; create info is a local.
         unsafe { self.device.create_descriptor_pool(&ci, None) }.ok()
     }
@@ -56,7 +76,9 @@ impl<'d> SetPools<'d> {
                 pools.push(self.new_pool()?);
             }
             let pool = *pools.last()?;
-            let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+            let ai = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts);
             // SAFETY: module contract (pool serialised by the lock, layout alive).
             if let Ok(s) = unsafe { self.device.allocate_descriptor_sets(&ai) } {
                 return s.first().copied();

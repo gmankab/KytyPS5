@@ -8,19 +8,28 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use psvi_capture::Capture;
 use psvi_ir::{DispatchKind, DrawKind, Op};
-use psvi_plan::model::{Access, AccessKind, Attachment, DepthUse, ImageRange, Layout, OpKind, Range, TargetSet, Usage, access_flags, aspect, shader};
+use psvi_plan::model::{
+    Access, AccessKind, Attachment, DepthUse, ImageRange, Layout, OpKind, Range, TargetSet, Usage,
+    access_flags, aspect, shader,
+};
 use psvi_plan::{Config as PlanConfig, Plan, PlanInput, Planner};
 use psvi_record::device::{ScopeEnd, device_info, with_pipeline_device};
-use psvi_record::input::{Copy, CopyRegion, DescKind, Dispatch, ImageUseLayout, DispatchArgs, Draw, DrawArgs, RecOp, RecordInput, Span};
+use psvi_record::guard::{GuardJob, SLOT_BYTES};
+use psvi_record::input::{
+    Copy, CopyRegion, DescKind, Dispatch, DispatchArgs, Draw, DrawArgs, ImageUseLayout, RecOp,
+    RecordInput, Span,
+};
 use psvi_record::pipelines::{BoundPipeline, PipelineSource, Slot, bound_from_built};
 use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView, ViewEntry};
 use psvi_record::{FrameIn, RecordConfig, RecordStage};
-use psvi_record::guard::{GuardJob, SLOT_BYTES};
 use psvi_resolve::output::OpClass;
 use psvi_resolve::programs::Programs;
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, Role};
-use psvi_vk::{Buffer, BufferDesc, Context, ContextConfig, DevicePolicy, Image, ImageDesc, ImageView, MemoryClass, ViewDesc};
+use psvi_vk::{
+    Buffer, BufferDesc, Context, ContextConfig, DevicePolicy, Image, ImageDesc, ImageView,
+    MemoryClass, ViewDesc,
+};
 
 use crate::bind::{self, ARENA, Arena, FAULT_BUFFER, GuestRead, PAGE_TABLE};
 use crate::gold::{self, StartSource};
@@ -138,9 +147,13 @@ fn vk_aspect(a: Aspect) -> u8 {
 
 fn format_aspects(f: vk::Format) -> u8 {
     match f {
-        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => aspect::DEPTH,
+        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => {
+            aspect::DEPTH
+        }
         vk::Format::S8_UINT => aspect::STENCIL,
-        vk::Format::D16_UNORM_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => aspect::DEPTH | aspect::STENCIL,
+        vk::Format::D16_UNORM_S8_UINT
+        | vk::Format::D24_UNORM_S8_UINT
+        | vk::Format::D32_SFLOAT_S8_UINT => aspect::DEPTH | aspect::STENCIL,
         _ => aspect::COLOR,
     }
 }
@@ -163,20 +176,44 @@ const TEX_IMG0: u32 = 3000;
 const TEX_VIEW0: u32 = 0;
 
 /// Runs one pass.
-pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, programs: &Programs, cfg: &RunConfig) -> Result<RunReport, Error> {
+pub fn run(
+    trace: &Trace,
+    oracle: &psvi_oracle::OracleDump,
+    cap: &Capture,
+    programs: &Programs,
+    cfg: &RunConfig,
+) -> Result<RunReport, Error> {
     let mut rep = RunReport::default();
-    let pass = gold::pass(trace, cfg.pass).ok_or_else(|| Error::Input(format!("no golden pass {}", cfg.pass)))?.clone();
+    let pass = gold::pass(trace, cfg.pass)
+        .ok_or_else(|| Error::Input(format!("no golden pass {}", cfg.pass)))?
+        .clone();
     let targets = gold::targets(&pass);
     let first = cfg.from.unwrap_or(cfg.pass).min(cfg.pass);
     let chain: Vec<psvi_trace::gold::GoldenPass> = trace
         .gold()
         .passes()
         .iter()
-        .filter(|p| p.kind == psvi_trace::gold::PassKind::Pass && p.frame == pass.frame && p.pass >= first && p.pass <= cfg.pass)
+        .filter(|p| {
+            p.kind == psvi_trace::gold::PassKind::Pass
+                && p.frame == pass.frame
+                && p.pass >= first
+                && p.pass <= cfg.pass
+        })
         .cloned()
         .collect();
-    let chain_ops = chain.first().map_or(pass.ops(), |c| c.ops().start..pass.ops().end);
-    rep.line(format!("pass {} (frame {}, frame pass {}): oracle ops {}..{} ({} ops), end {}", pass.pass, pass.frame, pass.frame_pass, pass.first_op, pass.last_op, pass.op_count(), pass.end.name()));
+    let chain_ops = chain
+        .first()
+        .map_or(pass.ops(), |c| c.ops().start..pass.ops().end);
+    rep.line(format!(
+        "pass {} (frame {}, frame pass {}): oracle ops {}..{} ({} ops), end {}",
+        pass.pass,
+        pass.frame,
+        pass.frame_pass,
+        pass.first_op,
+        pass.last_op,
+        pass.op_count(),
+        pass.end.name()
+    ));
     if targets.is_empty() {
         return Err(Error::Input("pass has no readable targets".into()));
     }
@@ -184,9 +221,22 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     // ---- scan + resolve ----
     let t = Instant::now();
     if chain.len() > 1 {
-        rep.line(format!("chain: executing passes {}..={} ({} passes, oracle ops {}..{})", first, cfg.pass, chain.len(), chain_ops.start, chain_ops.end));
+        rep.line(format!(
+            "chain: executing passes {}..={} ({} passes, oracle ops {}..{})",
+            first,
+            cfg.pass,
+            chain.len(),
+            chain_ops.start,
+            chain_ops.end
+        ));
     }
-    let driven = crate::drive::drive(cap, &oracle.ops, chain_ops.clone(), programs, cfg.resolve_prefix)?;
+    let driven = crate::drive::drive(
+        cap,
+        &oracle.ops,
+        chain_ops.clone(),
+        programs,
+        cfg.resolve_prefix,
+    )?;
     rep.line(format!(
         "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
         t.elapsed().as_secs_f64(),
@@ -214,7 +264,15 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     let mut chain_starts = Vec::new();
     let mut seen: Vec<(u64, u32, psvi_trace::gold::Aspect)> = Vec::new();
     for (ci, t) in &all_targets {
-        let k = (t.guest_address, if t.role == Role::Color { t.format } else { t.view_format }, t.aspect);
+        let k = (
+            t.guest_address,
+            if t.role == Role::Color {
+                t.format
+            } else {
+                t.view_format
+            },
+            t.aspect,
+        );
         if seen.contains(&k) {
             chain_starts.push(None);
             continue;
@@ -241,13 +299,26 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     }
 
     // The run's target images: one per (guest address, format); depth and stencil share one.
-    let tkey = |t: &psvi_trace::gold::GoldenTarget| (t.guest_address, if t.role == Role::Color { t.format } else { t.view_format }, t.role == Role::Color);
+    let tkey = |t: &psvi_trace::gold::GoldenTarget| {
+        (
+            t.guest_address,
+            if t.role == Role::Color {
+                t.format
+            } else {
+                t.view_format
+            },
+            t.role == Role::Color,
+        )
+    };
     let mut tlist: Vec<(u64, u32, bool)> = Vec::new();
     let mut trefs: Vec<crate::tex::TargetRef> = Vec::new();
     let mut tindex: Vec<usize> = Vec::new();
     for (ci, t) in &all_targets {
         let (a, f, color) = tkey(t);
-        let i = match tlist.iter().position(|x| x.0 == a && (x.1 == f || (!color && !x.2))) {
+        let i = match tlist
+            .iter()
+            .position(|x| x.0 == a && (x.1 == f || (!color && !x.2)))
+        {
             Some(i) => i,
             None => {
                 tlist.push((a, f, color));
@@ -257,7 +328,13 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     width: t.layout.width,
                     height: t.layout.height,
                     format: fmt,
-                    aspect: if color { aspect::COLOR } else if format_aspects(fmt) & aspect::DEPTH != 0 { aspect::DEPTH } else { aspect::STENCIL },
+                    aspect: if color {
+                        aspect::COLOR
+                    } else if format_aspects(fmt) & aspect::DEPTH != 0 {
+                        aspect::DEPTH
+                    } else {
+                        aspect::STENCIL
+                    },
                     users: Vec::new(),
                 });
                 tlist.len() - 1
@@ -310,7 +387,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
-            self.writes_memory || self.buffers.iter().any(|b| b.written && address < b.guest + b.bytes && b.guest < address + len)
+            self.writes_memory
+                || self
+                    .buffers
+                    .iter()
+                    .any(|b| b.written && address < b.guest + b.bytes && b.guest < address + len)
         }
     }
     let mut textures = Textures::default();
@@ -318,7 +399,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     let mut guard_slots: u32 = 0;
     // Frame mode: chain passes that cannot run (first reason); their targets come from golden.
     let mut skipped: Vec<Option<String>> = vec![None; chain.len()];
-    let chain_of = |ord: u64| chain.iter().position(|c| c.ops().contains(&ord)).unwrap_or(chain.len().saturating_sub(1));
+    let chain_of = |ord: u64| {
+        chain
+            .iter()
+            .position(|c| c.ops().contains(&ord))
+            .unwrap_or(chain.len().saturating_sub(1))
+    };
     for po in &driven.ops {
         let ci0 = chain_of(po.ordinal);
         if skipped[ci0].is_some() {
@@ -328,14 +414,23 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let orec = &oracle.ops[po.ordinal as usize];
             let ci = chain_of(po.ordinal);
             let Some(r) = &po.resolved else {
-                rep.line(format!("  op {}: zero-work (resolve skipped it)", po.ordinal));
+                rep.line(format!(
+                    "  op {}: zero-work (resolve skipped it)",
+                    po.ordinal
+                ));
                 return Ok(None);
             };
             if let Some(e) = &po.derive_error {
-                return Err(Error::Stage(format!("op {}: derive failed: {e}", po.ordinal)));
+                return Err(Error::Stage(format!(
+                    "op {}: derive failed: {e}",
+                    po.ordinal
+                )));
             }
             if !po.stage_errors.is_empty() || !r.unresolved.is_empty() {
-                return Err(Error::Stage(format!("op {}: unresolved {:?} {:?}", po.ordinal, po.stage_errors, r.unresolved)));
+                return Err(Error::Stage(format!(
+                    "op {}: unresolved {:?} {:?}",
+                    po.ordinal, po.stage_errors, r.unresolved
+                )));
             }
             let compute = matches!(r.class, OpClass::Dispatch { .. });
             let mut descs = Vec::new();
@@ -351,21 +446,36 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut program = 0u64;
             for sb in &r.stages {
                 let Some(mid) = sb.module_id else {
-                    return Err(Error::Stage(format!("op {} slot {}: no module in the store (needs a live translation)", po.ordinal, sb.slot)));
+                    return Err(Error::Stage(format!(
+                        "op {} slot {}: no module in the store (needs a live translation)",
+                        po.ordinal, sb.slot
+                    )));
                 };
                 stage_ids[sb.slot as usize] = mid;
                 if std::env::var_os("PSVI_FP_DUMP_SPIRV").is_some() {
-                    rep.line(format!("  op {} slot {} module {mid:016x}", po.ordinal, sb.slot));
+                    rep.line(format!(
+                        "  op {} slot {} module {mid:016x}",
+                        po.ordinal, sb.slot
+                    ));
                 }
                 let m = modules.get(programs.store(), mid)?.clone();
                 if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() && po.mesh.is_none() {
-                    return Err(Error::Stage(format!("op {} slot {}: mesh-shader module but no mesh launch info in the resolved stage", po.ordinal, sb.slot)));
+                    return Err(Error::Stage(format!(
+                        "op {} slot {}: mesh-shader module but no mesh launch info in the resolved stage",
+                        po.ordinal, sb.slot
+                    )));
                 }
                 if m.info.info_flags & (1 << 7) != 0 {
-                return Err(Error::Stage(format!("op {} slot {}: image heap (bindless T# table, set 1) not wired", po.ordinal, sb.slot)));
-            }
-            if m.info.mesh_task != 0 {
-                    return Err(Error::Stage(format!("op {} slot {}: module needs the task shader (refused: no task shaders)", po.ordinal, sb.slot)));
+                    return Err(Error::Stage(format!(
+                        "op {} slot {}: image heap (bindless T# table, set 1) not wired",
+                        po.ordinal, sb.slot
+                    )));
+                }
+                if m.info.mesh_task != 0 {
+                    return Err(Error::Stage(format!(
+                        "op {} slot {}: module needs the task shader (refused: no task shaders)",
+                        po.ordinal, sb.slot
+                    )));
                 }
                 if sb.slot == 3 {
                     rect = m.rect.clone();
@@ -375,25 +485,74 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 }
                 let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
                 if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
-                    rep.line(format!("  op {} slot {} user data {:x?} push {:x?} flat srt {:x?} descs {:?}", po.ordinal, sb.slot, sb.user_data, sd.push, &sb.flat_srt[..sb.flat_srt.len().min(24)], sd.descs));
+                    rep.line(format!(
+                        "  op {} slot {} user data {:x?} push {:x?} flat srt {:x?} descs {:?}",
+                        po.ordinal,
+                        sb.slot,
+                        sb.user_data,
+                        sd.push,
+                        &sb.flat_srt[..sb.flat_srt.len().min(24)],
+                        sd.descs
+                    ));
                     for b in &sd.buffers {
                         let o = b.arena_offset as usize;
                         let n = (b.bytes as usize).min(64);
-                        let w: Vec<String> = arena.bytes[o..o + n].chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
-                        rep.line(format!("  op {} slot {} buffer @ {:#x}+{:#x} written {}: {}", po.ordinal, sb.slot, b.guest, b.bytes, b.written, w.join(" ")));
+                        let w: Vec<String> = arena.bytes[o..o + n]
+                            .chunks_exact(4)
+                            .map(|c| {
+                                format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            })
+                            .collect();
+                        rep.line(format!(
+                            "  op {} slot {} buffer @ {:#x}+{:#x} written {}: {}",
+                            po.ordinal,
+                            sb.slot,
+                            b.guest,
+                            b.bytes,
+                            b.written,
+                            w.join(" ")
+                        ));
                     }
                 }
                 for n in &sd.notes {
                     rep.line(format!("  op {} {n}", po.ordinal));
                 }
-                let smask = if compute { shader::COMPUTE } else if sb.slot == 3 { shader::FRAGMENT } else { shader::PRE_RASTER };
+                let smask = if compute {
+                    shader::COMPUTE
+                } else if sb.slot == 3 {
+                    shader::FRAGMENT
+                } else {
+                    shader::PRE_RASTER
+                };
                 for ir in &sd.images {
-                    let v = textures.image(ir, trace, chain.get(ci).map_or(cfg.pass, |c| c.pass), &mut arena, &mem, &trefs, ci, cfg.frame.is_some()).map_err(|e| Error::Stage(format!("op {} slot {}: {e}", po.ordinal, sb.slot)))?;
+                    let v = textures
+                        .image(
+                            ir,
+                            trace,
+                            chain.get(ci).map_or(cfg.pass, |c| c.pass),
+                            &mut arena,
+                            &mem,
+                            &trefs,
+                            ci,
+                            cfg.frame.is_some(),
+                        )
+                        .map_err(|e| {
+                            Error::Stage(format!("op {} slot {}: {e}", po.ordinal, sb.slot))
+                        })?;
                     let depth = textures.images[textures.views[v].image].aspect != aspect::COLOR;
                     sd.descs[ir.desc].kind = if ir.storage {
-                        DescKind::StorageImage { view: TEX_VIEW0 + v as u32 }
+                        DescKind::StorageImage {
+                            view: TEX_VIEW0 + v as u32,
+                        }
                     } else {
-                        DescKind::SampledImage { view: TEX_VIEW0 + v as u32, layout: if depth { ImageUseLayout::DepthReadOnly } else { ImageUseLayout::ShaderReadOnly } }
+                        DescKind::SampledImage {
+                            view: TEX_VIEW0 + v as u32,
+                            layout: if depth {
+                                ImageUseLayout::DepthReadOnly
+                            } else {
+                                ImageUseLayout::ShaderReadOnly
+                            },
+                        }
                     };
                     views.push((v, smask));
                 }
@@ -404,7 +563,13 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if let Some((off, words)) = &sd.push {
                     let off = *off as usize;
                     if off + words.len() > 32 {
-                        return Err(Error::Input(format!("op {} slot {}: push data {}+{} > 32 dwords", po.ordinal, sb.slot, off, words.len())));
+                        return Err(Error::Input(format!(
+                            "op {} slot {}: push data {}+{} > 32 dwords",
+                            po.ordinal,
+                            sb.slot,
+                            off,
+                            words.len()
+                        )));
                     }
                     push[off..off + words.len()].copy_from_slice(words);
                     any_push = true;
@@ -426,7 +591,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 }
                 if po.user_clip_planes != 0 {
                     let n = (32 - po.user_clip_planes.leading_zeros()) as usize * 4;
-                    for (i, w) in push[PUSH_CLIP_PLANES..PUSH_CLIP_PLANES + n].iter_mut().enumerate() {
+                    for (i, w) in push[PUSH_CLIP_PLANES..PUSH_CLIP_PLANES + n]
+                        .iter_mut()
+                        .enumerate()
+                    {
                         *w = regs.cx(PA_CL_UCP_0_X + i as u32);
                     }
                     any_push = true;
@@ -439,7 +607,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 push.clear();
             }
             // An image bound as storage and sampled by the same op stays in GENERAL.
-            let storage_images: Vec<usize> = views.iter().filter(|(v, _)| textures.views[*v].storage).map(|(v, _)| textures.views[*v].image).collect();
+            let storage_images: Vec<usize> = views
+                .iter()
+                .filter(|(v, _)| textures.views[*v].storage)
+                .map(|(v, _)| textures.views[*v].image)
+                .collect();
             for d in descs.iter_mut() {
                 if let DescKind::SampledImage { view, layout } = &mut d.kind
                     && let Some(tv) = textures.views.get((*view - TEX_VIEW0) as usize)
@@ -459,19 +631,34 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 Op::Draw(d) => {
                     is_draw = true;
                     let Some(key) = keys.get(&orec.pipeline_key_hash).copied() else {
-                        return Err(Error::Stage(format!("op {}: oracle key {:016x} not in the store", po.ordinal, orec.pipeline_key_hash)));
+                        return Err(Error::Stage(format!(
+                            "op {}: oracle key {:016x} not in the store",
+                            po.ordinal, orec.pipeline_key_hash
+                        )));
                     };
                     rep.assist("graphics pipeline key taken from the store by the oracle's key hash (draw-state decode S6 missing)");
                     if key.stage_ids != stage_ids {
-                        return Err(Error::Stage(format!("op {}: store key stage ids {:x?} != resolved module ids {:x?}", po.ordinal, key.stage_ids, stage_ids)));
+                        return Err(Error::Stage(format!(
+                            "op {}: store key stage ids {:x?} != resolved module ids {:x?}",
+                            po.ordinal, key.stage_ids, stage_ids
+                        )));
                     }
-                    let vs = r.stages.iter().find(|s| s.slot == 0).map_or(&[][..], |s| &s.vertex_resources[..]);
+                    let vs = r
+                        .stages
+                        .iter()
+                        .find(|s| s.slot == 0)
+                        .map_or(&[][..], |s| &s.vertex_resources[..]);
                     let mut vertex_caps = Vec::new();
                     if po.mesh.is_none() {
-                        for (off, b) in bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)? {
+                        for (off, b) in
+                            bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)?
+                        {
                             if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
                                 let n = (b.bytes as usize).min(96);
-                                let fl: Vec<f32> = arena.bytes[off as usize..off as usize + n].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                                let fl: Vec<f32> = arena.bytes[off as usize..off as usize + n]
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                    .collect();
                                 rep.line(format!("  op {} vertex binding @ {:#x} ({} bytes) attrs {:?} resources {:x?}: {fl:?}", po.ordinal, b.guest, b.bytes, &key.vertex_input.attributes[..key.vertex_input.attribute_count as usize], vs));
                             }
                             vertex.push(off);
@@ -479,9 +666,15 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             buffers.push(b);
                         }
                     }
-                    let regs = po.regs.as_ref().ok_or_else(|| Error::Stage(format!("op {}: no register snapshot", po.ordinal)))?;
+                    let regs = po.regs.as_ref().ok_or_else(|| {
+                        Error::Stage(format!("op {}: no register snapshot", po.ordinal))
+                    })?;
                     let dt = depth_target(&all_targets, ci);
-                    let extent = all_targets.iter().filter(|(c, _)| *c == ci).map(|(_, t)| (t.layout.width, t.layout.height)).fold((u32::MAX, u32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+                    let extent = all_targets
+                        .iter()
+                        .filter(|(c, _)| *c == ci)
+                        .map(|(_, t)| (t.layout.width, t.layout.height))
+                        .fold((u32::MAX, u32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
                     let mut dec = state::decode(regs, Some(orec), dt, extent, key.is_rect_list());
                     if std::env::var_os("PSVI_FP_NO_CULL").is_some() {
                         dec.state.cull_mode = 0;
@@ -494,7 +687,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     }
                     rep.line(format!("  op {} draw: prim type {} (VGT_PRIMITIVE_TYPE), key topology {} patch points {}, kind {:?}", po.ordinal, regs.uc(0x242) & 0x3f, key.static_params.topology, key.static_params.patch_control_points, d.kind));
                     if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
-                        rep.line(format!("  op {} key {:?} rendering {:?}", po.ordinal, key.static_params, key.rendering));
+                        rep.line(format!(
+                            "  op {} key {:?} rendering {:?}",
+                            po.ordinal, key.static_params, key.rendering
+                        ));
                     }
                     rep.line(format!("  op {} viewport {:?} scissor {:?} clip cntl {:#x} oracle viewport {:?} scissor {:?} state {:?}", po.ordinal, dec.viewport, dec.scissor, regs.cx(0x204), orec.viewport, orec.scissor, dec.state));
                     let instances = d.instances.max(1);
@@ -502,39 +698,119 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         let regs = po.regs.as_ref().expect("checked above");
                         let (count, index_addr, elem) = match d.kind {
                             DrawKind::IndexAuto { vertex_count } => (vertex_count, None, 0u32),
-                            DrawKind::Index { index_address, index_count, .. } => (index_count, Some(index_address), index_elem(d.index_type)),
-                            DrawKind::IndexOffset { index_offset, index_count, .. } => {
+                            DrawKind::Index {
+                                index_address,
+                                index_count,
+                                ..
+                            } => (index_count, Some(index_address), index_elem(d.index_type)),
+                            DrawKind::IndexOffset {
+                                index_offset,
+                                index_count,
+                                ..
+                            } => {
                                 let e = index_elem(d.index_type);
-                                (index_count, Some(d.index_base.wrapping_add(u64::from(index_offset) * u64::from(e))), e)
+                                (
+                                    index_count,
+                                    Some(
+                                        d.index_base
+                                            .wrapping_add(u64::from(index_offset) * u64::from(e)),
+                                    ),
+                                    e,
+                                )
                             }
-                            DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } if ml.indirect_buffer => {
+                            DrawKind::Indirect {
+                                base,
+                                data_offset,
+                                vertex_offset_reg: 0x280,
+                                instance_offset_reg: 0x280,
+                            } if ml.indirect_buffer => {
                                 let a = base.wrapping_add(u64::from(data_offset));
-                                let g = mesh_guard(&mut arena, &mem, po.ordinal, &ml, a, None, &mut guard_slots)?;
+                                let g = mesh_guard(
+                                    &mut arena,
+                                    &mem,
+                                    po.ordinal,
+                                    &ml,
+                                    a,
+                                    None,
+                                    &mut guard_slots,
+                                )?;
                                 mesh_launch = Some((u32::MAX, u32::MAX));
                                 guard = Some(g);
                                 (u32::MAX, None, 0)
                             }
-                            DrawKind::IndexIndirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280, index_offset_reg: None } if ml.indirect_buffer => {
+                            DrawKind::IndexIndirect {
+                                base,
+                                data_offset,
+                                vertex_offset_reg: 0x280,
+                                instance_offset_reg: 0x280,
+                                index_offset_reg: None,
+                            } if ml.indirect_buffer => {
                                 let a = base.wrapping_add(u64::from(data_offset));
                                 let e = index_elem(d.index_type);
-                                let g = mesh_guard(&mut arena, &mem, po.ordinal, &ml, a, Some((d.index_base, d.index_buffer_size, e)), &mut guard_slots)?;
+                                let g = mesh_guard(
+                                    &mut arena,
+                                    &mem,
+                                    po.ordinal,
+                                    &ml,
+                                    a,
+                                    Some((d.index_base, d.index_buffer_size, e)),
+                                    &mut guard_slots,
+                                )?;
                                 mesh_launch = Some((u32::MAX, u32::MAX));
                                 guard = Some(g);
                                 (u32::MAX, None, 0)
                             }
-                            DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
-                                let rec = mesh_indirect_record(&mut arena, &mem, &preps, po.ordinal, base.wrapping_add(u64::from(data_offset)), false, cfg.real_gpu)?;
+                            DrawKind::Indirect {
+                                base,
+                                data_offset,
+                                vertex_offset_reg: 0x280,
+                                instance_offset_reg: 0x280,
+                            } => {
+                                let rec = mesh_indirect_record(
+                                    &mut arena,
+                                    &mem,
+                                    &preps,
+                                    po.ordinal,
+                                    base.wrapping_add(u64::from(data_offset)),
+                                    false,
+                                    cfg.real_gpu,
+                                )?;
                                 let params = MeshParams::from_record(&ml, &rec, false, 0, 0);
                                 let (groups, inst) = params.launch;
-                                mesh_push = Some(MeshPush { count: params.vertices, vertex_offset: params.base, elem: 0, index: None });
-                                push_mesh_params(&mut arena, &ml, &params, &mut mesh_push, &mut indirect_params);
+                                mesh_push = Some(MeshPush {
+                                    count: params.vertices,
+                                    vertex_offset: params.base,
+                                    elem: 0,
+                                    index: None,
+                                });
+                                push_mesh_params(
+                                    &mut arena,
+                                    &ml,
+                                    &params,
+                                    &mut mesh_push,
+                                    &mut indirect_params,
+                                );
                                 mesh_launch = Some((groups, inst));
                                 mesh_indirect_note(&mut rep, po.ordinal, &rec, groups, inst);
                                 (u32::MAX, None, 0)
                             }
-                            DrawKind::IndexIndirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280, index_offset_reg: None } => {
+                            DrawKind::IndexIndirect {
+                                base,
+                                data_offset,
+                                vertex_offset_reg: 0x280,
+                                instance_offset_reg: 0x280,
+                                index_offset_reg: None,
+                            } => {
                                 let e = index_elem(d.index_type);
-                                let rec = mesh_indirect_record(&mut arena, &mem, &preps, po.ordinal, base.wrapping_add(u64::from(data_offset)), true, cfg.real_gpu)?;
+                                let rec = mesh_indirect_record(
+                                    &mut arena,
+                                    &mem,
+                                    &preps,
+                                    po.ordinal,
+                                    base.wrapping_add(u64::from(data_offset)),
+                                    true,
+                                    cfg.real_gpu,
+                                )?;
                                 let limit = d.index_buffer_size;
                                 let params = MeshParams::from_record(&ml, &rec, true, e, limit);
                                 let (groups, inst) = params.launch;
@@ -545,59 +821,154 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                                 let end = (a + u64::from(params.vertices) * u64::from(e) + 3) & !3;
                                 let mut raw = vec![0u8; (end - begin).max(4) as usize];
                                 if !mem.read(begin, &mut raw) {
-                                    return Err(Error::Input(format!("op {}: mesh index buffer {a:#x}+{:#x} unreadable", po.ordinal, raw.len())));
+                                    return Err(Error::Input(format!(
+                                        "op {}: mesh index buffer {a:#x}+{:#x} unreadable",
+                                        po.ordinal,
+                                        raw.len()
+                                    )));
                                 }
                                 let (off, _, _) = arena.put_guest(begin, &raw);
-                                mesh_push = Some(MeshPush { count: params.vertices, vertex_offset: params.base, elem: e, index: Some(off + (a & 3)) });
-                                push_mesh_params(&mut arena, &ml, &params, &mut mesh_push, &mut indirect_params);
+                                mesh_push = Some(MeshPush {
+                                    count: params.vertices,
+                                    vertex_offset: params.base,
+                                    elem: e,
+                                    index: Some(off + (a & 3)),
+                                });
+                                push_mesh_params(
+                                    &mut arena,
+                                    &ml,
+                                    &params,
+                                    &mut mesh_push,
+                                    &mut indirect_params,
+                                );
                                 mesh_launch = Some((groups, inst));
                                 mesh_indirect_note(&mut rep, po.ordinal, &rec, groups, inst);
                                 (u32::MAX, None, 0)
                             }
-                            k => return Err(Error::Stage(format!("op {}: mesh draw kind {k:?} not wired yet", po.ordinal))),
+                            k => {
+                                return Err(Error::Stage(format!(
+                                    "op {}: mesh draw kind {k:?} not wired yet",
+                                    po.ordinal
+                                )));
+                            }
                         };
                         if let Some((groups, inst)) = mesh_launch {
                             // Indirect: launch and push data set above (guarded: read from the
                             // guard slot, parameters by device address from the slot).
                             draw_args = Some(match &guard {
-                                Some(g) => DrawArgs::MeshIndirect { res: GUARD, offset: u64::from(g.slot) * SLOT_BYTES },
-                                None => DrawArgs::Mesh { x: groups, y: inst, z: 1 },
+                                Some(g) => DrawArgs::MeshIndirect {
+                                    res: GUARD,
+                                    offset: u64::from(g.slot) * SLOT_BYTES,
+                                },
+                                None => DrawArgs::Mesh {
+                                    x: groups,
+                                    y: inst,
+                                    z: 1,
+                                },
                             });
                             dispatch = None;
                             req = pipes::graphics_request(key, &rect);
                             st = Some(dec);
-                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes, modules: stage_mods.clone() }));
+                            return Ok(Some(Prep {
+                                ordinal: po.ordinal,
+                                req,
+                                descs,
+                                push,
+                                is_draw,
+                                draw_args,
+                                dispatch,
+                                state: st,
+                                buffers,
+                                vertex,
+                                index,
+                                views,
+                                compute,
+                                chain: ci,
+                                program,
+                                resolve_ns: po.resolve_ns,
+                                mesh: mesh_push,
+                                page_table,
+                                mesh_params: indirect_params,
+                                guard,
+                                writes_memory: addr_writes,
+                                modules: stage_mods.clone(),
+                            }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
-                            return Err(Error::Stage(format!("op {}: fast-launch mesh draw with indices (reference: not implemented)", po.ordinal)));
+                            return Err(Error::Stage(format!(
+                                "op {}: fast-launch mesh draw with indices (reference: not implemented)",
+                                po.ordinal
+                            )));
                         }
                         if count > crate::safety::MAX_VERTICES {
-                            return Err(Error::Input(format!("op {}: {count} mesh input vertices over the cap", po.ordinal)));
+                            return Err(Error::Input(format!(
+                                "op {}: {count} mesh input vertices over the cap",
+                                po.ordinal
+                            )));
                         }
                         let groups = ml.groups(count);
-                        mesh_push = Some(MeshPush { count, vertex_offset: regs.uc(GE_INDX_OFFSET), elem, index: None });
+                        mesh_push = Some(MeshPush {
+                            count,
+                            vertex_offset: regs.uc(GE_INDX_OFFSET),
+                            elem,
+                            index: None,
+                        });
                         if let Some(a) = index_addr {
                             // Mesh shaders read the guest indices in whole dwords by device address.
                             let begin = a & !3;
                             let end = (a + u64::from(count) * u64::from(elem) + 3) & !3;
                             let mut raw = vec![0u8; (end - begin) as usize];
                             if !mem.read(begin, &mut raw) {
-                                return Err(Error::Input(format!("op {}: mesh index buffer {a:#x}+{:#x} unreadable", po.ordinal, raw.len())));
+                                return Err(Error::Input(format!(
+                                    "op {}: mesh index buffer {a:#x}+{:#x} unreadable",
+                                    po.ordinal,
+                                    raw.len()
+                                )));
                             }
                             let (off, _, _) = arena.put_guest(begin, &raw);
                             mesh_push.as_mut().expect("set").index = Some(off + (a & 3));
                         }
-                        draw_args = Some(DrawArgs::Mesh { x: groups, y: instances, z: 1 });
+                        draw_args = Some(DrawArgs::Mesh {
+                            x: groups,
+                            y: instances,
+                            z: 1,
+                        });
                         dispatch = None;
                         req = pipes::graphics_request(key, &rect);
                         st = Some(dec);
                         let _ = object_id;
-                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes, modules: stage_mods.clone() }));
+                        return Ok(Some(Prep {
+                            ordinal: po.ordinal,
+                            req,
+                            descs,
+                            push,
+                            is_draw,
+                            draw_args,
+                            dispatch,
+                            state: st,
+                            buffers,
+                            vertex,
+                            index,
+                            views,
+                            compute,
+                            chain: ci,
+                            program,
+                            resolve_ns: po.resolve_ns,
+                            mesh: mesh_push,
+                            page_table,
+                            mesh_params: indirect_params,
+                            guard,
+                            writes_memory: addr_writes,
+                            modules: stage_mods.clone(),
+                        }));
                     }
                     if regs.uc(0x242) & 0x3f == 19 {
                         // kQuadListLegacy: the reference draws a fan per quad; the key's fan
                         // topology does not fit record's shared quad index buffer (triangle list).
-                        return Err(Error::Stage(format!("op {}: legacy quad list (fan per quad) not wired", po.ordinal)));
+                        return Err(Error::Stage(format!(
+                            "op {}: legacy quad list (fan per quad) not wired",
+                            po.ordinal
+                        )));
                     }
                     // First vertex / instance of direct draws (renderDraw.cpp ResolveDrawOffsets):
                     // GE_INDX_OFFSET, or with a rewritten vertex fetch the VS's vertex/instance
@@ -608,43 +979,128 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             Some(id) => Some(modules.get(programs.store(), id)?.info),
                             None => None,
                         };
-                        draw_offsets(regs.uc(GE_INDX_OFFSET), !vs.is_empty(), vs_info.as_ref(), vs_stage.map_or(&[][..], |s| &s.user_data[..]))
+                        draw_offsets(
+                            regs.uc(GE_INDX_OFFSET),
+                            !vs.is_empty(),
+                            vs_info.as_ref(),
+                            vs_stage.map_or(&[][..], |s| &s.user_data[..]),
+                        )
                     };
                     if vertex_offset != 0 || instance_offset != 0 {
                         rep.line(format!("  op {} first vertex {vertex_offset}, first instance {instance_offset}", po.ordinal));
                     }
                     draw_args = Some(match d.kind {
-                        DrawKind::IndexAuto { vertex_count } => {
-                            DrawArgs::Direct { vertex_count, instance_count: instances, first_vertex: vertex_offset as u32, first_instance: instance_offset }
+                        DrawKind::IndexAuto { vertex_count } => DrawArgs::Direct {
+                            vertex_count,
+                            instance_count: instances,
+                            first_vertex: vertex_offset as u32,
+                            first_instance: instance_offset,
+                        },
+                        DrawKind::Index {
+                            index_address,
+                            index_count,
+                            ..
+                        } => {
+                            let (off, size) = indices(
+                                &mut arena,
+                                &mem,
+                                po.ordinal,
+                                index_address,
+                                index_count,
+                                d.index_type,
+                                &key.vertex_input,
+                                &vertex_caps,
+                            )?;
+                            index = Some(psvi_record::input::IndexBuffer {
+                                res: ARENA,
+                                offset: off,
+                                index_size: size,
+                            });
+                            DrawArgs::Indexed {
+                                index_count,
+                                instance_count: instances,
+                                first_index: 0,
+                                vertex_offset,
+                                first_instance: instance_offset,
+                            }
                         }
-                        DrawKind::Index { index_address, index_count, .. } => {
-                            let (off, size) = indices(&mut arena, &mem, po.ordinal, index_address, index_count, d.index_type, &key.vertex_input, &vertex_caps)?;
-                            index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
-                            DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset, first_instance: instance_offset }
-                        }
-                        DrawKind::IndexOffset { index_offset, index_count, .. } => {
-                            let elem = if d.index_type & 3 == 1 { 4 } else if d.index_type & 3 == 2 { 1 } else { 2 };
+                        DrawKind::IndexOffset {
+                            index_offset,
+                            index_count,
+                            ..
+                        } => {
+                            let elem = if d.index_type & 3 == 1 {
+                                4
+                            } else if d.index_type & 3 == 2 {
+                                1
+                            } else {
+                                2
+                            };
                             let addr = d.index_base.wrapping_add(u64::from(index_offset) * elem);
-                            let (off, size) = indices(&mut arena, &mem, po.ordinal, addr, index_count, d.index_type, &key.vertex_input, &vertex_caps)?;
-                            index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
-                            DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset, first_instance: instance_offset }
+                            let (off, size) = indices(
+                                &mut arena,
+                                &mem,
+                                po.ordinal,
+                                addr,
+                                index_count,
+                                d.index_type,
+                                &key.vertex_input,
+                                &vertex_caps,
+                            )?;
+                            index = Some(psvi_record::input::IndexBuffer {
+                                res: ARENA,
+                                offset: off,
+                                index_size: size,
+                            });
+                            DrawArgs::Indexed {
+                                index_count,
+                                instance_count: instances,
+                                first_index: 0,
+                                vertex_offset,
+                                first_instance: instance_offset,
+                            }
                         }
-                        DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
+                        DrawKind::Indirect {
+                            base,
+                            data_offset,
+                            vertex_offset_reg: 0x280,
+                            instance_offset_reg: 0x280,
+                        } => {
                             let a = base.wrapping_add(u64::from(data_offset));
                             let off = indirect_source(&mut arena, &mem, po.ordinal, a, 16)?;
-                            let (capacity, instance_capacity) = vertex_capacities(&key.vertex_input, &vertex_caps);
+                            let (capacity, instance_capacity) =
+                                vertex_capacities(&key.vertex_input, &vertex_caps);
                             let slot = guard_slots;
                             guard_slots += 1;
                             guard = Some(GuardUse {
                                 slot,
-                                job: GuardJob::Draw { source_word: (off / 4) as u32, indexed: false, capacity, max_count: safety::MAX_VERTICES, max_instances: safety::MAX_INSTANCES, max_total: psvi_record::guard::MAX_TOTAL_ELEMENTS, instance_capacity },
+                                job: GuardJob::Draw {
+                                    source_word: (off / 4) as u32,
+                                    indexed: false,
+                                    capacity,
+                                    max_count: safety::MAX_VERTICES,
+                                    max_instances: safety::MAX_INSTANCES,
+                                    max_total: psvi_record::guard::MAX_TOTAL_ELEMENTS,
+                                    instance_capacity,
+                                },
                                 index_arena: None,
                                 source: (a, 16),
                                 mesh_params: false,
                             });
-                            DrawArgs::Indirect { res: GUARD, offset: u64::from(slot) * SLOT_BYTES, count: 1, stride: 16, indexed: false }
+                            DrawArgs::Indirect {
+                                res: GUARD,
+                                offset: u64::from(slot) * SLOT_BYTES,
+                                count: 1,
+                                stride: 16,
+                                indexed: false,
+                            }
                         }
-                        k => return Err(Error::Stage(format!("op {}: draw kind {k:?} not wired yet", po.ordinal))),
+                        k => {
+                            return Err(Error::Stage(format!(
+                                "op {}: draw kind {k:?} not wired yet",
+                                po.ordinal
+                            )));
+                        }
                     });
                     dispatch = None;
                     req = pipes::graphics_request(key, &rect);
@@ -658,11 +1114,23 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         DispatchKind::Direct { x, y, z } => [x, y, z],
                         DispatchKind::Indirect { base, offset } => {
                             let a = base.wrapping_add(u64::from(offset));
-                            guard = Some(dispatch_guard(&mut arena, &mem, po.ordinal, a, &mut guard_slots)?);
+                            guard = Some(dispatch_guard(
+                                &mut arena,
+                                &mem,
+                                po.ordinal,
+                                a,
+                                &mut guard_slots,
+                            )?);
                             [0, 0, 0]
                         }
                         DispatchKind::IndirectAddress { address } => {
-                            guard = Some(dispatch_guard(&mut arena, &mem, po.ordinal, address, &mut guard_slots)?);
+                            guard = Some(dispatch_guard(
+                                &mut arena,
+                                &mem,
+                                po.ordinal,
+                                address,
+                                &mut guard_slots,
+                            )?);
                             [0, 0, 0]
                         }
                     });
@@ -673,7 +1141,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             for b in buffers.iter().filter(|b| b.written) {
                 let alias: Vec<String> = targets
                     .iter()
-                    .filter(|t| t.guest_address < b.guest + b.bytes && b.guest < t.guest_address + t.layout.total_bytes())
+                    .filter(|t| {
+                        t.guest_address < b.guest + b.bytes
+                            && b.guest < t.guest_address + t.layout.total_bytes()
+                    })
                     .map(|t| format!("{}{}", t.role.name(), t.slot))
                     .collect();
                 rep.line(format!(
@@ -684,13 +1155,39 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
                 ));
             }
-            Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes, modules: stage_mods.clone() }))
+            Ok(Some(Prep {
+                ordinal: po.ordinal,
+                req,
+                descs,
+                push,
+                is_draw,
+                draw_args,
+                dispatch,
+                state: st,
+                buffers,
+                vertex,
+                index,
+                views,
+                compute,
+                chain: ci,
+                program,
+                resolve_ns: po.resolve_ns,
+                mesh: mesh_push,
+                page_table,
+                mesh_params: indirect_params,
+                guard,
+                writes_memory: addr_writes,
+                modules: stage_mods.clone(),
+            }))
         })();
         match r {
             Ok(Some(p)) => preps.push(p),
             Ok(None) => {}
             Err(e) if cfg.frame.is_some() => {
-                rep.line(format!("  pass {} skipped (assisted): op {}: {e}", chain[ci0].pass, po.ordinal));
+                rep.line(format!(
+                    "  pass {} skipped (assisted): op {}: {e}",
+                    chain[ci0].pass, po.ordinal
+                ));
                 skipped[ci0] = Some(format!("op {}: {e}", po.ordinal));
                 preps.retain(|p| p.chain != ci0);
             }
@@ -708,8 +1205,14 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             {
                 // The plan access of a sampled view is `Usage::Sampled` (read-only optimal);
                 // GENERAL only when the same op also binds the image as storage.
-                let also_storage = p.views.iter().any(|(w, _)| textures.views[*w].storage && textures.views[*w].image == tv.image);
-                *layout = if also_storage { ImageUseLayout::General } else { ImageUseLayout::ShaderReadOnly };
+                let also_storage = p.views.iter().any(|(w, _)| {
+                    textures.views[*w].storage && textures.views[*w].image == tv.image
+                });
+                *layout = if also_storage {
+                    ImageUseLayout::General
+                } else {
+                    ImageUseLayout::ShaderReadOnly
+                };
             }
         }
     }
@@ -728,7 +1231,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 added += 1;
             }
         }
-        rep.line(format!("page table: {added} pages from earlier faults copied into the arena"));
+        rep.line(format!(
+            "page table: {added} pages from earlier faults copied into the arena"
+        ));
     }
     // GPU safety: CPU-side caps of every guest-derived count (frame mode: the pass is skipped).
     let mut refused: Vec<(usize, String)> = Vec::new();
@@ -777,8 +1282,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 TexSource::GpuState => "gpu-state at the window start (GPU-written input)".into(),
                 TexSource::Guest => "guest memory, detiled (CPU-written)".into(),
                 TexSource::Null => "null T# (zero image)".into(),
-                TexSource::Target(ti) => format!("the run's render target {ti} (GPU-written in the run)"),
-                TexSource::TargetCopy(ti, c) => format!("copy of the run's render target {ti} before chain pass {c}"),
+                TexSource::Target(ti) =>
+                    format!("the run's render target {ti} (GPU-written in the run)"),
+                TexSource::TargetCopy(ti, c) =>
+                    format!("copy of the run's render target {ti} before chain pass {c}"),
             }
         ));
     }
@@ -793,7 +1300,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let mut all_bufs = false;
         let mut out = vec![false; chain.len()];
         for ci in 0..chain.len() {
-            let targets: Vec<u64> = all_targets.iter().filter(|(c, _)| *c == ci).map(|(_, t)| t.guest_address).collect();
+            let targets: Vec<u64> = all_targets
+                .iter()
+                .filter(|(c, _)| *c == ci)
+                .map(|(_, t)| t.guest_address)
+                .collect();
             let ops: Vec<&Prep> = preps.iter().filter(|p| p.chain == ci).collect();
             let mut t = skipped[ci].is_some() || targets.iter().any(|a| img.contains(a));
             // Single-pass / --from mode: start images come from earlier golden passes.
@@ -804,7 +1315,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     t |= img.contains(&ti.address) || matches!(ti.source, TexSource::GoldenPass(_));
                 }
                 for b in &p.buffers {
-                    t |= all_bufs || bufs.iter().any(|&(a, n)| b.guest < a + n && a < b.guest + b.bytes);
+                    t |= all_bufs
+                        || bufs
+                            .iter()
+                            .any(|&(a, n)| b.guest < a + n && a < b.guest + b.bytes);
                 }
                 t |= p.page_table && (all_bufs || !bufs.is_empty());
             }
@@ -816,7 +1330,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             img.insert(textures.images[textures.views[*v].image].address);
                         }
                     }
-                    bufs.extend(p.buffers.iter().filter(|b| b.written).map(|b| (b.guest, b.bytes)));
+                    bufs.extend(
+                        p.buffers
+                            .iter()
+                            .filter(|b| b.written)
+                            .map(|b| (b.guest, b.bytes)),
+                    );
                     all_bufs |= p.page_table && p.buffers.iter().any(|b| b.written);
                 }
             }
@@ -825,17 +1344,26 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         out
     };
     // Diagnostic: execute only ops up to this ordinal (bisecting which op of a pass goes wrong).
-    if let Some(last) = std::env::var("PSVI_FP_LAST_OP").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(last) = std::env::var("PSVI_FP_LAST_OP")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         preps.retain(|p| p.ordinal <= last);
         rep.line(format!("PSVI_FP_LAST_OP={last}: ops after it dropped"));
     }
-    rep.line(format!("prepared {} ops; upload arena {} KiB", preps.len(), arena.bytes.len() / 1024));
+    rep.line(format!(
+        "prepared {} ops; upload arena {} KiB",
+        preps.len(),
+        arena.bytes.len() / 1024
+    ));
 
     // ---- device ----
     if cfg.real_gpu {
         let h = safety::kernel_hits();
         if !h.is_empty() {
-            return Err(Error::Stage(format!("kernel log reports GPU trouble before the run, not starting: {h:?}")));
+            return Err(Error::Stage(format!(
+                "kernel log reports GPU trouble before the run, not starting: {h:?}"
+            )));
         }
     }
     // Robust buffer/image access as the reference's device enables it (out-of-range reads give
@@ -843,21 +1371,42 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     let ctx = Context::with_options(
         &ContextConfig {
             app_name: "psvi-firstpix".into(),
-            policy: if cfg.real_gpu { DevicePolicy::RealGpuIfAllowed } else { DevicePolicy::CpuOnly },
+            policy: if cfg.real_gpu {
+                DevicePolicy::RealGpuIfAllowed
+            } else {
+                DevicePolicy::CpuOnly
+            },
             validation: cfg.validation,
             print_validation: true,
             sync_validation: false,
         },
-        &psvi_vk::DeviceOptions { robust_buffer_access2: true, robust_image_access2: true, ..Default::default() },
+        &psvi_vk::DeviceOptions {
+            robust_buffer_access2: true,
+            robust_image_access2: true,
+            ..Default::default()
+        },
     )
     .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
-    rep.line(format!("device: {} ({}), validation {}, mesh shaders {}", ctx.caps().device_name, ctx.caps().driver_name, cfg.validation, ctx.mesh_shader().is_some()));
+    rep.line(format!(
+        "device: {} ({}), validation {}, mesh shaders {}",
+        ctx.caps().device_name,
+        ctx.caps().driver_name,
+        cfg.validation,
+        ctx.mesh_shader().is_some()
+    ));
     if cfg.real_gpu && ctx.caps().is_cpu {
-        return Err(Error::Stage("real GPU requested but a CPU device was selected (PSVI_ALLOW_REAL_GPU=1?)".into()));
+        return Err(Error::Stage(
+            "real GPU requested but a CPU device was selected (PSVI_ALLOW_REAL_GPU=1?)".into(),
+        ));
     }
-    let store_path = psvi_shader::files::store_file(&programs_dir()?).ok_or_else(|| Error::Input("no .shaders file".into()))?;
-    let store2 = psvi_shader::Store::open(&store_path).map_err(|e| Error::Stage(format!("store: {e}")))?;
-    let heap_cap = store2.info().map(|i| i.profile.image_heap_capacity).unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
+    let store_path = psvi_shader::files::store_file(&programs_dir()?)
+        .ok_or_else(|| Error::Input("no .shaders file".into()))?;
+    let store2 =
+        psvi_shader::Store::open(&store_path).map_err(|e| Error::Stage(format!("store: {e}")))?;
+    let heap_cap = store2
+        .info()
+        .map(|i| i.profile.image_heap_capacity)
+        .unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
     let info = device_info(&ctx, heap_cap);
 
     let frame_mode = cfg.frame.is_some();
@@ -883,7 +1432,14 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     ),
                     _ => String::new(),
                 };
-                rep.line(format!("  pipeline for op {} ({}): built in {:.1} ms (set-0 push {}, heap {}){shape}", p.ordinal, if p.compute { "compute" } else { "graphics" }, t.elapsed().as_secs_f64() * 1e3, bp.set0_push, bp.uses_heap));
+                rep.line(format!(
+                    "  pipeline for op {} ({}): built in {:.1} ms (set-0 push {}, heap {}){shape}",
+                    p.ordinal,
+                    if p.compute { "compute" } else { "graphics" },
+                    t.elapsed().as_secs_f64() * 1e3,
+                    bp.set0_push,
+                    bp.uses_heap
+                ));
                 bound.push(bp);
                 built.push(b);
                 slots.push(p.req.clone());
@@ -894,52 +1450,137 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let mut keep_bufs: Vec<Buffer> = Vec::new();
         let mut pi = PlanInput::default();
         let mut ri = RecordInput::default();
-        let push_op = |pi: &mut PlanInput, ri: &mut RecordInput, k: OpKind, a: &[Access], r: RecOp| {
-            pi.push(k, 0, None, a);
-            ri.ops.push(r);
-        };
+        let push_op =
+            |pi: &mut PlanInput, ri: &mut RecordInput, k: OpKind, a: &[Access], r: RecOp| {
+                pi.push(k, 0, None, a);
+                ri.ops.push(r);
+            };
 
         // Upload arena.
         let arena_size = (arena.bytes.len() as u64).max(256);
-        let mut ab = Buffer::new(&ctx, &BufferDesc { name: "upload-arena", size: arena_size, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, class: MemoryClass::Upload })
-            .map_err(|e| Error::Stage(format!("arena: {e}")))?;
-        let arena_address = ab.device_address().ok_or_else(|| Error::Stage("arena has no device address".into()))?;
+        let mut ab = Buffer::new(
+            &ctx,
+            &BufferDesc {
+                name: "upload-arena",
+                size: arena_size,
+                usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                class: MemoryClass::Upload,
+            },
+        )
+        .map_err(|e| Error::Stage(format!("arena: {e}")))?;
+        let arena_address = ab
+            .device_address()
+            .ok_or_else(|| Error::Stage("arena has no device address".into()))?;
         // Indirect mesh parameter blocks hold the index address: patch it now that it is known.
         for p in &preps {
             if let Some(po) = p.mesh_params {
-                let a = p.mesh.and_then(|m| m.index).map_or(0, |o| arena_address + o);
+                let a = p
+                    .mesh
+                    .and_then(|m| m.index)
+                    .map_or(0, |o| arena_address + o);
                 let at = po as usize + 12;
                 arena.bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
             }
         }
         if !arena.bytes.is_empty() {
-            ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
+            ab.write(0, &arena.bytes)
+                .map_err(|e| Error::Stage(format!("arena write: {e}")))?;
         }
-        res.set_buffer(ARENA, BufferEntry { raw: ab.raw(), size: arena_size, host_readable: true, guarded: false });
+        res.set_buffer(
+            ARENA,
+            BufferEntry {
+                raw: ab.raw(),
+                size: arena_size,
+                host_readable: true,
+                guarded: false,
+            },
+        );
         // Address page table over the arena's guest copies, sized to the pages the frame maps.
-        let pt = if preps.iter().any(|p| p.page_table) { Some(page_table(&ctx, &arena, arena_address, arena_size)?) } else { None };
+        let pt = if preps.iter().any(|p| p.page_table) {
+            Some(page_table(&ctx, &arena, arena_address, arena_size)?)
+        } else {
+            None
+        };
         if let Some(pt) = &pt {
-            res.set_buffer(PAGE_TABLE, BufferEntry { raw: pt.table.raw(), size: pt.table_bytes, host_readable: true, guarded: false });
-            res.set_buffer(FAULT_BUFFER, BufferEntry { raw: pt.faults.raw(), size: pt.fault_bytes, host_readable: true, guarded: false });
-            rep.line(format!("page table: {} pages mapped, {} KiB table, {} pages over the window cap", pt.mapped, pt.table_bytes / 1024, pt.unmapped));
+            res.set_buffer(
+                PAGE_TABLE,
+                BufferEntry {
+                    raw: pt.table.raw(),
+                    size: pt.table_bytes,
+                    host_readable: true,
+                    guarded: false,
+                },
+            );
+            res.set_buffer(
+                FAULT_BUFFER,
+                BufferEntry {
+                    raw: pt.faults.raw(),
+                    size: pt.fault_bytes,
+                    host_readable: true,
+                    guarded: false,
+                },
+            );
+            rep.line(format!(
+                "page table: {} pages mapped, {} KiB table, {} pages over the window cap",
+                pt.mapped,
+                pt.table_bytes / 1024,
+                pt.unmapped
+            ));
         }
         let mut seen_faults: u64 = 0;
         keep_bufs.push(ab);
         // Indirect guard: slot buffer (clamped records; read back after the frame) and jobs.
         let guard_pipe = if preps.iter().any(|p| p.guard.is_some()) {
-            Some(psvi_record::guard::IndirectGuard::new(&ctx).map_err(|e| Error::Stage(format!("indirect guard: {e}")))?.ok_or_else(|| Error::Stage("indirect guard shader missing (glslc at build time)".into()))?)
+            Some(
+                psvi_record::guard::IndirectGuard::new(&ctx)
+                    .map_err(|e| Error::Stage(format!("indirect guard: {e}")))?
+                    .ok_or_else(|| {
+                        Error::Stage("indirect guard shader missing (glslc at build time)".into())
+                    })?,
+            )
         } else {
             None
         };
         let n_slots = guard_slots.max(1);
         let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
         let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
-        let mut gbuf = Buffer::new(&ctx, &BufferDesc { name: "indirect-guard", size: guard_bytes, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Readback })
-            .map_err(|e| Error::Stage(format!("guard buffer: {e}")))?;
-        let init: Vec<u8> = psvi_record::guard::initial_slots(n_slots).iter().flat_map(|w| w.to_le_bytes()).collect();
-        gbuf.write(0, &init).map_err(|e| Error::Stage(format!("guard init: {e}")))?;
-        let guard_address = gbuf.device_address().ok_or_else(|| Error::Stage("guard buffer has no device address".into()))?;
-        let mut jbuf = Buffer::new(&ctx, &BufferDesc { name: "indirect-guard-jobs", size: jobs_bytes, usage: vk::BufferUsageFlags::STORAGE_BUFFER, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("guard jobs: {e}")))?;
+        let mut gbuf = Buffer::new(
+            &ctx,
+            &BufferDesc {
+                name: "indirect-guard",
+                size: guard_bytes,
+                usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+                class: MemoryClass::Readback,
+            },
+        )
+        .map_err(|e| Error::Stage(format!("guard buffer: {e}")))?;
+        let init: Vec<u8> = psvi_record::guard::initial_slots(n_slots)
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        gbuf.write(0, &init)
+            .map_err(|e| Error::Stage(format!("guard init: {e}")))?;
+        let guard_address = gbuf
+            .device_address()
+            .ok_or_else(|| Error::Stage("guard buffer has no device address".into()))?;
+        let mut jbuf = Buffer::new(
+            &ctx,
+            &BufferDesc {
+                name: "indirect-guard-jobs",
+                size: jobs_bytes,
+                usage: vk::BufferUsageFlags::STORAGE_BUFFER,
+                class: MemoryClass::Upload,
+            },
+        )
+        .map_err(|e| Error::Stage(format!("guard jobs: {e}")))?;
         {
             let mut words = vec![0u32; n_slots as usize * psvi_record::guard::JOB_WORDS];
             for p in &preps {
@@ -953,10 +1594,27 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 words[b..b + w.len()].copy_from_slice(&w);
             }
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            jbuf.write(0, &bytes).map_err(|e| Error::Stage(format!("guard jobs write: {e}")))?;
+            jbuf.write(0, &bytes)
+                .map_err(|e| Error::Stage(format!("guard jobs write: {e}")))?;
         }
-        res.set_buffer(GUARD, BufferEntry { raw: gbuf.raw(), size: guard_bytes, host_readable: false, guarded: true });
-        res.set_buffer(GUARD_JOBS, BufferEntry { raw: jbuf.raw(), size: jobs_bytes, host_readable: true, guarded: false });
+        res.set_buffer(
+            GUARD,
+            BufferEntry {
+                raw: gbuf.raw(),
+                size: guard_bytes,
+                host_readable: false,
+                guarded: true,
+            },
+        );
+        res.set_buffer(
+            GUARD_JOBS,
+            BufferEntry {
+                raw: jbuf.raw(),
+                size: jobs_bytes,
+                host_readable: true,
+                guarded: false,
+            },
+        );
         let guard_slot_index = slots.len() as u32;
         if let Some(g) = &guard_pipe {
             bound.push(g.bound());
@@ -970,12 +1628,22 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let asp = format_aspects(fmt);
             // Any storage view on the target (also views made after the image was first sampled).
             let storage = textures.target_storage.contains(&(i as u32))
-                || textures.views.iter().any(|v| v.storage && textures.images[v.image].source == TexSource::Target(i as u32));
+                || textures.views.iter().any(|v| {
+                    v.storage && textures.images[v.image].source == TexSource::Target(i as u32)
+                });
             let usage = vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::SAMPLED
-                | if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() }
-                | if asp == aspect::COLOR { vk::ImageUsageFlags::COLOR_ATTACHMENT } else { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT };
+                | if storage {
+                    vk::ImageUsageFlags::STORAGE
+                } else {
+                    vk::ImageUsageFlags::empty()
+                }
+                | if asp == aspect::COLOR {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                };
             // sRGB formats have no storage usage: such a target is created UNORM and every view
             // (attachment sRGB, storage UNORM) reinterprets it (mutable format).
             let img_fmt = match fmt {
@@ -983,37 +1651,87 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 vk::Format::B8G8R8A8_SRGB if storage => vk::Format::B8G8R8A8_UNORM,
                 f => f,
             };
-            let mut d = ImageDesc::new_2d("target", img_fmt, t.layout.width, t.layout.height, usage);
+            let mut d =
+                ImageDesc::new_2d("target", img_fmt, t.layout.width, t.layout.height, usage);
             if color {
                 d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
             }
-            let im = Arc::new(Image::new(&ctx, &d).map_err(|e| Error::Stage(format!("target image {fmt:?}: {e}")))?);
+            let im = Arc::new(
+                Image::new(&ctx, &d)
+                    .map_err(|e| Error::Stage(format!("target image {fmt:?}: {e}")))?,
+            );
             let vd = ViewDesc {
-                format: Some(vk::Format::from_raw(if color { t.view_format } else { fmt_raw } as i32)),
-                range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)), base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }),
+                format: Some(vk::Format::from_raw(
+                    if color { t.view_format } else { fmt_raw } as i32,
+                )),
+                range: Some(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)),
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
                 // The attachment view never needs the storage usage (sRGB views cannot have it).
                 usage: Some(usage & !vk::ImageUsageFlags::STORAGE),
                 ..Default::default()
             };
-            let view = ImageView::new(&ctx, &im, &vd).map_err(|e| Error::Stage(format!("target view: {e}")))?;
+            let view = ImageView::new(&ctx, &im, &vd)
+                .map_err(|e| Error::Stage(format!("target view: {e}")))?;
             let id = TARGET_ID0 + i as u32;
-            res.set_image(id, ImageEntry {
-                raw: im.raw(),
-                format: fmt,
-                extent: vk::Extent3D { width: t.layout.width, height: t.layout.height, depth: 1 },
-                mips: 1,
-                layers: 1,
-                samples: vk::SampleCountFlags::TYPE_1,
+            res.set_image(
+                id,
+                ImageEntry {
+                    raw: im.raw(),
+                    format: fmt,
+                    extent: vk::Extent3D {
+                        width: t.layout.width,
+                        height: t.layout.height,
+                        depth: 1,
+                    },
+                    mips: 1,
+                    layers: 1,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    aspects: asp,
+                    views: vec![SubView {
+                        mip: 0,
+                        layer_base: 0,
+                        layer_count: 1,
+                        view: view.raw(),
+                    }],
+                },
+            );
+            push_op(
+                &mut pi,
+                &mut ri,
+                OpKind::Define {
+                    res: id,
+                    layout: Layout::Undefined,
+                    init: false,
+                },
+                &[],
+                RecOp::None,
+            );
+            timgs.push(TargetImage {
+                id,
+                image: im,
+                _view: view,
                 aspects: asp,
-                views: vec![SubView { mip: 0, layer_base: 0, layer_count: 1, view: view.raw() }],
             });
-            push_op(&mut pi, &mut ri, OpKind::Define { res: id, layout: Layout::Undefined, init: false }, &[], RecOp::None);
-            timgs.push(TargetImage { id, image: im, _view: view, aspects: asp });
         }
         let mut tsets = vec![TargetSet::default(); chain.len().max(1)];
         for (k, (ci, t)) in all_targets.iter().enumerate() {
             let ti = &timgs[tindex[k]];
-            let att = Attachment { res: ti.id, range: ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 }, resolve: None };
+            let att = Attachment {
+                res: ti.id,
+                range: ImageRange {
+                    aspects: ti.aspects,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                },
+                resolve: None,
+            };
             match t.role {
                 Role::Color => tsets[*ci].color[t.slot as usize & 7] = Some(att),
                 _ => tsets[*ci].depth = Some(att),
@@ -1025,34 +1743,92 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         };
         // Start contents.
         for (i, (_, t)) in all_targets.iter().enumerate() {
-            let Some(start) = &chain_starts[i] else { continue };
+            let Some(start) = &chain_starts[i] else {
+                continue;
+            };
             let ti = &timgs[tindex[i]];
-            let range = ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+            let range = ImageRange {
+                aspects: ti.aspects,
+                mip_base: 0,
+                mip_count: 1,
+                layer_base: 0,
+                layer_count: 1,
+            };
             let data: Vec<u8> = match start {
                 Some(s) => s.bytes.to_vec(),
                 None => vec![0u8; t.layout.total_bytes() as usize],
             };
             let size = data.len() as u64;
-            let mut st = Buffer::new(&ctx, &BufferDesc { name: "staging", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("staging: {e}")))?;
-            st.write(0, &data).map_err(|e| Error::Stage(format!("staging write: {e}")))?;
+            let mut st = Buffer::new(
+                &ctx,
+                &BufferDesc {
+                    name: "staging",
+                    size,
+                    usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                    class: MemoryClass::Upload,
+                },
+            )
+            .map_err(|e| Error::Stage(format!("staging: {e}")))?;
+            st.write(0, &data)
+                .map_err(|e| Error::Stage(format!("staging write: {e}")))?;
             let sid = STAGING_ID0 + i as u32;
-            res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true, guarded: false });
+            res.set_buffer(
+                sid,
+                BufferEntry {
+                    raw: st.raw(),
+                    size,
+                    host_readable: true,
+                    guarded: false,
+                },
+            );
             keep_bufs.push(st);
             push_op(
                 &mut pi,
                 &mut ri,
                 OpKind::Copy,
                 &[
-                    Access { res: sid, range: Range::Buffer { offset: 0, len: size }, kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: access_flags::CPU_ONLY },
-                    Access { res: ti.id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                    Access {
+                        res: sid,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: size,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::TransferSrc,
+                        shader: 0,
+                        flags: access_flags::CPU_ONLY,
+                    },
+                    Access {
+                        res: ti.id,
+                        range: Range::Image(range),
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    },
                 ],
-                RecOp::Copy(Copy { src: sid, dst: ti.id, region: CopyRegion::BufferToImage { buffer_offset: 0, row_length: 0, aspect: vk_aspect(t.aspect), mip: 0, layer: 0, layers: 1, offset: [0; 3], extent: [t.layout.width, t.layout.height, 1] } }),
+                RecOp::Copy(Copy {
+                    src: sid,
+                    dst: ti.id,
+                    region: CopyRegion::BufferToImage {
+                        buffer_offset: 0,
+                        row_length: 0,
+                        aspect: vk_aspect(t.aspect),
+                        mip: 0,
+                        layer: 0,
+                        layers: 1,
+                        offset: [0; 3],
+                        extent: [t.layout.width, t.layout.height, 1],
+                    },
+                }),
             );
         }
         // Textures: images, uploads from the arena, views, samplers.
         let mut keep_tex: Vec<ImageView> = Vec::new();
         let mut keep_smp: Vec<psvi_vk::Sampler> = Vec::new();
-        let storage_imgs: Vec<bool> = (0..textures.images.len()).map(|i| textures.views.iter().any(|v| v.image == i && v.storage)).collect();
+        let storage_imgs: Vec<bool> = (0..textures.images.len())
+            .map(|i| textures.views.iter().any(|v| v.image == i && v.storage))
+            .collect();
         let mut tex_imgs: Vec<Arc<Image>> = Vec::new();
         for (i, t) in textures.images.iter().enumerate() {
             if let TexSource::Target(ti) = t.source {
@@ -1065,47 +1841,138 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 | if storage_imgs[i] { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() }
                 // Depth read-only layouts need the attachment usage.
                 | if t.aspect != aspect::COLOR { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::empty() };
-            let mut d = ImageDesc::new_2d("texture", t.format, t.extent[0], t.extent[1], usage).mips(t.levels).layers(t.layers).flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+            let mut d = ImageDesc::new_2d("texture", t.format, t.extent[0], t.extent[1], usage)
+                .mips(t.levels)
+                .layers(t.layers)
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
             if t.volume {
                 d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
             } else if t.cube {
-                d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE);
+                d = d.flags(
+                    vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                );
             }
-            let im = Arc::new(Image::new(&ctx, &d).map_err(|e| Error::Stage(format!("texture image {i} {:?}: {e}", t.format)))?);
+            let im = Arc::new(
+                Image::new(&ctx, &d)
+                    .map_err(|e| Error::Stage(format!("texture image {i} {:?}: {e}", t.format)))?,
+            );
             let id = TEX_IMG0 + i as u32;
-            res.set_image(id, ImageEntry {
-                raw: im.raw(),
-                format: t.format,
-                extent: vk::Extent3D { width: t.extent[0], height: t.extent[1], depth: t.extent[2] },
-                mips: t.levels as u8,
-                layers: t.layers as u16,
-                samples: vk::SampleCountFlags::TYPE_1,
-                aspects: t.aspect,
-                views: Vec::new(),
-            });
-            push_op(&mut pi, &mut ri, OpKind::Define { res: id, layout: Layout::Undefined, init: false }, &[], RecOp::None);
+            res.set_image(
+                id,
+                ImageEntry {
+                    raw: im.raw(),
+                    format: t.format,
+                    extent: vk::Extent3D {
+                        width: t.extent[0],
+                        height: t.extent[1],
+                        depth: t.extent[2],
+                    },
+                    mips: t.levels as u8,
+                    layers: t.layers as u16,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    aspects: t.aspect,
+                    views: Vec::new(),
+                },
+            );
+            push_op(
+                &mut pi,
+                &mut ri,
+                OpKind::Define {
+                    res: id,
+                    layout: Layout::Undefined,
+                    init: false,
+                },
+                &[],
+                RecOp::None,
+            );
             if t.source == TexSource::Null {
-                let range = ImageRange { aspects: t.aspect, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
-                let value = if t.aspect == aspect::COLOR { psvi_record::input::ClearValue::ColorU32([0; 4]) } else { psvi_record::input::ClearValue::DepthStencil { depth: 0.0, stencil: 0 } };
+                let range = ImageRange {
+                    aspects: t.aspect,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                };
+                let value = if t.aspect == aspect::COLOR {
+                    psvi_record::input::ClearValue::ColorU32([0; 4])
+                } else {
+                    psvi_record::input::ClearValue::DepthStencil {
+                        depth: 0.0,
+                        stencil: 0,
+                    }
+                };
                 push_op(
                     &mut pi,
                     &mut ri,
                     OpKind::Clear { value: 0 },
-                    &[Access { res: id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 }],
-                    RecOp::Clear(psvi_record::input::Clear { res: id, value, aspects: t.aspect, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1, offset: 0, size: 0 }),
+                    &[Access {
+                        res: id,
+                        range: Range::Image(range),
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    }],
+                    RecOp::Clear(psvi_record::input::Clear {
+                        res: id,
+                        value,
+                        aspects: t.aspect,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                        offset: 0,
+                        size: 0,
+                    }),
                 );
             }
             for r in &t.regions {
-                let range = ImageRange { aspects: t.aspect, mip_base: r.mip as u8, mip_count: 1, layer_base: r.layer as u16, layer_count: r.layers as u16 };
+                let range = ImageRange {
+                    aspects: t.aspect,
+                    mip_base: r.mip as u8,
+                    mip_count: 1,
+                    layer_base: r.layer as u16,
+                    layer_count: r.layers as u16,
+                };
                 push_op(
                     &mut pi,
                     &mut ri,
                     OpKind::Copy,
                     &[
-                        Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: access_flags::CPU_ONLY },
-                        Access { res: id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                        Access {
+                            res: ARENA,
+                            range: Range::Buffer {
+                                offset: 0,
+                                len: arena_size,
+                            },
+                            kind: AccessKind::Read,
+                            usage: Usage::TransferSrc,
+                            shader: 0,
+                            flags: access_flags::CPU_ONLY,
+                        },
+                        Access {
+                            res: id,
+                            range: Range::Image(range),
+                            kind: AccessKind::Write,
+                            usage: Usage::TransferDst,
+                            shader: 0,
+                            flags: 0,
+                        },
                     ],
-                    RecOp::Copy(Copy { src: ARENA, dst: id, region: CopyRegion::BufferToImage { buffer_offset: r.arena_offset, row_length: 0, aspect: t.aspect, mip: r.mip as u8, layer: r.layer as u16, layers: r.layers as u16, offset: [0; 3], extent: r.extent } }),
+                    RecOp::Copy(Copy {
+                        src: ARENA,
+                        dst: id,
+                        region: CopyRegion::BufferToImage {
+                            buffer_offset: r.arena_offset,
+                            row_length: 0,
+                            aspect: t.aspect,
+                            mip: r.mip as u8,
+                            layer: r.layer as u16,
+                            layers: r.layers as u16,
+                            offset: [0; 3],
+                            extent: r.extent,
+                        },
+                    }),
                 );
             }
             tex_imgs.push(im);
@@ -1115,19 +1982,43 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let vd = ViewDesc {
                 view_type: Some(v.view_type),
                 // A depth view of a texture moved to its colour equivalent takes the image format.
-                format: Some(if t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR { t.format } else { v.format }),
+                format: Some(
+                    if t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR {
+                        t.format
+                    } else {
+                        v.format
+                    },
+                ),
                 components: v.swizzle,
-                range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)), base_mip_level: v.base_level, level_count: v.level_count, base_array_layer: v.base_layer, layer_count: v.layer_count }),
-                usage: Some(if v.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED }),
+                range: Some(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+                    base_mip_level: v.base_level,
+                    level_count: v.level_count,
+                    base_array_layer: v.base_layer,
+                    layer_count: v.layer_count,
+                }),
+                usage: Some(if v.storage {
+                    vk::ImageUsageFlags::STORAGE
+                } else {
+                    vk::ImageUsageFlags::SAMPLED
+                }),
             };
-            let view = ImageView::new(&ctx, &tex_imgs[v.image], &vd).map_err(|e| Error::Stage(format!("texture view {vi}: {e}")))?;
-            res.set_view(TEX_VIEW0 + vi as u32, ViewEntry { raw: view.raw(), image: tex_res(v.image) });
+            let view = ImageView::new(&ctx, &tex_imgs[v.image], &vd)
+                .map_err(|e| Error::Stage(format!("texture view {vi}: {e}")))?;
+            res.set_view(
+                TEX_VIEW0 + vi as u32,
+                ViewEntry {
+                    raw: view.raw(),
+                    image: tex_res(v.image),
+                },
+            );
             keep_tex.push(view);
         }
         for (si, ci) in textures.samplers.iter().enumerate() {
             let d = sampler_desc(ci);
             let (d, _fb) = d.adapt(&ctx.caps().enabled, &ctx.caps().limits);
-            let smp = psvi_vk::Sampler::new(&ctx, "sampler", &d).map_err(|e| Error::Stage(format!("sampler {si}: {e}")))?;
+            let smp = psvi_vk::Sampler::new(&ctx, "sampler", &d)
+                .map_err(|e| Error::Stage(format!("sampler {si}: {e}")))?;
             res.set_sampler(si as u32, smp.raw());
             keep_smp.push(smp);
         }
@@ -1135,11 +2026,33 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         ri.pipelines = (0..bound.len() as u64).collect();
         let mut planner = Planner::new(PlanConfig::default());
         let src = Fixed(bound);
-        let mut stage = RecordStage::new(&ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: frame_mode, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
+        let mut stage = RecordStage::new(
+            &ctx,
+            RecordConfig {
+                threads: 1,
+                split_draws: 256,
+                breadcrumbs: true,
+                timing: frame_mode,
+                submit: true,
+            },
+        )
+        .map_err(|e| Error::Stage(format!("record stage: {e}")))?;
         let period = f64::from(ctx.caps().limits.timestamp_period_ns);
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
-        let (_, _, mut plan_ns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, false, "setup", &ArenaHost(&arena.bytes))?;
+        let (_, _, mut plan_ns) = submit_batch(
+            &ctx,
+            &mut planner,
+            &mut stage,
+            &pi,
+            &ri,
+            &res,
+            &src,
+            &mut plan,
+            false,
+            "setup",
+            &ArenaHost(&arena.bytes),
+        )?;
         let mut worker_ns = 0u64;
         let mut wall_ns = 0u64;
         let mut last: Option<(PlanInput, RecordInput, Plan)> = None;
@@ -1160,16 +2073,50 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     && c == ci
                 {
                     let src_t = &timgs[ti as usize];
-                    let range = ImageRange { aspects: t.aspect, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+                    let range = ImageRange {
+                        aspects: t.aspect,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                    };
                     push_op(
                         &mut pi,
                         &mut ri,
                         OpKind::Copy,
                         &[
-                            Access { res: src_t.id, range: Range::Image(range), kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: 0 },
-                            Access { res: TEX_IMG0 + i as u32, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                            Access {
+                                res: src_t.id,
+                                range: Range::Image(range),
+                                kind: AccessKind::Read,
+                                usage: Usage::TransferSrc,
+                                shader: 0,
+                                flags: 0,
+                            },
+                            Access {
+                                res: TEX_IMG0 + i as u32,
+                                range: Range::Image(range),
+                                kind: AccessKind::Write,
+                                usage: Usage::TransferDst,
+                                shader: 0,
+                                flags: 0,
+                            },
                         ],
-                        RecOp::Copy(Copy { src: src_t.id, dst: TEX_IMG0 + i as u32, region: CopyRegion::Image { aspect: t.aspect, src_mip: 0, dst_mip: 0, src_layer: 0, dst_layer: 0, layers: 1, src_offset: [0; 3], dst_offset: [0; 3], extent: t.extent } }),
+                        RecOp::Copy(Copy {
+                            src: src_t.id,
+                            dst: TEX_IMG0 + i as u32,
+                            region: CopyRegion::Image {
+                                aspect: t.aspect,
+                                src_mip: 0,
+                                dst_mip: 0,
+                                src_layer: 0,
+                                dst_layer: 0,
+                                layers: 1,
+                                src_offset: [0; 3],
+                                dst_offset: [0; 3],
+                                extent: t.extent,
+                            },
+                        }),
                     );
                 }
             }
@@ -1179,45 +2126,154 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     if *c != ci {
                         continue;
                     }
-                    let Some(g) = gold::expected(trace, t) else { continue };
+                    let Some(g) = gold::expected(trace, t) else {
+                        continue;
+                    };
                     let ti = &timgs[tindex[k]];
                     let size = g.bytes.len() as u64;
-                    let mut st = Buffer::new(&ctx, &BufferDesc { name: "golden", size, usage: vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("staging: {e}")))?;
-                    st.write(0, g.bytes).map_err(|e| Error::Stage(format!("staging write: {e}")))?;
+                    let mut st = Buffer::new(
+                        &ctx,
+                        &BufferDesc {
+                            name: "golden",
+                            size,
+                            usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                            class: MemoryClass::Upload,
+                        },
+                    )
+                    .map_err(|e| Error::Stage(format!("staging: {e}")))?;
+                    st.write(0, g.bytes)
+                        .map_err(|e| Error::Stage(format!("staging write: {e}")))?;
                     let sid = STAGING_ID0 + k as u32;
-                    res.set_buffer(sid, BufferEntry { raw: st.raw(), size, host_readable: true, guarded: false });
+                    res.set_buffer(
+                        sid,
+                        BufferEntry {
+                            raw: st.raw(),
+                            size,
+                            host_readable: true,
+                            guarded: false,
+                        },
+                    );
                     pass_bufs.push(st);
-                    let range = ImageRange { aspects: vk_aspect(t.aspect), mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+                    let range = ImageRange {
+                        aspects: vk_aspect(t.aspect),
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                    };
                     push_op(
                         &mut pi,
                         &mut ri,
                         OpKind::Copy,
                         &[
-                            Access { res: sid, range: Range::Buffer { offset: 0, len: size }, kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: access_flags::CPU_ONLY },
-                            Access { res: ti.id, range: Range::Image(range), kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                            Access {
+                                res: sid,
+                                range: Range::Buffer {
+                                    offset: 0,
+                                    len: size,
+                                },
+                                kind: AccessKind::Read,
+                                usage: Usage::TransferSrc,
+                                shader: 0,
+                                flags: access_flags::CPU_ONLY,
+                            },
+                            Access {
+                                res: ti.id,
+                                range: Range::Image(range),
+                                kind: AccessKind::Write,
+                                usage: Usage::TransferDst,
+                                shader: 0,
+                                flags: 0,
+                            },
                         ],
-                        RecOp::Copy(Copy { src: sid, dst: ti.id, region: CopyRegion::BufferToImage { buffer_offset: 0, row_length: 0, aspect: vk_aspect(t.aspect), mip: 0, layer: 0, layers: 1, offset: [0; 3], extent: [t.layout.width, t.layout.height, 1] } }),
+                        RecOp::Copy(Copy {
+                            src: sid,
+                            dst: ti.id,
+                            region: CopyRegion::BufferToImage {
+                                buffer_offset: 0,
+                                row_length: 0,
+                                aspect: vk_aspect(t.aspect),
+                                mip: 0,
+                                layer: 0,
+                                layers: 1,
+                                offset: [0; 3],
+                                extent: [t.layout.width, t.layout.height, 1],
+                            },
+                        }),
                     );
                 }
             }
             // Indirect guard: one dispatch in front of the pass for all its guarded records when no
             // op of the pass writes a record's source (no render pass split); otherwise one right
             // before each consumer.
-            let pass_ops: Vec<&Prep> = preps.iter().filter(|p| p.chain == ci && skipped[ci].is_none()).collect();
-            let guarded: Vec<u32> = pass_ops.iter().filter_map(|p| p.guard.as_ref().map(|g| g.slot)).collect();
+            let pass_ops: Vec<&Prep> = preps
+                .iter()
+                .filter(|p| p.chain == ci && skipped[ci].is_none())
+                .collect();
+            let guarded: Vec<u32> = pass_ops
+                .iter()
+                .filter_map(|p| p.guard.as_ref().map(|g| g.slot))
+                .collect();
             let hoist = !guarded.is_empty()
-                && !pass_ops.iter().any(|w| pass_ops.iter().filter_map(|p| p.guard.as_ref()).any(|g| w.writes(g.source.0, g.source.1)));
+                && !pass_ops.iter().any(|w| {
+                    pass_ops
+                        .iter()
+                        .filter_map(|p| p.guard.as_ref())
+                        .any(|g| w.writes(g.source.0, g.source.1))
+                });
             let guard_op = |pi: &mut PlanInput, ri: &mut RecordInput, first: u32, count: u32| {
                 let dstart = ri.descs.len() as u32;
-                for (binding, res_id, range) in [(psvi_record::guard::BINDING_SOURCE, ARENA, arena_size), (psvi_record::guard::BINDING_JOBS, GUARD_JOBS, jobs_bytes), (psvi_record::guard::BINDING_SLOTS, GUARD, guard_bytes)] {
-                    ri.descs.push(psvi_record::input::Desc { binding, element: 0, kind: DescKind::Buffer { res: res_id, offset: 0, range } });
+                for (binding, res_id, range) in [
+                    (psvi_record::guard::BINDING_SOURCE, ARENA, arena_size),
+                    (psvi_record::guard::BINDING_JOBS, GUARD_JOBS, jobs_bytes),
+                    (psvi_record::guard::BINDING_SLOTS, GUARD, guard_bytes),
+                ] {
+                    ri.descs.push(psvi_record::input::Desc {
+                        binding,
+                        element: 0,
+                        kind: DescKind::Buffer {
+                            res: res_id,
+                            offset: 0,
+                            range,
+                        },
+                    });
                 }
                 let pstart = ri.push.len() as u32;
                 ri.push.extend_from_slice(&[first, count]);
                 let acc = [
-                    Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Storage, shader: shader::COMPUTE, flags: 0 },
-                    Access { res: GUARD_JOBS, range: Range::Buffer { offset: 0, len: jobs_bytes }, kind: AccessKind::Read, usage: Usage::Storage, shader: shader::COMPUTE, flags: access_flags::CPU_ONLY },
-                    Access { res: GUARD, range: Range::Buffer { offset: u64::from(first) * SLOT_BYTES, len: u64::from(count) * SLOT_BYTES }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: shader::COMPUTE, flags: 0 },
+                    Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: arena_size,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Storage,
+                        shader: shader::COMPUTE,
+                        flags: 0,
+                    },
+                    Access {
+                        res: GUARD_JOBS,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: jobs_bytes,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Storage,
+                        shader: shader::COMPUTE,
+                        flags: access_flags::CPU_ONLY,
+                    },
+                    Access {
+                        res: GUARD,
+                        range: Range::Buffer {
+                            offset: u64::from(first) * SLOT_BYTES,
+                            len: u64::from(count) * SLOT_BYTES,
+                        },
+                        kind: AccessKind::ReadWrite,
+                        usage: Usage::Storage,
+                        shader: shader::COMPUTE,
+                        flags: 0,
+                    },
                 ];
                 push_op(
                     pi,
@@ -1226,16 +2282,29 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     &acc,
                     RecOp::Dispatch(Dispatch {
                         pipeline: guard_slot_index,
-                        descs: Span { start: dstart, len: 3 },
-                        push: Span { start: pstart, len: 2 },
+                        descs: Span {
+                            start: dstart,
+                            len: 3,
+                        },
+                        push: Span {
+                            start: pstart,
+                            len: 2,
+                        },
                         push_offset: 0,
-                        args: DispatchArgs::Direct { x: psvi_record::guard::IndirectGuard::groups(count), y: 1, z: 1 },
+                        args: DispatchArgs::Direct {
+                            x: psvi_record::guard::IndirectGuard::groups(count),
+                            y: 1,
+                            z: 1,
+                        },
                         program: 0,
                     }),
                 );
             };
             if hoist {
-                let (lo, hi) = (guarded.iter().copied().min().unwrap_or(0), guarded.iter().copied().max().unwrap_or(0));
+                let (lo, hi) = (
+                    guarded.iter().copied().min().unwrap_or(0),
+                    guarded.iter().copied().max().unwrap_or(0),
+                );
                 guard_op(&mut pi, &mut ri, lo, hi - lo + 1);
             }
             for p in pass_ops.iter().copied() {
@@ -1248,60 +2317,176 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let dstart = ri.descs.len() as u32;
                 ri.descs.extend(p.descs.iter().map(|d| {
                     let mut d = *d;
-                    if let DescKind::Buffer { res: r @ (PAGE_TABLE | FAULT_BUFFER), range, .. } = &mut d.kind
+                    if let DescKind::Buffer {
+                        res: r @ (PAGE_TABLE | FAULT_BUFFER),
+                        range,
+                        ..
+                    } = &mut d.kind
                         && *range == crate::bind::WHOLE
                     {
-                        *range = pt.as_ref().map_or(16, |pt| if *r == PAGE_TABLE { pt.table_bytes } else { pt.fault_bytes });
+                        *range = pt.as_ref().map_or(16, |pt| {
+                            if *r == PAGE_TABLE {
+                                pt.table_bytes
+                            } else {
+                                pt.fault_bytes
+                            }
+                        });
                     }
                     d
                 }));
-                let descs = Span { start: dstart, len: p.descs.len() as u32 };
+                let descs = Span {
+                    start: dstart,
+                    len: p.descs.len() as u32,
+                };
                 let pstart = ri.push.len() as u32;
                 let mut pw = p.push.clone();
                 if let Some(g) = p.guard.as_ref().filter(|g| g.mesh_params) {
-                    let pa = guard_address + u64::from(g.slot) * SLOT_BYTES + psvi_record::guard::MESH_PARAMS_OFFSET;
+                    let pa = guard_address
+                        + u64::from(g.slot) * SLOT_BYTES
+                        + psvi_record::guard::MESH_PARAMS_OFFSET;
                     pw[..5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, 0, 0, 0]);
                 } else if let Some(po) = p.mesh_params {
                     let pa = arena_address + po;
                     pw[..5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, 0, 0, 0]);
                 } else if let Some(m) = &p.mesh {
                     let a = m.index.map_or(0, |o| arena_address + o);
-                    pw[..5].copy_from_slice(&[m.count, m.vertex_offset, m.elem, a as u32, (a >> 32) as u32]);
+                    pw[..5].copy_from_slice(&[
+                        m.count,
+                        m.vertex_offset,
+                        m.elem,
+                        a as u32,
+                        (a >> 32) as u32,
+                    ]);
                 }
                 ri.push.extend_from_slice(&pw);
-                let push = Span { start: pstart, len: p.push.len() as u32 };
-                let sh = if p.compute { shader::COMPUTE } else { shader::PRE_RASTER | shader::FRAGMENT };
+                let push = Span {
+                    start: pstart,
+                    len: p.push.len() as u32,
+                };
+                let sh = if p.compute {
+                    shader::COMPUTE
+                } else {
+                    shader::PRE_RASTER | shader::FRAGMENT
+                };
                 let mut acc: Vec<Access> = Vec::new();
-                if p.page_table && let Some(pt) = &pt {
+                if p.page_table
+                    && let Some(pt) = &pt
+                {
                     // Device-address accesses can reach any mapped arena byte, and set fault bits.
-                    acc.push(Access { res: PAGE_TABLE, range: Range::Buffer { offset: 0, len: pt.table_bytes }, kind: AccessKind::Read, usage: Usage::Storage, shader: sh, flags: access_flags::CPU_ONLY });
-                    acc.push(Access { res: FAULT_BUFFER, range: Range::Buffer { offset: 0, len: pt.fault_bytes }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: sh, flags: 0 });
-                    acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: sh, flags: 0 });
+                    acc.push(Access {
+                        res: PAGE_TABLE,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: pt.table_bytes,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: access_flags::CPU_ONLY,
+                    });
+                    acc.push(Access {
+                        res: FAULT_BUFFER,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: pt.fault_bytes,
+                        },
+                        kind: AccessKind::ReadWrite,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: 0,
+                    });
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: arena_size,
+                        },
+                        kind: AccessKind::ReadWrite,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: 0,
+                    });
                 }
                 // Arena: one read access over the whole arena for host-written words, plus exact
                 // read/write accesses for written guest buffers.
-                acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Storage, shader: sh, flags: access_flags::CPU_ONLY });
+                acc.push(Access {
+                    res: ARENA,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: arena_size,
+                    },
+                    kind: AccessKind::Read,
+                    usage: Usage::Storage,
+                    shader: sh,
+                    flags: access_flags::CPU_ONLY,
+                });
                 for b in p.buffers.iter().filter(|b| b.written) {
-                    acc.push(Access { res: ARENA, range: Range::Buffer { offset: b.arena_offset, len: b.bytes }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: sh, flags: 0 });
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: b.arena_offset,
+                            len: b.bytes,
+                        },
+                        kind: AccessKind::ReadWrite,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: 0,
+                    });
                 }
                 if acc.len() > 1 {
                     // A written range inside the arena: the arena is not CPU-only for this frame.
                     acc[0].flags = 0;
                 }
                 if let Some(g) = &p.guard {
-                    let range = Range::Buffer { offset: u64::from(g.slot) * SLOT_BYTES, len: SLOT_BYTES };
-                    acc.push(Access { res: GUARD, range, kind: AccessKind::Read, usage: Usage::Indirect, shader: 0, flags: 0 });
+                    let range = Range::Buffer {
+                        offset: u64::from(g.slot) * SLOT_BYTES,
+                        len: SLOT_BYTES,
+                    };
+                    acc.push(Access {
+                        res: GUARD,
+                        range,
+                        kind: AccessKind::Read,
+                        usage: Usage::Indirect,
+                        shader: 0,
+                        flags: 0,
+                    });
                     if g.mesh_params {
-                        acc.push(Access { res: GUARD, range, kind: AccessKind::Read, usage: Usage::Storage, shader: shader::PRE_RASTER, flags: 0 });
+                        acc.push(Access {
+                            res: GUARD,
+                            range,
+                            kind: AccessKind::Read,
+                            usage: Usage::Storage,
+                            shader: shader::PRE_RASTER,
+                            flags: 0,
+                        });
                     }
                 }
                 for &(v, smask) in &p.views {
                     let tv = &textures.views[v];
                     let t = &textures.images[tv.image];
-                    let range = ImageRange { aspects: t.aspect, mip_base: tv.base_level as u8, mip_count: tv.level_count as u8, layer_base: tv.base_layer as u16, layer_count: tv.layer_count as u16 };
-                    let general = p.views.iter().any(|(w, _)| textures.views[*w].storage && textures.views[*w].image == tv.image);
-                    let (kind, usage) = if tv.storage || general { (AccessKind::ReadWrite, Usage::Storage) } else { (AccessKind::Read, Usage::Sampled) };
-                    acc.push(Access { res: tex_res(tv.image), range: Range::Image(range), kind, usage, shader: smask, flags: 0 });
+                    let range = ImageRange {
+                        aspects: t.aspect,
+                        mip_base: tv.base_level as u8,
+                        mip_count: tv.level_count as u8,
+                        layer_base: tv.base_layer as u16,
+                        layer_count: tv.layer_count as u16,
+                    };
+                    let general = p.views.iter().any(|(w, _)| {
+                        textures.views[*w].storage && textures.views[*w].image == tv.image
+                    });
+                    let (kind, usage) = if tv.storage || general {
+                        (AccessKind::ReadWrite, Usage::Storage)
+                    } else {
+                        (AccessKind::Read, Usage::Sampled)
+                    };
+                    acc.push(Access {
+                        res: tex_res(tv.image),
+                        range: Range::Image(range),
+                        kind,
+                        usage,
+                        shader: smask,
+                        flags: 0,
+                    });
                 }
                 if p.is_draw {
                     let dec = p.state.as_ref().expect("draw state");
@@ -1309,33 +2494,72 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     ri.viewports.push(dec.viewport);
                     ri.scissors.push(dec.scissor);
                     let mut s = dec.state;
-                    s.viewports = Span { start: vstart, len: 1 };
+                    s.viewports = Span {
+                        start: vstart,
+                        len: 1,
+                    };
                     let sidx = ri.states.len() as u32;
                     ri.states.push(s);
                     let vstart = ri.vertex_buffers.len() as u32;
-                    ri.vertex_buffers.extend(p.vertex.iter().map(|&offset| psvi_record::input::VertexBuffer { res: ARENA, offset }));
-                    let vertex = Span { start: vstart, len: p.vertex.len() as u32 };
+                    ri.vertex_buffers.extend(
+                        p.vertex
+                            .iter()
+                            .map(|&offset| psvi_record::input::VertexBuffer { res: ARENA, offset }),
+                    );
+                    let vertex = Span {
+                        start: vstart,
+                        len: p.vertex.len() as u32,
+                    };
                     if !p.vertex.is_empty() {
-                        acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Vertex, shader: 0, flags: acc[0].flags });
+                        acc.push(Access {
+                            res: ARENA,
+                            range: Range::Buffer {
+                                offset: 0,
+                                len: arena_size,
+                            },
+                            kind: AccessKind::Read,
+                            usage: Usage::Vertex,
+                            shader: 0,
+                            flags: acc[0].flags,
+                        });
                     }
                     let target_idx = p.chain as u32;
                     // Always read-write when the pass has a depth target: the dynamic state masks writes,
                     // and read-only attachment layouts disagreed with the planner's layout state
                     // across batches (validation: oldLayout mismatch after a read-only pass).
-                    let depth = if tsets[p.chain].depth.is_some() { DepthUse::ReadWrite } else { DepthUse::None };
+                    let depth = if tsets[p.chain].depth.is_some() {
+                        DepthUse::ReadWrite
+                    } else {
+                        DepthUse::None
+                    };
                     push_op(
                         &mut pi,
                         &mut ri,
-                        OpKind::Draw { target: target_idx, depth },
+                        OpKind::Draw {
+                            target: target_idx,
+                            depth,
+                        },
                         &acc,
-                        RecOp::Draw(Draw { pipeline: slot, state: sidx, descs, push, push_offset: 0, vertex, index: p.index, args: p.draw_args.expect("args"), program: p.program }),
+                        RecOp::Draw(Draw {
+                            pipeline: slot,
+                            state: sidx,
+                            descs,
+                            push,
+                            push_offset: 0,
+                            vertex,
+                            index: p.index,
+                            args: p.draw_args.expect("args"),
+                            program: p.program,
+                        }),
                     );
                 } else {
                     let [x, y, z] = p.dispatch.expect("grid");
                     push_op(
                         &mut pi,
                         &mut ri,
-                        OpKind::Dispatch { indirect: p.guard.is_some() },
+                        OpKind::Dispatch {
+                            indirect: p.guard.is_some(),
+                        },
                         &acc,
                         RecOp::Dispatch(Dispatch {
                             pipeline: slot,
@@ -1343,7 +2567,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             push,
                             push_offset: 0,
                             args: match &p.guard {
-                                Some(g) => DispatchArgs::Indirect { res: GUARD, offset: u64::from(g.slot) * SLOT_BYTES },
+                                Some(g) => DispatchArgs::Indirect {
+                                    res: GUARD,
+                                    offset: u64::from(g.slot) * SLOT_BYTES,
+                                },
                                 None => DispatchArgs::Direct { x, y, z },
                             },
                             program: p.program,
@@ -1353,43 +2580,130 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             // Readbacks of the compared targets.
             let compare_this = frame_mode || ci + 1 == chain.len();
-            let ptargets = if compare_this { gold::targets(cp) } else { Vec::new() };
+            let ptargets = if compare_this {
+                gold::targets(cp)
+            } else {
+                Vec::new()
+            };
             let mut readbacks = Vec::new();
             for (i, t) in ptargets.iter().enumerate() {
-                let k = all_targets.iter().position(|(c, x)| *c == ci && x == t).expect("chain target");
+                let k = all_targets
+                    .iter()
+                    .position(|(c, x)| *c == ci && x == t)
+                    .expect("chain target");
                 let ti = &timgs[tindex[k]];
-                let range = ImageRange { aspects: ti.aspects, mip_base: 0, mip_count: 1, layer_base: 0, layer_count: 1 };
+                let range = ImageRange {
+                    aspects: ti.aspects,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                };
                 let size = t.layout.total_bytes();
-                let rb = Buffer::new(&ctx, &BufferDesc { name: "readback", size, usage: vk::BufferUsageFlags::TRANSFER_DST, class: MemoryClass::Readback }).map_err(|e| Error::Stage(format!("readback: {e}")))?;
+                let rb = Buffer::new(
+                    &ctx,
+                    &BufferDesc {
+                        name: "readback",
+                        size,
+                        usage: vk::BufferUsageFlags::TRANSFER_DST,
+                        class: MemoryClass::Readback,
+                    },
+                )
+                .map_err(|e| Error::Stage(format!("readback: {e}")))?;
                 let rid = READBACK_ID0 + i as u32;
-                res.set_buffer(rid, BufferEntry { raw: rb.raw(), size, host_readable: false, guarded: false });
+                res.set_buffer(
+                    rid,
+                    BufferEntry {
+                        raw: rb.raw(),
+                        size,
+                        host_readable: false,
+                        guarded: false,
+                    },
+                );
                 push_op(
                     &mut pi,
                     &mut ri,
                     OpKind::Copy,
                     &[
-                        Access { res: ti.id, range: Range::Image(range), kind: AccessKind::Read, usage: Usage::TransferSrc, shader: 0, flags: 0 },
-                        Access { res: rid, range: Range::Buffer { offset: 0, len: size }, kind: AccessKind::Write, usage: Usage::TransferDst, shader: 0, flags: 0 },
+                        Access {
+                            res: ti.id,
+                            range: Range::Image(range),
+                            kind: AccessKind::Read,
+                            usage: Usage::TransferSrc,
+                            shader: 0,
+                            flags: 0,
+                        },
+                        Access {
+                            res: rid,
+                            range: Range::Buffer {
+                                offset: 0,
+                                len: size,
+                            },
+                            kind: AccessKind::Write,
+                            usage: Usage::TransferDst,
+                            shader: 0,
+                            flags: 0,
+                        },
                     ],
-                    RecOp::Copy(Copy { src: ti.id, dst: rid, region: CopyRegion::ImageToBuffer { buffer_offset: 0, row_length: 0, aspect: vk_aspect(t.aspect), mip: 0, layer: 0, layers: 1, offset: [0; 3], extent: [t.layout.width, t.layout.height, 1] } }),
+                    RecOp::Copy(Copy {
+                        src: ti.id,
+                        dst: rid,
+                        region: CopyRegion::ImageToBuffer {
+                            buffer_offset: 0,
+                            row_length: 0,
+                            aspect: vk_aspect(t.aspect),
+                            mip: 0,
+                            layer: 0,
+                            layers: 1,
+                            offset: [0; 3],
+                            extent: [t.layout.width, t.layout.height, 1],
+                        },
+                    }),
                 );
                 readbacks.push(rb);
             }
-            let (fr, pool, pns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, frame_mode, &format!("pass {}", cp.pass), &ArenaHost(&arena.bytes))?;
+            let (fr, pool, pns) = submit_batch(
+                &ctx,
+                &mut planner,
+                &mut stage,
+                &pi,
+                &ri,
+                &res,
+                &src,
+                &mut plan,
+                frame_mode,
+                &format!("pass {}", cp.pass),
+                &ArenaHost(&arena.bytes),
+            )?;
             plan_ns += pns;
             worker_ns += fr.worker_ns;
             wall_ns += fr.wall_ns;
-            let mut outcome = PassOutcome { pass: cp.pass, skipped: skipped[ci].clone(), golden_upstream: golden_upstream[ci], oracle_keys: preps.iter().filter(|p| p.chain == ci && p.is_draw).count() as u32, executed: (fr.ops.draws + fr.ops.dispatches) as usize, rejected: fr.ops.rejected_total(), ..Default::default() };
+            let mut outcome = PassOutcome {
+                pass: cp.pass,
+                skipped: skipped[ci].clone(),
+                golden_upstream: golden_upstream[ci],
+                oracle_keys: preps.iter().filter(|p| p.chain == ci && p.is_draw).count() as u32,
+                executed: (fr.ops.draws + fr.ops.dispatches) as usize,
+                rejected: fr.ops.rejected_total(),
+                ..Default::default()
+            };
             rep.rejected_ops += fr.ops.rejected_total();
             rep.executed_ops += outcome.executed;
             if let Some(pool) = pool {
                 let nodes = RecordStage::timing_nodes(&ri, &pi, &plan);
-                let ft = psvi_record::stage::FrameTiming { pool, nodes: nodes.clone() };
+                let ft = psvi_record::stage::FrameTiming {
+                    pool,
+                    nodes: nodes.clone(),
+                };
                 if let Ok(times) = ft.read(period) {
                     for (n, t) in times.iter().enumerate() {
                         if let (Some((_, _, ns)), Some((cat, hash))) = (t, nodes.get(n)) {
                             outcome.gpu_ns += ns;
-                            if matches!(cat, psvi_gputime::Category::GuestDraw | psvi_gputime::Category::GuestDispatch) {
+                            if matches!(
+                                cat,
+                                psvi_gputime::Category::GuestDraw
+                                    | psvi_gputime::Category::GuestDispatch
+                            ) {
                                 outcome.programs.push((*hash, *ns));
                             }
                         }
@@ -1411,20 +2725,45 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 ));
             }
             if outcome.vram > VRAM_REFUSE {
-                return Err(Error::Stage(format!("VRAM use {:.2} GiB after pass {} over the {:.0} GiB limit: stopping", outcome.vram as f64 / (1u64 << 30) as f64, cp.pass, VRAM_REFUSE as f64 / (1u64 << 30) as f64)));
+                return Err(Error::Stage(format!(
+                    "VRAM use {:.2} GiB after pass {} over the {:.0} GiB limit: stopping",
+                    outcome.vram as f64 / (1u64 << 30) as f64,
+                    cp.pass,
+                    VRAM_REFUSE as f64 / (1u64 << 30) as f64
+                )));
             }
             if cfg.real_gpu && frame_mode {
                 let h = safety::kernel_hits();
                 if !h.is_empty() {
-                    return Err(Error::Stage(format!("kernel log reports GPU trouble after pass {} (in flight): {h:?}", cp.pass)));
+                    return Err(Error::Stage(format!(
+                        "kernel log reports GPU trouble after pass {} (in flight): {h:?}",
+                        cp.pass
+                    )));
                 }
             }
-            let pcfg = RunConfig { pass: cp.pass, ..cfg.clone() };
+            let pcfg = RunConfig {
+                pass: cp.pass,
+                ..cfg.clone()
+            };
             for (i, t) in ptargets.iter().enumerate() {
-                let got = readbacks[i].read(0, t.layout.total_bytes()).map_err(|e| Error::Stage(format!("readback read: {e}")))?;
-                let want = gold::expected(trace, t).ok_or_else(|| Error::Input("golden image missing".into()))?;
-                let start = if frame_mode { None } else { starts[i].as_ref().map(|s| s.bytes) };
-                let r = report::compare_target(&pcfg, t, &got, &want, start, !frame_mode || ci + 1 == chain.len())?;
+                let got = readbacks[i]
+                    .read(0, t.layout.total_bytes())
+                    .map_err(|e| Error::Stage(format!("readback read: {e}")))?;
+                let want = gold::expected(trace, t)
+                    .ok_or_else(|| Error::Input("golden image missing".into()))?;
+                let start = if frame_mode {
+                    None
+                } else {
+                    starts[i].as_ref().map(|s| s.bytes)
+                };
+                let r = report::compare_target(
+                    &pcfg,
+                    t,
+                    &got,
+                    &want,
+                    start,
+                    !frame_mode || ci + 1 == chain.len(),
+                )?;
                 if !frame_mode || !r.result.within_tolerance() {
                     for l in &r.lines {
                         rep.line(l.clone());
@@ -1438,7 +2777,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let (n, first, pages) = pt.faults_set()?;
                 if let (Some(dir), true) = (&cfg.out, n > seen_faults) {
                     let _ = std::fs::create_dir_all(dir);
-                    let mut all: Vec<u64> = cfg.bda_pages.iter().copied().chain(pages.iter().copied()).collect();
+                    let mut all: Vec<u64> = cfg
+                        .bda_pages
+                        .iter()
+                        .copied()
+                        .chain(pages.iter().copied())
+                        .collect();
                     all.sort_unstable();
                     all.dedup();
                     let txt: String = all.iter().map(|p| format!("{p:#x}\n")).collect();
@@ -1456,14 +2800,22 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         // Indirect guard report: every slot of an executed pass, with what the guard changed and
         // a cross-check against the reference's outcome (oracle status: zero work / instances).
         if guard_pipe.is_some() {
-            let bytes = gbuf.read(0, guard_bytes).map_err(|e| Error::Stage(format!("guard readback: {e}")))?;
-            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+            let bytes = gbuf
+                .read(0, guard_bytes)
+                .map_err(|e| Error::Stage(format!("guard readback: {e}")))?;
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut counts: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
             let mut lines = Vec::new();
             let (mut empty_ours, mut agree_empty, mut disagree) = (0u32, 0u32, 0u32);
             for p in preps.iter().filter(|p| skipped[p.chain].is_none()) {
                 let Some(g) = &p.guard else { continue };
-                let Some(r) = psvi_record::guard::decode_slot(&words, g.slot) else { continue };
+                let Some(r) = psvi_record::guard::decode_slot(&words, g.slot) else {
+                    continue;
+                };
                 *counts.entry(format!("{:?}", r.verdict)).or_default() += 1;
                 let kind = match g.job {
                     GuardJob::Dispatch { .. } => "dispatch",
@@ -1474,8 +2826,17 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     GuardJob::Dispatch { .. } => r.executed[..3].contains(&0),
                     _ => r.executed[0] == 0 || r.executed[1] == 0,
                 };
-                let ostat = oracle.ops.get(p.ordinal as usize).map_or(u32::MAX, |o| o.status);
-                let oracle_empty = matches!(ostat, psvi_oracle::status::ZERO_WORK | psvi_oracle::status::ZERO_INSTANCES | psvi_oracle::status::MESH_EMPTY | psvi_oracle::status::DISPATCH_LIMIT);
+                let ostat = oracle
+                    .ops
+                    .get(p.ordinal as usize)
+                    .map_or(u32::MAX, |o| o.status);
+                let oracle_empty = matches!(
+                    ostat,
+                    psvi_oracle::status::ZERO_WORK
+                        | psvi_oracle::status::ZERO_INSTANCES
+                        | psvi_oracle::status::MESH_EMPTY
+                        | psvi_oracle::status::DISPATCH_LIMIT
+                );
                 if empty {
                     empty_ours += 1;
                     if oracle_empty {
@@ -1487,7 +2848,19 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     lines.push(format!("  guard op {} ({kind}): empty {empty} but oracle status {} (record {:?} -> {:?})", p.ordinal, psvi_oracle::status::name(ostat), r.original, r.executed));
                 }
                 if !matches!(r.verdict, psvi_record::guard::Verdict::Unchanged) {
-                    lines.push(format!("  guard op {} pass {} ({kind}): {:?}: record {:?} -> executed {:?}{}", p.ordinal, chain[p.chain].pass, r.verdict, r.original, r.executed, if kind == "mesh" { format!(" params {:?}", r.mesh_params) } else { String::new() }));
+                    lines.push(format!(
+                        "  guard op {} pass {} ({kind}): {:?}: record {:?} -> executed {:?}{}",
+                        p.ordinal,
+                        chain[p.chain].pass,
+                        r.verdict,
+                        r.original,
+                        r.executed,
+                        if kind == "mesh" {
+                            format!(" params {:?}", r.mesh_params)
+                        } else {
+                            String::new()
+                        }
+                    ));
                 }
             }
             rep.line(format!("GUARD: {} guarded indirect records in executed passes, verdicts {counts:?}; {empty_ours} executed empty ({agree_empty} of them empty in the reference too); {disagree} disagree with the oracle's empty/non-empty status", counts.values().sum::<u32>()));
@@ -1499,9 +2872,21 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         // Modules per pass (generator input) and SPIR-V overrides in use (image attribution).
         let overridden = pipes.overridden();
         if !overridden.is_empty() {
-            rep.line(format!("SPIR-V OVERRIDE: {} modules replaced: {}", overridden.len(), overridden.iter().map(|m| format!("{m:016x}")).collect::<Vec<_>>().join(" ")));
+            rep.line(format!(
+                "SPIR-V OVERRIDE: {} modules replaced: {}",
+                overridden.len(),
+                overridden
+                    .iter()
+                    .map(|m| format!("{m:016x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
             for m in &overridden {
-                let passes: std::collections::BTreeSet<u32> = preps.iter().filter(|p| skipped[p.chain].is_none() && p.modules.iter().any(|x| x.2 == *m)).map(|p| chain[p.chain].pass).collect();
+                let passes: std::collections::BTreeSet<u32> = preps
+                    .iter()
+                    .filter(|p| skipped[p.chain].is_none() && p.modules.iter().any(|x| x.2 == *m))
+                    .map(|p| chain[p.chain].pass)
+                    .collect();
                 rep.line(format!("  override {m:016x} used in passes {passes:?}"));
             }
         }
@@ -1511,7 +2896,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut tsv = String::from("pass\top\tstage_slot\tprogram_hash\tmodule_id\trendered\n");
             for p in &preps {
                 for (slot, hash, id) in &p.modules {
-                    tsv.push_str(&format!("{}\t{}\t{slot}\t{hash:016x}\t{id:016x}\t{}\n", chain[p.chain].pass, p.ordinal, skipped[p.chain].is_none()));
+                    tsv.push_str(&format!(
+                        "{}\t{}\t{slot}\t{hash:016x}\t{id:016x}\t{}\n",
+                        chain[p.chain].pass,
+                        p.ordinal,
+                        skipped[p.chain].is_none()
+                    ));
                 }
             }
             let _ = std::fs::create_dir_all(dir);
@@ -1529,11 +2919,27 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             worker_ns as f64 / 1e3 / n_ops,
             wall_ns as f64 / 1e3
         ));
-        rep.cpu = CpuTimes { plan_ns, record_ns: worker_ns, wall_ns, resolve_ns: preps.iter().map(|p| p.resolve_ns).sum(), ops: preps.len() };
+        rep.cpu = CpuTimes {
+            plan_ns,
+            record_ns: worker_ns,
+            wall_ns,
+            resolve_ns: preps.iter().map(|p| p.resolve_ns).sum(),
+            ops: preps.len(),
+        };
         if cfg.repeat > 0
             && let Some((pi, ri, plan)) = &last
         {
-            repeat_timing(&ctx, cfg, pi, ri, plan, &res, &src, &mut rep, &ArenaHost(&arena.bytes))?;
+            repeat_timing(
+                &ctx,
+                cfg,
+                pi,
+                ri,
+                plan,
+                &res,
+                &src,
+                &mut rep,
+                &ArenaHost(&arena.bytes),
+            )?;
         }
         drop(stage);
         drop(keep_bufs);
@@ -1555,7 +2961,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     if cfg.real_gpu {
         let h = safety::kernel_hits();
         if !h.is_empty() {
-            return Err(Error::Stage(format!("kernel log reports GPU trouble after the run (pass {} in flight): {h:?}", cfg.pass)));
+            return Err(Error::Stage(format!(
+                "kernel log reports GPU trouble after the run (pass {} in flight): {h:?}",
+                cfg.pass
+            )));
         }
         rep.line("kernel log clean");
     }
@@ -1605,7 +3014,10 @@ const PT: psvi_cache::buffers::PageTableLayout = psvi_cache::buffers::PageTableL
 impl PageTableBufs {
     /// Fault bits set so far and the guest address of the first.
     fn faults_set(&self) -> Result<(u64, u64, Vec<u64>), Error> {
-        let b = self.faults.read(0, self.fault_bytes).map_err(|e| Error::Stage(format!("fault buffer read: {e}")))?;
+        let b = self
+            .faults
+            .read(0, self.fault_bytes)
+            .map_err(|e| Error::Stage(format!("fault buffer read: {e}")))?;
         let mut n = 0u64;
         let mut pages = Vec::new();
         for (i, w) in b.chunks_exact(8).enumerate() {
@@ -1630,20 +3042,33 @@ impl PageTableBufs {
 /// `PSVI_PAGE_TABLE_MAX_MIB` lowers the cap. Pages past the table read as unmapped (robust
 /// access gives zero) and set their fault bit.
 fn page_table_cap() -> u64 {
-    std::env::var("PSVI_PAGE_TABLE_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(768) << 20
+    std::env::var("PSVI_PAGE_TABLE_MAX_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(768)
+        << 20
 }
 
 /// Maps every 16 KiB guest page of the arena's guest copies to its arena device address. A page
 /// is mapped only when the whole page window lies inside the arena (an address outside the copy
 /// but inside its page then reads other arena bytes, never memory outside the buffer).
-fn page_table(ctx: &Context, arena: &Arena, arena_address: u64, arena_size: u64) -> Result<PageTableBufs, Error> {
+fn page_table(
+    ctx: &Context,
+    arena: &Arena,
+    arena_address: u64,
+    arena_size: u64,
+) -> Result<PageTableBufs, Error> {
     let page = 1u64 << PT.page_bits;
     let mut entries: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     for &(a, n, o) in arena.guest_copies() {
-        let (Some(p0), Some(p1)) = (PT.page_index(a), PT.page_index(a + n.max(1) - 1)) else { continue };
+        let (Some(p0), Some(p1)) = (PT.page_index(a), PT.page_index(a + n.max(1) - 1)) else {
+            continue;
+        };
         for p in p0..=p1 {
             let start = PT.guest_address(p);
-            let Some(rel) = (o + start).checked_sub(a) else { continue };
+            let Some(rel) = (o + start).checked_sub(a) else {
+                continue;
+            };
             if rel + page <= arena_size {
                 entries.entry(p).or_insert(arena_address + rel);
             }
@@ -1651,32 +3076,66 @@ fn page_table(ctx: &Context, arena: &Arena, arena_address: u64, arena_size: u64)
     }
     let cap_pages = page_table_cap() / 8;
     let unmapped = entries.range(cap_pages..).count() as u64;
-    let max = entries.range(..cap_pages).next_back().map_or(0, |(p, _)| *p);
+    let max = entries
+        .range(..cap_pages)
+        .next_back()
+        .map_or(0, |(p, _)| *p);
     let table_bytes = ((max + 1) * 8).next_multiple_of(64 << 10);
     let e = |w: &str, x: psvi_vk::VkError| Error::Stage(format!("{w}: {x}"));
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-    let mut table = Buffer::new(ctx, &BufferDesc { name: "page-table", size: table_bytes, usage, class: MemoryClass::Upload }).map_err(|x| e("page table", x))?;
+    let mut table = Buffer::new(
+        ctx,
+        &BufferDesc {
+            name: "page-table",
+            size: table_bytes,
+            usage,
+            class: MemoryClass::Upload,
+        },
+    )
+    .map_err(|x| e("page table", x))?;
     let zero = vec![0u8; 1 << 20];
     let mut off = 0;
     while off < table_bytes {
         let n = (table_bytes - off).min(zero.len() as u64);
-        table.write(off, &zero[..n as usize]).map_err(|x| e("page table write", x))?;
+        table
+            .write(off, &zero[..n as usize])
+            .map_err(|x| e("page table write", x))?;
         off += n;
     }
     let mut mapped = 0;
     for (&p, &addr) in entries.range(..cap_pages) {
-        table.write(p * 8, &addr.to_le_bytes()).map_err(|x| e("page table write", x))?;
+        table
+            .write(p * 8, &addr.to_le_bytes())
+            .map_err(|x| e("page table write", x))?;
         mapped += 1;
     }
     let fault_bytes = PT.fault_bitmap_bytes();
-    let mut faults = Buffer::new(ctx, &BufferDesc { name: "page-faults", size: fault_bytes, usage, class: MemoryClass::Readback }).map_err(|x| e("fault buffer", x))?;
+    let mut faults = Buffer::new(
+        ctx,
+        &BufferDesc {
+            name: "page-faults",
+            size: fault_bytes,
+            usage,
+            class: MemoryClass::Readback,
+        },
+    )
+    .map_err(|x| e("fault buffer", x))?;
     let mut off = 0;
     while off < fault_bytes {
         let n = (fault_bytes - off).min(zero.len() as u64);
-        faults.write(off, &zero[..n as usize]).map_err(|x| e("fault buffer write", x))?;
+        faults
+            .write(off, &zero[..n as usize])
+            .map_err(|x| e("fault buffer write", x))?;
         off += n;
     }
-    Ok(PageTableBufs { table, faults, table_bytes, fault_bytes, mapped, unmapped })
+    Ok(PageTableBufs {
+        table,
+        faults,
+        table_bytes,
+        fault_bytes,
+        mapped,
+        unmapped,
+    })
 }
 
 /// CPU time of the run's stages.
@@ -1703,31 +3162,78 @@ fn submit_batch(
     timing: bool,
     label: &str,
     host: &dyn psvi_record::check::HostBuffers,
-) -> Result<(psvi_record::stage::FrameReport, Option<psvi_vk::TimestampPool>, u64), Error> {
-    ri.validate(pi.ops.len()).map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
+) -> Result<
+    (
+        psvi_record::stage::FrameReport,
+        Option<psvi_vk::TimestampPool>,
+        u64,
+    ),
+    Error,
+> {
+    ri.validate(pi.ops.len())
+        .map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
     let tp = Instant::now();
-    planner.plan(pi, plan).map_err(|e| Error::Stage(format!("{label}: plan: {e}")))?;
+    planner
+        .plan(pi, plan)
+        .map_err(|e| Error::Stage(format!("{label}: plan: {e}")))?;
     let plan_ns = tp.elapsed().as_nanos() as u64;
     // Diagnostic: the image barriers of one resource id.
-    if let Some(id) = std::env::var("PSVI_FP_PLAN_RES").ok().and_then(|v| v.parse::<u32>().ok()) {
+    if let Some(id) = std::env::var("PSVI_FP_PLAN_RES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
         for b in plan.image_barriers.iter().filter(|b| b.res == id) {
-            eprintln!("[psvi-firstpix] {label}: plan barrier res {id} aspect {} {:?} -> {:?}", b.aspect, b.old, b.new);
+            eprintln!(
+                "[psvi-firstpix] {label}: plan barrier res {id} aspect {} {:?} -> {:?}",
+                b.aspect, b.old, b.new
+            );
         }
         for (i, o) in pi.ops.iter().enumerate() {
-            let a: Vec<_> = pi.accesses[o.acc_start as usize..o.acc_start as usize + o.acc_len as usize].iter().filter(|a| a.res == id).map(|a| (a.kind, a.usage, a.range)).collect();
+            let a: Vec<_> = pi.accesses
+                [o.acc_start as usize..o.acc_start as usize + o.acc_len as usize]
+                .iter()
+                .filter(|a| a.res == id)
+                .map(|a| (a.kind, a.usage, a.range))
+                .collect();
             if !a.is_empty() {
-                eprintln!("[psvi-firstpix] {label}: op {i} {:?} accesses {a:?}", o.kind);
+                eprintln!(
+                    "[psvi-firstpix] {label}: op {i} {:?} accesses {a:?}",
+                    o.kind
+                );
             }
         }
     }
-    let pool = if timing { Some(stage.timing_pool(plan).map_err(|e| Error::Stage(format!("{label}: timing pool: {e}")))?) } else { None };
+    let pool = if timing {
+        Some(
+            stage
+                .timing_pool(plan)
+                .map_err(|e| Error::Stage(format!("{label}: timing pool: {e}")))?,
+        )
+    } else {
+        None
+    };
     let fr = stage
-        .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: Some(host), labels: None }, pool.as_ref())
+        .run(
+            &FrameIn {
+                plan_input: pi,
+                plan,
+                input: ri,
+                resources: res,
+                source: src,
+                host: Some(host),
+                labels: None,
+            },
+            pool.as_ref(),
+        )
         .map_err(|e| Error::Stage(format!("{label}: record: {e}")))?;
     if let Some(&v) = fr.batch_values.last()
         && let Err(e) = ctx.queue().wait(v, Some(Duration::from_secs(20)))
     {
-        return Err(Error::Stage(format!("{label}: GPU wait failed: {e}; breadcrumbs: {:?}; VRAM in use {} MiB", stage.breadcrumbs().map(|b| b.read()), ctx.memory_budget().device_local_usage() >> 20)));
+        return Err(Error::Stage(format!(
+            "{label}: GPU wait failed: {e}; breadcrumbs: {:?}; VRAM in use {} MiB",
+            stage.breadcrumbs().map(|b| b.read()),
+            ctx.memory_budget().device_local_usage() >> 20
+        )));
     }
     safety::host_visibility(ctx)?;
     Ok((fr, pool, plan_ns))
@@ -1735,25 +3241,65 @@ fn submit_batch(
 
 /// `--repeat`: the last batch submitted again with per-node timestamps (median after the first).
 #[allow(clippy::too_many_arguments)]
-fn repeat_timing(ctx: &Context, cfg: &RunConfig, pi: &PlanInput, ri: &RecordInput, plan: &Plan, res: &ResourceTable, src: &Fixed, rep: &mut RunReport, host: &dyn psvi_record::check::HostBuffers) -> Result<(), Error> {
-    let mut tstage = RecordStage::new(ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: true, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
+fn repeat_timing(
+    ctx: &Context,
+    cfg: &RunConfig,
+    pi: &PlanInput,
+    ri: &RecordInput,
+    plan: &Plan,
+    res: &ResourceTable,
+    src: &Fixed,
+    rep: &mut RunReport,
+    host: &dyn psvi_record::check::HostBuffers,
+) -> Result<(), Error> {
+    let mut tstage = RecordStage::new(
+        ctx,
+        RecordConfig {
+            threads: 1,
+            split_draws: 256,
+            breadcrumbs: true,
+            timing: true,
+            submit: true,
+        },
+    )
+    .map_err(|e| Error::Stage(format!("record stage: {e}")))?;
     let nodes = RecordStage::timing_nodes(ri, pi, plan);
     let period = f64::from(ctx.caps().limits.timestamp_period_ns);
     let mut per_node: Vec<Vec<f64>> = vec![Vec::new(); nodes.len()];
     let mut freq = None;
     for run in 0..=cfg.repeat {
-        let pool = tstage.timing_pool(plan).map_err(|e| Error::Stage(format!("timing pool: {e}")))?;
+        let pool = tstage
+            .timing_pool(plan)
+            .map_err(|e| Error::Stage(format!("timing pool: {e}")))?;
         let r = tstage
-            .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: Some(host), labels: None }, Some(&pool))
+            .run(
+                &FrameIn {
+                    plan_input: pi,
+                    plan,
+                    input: ri,
+                    resources: res,
+                    source: src,
+                    host: Some(host),
+                    labels: None,
+                },
+                Some(&pool),
+            )
             .map_err(|e| Error::Stage(format!("record (timing): {e}")))?;
         if run == cfg.repeat / 2 {
             freq = safety::gpu_sclk();
         }
         if let Some(&v) = r.batch_values.last() {
-            ctx.queue().wait(v, Some(Duration::from_secs(20))).map_err(|e| Error::Stage(format!("GPU wait (timing): {e}")))?;
+            ctx.queue()
+                .wait(v, Some(Duration::from_secs(20)))
+                .map_err(|e| Error::Stage(format!("GPU wait (timing): {e}")))?;
         }
-        let ft = psvi_record::stage::FrameTiming { pool, nodes: nodes.clone() };
-        let times = ft.read(period).map_err(|e| Error::Stage(format!("timestamps: {e}")))?;
+        let ft = psvi_record::stage::FrameTiming {
+            pool,
+            nodes: nodes.clone(),
+        };
+        let times = ft
+            .read(period)
+            .map_err(|e| Error::Stage(format!("timestamps: {e}")))?;
         if run == 0 {
             continue;
         }
@@ -1771,12 +3317,22 @@ fn repeat_timing(ctx: &Context, cfg: &RunConfig, pi: &PlanInput, ri: &RecordInpu
     ));
     for (i, (cat, hash)) in nodes.iter().enumerate() {
         let v = &mut per_node[i];
-        if v.is_empty() || !matches!(cat, psvi_gputime::Category::GuestDraw | psvi_gputime::Category::GuestDispatch) {
+        if v.is_empty()
+            || !matches!(
+                cat,
+                psvi_gputime::Category::GuestDraw | psvi_gputime::Category::GuestDispatch
+            )
+        {
             continue;
         }
         v.sort_by(f64::total_cmp);
         let med = v[v.len() / 2];
-        rep.line(format!("  node {i} {cat:?} program {hash:016x}: median {:.1} us (min {:.1}, max {:.1})", med / 1e3, v[0] / 1e3, v[v.len() - 1] / 1e3));
+        rep.line(format!(
+            "  node {i} {cat:?} program {hash:016x}: median {:.1} us (min {:.1}, max {:.1})",
+            med / 1e3,
+            v[0] / 1e3,
+            v[v.len() - 1] / 1e3
+        ));
     }
     Ok(())
 }
@@ -1791,7 +3347,12 @@ const VGT_OBJECT_ID: u32 = 0x248;
 /// draws) and first instance of a direct draw. `index_offset` is GE_INDX_OFFSET; with a rewritten
 /// (dynamic) vertex fetch and no GE_INDX_OFFSET, the VS's vertex-offset SGPR from its user data,
 /// and the instance-offset SGPR likewise.
-fn draw_offsets(index_offset: u32, dynamic_fetch: bool, vs: Option<&psvi_shader::ModuleInfo>, user_data: &[u32]) -> (i32, u32) {
+fn draw_offsets(
+    index_offset: u32,
+    dynamic_fetch: bool,
+    vs: Option<&psvi_shader::ModuleInfo>,
+    user_data: &[u32],
+) -> (i32, u32) {
     let mut vertex = index_offset as i32;
     let mut instance = 0;
     let Some(m) = vs.filter(|_| dynamic_fetch) else {
@@ -1838,7 +3399,13 @@ struct MeshParams {
 }
 
 impl MeshParams {
-    fn from_record(ml: &crate::drive::MeshLaunch, rec: &[u32; 5], indexed: bool, index_size: u32, index_limit: u32) -> Self {
+    fn from_record(
+        ml: &crate::drive::MeshLaunch,
+        rec: &[u32; 5],
+        indexed: bool,
+        index_size: u32,
+        index_limit: u32,
+    ) -> Self {
         let mut vertices = rec[0];
         let mut instances = rec[1];
         let mut base = 2;
@@ -1856,32 +3423,59 @@ impl MeshParams {
             instances = (1 << 26) / vertices;
         }
         let mut groups = ml.groups(vertices);
-        if groups > crate::safety::MAX_GROUPS || instances > crate::safety::MAX_GROUPS || u64::from(groups) * u64::from(instances) > crate::safety::MAX_TOTAL_GROUPS {
+        if groups > crate::safety::MAX_GROUPS
+            || instances > crate::safety::MAX_GROUPS
+            || u64::from(groups) * u64::from(instances) > crate::safety::MAX_TOTAL_GROUPS
+        {
             groups = 0;
         }
-        MeshParams { vertices, base: rec[base], first_instance: rec[base + 1], launch: (groups, if groups == 0 { 0 } else { instances }) }
+        MeshParams {
+            vertices,
+            base: rec[base],
+            first_instance: rec[base + 1],
+            launch: (groups, if groups == 0 { 0 } else { instances }),
+        }
     }
 }
 
 /// Reads an indirect mesh record (CPU-record path: the record must be CPU-checkable).
-fn mesh_indirect_record<P: WrittenRanges>(arena: &mut Arena, mem: &dyn GuestRead, earlier: &[P], op: u64, address: u64, indexed: bool, real_gpu: bool) -> Result<[u32; 5], Error> {
+fn mesh_indirect_record<P: WrittenRanges>(
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    earlier: &[P],
+    op: u64,
+    address: u64,
+    indexed: bool,
+    real_gpu: bool,
+) -> Result<[u32; 5], Error> {
     let len = if indexed { 20 } else { 16 };
     let mut raw = [0u8; 20];
     if !mem.read(address, &mut raw[..len]) {
-        return Err(Error::Input(format!("op {op}: indirect mesh record at {address:#x} unreadable")));
+        return Err(Error::Input(format!(
+            "op {op}: indirect mesh record at {address:#x} unreadable"
+        )));
     }
     if real_gpu && earlier.iter().any(|p| p.writes(address, len as u64)) {
-        return Err(Error::Input(format!("op {op}: indirect mesh record at {address:#x} is written by an earlier op of this run (GPU guard path not wired): refused on the real GPU")));
+        return Err(Error::Input(format!(
+            "op {op}: indirect mesh record at {address:#x} is written by an earlier op of this run (GPU guard path not wired): refused on the real GPU"
+        )));
     }
     let _ = arena;
-    let w = |i: usize| u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+    let w =
+        |i: usize| u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
     Ok([w(0), w(1), w(2), w(3), w(4)])
 }
 
 /// Indirect-buffer mesh modules read their draw parameters by device address (push dwords
 /// 0..1): the 6-dword block [vertices, base, index size, index address lo/hi, first instance]
 /// goes into the arena (the index address is patched at device time).
-fn push_mesh_params(arena: &mut Arena, ml: &crate::drive::MeshLaunch, p: &MeshParams, push: &mut Option<MeshPush>, params: &mut Option<u64>) {
+fn push_mesh_params(
+    arena: &mut Arena,
+    ml: &crate::drive::MeshLaunch,
+    p: &MeshParams,
+    push: &mut Option<MeshPush>,
+    params: &mut Option<u64>,
+) {
     if !ml.indirect_buffer {
         return;
     }
@@ -1891,7 +3485,9 @@ fn push_mesh_params(arena: &mut Arena, ml: &crate::drive::MeshLaunch, p: &MeshPa
 }
 
 fn mesh_indirect_note(rep: &mut RunReport, op: u64, rec: &[u32; 5], groups: u32, inst: u32) {
-    rep.line(format!("  op {op}: indirect mesh record {rec:?} (CPU-checked) -> {groups}x{inst} mesh groups"));
+    rep.line(format!(
+        "  op {op}: indirect mesh record {rec:?} (CPU-checked) -> {groups}x{inst} mesh groups"
+    ));
 }
 
 fn index_elem(index_type: u32) -> u32 {
@@ -1922,7 +3518,9 @@ fn depth_target(all: &[(usize, psvi_trace::gold::GoldenTarget)], ci: usize) -> s
 }
 
 fn programs_dir() -> Result<PathBuf, Error> {
-    std::env::var_os("PSVI_SHADER_STORE").map(PathBuf::from).ok_or_else(|| Error::Input("PSVI_SHADER_STORE not set".into()))
+    std::env::var_os("PSVI_SHADER_STORE")
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Input("PSVI_SHADER_STORE not set".into()))
 }
 
 /// psvi-vk's sampler description from the decoded create info.
@@ -1960,7 +3558,9 @@ fn indices(
     vertex_bytes: &[u64],
 ) -> Result<(u64, u8), Error> {
     if count > crate::safety::MAX_VERTICES {
-        return Err(Error::Input(format!("op {op}: {count} indices over the cap")));
+        return Err(Error::Input(format!(
+            "op {op}: {count} indices over the cap"
+        )));
     }
     let elem: usize = match index_type & 3 {
         1 => 4,
@@ -1969,16 +3569,42 @@ fn indices(
     };
     let mut raw = vec![0u8; count as usize * elem];
     if !mem.read(address, &mut raw) {
-        return Err(Error::Input(format!("op {op}: index buffer {address:#x}+{:#x} unreadable", raw.len())));
+        return Err(Error::Input(format!(
+            "op {op}: index buffer {address:#x}+{:#x} unreadable",
+            raw.len()
+        )));
     }
     let vals: Vec<u32> = match elem {
-        4 => raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-        2 => raw.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect(),
+        4 => raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        2 => raw
+            .chunks_exact(2)
+            .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]])))
+            .collect(),
         _ => raw.iter().map(|&b| u32::from(b)).collect(),
     };
-    let restart = if elem == 4 { u32::MAX } else if elem == 2 { 0xffff } else { 0xff };
-    let max = vals.iter().copied().filter(|&v| v != restart).max().unwrap_or(0);
-    for (b, (vb, &bytes)) in vi.bindings.iter().zip(vertex_bytes).take(vi.binding_count as usize).enumerate() {
+    let restart = if elem == 4 {
+        u32::MAX
+    } else if elem == 2 {
+        0xffff
+    } else {
+        0xff
+    };
+    let max = vals
+        .iter()
+        .copied()
+        .filter(|&v| v != restart)
+        .max()
+        .unwrap_or(0);
+    for (b, (vb, &bytes)) in vi
+        .bindings
+        .iter()
+        .zip(vertex_bytes)
+        .take(vi.binding_count as usize)
+        .enumerate()
+    {
         if vb.instance || vb.stride == 0 {
             continue;
         }
@@ -1991,7 +3617,10 @@ fn indices(
         }
     }
     if elem == 1 {
-        let w: Vec<u8> = vals.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect();
+        let w: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| (v as u16).to_le_bytes())
+            .collect();
         Ok((arena.put(&w).0, 2))
     } else {
         Ok((arena.put(&raw).0, elem as u8))
@@ -2001,18 +3630,30 @@ fn indices(
 /// An indirect record's bytes: copied from guest memory into the arena (sharing the bytes of a
 /// buffer an earlier op of the run binds, so a producing op of the run writes them on the GPU).
 /// Never validated from these CPU bytes: the indirect guard clamps the record on the GPU.
-fn indirect_source(arena: &mut Arena, mem: &dyn GuestRead, op: u64, address: u64, len: usize) -> Result<u64, Error> {
+fn indirect_source(
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    op: u64,
+    address: u64,
+    len: usize,
+) -> Result<u64, Error> {
     if address % 4 != 0 {
-        return Err(Error::Input(format!("op {op}: indirect record at {address:#x} is not dword aligned")));
+        return Err(Error::Input(format!(
+            "op {op}: indirect record at {address:#x} is not dword aligned"
+        )));
     }
     let mut raw = [0u8; 20];
     let len = len.min(raw.len());
     if !mem.read(address, &mut raw[..len]) {
-        return Err(Error::Input(format!("op {op}: indirect record at {address:#x} unreadable")));
+        return Err(Error::Input(format!(
+            "op {op}: indirect record at {address:#x} unreadable"
+        )));
     }
     let (off, _, _) = arena.put_guest(address, &raw[..len]);
     if off % 4 != 0 {
-        return Err(Error::Input(format!("op {op}: indirect record at {address:#x}: arena copy not dword aligned")));
+        return Err(Error::Input(format!(
+            "op {op}: indirect record at {address:#x}: arena copy not dword aligned"
+        )));
     }
     Ok(off)
 }
@@ -2031,28 +3672,65 @@ struct GuardUse {
     mesh_params: bool,
 }
 
-fn dispatch_guard(arena: &mut Arena, mem: &dyn GuestRead, op: u64, address: u64, slots: &mut u32) -> Result<GuardUse, Error> {
+fn dispatch_guard(
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    op: u64,
+    address: u64,
+    slots: &mut u32,
+) -> Result<GuardUse, Error> {
     let off = indirect_source(arena, mem, op, address, 12)?;
     let slot = *slots;
     *slots += 1;
-    let job = GuardJob::Dispatch { source_word: (off / 4) as u32, max: [safety::MAX_GROUPS_X, safety::MAX_GROUPS, safety::MAX_GROUPS], max_total: safety::MAX_TOTAL_GROUPS as u32 };
-    Ok(GuardUse { slot, job, index_arena: None, source: (address, 12), mesh_params: false })
+    let job = GuardJob::Dispatch {
+        source_word: (off / 4) as u32,
+        max: [safety::MAX_GROUPS_X, safety::MAX_GROUPS, safety::MAX_GROUPS],
+        max_total: safety::MAX_TOTAL_GROUPS as u32,
+    };
+    Ok(GuardUse {
+        slot,
+        job,
+        index_arena: None,
+        source: (address, 12),
+        mesh_params: false,
+    })
 }
 
 /// An indirect mesh record of an indirect-buffer mesh module: launch and parameters from the
 /// guard (task-less prepass). `index`: (index base, index buffer size in indices, index bytes);
 /// the whole index buffer goes into the arena.
-fn mesh_guard(arena: &mut Arena, mem: &dyn GuestRead, op: u64, ml: &crate::drive::MeshLaunch, address: u64, index: Option<(u64, u32, u32)>, slots: &mut u32) -> Result<GuardUse, Error> {
+fn mesh_guard(
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    op: u64,
+    ml: &crate::drive::MeshLaunch,
+    address: u64,
+    index: Option<(u64, u32, u32)>,
+    slots: &mut u32,
+) -> Result<GuardUse, Error> {
     let len = if index.is_some() { 20 } else { 16 };
     let off = indirect_source(arena, mem, op, address, len)?;
     let (index_limit, index_size, index_arena) = match index {
         Some((base, size, e)) => {
-            let bytes = u64::from(size).checked_mul(u64::from(e)).filter(|&b| b <= crate::bind::MAX_BUFFER).ok_or_else(|| Error::Input(format!("op {op}: mesh index buffer of {size} indices over the cap")))?;
+            let bytes = u64::from(size)
+                .checked_mul(u64::from(e))
+                .filter(|&b| b <= crate::bind::MAX_BUFFER)
+                .ok_or_else(|| {
+                    Error::Input(format!(
+                        "op {op}: mesh index buffer of {size} indices over the cap"
+                    ))
+                })?;
             let begin = base & !3;
-            let end = base.checked_add(bytes).and_then(|x| x.checked_add(3)).ok_or_else(|| Error::Input(format!("op {op}: mesh index range overflows")))? & !3;
+            let end = base
+                .checked_add(bytes)
+                .and_then(|x| x.checked_add(3))
+                .ok_or_else(|| Error::Input(format!("op {op}: mesh index range overflows")))?
+                & !3;
             let mut raw = vec![0u8; (end - begin).max(4) as usize];
             if !mem.read(begin, &mut raw) {
-                return Err(Error::Input(format!("op {op}: mesh index buffer {base:#x}+{bytes:#x} unreadable")));
+                return Err(Error::Input(format!(
+                    "op {op}: mesh index buffer {base:#x}+{bytes:#x} unreadable"
+                )));
             }
             let (o, _, _) = arena.put_guest(begin, &raw);
             (size, e, Some(o + (base & 3)))
@@ -2072,13 +3750,24 @@ fn mesh_guard(arena: &mut Arena, mem: &dyn GuestRead, op: u64, ml: &crate::drive
         max_total: safety::MAX_TOTAL_GROUPS as u32,
         index_address: 0,
     };
-    Ok(GuardUse { slot, job, index_arena, source: (address, len as u64), mesh_params: true })
+    Ok(GuardUse {
+        slot,
+        job,
+        index_arena,
+        source: (address, len as u64),
+        mesh_params: true,
+    })
 }
 
 /// (vertices, instances) addressable by the bound vertex buffers (`u32::MAX`: no limit).
 fn vertex_capacities(vi: &psvi_pipeline::key::VertexInputState, bytes: &[u64]) -> (u32, u32) {
     let (mut v, mut i) = (u32::MAX, u32::MAX);
-    for (b, &n) in vi.bindings.iter().zip(bytes).take(vi.binding_count as usize) {
+    for (b, &n) in vi
+        .bindings
+        .iter()
+        .zip(bytes)
+        .take(vi.binding_count as usize)
+    {
         if b.stride == 0 {
             continue;
         }

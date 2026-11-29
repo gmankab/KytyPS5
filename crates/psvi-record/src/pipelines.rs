@@ -64,20 +64,29 @@ pub struct PipelineTable {
 
 impl PipelineTable {
     pub fn new(keys: &[PipelineKey]) -> Self {
-        PipelineTable { keys: keys.to_vec(), slots: (0..keys.len()).map(|_| OnceLock::new()).collect() }
+        PipelineTable {
+            keys: keys.to_vec(),
+            slots: (0..keys.len()).map(|_| OnceLock::new()).collect(),
+        }
     }
 
     /// The slot, resolving it on first use.
     #[inline]
     pub fn get(&self, slot: u32, src: &dyn PipelineSource) -> Slot {
-        let Some(cell) = self.slots.get(slot as usize) else { return Slot::SafeLane };
+        let Some(cell) = self.slots.get(slot as usize) else {
+            return Slot::SafeLane;
+        };
         if let Some(r) = cell.get() {
             return r.slot;
         }
         cell.get_or_init(|| {
             let t = Instant::now();
             let (slot, keep) = src.resolve(self.keys[slot as usize]);
-            Resolved { slot, keep, wait_ns: t.elapsed().as_nanos() as u64 }
+            Resolved {
+                slot,
+                keep,
+                wait_ns: t.elapsed().as_nanos() as u64,
+            }
         })
         .slot
     }
@@ -91,12 +100,19 @@ impl PipelineTable {
 
     /// Owners of every resolved pipeline (keep them until the frame's last batch completes).
     pub fn keepalive(&self) -> Vec<Arc<dyn Any + Send + Sync>> {
-        self.slots.iter().filter_map(|s| s.get().and_then(|r| r.keep.clone())).collect()
+        self.slots
+            .iter()
+            .filter_map(|s| s.get().and_then(|r| r.keep.clone()))
+            .collect()
     }
 
     /// Total first-use wait, ns.
     pub fn wait_ns(&self) -> u64 {
-        self.slots.iter().filter_map(|s| s.get()).map(|r| r.wait_ns).sum()
+        self.slots
+            .iter()
+            .filter_map(|s| s.get())
+            .map(|r| r.wait_ns)
+            .sum()
     }
 }
 
@@ -140,7 +156,9 @@ where
     C::Output: AsBound,
 {
     fn resolve(&self, key: PipelineKey) -> (Slot, Option<Arc<dyn Any + Send + Sync>>) {
-        let Some(req) = self.requests.get(key as usize) else { return (Slot::SafeLane, None) };
+        let Some(req) = self.requests.get(key as usize) else {
+            return (Slot::SafeLane, None);
+        };
         match self.service.for_draw(req.clone()) {
             DrawDecision::Use(p) => {
                 let b = p.bound();

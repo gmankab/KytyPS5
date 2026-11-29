@@ -13,12 +13,19 @@
 use ash::vk;
 use psvi_plan::PlanInput;
 use psvi_plan::model::{Layout, OpKind, Usage, aspect};
-use psvi_plan::plan::{AttachmentPlan, BarrierSet, LoadOp, Node, NodeKind, PassInfo, Plan, StoreOp};
+use psvi_plan::plan::{
+    AttachmentPlan, BarrierSet, LoadOp, Node, NodeKind, PassInfo, Plan, StoreOp,
+};
 use psvi_vk::indirect::IndirectLimits;
-use psvi_vk::{Breadcrumbs, CommandList, CommandPool, RenderingInheritance, TimestampPool, VkError};
+use psvi_vk::{
+    Breadcrumbs, CommandList, CommandPool, RenderingInheritance, TimestampPool, VkError,
+};
 
 use crate::check::{self, HostBuffers, Reject};
-use crate::input::{ClearValue, CopyRegion, DescKind, Dispatch, DispatchArgs, Draw, DrawArgs, DrawState, ImageUseLayout, RecOp, RecordInput, Span};
+use crate::input::{
+    ClearValue, CopyRegion, DescKind, Dispatch, DispatchArgs, Draw, DrawArgs, DrawState,
+    ImageUseLayout, RecOp, RecordInput, Span,
+};
 use crate::pipelines::{BoundPipeline, PipelineSource, PipelineTable, Slot};
 use crate::resources::ResourceTable;
 use crate::vkmap::{self, LayoutCaps};
@@ -136,11 +143,17 @@ impl Bound {
             state: u32::MAX,
             st: DrawState::default(),
             have_st: false,
-            descs: Span { start: u32::MAX, len: 0 },
+            descs: Span {
+                start: u32::MAX,
+                len: 0,
+            },
             descs_layout: vk::PipelineLayout::null(),
             push: [0; 32],
             push_valid: 0,
-            vb: Span { start: u32::MAX, len: 0 },
+            vb: Span {
+                start: u32::MAX,
+                len: 0,
+            },
             vb_set: false,
             index: None,
         }
@@ -163,7 +176,13 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     pub(crate) unsafe fn new(f: &'f FrameRefs<'a>, cb: vk::CommandBuffer) -> Self {
         // SAFETY: forwarded contract.
         let cmd = unsafe { Cmd::new(f.device, f.push, f.mesh, cb) };
-        OpRecorder { f, cmd, b: Bound::new(), stats: OpStats::default(), pass: None }
+        OpRecorder {
+            f,
+            cmd,
+            b: Bound::new(),
+            stats: OpStats::default(),
+            pass: None,
+        }
     }
 
     pub(crate) fn finish_stats(&mut self) -> OpStats {
@@ -179,7 +198,8 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             return;
         }
         let mem = set.global.map(|g| vkmap::memory_barrier(&g));
-        let mut imgs: [vk::ImageMemoryBarrier2<'static>; 32] = [vk::ImageMemoryBarrier2::default(); 32];
+        let mut imgs: [vk::ImageMemoryBarrier2<'static>; 32] =
+            [vk::ImageMemoryBarrier2::default(); 32];
         let mut n = 0;
         let mem_slice: &[vk::MemoryBarrier2<'_>] = match &mem {
             Some(m) => std::slice::from_ref(m),
@@ -194,7 +214,10 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             // Depth and stencil planes are separate in the plan but transition together here
             // (combined layouts): merge the second plane's barrier into the first.
             if let Some(prev) = imgs[..n].iter_mut().find(|p| {
-                p.image == b.image && p.old_layout == b.old_layout && p.new_layout == b.new_layout && same_range(&p.subresource_range, &b.subresource_range)
+                p.image == b.image
+                    && p.old_layout == b.old_layout
+                    && p.new_layout == b.new_layout
+                    && same_range(&p.subresource_range, &b.subresource_range)
             }) {
                 prev.src_stage_mask |= b.src_stage_mask;
                 prev.src_access_mask |= b.src_access_mask;
@@ -205,7 +228,10 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             imgs[n] = b;
             n += 1;
             if n == imgs.len() {
-                self.cmd.barrier(if mem_slice.is_empty() { &[] } else { mem_slice }, &imgs[..n]);
+                self.cmd.barrier(
+                    if mem_slice.is_empty() { &[] } else { mem_slice },
+                    &imgs[..n],
+                );
                 self.stats.barriers += 1;
                 n = 0;
             }
@@ -221,10 +247,17 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     /// Begins dynamic rendering for `pass`. `secondaries`: the body is executed secondaries.
     /// Returns the render area, or `None` when an attachment cannot be resolved (the pass is
     /// then not recorded).
-    pub(crate) fn begin_pass(&mut self, pass: &'f PassInfo, secondaries: bool) -> Option<vk::Extent2D> {
+    pub(crate) fn begin_pass(
+        &mut self,
+        pass: &'f PassInfo,
+        secondaries: bool,
+    ) -> Option<vk::Extent2D> {
         let (colors, ncol, depth, extent, layers) = attachments(self.f, pass)?;
         let mut info = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent })
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent,
+            })
             .layer_count(layers)
             .color_attachments(&colors[..ncol]);
         if secondaries {
@@ -327,7 +360,12 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         }
         if p.uses_heap && self.b.heap_layout != p.layout {
             if let Some(ds) = self.f.res.image_heap {
-                self.cmd.bind_set(p.bind_point, p.layout, psvi_pipeline::layout::IMAGE_HEAP_SET, ds);
+                self.cmd.bind_set(
+                    p.bind_point,
+                    p.layout,
+                    psvi_pipeline::layout::IMAGE_HEAP_SET,
+                    ds,
+                );
                 self.stats.heap_binds += 1;
                 self.b.heap_layout = p.layout;
             }
@@ -341,7 +379,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             self.stats.reject(Reject::BadRange);
             return false;
         };
-        if self.b.descs_layout == p.layout && (self.b.descs == span || span.get(&input.descs) == self.b.descs.get(&input.descs)) {
+        if self.b.descs_layout == p.layout
+            && (self.b.descs == span || span.get(&input.descs) == self.b.descs.get(&input.descs))
+        {
             self.stats.descriptor_pushes_deduped += 1;
             return true;
         }
@@ -355,16 +395,27 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         let res = self.f.res;
         for (k, d) in descs.iter().enumerate() {
             match d.kind {
-                DescKind::Buffer { res: r, offset, range } => {
+                DescKind::Buffer {
+                    res: r,
+                    offset,
+                    range,
+                } => {
                     let Some(b) = res.buffer(r) else {
                         self.stats.reject(Reject::MissingResource);
                         return false;
                     };
-                    if range == 0 || !check::range_ok(offset, range, b.size) || offset % self.f.storage_align != 0 {
+                    if range == 0
+                        || !check::range_ok(offset, range, b.size)
+                        || offset % self.f.storage_align != 0
+                    {
                         self.stats.reject(Reject::BadRange);
                         return false;
                     }
-                    bi[k] = vk::DescriptorBufferInfo { buffer: b.raw, offset, range };
+                    bi[k] = vk::DescriptorBufferInfo {
+                        buffer: b.raw,
+                        offset,
+                        range,
+                    };
                 }
                 DescKind::SampledImage { view, layout } => {
                     let Some(v) = res.view(view) else {
@@ -377,7 +428,11 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                         ImageUseLayout::General => Layout::General,
                         ImageUseLayout::FeedbackLoop => Layout::FeedbackLoop,
                     };
-                    ii[k] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v.raw, image_layout: vkmap::layout(l, self.f.caps) };
+                    ii[k] = vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::null(),
+                        image_view: v.raw,
+                        image_layout: vkmap::layout(l, self.f.caps),
+                    };
                     kinds[k] = vk::DescriptorType::SAMPLED_IMAGE;
                 }
                 DescKind::StorageImage { view } => {
@@ -385,7 +440,11 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                         self.stats.reject(Reject::MissingResource);
                         return false;
                     };
-                    ii[k] = vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v.raw, image_layout: vk::ImageLayout::GENERAL };
+                    ii[k] = vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::null(),
+                        image_view: v.raw,
+                        image_layout: vk::ImageLayout::GENERAL,
+                    };
                     kinds[k] = vk::DescriptorType::STORAGE_IMAGE;
                 }
                 DescKind::Sampler { sampler } => {
@@ -393,7 +452,11 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                         self.stats.reject(Reject::MissingResource);
                         return false;
                     };
-                    ii[k] = vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED };
+                    ii[k] = vk::DescriptorImageInfo {
+                        sampler: s,
+                        image_view: vk::ImageView::null(),
+                        image_layout: vk::ImageLayout::UNDEFINED,
+                    };
                     kinds[k] = vk::DescriptorType::SAMPLER;
                 }
             }
@@ -412,7 +475,8 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             writes[k] = w;
         }
         if p.set0_push {
-            self.cmd.push_descriptors(p.bind_point, p.layout, 0, &writes[..descs.len()]);
+            self.cmd
+                .push_descriptors(p.bind_point, p.layout, 0, &writes[..descs.len()]);
         } else {
             let Some(set) = self.f.sets.allocate(p.set0_layout) else {
                 self.stats.reject(Reject::Unsupported);
@@ -428,7 +492,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     }
 
     fn push_data(&mut self, p: &BoundPipeline, span: Span, offset: u8) {
-        let Some(words) = span.get(&self.f.input.push) else { return };
+        let Some(words) = span.get(&self.f.input.push) else {
+            return;
+        };
         if words.is_empty() {
             return;
         }
@@ -438,7 +504,12 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         if self.b.push_valid & mask == mask && self.b.push[off..end] == words[..end - off] {
             return;
         }
-        self.cmd.push_constants(p.layout, p.push_stages, (off * 4) as u32, &words[..end - off]);
+        self.cmd.push_constants(
+            p.layout,
+            p.push_stages,
+            (off * 4) as u32,
+            &words[..end - off],
+        );
         self.b.push[off..end].copy_from_slice(&words[..end - off]);
         self.b.push_valid |= mask;
         self.stats.push_constants += 1;
@@ -457,11 +528,16 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         let all = !self.b.have_st;
         let o = self.b.st;
         if all || o.viewports != s.viewports {
-            let (Some(vp), Some(sc)) = (s.viewports.get(&input.viewports), s.viewports.get(&input.scissors)) else {
+            let (Some(vp), Some(sc)) = (
+                s.viewports.get(&input.viewports),
+                s.viewports.get(&input.scissors),
+            ) else {
                 self.stats.reject(Reject::BadRange);
                 return false;
             };
-            let same = !all && o.viewports.get(&input.viewports) == Some(vp) && o.viewports.get(&input.scissors) == Some(sc);
+            let same = !all
+                && o.viewports.get(&input.viewports) == Some(vp)
+                && o.viewports.get(&input.scissors) == Some(sc);
             if !same {
                 if vp.is_empty() || vp.len() > 16 {
                     self.stats.reject(Reject::BadRange);
@@ -470,28 +546,56 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                 let mut v = [vk::Viewport::default(); 16];
                 let mut r = [vk::Rect2D::default(); 16];
                 for (k, x) in vp.iter().enumerate() {
-                    v[k] = vk::Viewport { x: x.x, y: x.y, width: x.width, height: x.height, min_depth: x.min_depth, max_depth: x.max_depth };
+                    v[k] = vk::Viewport {
+                        x: x.x,
+                        y: x.y,
+                        width: x.width,
+                        height: x.height,
+                        min_depth: x.min_depth,
+                        max_depth: x.max_depth,
+                    };
                 }
                 for (k, x) in sc.iter().enumerate() {
-                    r[k] = vk::Rect2D { offset: vk::Offset2D { x: x.x, y: x.y }, extent: vk::Extent2D { width: x.width, height: x.height } };
+                    r[k] = vk::Rect2D {
+                        offset: vk::Offset2D { x: x.x, y: x.y },
+                        extent: vk::Extent2D {
+                            width: x.width,
+                            height: x.height,
+                        },
+                    };
                 }
                 self.cmd.viewports_scissors(&v[..vp.len()], &r[..vp.len()]);
                 self.stats.state_groups += 1;
             }
         }
-        if all || (o.cull_mode, o.front_face, o.line_width.to_bits()) != (s.cull_mode, s.front_face, s.line_width.to_bits()) {
-            self.cmd.raster(vk::CullModeFlags::from_raw(u32::from(s.cull_mode)), vk::FrontFace::from_raw(i32::from(s.front_face)), s.line_width);
+        if all
+            || (o.cull_mode, o.front_face, o.line_width.to_bits())
+                != (s.cull_mode, s.front_face, s.line_width.to_bits())
+        {
+            self.cmd.raster(
+                vk::CullModeFlags::from_raw(u32::from(s.cull_mode)),
+                vk::FrontFace::from_raw(i32::from(s.front_face)),
+                s.line_width,
+            );
             self.stats.state_groups += 1;
         }
-        if all || (o.depth_test, o.depth_write, o.depth_compare) != (s.depth_test, s.depth_write, s.depth_compare) {
-            self.cmd.depth(s.depth_test, s.depth_write, vk::CompareOp::from_raw(i32::from(s.depth_compare)));
+        if all
+            || (o.depth_test, o.depth_write, o.depth_compare)
+                != (s.depth_test, s.depth_write, s.depth_compare)
+        {
+            self.cmd.depth(
+                s.depth_test,
+                s.depth_write,
+                vk::CompareOp::from_raw(i32::from(s.depth_compare)),
+            );
             self.stats.state_groups += 1;
         }
         if all || o.depth_bias_enable != s.depth_bias_enable || o.depth_bias != s.depth_bias {
             self.cmd.depth_bias(s.depth_bias_enable, s.depth_bias);
             self.stats.state_groups += 1;
         }
-        if all || o.depth_bounds_enable != s.depth_bounds_enable || o.depth_bounds != s.depth_bounds {
+        if all || o.depth_bounds_enable != s.depth_bounds_enable || o.depth_bounds != s.depth_bounds
+        {
             self.cmd.depth_bounds(s.depth_bounds_enable, s.depth_bounds);
             self.stats.state_groups += 1;
         }
@@ -500,11 +604,13 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             self.stats.state_groups += 1;
         }
         if all || o.stencil_front != s.stencil_front {
-            self.cmd.stencil_face(vk::StencilFaceFlags::FRONT, &s.stencil_front);
+            self.cmd
+                .stencil_face(vk::StencilFaceFlags::FRONT, &s.stencil_front);
             self.stats.state_groups += 1;
         }
         if all || o.stencil_back != s.stencil_back {
-            self.cmd.stencil_face(vk::StencilFaceFlags::BACK, &s.stencil_back);
+            self.cmd
+                .stencil_face(vk::StencilFaceFlags::BACK, &s.stencil_back);
             self.stats.state_groups += 1;
         }
         if all || o.blend_constants != s.blend_constants {
@@ -520,8 +626,15 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     fn vertex_index(&mut self, d: &Draw) -> Result<Option<u64>, Reject> {
         let input = self.f.input;
         let res = self.f.res;
-        if !d.vertex.is_empty() && !(self.b.vb_set && (self.b.vb == d.vertex || self.b.vb.get(&input.vertex_buffers) == d.vertex.get(&input.vertex_buffers))) {
-            let vbs = d.vertex.get(&input.vertex_buffers).ok_or(Reject::BadRange)?;
+        if !d.vertex.is_empty()
+            && !(self.b.vb_set
+                && (self.b.vb == d.vertex
+                    || self.b.vb.get(&input.vertex_buffers) == d.vertex.get(&input.vertex_buffers)))
+        {
+            let vbs = d
+                .vertex
+                .get(&input.vertex_buffers)
+                .ok_or(Reject::BadRange)?;
             if vbs.len() > 32 {
                 return Err(Reject::Unsupported);
             }
@@ -535,7 +648,8 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                 bufs[k] = b.raw;
                 offs[k] = v.offset;
             }
-            self.cmd.vertex_buffers(&bufs[..vbs.len()], &offs[..vbs.len()]);
+            self.cmd
+                .vertex_buffers(&bufs[..vbs.len()], &offs[..vbs.len()]);
             self.b.vb = d.vertex;
             self.b.vb_set = true;
         }
@@ -567,7 +681,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     }
 
     fn draw(&mut self, d: &Draw) {
-        let Some(p) = self.slot(d.pipeline) else { return };
+        let Some(p) = self.slot(d.pipeline) else {
+            return;
+        };
         if p.bind_point != vk::PipelineBindPoint::GRAPHICS {
             self.stats.reject(Reject::WrongNode);
             return;
@@ -575,19 +691,34 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         // Validate everything that can reject the draw before emitting state for it.
         let lim = &self.f.limits;
         match d.args {
-            DrawArgs::Direct { vertex_count, instance_count, .. } => {
+            DrawArgs::Direct {
+                vertex_count,
+                instance_count,
+                ..
+            } => {
                 if vertex_count > lim.max_vertices_per_draw || instance_count > lim.max_instances {
                     self.stats.reject(Reject::BadCounts);
                     return;
                 }
             }
-            DrawArgs::Indexed { index_count, instance_count, .. } => {
-                if index_count > lim.max_vertices_per_draw || instance_count > lim.max_instances || d.index.is_none() {
+            DrawArgs::Indexed {
+                index_count,
+                instance_count,
+                ..
+            } => {
+                if index_count > lim.max_vertices_per_draw
+                    || instance_count > lim.max_instances
+                    || d.index.is_none()
+                {
                     self.stats.reject(Reject::BadCounts);
                     return;
                 }
             }
-            DrawArgs::Quads { vertex_count, instance_count, .. } => {
+            DrawArgs::Quads {
+                vertex_count,
+                instance_count,
+                ..
+            } => {
                 if vertex_count > lim.max_vertices_per_draw || instance_count > lim.max_instances {
                     self.stats.reject(Reject::BadCounts);
                     return;
@@ -600,7 +731,8 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                 }
                 // Only a guard slot may feed a mesh launch (GPU-written, clamped there).
                 match self.f.res.buffer(r) {
-                    Some(b) if b.guarded && offset % 4 == 0 && check::range_ok(offset, 12, b.size) => {}
+                    Some(b)
+                        if b.guarded && offset % 4 == 0 && check::range_ok(offset, 12, b.size) => {}
                     Some(b) if !b.guarded => {
                         self.stats.reject(Reject::UnguardedIndirect);
                         return;
@@ -622,7 +754,11 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                 }
                 // Guest-derived launch: per-dimension device limits and a total cap.
                 let total = u64::from(x) * u64::from(y) * u64::from(z);
-                if x > lim.max_workgroups[0] || y > lim.max_workgroups[1] || z > lim.max_workgroups[2] || total > MAX_MESH_GROUPS {
+                if x > lim.max_workgroups[0]
+                    || y > lim.max_workgroups[1]
+                    || z > lim.max_workgroups[2]
+                    || total > MAX_MESH_GROUPS
+                {
                     self.stats.reject(Reject::BadCounts);
                     return;
                 }
@@ -650,26 +786,61 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         };
         let res = self.f.res;
         match d.args {
-            DrawArgs::Direct { vertex_count, instance_count, first_vertex, first_instance } => {
-                self.cmd.draw(vertex_count, instance_count, first_vertex, first_instance);
+            DrawArgs::Direct {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
+                self.cmd
+                    .draw(vertex_count, instance_count, first_vertex, first_instance);
             }
-            DrawArgs::Indexed { index_count, instance_count, first_index, vertex_offset, first_instance } => {
+            DrawArgs::Indexed {
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => {
                 if index_cap.is_none_or(|c| u64::from(first_index) + u64::from(index_count) > c) {
                     self.stats.reject(Reject::BadRange);
                     return;
                 }
-                self.cmd.draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance);
+                self.cmd.draw_indexed(
+                    index_count,
+                    instance_count,
+                    first_index,
+                    vertex_offset,
+                    first_instance,
+                );
             }
-            DrawArgs::Quads { vertex_count, instance_count, first_vertex, first_instance } => {
+            DrawArgs::Quads {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
                 let quads = vertex_count / 4;
                 let n = u64::from(quads) * 6;
                 if index_cap.is_none_or(|c| n > c) || first_vertex > i32::MAX as u32 {
                     self.stats.reject(Reject::BadRange);
                     return;
                 }
-                self.cmd.draw_indexed(quads * 6, instance_count, 0, first_vertex as i32, first_instance);
+                self.cmd.draw_indexed(
+                    quads * 6,
+                    instance_count,
+                    0,
+                    first_vertex as i32,
+                    first_instance,
+                );
             }
-            DrawArgs::Indirect { res: r, offset, count, stride, indexed } => {
+            DrawArgs::Indirect {
+                res: r,
+                offset,
+                count,
+                stride,
+                indexed,
+            } => {
                 let Some(b) = res.buffer(r) else {
                     self.stats.reject(Reject::MissingResource);
                     return;
@@ -678,9 +849,22 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     self.stats.reject(Reject::BadRange);
                     return;
                 }
-                let len = u64::from(count.max(1)) * u64::from(stride.max(if indexed { 20 } else { 16 }));
+                let len =
+                    u64::from(count.max(1)) * u64::from(stride.max(if indexed { 20 } else { 16 }));
                 let written = self.f.gpu_writes.writes(r, offset, len);
-                match check::indirect_draw(lim, self.f.host, r, b.size, b.host_readable && !written, b.guarded, offset, count, stride, indexed, index_cap) {
+                match check::indirect_draw(
+                    lim,
+                    self.f.host,
+                    r,
+                    b.size,
+                    b.host_readable && !written,
+                    b.guarded,
+                    offset,
+                    count,
+                    stride,
+                    indexed,
+                    index_cap,
+                ) {
                     Ok(host) => {
                         if host {
                             self.stats.indirect_host_validated += 1;
@@ -694,14 +878,31 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     }
                 }
                 let rec = if indexed { 20 } else { 16 };
-                self.cmd.draw_indirect(b.raw, offset, count, if count <= 1 { stride.max(rec) } else { stride }, indexed);
+                self.cmd.draw_indirect(
+                    b.raw,
+                    offset,
+                    count,
+                    if count <= 1 { stride.max(rec) } else { stride },
+                    indexed,
+                );
             }
-            DrawArgs::IndirectCount { res: r, offset, count_res, count_offset, max_count, stride, indexed } => {
+            DrawArgs::IndirectCount {
+                res: r,
+                offset,
+                count_res,
+                count_offset,
+                max_count,
+                stride,
+                indexed,
+            } => {
                 let (Some(b), Some(cb)) = (res.buffer(r), res.buffer(count_res)) else {
                     self.stats.reject(Reject::MissingResource);
                     return;
                 };
-                if count_offset % 4 != 0 || !check::range_ok(count_offset, 4, cb.size) || (indexed && index_cap.is_none()) {
+                if count_offset % 4 != 0
+                    || !check::range_ok(count_offset, 4, cb.size)
+                    || (indexed && index_cap.is_none())
+                {
                     self.stats.reject(Reject::BadIndirectCall);
                     return;
                 }
@@ -711,13 +912,24 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     self.stats.reject(Reject::UnguardedIndirect);
                     return;
                 }
-                if let Err(e) = check::indirect_draw(lim, None, r, b.size, false, true, offset, max_count, stride, indexed, index_cap) {
+                if let Err(e) = check::indirect_draw(
+                    lim, None, r, b.size, false, true, offset, max_count, stride, indexed,
+                    index_cap,
+                ) {
                     self.stats.reject(e);
                     return;
                 }
                 self.stats.indirect_gpu_written += 1;
                 let rec = if indexed { 20 } else { 16 };
-                self.cmd.draw_indirect_count(b.raw, offset, cb.raw, count_offset, max_count, stride.max(rec), indexed);
+                self.cmd.draw_indirect_count(
+                    b.raw,
+                    offset,
+                    cb.raw,
+                    count_offset,
+                    max_count,
+                    stride.max(rec),
+                    indexed,
+                );
             }
             DrawArgs::Mesh { x, y, z } => {
                 if !self.cmd.draw_mesh(x, y, z) {
@@ -741,7 +953,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     }
 
     fn dispatch(&mut self, d: &Dispatch) {
-        let Some(p) = self.slot(d.pipeline) else { return };
+        let Some(p) = self.slot(d.pipeline) else {
+            return;
+        };
         if p.bind_point != vk::PipelineBindPoint::COMPUTE {
             self.stats.reject(Reject::WrongNode);
             return;
@@ -762,7 +976,15 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     return;
                 };
                 let written = self.f.gpu_writes.writes(r, offset, 12);
-                match check::indirect_dispatch(lim, self.f.host, r, b.size, b.host_readable && !written, b.guarded, offset) {
+                match check::indirect_dispatch(
+                    lim,
+                    self.f.host,
+                    r,
+                    b.size,
+                    b.host_readable && !written,
+                    b.guarded,
+                    offset,
+                ) {
                     Ok(true) => self.stats.indirect_host_validated += 1,
                     Ok(false) => self.stats.indirect_gpu_written += 1,
                     Err(e) => {
@@ -791,42 +1013,108 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     /// (psvi-plan planner.rs `resolve_op_layouts`).
     fn transfer_layout(&self, op: u32, usage: Usage, res: u32) -> vk::ImageLayout {
         let pin = self.f.plan_input;
-        let Some(o) = pin.ops.get(op as usize) else { return vk::ImageLayout::GENERAL };
+        let Some(o) = pin.ops.get(op as usize) else {
+            return vk::ImageLayout::GENERAL;
+        };
         let acc = pin.op_accesses(o);
-        let mine = acc.iter().filter(|a| a.res == res && matches!(a.range, psvi_plan::model::Range::Image(_))).count();
+        let mine = acc
+            .iter()
+            .filter(|a| a.res == res && matches!(a.range, psvi_plan::model::Range::Image(_)))
+            .count();
         if mine > 1 {
             return vk::ImageLayout::GENERAL;
         }
         let aspects = self.f.res.image(res).map_or(aspect::COLOR, |i| i.aspects);
-        vkmap::layout(psvi_plan::model::preferred_layout(usage, aspects), self.f.caps)
+        vkmap::layout(
+            psvi_plan::model::preferred_layout(usage, aspects),
+            self.f.caps,
+        )
     }
 
     fn copy(&mut self, op: u32, c: &crate::input::Copy) {
         let res = self.f.res;
         let fail = |s: &mut OpStats, r| s.reject(r);
         match c.region {
-            CopyRegion::Buffer { src_offset, dst_offset, size } => {
-                let (Some(s), Some(d)) = (res.buffer(c.src), res.buffer(c.dst)) else { return fail(&mut self.stats, Reject::MissingResource) };
-                if size == 0 || !check::range_ok(src_offset, size, s.size) || !check::range_ok(dst_offset, size, d.size) {
+            CopyRegion::Buffer {
+                src_offset,
+                dst_offset,
+                size,
+            } => {
+                let (Some(s), Some(d)) = (res.buffer(c.src), res.buffer(c.dst)) else {
+                    return fail(&mut self.stats, Reject::MissingResource);
+                };
+                if size == 0
+                    || !check::range_ok(src_offset, size, s.size)
+                    || !check::range_ok(dst_offset, size, d.size)
+                {
                     return fail(&mut self.stats, Reject::BadRange);
                 }
-                self.cmd.copy_buffer(s.raw, d.raw, &[vk::BufferCopy { src_offset, dst_offset, size }]);
+                self.cmd.copy_buffer(
+                    s.raw,
+                    d.raw,
+                    &[vk::BufferCopy {
+                        src_offset,
+                        dst_offset,
+                        size,
+                    }],
+                );
             }
-            CopyRegion::BufferToImage { buffer_offset, row_length, aspect: asp, mip, layer, layers, offset, extent }
-            | CopyRegion::ImageToBuffer { buffer_offset, row_length, aspect: asp, mip, layer, layers, offset, extent } => {
+            CopyRegion::BufferToImage {
+                buffer_offset,
+                row_length,
+                aspect: asp,
+                mip,
+                layer,
+                layers,
+                offset,
+                extent,
+            }
+            | CopyRegion::ImageToBuffer {
+                buffer_offset,
+                row_length,
+                aspect: asp,
+                mip,
+                layer,
+                layers,
+                offset,
+                extent,
+            } => {
                 let to_image = matches!(c.region, CopyRegion::BufferToImage { .. });
-                let (bres, ires) = if to_image { (c.src, c.dst) } else { (c.dst, c.src) };
-                let (Some(b), Some(img)) = (res.buffer(bres), res.image(ires)) else { return fail(&mut self.stats, Reject::MissingResource) };
-                if mip >= img.mips || u32::from(layer) + u32::from(layers) > u32::from(img.layers) || layers == 0 || buffer_offset >= b.size {
+                let (bres, ires) = if to_image {
+                    (c.src, c.dst)
+                } else {
+                    (c.dst, c.src)
+                };
+                let (Some(b), Some(img)) = (res.buffer(bres), res.image(ires)) else {
+                    return fail(&mut self.stats, Reject::MissingResource);
+                };
+                if mip >= img.mips
+                    || u32::from(layer) + u32::from(layers) > u32::from(img.layers)
+                    || layers == 0
+                    || buffer_offset >= b.size
+                {
                     return fail(&mut self.stats, Reject::BadRange);
                 }
                 let r = vk::BufferImageCopy {
                     buffer_offset,
                     buffer_row_length: row_length,
                     buffer_image_height: 0,
-                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)), mip_level: u32::from(mip), base_array_layer: u32::from(layer), layer_count: u32::from(layers) },
-                    image_offset: vk::Offset3D { x: offset[0], y: offset[1], z: offset[2] },
-                    image_extent: vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] },
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)),
+                        mip_level: u32::from(mip),
+                        base_array_layer: u32::from(layer),
+                        layer_count: u32::from(layers),
+                    },
+                    image_offset: vk::Offset3D {
+                        x: offset[0],
+                        y: offset[1],
+                        z: offset[2],
+                    },
+                    image_extent: vk::Extent3D {
+                        width: extent[0],
+                        height: extent[1],
+                        depth: extent[2],
+                    },
                 };
                 if to_image {
                     let l = self.transfer_layout(op, Usage::TransferDst, ires);
@@ -836,22 +1124,55 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     self.cmd.copy_image_to_buffer(img.raw, l, b.raw, &[r]);
                 }
             }
-            CopyRegion::Image { aspect: asp, src_mip, dst_mip, src_layer, dst_layer, layers, src_offset, dst_offset, extent } => {
-                let (Some(s), Some(d)) = (res.image(c.src), res.image(c.dst)) else { return fail(&mut self.stats, Reject::MissingResource) };
+            CopyRegion::Image {
+                aspect: asp,
+                src_mip,
+                dst_mip,
+                src_layer,
+                dst_layer,
+                layers,
+                src_offset,
+                dst_offset,
+                extent,
+            } => {
+                let (Some(s), Some(d)) = (res.image(c.src), res.image(c.dst)) else {
+                    return fail(&mut self.stats, Reject::MissingResource);
+                };
                 if src_mip >= s.mips || dst_mip >= d.mips || layers == 0 {
                     return fail(&mut self.stats, Reject::BadRange);
                 }
-                let sub = |m: u8, l: u16| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)), mip_level: u32::from(m), base_array_layer: u32::from(l), layer_count: u32::from(layers) };
+                let sub = |m: u8, l: u16| vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)),
+                    mip_level: u32::from(m),
+                    base_array_layer: u32::from(l),
+                    layer_count: u32::from(layers),
+                };
                 let r = vk::ImageCopy {
                     src_subresource: sub(src_mip, src_layer),
-                    src_offset: vk::Offset3D { x: src_offset[0], y: src_offset[1], z: src_offset[2] },
+                    src_offset: vk::Offset3D {
+                        x: src_offset[0],
+                        y: src_offset[1],
+                        z: src_offset[2],
+                    },
                     dst_subresource: sub(dst_mip, dst_layer),
-                    dst_offset: vk::Offset3D { x: dst_offset[0], y: dst_offset[1], z: dst_offset[2] },
-                    extent: vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] },
+                    dst_offset: vk::Offset3D {
+                        x: dst_offset[0],
+                        y: dst_offset[1],
+                        z: dst_offset[2],
+                    },
+                    extent: vk::Extent3D {
+                        width: extent[0],
+                        height: extent[1],
+                        depth: extent[2],
+                    },
                 };
                 let sl = self.transfer_layout(op, Usage::TransferSrc, c.src);
                 let dl = self.transfer_layout(op, Usage::TransferDst, c.dst);
-                let (sl, dl) = if c.src == c.dst { (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL) } else { (sl, dl) };
+                let (sl, dl) = if c.src == c.dst {
+                    (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+                } else {
+                    (sl, dl)
+                };
                 self.cmd.copy_image(s.raw, sl, d.raw, dl, &[r]);
             }
         }
@@ -861,16 +1182,27 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
     fn transfer_clear(&mut self, op: u32, c: &crate::input::Clear) {
         let res = self.f.res;
         if let ClearValue::Fill(v) = c.value {
-            let Some(b) = res.buffer(c.res) else { return self.stats.reject(Reject::MissingResource) };
-            if c.offset % 4 != 0 || c.size % 4 != 0 || c.size == 0 || !check::range_ok(c.offset, c.size, b.size) {
+            let Some(b) = res.buffer(c.res) else {
+                return self.stats.reject(Reject::MissingResource);
+            };
+            if c.offset % 4 != 0
+                || c.size % 4 != 0
+                || c.size == 0
+                || !check::range_ok(c.offset, c.size, b.size)
+            {
                 return self.stats.reject(Reject::BadRange);
             }
             self.cmd.fill_buffer(b.raw, c.offset, c.size, v);
             self.stats.clears += 1;
             return;
         }
-        let Some(img) = res.image(c.res) else { return self.stats.reject(Reject::MissingResource) };
-        if c.mip_count == 0 || c.layer_count == 0 || u32::from(c.mip_base) + u32::from(c.mip_count) > u32::from(img.mips) {
+        let Some(img) = res.image(c.res) else {
+            return self.stats.reject(Reject::MissingResource);
+        };
+        if c.mip_count == 0
+            || c.layer_count == 0
+            || u32::from(c.mip_base) + u32::from(c.mip_count) > u32::from(img.mips)
+        {
             return self.stats.reject(Reject::BadRange);
         }
         let range = vk::ImageSubresourceRange {
@@ -882,9 +1214,22 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         };
         let l = self.transfer_layout(op, Usage::TransferDst, c.res);
         match c.value {
-            ClearValue::ColorF32(v) => self.cmd.clear_color_image(img.raw, l, &vk::ClearColorValue { float32: v }, &[range]),
-            ClearValue::ColorU32(v) => self.cmd.clear_color_image(img.raw, l, &vk::ClearColorValue { uint32: v }, &[range]),
-            ClearValue::DepthStencil { depth, stencil } => self.cmd.clear_depth_image(img.raw, l, &vk::ClearDepthStencilValue { depth, stencil }, &[range]),
+            ClearValue::ColorF32(v) => self.cmd.clear_color_image(
+                img.raw,
+                l,
+                &vk::ClearColorValue { float32: v },
+                &[range],
+            ),
+            ClearValue::ColorU32(v) => {
+                self.cmd
+                    .clear_color_image(img.raw, l, &vk::ClearColorValue { uint32: v }, &[range])
+            }
+            ClearValue::DepthStencil { depth, stencil } => self.cmd.clear_depth_image(
+                img.raw,
+                l,
+                &vk::ClearDepthStencilValue { depth, stencil },
+                &[range],
+            ),
             ClearValue::Fill(_) => {}
         }
         self.stats.clears += 1;
@@ -892,7 +1237,9 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
 
     /// A clear inside a pass: `vkCmdClearAttachments` on the attachment that is `c.res`.
     fn attachment_clear(&mut self, c: &crate::input::Clear) {
-        let Some((pass, extent)) = self.pass else { return self.stats.reject(Reject::WrongNode) };
+        let Some((pass, extent)) = self.pass else {
+            return self.stats.reject(Reject::WrongNode);
+        };
         let mut att = None;
         for (k, a) in pass.color.iter().enumerate() {
             if let Some(a) = a {
@@ -907,33 +1254,78 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
         }
         if att.is_none() {
             if let Some(d) = pass.depth.as_ref().filter(|d| d.res == c.res) {
-                let asp = u32::from(c.aspects & (aspect::DEPTH | aspect::STENCIL) & self.f.res.image(d.res).map_or(0, |i| i.aspects));
-                att = Some(vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::from_raw(asp), color_attachment: 0, clear_value: clear_value(&c.value) });
+                let asp = u32::from(
+                    c.aspects
+                        & (aspect::DEPTH | aspect::STENCIL)
+                        & self.f.res.image(d.res).map_or(0, |i| i.aspects),
+                );
+                att = Some(vk::ClearAttachment {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(asp),
+                    color_attachment: 0,
+                    clear_value: clear_value(&c.value),
+                });
             }
         }
-        let Some(a) = att else { return self.stats.reject(Reject::WrongNode) };
-        let rect = vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D::default(), extent }, base_array_layer: 0, layer_count: 1 };
+        let Some(a) = att else {
+            return self.stats.reject(Reject::WrongNode);
+        };
+        let rect = vk::ClearRect {
+            rect: vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent,
+            },
+            base_array_layer: 0,
+            layer_count: 1,
+        };
         self.cmd.clear_attachments(&[a], &[rect]);
         self.stats.clears += 1;
     }
 }
 
 fn same_range(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> bool {
-    (a.aspect_mask, a.base_mip_level, a.level_count, a.base_array_layer, a.layer_count) == (b.aspect_mask, b.base_mip_level, b.level_count, b.base_array_layer, b.layer_count)
+    (
+        a.aspect_mask,
+        a.base_mip_level,
+        a.level_count,
+        a.base_array_layer,
+        a.layer_count,
+    ) == (
+        b.aspect_mask,
+        b.base_mip_level,
+        b.level_count,
+        b.base_array_layer,
+        b.layer_count,
+    )
 }
 
 fn clear_value(v: &ClearValue) -> vk::ClearValue {
     match *v {
-        ClearValue::ColorF32(c) => vk::ClearValue { color: vk::ClearColorValue { float32: c } },
-        ClearValue::ColorU32(c) => vk::ClearValue { color: vk::ClearColorValue { uint32: c } },
-        ClearValue::DepthStencil { depth, stencil } => vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } },
+        ClearValue::ColorF32(c) => vk::ClearValue {
+            color: vk::ClearColorValue { float32: c },
+        },
+        ClearValue::ColorU32(c) => vk::ClearValue {
+            color: vk::ClearColorValue { uint32: c },
+        },
+        ClearValue::DepthStencil { depth, stencil } => vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue { depth, stencil },
+        },
         ClearValue::Fill(_) => vk::ClearValue::default(),
     }
 }
 
-type Attachments = ([vk::RenderingAttachmentInfo<'static>; 8], usize, Option<(vk::RenderingAttachmentInfo<'static>, bool, bool)>, vk::Extent2D, u32);
+type Attachments = (
+    [vk::RenderingAttachmentInfo<'static>; 8],
+    usize,
+    Option<(vk::RenderingAttachmentInfo<'static>, bool, bool)>,
+    vk::Extent2D,
+    u32,
+);
 
-fn attachment_info(f: &FrameRefs<'_>, a: &AttachmentPlan, depth: bool) -> Option<(vk::RenderingAttachmentInfo<'static>, vk::Extent2D, u32, u8)> {
+fn attachment_info(
+    f: &FrameRefs<'_>,
+    a: &AttachmentPlan,
+    depth: bool,
+) -> Option<(vk::RenderingAttachmentInfo<'static>, vk::Extent2D, u32, u8)> {
     let img = f.res.image(a.res)?;
     let view = img.attachment_view(a.range.mip_base, a.range.layer_base, a.range.layer_count)?;
     let (load, clear) = match a.load {
@@ -941,7 +1333,19 @@ fn attachment_info(f: &FrameRefs<'_>, a: &AttachmentPlan, depth: bool) -> Option
         LoadOp::DontCare => (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default()),
         LoadOp::Clear { op } => match f.input.ops.get(op as usize) {
             Some(RecOp::Clear(c)) => (vk::AttachmentLoadOp::CLEAR, clear_value(&c.value)),
-            _ => (vk::AttachmentLoadOp::CLEAR, if depth { vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } } } else { vk::ClearValue::default() }),
+            _ => (
+                vk::AttachmentLoadOp::CLEAR,
+                if depth {
+                    vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    }
+                } else {
+                    vk::ClearValue::default()
+                },
+            ),
         },
     };
     let store = match a.store {
@@ -959,17 +1363,47 @@ fn attachment_info(f: &FrameRefs<'_>, a: &AttachmentPlan, depth: bool) -> Option
         let rimg = f.res.image(rres)?;
         let rview = rimg.attachment_view(rr.mip_base, rr.layer_base, rr.layer_count)?;
         let integer = is_integer_format(img.format);
-        let mode = if depth || integer { vk::ResolveModeFlags::SAMPLE_ZERO } else { vk::ResolveModeFlags::AVERAGE };
-        info = info.resolve_mode(mode).resolve_image_view(rview).resolve_image_layout(vkmap::layout(a.resolve_layout, f.caps));
+        let mode = if depth || integer {
+            vk::ResolveModeFlags::SAMPLE_ZERO
+        } else {
+            vk::ResolveModeFlags::AVERAGE
+        };
+        info = info
+            .resolve_mode(mode)
+            .resolve_image_view(rview)
+            .resolve_image_layout(vkmap::layout(a.resolve_layout, f.caps));
     }
-    Some((info, img.mip_extent(a.range.mip_base), u32::from(a.range.layer_count), img.aspects))
+    Some((
+        info,
+        img.mip_extent(a.range.mip_base),
+        u32::from(a.range.layer_count),
+        img.aspects,
+    ))
 }
 
 fn is_integer_format(f: vk::Format) -> bool {
     use vk::Format as F;
     matches!(
         f,
-        F::R8_UINT | F::R8_SINT | F::R8G8_UINT | F::R8G8_SINT | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R16_UINT | F::R16_SINT | F::R16G16_UINT | F::R16G16_SINT | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R32_UINT | F::R32_SINT | F::R32G32_UINT | F::R32G32_SINT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::A2B10G10R10_UINT_PACK32
+        F::R8_UINT
+            | F::R8_SINT
+            | F::R8G8_UINT
+            | F::R8G8_SINT
+            | F::R8G8B8A8_UINT
+            | F::R8G8B8A8_SINT
+            | F::R16_UINT
+            | F::R16_SINT
+            | F::R16G16_UINT
+            | F::R16G16_SINT
+            | F::R16G16B16A16_UINT
+            | F::R16G16B16A16_SINT
+            | F::R32_UINT
+            | F::R32_SINT
+            | F::R32G32_UINT
+            | F::R32G32_SINT
+            | F::R32G32B32A32_UINT
+            | F::R32G32B32A32_SINT
+            | F::A2B10G10R10_UINT_PACK32
     )
 }
 
@@ -978,7 +1412,10 @@ fn is_integer_format(f: vk::Format) -> bool {
 fn attachments(f: &FrameRefs<'_>, pass: &PassInfo) -> Option<Attachments> {
     let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
     let mut n = 0;
-    let mut extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+    let mut extent = vk::Extent2D {
+        width: u32::MAX,
+        height: u32::MAX,
+    };
     let mut layers = u32::MAX;
     for (k, a) in pass.color.iter().enumerate() {
         if let Some(a) = a {
@@ -1032,7 +1469,12 @@ pub(crate) fn inheritance(f: &FrameRefs<'_>, pass: &PassInfo) -> Option<Renderin
             sf = img.format;
         }
     }
-    Some(RenderingInheritance { color_formats: formats, depth_format: df, stencil_format: sf, samples })
+    Some(RenderingInheritance {
+        color_formats: formats,
+        depth_format: df,
+        stencil_format: sf,
+        samples,
+    })
 }
 
 /// Clear ops folded into the pass's load ops (not recorded as ops).
@@ -1049,12 +1491,28 @@ pub(crate) fn folded_clears(pass: &PassInfo) -> ([u32; 9], usize) {
 }
 
 /// GPU-timing category and program hash of a node.
-pub(crate) fn node_category(input: &RecordInput, pin: &PlanInput, n: &Node) -> (psvi_gputime::Category, u64) {
+pub(crate) fn node_category(
+    input: &RecordInput,
+    pin: &PlanInput,
+    n: &Node,
+) -> (psvi_gputime::Category, u64) {
     use psvi_gputime::Category as C;
     let ops = n.ops_start as usize..n.ops_end as usize;
     match n.kind {
         NodeKind::Pass => {
-            let h = input.ops.get(ops).and_then(|o| o.iter().find_map(|o| if let RecOp::Draw(d) = o { Some(d.program) } else { None })).unwrap_or(0);
+            let h = input
+                .ops
+                .get(ops)
+                .and_then(|o| {
+                    o.iter().find_map(|o| {
+                        if let RecOp::Draw(d) = o {
+                            Some(d.program)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(0);
             (C::GuestDraw, h)
         }
         NodeKind::Group => {
@@ -1063,11 +1521,18 @@ pub(crate) fn node_category(input: &RecordInput, pin: &PlanInput, n: &Node) -> (
             for i in ops {
                 match (input.ops.get(i), pin.ops.get(i).map(|o| o.kind)) {
                     (Some(RecOp::Dispatch(d)), _) => return (C::GuestDispatch, d.program),
-                    (Some(RecOp::Copy(c)), _) if matches!(c.region, CopyRegion::BufferToImage { .. } | CopyRegion::Buffer { .. }) => {
+                    (Some(RecOp::Copy(c)), _)
+                        if matches!(
+                            c.region,
+                            CopyRegion::BufferToImage { .. } | CopyRegion::Buffer { .. }
+                        ) =>
+                    {
                         cat = C::Upload;
                     }
                     (Some(RecOp::Copy(_)), _) if cat == C::EmuOther => cat = C::ImageCopy,
-                    (Some(RecOp::Clear(_)), Some(OpKind::Clear { .. })) if cat == C::EmuOther => cat = C::Clear,
+                    (Some(RecOp::Clear(_)), Some(OpKind::Clear { .. })) if cat == C::EmuOther => {
+                        cat = C::Clear
+                    }
                     _ => {}
                 }
                 hash = 0;
@@ -1079,7 +1544,11 @@ pub(crate) fn node_category(input: &RecordInput, pin: &PlanInput, n: &Node) -> (
 }
 
 /// Records a whole node into a primary command buffer from `pool`.
-pub(crate) fn record_node(f: &FrameRefs<'_>, pool: &mut CommandPool, node_idx: u32) -> Result<(CommandList, OpStats), VkError> {
+pub(crate) fn record_node(
+    f: &FrameRefs<'_>,
+    pool: &mut CommandPool,
+    node_idx: u32,
+) -> Result<(CommandList, OpStats), VkError> {
     let node = &f.plan.nodes[node_idx as usize];
     let mut rec = pool.begin_primary()?;
     let crumb = prologue(f, &mut rec, node_idx)?;
@@ -1108,14 +1577,32 @@ pub(crate) fn record_node(f: &FrameRefs<'_>, pool: &mut CommandPool, node_idx: u
 }
 
 /// Records draws `[start, end)` of a pass node into a secondary inheriting the pass.
-pub(crate) fn record_chunk(f: &FrameRefs<'_>, pool: &mut CommandPool, node_idx: u32, start: u32, end: u32) -> Result<(CommandList, OpStats), VkError> {
+pub(crate) fn record_chunk(
+    f: &FrameRefs<'_>,
+    pool: &mut CommandPool,
+    node_idx: u32,
+    start: u32,
+    end: u32,
+) -> Result<(CommandList, OpStats), VkError> {
     let node = &f.plan.nodes[node_idx as usize];
-    let pass = f.plan.passes.get(node.pass as usize).ok_or(VkError::Misuse("pass node without pass"))?;
-    let inh = inheritance(f, pass).ok_or(VkError::Misuse("pass attachment missing from the resource table"))?;
+    let pass = f
+        .plan
+        .passes
+        .get(node.pass as usize)
+        .ok_or(VkError::Misuse("pass node without pass"))?;
+    let inh = inheritance(f, pass).ok_or(VkError::Misuse(
+        "pass attachment missing from the resource table",
+    ))?;
     let rec = pool.begin_secondary(&inh)?;
     // SAFETY: `rec` is a recording secondary owned by this thread for this scope.
     let mut r = unsafe { OpRecorder::new(f, rec.raw()) };
-    let extent = attachments(f, pass).map_or(vk::Extent2D { width: 1, height: 1 }, |a| a.3);
+    let extent = attachments(f, pass).map_or(
+        vk::Extent2D {
+            width: 1,
+            height: 1,
+        },
+        |a| a.3,
+    );
     r.set_pass(pass, extent);
     let (folded, nf) = folded_clears(pass);
     r.pass_ops(start, end, &folded[..nf]);
@@ -1124,9 +1611,18 @@ pub(crate) fn record_chunk(f: &FrameRefs<'_>, pool: &mut CommandPool, node_idx: 
 }
 
 /// Records the primary of a split pass (barriers, rendering begin, the chunks, end).
-pub(crate) fn record_split_pass(f: &FrameRefs<'_>, pool: &mut CommandPool, node_idx: u32, chunks: Vec<CommandList>) -> Result<(CommandList, OpStats), VkError> {
+pub(crate) fn record_split_pass(
+    f: &FrameRefs<'_>,
+    pool: &mut CommandPool,
+    node_idx: u32,
+    chunks: Vec<CommandList>,
+) -> Result<(CommandList, OpStats), VkError> {
     let node = &f.plan.nodes[node_idx as usize];
-    let pass = f.plan.passes.get(node.pass as usize).ok_or(VkError::Misuse("pass node without pass"))?;
+    let pass = f
+        .plan
+        .passes
+        .get(node.pass as usize)
+        .ok_or(VkError::Misuse("pass node without pass"))?;
     let mut rec = pool.begin_primary()?;
     let crumb = prologue(f, &mut rec, node_idx)?;
     let stats = {
@@ -1136,7 +1632,9 @@ pub(crate) fn record_split_pass(f: &FrameRefs<'_>, pool: &mut CommandPool, node_
         let ok = r.begin_pass(pass, true).is_some();
         let s = r.finish_stats();
         if !ok {
-            return Err(VkError::Misuse("pass attachment missing from the resource table"));
+            return Err(VkError::Misuse(
+                "pass attachment missing from the resource table",
+            ));
         }
         s
     };
@@ -1153,7 +1651,11 @@ pub(crate) fn record_split_pass(f: &FrameRefs<'_>, pool: &mut CommandPool, node_
     Ok((rec.finish()?, stats))
 }
 
-fn prologue(f: &FrameRefs<'_>, rec: &mut psvi_vk::Recorder<'_>, node: u32) -> Result<Option<u32>, VkError> {
+fn prologue(
+    f: &FrameRefs<'_>,
+    rec: &mut psvi_vk::Recorder<'_>,
+    node: u32,
+) -> Result<Option<u32>, VkError> {
     let crumb = match f.breadcrumbs {
         Some(b) => Some(b.begin(rec, node)?),
         None => None,
@@ -1164,7 +1666,12 @@ fn prologue(f: &FrameRefs<'_>, rec: &mut psvi_vk::Recorder<'_>, node: u32) -> Re
     Ok(crumb)
 }
 
-fn epilogue(f: &FrameRefs<'_>, rec: &mut psvi_vk::Recorder<'_>, node: u32, crumb: Option<u32>) -> Result<(), VkError> {
+fn epilogue(
+    f: &FrameRefs<'_>,
+    rec: &mut psvi_vk::Recorder<'_>,
+    node: u32,
+    crumb: Option<u32>,
+) -> Result<(), VkError> {
     if let Some(t) = f.timer {
         rec.write_timestamp(t, 2 * node + 1, vk::PipelineStageFlags2::BOTTOM_OF_PIPE)?;
     }

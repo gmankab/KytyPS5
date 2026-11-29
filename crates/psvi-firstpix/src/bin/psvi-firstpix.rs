@@ -18,9 +18,17 @@ const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N 
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let arg = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    let arg = |n: &str| {
+        args.iter()
+            .position(|a| a == n)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let flag = |n: &str| args.iter().any(|a| a == n);
-    let (Some(trace_dir), Some(oracle_dir)) = (arg("--trace").map(PathBuf::from), arg("--oracle").map(PathBuf::from)) else {
+    let (Some(trace_dir), Some(oracle_dir)) = (
+        arg("--trace").map(PathBuf::from),
+        arg("--oracle").map(PathBuf::from),
+    ) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
@@ -36,9 +44,27 @@ fn main() -> ExitCode {
             let t: Vec<String> = p
                 .targets
                 .iter()
-                .map(|t| format!("{}{} vk{} {}x{} {}", t.role.name(), t.slot, t.format, t.layout.width, t.layout.height, t.status.name()))
+                .map(|t| {
+                    format!(
+                        "{}{} vk{} {}x{} {}",
+                        t.role.name(),
+                        t.slot,
+                        t.format,
+                        t.layout.width,
+                        t.layout.height,
+                        t.status.name()
+                    )
+                })
                 .collect();
-            println!("pass {:3} frame {} ops {:5}..{:5} ({:4}) | {}", p.pass, p.frame, p.first_op, p.last_op, p.op_count(), t.join(", "));
+            println!(
+                "pass {:3} frame {} ops {:5}..{:5} ({:4}) | {}",
+                p.pass,
+                p.frame,
+                p.first_op,
+                p.last_op,
+                p.op_count(),
+                t.join(", ")
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -46,7 +72,13 @@ fn main() -> ExitCode {
     let mut from: Option<u32> = arg("--from").and_then(|v| v.parse().ok());
     let pass = match frame {
         Some(f) => {
-            let ps: Vec<u32> = trace.gold().passes().iter().filter(|p| p.frame == f && p.kind == psvi_trace::gold::PassKind::Pass).map(|p| p.pass).collect();
+            let ps: Vec<u32> = trace
+                .gold()
+                .passes()
+                .iter()
+                .filter(|p| p.frame == f && p.kind == psvi_trace::gold::PassKind::Pass)
+                .map(|p| p.pass)
+                .collect();
             let (Some(&a), Some(&b)) = (ps.first(), ps.last()) else {
                 eprintln!("frame {f}: no golden passes");
                 return ExitCode::from(2);
@@ -62,7 +94,9 @@ fn main() -> ExitCode {
             }
         },
     };
-    let cap_dir = arg("--capture").map(PathBuf::from).or_else(|| oracle_dir.parent().map(PathBuf::from));
+    let cap_dir = arg("--capture")
+        .map(PathBuf::from)
+        .or_else(|| oracle_dir.parent().map(PathBuf::from));
     let Some(cap_dir) = cap_dir else {
         eprintln!("--capture needed");
         return ExitCode::from(2);
@@ -117,12 +151,56 @@ fn main() -> ExitCode {
         frame,
         bda_pages: arg("--bda-pages")
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|t| t.lines().filter_map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok()).collect())
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
             .unwrap_or_default(),
-        spirv_override: arg("--spirv-override").or_else(|| std::env::var("PSVI_SPIRV_OVERRIDE_DIR").ok()).map(PathBuf::from),
+        spirv_override: arg("--spirv-override")
+            .or_else(|| std::env::var("PSVI_SPIRV_OVERRIDE_DIR").ok())
+            .map(PathBuf::from),
         list_modules: flag("--list-modules"),
     };
-    match run(&trace, &oracle, &cap, &programs, &cfg) {
+    // GPU shader clock sampled during the run (sysfs, every 100 ms, side thread).
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut mhz = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(v) = psvi_firstpix::safety::gpu_sclk().and_then(|l| {
+                    l.split_whitespace().nth(1).and_then(|f| {
+                        f.trim_end_matches("Mhz")
+                            .trim_end_matches("MHz")
+                            .parse::<u32>()
+                            .ok()
+                    })
+                }) {
+                    mhz.push(v);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            mhz
+        })
+    };
+    let result = run(&trace, &oracle, &cap, &programs, &cfg);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut mhz = sampler.join().unwrap_or_default();
+    mhz.sort_unstable();
+    let clock = if mhz.is_empty() {
+        "no sysfs clock".to_string()
+    } else {
+        format!(
+            "{} samples, min {} / median {} / max {} MHz",
+            mhz.len(),
+            mhz[0],
+            mhz[mhz.len() / 2],
+            mhz[mhz.len() - 1]
+        )
+    };
+    println!("GPU clock during the run: {clock}");
+    match result {
         Ok(rep) => {
             if let Some(f) = frame {
                 let r = psvi_firstpix::summary::frame_result(&trace, &rep);
@@ -144,8 +222,16 @@ fn main() -> ExitCode {
                     r.assisted,
                     rep.passes.len()
                 );
-                let keyed: Vec<String> = rep.passes.iter().filter(|p| p.skipped.is_none() && p.oracle_keys > 0).map(|p| format!("{}:{}", p.pass, p.oracle_keys)).collect();
-                println!("oracle-assisted items per rendered pass (pass:draws whose pipeline key came from the oracle store): {}", keyed.join(" "));
+                let keyed: Vec<String> = rep
+                    .passes
+                    .iter()
+                    .filter(|p| p.skipped.is_none() && p.oracle_keys > 0)
+                    .map(|p| format!("{}:{}", p.pass, p.oracle_keys))
+                    .collect();
+                println!(
+                    "oracle-assisted items per rendered pass (pass:draws whose pipeline key came from the oracle store): {}",
+                    keyed.join(" ")
+                );
                 let c = rep.cpu;
                 println!(
                     "CPU (ms): resolve {:.1} ({:.2} us/op), plan {:.1}, record {:.1}, record+submit wall {:.1}; {} ops",
@@ -156,9 +242,20 @@ fn main() -> ExitCode {
                     c.wall_ns as f64 / 1e6,
                     c.ops
                 );
-                let gpu: f64 = rep.passes.iter().filter(|p| p.skipped.is_none()).map(|p| p.gpu_ns).sum();
-                let mut progs: std::collections::HashMap<u64, (f64, u32)> = std::collections::HashMap::new();
-                for (h, ns) in rep.passes.iter().filter(|p| p.skipped.is_none()).flat_map(|p| p.programs.iter()) {
+                let gpu: f64 = rep
+                    .passes
+                    .iter()
+                    .filter(|p| p.skipped.is_none())
+                    .map(|p| p.gpu_ns)
+                    .sum();
+                let mut progs: std::collections::HashMap<u64, (f64, u32)> =
+                    std::collections::HashMap::new();
+                for (h, ns) in rep
+                    .passes
+                    .iter()
+                    .filter(|p| p.skipped.is_none())
+                    .flat_map(|p| p.programs.iter())
+                {
                     let e = progs.entry(*h).or_default();
                     e.0 += ns;
                     e.1 += 1;
@@ -167,22 +264,41 @@ fn main() -> ExitCode {
                 top.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
                 println!("top GPU programs (rendered passes; node time incl. its barrier):");
                 for (h, (ns, n)) in top.iter().take(12) {
-                    println!("  {h:016x}: {:.1} us total, {n} nodes, {:.1} us per node", ns / 1e3, ns / 1e3 / f64::from(*n));
+                    println!(
+                        "  {h:016x}: {:.1} us total, {n} nodes, {:.1} us per node",
+                        ns / 1e3,
+                        ns / 1e3 / f64::from(*n)
+                    );
                 }
                 let vram = rep.passes.iter().map(|p| p.vram).max().unwrap_or(0);
-                println!("GPU: {:.2} ms over the rendered passes (timestamps, a barrier per node); peak VRAM {:.2} GiB; clock {}", gpu / 1e6, vram as f64 / (1u64 << 30) as f64, psvi_firstpix::safety::gpu_sclk().unwrap_or_default());
+                println!(
+                    "GPU: {:.2} ms over the rendered passes (timestamps, a barrier per node); peak VRAM {:.2} GiB; clock {}",
+                    gpu / 1e6,
+                    vram as f64 / (1u64 << 30) as f64,
+                    psvi_firstpix::safety::gpu_sclk().unwrap_or_default()
+                );
                 if let Some(dir) = &cfg.out {
-                    if let Err(e) = psvi_firstpix::summary::write(dir, f, &r, cfg.tolerance.as_deref().unwrap_or("per-class")) {
+                    if let Err(e) = psvi_firstpix::summary::write(
+                        dir,
+                        f,
+                        &r,
+                        cfg.tolerance.as_deref().unwrap_or("per-class"),
+                    ) {
                         eprintln!("summary write: {e}");
                     }
                 }
-                return if rep.validation_errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+                return if rep.validation_errors > 0 {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
             }
             println!("ORACLE-ASSISTED in this run ({}):", rep.assisted.len());
             for a in &rep.assisted {
                 println!("  - {a}");
             }
-            let last: &[psvi_firstpix::report::TargetResult] = rep.passes.last().map_or(&[], |p| &p.targets[..]);
+            let last: &[psvi_firstpix::report::TargetResult] =
+                rep.passes.last().map_or(&[], |p| &p.targets[..]);
             let verdict = if rep.rejected_ops > 0 {
                 "INCOMPLETE (ops rejected by record)"
             } else if last.iter().all(|t| t.result.identical()) {
@@ -192,9 +308,19 @@ fn main() -> ExitCode {
             } else {
                 "DIFFERS"
             };
-            println!("scissor cross-check: {} draws whose register-decoded scissor differs from the oracle record", rep.scissor_mismatches);
-            println!("VERDICT pass {pass}: {verdict} ({} ops executed, {} rejected, {} validation errors)", rep.executed_ops, rep.rejected_ops, rep.validation_errors);
-            if verdict == "DIFFERS" || rep.validation_errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            println!(
+                "scissor cross-check: {} draws whose register-decoded scissor differs from the oracle record",
+                rep.scissor_mismatches
+            );
+            println!(
+                "VERDICT pass {pass}: {verdict} ({} ops executed, {} rejected, {} validation errors)",
+                rep.executed_ops, rep.rejected_ops, rep.validation_errors
+            );
+            if verdict == "DIFFERS" || rep.validation_errors > 0 {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             eprintln!("FAILED pass {pass}: {e}");

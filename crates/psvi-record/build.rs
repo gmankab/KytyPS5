@@ -23,7 +23,9 @@ fn main() {
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            println!("cargo:warning=glslc failed or missing for {n}; the indirect guard is unavailable");
+            println!(
+                "cargo:warning=glslc failed or missing for {n}; the indirect guard is unavailable"
+            );
             let _ = std::fs::write(&dst, []);
         }
     }

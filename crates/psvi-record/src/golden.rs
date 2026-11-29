@@ -98,15 +98,20 @@ pub struct Golden {
 impl Golden {
     pub fn open(capture: &Path) -> Result<Golden, RecordError> {
         let dir = capture.join("golden");
-        let text = std::fs::read_to_string(dir.join("passes.jsonl")).map_err(|e| err(format!("passes.jsonl: {e}")))?;
+        let text = std::fs::read_to_string(dir.join("passes.jsonl"))
+            .map_err(|e| err(format!("passes.jsonl: {e}")))?;
         let mut passes = Vec::new();
         for (i, l) in text.lines().enumerate() {
             if l.trim().is_empty() {
                 continue;
             }
-            passes.push(serde_json::from_str::<Pass>(l).map_err(|e| err(format!("passes.jsonl line {}: {e}", i + 1)))?);
+            passes.push(
+                serde_json::from_str::<Pass>(l)
+                    .map_err(|e| err(format!("passes.jsonl line {}: {e}", i + 1)))?,
+            );
         }
-        let data = std::fs::File::open(dir.join("data.bin")).map_err(|e| err(format!("golden data.bin: {e}")))?;
+        let data = std::fs::File::open(dir.join("data.bin"))
+            .map_err(|e| err(format!("golden data.bin: {e}")))?;
         Ok(Golden { passes, data })
     }
 
@@ -114,7 +119,12 @@ impl Golden {
     pub fn image(&mut self, t: &PassTarget) -> Result<Vec<u8>, RecordError> {
         let v = read_blob(&mut self.data, t.offset)?;
         if v.len() as u64 != t.raw_bytes {
-            return Err(err(format!("blob at {:#x}: {} bytes, index says {}", t.offset, v.len(), t.raw_bytes)));
+            return Err(err(format!(
+                "blob at {:#x}: {} bytes, index says {}",
+                t.offset,
+                v.len(),
+                t.raw_bytes
+            )));
         }
         Ok(v)
     }
@@ -123,12 +133,25 @@ impl Golden {
     /// aspect, format and mip: its image is the state the target had when `pass` began (the
     /// targets of a pass are read at its end).
     pub fn previous_image(&self, pass: u32, t: &PassTarget) -> Option<(u32, PassTarget)> {
-        self.passes.iter().filter(|p| p.pass < pass && p.kind == "pass").rev().find_map(|p| {
-            p.targets
-                .iter()
-                .find(|o| o.ok() && o.address() == t.address() && o.aspect == t.aspect && o.format == t.format && o.level == t.level && o.width == t.width && o.height == t.height && o.base_layer == t.base_layer)
-                .map(|o| (p.pass, o.clone()))
-        })
+        self.passes
+            .iter()
+            .filter(|p| p.pass < pass && p.kind == "pass")
+            .rev()
+            .find_map(|p| {
+                p.targets
+                    .iter()
+                    .find(|o| {
+                        o.ok()
+                            && o.address() == t.address()
+                            && o.aspect == t.aspect
+                            && o.format == t.format
+                            && o.level == t.level
+                            && o.width == t.width
+                            && o.height == t.height
+                            && o.base_layer == t.base_layer
+                    })
+                    .map(|o| (p.pass, o.clone()))
+            })
     }
 }
 
@@ -206,25 +229,52 @@ pub fn decode_texel(format: i32, b: &[u8]) -> Option<([f32; 4], usize)> {
     let w16 = |i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
     let w32 = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
     Some(match format {
-        37 | 43 => ([u(0), u(1), u(2), u(3)], 4),          // R8G8B8A8 unorm / srgb (raw codes)
-        44 | 50 => ([u(2), u(1), u(0), u(3)], 4),          // B8G8R8A8
-        9 => ([u(0), 0.0, 0.0, 1.0], 1),                   // R8 unorm
-        16 => ([u(0), u(1), 0.0, 1.0], 2),                 // R8G8 unorm
+        37 | 43 => ([u(0), u(1), u(2), u(3)], 4), // R8G8B8A8 unorm / srgb (raw codes)
+        44 | 50 => ([u(2), u(1), u(0), u(3)], 4), // B8G8R8A8
+        9 => ([u(0), 0.0, 0.0, 1.0], 1),          // R8 unorm
+        16 => ([u(0), u(1), 0.0, 1.0], 2),        // R8G8 unorm
         64 => {
             let v = w32(0);
-            ([(v & 1023) as f32 / 1023.0, ((v >> 10) & 1023) as f32 / 1023.0, ((v >> 20) & 1023) as f32 / 1023.0, (v >> 30) as f32 / 3.0], 4)
+            (
+                [
+                    (v & 1023) as f32 / 1023.0,
+                    ((v >> 10) & 1023) as f32 / 1023.0,
+                    ((v >> 20) & 1023) as f32 / 1023.0,
+                    (v >> 30) as f32 / 3.0,
+                ],
+                4,
+            )
         }
-        76 => ([f16(w16(0)), 0.0, 0.0, 1.0], 2),                            // R16 sfloat
-        83 => ([f16(w16(0)), f16(w16(1)), 0.0, 1.0], 4),                    // R16G16 sfloat
-        97 => ([f16(w16(0)), f16(w16(1)), f16(w16(2)), f16(w16(3))], 8),    // R16G16B16A16 sfloat
-        70 => ([f32::from(w16(0)) / 65535.0, 0.0, 0.0, 1.0], 2),            // R16 unorm
-        124 => ([f32::from(w16(0)) / 65535.0, 0.0, 0.0, 1.0], 2),           // D16
-        100 | 126 | 130 => ([f32::from_bits(w32(0)), 0.0, 0.0, 1.0], 4),    // R32 / D32 (depth aspect)
-        103 => ([f32::from_bits(w32(0)), f32::from_bits(w32(1)), 0.0, 1.0], 8),
-        109 => ([f32::from_bits(w32(0)), f32::from_bits(w32(1)), f32::from_bits(w32(2)), f32::from_bits(w32(3))], 16),
+        76 => ([f16(w16(0)), 0.0, 0.0, 1.0], 2), // R16 sfloat
+        83 => ([f16(w16(0)), f16(w16(1)), 0.0, 1.0], 4), // R16G16 sfloat
+        97 => ([f16(w16(0)), f16(w16(1)), f16(w16(2)), f16(w16(3))], 8), // R16G16B16A16 sfloat
+        70 => ([f32::from(w16(0)) / 65535.0, 0.0, 0.0, 1.0], 2), // R16 unorm
+        124 => ([f32::from(w16(0)) / 65535.0, 0.0, 0.0, 1.0], 2), // D16
+        100 | 126 | 130 => ([f32::from_bits(w32(0)), 0.0, 0.0, 1.0], 4), // R32 / D32 (depth aspect)
+        103 => (
+            [f32::from_bits(w32(0)), f32::from_bits(w32(1)), 0.0, 1.0],
+            8,
+        ),
+        109 => (
+            [
+                f32::from_bits(w32(0)),
+                f32::from_bits(w32(1)),
+                f32::from_bits(w32(2)),
+                f32::from_bits(w32(3)),
+            ],
+            16,
+        ),
         122 => {
             let v = w32(0);
-            ([f11(v & 0x7ff, 6), f11((v >> 11) & 0x7ff, 6), f11(v >> 22, 5), 1.0], 4)
+            (
+                [
+                    f11(v & 0x7ff, 6),
+                    f11((v >> 11) & 0x7ff, 6),
+                    f11(v >> 22, 5),
+                    1.0,
+                ],
+                4,
+            )
         }
         _ => return None,
     })
@@ -246,9 +296,20 @@ pub struct Metrics {
 
 /// Compares `a` with `b` (raw texels, `w x h`, tightly packed rows of `row_bytes`), and builds an
 /// 8-bit diff image (max channel difference scaled by `scale`).
-pub fn compare(format: i32, texel_bytes: usize, w: u32, h: u32, a: &[u8], b: &[u8], scale: f64) -> (Metrics, Vec<u8>) {
+pub fn compare(
+    format: i32,
+    texel_bytes: usize,
+    w: u32,
+    h: u32,
+    a: &[u8],
+    b: &[u8],
+    scale: f64,
+) -> (Metrics, Vec<u8>) {
     let n = (w as usize) * (h as usize);
-    let mut m = Metrics { texels: n as u64, ..Default::default() };
+    let mut m = Metrics {
+        texels: n as u64,
+        ..Default::default()
+    };
     let mut diff = vec![0u8; n];
     let mut sum = 0.0f64;
     let mut sq = 0.0f64;
@@ -256,7 +317,10 @@ pub fn compare(format: i32, texel_bytes: usize, w: u32, h: u32, a: &[u8], b: &[u
     let decodable = decode_texel(format, &[0u8; 16]).is_some_and(|(_, tb)| tb == texel_bytes);
     m.decoded = decodable;
     for i in 0..n {
-        let (x, y) = (&a[i * texel_bytes..(i + 1) * texel_bytes], &b[i * texel_bytes..(i + 1) * texel_bytes]);
+        let (x, y) = (
+            &a[i * texel_bytes..(i + 1) * texel_bytes],
+            &b[i * texel_bytes..(i + 1) * texel_bytes],
+        );
         if x == y {
             cnt += if decodable { 4 } else { texel_bytes as u64 };
             continue;
@@ -264,10 +328,19 @@ pub fn compare(format: i32, texel_bytes: usize, w: u32, h: u32, a: &[u8], b: &[u
         m.differing_texels += 1;
         let mut dmax = 0.0f64;
         if decodable {
-            let (Some((p, _)), Some((q, _))) = (decode_texel(format, x), decode_texel(format, y)) else { continue };
+            let (Some((p, _)), Some((q, _))) = (decode_texel(format, x), decode_texel(format, y))
+            else {
+                continue;
+            };
             for c in 0..4 {
                 let (p, q) = (f64::from(p[c]), f64::from(q[c]));
-                let d = if p.is_nan() && q.is_nan() { 0.0 } else if p.is_finite() && q.is_finite() { (p - q).abs() } else { 1.0 };
+                let d = if p.is_nan() && q.is_nan() {
+                    0.0
+                } else if p.is_finite() && q.is_finite() {
+                    (p - q).abs()
+                } else {
+                    1.0
+                };
                 dmax = dmax.max(d);
                 sum += d;
                 let dc = (p.clamp(0.0, 1.0) - q.clamp(0.0, 1.0)).abs();
@@ -289,7 +362,11 @@ pub fn compare(format: i32, texel_bytes: usize, w: u32, h: u32, a: &[u8], b: &[u
     m.identical = m.differing_texels == 0;
     m.mean_diff = if cnt == 0 { 0.0 } else { sum / cnt as f64 };
     let mse = if cnt == 0 { 0.0 } else { sq / cnt as f64 };
-    m.psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (1.0 / mse).log10() };
+    m.psnr = if mse == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (1.0 / mse).log10()
+    };
     (m, diff)
 }
 
@@ -299,7 +376,11 @@ fn crc32(data: &[u8], mut c: u32) -> u32 {
     for &b in data {
         c ^= u32::from(b);
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
     }
     c

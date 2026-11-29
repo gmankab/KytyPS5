@@ -80,7 +80,9 @@ pub fn reflect(words: &[u32]) -> Option<Interface> {
     }
     for (id, sc) in vars {
         if let Some(&b) = binding.get(&id) {
-            iface.bindings.insert((set.get(&id).copied().unwrap_or(0), b));
+            iface
+                .bindings
+                .insert((set.get(&id).copied().unwrap_or(0), b));
         }
         match sc {
             SC_PUSH => iface.push_constants = true,
@@ -104,19 +106,34 @@ pub fn reflect(words: &[u32]) -> Option<Interface> {
 pub fn mismatch(stored: &Interface, candidate: &Interface) -> Option<String> {
     let mut why = Vec::new();
     if stored.models != candidate.models {
-        why.push(format!("execution model {:?} vs stored {:?}", candidate.models, stored.models));
+        why.push(format!(
+            "execution model {:?} vs stored {:?}",
+            candidate.models, stored.models
+        ));
     }
     if stored.bindings != candidate.bindings {
-        why.push(format!("descriptor bindings {:?} vs stored {:?}", candidate.bindings, stored.bindings));
+        why.push(format!(
+            "descriptor bindings {:?} vs stored {:?}",
+            candidate.bindings, stored.bindings
+        ));
     }
     if stored.push_constants != candidate.push_constants {
-        why.push(format!("push-constant block {} vs stored {}", candidate.push_constants, stored.push_constants));
+        why.push(format!(
+            "push-constant block {} vs stored {}",
+            candidate.push_constants, stored.push_constants
+        ));
     }
     if stored.inputs != candidate.inputs {
-        why.push(format!("input locations {:?} vs stored {:?}", candidate.inputs, stored.inputs));
+        why.push(format!(
+            "input locations {:?} vs stored {:?}",
+            candidate.inputs, stored.inputs
+        ));
     }
     if stored.outputs != candidate.outputs {
-        why.push(format!("output locations {:?} vs stored {:?}", candidate.outputs, stored.outputs));
+        why.push(format!(
+            "output locations {:?} vs stored {:?}",
+            candidate.outputs, stored.outputs
+        ));
     }
     (!why.is_empty()).then(|| why.join("; "))
 }
@@ -148,13 +165,23 @@ fn load_from(p: &Path, stored: &[u32]) -> Result<Option<Vec<u32>>, String> {
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
     if bytes.len() % 4 != 0 {
-        return Err(format!("{}: length {} is not a multiple of 4", p.display(), bytes.len()));
+        return Err(format!(
+            "{}: length {} is not a multiple of 4",
+            p.display(),
+            bytes.len()
+        ));
     }
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     let cand = reflect(&words).ok_or_else(|| format!("{}: not well-formed SPIR-V", p.display()))?;
     let base = reflect(stored).ok_or_else(|| "stored module does not reflect".to_string())?;
     if let Some(why) = mismatch(&base, &cand) {
-        return Err(format!("{}: interface differs from the stored module: {why}", p.display()));
+        return Err(format!(
+            "{}: interface differs from the stored module: {why}",
+            p.display()
+        ));
     }
     Ok(Some(words))
 }
@@ -196,7 +223,9 @@ mod tests {
 
     #[test]
     fn missing_file_is_no_override() {
-        let o = SpirvOverride { dir: PathBuf::from("/nonexistent-psvi-override-dir") };
+        let o = SpirvOverride {
+            dir: PathBuf::from("/nonexistent-psvi-override-dir"),
+        };
         assert_eq!(o.load(1, &module(3, 0)), Ok(None));
     }
 }

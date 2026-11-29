@@ -232,9 +232,9 @@ impl StoreCompiler {
         let facts = module_facts(&info)
             .ok_or_else(|| SafeLaneReason::Unsupported("unknown stage".into()))?;
         let replaced = match &self.spirv_override {
-            Some(o) => o
-                .load(id, m.spirv())
-                .map_err(|e| SafeLaneReason::Unsupported(format!("SPIR-V override refused: {e}")))?,
+            Some(o) => o.load(id, m.spirv()).map_err(|e| {
+                SafeLaneReason::Unsupported(format!("SPIR-V override refused: {e}"))
+            })?,
             None => None,
         };
         let sm = match &replaced {

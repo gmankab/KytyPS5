@@ -23,28 +23,50 @@ pub const MAX_TOTAL_GROUPS: u64 = 1 << 22;
 
 /// Kernel-log lines that report a ring timeout, GPU reset or wedged GPU in the last 2 minutes.
 pub fn kernel_hits() -> Vec<String> {
-    let Ok(out) = Command::new("journalctl").args(["-k", "--since", "-2 min", "--no-pager"]).output() else {
+    let Ok(out) = Command::new("journalctl")
+        .args(["-k", "--since", "-2 min", "--no-pager"])
+        .output()
+    else {
         return vec!["journalctl could not run".into()];
     };
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
             let l = l.to_ascii_lowercase();
-            (l.contains("ring") && l.contains("timeout")) || l.contains("gpu reset") || l.contains("wedged")
+            (l.contains("ring") && l.contains("timeout"))
+                || l.contains("gpu reset")
+                || l.contains("wedged")
         })
         .map(str::to_string)
         .collect()
 }
 
 pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
-    let bad = |w: String| Err(Error::Input(format!("op {op}: refused before submission: {w}")));
+    let bad = |w: String| {
+        Err(Error::Input(format!(
+            "op {op}: refused before submission: {w}"
+        )))
+    };
     match *a {
-        DrawArgs::Direct { vertex_count: v, instance_count: i, .. } | DrawArgs::Quads { vertex_count: v, instance_count: i, .. } => {
+        DrawArgs::Direct {
+            vertex_count: v,
+            instance_count: i,
+            ..
+        }
+        | DrawArgs::Quads {
+            vertex_count: v,
+            instance_count: i,
+            ..
+        } => {
             if v > MAX_VERTICES || i > MAX_INSTANCES {
                 return bad(format!("vertex count {v} / instances {i} over the cap"));
             }
         }
-        DrawArgs::Indexed { index_count: v, instance_count: i, .. } => {
+        DrawArgs::Indexed {
+            index_count: v,
+            instance_count: i,
+            ..
+        } => {
             if v > MAX_VERTICES || i > MAX_INSTANCES {
                 return bad(format!("index count {v} / instances {i} over the cap"));
             }
@@ -56,7 +78,9 @@ pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
         }
         // Launch read from a guard slot: clamped on the GPU by the indirect guard.
         DrawArgs::MeshIndirect { .. } => {}
-        DrawArgs::Indirect { .. } | DrawArgs::IndirectCount { .. } => return bad("indirect draws are not wired".into()),
+        DrawArgs::Indirect { .. } | DrawArgs::IndirectCount { .. } => {
+            return bad("indirect draws are not wired".into());
+        }
     }
     Ok(())
 }
@@ -64,7 +88,9 @@ pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
 pub fn check_dispatch(op: u64, g: &[u32; 3]) -> Result<(), Error> {
     let total = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
     if g[0] > MAX_GROUPS_X || g[1] > MAX_GROUPS || g[2] > MAX_GROUPS || total > MAX_TOTAL_GROUPS {
-        return Err(Error::Input(format!("op {op}: refused before submission: dispatch {g:?} over the cap")));
+        return Err(Error::Input(format!(
+            "op {op}: refused before submission: dispatch {g:?} over the cap"
+        )));
     }
     Ok(())
 }
@@ -75,7 +101,10 @@ pub fn gpu_sclk() -> Option<String> {
     for i in 0..4 {
         let p = format!("/sys/class/drm/card{i}/device/pp_dpm_sclk");
         if let Ok(t) = std::fs::read_to_string(&p) {
-            return t.lines().find(|l| l.contains('*')).map(|l| l.trim().to_string());
+            return t
+                .lines()
+                .find(|l| l.contains('*'))
+                .map(|l| l.trim().to_string());
         }
     }
     None
@@ -92,8 +121,13 @@ pub fn host_visibility(ctx: &Context) -> Result<(), Error> {
         dst_stage: vk::PipelineStageFlags2::HOST,
         dst_access: vk::AccessFlags2::HOST_READ,
     });
-    let v = ctx.queue().submit(psvi_vk::Batch::new().with(r.finish().map_err(|x| e("finish", x))?)).map_err(|x| e("submit", x))?;
-    ctx.queue().wait(v, Some(Duration::from_secs(20))).map_err(|x| e("wait", x))?;
+    let v = ctx
+        .queue()
+        .submit(psvi_vk::Batch::new().with(r.finish().map_err(|x| e("finish", x))?))
+        .map_err(|x| e("submit", x))?;
+    ctx.queue()
+        .wait(v, Some(Duration::from_secs(20)))
+        .map_err(|x| e("wait", x))?;
     Ok(())
 }
 
@@ -103,8 +137,30 @@ mod tests {
 
     #[test]
     fn caps_refuse_huge_counts() {
-        assert!(check_draw(1, &DrawArgs::Direct { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).is_ok());
-        assert!(check_draw(1, &DrawArgs::Direct { vertex_count: u32::MAX, instance_count: 1, first_vertex: 0, first_instance: 0 }).is_err());
+        assert!(
+            check_draw(
+                1,
+                &DrawArgs::Direct {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_draw(
+                1,
+                &DrawArgs::Direct {
+                    vertex_count: u32::MAX,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0
+                }
+            )
+            .is_err()
+        );
         assert!(check_dispatch(1, &[18432, 1, 1]).is_ok());
         assert!(check_dispatch(1, &[552_960, 1, 1]).is_ok());
         assert!(check_dispatch(1, &[1, 65536, 1]).is_err());

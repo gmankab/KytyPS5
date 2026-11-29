@@ -33,11 +33,19 @@ pub struct FrameResult {
 
 /// A skip reason without op numbers and addresses (category for counting).
 pub fn reason_category(r: &str) -> String {
-    let r = r.split_once(": ").map_or(r, |(a, b)| if a.starts_with("op ") { b } else { r });
+    let r = r
+        .split_once(": ")
+        .map_or(r, |(a, b)| if a.starts_with("op ") { b } else { r });
     let words: Vec<String> = r
         .split_whitespace()
         .take(9)
-        .map(|w| if w.chars().any(|c| c.is_ascii_digit()) { "#".to_string() } else { w.to_string() })
+        .map(|w| {
+            if w.chars().any(|c| c.is_ascii_digit()) {
+                "#".to_string()
+            } else {
+                w.to_string()
+            }
+        })
         .collect();
     words.join(" ")
 }
@@ -48,14 +56,28 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
     let (mut ok, mut lead, mut assisted, mut differing, mut strict) = (0, 0, 0, 0, 0);
     let mut first: Option<(u32, String)> = None;
     for o in &rep.passes {
-        let Some(g) = trace.gold().passes().iter().find(|p| p.pass == o.pass && p.kind == psvi_trace::gold::PassKind::Pass) else { continue };
+        let Some(g) = trace
+            .gold()
+            .passes()
+            .iter()
+            .find(|p| p.pass == o.pass && p.kind == psvi_trace::gold::PassKind::Pass)
+        else {
+            continue;
+        };
         if let Some(r) = &o.skipped {
             assisted += 1;
             *reasons.entry(reason_category(r)).or_default() += 1;
             if first.is_none() {
                 first = Some((o.pass, format!("assisted: {r}")));
             }
-            reports.push(PassReport { pass: o.pass, frame: g.frame, first_op: g.first_op, last_op: g.last_op, verdict: PassVerdict::NotRendered, targets: Vec::new() });
+            reports.push(PassReport {
+                pass: o.pass,
+                frame: g.frame,
+                first_op: g.first_op,
+                last_op: g.last_op,
+                verdict: PassVerdict::NotRendered,
+                targets: Vec::new(),
+            });
             continue;
         }
         let mut targets = Vec::new();
@@ -71,7 +93,13 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
                 format: 0,
                 width: 0,
                 height: 0,
-                verdict: if m { TargetVerdict::Match { identical: t.result.identical() } } else { TargetVerdict::Differs },
+                verdict: if m {
+                    TargetVerdict::Match {
+                        identical: t.result.identical(),
+                    }
+                } else {
+                    TargetVerdict::Differs
+                },
                 result: Some(t.result.clone()),
             });
         }
@@ -95,13 +123,24 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
             PassVerdict::Differing => {
                 differing += 1;
                 if first.is_none() {
-                    let why = if o.rejected > 0 { format!("{} ops rejected by record", o.rejected) } else { "targets differ".to_string() };
+                    let why = if o.rejected > 0 {
+                        format!("{} ops rejected by record", o.rejected)
+                    } else {
+                        "targets differ".to_string()
+                    };
                     first = Some((o.pass, why));
                 }
             }
             _ => {}
         }
-        reports.push(PassReport { pass: o.pass, frame: g.frame, first_op: g.first_op, last_op: g.last_op, verdict, targets });
+        reports.push(PassReport {
+            pass: o.pass,
+            frame: g.frame,
+            first_op: g.first_op,
+            last_op: g.last_op,
+            verdict,
+            targets,
+        });
     }
     // Passes of other frames are not part of the run: summarize over the run's passes only.
     let frames: Vec<u32> = reports.iter().map(|r| r.frame).collect();
@@ -111,14 +150,29 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
     if let Some(c) = summary.per_frame.values().next() {
         summary.total = c.clone();
     }
-    FrameResult { summary, unassisted_matching: ok, strict_matching: strict, assisted_upstream_matching: ok - strict, leading_matching: lead, assisted, differing, first_divergence: first, reasons }
+    FrameResult {
+        summary,
+        unassisted_matching: ok,
+        strict_matching: strict,
+        assisted_upstream_matching: ok - strict,
+        leading_matching: lead,
+        assisted,
+        differing,
+        first_divergence: first,
+        reasons,
+    }
 }
 
 /// Writes the frame summary JSON and the ratchet file next to the pictures.
 pub fn write(dir: &Path, frame: u32, r: &FrameResult, tolerance: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(format!("frame{frame}-summary.json")), r.summary.to_json())?;
-    Ratchet::from_summary(&r.summary, tolerance).write(&dir.join(format!("frame{frame}-ratchet.json"))).map_err(|e| std::io::Error::other(e.to_string()))
+    std::fs::write(
+        dir.join(format!("frame{frame}-summary.json")),
+        r.summary.to_json(),
+    )?;
+    Ratchet::from_summary(&r.summary, tolerance)
+        .write(&dir.join(format!("frame{frame}-ratchet.json")))
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 #[cfg(test)]
@@ -127,7 +181,13 @@ mod tests {
 
     #[test]
     fn categories_drop_numbers() {
-        assert_eq!(reason_category("op 123: texture 0x80: sampled levels [3] not in the capture"), "texture # sampled levels # not in the capture");
-        assert_eq!(reason_category("slot 0: binding kind address_page_table not wired yet"), "slot # binding kind address_page_table not wired yet");
+        assert_eq!(
+            reason_category("op 123: texture 0x80: sampled levels [3] not in the capture"),
+            "texture # sampled levels # not in the capture"
+        );
+        assert_eq!(
+            reason_category("slot 0: binding kind address_page_table not wired yet"),
+            "slot # binding kind address_page_table not wired yet"
+        );
     }
 }
