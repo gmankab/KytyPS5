@@ -58,10 +58,16 @@ pub struct LiveMemory {
     /// trace's page versions): `(after, upto, out)` appends the guest byte ranges `[lo, hi)`
     /// the CPU wrote at events `after < seq <= upto`.
     write_source: Mutex<Option<Box<WriteSource>>>,
+    /// Called with `[lo, hi)` before every read (a write source that protects pages on first
+    /// sight, so writes after the read fault: Windows, [`crate::win_writes`]).
+    read_hook: std::sync::OnceLock<Box<ReadHook>>,
 }
 
 /// See [`LiveMemory::set_write_source`].
 pub type WriteSource = dyn Fn(u64, u64, &mut Vec<(u64, u64)>) + Send + Sync;
+
+/// See [`LiveMemory::set_read_hook`].
+pub type ReadHook = dyn Fn(u64, u64) + Send + Sync;
 
 impl LiveMemory {
     pub fn new(inner: VtTimeline, view_on: bool) -> Self {
@@ -76,6 +82,19 @@ impl LiveMemory {
             overlay_on: AtomicBool::new(false),
             overlay_any: AtomicBool::new(false),
             write_source: Mutex::new(None),
+            read_hook: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Installs the hook run before every read (once; later calls are ignored).
+    pub fn set_read_hook(&self, f: Box<ReadHook>) {
+        let _ = self.read_hook.set(f);
+    }
+
+    #[inline]
+    fn before_read(&self, addr: u64, len: usize) {
+        if let Some(h) = self.read_hook.get() {
+            h(addr, addr.saturating_add(len as u64));
         }
     }
 
@@ -254,6 +273,7 @@ impl MemoryTimeline for LiveMemory {
     fn read_at(&self, seq: u64, addr: u64, out: &mut [u8]) -> Result<(), MemError> {
         self.counts.reads.add(1);
         self.counts.read_bytes.add(out.len() as u64);
+        self.before_read(addr, out.len());
         let r = if self.recording.load(Relaxed) {
             match self.recorder.lock() {
                 Ok(mut g) => match g.as_mut() {
@@ -278,6 +298,7 @@ impl MemoryTimeline for LiveMemory {
         self.counts.view_bytes.add(len as u64);
         if self.view_on.load(Relaxed) && !self.recording.load(Relaxed) && !self.overlay_hits(addr, len)
         {
+            self.before_read(addr, len);
             let r = self.inner.view_at(seq, addr, len);
             if let Err(e) = &r {
                 self.note_fault(e, addr);
