@@ -1,0 +1,783 @@
+// GPL-2.0-only. Typed SSA intermediate representation and resource discovery model.
+// Designed for psvi-shc to preserve uniform/varying split and enable wide constant loads.
+
+use crate::types::{
+    AccessFlags, BlockId, BufferId, DeviceAddressAccess, ImageId, IrType, SamplerId, Stage,
+    Uniformity, ValueId,
+};
+use psvi_shc_decode::ImageDimension;
+use serde::{Deserialize, Serialize};
+
+/// Atomic operation kind for buffer, image, and shared memory atomics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AtomicOp {
+    Swap,
+    CmpSwap,
+    Add,
+    Sub,
+    SMin,
+    UMin,
+    SMax,
+    UMax,
+    And,
+    Or,
+    Xor,
+    FMin,
+    FMax,
+}
+
+/// How a shader resource descriptor is obtained from guest user data / SRT.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceSource {
+    /// Inline descriptor in SGPR user-data registers `[reg .. reg + dwords]`.
+    UserData { start_sgpr: u32, dwords: u32 },
+    /// Descriptor loaded via a pointer chain rooted at a 64-bit SGPR user-data pair
+    /// followed by byte offsets (SRT walk).
+    SrtChain {
+        base_user_sgpr: u32,
+        offsets: Vec<u32>,
+        dwords: u32,
+    },
+    /// Synthetic / fixed binding (e.g. GDS, flattened SRT, shader data).
+    Fixed(u32),
+}
+
+/// Discovered buffer resource binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferResource {
+    pub id: BufferId,
+    pub source: ResourceSource,
+    pub access: AccessFlags,
+    pub scalar_only: bool,
+    pub formatted: bool,
+    pub stride_bytes: u32,
+}
+
+/// Discovered image resource binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageResource {
+    pub id: ImageId,
+    pub source: ResourceSource,
+    pub access: AccessFlags,
+    pub dimension: ImageDimension,
+    pub is_depth_compare: bool,
+    pub is_cube: bool,
+    pub binding_kind: u32,
+}
+
+/// Discovered sampler resource binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamplerResource {
+    pub id: SamplerId,
+    pub source: ResourceSource,
+    pub is_depth_compare: bool,
+}
+
+/// All resources discovered during translation and analysis.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceTable {
+    pub buffers: Vec<BufferResource>,
+    pub images: Vec<ImageResource>,
+    pub samplers: Vec<SamplerResource>,
+    pub sampled_pairs: Vec<(ImageId, SamplerId)>,
+    pub user_data_used: Vec<u32>,
+    pub device_address_access: DeviceAddressAccess,
+    pub uses_shared_memory: bool,
+    pub shared_memory_bytes: u32,
+    pub uses_gds: bool,
+    pub uses_subgroup_ops: bool,
+    pub uses_float64: bool,
+    pub uses_int64_atomics: bool,
+}
+
+impl ResourceTable {
+    pub fn get_or_insert_buffer(
+        &mut self,
+        source: ResourceSource,
+        access: AccessFlags,
+        scalar_only: bool,
+        formatted: bool,
+    ) -> BufferId {
+        if let Some(existing) = self.buffers.iter_mut().find(|b| b.source == source) {
+            existing.access = existing.access.merge(access);
+            existing.scalar_only &= scalar_only;
+            existing.formatted |= formatted;
+            return existing.id;
+        }
+        let id = BufferId(self.buffers.len() as u32);
+        self.buffers.push(BufferResource {
+            id,
+            source,
+            access,
+            scalar_only,
+            formatted,
+            stride_bytes: 0,
+        });
+        id
+    }
+
+    pub fn get_or_insert_image(
+        &mut self,
+        source: ResourceSource,
+        access: AccessFlags,
+        dimension: ImageDimension,
+        is_depth_compare: bool,
+        is_cube: bool,
+    ) -> ImageId {
+        if let Some(existing) = self.images.iter_mut().find(|img| img.source == source) {
+            existing.access = existing.access.merge(access);
+            existing.is_depth_compare |= is_depth_compare;
+            existing.is_cube |= is_cube;
+            return existing.id;
+        }
+        let id = ImageId(self.images.len() as u32);
+        // Compute v0 binding kind (matches `psvi-pipeline::layout.rs`).
+        let dim_offset = match dimension {
+            ImageDimension::Dim1D => 0,
+            ImageDimension::Dim1DArray => 1,
+            ImageDimension::Dim2D => 2,
+            ImageDimension::Dim2DArray => 3,
+            ImageDimension::Dim2DMsaa => 4,
+            ImageDimension::Dim2DMsaaArray => 5,
+            ImageDimension::Dim3D => 6,
+            ImageDimension::Unknown => 2,
+        };
+        let binding_kind = if access.written || access.atomic {
+            29 + dim_offset.min(6)
+        } else if is_depth_compare {
+            22 + dim_offset
+        } else {
+            1 + dim_offset
+        };
+        self.images.push(ImageResource {
+            id,
+            source,
+            access,
+            dimension,
+            is_depth_compare,
+            is_cube,
+            binding_kind,
+        });
+        id
+    }
+
+    pub fn get_or_insert_sampler(
+        &mut self,
+        source: ResourceSource,
+        is_depth_compare: bool,
+    ) -> SamplerId {
+        if let Some(existing) = self.samplers.iter_mut().find(|s| s.source == source) {
+            existing.is_depth_compare |= is_depth_compare;
+            return existing.id;
+        }
+        let id = SamplerId(self.samplers.len() as u32);
+        self.samplers.push(SamplerResource {
+            id,
+            source,
+            is_depth_compare,
+        });
+        id
+    }
+
+    pub fn record_user_data(&mut self, sgpr: u32) {
+        if !self.user_data_used.contains(&sgpr) {
+            self.user_data_used.push(sgpr);
+            self.user_data_used.sort_unstable();
+        }
+    }
+}
+
+/// SSA IR operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrOp {
+    // Constants
+    ConstU32(u32),
+    ConstU64(u64),
+    ConstF32(u32), // IEEE-754 bits
+    ConstBool(bool),
+
+    // Stage inputs & built-ins
+    GetUserData(u32),
+    GetLocalInvocationId(u8),    // 0=x, 1=y, 2=z
+    GetWorkgroupId(u8),          // 0=x, 1=y, 2=z
+    GetGlobalInvocationId(u8),   // 0=x, 1=y, 2=z
+    GetSubgroupLocalInvocationId,
+    GetVertexId,
+    GetInstanceId,
+    GetFragCoord(u8),
+    LoadInputAttr { location: u32, component: u8 },
+
+    // Integer & bitwise ALU
+    IAdd(ValueId, ValueId),
+    ISub(ValueId, ValueId),
+    IMul(ValueId, ValueId),
+    IMulHiU32(ValueId, ValueId),
+    IMulHiI32(ValueId, ValueId),
+    UMin(ValueId, ValueId),
+    UMax(ValueId, ValueId),
+    SMin(ValueId, ValueId),
+    SMax(ValueId, ValueId),
+    BitAnd(ValueId, ValueId),
+    BitOr(ValueId, ValueId),
+    BitXor(ValueId, ValueId),
+    BitNot(ValueId),
+    Shl(ValueId, ValueId),
+    LShr(ValueId, ValueId),
+    AShr(ValueId, ValueId),
+    BitFieldExtractU { base: ValueId, offset: ValueId, count: ValueId },
+    BitFieldExtractS { base: ValueId, offset: ValueId, count: ValueId },
+    BitFieldInsert { base: ValueId, insert: ValueId, offset: ValueId, count: ValueId },
+    BitReverse(ValueId),
+    BitCount(ValueId),
+    FindILsb(ValueId),
+    FindUMsb(ValueId),
+
+    // Floating-point ALU
+    FAdd(ValueId, ValueId),
+    FSub(ValueId, ValueId),
+    FMul(ValueId, ValueId),
+    FFma(ValueId, ValueId, ValueId),
+    FMin(ValueId, ValueId),
+    FMax(ValueId, ValueId),
+    FAbs(ValueId),
+    FNeg(ValueId),
+    FClamp(ValueId),
+    FRcp(ValueId),
+    FSqrt(ValueId),
+    FRsq(ValueId),
+    FExp2(ValueId),
+    FLog2(ValueId),
+    FSin(ValueId),
+    FCos(ValueId),
+    FFloor(ValueId),
+    FCeil(ValueId),
+    FTrunc(ValueId),
+    FRoundEven(ValueId),
+    FFract(ValueId),
+
+    // Conversions & bitcasts
+    F32ToI32(ValueId),
+    F32ToU32(ValueId),
+    I32ToF32(ValueId),
+    U32ToF32(ValueId),
+    F32ToF16(ValueId),
+    F16ToF32(ValueId),
+    PackHalf2x16(ValueId, ValueId),
+    UnpackHalf2x16Lo(ValueId),
+    UnpackHalf2x16Hi(ValueId),
+    BitcastU32ToF32(ValueId),
+    BitcastF32ToU32(ValueId),
+
+    // Comparisons & logic
+    Select { cond: ValueId, if_true: ValueId, if_false: ValueId },
+    CmpEq(ValueId, ValueId),
+    CmpNe(ValueId, ValueId),
+    CmpLtS(ValueId, ValueId),
+    CmpLeS(ValueId, ValueId),
+    CmpGtS(ValueId, ValueId),
+    CmpGeS(ValueId, ValueId),
+    CmpLtU(ValueId, ValueId),
+    CmpLeU(ValueId, ValueId),
+    CmpGtU(ValueId, ValueId),
+    CmpGeU(ValueId, ValueId),
+    FCmpEq(ValueId, ValueId),
+    FCmpNe(ValueId, ValueId),
+    FCmpLt(ValueId, ValueId),
+    FCmpLe(ValueId, ValueId),
+    FCmpGt(ValueId, ValueId),
+    FCmpGe(ValueId, ValueId),
+    FCmpOrd(ValueId, ValueId),
+    FCmpUno(ValueId, ValueId),
+    BoolNot(ValueId),
+    BoolAnd(ValueId, ValueId),
+    BoolOr(ValueId, ValueId),
+    BoolXor(ValueId, ValueId),
+
+    // Subgroup / wave operations
+    SubgroupBallot(ValueId),
+    SubgroupReadFirstLane(ValueId),
+    SubgroupShuffle(ValueId, ValueId),
+
+    // Composite extract (used after wide/coalesced loads & image ops)
+    ExtractElement { composite: ValueId, index: u8 },
+
+    // Buffer memory (supports wide coalesced loads of 1, 2, or 4 dwords!)
+    BufferLoad {
+        buffer: BufferId,
+        dword_offset: ValueId,
+        count: u8,
+        /// True when bounds checks can be elided or handled by hardware robustness.
+        unchecked_bounds: bool,
+    },
+    BufferStore {
+        buffer: BufferId,
+        dword_offset: ValueId,
+        values: Vec<ValueId>,
+    },
+    BufferAtomic {
+        buffer: BufferId,
+        dword_offset: ValueId,
+        op: AtomicOp,
+        value: ValueId,
+        compare: Option<ValueId>,
+    },
+
+    // Raw 64-bit device-address access (v0: page-table helper; v1: direct PhysicalStorageBuffer)
+    DeviceAddrLoad {
+        addr_lo: ValueId,
+        addr_hi: ValueId,
+        byte_offset: i32,
+        count: u8,
+    },
+    DeviceAddrStore {
+        addr_lo: ValueId,
+        addr_hi: ValueId,
+        byte_offset: i32,
+        values: Vec<ValueId>,
+    },
+
+    // Shared memory (LDS)
+    SharedLoad { byte_offset: ValueId },
+    SharedStore { byte_offset: ValueId, value: ValueId },
+    SharedAtomic { byte_offset: ValueId, op: AtomicOp, value: ValueId, compare: Option<ValueId> },
+    Barrier { workgroup: bool, memory: bool },
+
+    // Image operations
+    ImageLoad { image: ImageId, coords: Vec<ValueId>, lod: Option<ValueId> },
+    ImageStore { image: ImageId, coords: Vec<ValueId>, lod: Option<ValueId>, values: Vec<ValueId> },
+    ImageAtomic {
+        image: ImageId,
+        coords: Vec<ValueId>,
+        op: AtomicOp,
+        value: ValueId,
+        compare: Option<ValueId>,
+    },
+    ImageSample {
+        image: ImageId,
+        sampler: SamplerId,
+        coords: Vec<ValueId>,
+        lod: Option<ValueId>,
+        bias: Option<ValueId>,
+        dref: Option<ValueId>,
+    },
+    ImageQuerySize { image: ImageId, lod: ValueId },
+    ImageGather4 {
+        image: ImageId,
+        sampler: SamplerId,
+        coords: Vec<ValueId>,
+        component: u8,
+        dref: Option<ValueId>,
+    },
+    ImageQueryLod {
+        image: ImageId,
+        sampler: SamplerId,
+        coords: Vec<ValueId>,
+    },
+    // Ray-tracing BVH traversal (runs as ordinary shader code, ARCHITECTURE §10
+    BvhIntersectRay {
+        node_ptr_lo: ValueId,
+        node_ptr_hi: ValueId,
+        ray_extent: ValueId,
+        ray_origin: [ValueId; 3],
+        ray_dir: [ValueId; 3],
+        ray_inv_dir: [ValueId; 3],
+        is_bvh8: bool,
+    },
+    DsBvhStackPushPop {
+        addr: ValueId,
+        data0: ValueId,
+        data1: ValueId,
+        offset: u32,
+    },
+
+    // SSA control-flow merge
+    Phi {
+        incoming: Vec<(BlockId, ValueId)>,
+    },
+
+    // Graphics exports
+    ExportPosition([ValueId; 4]),
+    ExportParam { location: u32, values: [ValueId; 4] },
+    ExportColor { target: u32, values: [ValueId; 4] },
+    ExportDepth(ValueId),
+    Discard,
+}
+
+impl IrOp {
+    /// True if the op has observable side effects and must not be eliminated by DCE.
+    pub const fn has_side_effects(&self) -> bool {
+        matches!(
+            self,
+            Self::BufferStore { .. }
+                | Self::BufferAtomic { .. }
+                | Self::DeviceAddrStore { .. }
+                | Self::SharedStore { .. }
+                | Self::SharedAtomic { .. }
+                | Self::DsBvhStackPushPop { .. }
+                | Self::Barrier { .. }
+                | Self::ImageStore { .. }
+                | Self::ImageAtomic { .. }
+                | Self::ExportPosition(_)
+                | Self::ExportParam { .. }
+                | Self::ExportColor { .. }
+                | Self::ExportDepth(_)
+                | Self::Discard
+        )
+    }
+
+    /// Visits every [`ValueId`] operand referenced by this op.
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::ConstU32(_)
+            | Self::ConstU64(_)
+            | Self::ConstF32(_)
+            | Self::ConstBool(_)
+            | Self::GetUserData(_)
+            | Self::GetLocalInvocationId(_)
+            | Self::GetWorkgroupId(_)
+            | Self::GetGlobalInvocationId(_)
+            | Self::GetSubgroupLocalInvocationId
+            | Self::GetVertexId
+            | Self::GetInstanceId
+            | Self::GetFragCoord(_)
+            | Self::LoadInputAttr { .. }
+            | Self::Barrier { .. }
+            | Self::Discard => {}
+            Self::BitNot(a)
+            | Self::BitReverse(a)
+            | Self::BitCount(a)
+            | Self::FindILsb(a)
+            | Self::FindUMsb(a)
+            | Self::FAbs(a)
+            | Self::FNeg(a)
+            | Self::FClamp(a)
+            | Self::FRcp(a)
+            | Self::FSqrt(a)
+            | Self::FRsq(a)
+            | Self::FExp2(a)
+            | Self::FLog2(a)
+            | Self::FSin(a)
+            | Self::FCos(a)
+            | Self::FFloor(a)
+            | Self::FCeil(a)
+            | Self::FTrunc(a)
+            | Self::FRoundEven(a)
+            | Self::FFract(a)
+            | Self::F32ToI32(a)
+            | Self::F32ToU32(a)
+            | Self::I32ToF32(a)
+            | Self::U32ToF32(a)
+            | Self::F32ToF16(a)
+            | Self::F16ToF32(a)
+            | Self::UnpackHalf2x16Lo(a)
+            | Self::UnpackHalf2x16Hi(a)
+            | Self::BitcastU32ToF32(a)
+            | Self::BitcastF32ToU32(a)
+            | Self::BoolNot(a)
+            | Self::SubgroupBallot(a)
+            | Self::SubgroupReadFirstLane(a)
+            | Self::ExtractElement { composite: a, .. }
+            | Self::BufferLoad { dword_offset: a, .. }
+            | Self::SharedLoad { byte_offset: a }
+            | Self::ImageQuerySize { lod: a, .. }
+            | Self::ExportDepth(a) => f(*a),
+            Self::IAdd(a, b)
+            | Self::ISub(a, b)
+            | Self::IMul(a, b)
+            | Self::IMulHiU32(a, b)
+            | Self::IMulHiI32(a, b)
+            | Self::UMin(a, b)
+            | Self::UMax(a, b)
+            | Self::SMin(a, b)
+            | Self::SMax(a, b)
+            | Self::BitAnd(a, b)
+            | Self::BitOr(a, b)
+            | Self::BitXor(a, b)
+            | Self::Shl(a, b)
+            | Self::LShr(a, b)
+            | Self::AShr(a, b)
+            | Self::FAdd(a, b)
+            | Self::FSub(a, b)
+            | Self::FMul(a, b)
+            | Self::FMin(a, b)
+            | Self::FMax(a, b)
+            | Self::PackHalf2x16(a, b)
+            | Self::CmpEq(a, b)
+            | Self::CmpNe(a, b)
+            | Self::CmpLtS(a, b)
+            | Self::CmpLeS(a, b)
+            | Self::CmpGtS(a, b)
+            | Self::CmpGeS(a, b)
+            | Self::CmpLtU(a, b)
+            | Self::CmpLeU(a, b)
+            | Self::CmpGtU(a, b)
+            | Self::CmpGeU(a, b)
+            | Self::FCmpEq(a, b)
+            | Self::FCmpNe(a, b)
+            | Self::FCmpLt(a, b)
+            | Self::FCmpLe(a, b)
+            | Self::FCmpGt(a, b)
+            | Self::FCmpGe(a, b)
+            | Self::FCmpOrd(a, b)
+            | Self::FCmpUno(a, b)
+            | Self::BoolAnd(a, b)
+            | Self::BoolOr(a, b)
+            | Self::BoolXor(a, b)
+            | Self::SubgroupShuffle(a, b)
+            | Self::DeviceAddrLoad { addr_lo: a, addr_hi: b, .. }
+            | Self::SharedStore { byte_offset: a, value: b } => {
+                f(*a);
+                f(*b);
+            }
+            Self::FFma(a, b, c)
+            | Self::Select { cond: a, if_true: b, if_false: c }
+            | Self::BitFieldExtractU { base: a, offset: b, count: c }
+            | Self::BitFieldExtractS { base: a, offset: b, count: c } => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+            Self::BitFieldInsert { base, insert, offset, count } => {
+                f(*base);
+                f(*insert);
+                f(*offset);
+                f(*count);
+            }
+            Self::BufferStore { dword_offset, values, .. } => {
+                f(*dword_offset);
+                for &v in values {
+                    f(v);
+                }
+            }
+            Self::BufferAtomic { dword_offset, value, compare, .. } => {
+                f(*dword_offset);
+                f(*value);
+                if let Some(c) = *compare {
+                    f(c);
+                }
+            }
+            Self::DeviceAddrStore { addr_lo, addr_hi, values, .. } => {
+                f(*addr_lo);
+                f(*addr_hi);
+                for &v in values {
+                    f(v);
+                }
+            }
+            Self::SharedAtomic { byte_offset, value, compare, .. } => {
+                f(*byte_offset);
+                f(*value);
+                if let Some(c) = *compare {
+                    f(c);
+                }
+            }
+            Self::ImageLoad { coords, lod, .. } => {
+                for &c in coords {
+                    f(c);
+                }
+                if let Some(l) = *lod {
+                    f(l);
+                }
+            }
+            Self::ImageStore { coords, lod, values, .. } => {
+                for &c in coords {
+                    f(c);
+                }
+                if let Some(l) = *lod {
+                    f(l);
+                }
+                for &v in values {
+                    f(v);
+                }
+            }
+            Self::ImageAtomic {
+                coords,
+                value,
+                compare,
+                ..
+            } => {
+                for &c in coords {
+                    f(c);
+                }
+                f(*value);
+                if let Some(cmp) = *compare {
+                    f(cmp);
+                }
+            }
+            Self::ImageSample { coords, lod, bias, dref, .. } => {
+                for &c in coords {
+                    f(c);
+                }
+                if let Some(l) = *lod {
+                    f(l);
+                }
+                if let Some(b) = *bias {
+                    f(b);
+                }
+                if let Some(d) = *dref {
+                    f(d);
+                }
+            }
+            Self::ImageGather4 { coords, dref, .. } => {
+                for &c in coords {
+                    f(c);
+                }
+                if let Some(d) = *dref {
+                    f(d);
+                }
+            }
+            Self::ImageQueryLod { coords, .. } => {
+                for &c in coords {
+                    f(c);
+                }
+            }
+            Self::BvhIntersectRay {
+                node_ptr_lo,
+                node_ptr_hi,
+                ray_extent,
+                ray_origin,
+                ray_dir,
+                ray_inv_dir,
+                ..
+            } => {
+                f(*node_ptr_lo);
+                f(*node_ptr_hi);
+                f(*ray_extent);
+                for &v in ray_origin {
+                    f(v);
+                }
+                for &v in ray_dir {
+                    f(v);
+                }
+                for &v in ray_inv_dir {
+                    f(v);
+                }
+            }
+            Self::DsBvhStackPushPop {
+                addr, data0, data1, ..
+            } => {
+                f(*addr);
+                f(*data0);
+                f(*data1);
+            }
+            Self::Phi { incoming } => {
+                for &(_, v) in incoming {
+                    f(v);
+                }
+            }
+            Self::ExportPosition(vals)
+            | Self::ExportParam { values: vals, .. }
+            | Self::ExportColor { values: vals, .. } => {
+                for &v in vals {
+                    f(v);
+                }
+            }
+        }
+    }
+}
+
+/// One SSA instruction in an [`IrBlock`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrInst {
+    pub id: ValueId,
+    pub ty: IrType,
+    pub uniformity: Uniformity,
+    pub op: IrOp,
+}
+
+/// Block terminator in the SSA IR.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IrTerminator {
+    Branch(BlockId),
+    CondBranch {
+        cond: ValueId,
+        true_bb: BlockId,
+        false_bb: BlockId,
+        merge_bb: Option<BlockId>,
+    },
+    #[default]
+    Return,
+}
+
+/// One basic block in an [`IrProgram`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrBlock {
+    pub id: BlockId,
+    pub insts: Vec<IrInst>,
+    pub terminator: IrTerminator,
+    pub is_loop_header: bool,
+    pub continue_bb: Option<BlockId>,
+    pub merge_bb: Option<BlockId>,
+}
+
+/// Compute-stage metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeMeta {
+    pub workgroup_size: [u32; 3],
+    pub lds_size_dwords: u32,
+}
+
+impl Default for ComputeMeta {
+    fn default() -> Self {
+        Self {
+            workgroup_size: [64, 1, 1],
+            lds_size_dwords: 0,
+        }
+    }
+}
+
+/// Complete translated + analyzed shader IR program.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrProgram {
+    pub stage: Stage,
+    pub shader_hash: u64,
+    pub wave_size: u32,
+    pub user_data_base: u32,
+    pub user_data_count: u32,
+    pub guest_instruction_count: u32,
+    pub compute: ComputeMeta,
+    pub resources: ResourceTable,
+    pub blocks: Vec<IrBlock>,
+    pub next_value_id: u32,
+}
+
+impl IrProgram {
+    pub fn new(stage: Stage, shader_hash: u64, wave_size: u32) -> Self {
+        Self {
+            stage,
+            shader_hash,
+            wave_size,
+            ..Self::default()
+        }
+    }
+
+    pub fn add_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(IrBlock {
+            id,
+            ..IrBlock::default()
+        });
+        id
+    }
+
+    pub fn emit(
+        &mut self,
+        block: BlockId,
+        ty: IrType,
+        uniformity: Uniformity,
+        op: IrOp,
+    ) -> ValueId {
+        let id = ValueId(self.next_value_id);
+        self.next_value_id += 1;
+        self.blocks[block.0 as usize].insts.push(IrInst {
+            id,
+            ty,
+            uniformity,
+            op,
+        });
+        id
+    }
+
+    pub fn inst_count(&self) -> usize {
+        self.blocks.iter().map(|b| b.insts.len()).sum()
+    }
+}

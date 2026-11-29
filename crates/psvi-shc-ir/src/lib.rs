@@ -1,0 +1,21 @@
+//! Control-flow graph, typed SSA IR, resource discovery, and optimization passes (`psvi-shc-ir`).
+//!
+//! GPL-2.0-only. Pure crate with no Vulkan and no host dependencies (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+pub mod cfg;
+pub mod ir;
+pub mod opt;
+pub mod types;
+
+pub use cfg::{BackEdge, BasicBlock, BranchCondition, FailureKind, Graph, NaturalLoop, Terminator, TerminatorKind, build_graph};
+pub use ir::{
+    AtomicOp, BufferResource, ComputeMeta, ImageResource, IrBlock, IrInst, IrOp, IrProgram,
+    IrTerminator, ResourceSource, ResourceTable, SamplerResource,
+};
+pub use opt::{OptStats, coalesce_constant_loads, eliminate_dead_code, fold_constants, optimize, propagate_uniformity};
+pub use types::{
+    AccessFlags, BlockId, BufferId, DeviceAddressAccess, HostProfile, ImageId, IrType,
+    LayoutVersion, SafeReason, SamplerId, Stage, Uniformity, ValueId,
+};

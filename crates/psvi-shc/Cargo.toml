@@ -1,0 +1,26 @@
+[package]
+name = "psvi-shc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+postcard.workspace = true
+psvi-host.workspace = true
+psvi-ir.workspace = true
+psvi-shader = { path = "../psvi-shader" }
+psvi-shc-decode = { path = "../psvi-shc-decode" }
+psvi-shc-ir = { path = "../psvi-shc-ir" }
+psvi-shc-plan = { path = "../psvi-shc-plan" }
+psvi-shc-spirv = { path = "../psvi-shc-spirv" }
+psvi-shc-translate = { path = "../psvi-shc-translate" }
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+psvi-vk.workspace = true
+zstd.workspace = true

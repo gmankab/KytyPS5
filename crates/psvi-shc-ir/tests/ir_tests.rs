@@ -1,0 +1,159 @@
+// GPL-2.0-only. Unit tests for psvi-shc-ir.
+
+use psvi_shc_decode::decode_program;
+use psvi_shc_ir::{
+    AccessFlags, FailureKind, IrOp, IrProgram, IrType, ResourceSource, Stage, TerminatorKind,
+    Uniformity, build_graph, optimize,
+};
+
+const S_ENDPGM: u32 = 0xbf81_0000;
+
+#[test]
+fn cfg_builds_if_else_and_loop() {
+    // 0: s_cbranch_scc0 +2 (target = word 3, pc = 12)
+    // 1: s_nop 0
+    // 2: s_branch +1       (target = word 4, pc = 16)
+    // 3: s_nop 0
+    // 4: s_endpgm
+    let code = [
+        0xbf80_0000 | (0x04 << 16) | 2,
+        0xbf80_0000,
+        0xbf80_0000 | (0x02 << 16) | 1,
+        0xbf80_0000,
+        S_ENDPGM,
+    ];
+    let prog = decode_program(&code).unwrap();
+    let cfg = build_graph(&prog);
+    assert_eq!(cfg.failure_kind, FailureKind::None);
+    assert_eq!(cfg.blocks.len(), 4);
+    assert_eq!(cfg.blocks[0].terminator.kind, TerminatorKind::ConditionalBranch);
+    // Merge block of the diamond must be block 3 (pc 16, S_ENDPGM).
+    assert_eq!(cfg.blocks[0].terminator.merge_block, Some(3));
+    assert!(cfg.dominates(0, 3));
+
+    // Simple loop:
+    // 0: s_nop 0
+    // 1: s_cbranch_scc1 -2 (pc=4 -> target = 4 + 4 - 8 = 0)
+    // 2: s_endpgm
+    let back_off = (-2i16 as u16) as u32;
+    let loop_code = [0xbf80_0000, 0xbf80_0000 | (0x05 << 16) | back_off, S_ENDPGM];
+    let loop_prog = decode_program(&loop_code).unwrap();
+    let loop_cfg = build_graph(&loop_prog);
+    assert_eq!(loop_cfg.failure_kind, FailureKind::None);
+    assert_eq!(loop_cfg.natural_loops.len(), 1);
+    assert_eq!(loop_cfg.natural_loops[0].header, 0);
+    assert!(loop_cfg.blocks[0].terminator.loop_header);
+}
+
+#[test]
+fn opt_coalesces_scalar_constant_loads_and_folds_and_dce() {
+    let mut prog = IrProgram::new(Stage::Compute, 0x1234, 64);
+    let bb = prog.add_block();
+    let ro_buf = prog.resources.get_or_insert_buffer(
+        ResourceSource::UserData {
+            start_sgpr: 0,
+            dwords: 4,
+        },
+        AccessFlags::READ,
+        true,
+        false,
+    );
+    let rw_buf = prog.resources.get_or_insert_buffer(
+        ResourceSource::UserData {
+            start_sgpr: 4,
+            dwords: 4,
+        },
+        AccessFlags::WRITE,
+        false,
+        false,
+    );
+
+    // 4 consecutive scalar constant loads from read-only buffer at offsets 0, 1, 2, 3
+    let c0 = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let c1 = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    let c2 = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(2));
+    let c3 = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(3));
+
+    let l0 = prog.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Uniform,
+        IrOp::BufferLoad {
+            buffer: ro_buf,
+            dword_offset: c0,
+            count: 1,
+            unchecked_bounds: true,
+        },
+    );
+    let l1 = prog.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Uniform,
+        IrOp::BufferLoad {
+            buffer: ro_buf,
+            dword_offset: c1,
+            count: 1,
+            unchecked_bounds: true,
+        },
+    );
+    let l2 = prog.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Uniform,
+        IrOp::BufferLoad {
+            buffer: ro_buf,
+            dword_offset: c2,
+            count: 1,
+            unchecked_bounds: true,
+        },
+    );
+    let l3 = prog.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Uniform,
+        IrOp::BufferLoad {
+            buffer: ro_buf,
+            dword_offset: c3,
+            count: 1,
+            unchecked_bounds: true,
+        },
+    );
+
+    // Dead computation that should be folded + eliminated
+    let dead = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(c1, c2));
+    let _ = dead;
+
+    // Varying store using all 4 loaded values
+    let tid = prog.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Varying,
+        IrOp::GetGlobalInvocationId(0),
+    );
+    let s01 = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(l0, l1));
+    let s23 = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(l2, l3));
+    let sum = prog.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(s01, s23));
+    let out = prog.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(sum, tid));
+    prog.emit(
+        bb,
+        IrType::Void,
+        Uniformity::Varying,
+        IrOp::BufferStore {
+            buffer: rw_buf,
+            dword_offset: tid,
+            values: vec![out],
+        },
+    );
+
+    let stats = optimize(&mut prog);
+    assert_eq!(stats.folded_constants, 1);
+    assert_eq!(stats.coalesced_loads, 3); // 4 scalar loads -> 1 Vec4 load (3 saved!)
+    assert!(stats.removed_dead_insts >= 1);
+
+    let wide_loads = prog.blocks[0]
+        .insts
+        .iter()
+        .filter(|i| matches!(i.op, IrOp::BufferLoad { count: 4, .. }))
+        .count();
+    assert_eq!(wide_loads, 1);
+}

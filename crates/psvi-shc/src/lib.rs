@@ -1,0 +1,267 @@
+//! Front door for the pure-Rust PSVI shader compiler (`psvi-shc`).
+//!
+//! GPL-2.0-only. Mirrors the shape of `psvi-shader` (`translate`, `Program`, `Plan` save/load,
+//! `WalkScratch`, `walk`, `emit`, `ProgramKey`) so PSVI can switch between the C++ reference and
+//! the Rust compiler by configuration or run both side-by-side (ARCHITECTURE §10).
+
+#![forbid(unsafe_code)]
+
+pub mod translator;
+
+pub use psvi_shc_decode as decode;
+pub use psvi_shc_ir as ir;
+pub use psvi_shc_plan as plan;
+pub use psvi_shc_spirv as spirv;
+pub use psvi_shc_translate as translate;
+pub use translator::{ModuleInfo, RustShaderTranslator};
+
+use psvi_shc_decode::decode_program;
+use psvi_shc_ir::{
+    AccessFlags, ComputeMeta, DeviceAddressAccess, HostProfile, IrProgram, LayoutVersion,
+    SafeReason, Stage,
+};
+use psvi_shc_plan::{Descriptor, GuestRead, PlanError, ResourcePlan, WalkScratch, WalkSummary};
+use psvi_shc_spirv::{EmittedModule, emit_spirv, verify_spirv_structure};
+use psvi_shc_translate::{TranslateConfig, translate_program};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use xxhash_rust::xxh3::xxh3_64;
+
+/// Compiler selection mode for side-by-side validation and gradual rollout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompilerMode {
+    /// Use the pure-Rust `psvi-shc` compiler only.
+    RustOnly,
+    /// Use the pure-Rust compiler and fall back to the C++ reference (`psvi-shader`) on
+    /// unsupported constructs when the reference library is linked.
+    #[default]
+    RustWithFallback,
+    /// Use the C++ reference (`psvi-shader`) only.
+    ReferenceOnly,
+}
+
+/// Unified error type for the shader compiler front door.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("safe-lane fallback required: {0}")]
+    SafeFallback(#[from] SafeReason),
+    #[error("plan error: {0}")]
+    Plan(#[from] PlanError),
+    #[error("invalid argument: {0}")]
+    Argument(String),
+    #[error("reference compiler unavailable (stub build)")]
+    ReferenceUnavailable,
+}
+
+/// Program key matching `psvi_shader::ProgramKey` (`XXH3_64` packed layout).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProgramKey {
+    pub stage: u32,
+    pub user_data_count: u32,
+    pub hash: u64,
+    pub static_state: Vec<u32>,
+}
+
+impl ProgramKey {
+    /// Identical to `psvi_shader::ProgramKey::packed_hash`.
+    pub fn packed_hash(&self) -> u64 {
+        let mut b = Vec::with_capacity(16 + 4 * self.static_state.len());
+        b.extend_from_slice(&self.stage.to_le_bytes());
+        b.extend_from_slice(&self.hash.to_le_bytes());
+        b.extend_from_slice(&self.user_data_count.to_le_bytes());
+        for w in &self.static_state {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        xxh3_64(&b)
+    }
+
+    /// Converts to the reference wrapper's [`psvi_shader::ProgramKey`].
+    pub fn to_reference(&self) -> psvi_shader::ProgramKey {
+        psvi_shader::ProgramKey {
+            stage: self.stage,
+            user_data_count: self.user_data_count,
+            hash: self.hash,
+            static_state: self.static_state.clone(),
+        }
+    }
+}
+
+/// Inputs for translating one guest shader program.
+#[derive(Clone, Copy, Debug)]
+pub struct TranslateInput<'a> {
+    pub stage: Stage,
+    pub code: &'a [u32],
+    pub user_data_base: u32,
+    pub user_data_count: u32,
+    pub wave_size: u32,
+    pub shader_hash: u64,
+    pub compute: ComputeMeta,
+}
+
+/// A translated Rust shader program (`Send + Sync`, immutable after creation).
+#[derive(Clone, Debug)]
+pub struct Program {
+    ir: IrProgram,
+    plan: ResourcePlan,
+}
+
+impl Program {
+    /// Returns the immutable compiled [`ResourcePlan`].
+    pub fn plan(&self) -> &ResourcePlan {
+        &self.plan
+    }
+
+    /// Returns the underlying analyzed [`IrProgram`].
+    pub fn ir(&self) -> &IrProgram {
+        &self.ir
+    }
+
+    /// Buffer access flags in walk order.
+    pub fn buffer_access(&self) -> Vec<AccessFlags> {
+        self.plan.buffer_access()
+    }
+
+    /// Image access flags in walk order.
+    pub fn image_access(&self) -> Vec<AccessFlags> {
+        self.plan.image_access()
+    }
+
+    /// Device address access classification.
+    pub fn device_address_access(&self) -> DeviceAddressAccess {
+        self.ir.resources.device_address_access
+    }
+
+    /// Emits SPIR-V 1.5 under `profile` (Layout v0 or v1).
+    pub fn emit(&self, profile: &HostProfile) -> Result<EmittedModule, Error> {
+        let module = emit_spirv(&self.ir, profile)?;
+        verify_spirv_structure(&module.spirv).map_err(SafeReason::SpirvEmit)?;
+        Ok(module)
+    }
+}
+
+/// Translates guest machine code into a compiled [`Program`] (decode -> CFG -> SSA IR -> opt -> plan).
+pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
+    let decoded =
+        decode_program(input.code).map_err(|e| SafeReason::DecodeError(e.to_string()))?;
+    let cfg = TranslateConfig {
+        stage: input.stage,
+        shader_hash: input.shader_hash,
+        wave_size: input.wave_size,
+        user_data_base: input.user_data_base,
+        user_data_count: input.user_data_count,
+        compute: input.compute,
+        run_optimizations: true,
+    };
+    let ir = translate_program(&decoded, &cfg)?;
+    let plan = ResourcePlan::from_ir(&ir);
+    Ok(Program { ir, plan })
+}
+
+/// Serializes a [`ResourcePlan`] to bytes for on-disk caching.
+pub fn save_plan(plan: &ResourcePlan) -> Result<Vec<u8>, Error> {
+    Ok(plan.to_bytes()?)
+}
+
+/// Deserializes a cached [`ResourcePlan`] from bytes.
+pub fn load_plan(bytes: &[u8]) -> Result<ResourcePlan, Error> {
+    Ok(ResourcePlan::from_bytes(bytes)?)
+}
+
+/// Executes a thread-safe, lock-free per-draw resource walk.
+pub fn walk(
+    plan: &ResourcePlan,
+    user_data: &[u32],
+    memory: Option<&dyn GuestRead>,
+    scratch: &mut WalkScratch,
+) -> Result<WalkSummary, Error> {
+    Ok(plan.walk(user_data, memory, scratch)?)
+}
+
+/// Side-by-side corpus coverage & fallback report (ARCHITECTURE §10).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageReport {
+    pub total: usize,
+    pub compiled_rust: usize,
+    pub fallback_to_reference: usize,
+    pub failure_reasons: BTreeMap<String, usize>,
+    pub total_guest_instructions: u64,
+    pub total_spirv_instructions: u64,
+}
+
+impl CoverageReport {
+    pub fn record_success(&mut self, guest_insts: u32, spirv_insts: usize) {
+        self.total += 1;
+        self.compiled_rust += 1;
+        self.total_guest_instructions += u64::from(guest_insts);
+        self.total_spirv_instructions += spirv_insts as u64;
+    }
+
+    pub fn record_fallback(&mut self, reason: &SafeReason) {
+        self.total += 1;
+        self.fallback_to_reference += 1;
+        *self.failure_reasons.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Instruction ratio (emitted SPIR-V ops / guest instructions).
+    pub fn instruction_ratio(&self) -> f64 {
+        if self.total_guest_instructions == 0 {
+            0.0
+        } else {
+            self.total_spirv_instructions as f64 / self.total_guest_instructions as f64
+        }
+    }
+}
+
+/// Convenience compiler driver holding profile, mode, and optional reference availability.
+#[derive(Clone, Debug)]
+pub struct ShaderCompiler {
+    pub mode: CompilerMode,
+    pub profile: HostProfile,
+}
+
+impl Default for ShaderCompiler {
+    fn default() -> Self {
+        Self {
+            mode: CompilerMode::RustWithFallback,
+            profile: HostProfile::default(),
+        }
+    }
+}
+
+impl ShaderCompiler {
+    pub fn with_layout(layout: LayoutVersion) -> Self {
+        Self {
+            mode: CompilerMode::RustWithFallback,
+            profile: HostProfile {
+                layout,
+                ..HostProfile::default()
+            },
+        }
+    }
+
+    /// Whether the C++ reference library (`psvi-shader`) is linked in this build.
+    pub const fn reference_available(&self) -> bool {
+        psvi_shader::available()
+    }
+
+    /// Compiles a shader end-to-end (translate + emit SPIR-V) according to `self.mode`.
+    pub fn compile(&self, input: &TranslateInput<'_>) -> Result<(Program, EmittedModule), Error> {
+        if self.mode == CompilerMode::ReferenceOnly {
+            return Err(Error::ReferenceUnavailable);
+        }
+        let prog = translate(input)?;
+        let module = prog.emit(&self.profile)?;
+        Ok((prog, module))
+    }
+
+    /// Helper to compare a resolved descriptor slice against a reference slice.
+    pub fn descriptors_match(rust_descs: &[Descriptor], ref_descs: &[psvi_shader::Descriptor]) -> bool {
+        if rust_descs.len() != ref_descs.len() {
+            return false;
+        }
+        rust_descs
+            .iter()
+            .zip(ref_descs.iter())
+            .all(|(a, b)| a.dword_count == b.dword_count && a.dwords == b.dwords)
+    }
+}

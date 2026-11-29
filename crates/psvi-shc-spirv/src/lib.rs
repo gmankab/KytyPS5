@@ -1,0 +1,1956 @@
+//! Pure-Rust SPIR-V 1.5 emitter for PSVI (`psvi-shc-spirv`).
+//!
+//! GPL-2.0-only. Supports:
+//! - **Layout v0** (`LayoutVersion::V0`): matches `crates/psvi-pipeline/src/layout.rs` (set 0 fixed
+//!   58-kind bindings, 128-byte push constant block, page-table BDA).
+//! - **Layout v1** (`LayoutVersion::V1`): separate read-only (`NonWritable`) vs read-write buffer
+//!   bindings, direct `PhysicalStorageBuffer` device addresses, wide vector constant loads.
+
+#![forbid(unsafe_code)]
+
+pub mod builder;
+
+use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
+use psvi_shc_ir::{
+    AtomicOp, DeviceAddressAccess, HostProfile, IrOp, IrProgram, IrTerminator, LayoutVersion,
+    SafeReason, Stage, ValueId,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Number of binding kinds per stage group (mirrors `psvi-pipeline::layout::BINDING_KIND_COUNT`).
+pub const BINDING_KIND_COUNT: usize = 58;
+pub const KIND_BUFFERS: u32 = 0;
+pub const KIND_SAMPLERS: u32 = 51;
+pub const KIND_BDA_PAGETABLE: u32 = 53;
+pub const PUSH_DWORDS: u32 = 32;
+
+/// Native set-0 binding index matching `psvi_pipeline::layout::native_binding`.
+pub const fn native_binding(stage: Stage, kind: u32) -> u32 {
+    kind + stage.binding_group() * BINDING_KIND_COUNT as u32
+}
+
+/// Emitted SPIR-V module and layout metadata matching `psvi_pipeline::layout::ModuleFacts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmittedModule {
+    pub spirv: Vec<u32>,
+    pub stage: Stage,
+    pub shader_hash: u64,
+    pub wave_size: u32,
+    pub layout_version: LayoutVersion,
+    pub descriptor_counts: Vec<u32>,
+    pub descriptor_mask: u64,
+    pub info_flags: u64,
+    pub push_data_start_dword: u32,
+    pub spirv_instruction_count: usize,
+}
+
+/// Emits SPIR-V 1.5 binary from an [`IrProgram`] under `profile`.
+pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule, SafeReason> {
+    let model = match ir.stage {
+        Stage::Compute => exec_model::GL_COMPUTE,
+        Stage::Vertex | Stage::Local => exec_model::VERTEX,
+        Stage::Pixel => exec_model::FRAGMENT,
+        other => return Err(SafeReason::UnsupportedStage(other)),
+    };
+
+    let mut b = SpirvBuilder::new();
+    b.capability(cap::SHADER);
+    if ir.resources.uses_subgroup_ops {
+        b.capability(cap::GROUP_NON_UNIFORM);
+        b.capability(cap::GROUP_NON_UNIFORM_BALLOT);
+        b.capability(cap::GROUP_NON_UNIFORM_SHUFFLE);
+    }
+    let uses_image_query = ir.blocks.iter().any(|blk| {
+        blk.insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::ImageQuerySize { .. } | IrOp::ImageQueryLod { .. }))
+    });
+    if uses_image_query {
+        b.capability(cap::IMAGE_QUERY);
+    }
+    let uses_v1_bda = profile.layout == LayoutVersion::V1
+        && ir.resources.device_address_access != DeviceAddressAccess::None;
+    if uses_v1_bda {
+        b.capability(cap::INT64);
+        b.capability(cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+        b.extension("SPV_KHR_physical_storage_buffer");
+        b.memory_model(5348, 1); // PhysicalStorageBuffer64, GLSL450
+    } else {
+        b.memory_model(0, 1); // Logical, GLSL450
+    }
+
+    let glsl_ext = b.ext_inst_import("GLSL.std.450");
+
+    // Core types
+    let ty_void = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VOID, &[ty_void]);
+    let ty_bool = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_BOOL, &[ty_bool]);
+    let ty_u32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[ty_u32, 32, 0]);
+    let ty_i32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[ty_i32, 32, 1]);
+    let ty_f32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FLOAT, &[ty_f32, 32]);
+    let ty_v2u32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    let ty_v2f32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v2f32, ty_f32, 2]);
+    let ty_v3u32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v3u32, ty_u32, 3]);
+    let ty_v4u32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v4u32, ty_u32, 4]);
+    let ty_v4f32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v4f32, ty_f32, 4]);
+    let ty_fn_void = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+
+    // Optional 64-bit integer & PhysicalStorageBuffer pointer types for Layout v1 BDA
+    let (ty_u64, ty_ptr_psb_u32) = if uses_v1_bda {
+        let u64_id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
+        let psb_struct = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[psb_struct, ty_u32]);
+        b.decorate(psb_struct, deco::BLOCK, &[]);
+        b.member_decorate(psb_struct, 0, deco::OFFSET, &[0]);
+        let ptr_psb = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ptr_psb, storage::PHYSICAL_STORAGE_BUFFER, psb_struct],
+        );
+        (u64_id, ptr_psb)
+    } else {
+        (0, 0)
+    };
+    let ty_ptr_psb_elem_u32 = if uses_v1_bda {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[id, storage::PHYSICAL_STORAGE_BUFFER, ty_u32],
+        );
+        id
+    } else {
+        0
+    };
+
+    // Common constants
+    let const_true = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_TRUE, &[ty_bool, const_true]);
+    let const_false = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_FALSE, &[ty_bool, const_false]);
+
+    let mut u32_consts: HashMap<u32, u32> = HashMap::new();
+    let get_const_u32 = |b: &mut SpirvBuilder, cache: &mut HashMap<u32, u32>, v: u32| -> u32 {
+        if let Some(&id) = cache.get(&v) {
+            return id;
+        }
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_u32, id, v]);
+        cache.insert(v, id);
+        id
+    };
+
+    let c0 = get_const_u32(&mut b, &mut u32_consts, 0);
+    let c1 = get_const_u32(&mut b, &mut u32_consts, 1);
+    let c2 = get_const_u32(&mut b, &mut u32_consts, 2);
+    let c3 = get_const_u32(&mut b, &mut u32_consts, 3);
+    let c32 = get_const_u32(&mut b, &mut u32_consts, PUSH_DWORDS);
+
+    // Push constant block: 128 bytes = [u32; 32] (exact v0/v1 contract)
+    let ty_push_arr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_push_arr, ty_u32, c32]);
+    b.decorate(ty_push_arr, deco::ARRAY_STRIDE, &[4]);
+    let ty_push_struct = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[ty_push_struct, ty_push_arr]);
+    b.decorate(ty_push_struct, deco::BLOCK, &[]);
+    b.member_decorate(ty_push_struct, 0, deco::OFFSET, &[0]);
+    let ty_ptr_push_struct = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_push_struct, storage::PUSH_CONSTANT, ty_push_struct],
+    );
+    let ty_ptr_push_u32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_push_u32, storage::PUSH_CONSTANT, ty_u32],
+    );
+    let var_push = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::VARIABLE,
+        &[ty_ptr_push_struct, var_push, storage::PUSH_CONSTANT],
+    );
+
+    // Storage buffer runtime array type: struct { u32 data[]; }
+    let ty_rt_u32 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_RUNTIME_ARRAY, &[ty_rt_u32, ty_u32]);
+    b.decorate(ty_rt_u32, deco::ARRAY_STRIDE, &[4]);
+    let ty_ssbo_struct = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[ty_ssbo_struct, ty_rt_u32]);
+    b.decorate(ty_ssbo_struct, deco::BLOCK, &[]);
+    b.member_decorate(ty_ssbo_struct, 0, deco::OFFSET, &[0]);
+    let ty_ptr_ssbo_u32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_ssbo_u32, storage::STORAGE_BUFFER, ty_u32],
+    );
+
+    // Descriptor counts / mask tracking (v0 contract)
+    let mut descriptor_counts = vec![0u32; BINDING_KIND_COUNT];
+    let mut descriptor_mask = 0u64;
+    let mut info_flags = 0u64;
+    if ir.resources.uses_subgroup_ops {
+        info_flags |= 1 << 14;
+    }
+    if ir.resources.device_address_access != DeviceAddressAccess::None {
+        info_flags |= 1 << 8;
+    }
+
+    // Buffer descriptor variable(s)
+    let buf_count = ir.resources.buffers.len() as u32;
+    let mut var_buffers_array: Option<u32> = None;
+    let mut var_v1_buffers: Vec<u32> = Vec::new();
+    if buf_count > 0 {
+        descriptor_counts[KIND_BUFFERS as usize] = buf_count;
+        descriptor_mask |= 1u64 << KIND_BUFFERS;
+        match profile.layout {
+            LayoutVersion::V0 => {
+                // Single descriptor array at set 0, binding NativeBinding(stage, KIND_BUFFERS)
+                let c_bufs = get_const_u32(&mut b, &mut u32_consts, buf_count);
+                let ty_buf_arr = b.alloc_id();
+                SpirvBuilder::emit_into(
+                    &mut b.types_globals,
+                    op::TYPE_ARRAY,
+                    &[ty_buf_arr, ty_ssbo_struct, c_bufs],
+                );
+                let ty_ptr_buf_arr = b.alloc_id();
+                SpirvBuilder::emit_into(
+                    &mut b.types_globals,
+                    op::TYPE_POINTER,
+                    &[ty_ptr_buf_arr, storage::STORAGE_BUFFER, ty_buf_arr],
+                );
+                let var = b.alloc_id();
+                SpirvBuilder::emit_into(
+                    &mut b.types_globals,
+                    op::VARIABLE,
+                    &[ty_ptr_buf_arr, var, storage::STORAGE_BUFFER],
+                );
+                b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+                b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_BUFFERS)]);
+                var_buffers_array = Some(var);
+            }
+            LayoutVersion::V1 => {
+                // Separate per-buffer bindings with NonWritable on read-only buffers (ARCHITECTURE §10)
+                let ty_ptr_ssbo = b.alloc_id();
+                SpirvBuilder::emit_into(
+                    &mut b.types_globals,
+                    op::TYPE_POINTER,
+                    &[ty_ptr_ssbo, storage::STORAGE_BUFFER, ty_ssbo_struct],
+                );
+                for (idx, buf) in ir.resources.buffers.iter().enumerate() {
+                    let var = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.types_globals,
+                        op::VARIABLE,
+                        &[ty_ptr_ssbo, var, storage::STORAGE_BUFFER],
+                    );
+                    b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+                    b.decorate(var, deco::BINDING, &[idx as u32]);
+                    if !buf.access.written && !buf.access.atomic {
+                        b.decorate(var, deco::NON_WRITABLE, &[]);
+                    }
+                    var_v1_buffers.push(var);
+                }
+            }
+        }
+    }
+
+    // Record v0 BDA page-table binding if device addresses are used under v0
+    if profile.layout == LayoutVersion::V0
+        && ir.resources.device_address_access != DeviceAddressAccess::None
+    {
+        descriptor_counts[KIND_BDA_PAGETABLE as usize] = 1;
+        descriptor_mask |= 1u64 << KIND_BDA_PAGETABLE;
+    }
+
+    // Image & Sampler descriptor variables (2D sampled / storage images & samplers)
+    let mut var_images: Vec<(u32, u32, bool)> = Vec::new(); // (var_id, ty_img, is_storage)
+    let mut ty_sampled_image_2d = 0u32;
+    let mut ty_sampler_id = 0u32;
+    let mut var_samplers: Vec<u32> = Vec::new();
+    if !ir.resources.images.is_empty() {
+        let ty_img_sampled_2d = b.alloc_id();
+        // OpTypeImage SampledType=f32 Dim=1(2D) Depth=0 Arrayed=0 MS=0 Sampled=1 Format=0(Unknown)
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_IMAGE,
+            &[ty_img_sampled_2d, ty_f32, 1, 0, 0, 0, 1, 0],
+        );
+        let ty_ptr_img_sampled = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ty_ptr_img_sampled, storage::UNIFORM_CONSTANT, ty_img_sampled_2d],
+        );
+        let ty_img_storage_2d = b.alloc_id();
+        // Sampled=2 (storage), Format=1 (Rgba32f)
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_IMAGE,
+            &[ty_img_storage_2d, ty_f32, 1, 0, 0, 0, 2, 1],
+        );
+        let ty_ptr_img_storage = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ty_ptr_img_storage, storage::UNIFORM_CONSTANT, ty_img_storage_2d],
+        );
+        ty_sampled_image_2d = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_SAMPLED_IMAGE,
+            &[ty_sampled_image_2d, ty_img_sampled_2d],
+        );
+
+        for img in &ir.resources.images {
+            let kind = img.binding_kind.min((BINDING_KIND_COUNT - 1) as u32);
+            descriptor_counts[kind as usize] += 1;
+            descriptor_mask |= 1u64 << kind;
+            let is_storage = img.access.written || img.access.atomic;
+            let (ty_ptr, ty_img) = if is_storage {
+                (ty_ptr_img_storage, ty_img_storage_2d)
+            } else {
+                (ty_ptr_img_sampled, ty_img_sampled_2d)
+            };
+            let var = b.alloc_id();
+            SpirvBuilder::emit_into(
+                &mut b.types_globals,
+                op::VARIABLE,
+                &[ty_ptr, var, storage::UNIFORM_CONSTANT],
+            );
+            b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+            b.decorate(var, deco::BINDING, &[native_binding(ir.stage, kind)]);
+            var_images.push((var, ty_img, is_storage));
+        }
+    }
+    if !ir.resources.samplers.is_empty() {
+        ty_sampler_id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_SAMPLER, &[ty_sampler_id]);
+        let ty_ptr_sampler = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ty_ptr_sampler, storage::UNIFORM_CONSTANT, ty_sampler_id],
+        );
+        descriptor_counts[KIND_SAMPLERS as usize] = ir.resources.samplers.len() as u32;
+        descriptor_mask |= 1u64 << KIND_SAMPLERS;
+        for _ in &ir.resources.samplers {
+            let var = b.alloc_id();
+            SpirvBuilder::emit_into(
+                &mut b.types_globals,
+                op::VARIABLE,
+                &[ty_ptr_sampler, var, storage::UNIFORM_CONSTANT],
+            );
+            b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+            b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_SAMPLERS)]);
+            var_samplers.push(var);
+        }
+    }
+
+    // Stage interface built-ins
+    let mut interfaces: Vec<u32> = Vec::new();
+    let ty_ptr_in_v3u32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_in_v3u32, storage::INPUT, ty_v3u32],
+    );
+    let ty_ptr_in_u32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_in_u32, storage::INPUT, ty_u32],
+    );
+    let ty_ptr_img_u32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_img_u32, storage::IMAGE, ty_u32],
+    );
+    let ty_ptr_in_v4f32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_in_v4f32, storage::INPUT, ty_v4f32],
+    );
+    let ty_ptr_out_v4f32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_out_v4f32, storage::OUTPUT, ty_v4f32],
+    );
+    let ty_ptr_out_f32 = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.types_globals,
+        op::TYPE_POINTER,
+        &[ty_ptr_out_f32, storage::OUTPUT, ty_f32],
+    );
+
+    let mut var_local_id = None;
+    let mut var_wg_id = None;
+    let mut var_global_id = None;
+    let mut var_vertex_id = None;
+    let mut var_instance_id = None;
+    let mut var_frag_coord = None;
+    let mut var_out_pos = None;
+    let mut var_out_depth = None;
+    let mut var_out_colors: HashMap<u32, u32> = HashMap::new();
+    let mut var_out_params: HashMap<u32, u32> = HashMap::new();
+
+    if ir.stage == Stage::Compute {
+        let lid = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, lid, storage::INPUT]);
+        b.decorate(lid, deco::BUILT_IN, &[builtin::LOCAL_INVOCATION_ID]);
+        interfaces.push(lid);
+        var_local_id = Some(lid);
+
+        let wid = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, wid, storage::INPUT]);
+        b.decorate(wid, deco::BUILT_IN, &[builtin::WORKGROUP_ID]);
+        interfaces.push(wid);
+        var_wg_id = Some(wid);
+
+        let gid = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, gid, storage::INPUT]);
+        b.decorate(gid, deco::BUILT_IN, &[builtin::GLOBAL_INVOCATION_ID]);
+        interfaces.push(gid);
+        var_global_id = Some(gid);
+    } else if matches!(ir.stage, Stage::Vertex | Stage::Local) {
+        let vid = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32, vid, storage::INPUT]);
+        b.decorate(vid, deco::BUILT_IN, &[builtin::VERTEX_INDEX]);
+        interfaces.push(vid);
+        var_vertex_id = Some(vid);
+
+        let iid = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32, iid, storage::INPUT]);
+        b.decorate(iid, deco::BUILT_IN, &[builtin::INSTANCE_INDEX]);
+        interfaces.push(iid);
+        var_instance_id = Some(iid);
+
+        let pos = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_out_v4f32, pos, storage::OUTPUT]);
+        b.decorate(pos, deco::BUILT_IN, &[builtin::POSITION]);
+        interfaces.push(pos);
+        var_out_pos = Some(pos);
+    } else if ir.stage == Stage::Pixel {
+        let fc = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v4f32, fc, storage::INPUT]);
+        b.decorate(fc, deco::BUILT_IN, &[builtin::FRAG_COORD]);
+        interfaces.push(fc);
+        var_frag_coord = Some(fc);
+    }
+
+    // Workgroup shared memory if used
+    let mut var_subgroup_local_id = None;
+    if ir.resources.uses_subgroup_ops {
+        let sg_id = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::VARIABLE,
+            &[ty_ptr_in_u32, sg_id, storage::INPUT],
+        );
+        b.decorate(sg_id, deco::BUILT_IN, &[builtin::SUBGROUP_LOCAL_INVOCATION_ID]);
+        interfaces.push(sg_id);
+        var_subgroup_local_id = Some(sg_id);
+    }
+
+    let mut var_lds = None;
+    let mut ty_ptr_lds_u32 = 0u32;
+    if ir.resources.uses_shared_memory {
+        info_flags |= 1 << 4;
+        let lds_dwords = (ir.resources.shared_memory_bytes / 4).max(256);
+        let c_lds = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
+        let ty_lds_arr = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_lds_arr, ty_u32, c_lds]);
+        let ty_ptr_lds_arr = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ty_ptr_lds_arr, storage::WORKGROUP, ty_lds_arr],
+        );
+        ty_ptr_lds_u32 = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::TYPE_POINTER,
+            &[ty_ptr_lds_u32, storage::WORKGROUP, ty_u32],
+        );
+        let var = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::VARIABLE,
+            &[ty_ptr_lds_arr, var, storage::WORKGROUP],
+        );
+        var_lds = Some(var);
+    }
+
+    // Pre-declare graphics output locations referenced by IR
+    for block in &ir.blocks {
+        for inst in &block.insts {
+            match inst.op {
+                IrOp::ExportColor { target, .. } => {
+                    var_out_colors.entry(target).or_insert_with(|| {
+                        let v = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.types_globals,
+                            op::VARIABLE,
+                            &[ty_ptr_out_v4f32, v, storage::OUTPUT],
+                        );
+                        b.decorate(v, deco::LOCATION, &[target]);
+                        interfaces.push(v);
+                        v
+                    });
+                }
+                IrOp::ExportParam { location, .. } => {
+                    var_out_params.entry(location).or_insert_with(|| {
+                        let v = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.types_globals,
+                            op::VARIABLE,
+                            &[ty_ptr_out_v4f32, v, storage::OUTPUT],
+                        );
+                        b.decorate(v, deco::LOCATION, &[location]);
+                        interfaces.push(v);
+                        v
+                    });
+                }
+                IrOp::ExportDepth(_) if var_out_depth.is_none() => {
+                    let v = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.types_globals,
+                        op::VARIABLE,
+                        &[ty_ptr_out_f32, v, storage::OUTPUT],
+                    );
+                    b.decorate(v, deco::BUILT_IN, &[builtin::FRAG_DEPTH]);
+                    interfaces.push(v);
+                    var_out_depth = Some(v);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Entry point & execution mode
+    let fn_main = b.alloc_id();
+    b.entry_point(model, fn_main, "main", &interfaces);
+    if ir.stage == Stage::Compute {
+        b.execution_mode(
+            fn_main,
+            exec_mode::LOCAL_SIZE,
+            &ir.compute.workgroup_size,
+        );
+    } else if ir.stage == Stage::Pixel {
+        b.execution_mode(fn_main, exec_mode::ORIGIN_UPPER_LEFT, &[]);
+    }
+
+    // Allocate one SPIR-V label per IR block.
+    let block_labels: Vec<u32> = (0..ir.blocks.len()).map(|_| b.alloc_id()).collect();
+
+    // Emit main function
+    SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+    let mut val_map: HashMap<ValueId, u32> = HashMap::new();
+    let mut f32_consts: HashMap<u32, u32> = HashMap::new();
+    let mut pending_phi_patches: Vec<(usize, Vec<ValueId>, u32)> = Vec::new();
+    let mut spv_insts = 0usize;
+
+    let get_f32_const = |b: &mut SpirvBuilder, cache: &mut HashMap<u32, u32>, bits: u32| -> u32 {
+        if let Some(&id) = cache.get(&bits) {
+            return id;
+        }
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_f32, id, bits]);
+        cache.insert(bits, id);
+        id
+    };
+    let c_f0 = get_f32_const(&mut b, &mut f32_consts, 0.0_f32.to_bits());
+    let c_f1 = get_f32_const(&mut b, &mut f32_consts, 1.0_f32.to_bits());
+
+    for (bi, block) in ir.blocks.iter().enumerate() {
+        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
+
+        for inst in &block.insts {
+            spv_insts += 1;
+            let get = |v: ValueId, map: &HashMap<ValueId, u32>| -> u32 {
+                *map.get(&v).unwrap_or(&c0)
+            };
+
+            let res_id = match &inst.op {
+                IrOp::ConstU32(v) => get_const_u32(&mut b, &mut u32_consts, *v),
+                IrOp::ConstU64(v) => get_const_u32(&mut b, &mut u32_consts, *v as u32),
+                IrOp::ConstF32(bits) => get_f32_const(&mut b, &mut f32_consts, *bits),
+                IrOp::ConstBool(flag) => {
+                    if *flag {
+                        const_true
+                    } else {
+                        const_false
+                    }
+                }
+                IrOp::GetUserData(idx) => {
+                    let c_idx = get_const_u32(&mut b, &mut u32_consts, (*idx).min(PUSH_DWORDS - 1));
+                    let ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::ACCESS_CHAIN,
+                        &[ty_ptr_push_u32, ptr, var_push, c0, c_idx],
+                    );
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
+                    id
+                }
+                IrOp::GetLocalInvocationId(axis) => {
+                    if let Some(var) = var_local_id {
+                        let v3 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_v3u32, v3, var]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_EXTRACT,
+                            &[ty_u32, id, v3, u32::from(*axis)],
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::GetWorkgroupId(axis) => {
+                    if let Some(var) = var_wg_id {
+                        let v3 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_v3u32, v3, var]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_EXTRACT,
+                            &[ty_u32, id, v3, u32::from(*axis)],
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::GetGlobalInvocationId(axis) => {
+                    if let Some(var) = var_global_id {
+                        let v3 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_v3u32, v3, var]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_EXTRACT,
+                            &[ty_u32, id, v3, u32::from(*axis)],
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::GetVertexId => {
+                    if let Some(var) = var_vertex_id {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, var]);
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::GetInstanceId => {
+                    if let Some(var) = var_instance_id {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, var]);
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::GetFragCoord(axis) => {
+                    if let Some(var) = var_frag_coord {
+                        let v4 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_v4f32, v4, var]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_EXTRACT,
+                            &[ty_f32, id, v4, u32::from(*axis)],
+                        );
+                        id
+                    } else {
+                        c_f0
+                    }
+                }
+                IrOp::IAdd(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::ISub(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_SUB, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::IMul(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_MUL, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BitAnd(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BitOr(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BitXor(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_XOR, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BitNot(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::NOT, &[ty_u32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::Shl(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::LShr(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::AShr(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_ARITHMETIC, &[ty_u32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::UMin(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::U_MIN, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::UMax(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::U_MAX, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::SMin(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::S_MIN, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::SMax(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::S_MAX, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BitFieldExtractU { base, offset, count } => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, id, get(*base, &val_map), get(*offset, &val_map), get(*count, &val_map)]);
+                    id
+                }
+                IrOp::BitFieldExtractS { base, offset, count } => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_S_EXTRACT, &[ty_u32, id, get(*base, &val_map), get(*offset, &val_map), get(*count, &val_map)]);
+                    id
+                }
+                IrOp::BitReverse(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_REVERSE, &[ty_u32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::BitCount(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_COUNT, &[ty_u32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FindILsb(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::FIND_I_LSB, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FindUMsb(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::FIND_U_MSB, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FAdd(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ADD, &[ty_f32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FSub(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_SUB, &[ty_f32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FMul(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[ty_f32, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FFma(a, rhs, c) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::FMA, get(*a, &val_map), get(*rhs, &val_map), get(*c, &val_map)]);
+                    id
+                }
+                IrOp::FMin(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_MIN, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FMax(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_MAX, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FAbs(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_ABS, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FNeg(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_NEGATE, &[ty_f32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FClamp(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::F_CLAMP, get(*a, &val_map), c_f0, c_f1]);
+                    id
+                }
+                IrOp::FRcp(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_DIV, &[ty_f32, id, c_f1, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FSqrt(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::SQRT, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FRsq(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::INVERSE_SQRT, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FExp2(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::EXP2, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FLog2(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::LOG2, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FSin(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::SIN, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FCos(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::COS, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FFloor(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::FLOOR, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FCeil(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::CEIL, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FTrunc(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::TRUNC, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FRoundEven(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::ROUND_EVEN, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::FFract(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::FRACT, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::F32ToI32(a) => {
+                    let si = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_F_TO_S, &[ty_i32, si, get(*a, &val_map)]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, id, si]);
+                    id
+                }
+                IrOp::F32ToU32(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_F_TO_U, &[ty_u32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::I32ToF32(a) => {
+                    let si = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_i32, si, get(*a, &val_map)]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_S_TO_F, &[ty_f32, id, si]);
+                    id
+                }
+                IrOp::U32ToF32(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_F, &[ty_f32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::BitcastU32ToF32(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::BitcastF32ToU32(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::PackHalf2x16(a, rhs) => {
+                    let v2 = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::COMPOSITE_CONSTRUCT,
+                        &[ty_v2f32, v2, get(*a, &val_map), get(*rhs, &val_map)],
+                    );
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::EXT_INST,
+                        &[ty_u32, id, glsl_ext, glsl::PACK_HALF_2X16, v2],
+                    );
+                    id
+                }
+                IrOp::UnpackHalf2x16Lo(a) | IrOp::UnpackHalf2x16Hi(a) => {
+                    let v2 = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::EXT_INST,
+                        &[ty_v2f32, v2, glsl_ext, glsl::UNPACK_HALF_2X16, get(*a, &val_map)],
+                    );
+                    let lane = u32::from(matches!(inst.op, IrOp::UnpackHalf2x16Hi(_)));
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::COMPOSITE_EXTRACT,
+                        &[ty_f32, id, v2, lane],
+                    );
+                    id
+                }
+                IrOp::Select { cond, if_true, if_false } => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::SELECT,
+                        &[ty_u32, id, get(*cond, &val_map), get(*if_true, &val_map), get(*if_false, &val_map)],
+                    );
+                    id
+                }
+                IrOp::CmpEq(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpNe(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpLtS(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::S_LESS_THAN, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpLeS(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::S_LESS_THAN_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpGtS(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::S_GREATER_THAN, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpGeS(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::S_GREATER_THAN_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpLtU(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpLeU(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpGtU(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_GREATER_THAN, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::CmpGeU(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_GREATER_THAN_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FCmpEq(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FCmpNe(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_UNORD_NOT_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FCmpLt(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_LESS_THAN, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FCmpLe(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_LESS_THAN_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FCmpGt(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_GREATER_THAN, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::FCmpGe(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_GREATER_THAN_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BoolNot(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_NOT, &[ty_bool, id, get(*a, &val_map)]);
+                    id
+                }
+                IrOp::BoolAnd(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::BoolOr(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_OR, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
+                IrOp::SubgroupReadFirstLane(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                        &[ty_u32, id, c3, get(*a, &val_map)], // Scope Subgroup = 3
+                    );
+                    id
+                }
+                IrOp::GetSubgroupLocalInvocationId => {
+                    if let Some(var) = var_subgroup_local_id {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, var]);
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::SubgroupBallot(a) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::GROUP_NON_UNIFORM_BALLOT,
+                        &[ty_v4u32, id, c3, get(*a, &val_map)],
+                    );
+                    id
+                }
+                IrOp::SubgroupShuffle(val, lane) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::GROUP_NON_UNIFORM_SHUFFLE,
+                        &[ty_u32, id, c3, get(*val, &val_map), get(*lane, &val_map)],
+                    );
+                    id
+                }
+                IrOp::ExtractElement { composite, index } => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::COMPOSITE_EXTRACT,
+                        &[ty_u32, id, get(*composite, &val_map), u32::from(*index)],
+                    );
+                    id
+                }
+                IrOp::BufferLoad {
+                    buffer,
+                    dword_offset,
+                    count,
+                    ..
+                } => {
+                    let base_off = get(*dword_offset, &val_map);
+                    let load_one = |b: &mut SpirvBuilder,
+                                    u32_consts: &mut HashMap<u32, u32>,
+                                    lane: u32|
+                     -> u32 {
+                        let off = if lane == 0 {
+                            base_off
+                        } else {
+                            let c_lane = get_const_u32(b, u32_consts, lane);
+                            let sum = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, sum, base_off, c_lane]);
+                            sum
+                        };
+                        let ptr = b.alloc_id();
+                        match profile.layout {
+                            LayoutVersion::V0 => {
+                                let var = var_buffers_array.unwrap();
+                                let c_buf = get_const_u32(b, u32_consts, buffer.0);
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::ACCESS_CHAIN,
+                                    &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, off],
+                                );
+                            }
+                            LayoutVersion::V1 => {
+                                let var = var_v1_buffers[buffer.0 as usize];
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::ACCESS_CHAIN,
+                                    &[ty_ptr_ssbo_u32, ptr, var, c0, off],
+                                );
+                            }
+                        }
+                        let val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, val, ptr]);
+                        val
+                    };
+
+                    if *count == 1 {
+                        load_one(&mut b, &mut u32_consts, 0)
+                    } else if *count == 2 {
+                        let e0 = load_one(&mut b, &mut u32_consts, 0);
+                        let e1 = load_one(&mut b, &mut u32_consts, 1);
+                        let vec_id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, vec_id, e0, e1]);
+                        vec_id
+                    } else {
+                        let e0 = load_one(&mut b, &mut u32_consts, 0);
+                        let e1 = load_one(&mut b, &mut u32_consts, 1);
+                        let e2 = load_one(&mut b, &mut u32_consts, 2);
+                        let e3 = load_one(&mut b, &mut u32_consts, 3);
+                        let vec_id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4u32, vec_id, e0, e1, e2, e3],
+                        );
+                        vec_id
+                    }
+                }
+                IrOp::BufferStore {
+                    buffer,
+                    dword_offset,
+                    values,
+                } => {
+                    let base_off = get(*dword_offset, &val_map);
+                    for (lane, &v) in values.iter().enumerate() {
+                        let off = if lane == 0 {
+                            base_off
+                        } else {
+                            let c_lane = get_const_u32(&mut b, &mut u32_consts, lane as u32);
+                            let sum = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, sum, base_off, c_lane]);
+                            sum
+                        };
+                        let ptr = b.alloc_id();
+                        match profile.layout {
+                            LayoutVersion::V0 => {
+                                let var = var_buffers_array.unwrap();
+                                let c_buf = get_const_u32(&mut b, &mut u32_consts, buffer.0);
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::ACCESS_CHAIN,
+                                    &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, off],
+                                );
+                            }
+                            LayoutVersion::V1 => {
+                                let var = var_v1_buffers[buffer.0 as usize];
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::ACCESS_CHAIN,
+                                    &[ty_ptr_ssbo_u32, ptr, var, c0, off],
+                                );
+                            }
+                        }
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(v, &val_map)]);
+                    }
+                    0
+                }
+                IrOp::BufferAtomic {
+                    buffer,
+                    dword_offset,
+                    op: atomic_op,
+                    value,
+                    ..
+                } => {
+                    let off = get(*dword_offset, &val_map);
+                    let ptr = b.alloc_id();
+                    match profile.layout {
+                        LayoutVersion::V0 => {
+                            let var = var_buffers_array.unwrap();
+                            let c_buf = get_const_u32(&mut b, &mut u32_consts, buffer.0);
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::ACCESS_CHAIN,
+                                &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, off],
+                            );
+                        }
+                        LayoutVersion::V1 => {
+                            let var = var_v1_buffers[buffer.0 as usize];
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::ACCESS_CHAIN,
+                                &[ty_ptr_ssbo_u32, ptr, var, c0, off],
+                            );
+                        }
+                    }
+                    let spv_op = match atomic_op {
+                        AtomicOp::Add => op::ATOMIC_I_ADD,
+                        AtomicOp::Sub => op::ATOMIC_I_SUB,
+                        AtomicOp::Swap => op::ATOMIC_EXCHANGE,
+                        AtomicOp::SMin => op::ATOMIC_S_MIN,
+                        AtomicOp::UMin => op::ATOMIC_U_MIN,
+                        AtomicOp::SMax => op::ATOMIC_S_MAX,
+                        AtomicOp::UMax => op::ATOMIC_U_MAX,
+                        AtomicOp::And => op::ATOMIC_AND,
+                        AtomicOp::Or => op::ATOMIC_OR,
+                        AtomicOp::Xor => op::ATOMIC_XOR,
+                        _ => op::ATOMIC_I_ADD,
+                    };
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        spv_op,
+                        &[ty_u32, id, ptr, c1, c0, get(*value, &val_map)], // Device=1, Relaxed=0
+                    );
+                    id
+                }
+                IrOp::SharedLoad { byte_offset } => {
+                    if let Some(var) = var_lds {
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::SharedStore { byte_offset, value } => {
+                    if let Some(var) = var_lds {
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(*value, &val_map)]);
+                    }
+                    0
+                }
+                IrOp::SharedAtomic {
+                    byte_offset,
+                    op: atomic_op,
+                    value,
+                    ..
+                } => {
+                    if let Some(var) = var_lds {
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        let spv_op = match atomic_op {
+                            AtomicOp::Add => op::ATOMIC_I_ADD,
+                            AtomicOp::Sub => op::ATOMIC_I_SUB,
+                            AtomicOp::Swap => op::ATOMIC_EXCHANGE,
+                            AtomicOp::SMin => op::ATOMIC_S_MIN,
+                            AtomicOp::UMin => op::ATOMIC_U_MIN,
+                            AtomicOp::SMax => op::ATOMIC_S_MAX,
+                            AtomicOp::UMax => op::ATOMIC_U_MAX,
+                            AtomicOp::And => op::ATOMIC_AND,
+                            AtomicOp::Or => op::ATOMIC_OR,
+                            AtomicOp::Xor => op::ATOMIC_XOR,
+                            _ => op::ATOMIC_I_ADD,
+                        };
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            spv_op,
+                            &[ty_u32, id, ptr, c2, c0, get(*value, &val_map)], // Workgroup=2, Relaxed=0
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::DeviceAddrLoad {
+                    addr_lo,
+                    addr_hi,
+                    byte_offset,
+                    ..
+                } => {
+                    if uses_v1_bda {
+                        let lo64 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, get(*addr_lo, &val_map)]);
+                        let hi64 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, get(*addr_hi, &val_map)]);
+                        let hi_shift = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, hi_shift, hi64, c32]);
+                        let mut addr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, addr, lo64, hi_shift]);
+                        if *byte_offset != 0 {
+                            let off_u32 = get_const_u32(&mut b, &mut u32_consts, *byte_offset as u32);
+                            let off64 = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, off64, off_u32]);
+                            let sum = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, sum, addr, off64]);
+                            addr = sum;
+                        }
+                        let psb_ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, psb_ptr, addr]);
+                        let elem_ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_psb_elem_u32, elem_ptr, psb_ptr, c0]);
+                        let val = b.alloc_id();
+                        // MemoryOperands: Aligned (0x2), alignment = 4
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, val, elem_ptr, 0x2, 4]);
+                        val
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::DeviceAddrStore {
+                    addr_lo,
+                    addr_hi,
+                    byte_offset,
+                    values,
+                } => {
+                    if uses_v1_bda {
+                        let lo64 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, get(*addr_lo, &val_map)]);
+                        let hi64 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, get(*addr_hi, &val_map)]);
+                        let hi_shift = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, hi_shift, hi64, c32]);
+                        let base_addr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, base_addr, lo64, hi_shift]);
+                        for (lane, &v) in values.iter().enumerate() {
+                            let off_bytes = byte_offset.wrapping_add((lane * 4) as i32) as u32;
+                            let addr = if off_bytes != 0 {
+                                let off_u32 = get_const_u32(&mut b, &mut u32_consts, off_bytes);
+                                let off64 = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, off64, off_u32]);
+                                let sum = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, sum, base_addr, off64]);
+                                sum
+                            } else {
+                                base_addr
+                            };
+                            let psb_ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, psb_ptr, addr]);
+                            let elem_ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_psb_elem_u32, elem_ptr, psb_ptr, c0]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[elem_ptr, get(v, &val_map), 0x2, 4]);
+                        }
+                    }
+                    0
+                }
+                IrOp::ImageLoad { image, coords, .. } => {
+                    if let Some(&(var, ty_img, _)) = var_images.get(image.0 as usize) {
+                        let img_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, var]);
+                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
+                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
+                        let coord = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, coord, cx, cy]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_FETCH, &[ty_v4f32, id, img_val, coord]);
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::ImageStore {
+                    image,
+                    coords,
+                    values,
+                    ..
+                } => {
+                    if let Some(&(var, ty_img, _)) = var_images.get(image.0 as usize) {
+                        let img_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, var]);
+                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
+                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
+                        let coord = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, coord, cx, cy]);
+                        let mut fvals = [c_f0; 4];
+                        for (i, slot) in fvals.iter_mut().enumerate() {
+                            if let Some(&v) = values.get(i) {
+                                let fid = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fid, get(v, &val_map)]);
+                                *slot = fid;
+                            }
+                        }
+                        let texel = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4f32, texel, fvals[0], fvals[1], fvals[2], fvals[3]],
+                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_WRITE, &[img_val, coord, texel]);
+                    }
+                    0
+                }
+                IrOp::ImageAtomic {
+                    image,
+                    coords,
+                    op: aop,
+                    value,
+                    compare,
+                } => {
+                    if let Some(&(ivar, _, _)) = var_images.get(image.0 as usize) {
+                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
+                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
+                        let coord = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v2u32, coord, cx, cy],
+                        );
+                        let texel_ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::IMAGE_TEXEL_POINTER,
+                            &[ty_ptr_img_u32, texel_ptr, ivar, coord, c0],
+                        );
+                        let id = b.alloc_id();
+                        let val_id = get(*value, &val_map);
+                        if *aop == AtomicOp::CmpSwap {
+                            let cmp_id = compare.map_or(c0, |v| get(v, &val_map));
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::ATOMIC_COMPARE_EXCHANGE,
+                                &[ty_u32, id, texel_ptr, c1, c0, c0, val_id, cmp_id],
+                            );
+                        } else {
+                            let spv_op = match aop {
+                                AtomicOp::Add => op::ATOMIC_I_ADD,
+                                AtomicOp::Sub => op::ATOMIC_I_SUB,
+                                AtomicOp::Swap => op::ATOMIC_EXCHANGE,
+                                AtomicOp::SMin => op::ATOMIC_S_MIN,
+                                AtomicOp::UMin => op::ATOMIC_U_MIN,
+                                AtomicOp::SMax => op::ATOMIC_S_MAX,
+                                AtomicOp::UMax => op::ATOMIC_U_MAX,
+                                AtomicOp::And => op::ATOMIC_AND,
+                                AtomicOp::Or => op::ATOMIC_OR,
+                                _ => op::ATOMIC_XOR,
+                            };
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                spv_op,
+                                &[ty_u32, id, texel_ptr, c1, c0, val_id],
+                            );
+                        }
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::ImageSample {
+                    image,
+                    sampler,
+                    coords,
+                    ..
+                } => {
+                    if let (Some(&(ivar, ty_img, _)), Some(&svar)) = (
+                        var_images.get(image.0 as usize),
+                        var_samplers.get(sampler.0 as usize),
+                    ) {
+                        let img_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
+                        let samp_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_sampler_id, samp_val, svar]);
+                        let combined = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::SAMPLED_IMAGE,
+                            &[ty_sampled_image_2d, combined, img_val, samp_val],
+                        );
+                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
+                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
+                        let fx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fx, cx]);
+                        let fy = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fy, cy]);
+                        let coord = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, coord, fx, fy]);
+                        let id = b.alloc_id();
+                        // ImageOperands::Lod (0x2), lod = 0.0
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                            &[ty_v4f32, id, combined, coord, 0x2, c_f0],
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::ImageGather4 {
+                    image,
+                    sampler,
+                    coords,
+                    component,
+                    dref,
+                } => {
+                    if let (Some(&(ivar, ty_img, _)), Some(&svar)) = (
+                        var_images.get(image.0 as usize),
+                        var_samplers.get(sampler.0 as usize),
+                    ) {
+                        let img_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
+                        let samp_val = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::LOAD,
+                            &[ty_sampler_id, samp_val, svar],
+                        );
+                        let combined = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::SAMPLED_IMAGE,
+                            &[ty_sampled_image_2d, combined, img_val, samp_val],
+                        );
+                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
+                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
+                        let fx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fx, cx]);
+                        let fy = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fy, cy]);
+                        let coord = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v2f32, coord, fx, fy],
+                        );
+                        let id = b.alloc_id();
+                        if let Some(dr) = *dref {
+                            let dref_f = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::BITCAST,
+                                &[ty_f32, dref_f, get(dr, &val_map)],
+                            );
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::IMAGE_DREF_GATHER,
+                                &[ty_v4f32, id, combined, coord, dref_f],
+                            );
+                        } else {
+                            let comp_c = get_const_u32(&mut b, &mut u32_consts, u32::from(*component));
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::IMAGE_GATHER,
+                                &[ty_v4f32, id, combined, coord, comp_c],
+                            );
+                        }
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::ImageQuerySize { image, lod } => {
+                    if let Some(&(ivar, ty_img, _)) = var_images.get(image.0 as usize) {
+                        let img_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
+                        let sz2 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::IMAGE_QUERY_SIZE_LOD,
+                            &[ty_v2u32, sz2, img_val, get(*lod, &val_map)],
+                        );
+                        let w = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, w, sz2, 0]);
+                        let h = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, h, sz2, 1]);
+                        let levels = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LEVELS, &[ty_u32, levels, img_val]);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4u32, id, w, h, c1, levels],
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::ImageQueryLod {
+                    image,
+                    sampler,
+                    coords,
+                } => {
+                    if let (Some(&(ivar, ty_img, _)), Some(&svar)) = (
+                        var_images.get(image.0 as usize),
+                        var_samplers.get(sampler.0 as usize),
+                    ) {
+                        let img_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_img, img_val, ivar]);
+                        let samp_val = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::LOAD,
+                            &[ty_sampler_id, samp_val, svar],
+                        );
+                        let combined = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::SAMPLED_IMAGE,
+                            &[ty_sampled_image_2d, combined, img_val, samp_val],
+                        );
+                        let cx = coords.first().map_or(c0, |v| get(*v, &val_map));
+                        let cy = coords.get(1).map_or(c0, |v| get(*v, &val_map));
+                        let fx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fx, cx]);
+                        let fy = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, fy, cy]);
+                        let coord = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v2f32, coord, fx, fy],
+                        );
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::IMAGE_QUERY_LOD,
+                            &[ty_v2f32, id, combined, coord],
+                        );
+                        id
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::BvhIntersectRay {
+                    node_ptr_lo,
+                    node_ptr_hi,
+                    ray_extent,
+                    ..
+                } => {
+                    // Software BVH traversal node fetch: combines 64-bit node pointer and returns
+                    // 4 child/hit slots (v1: direct PhysicalStorageBuffer load; v0: invalid-node sentinel).
+                    let invalid_node = get_const_u32(&mut b, &mut u32_consts, u32::MAX);
+                    if uses_v1_bda {
+                        let lo64 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::U_CONVERT,
+                            &[ty_u64, lo64, get(*node_ptr_lo, &val_map)],
+                        );
+                        let hi64 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::U_CONVERT,
+                            &[ty_u64, hi64, get(*node_ptr_hi, &val_map)],
+                        );
+                        let hi_sh = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::SHIFT_LEFT_LOGICAL,
+                            &[ty_u64, hi_sh, hi64, c32],
+                        );
+                        let addr64 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::BITWISE_OR,
+                            &[ty_u64, addr64, lo64, hi_sh],
+                        );
+                        let psb_ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::CONVERT_U_TO_PTR,
+                            &[ty_ptr_psb_u32, psb_ptr, addr64],
+                        );
+                        let elem_ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::ACCESS_CHAIN,
+                            &[ty_ptr_psb_elem_u32, elem_ptr, psb_ptr, c0],
+                        );
+                        let child0 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::LOAD,
+                            &[ty_u32, child0, elem_ptr, 0x2, 4],
+                        );
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4u32, id, child0, get(*ray_extent, &val_map), invalid_node, invalid_node],
+                        );
+                        id
+                    } else {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4u32, id, invalid_node, invalid_node, invalid_node, invalid_node],
+                        );
+                        id
+                    }
+                }
+                IrOp::DsBvhStackPushPop {
+                    addr,
+                    data0,
+                    data1,
+                    offset,
+                } => {
+                    if let Some(svar) = var_lds {
+                        let off_c = get_const_u32(&mut b, &mut u32_consts, *offset);
+                        let byte_a = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, byte_a, get(*addr, &val_map), off_c]);
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, byte_a, c2]);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, svar, idx]);
+                        let old = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, old, ptr]);
+                        let next = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, next, get(*data0, &val_map), get(*data1, &val_map)]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, next]);
+                        old
+                    } else {
+                        c0
+                    }
+                }
+                IrOp::Barrier { .. } => {
+                    let sem = get_const_u32(&mut b, &mut u32_consts, 0x108); // AcquireRelease | WorkgroupMemory
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONTROL_BARRIER, &[c2, c2, sem]);
+                    0
+                }
+                IrOp::ExportPosition(vals) => {
+                    if let Some(var) = var_out_pos {
+                        let v4 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4f32, v4, get(vals[0], &val_map), get(vals[1], &val_map), get(vals[2], &val_map), get(vals[3], &val_map)],
+                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
+                    }
+                    0
+                }
+                IrOp::ExportColor { target, values } => {
+                    if let Some(&var) = var_out_colors.get(target) {
+                        let v4 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4f32, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
+                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
+                    }
+                    0
+                }
+                IrOp::ExportParam { location, values } => {
+                    if let Some(&var) = var_out_params.get(location) {
+                        let v4 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4f32, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
+                        );
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
+                    }
+                    0
+                }
+                IrOp::ExportDepth(v) => {
+                    if let Some(var) = var_out_depth {
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, get(*v, &val_map)]);
+                    }
+                    0
+                }
+                IrOp::Phi { incoming } => {
+                    let id = b.alloc_id();
+                    let (spv_ty, default_val) = match inst.ty {
+                        psvi_shc_ir::IrType::Bool => (ty_bool, const_false),
+                        psvi_shc_ir::IrType::F32 => (ty_f32, c_f0),
+                        _ => (ty_u32, c0),
+                    };
+                    let start_word = b.functions.len();
+                    let mut operands = Vec::with_capacity(2 + incoming.len() * 2);
+                    operands.push(spv_ty);
+                    operands.push(id);
+                    let mut incoming_vals = Vec::with_capacity(incoming.len());
+                    for &(blk, val) in incoming {
+                        operands.push(val_map.get(&val).copied().unwrap_or(default_val));
+                        operands.push(block_labels[blk.0 as usize]);
+                        incoming_vals.push(val);
+                    }
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &operands);
+                    pending_phi_patches.push((start_word, incoming_vals, default_val));
+                    id
+                }
+                IrOp::Discard => {
+                    SpirvBuilder::emit_into(&mut b.functions, op::KILL, &[]);
+                    0
+                }
+                _ => c0,
+            };
+
+            if res_id != 0 {
+                val_map.insert(inst.id, res_id);
+            }
+        }
+
+        // Structured merge hints & terminator
+        if block.is_loop_header {
+            if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                SpirvBuilder::emit_into(
+                    &mut b.functions,
+                    op::LOOP_MERGE,
+                    &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                );
+            }
+        }
+        match block.terminator {
+            IrTerminator::Return => {
+                SpirvBuilder::emit_into(&mut b.functions, op::RETURN, &[]);
+            }
+            IrTerminator::Branch(target) => {
+                SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[block_labels[target.0 as usize]]);
+            }
+            IrTerminator::CondBranch {
+                cond,
+                true_bb,
+                false_bb,
+                merge_bb,
+            } => {
+                if !block.is_loop_header {
+                    if let Some(merge) = merge_bb {
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::SELECTION_MERGE,
+                            &[block_labels[merge.0 as usize], 0],
+                        );
+                    }
+                }
+                let cond_id = *val_map.get(&cond).unwrap_or(&const_true);
+                SpirvBuilder::emit_into(
+                    &mut b.functions,
+                    op::BRANCH_CONDITIONAL,
+                    &[
+                        cond_id,
+                        block_labels[true_bb.0 as usize],
+                        block_labels[false_bb.0 as usize],
+                    ],
+                );
+            }
+        }
+    }
+
+    // Back-patch OpPhi incoming SSA value IDs (needed for loop-header back-edges).
+    for (start_word, incoming_vals, default_val) in pending_phi_patches {
+        for (i, val) in incoming_vals.into_iter().enumerate() {
+            b.functions[start_word + 3 + 2 * i] = val_map.get(&val).copied().unwrap_or(default_val);
+        }
+    }
+
+    SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION_END, &[]);
+    let spirv = b.finish();
+
+    Ok(EmittedModule {
+        spirv,
+        stage: ir.stage,
+        shader_hash: ir.shader_hash,
+        wave_size: ir.wave_size,
+        layout_version: profile.layout,
+        descriptor_counts,
+        descriptor_mask,
+        info_flags,
+        push_data_start_dword: 0,
+        spirv_instruction_count: spv_insts,
+    })
+}
+
+/// Validates basic SPIR-V binary structure (header magic, version, instruction word boundaries,
+/// and non-zero bound).
+pub fn verify_spirv_structure(words: &[u32]) -> Result<(), String> {
+    if words.len() < 5 {
+        return Err("SPIR-V binary shorter than 5-word header".to_owned());
+    }
+    if words[0] != SPIRV_MAGIC {
+        return Err(format!("bad SPIR-V magic: {:#010x}", words[0]));
+    }
+    let bound = words[3];
+    if bound == 0 {
+        return Err("SPIR-V ID bound is 0".to_owned());
+    }
+    let mut i = 5usize;
+    let mut saw_entry = false;
+    let mut saw_fn_end = false;
+    while i < words.len() {
+        let word = words[i];
+        let count = (word >> 16) as usize;
+        let opcode = (word & 0xffff) as u16;
+        if count == 0 || i + count > words.len() {
+            return Err(format!(
+                "invalid SPIR-V instruction word count {count} at offset {i}"
+            ));
+        }
+        if opcode == op::ENTRY_POINT {
+            saw_entry = true;
+        }
+        if opcode == op::FUNCTION_END {
+            saw_fn_end = true;
+        }
+        i += count;
+    }
+    if !saw_entry {
+        return Err("SPIR-V module missing OpEntryPoint".to_owned());
+    }
+    if !saw_fn_end {
+        return Err("SPIR-V module missing OpFunctionEnd".to_owned());
+    }
+    Ok(())
+}
