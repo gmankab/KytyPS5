@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>]
-//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M] [--repeat N] [--list]`
+//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list]`
 //!
 //! Runs golden pass N of the trace through PSVI's own stages (scan, resolve, pipelines from the
 //! shader store, descriptors, plan, record) on the device and compares every target with the
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M] [--repeat N] [--list]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,9 +42,25 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let Some(pass) = arg("--pass").and_then(|v| v.parse().ok()) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let frame: Option<u32> = arg("--frame").and_then(|v| v.parse().ok());
+    let mut from: Option<u32> = arg("--from").and_then(|v| v.parse().ok());
+    let pass = match frame {
+        Some(f) => {
+            let ps: Vec<u32> = trace.gold().passes().iter().filter(|p| p.frame == f && p.kind == psvi_trace::gold::PassKind::Pass).map(|p| p.pass).collect();
+            let (Some(&a), Some(&b)) = (ps.first(), ps.last()) else {
+                eprintln!("frame {f}: no golden passes");
+                return ExitCode::from(2);
+            };
+            from = Some(a);
+            b
+        }
+        None => match arg("--pass").and_then(|v| v.parse().ok()) {
+            Some(p) => p,
+            None => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        },
     };
     let cap_dir = arg("--capture").map(PathBuf::from).or_else(|| oracle_dir.parent().map(PathBuf::from));
     let Some(cap_dir) = cap_dir else {
@@ -97,17 +113,59 @@ fn main() -> ExitCode {
         resolve_prefix: flag("--prefix"),
         tolerance: arg("--tolerance"),
         repeat: arg("--repeat").and_then(|v| v.parse().ok()).unwrap_or(0),
-        from: arg("--from").and_then(|v| v.parse().ok()),
+        from,
+        frame,
     };
     match run(&trace, &oracle, &cap, &programs, &cfg) {
         Ok(rep) => {
+            if let Some(f) = frame {
+                let r = psvi_firstpix::summary::frame_result(&trace, &rep);
+                println!("{}", r.summary.render());
+                println!("skip reasons (assisted passes):");
+                for (k, n) in &r.reasons {
+                    println!("  {n:4}  {k}");
+                }
+                if let Some((p, why)) = &r.first_divergence {
+                    println!("first divergence: pass {p}: {why}");
+                }
+                println!(
+                    "PROGRESS frame {f}: {} passes rendered unassisted and matching ({} of them before the first divergence), {} differing, {} assisted, of {} passes",
+                    r.unassisted_matching,
+                    r.leading_matching,
+                    r.differing,
+                    r.assisted,
+                    rep.passes.len()
+                );
+                let c = rep.cpu;
+                println!(
+                    "CPU (ms): resolve {:.1} ({:.2} us/op), plan {:.1}, record {:.1}, record+submit wall {:.1}; {} ops",
+                    c.resolve_ns as f64 / 1e6,
+                    c.resolve_ns as f64 / 1e3 / c.ops.max(1) as f64,
+                    c.plan_ns as f64 / 1e6,
+                    c.record_ns as f64 / 1e6,
+                    c.wall_ns as f64 / 1e6,
+                    c.ops
+                );
+                let gpu: f64 = rep.passes.iter().map(|p| p.gpu_ns).sum();
+                let vram = rep.passes.iter().map(|p| p.vram).max().unwrap_or(0);
+                println!("GPU: {:.2} ms over the rendered passes (timestamps, a barrier per node); peak VRAM {:.2} GiB; clock {}", gpu / 1e6, vram as f64 / (1u64 << 30) as f64, psvi_firstpix::safety::gpu_sclk().unwrap_or_default());
+                if let Some(dir) = &cfg.out {
+                    if let Err(e) = psvi_firstpix::summary::write(dir, f, &r, cfg.tolerance.as_deref().unwrap_or("per-class")) {
+                        eprintln!("summary write: {e}");
+                    }
+                }
+                return if rep.validation_errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+            }
             println!("ORACLE-ASSISTED in this run ({}):", rep.assisted.len());
             for a in &rep.assisted {
                 println!("  - {a}");
             }
-            let verdict = if rep.targets.iter().all(|t| t.result.identical()) {
+            let last: &[psvi_firstpix::report::TargetResult] = rep.passes.last().map_or(&[], |p| &p.targets[..]);
+            let verdict = if rep.rejected_ops > 0 {
+                "INCOMPLETE (ops rejected by record)"
+            } else if last.iter().all(|t| t.result.identical()) {
                 "IDENTICAL"
-            } else if rep.targets.iter().all(|t| t.result.within_tolerance()) {
+            } else if last.iter().all(|t| t.result.within_tolerance()) {
                 "WITHIN TOLERANCE"
             } else {
                 "DIFFERS"

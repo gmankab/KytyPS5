@@ -18,7 +18,8 @@ pub struct TargetResult {
     pub lines: Vec<String>,
 }
 
-pub fn compare_target(cfg: &RunConfig, t: &GoldenTarget, got: &[u8], want: &Texels<'_>, start: Option<&[u8]>) -> Result<TargetResult, Error> {
+/// `png`: write the picture (also written whenever the target is outside tolerance).
+pub fn compare_target(cfg: &RunConfig, t: &GoldenTarget, got: &[u8], want: &Texels<'_>, start: Option<&[u8]>, write_png: bool) -> Result<TargetResult, Error> {
     let e = |x: psvi_verify::Error| Error::Stage(format!("compare: {x}"));
     let name = format!("{}{}-{}", t.role.name(), t.slot, t.aspect.name());
     let policy = match &cfg.tolerance {
@@ -59,9 +60,14 @@ pub fn compare_target(cfg: &RunConfig, t: &GoldenTarget, got: &[u8], want: &Texe
         lines.push("    note: the golden image equals the start image: the reference's ops did not change this target either (weak test)".into());
     }
     let mut png = None;
-    if let Some(dir) = &cfg.out {
+    if let Some(dir) = cfg.out.as_ref().filter(|_| write_png || !r.within_tolerance()) {
         let _ = std::fs::create_dir_all(dir);
-        let p = dir.join(format!("pass{:03}-{name}{}__left-reference_middle-PSVI_right-diff.png", cfg.pass, cfg.from.map_or(String::new(), |f| format!("-from{f:03}"))));
+        let input = match (cfg.frame, cfg.from) {
+            (Some(f), _) => format!("-frame{f}-unassisted-inputs"),
+            (None, Some(f)) => format!("-from{f:03}"),
+            _ => String::new(),
+        };
+        let p = dir.join(format!("pass{:03}-{name}{input}__left-reference_middle-PSVI_right-diff.png", cfg.pass));
         let step = if t.layout.width > 2048 { 2 } else { 1 };
         write_side_by_side(&p, &gi, &oi, 0, tol, ToneMap { step, ..Default::default() }).map_err(e)?;
         lines.push(format!("    picture (left reference | middle PSVI | right diff): {}", p.display()));

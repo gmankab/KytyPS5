@@ -33,6 +33,23 @@ pub enum TexSource {
     Guest,
     /// Null T#: a zero 1x1 image (cleared, never uploaded).
     Null,
+    /// The run's own render target (index into the target list): no image of its own.
+    Target(u32),
+    /// A copy of the run's render target taken before the chain pass that also renders into it
+    /// (index into the target list, chain pass index).
+    TargetCopy(u32, usize),
+}
+
+/// A render target of the run, for textures that sample it.
+#[derive(Clone, Debug)]
+pub struct TargetRef {
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+    pub aspect: u8,
+    /// Chain passes that render into it.
+    pub users: Vec<usize>,
 }
 
 /// One texel upload region (arena offset, mip, layers, extent).
@@ -84,6 +101,8 @@ pub struct Textures {
     view_by_key: HashMap<(usize, i32, u32, u32, u32, u32, [u8; 4], bool), usize>,
     sampler_by_words: HashMap<([u32; 4], u32), usize>,
     pub notes: Vec<String>,
+    /// Targets some op binds as a storage image (need the storage usage).
+    pub target_storage: Vec<u32>,
 }
 
 fn aspect_of(f: vk::Format) -> u8 {
@@ -156,7 +175,10 @@ impl Textures {
     }
 
     /// Materialises one image binding; returns the view index.
-    pub fn image(&mut self, req: &ImageReq, trace: &Trace, pass: u32, arena: &mut Arena, mem: &dyn GuestRead) -> Result<usize, Error> {
+    /// `targets`: the run's render targets; `ci`: the op's chain pass; `frame_mode`: every
+    /// GPU-written input must come from the run (no golden pass images).
+    #[allow(clippy::too_many_arguments)]
+    pub fn image(&mut self, req: &ImageReq, trace: &Trace, pass: u32, arena: &mut Arena, mem: &dyn GuestRead, targets: &[TargetRef], ci: usize, frame_mode: bool) -> Result<usize, Error> {
         let d = TextureDescriptor::decode(&req.tsharp, req.dword_count);
         let usage = TextureUsage {
             storage: req.storage,
@@ -174,10 +196,36 @@ impl Textures {
         if let Some(&i) = self.image_by_key.get(&ikey) {
             return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
         }
-        // 1. GPU-written: an earlier golden pass image at the address.
+        // 0. The run's own render target at the address (rendered earlier in the run, or in
+        // frame mode at any point of it: storage writes and samples share the target image).
         let gold = trace.gold();
         let mut found: Option<TexImage> = None;
-        for p in gold.passes().iter().rev().filter(|p| p.pass < pass && p.kind == PassKind::Pass) {
+        if let Some((ti, t)) = targets.iter().enumerate().find(|(_, t)| {
+            t.address == k.address && t.width == k.width && t.height == k.height && (frame_mode || t.users.iter().any(|&u| u <= ci))
+        }) && (k.levels == 1 || (b.view.level_count == 1 && b.view.base_level == 0 && !usage.dynamic_mip))
+        {
+            let same_pass = t.users.contains(&ci);
+            if req.storage && same_pass {
+                return Err(Error::Input(format!("texture {:#x}: storage image that is also a render target of the same pass", k.address)));
+            }
+            let source = if same_pass { TexSource::TargetCopy(ti as u32, ci) } else { TexSource::Target(ti as u32) };
+            if req.storage && !self.target_storage.contains(&(ti as u32)) {
+                self.target_storage.push(ti as u32);
+            }
+            let ikey2 = (k.address, if same_pass { 1 + ci as i32 } else { 0 }, k.width, k.height, 1, 1);
+            if let Some(&i) = self.image_by_key.get(&ikey2) {
+                return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
+            }
+            if k.levels > 1 {
+                self.notes.push(format!("texture {:#x}: run target holds level 0 only ({} levels in the T#)", k.address, k.levels));
+            }
+            let i = self.images.len();
+            self.images.push(TexImage { address: k.address, format: t.format, aspect: t.aspect, volume: false, extent: [k.width, k.height, 1], levels: 1, layers: 1, cube: false, regions: Vec::new(), source });
+            self.image_by_key.insert(ikey2, i);
+            return Ok(self.view_for(i, &b.view, req.storage, dyn_mip));
+        }
+        // 1. GPU-written: an earlier golden pass image at the address (an assist: not in frame mode).
+        for p in gold.passes().iter().rev().filter(|p| p.pass < pass && p.kind == PassKind::Pass && !frame_mode) {
             let Some(t) = p.targets.iter().find(|t| {
                 t.guest_address == k.address && t.layout.width == k.width && t.layout.height == k.height && t.status == DataStatus::Ok && t.data.is_some() && t.aspect != Aspect::Stencil
             }) else {

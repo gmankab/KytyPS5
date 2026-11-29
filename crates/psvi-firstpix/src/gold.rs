@@ -48,9 +48,11 @@ fn same_target(a: &GoldenTarget, b: &GoldenTarget) -> bool {
 
 /// The contents of `t` at the start of pass `n`: the latest earlier golden image of the same
 /// target, else the GPU-state image at the frame start with the same address, format and size.
-pub fn start<'t>(trace: &'t Trace, n: u32, t: &GoldenTarget) -> (StartSource, Option<Texels<'t>>) {
+///
+/// `frame_mode`: only the frame-start GPU state counts (no golden pass images).
+pub fn start<'t>(trace: &'t Trace, n: u32, t: &GoldenTarget, frame_mode: bool) -> (StartSource, Option<Texels<'t>>) {
     let passes = trace.gold().passes();
-    for p in passes.iter().rev().filter(|p| p.pass < n && p.kind == PassKind::Pass) {
+    for p in passes.iter().rev().filter(|p| p.pass < n && p.kind == PassKind::Pass && !frame_mode) {
         if let Some(e) = p.targets.iter().find(|e| same_target(e, t) && e.status == DataStatus::Ok && e.data.is_some())
             && let Some(bytes) = trace.golden_bytes(&e.data)
         {

@@ -11,6 +11,7 @@
 //! - [`tex`]: textures (golden / GPU-state inputs, detiled guest textures) and samplers.
 //! - [`frame`]: the run: plan -> record -> submit -> readback -> compare.
 //! - [`report`], [`safety`]: comparison/PNGs; CPU caps, kernel-log watch.
+//! - [`summary`]: whole-frame summary, ratchet file, progress meter.
 #![forbid(unsafe_code)]
 
 pub mod bind;
@@ -22,6 +23,7 @@ pub mod pipes;
 pub mod report;
 pub mod safety;
 pub mod state;
+pub mod summary;
 pub mod tex;
 
 /// The crate's error type.
