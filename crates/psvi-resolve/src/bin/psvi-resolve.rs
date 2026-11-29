@@ -159,6 +159,7 @@ fn main() -> ExitCode {
         unstable,
         examples_per_class: arg("--examples").and_then(|v| v.parse().ok()).unwrap_or(4),
         late_memory: !flag("--no-late-memory"),
+        memory_diff: flag("--memory-diff"),
         late_slack: arg("--late-slack")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
@@ -192,6 +193,25 @@ fn main() -> ExitCode {
     );
     for (f, s) in &rep.frames {
         print_frame(*f, s);
+    }
+    let md = &rep.memdiff;
+    if md.stages > 0 {
+        println!(
+            "  memory diff (release-time vs paced): {} stages, {} with a differing walker load; {} differ from the oracle, {} of them with a differing load",
+            md.stages, md.stages_with_diff, md.stages_mismatch, md.stages_mismatch_with_diff
+        );
+        for (class, (loads, stages, mism)) in &md.by_region {
+            let pages = md.pages.get(class);
+            println!(
+                "    {class}: {loads} loads, {} pages, {stages} stages ({mism} differ from the oracle); pages {:x?}",
+                pages.map_or(0, |p| p.len()),
+                pages.map(|p| p.iter().take(12).collect::<Vec<_>>())
+            );
+        }
+        println!(
+            "    differ from the oracle without a differing walker load: {} image-heap stages with descriptor-pool pages rewritten after release, {} other image-heap stages, {} others",
+            md.mismatch_heap_pool_rewritten, md.mismatch_heap_other, md.mismatch_other
+        );
     }
     let h = rep.heap;
     println!(

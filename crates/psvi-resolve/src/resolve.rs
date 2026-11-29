@@ -57,6 +57,8 @@ pub struct ResolvedStage {
     pub misc: Vec<u8>,
     pub module_id: Option<u64>,
     pub walker_loads: u32,
+    /// Addresses of the walker's loads (verification detail only; empty otherwise).
+    pub load_addrs: Vec<u64>,
     /// Guest byte range of every bound buffer (V# base, size) with what the shader does to it.
     pub buffer_ranges: Vec<BufferRange>,
     pub buffers: Vec<[u32; 4]>,
@@ -245,6 +247,11 @@ pub fn stage_from_output(out: &WalkOutput<'_>, plan: &Plan, oracle_bytes: bool) 
         misc,
         module_id: None,
         walker_loads: (loads.len() / 2) as u32,
+        load_addrs: if oracle_bytes {
+            loads.chunks_exact(2).map(|c| c[0]).collect()
+        } else {
+            Vec::new()
+        },
         buffer_ranges,
         buffers: b
             .iter()

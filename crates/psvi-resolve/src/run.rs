@@ -25,7 +25,7 @@ use psvi_guestmap::GuestMap;
 use psvi_ir::{Op, SnapshotId, UserDataRef};
 use psvi_shader::{Descriptor, Plan, ProgramKey, WalkScratch, WalkerGuard};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,9 @@ pub struct RunConfig {
     /// Batched contract-path passes over the timing frame at these thread counts (outputs
     /// compared byte for byte with the 1-thread pass).
     pub scale_threads: Vec<usize>,
+    /// Memory as of each segment's release (implies `late_memory = false`) and a census of the
+    /// walker loads whose bytes differ from the paced memory ([`MemDiff`]).
+    pub memory_diff: bool,
 }
 
 impl Default for RunConfig {
@@ -86,6 +89,7 @@ impl Default for RunConfig {
             stage_repeats: 0,
             direct_stage_timing: true,
             scale_threads: Vec::new(),
+            memory_diff: false,
         }
     }
 }
@@ -314,6 +318,98 @@ pub struct Report {
     /// Accesses and upload ranges of the timing frame's ops.
     pub access_count: usize,
     pub upload_count: usize,
+    /// Release-time vs paced memory census (`memory_diff`).
+    pub memdiff: MemDiff,
+}
+
+/// Walker loads that read different bytes at the segment's release than in the paced replay
+/// (memory records in (release, paced] wrote them), by region of the address.
+#[derive(Clone, Debug, Default)]
+pub struct MemDiff {
+    pub stages: usize,
+    /// Stages with at least one differing load.
+    pub stages_with_diff: usize,
+    /// Stages that differ from the oracle (release-time memory), and of those the ones with a
+    /// differing load.
+    pub stages_mismatch: usize,
+    pub stages_mismatch_with_diff: usize,
+    /// Region -> (differing loads, stages with one, stages with one that differ from the oracle).
+    pub by_region: BTreeMap<&'static str, (usize, usize, usize)>,
+    /// Distinct differing pages per region.
+    pub pages: BTreeMap<&'static str, BTreeSet<u64>>,
+    /// Stages that differ from the oracle without a differing walker load: (with an image
+    /// heap whose descriptor pool the CPU rewrote in (release, paced], other image-heap stages,
+    /// the rest).
+    pub mismatch_heap_pool_rewritten: usize,
+    pub mismatch_heap_other: usize,
+    pub mismatch_other: usize,
+}
+
+/// Regions the memory census tells apart.
+struct Regions {
+    chunk_pool: Option<crate::census::PoolBounds>,
+    texture_pool: (u64, u64),
+    buffer_pool: (u64, u64),
+    /// Page -> call ordinals of the memory records that wrote it.
+    written: HashMap<u64, Vec<u32>>,
+    /// Ordinals of memory records that wrote a texture-descriptor pool page.
+    pool_writes: Vec<u32>,
+}
+
+impl Regions {
+    fn new(cap: &Capture, ordinal: u32) -> Self {
+        let m = cap.memory_at(ordinal);
+        let pool = |g: psvi_title::DescriptorPoolGlobals| {
+            let base = m.read_u64(psvi_title::guest(g.base_u64)).unwrap_or(0);
+            let el = u64::from(m.read_u32(psvi_title::guest(g.element_u32)).unwrap_or(0));
+            let n = u64::from(m.read_u32(psvi_title::guest(g.count_u32)).unwrap_or(0));
+            (base, base + el * n)
+        };
+        let mut written: HashMap<u64, Vec<u32>> = HashMap::new();
+        for i in 0..cap.num_calls() {
+            if let Ok(pages) = crate::census::written_pages(cap, i..i + 1) {
+                for p in pages {
+                    written.entry(p).or_default().push(i);
+                }
+            }
+        }
+        let texture_pool = pool(psvi_title::TEXTURE_DESCRIPTOR_POOL);
+        let mut pool_writes: Vec<u32> = written
+            .iter()
+            .filter(|(p, _)| **p + crate::census::PAGE > texture_pool.0 && **p < texture_pool.1)
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect();
+        pool_writes.sort_unstable();
+        pool_writes.dedup();
+        Self {
+            chunk_pool: crate::census::PoolBounds::read(cap, ordinal),
+            texture_pool,
+            buffer_pool: pool(psvi_title::BUFFER_DESCRIPTOR_POOL),
+            written,
+            pool_writes,
+        }
+    }
+
+    /// A memory record in (from, to] wrote the page of `a`.
+    fn written_between(&self, a: u64, from: u32, to: u32) -> bool {
+        self.written
+            .get(&(a & !(crate::census::PAGE - 1)))
+            .is_some_and(|v| v.iter().any(|&o| o > from && o <= to))
+    }
+
+    fn class(&self, a: u64, gpu_written: bool) -> &'static str {
+        if gpu_written {
+            "gpu-written (earlier op's shader writes)"
+        } else if self.chunk_pool.is_some_and(|p| p.contains(a)) {
+            "command-chunk pool"
+        } else if a >= self.texture_pool.0 && a < self.texture_pool.1 {
+            "texture-descriptor pool"
+        } else if a >= self.buffer_pool.0 && a < self.buffer_pool.1 {
+            "buffer-view pool"
+        } else {
+            "other CPU-written"
+        }
+    }
 }
 
 fn apply_cp(map: &GuestMap<'_>, w: &CpWrite) -> Option<(u64, u64)> {
@@ -442,6 +538,9 @@ pub fn run(
     } else {
         HashMap::new()
     };
+    let regions = cfg
+        .memory_diff
+        .then(|| Regions::new(cap, ops.first().map_or(0, |o| o.call)));
     let mut stage = ResolveStage::new(programs, cfg.host)?;
     stage.verify = oracle.is_some();
     // Timing passes resolve the timing frame's ops again: keep their snapshots.
@@ -489,20 +588,22 @@ pub fn run(
         let oracle_executed = orec.is_some_and(|r| r.status == STATUS_EXECUTED && r.flags & 8 != 0);
         // Memory as of the op (capture replay pacing).
         let site = site_of[i].map(|s| &chain.sites[s]);
+        let late_memory = cfg.late_memory && !cfg.memory_diff;
+        let paced = |s: &chain::OpSite| {
+            let q = if s.queue == 0 {
+                0
+            } else {
+                s.queue.saturating_sub(0x20) + 1
+            };
+            late_ordinal(
+                cap,
+                waits.get(&q).unwrap_or(&no_waits),
+                s.call,
+                s.packets_before + cfg.late_slack,
+            )
+        };
         let want = match site {
-            Some(s) if cfg.late_memory => {
-                let q = if s.queue == 0 {
-                    0
-                } else {
-                    s.queue.saturating_sub(0x20) + 1
-                };
-                late_ordinal(
-                    cap,
-                    waits.get(&q).unwrap_or(&no_waits),
-                    s.call,
-                    s.packets_before + cfg.late_slack,
-                )
-            }
+            Some(s) if late_memory => paced(s),
             Some(s) => s.call,
             None => op.call,
         };
@@ -571,6 +672,7 @@ pub fn run(
         }
         let mut op_exact = true;
         let mut compared = false;
+        let mut mismatch_slots: Vec<u8> = Vec::new();
         if let (Some(r), true) = (orec, oracle_executed) {
             for (slot_i, slot) in r.slots.iter().enumerate() {
                 if slot.present()
@@ -692,8 +794,54 @@ pub fn run(
                     }
                 }
             }
+            if !diffs.is_empty() {
+                mismatch_slots.push(sd.slot);
+            }
             finish_stage(fstats, &diffs, unstable, !st.heap.is_empty(), ex, ord, sd);
             op_exact &= diffs.is_empty();
+        }
+        if let (Some(rg), Some(s)) = (&regions, site) {
+            let late = paced(s);
+            let md = &mut rep.memdiff;
+            for st in &out.stages {
+                let Some(Ok(w)) = &st.walk else { continue };
+                md.stages += 1;
+                let mismatch = mismatch_slots.contains(&st.desc.slot);
+                md.stages_mismatch += usize::from(mismatch);
+                let mut seen: Vec<&'static str> = Vec::new();
+                for &a in &w.load_addrs {
+                    if late <= want || !rg.written_between(a, want, late) {
+                        continue;
+                    }
+                    let (mut x, mut y) = ([0u8; 4], [0u8; 4]);
+                    let ok_x = map.read(a, &mut x);
+                    let ok_y = cap.memory_at(late).read(a, &mut y).is_ok();
+                    if !ok_x || !ok_y || x == y {
+                        continue;
+                    }
+                    let class = rg.class(a, stage.dirty.overlaps(a, 4));
+                    let e = md.by_region.entry(class).or_default();
+                    e.0 += 1;
+                    md.pages.entry(class).or_default().insert(a & !0xfff);
+                    if !seen.contains(&class) {
+                        seen.push(class);
+                        e.1 += 1;
+                        e.2 += usize::from(mismatch);
+                    }
+                }
+                if !seen.is_empty() {
+                    md.stages_with_diff += 1;
+                    md.stages_mismatch_with_diff += usize::from(mismatch);
+                } else if mismatch {
+                    if st.heap.is_empty() {
+                        md.mismatch_other += 1;
+                    } else if rg.pool_writes.iter().any(|&o| o > want && o <= late) {
+                        md.mismatch_heap_pool_rewritten += 1;
+                    } else {
+                        md.mismatch_heap_other += 1;
+                    }
+                }
+            }
         }
         if let (Some(r), true, Op::Draw(_)) = (orec, oracle_executed, &op.op)
             && r.pipeline_key_hash != 0
