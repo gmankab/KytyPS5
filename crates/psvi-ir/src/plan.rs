@@ -333,7 +333,9 @@ pub mod input {
         Sync(SyncKind),
         /// The resource was created, uploaded or recycled outside the plan and is now in `layout`
         /// (images) with valid (`init`) or undefined contents. The producer guarantees earlier
-        /// GPU use of it is complete or ordered.
+        /// GPU use of it is complete or ordered. An image plane in `Undefined` layout holds no
+        /// contents (Vulkan semantics): `init` applies to buffers and to images in any other
+        /// layout.
         ///
         /// A Define of a fresh id (never defined, or retired before the node holding the
         /// Define began) takes effect at the START of its node: the node's pre-barriers may

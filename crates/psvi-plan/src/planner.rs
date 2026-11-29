@@ -175,6 +175,8 @@ fn covered(vis: &[u16; stage::COUNT], st: u16, acc: u16) -> bool {
 
 struct Track {
     res: ResourceId,
+    /// Index of the resource entry (`Planner::res`).
+    ridx: u32,
     plane: u8,
     image: bool,
     live: bool,
@@ -184,9 +186,64 @@ struct Track {
 
 struct ResEntry {
     planes: Vec<(u8, u32)>,
+    /// Track per image plane (`NO_IDX`: none yet; sized on first use), and the buffer track.
+    ptrack: Vec<u32>,
+    buf_track: u32,
     layout: Layout,
     init: bool,
+    /// Bumped whenever a track of the resource changes (never reset, also across reuse).
+    version: u64,
+    /// The last image read signature found to need nothing (`Memo`), valid while `version`,
+    /// node and epoch are unchanged.
+    memo: Memo,
+    /// `op_stamp` = op generation of the image accesses of the current op naming this resource.
+    op_stamp: u32,
+    /// The image accesses of the current op naming this resource are not all reads of one
+    /// usage (`op_usage`).
+    op_mixed: bool,
+    op_usage: u8,
 }
+
+/// A buffer read signature that needs nothing in node `node`, epoch `epoch` (see `Memo`).
+/// Only a write overlapping the range (or a Define / Retire of the buffer) can change that;
+/// writes invalidate overlapping entries (`Planner::buf_memo_invalidate`).
+#[derive(Clone, Copy, Default)]
+struct BufMemo {
+    valid: bool,
+    res: ResourceId,
+    lo: u64,
+    hi: u64,
+    node: u64,
+    epoch: u64,
+    stage: u16,
+    access: u16,
+}
+
+const BUF_MEMO_SLOTS: usize = 1024;
+
+/// A read signature of one resource that needs nothing in node `node`, epoch `epoch`, while
+/// the resource generation is `version`: no barrier, no transition, no hazard with the open node,
+/// and the read already recorded in the node.
+#[derive(Clone, Copy, Default)]
+struct Memo {
+    node: u64,
+    epoch: u64,
+    version: u64,
+    stage: u16,
+    access: u16,
+    usage: u8,
+    heap: bool,
+    aspects: u8,
+    mip_lo: u8,
+    mip_hi: u8,
+    layer_lo: u16,
+    layer_hi: u32,
+}
+
+/// Resource ids below this index a dense table; larger ids go through a hash map.
+const DENSE_IDS: usize = 1 << 20;
+/// Planes per image (aspect x mip).
+const PLANES: usize = 3 * MAX_MIPS as usize;
 
 #[derive(Clone, Copy, Debug)]
 struct Sub {
@@ -307,12 +364,13 @@ impl Wild {
 /// The planner context. Keeps tracking state across `plan` calls (layouts carry over frames).
 pub struct Planner {
     cfg: Config,
+    /// Resource id -> `res` index: dense table for ids below `DENSE_IDS`, map above.
+    res_dense: Vec<u32>,
     res_map: FxMap<ResourceId, u32>,
     res: Vec<ResEntry>,
     free_res: Vec<u32>,
     tracks: Vec<Track>,
     free_tracks: Vec<u32>,
-    track_map: FxMap<u64, u32>,
     heap_dirty: Vec<u32>,
     heap_scratch: Vec<u32>,
     /// Per-track scratch marks (`Marks`), sized like `tracks`.
@@ -347,6 +405,16 @@ pub struct Planner {
     pending_start: u32,
     trans: Vec<ImageBarrier>,
     subs: Vec<Sub>,
+    /// `subs` leaves out reads that need nothing in the open node (valid only for joining it).
+    subs_partial: bool,
+    op_gen: u32,
+    /// Id of the open node when the op's subs were built (`build_subs` with `partial`).
+    cur_hint: u64,
+    /// Direct-mapped buffer read memo; `buf_memo_live` lists the slots set for node
+    /// `buf_memo_node`.
+    buf_memo: Vec<BufMemo>,
+    buf_memo_live: Vec<u16>,
+    buf_memo_node: u64,
     target_ok: Vec<bool>,
     force_full: bool,
     hint_open: bool,
@@ -383,12 +451,12 @@ impl Planner {
     pub fn new(cfg: Config) -> Self {
         Planner {
             cfg,
+            res_dense: Vec::new(),
             res_map: FxMap::default(),
             res: Vec::new(),
             free_res: Vec::new(),
             tracks: Vec::new(),
             free_tracks: Vec::new(),
-            track_map: FxMap::default(),
             heap_dirty: Vec::new(),
             heap_scratch: Vec::new(),
             marks: Marks::default(),
@@ -412,6 +480,12 @@ impl Planner {
             pending_start: 0,
             trans: Vec::new(),
             subs: Vec::new(),
+            subs_partial: false,
+            op_gen: 0,
+            cur_hint: 0,
+            buf_memo: vec![BufMemo::default(); BUF_MEMO_SLOTS],
+            buf_memo_live: Vec::new(),
+            buf_memo_node: NO_NODE,
             target_ok: Vec::new(),
             force_full: false,
             hint_open: false,
@@ -517,40 +591,98 @@ impl Planner {
 
     // ------------------------------------------------------------------ resources and tracks
 
+    #[inline]
+    fn res_lookup(&self, res: ResourceId) -> Option<u32> {
+        if (res as usize) < DENSE_IDS {
+            match self.res_dense.get(res as usize) {
+                Some(&r) if r != NO_IDX => Some(r),
+                _ => None,
+            }
+        } else {
+            self.res_map.get(&res).copied()
+        }
+    }
+
     fn res_entry(&mut self, res: ResourceId) -> u32 {
-        if let Some(&r) = self.res_map.get(&res) {
+        if let Some(r) = self.res_lookup(res) {
             return r;
         }
-        let e = ResEntry {
-            planes: Vec::new(),
-            layout: Layout::Undefined,
-            init: false,
-        };
         let idx = if let Some(i) = self.free_res.pop() {
-            self.res[i as usize] = e;
+            let e = &mut self.res[i as usize];
+            e.planes.clear();
+            e.ptrack.clear();
+            e.buf_track = NO_IDX;
+            e.layout = Layout::Undefined;
+            e.init = false;
+            e.version += 1;
+            e.memo = Memo::default();
             i
         } else {
-            self.res.push(e);
+            self.res.push(ResEntry {
+                planes: Vec::new(),
+                ptrack: Vec::new(),
+                buf_track: NO_IDX,
+                layout: Layout::Undefined,
+                init: false,
+                version: 1,
+                memo: Memo::default(),
+                op_stamp: 0,
+                op_mixed: false,
+                op_usage: 0,
+            });
             (self.res.len() - 1) as u32
         };
-        self.res_map.insert(res, idx);
+        if (res as usize) < DENSE_IDS {
+            let i = res as usize;
+            if self.res_dense.len() <= i {
+                self.res_dense.resize((i + 1).next_power_of_two().min(DENSE_IDS), NO_IDX);
+            }
+            self.res_dense[i] = idx;
+        } else {
+            self.res_map.insert(res, idx);
+        }
         idx
     }
 
+    fn res_remove(&mut self, res: ResourceId) -> Option<u32> {
+        if (res as usize) < DENSE_IDS {
+            let e = self.res_dense.get_mut(res as usize)?;
+            if *e == NO_IDX {
+                return None;
+            }
+            Some(std::mem::replace(e, NO_IDX))
+        } else {
+            self.res_map.remove(&res)
+        }
+    }
+
+    #[inline]
     fn track(&mut self, res: ResourceId, plane: u8, image: bool) -> u32 {
-        let key = ((res as u64) << 8) | plane as u64;
-        if let Some(&t) = self.track_map.get(&key) {
+        let r = self.res_entry(res);
+        let e = &self.res[r as usize];
+        let t = if plane == BUFFER_PLANE {
+            e.buf_track
+        } else {
+            e.ptrack.get(plane as usize).copied().unwrap_or(NO_IDX)
+        };
+        if t != NO_IDX {
             return t;
         }
-        let r = self.res_entry(res);
+        self.new_track(r, res, plane, image)
+    }
+
+    fn new_track(&mut self, r: u32, res: ResourceId, plane: u8, image: bool) -> u32 {
         let (layout, init) = {
             let e = &self.res[r as usize];
-            (if image { e.layout } else { Layout::Undefined }, e.init)
+            let l = if image { e.layout } else { Layout::Undefined };
+            // An image plane in `Undefined` layout holds no contents (Vulkan semantics).
+            (l, e.init && (!image || l != Layout::Undefined))
         };
         let dirty = image && !sampleable(layout, aspect_bit_of_plane(plane));
         let idx = if let Some(i) = self.free_tracks.pop() {
             let t = &mut self.tracks[i as usize];
             t.res = res;
+            t.ridx = r;
             t.plane = plane;
             t.image = image;
             t.live = true;
@@ -562,6 +694,7 @@ impl Planner {
             segs.reset(Seg::fresh(layout, init), &mut self.seg_pool);
             self.tracks.push(Track {
                 res,
+                ridx: r,
                 plane,
                 image,
                 live: true,
@@ -574,8 +707,17 @@ impl Planner {
         if dirty {
             self.heap_dirty.push(idx);
         }
-        self.res[r as usize].planes.push((plane, idx));
-        self.track_map.insert(key, idx);
+        let e = &mut self.res[r as usize];
+        e.version += 1;
+        e.planes.push((plane, idx));
+        if plane == BUFFER_PLANE {
+            e.buf_track = idx;
+        } else {
+            if e.ptrack.len() < PLANES {
+                e.ptrack.resize(PLANES, NO_IDX);
+            }
+            e.ptrack[plane as usize] = idx;
+        }
         idx
     }
 
@@ -586,7 +728,7 @@ impl Planner {
     /// rule applies to a Retire.
     fn close_if_touched(&mut self, res: ResourceId, i: u32, out: &mut Plan) {
         if self.open.is_some()
-            && (self.res_map.contains_key(&res) || self.retired_in_open.contains(&res))
+            && (self.res_lookup(res).is_some() || self.retired_in_open.contains(&res))
         {
             out.stats.split_change += 1;
             self.note_split(Boundary::Lifetime, None);
@@ -595,13 +737,16 @@ impl Planner {
     }
 
     fn define(&mut self, res: ResourceId, layout: Layout, init: bool) {
+        self.buf_memo_reset(NO_NODE);
         let r = self.res_entry(res);
         self.res[r as usize].layout = layout;
         self.res[r as usize].init = init;
+        self.res[r as usize].version += 1;
         for k in 0..self.res[r as usize].planes.len() {
             let t = self.res[r as usize].planes[k].1 as usize;
             let tr = &mut self.tracks[t];
             let l = if tr.image { layout } else { Layout::Undefined };
+            let init = init && (!tr.image || l != Layout::Undefined);
             tr.segs.reset(Seg::fresh(l, init), &mut self.seg_pool);
             if tr.image && !sampleable(l, aspect_bit_of_plane(tr.plane)) && !tr.dirty {
                 tr.dirty = true;
@@ -611,12 +756,12 @@ impl Planner {
     }
 
     fn retire(&mut self, res: ResourceId) {
-        let Some(r) = self.res_map.remove(&res) else {
+        self.buf_memo_reset(NO_NODE);
+        let Some(r) = self.res_remove(res) else {
             return;
         };
         let planes = std::mem::take(&mut self.res[r as usize].planes);
-        for &(plane, t) in &planes {
-            self.track_map.remove(&(((res as u64) << 8) | plane as u64));
+        for &(_, t) in &planes {
             let tr = &mut self.tracks[t as usize];
             tr.live = false;
             tr.segs.clear(&mut self.seg_pool);
@@ -628,6 +773,7 @@ impl Planner {
         }
         self.res[r as usize].planes = planes;
         self.res[r as usize].planes.clear();
+        self.res[r as usize].version += 1;
         self.free_res.push(r);
     }
 
@@ -720,7 +866,9 @@ impl Planner {
             self.note_split(Boundary::Lifetime, None);
             self.close(i, out);
         }
-        let mut info = self.rebuild(input, &op);
+        let partial = op.safe.is_none() && self.open.is_some();
+        self.cur_hint = self.cur_id(out);
+        let mut info = self.rebuild_mode(input, &op, partial);
         let mut safe = op.safe;
         if safe.is_none() && info.invalid {
             safe = Some(SafeReason::InvalidAccess);
@@ -748,13 +896,14 @@ impl Planner {
                     self.close(i, out);
                 }
                 self.maybe_size_cut(out);
+                self.ensure_full(input, &op);
                 self.open_node(NodeKind::Present, None, out);
                 let need = self.need_full(&info);
                 self.apply(i, &op, info, need, out);
                 self.close(i + 1, out);
                 self.cut(out);
             }
-            _ => self.group_op(i, &op, info, out),
+            _ => self.group_op(input, i, &op, info, out),
         }
     }
 
@@ -790,7 +939,7 @@ impl Planner {
         !(self.wild.any_set && self.wild.set_max >= cur)
     }
 
-    fn group_op(&mut self, i: u32, op: &Op, info: OpInfo, out: &mut Plan) {
+    fn group_op(&mut self, input: &PlanInput, i: u32, op: &Op, info: OpInfo, out: &mut Plan) {
         let need = self.need_full(&info);
         if let Some(n) = &self.open {
             if n.kind == NodeKind::Group && n.safe.is_none() {
@@ -817,6 +966,7 @@ impl Planner {
             }
         }
         self.maybe_size_cut(out);
+        self.ensure_full(input, op);
         self.open_node(NodeKind::Group, None, out);
         self.apply(i, op, info, need, out);
     }
@@ -915,9 +1065,23 @@ impl Planner {
 
     /// Rebuild the op's sub-accesses (op accesses, heap wildcard expansion, op-level layouts).
     fn rebuild(&mut self, input: &PlanInput, op: &Op) -> OpInfo {
+        self.rebuild_mode(input, op, false)
+    }
+
+    /// Before the op goes into a node other than the open one: every access as a sub.
+    fn ensure_full(&mut self, input: &PlanInput, op: &Op) {
+        if self.subs_partial {
+            self.rebuild_mode(input, op, false);
+        }
+    }
+
+    /// `partial`: leave out reads that need nothing in the open node (`read_noop`); the subs
+    /// are then valid only for joining the open node (`ensure_full` before opening one).
+    fn rebuild_mode(&mut self, input: &PlanInput, op: &Op, partial: bool) -> OpInfo {
         self.subs.clear();
         self.marks.cached = false;
-        let info = self.build_subs(input, op);
+        self.subs_partial = false;
+        let info = self.build_subs(input, op, partial);
         if info.heap != 0 {
             self.heap_sampled_layouts();
         }
@@ -1132,6 +1296,7 @@ impl Planner {
             self.note_split(b, None);
             self.close(i, out);
         }
+        self.ensure_full(input, &op);
         self.maybe_size_cut(out);
         let ps = match self.pass_layouts(input, target, depth, feedback, false, &[]) {
             Ok(ps) => {
@@ -1478,7 +1643,7 @@ impl Planner {
                 }
             }
         }
-        self.group_op(i, &op, info, out);
+        self.group_op(input, i, &op, info, out);
     }
 
     /// Clears `i..j` all target attachments of the draw at `j` (which opens a new pass).
@@ -1551,6 +1716,7 @@ impl Planner {
         info: OpInfo,
         out: &mut Plan,
     ) {
+        self.ensure_full(input, &op);
         out.stats.safe_lane += 1;
         if let Some(c) = out.stats.safe_by_reason.get_mut(reason.index()) {
             *c += 1;
@@ -1592,9 +1758,267 @@ impl Planner {
 
     // ------------------------------------------------------------------ sub-accesses
 
-    fn build_subs(&mut self, input: &PlanInput, op: &Op) -> OpInfo {
+    #[inline]
+    fn buf_memo_slot(res: ResourceId, lo: u64, hi: u64) -> usize {
+        let h = (lo ^ hi.rotate_left(29) ^ ((res as u64) << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> 54) as usize & (BUF_MEMO_SLOTS - 1)
+    }
+
+    fn buf_memo_reset(&mut self, node: u64) {
+        for &k in &self.buf_memo_live {
+            self.buf_memo[k as usize].valid = false;
+        }
+        self.buf_memo_live.clear();
+        self.buf_memo_node = node;
+    }
+
+    #[inline]
+    fn buf_memo_hit(&self, res: ResourceId, lo: u64, hi: u64, st: u16, acc: u16) -> bool {
+        let m = &self.buf_memo[Self::buf_memo_slot(res, lo, hi)];
+        m.valid
+            && m.lo == lo
+            && m.hi == hi
+            && m.res == res
+            && m.node == self.buf_memo_node
+            && m.epoch == self.epoch
+            && st & !m.stage == 0
+            && acc & !m.access == 0
+    }
+
+    fn buf_memo_set(&mut self, res: ResourceId, lo: u64, hi: u64, st: u16, acc: u16) {
+        let k = Self::buf_memo_slot(res, lo, hi);
+        let (node, epoch) = (self.buf_memo_node, self.epoch);
+        let m = &mut self.buf_memo[k];
+        if m.valid && m.lo == lo && m.hi == hi && m.res == res && m.epoch == epoch {
+            m.stage |= st;
+            m.access |= acc;
+            return;
+        }
+        if !m.valid {
+            self.buf_memo_live.push(k as u16);
+        }
+        *m = BufMemo {
+            valid: true,
+            res,
+            lo,
+            hi,
+            node,
+            epoch,
+            stage: st,
+            access: acc,
+        };
+    }
+
+    /// A write of `[lo, hi)` of buffer `res`: overlapping memo entries are stale.
+    fn buf_memo_invalidate(&mut self, res: ResourceId, lo: u64, hi: u64) {
+        for &k in &self.buf_memo_live {
+            let m = &mut self.buf_memo[k as usize];
+            if m.valid && m.res == res && m.lo < hi && lo < m.hi {
+                m.valid = false;
+            }
+        }
+    }
+
+    fn find_buf_track(&self, res: ResourceId) -> Option<u32> {
+        let t = self.res[self.res_lookup(res)? as usize].buf_track;
+        (t != NO_IDX).then_some(t)
+    }
+
+    /// Whether a read of `[lo, hi)` of track `t` by (`st`, `acc`) needs nothing in node `cur`:
+    /// no layout change (`layout`: required layout, or `Err(aspect)`: any layout that allows
+    /// sampling, the same on every segment), no hazard with the open node, no barrier, and
+    /// the read already recorded in the node (the planner's state would not change).
+    #[allow(clippy::too_many_arguments)]
+    fn range_noop(
+        &self,
+        t: u32,
+        lo: u64,
+        hi: u64,
+        st: u16,
+        acc: u16,
+        layout: Option<Result<Layout, u8>>,
+        cur: u64,
+    ) -> bool {
+        let (trust, epoch) = (self.trust, self.epoch);
+        let mut first: Option<Layout> = None;
+        for g in self.tracks[t as usize].segs.range(lo, hi) {
+            match layout {
+                None => {}
+                Some(Ok(l)) => {
+                    if g.layout != l {
+                        return false;
+                    }
+                }
+                Some(Err(ab)) => {
+                    if !sampleable(g.layout, ab) || first.is_some_and(|f| f != g.layout) {
+                        return false;
+                    }
+                    first = Some(g.layout);
+                }
+            }
+            if g.w_node != NO_NODE
+                && !same_epoch_write(trust, epoch, g)
+                && ((g.w_node == cur && !g.w_pre) || !covered(&g.vis, st, acc))
+            {
+                return false;
+            }
+            if !(g.r_node == cur
+                && g.r_stage & st == st
+                && stage_indices(st).all(|x| g.r_ord[x] == 0))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether an image read access needs nothing in node `cur` (every plane `range_noop`),
+    /// through the resource's memo when possible.
+    fn image_read_noop(
+        &mut self,
+        a: &Access,
+        sem: &Sem,
+        r: &ImageRange,
+        heap_op: bool,
+        cur: u64,
+    ) -> bool {
+        let Some(ri) = self.res_lookup(a.res) else {
+            return false;
+        };
+        let e = &self.res[ri as usize];
+        if e.op_mixed || e.op_stamp != self.op_gen {
+            return false;
+        }
+        let usage = a.usage as u8;
+        let m = &e.memo;
+        let lend = r.layer_end() as u32;
+        let mend = r.mip_base + r.mip_count;
+        let same_sig = m.node == cur
+            && m.epoch == self.epoch
+            && m.version == e.version
+            && m.usage == usage
+            && m.heap == heap_op;
+        if same_sig
+            && sem.stage & !m.stage == 0
+            && sem.access & !m.access == 0
+            && r.aspects & !m.aspects == 0
+            && r.mip_base >= m.mip_lo
+            && mend <= m.mip_hi
+            && r.layer_base >= m.layer_lo
+            && lend <= m.layer_hi
+        {
+            return true;
+        }
+        let sampled_any = heap_op && a.usage == Usage::Sampled;
+        let (lo, hi) = (r.layer_base as u64, r.layer_end());
+        for ab in aspect_bits(r.aspects) {
+            for mip in r.mip_base..mend {
+                let pl = plane(aspect_index(ab), mip) as usize;
+                let t = e.ptrack.get(pl).copied().unwrap_or(NO_IDX);
+                if t == NO_IDX {
+                    return false;
+                }
+                let req = if sampled_any {
+                    Err(ab)
+                } else {
+                    Ok(preferred_layout(a.usage, ab))
+                };
+                if !self.range_noop(t, lo, hi, sem.stage, sem.access, Some(req), cur) {
+                    return false;
+                }
+            }
+        }
+        let e = &mut self.res[ri as usize];
+        let range_same = same_sig
+            && e.memo.aspects == r.aspects
+            && e.memo.mip_lo == r.mip_base
+            && e.memo.mip_hi == mend
+            && e.memo.layer_lo == r.layer_base
+            && e.memo.layer_hi == lend;
+        if range_same {
+            e.memo.stage |= sem.stage;
+            e.memo.access |= sem.access;
+        } else {
+            e.memo = Memo {
+                node: cur,
+                epoch: self.epoch,
+                version: e.version,
+                stage: sem.stage,
+                access: sem.access,
+                usage,
+                heap: heap_op,
+                aspects: r.aspects,
+                mip_lo: r.mip_base,
+                mip_hi: mend,
+                layer_lo: r.layer_base,
+                layer_hi: lend,
+            };
+        }
+        true
+    }
+
+    fn build_subs(&mut self, input: &PlanInput, op: &Op, partial: bool) -> OpInfo {
         let mut info = OpInfo::default();
-        for a in input.op_accesses(op) {
+        let acc = input.op_accesses(op);
+        // Reads may be left out only when no other access of the op can interact with them:
+        // image resources named once (no layout conflict), not an attachment of the draw,
+        // buffer reads only when the op writes no buffer.
+        let mut skip_buf = partial;
+        let mut skip_img = partial;
+        let mut att: [ResourceId; 18] = [NO_IDX; 18];
+        let mut bw: [(ResourceId, u64, u64); 8] = [(0, 0, 0); 8];
+        let mut nbw = 0usize;
+        if partial {
+            self.op_gen = self.op_gen.wrapping_add(1);
+            let g = self.op_gen;
+            for a in acc {
+                match a.range {
+                    Range::Buffer { offset, len } if a.kind.writes() => {
+                        if nbw < bw.len() {
+                            bw[nbw] = (a.res, offset, offset.saturating_add(len));
+                            nbw += 1;
+                        } else {
+                            skip_buf = false;
+                        }
+                    }
+                    Range::Image(_) => {
+                        if let Some(r) = self.res_lookup(a.res) {
+                            let e = &mut self.res[r as usize];
+                            let u = a.usage as u8;
+                            if e.op_stamp != g {
+                                e.op_stamp = g;
+                                e.op_mixed = false;
+                                e.op_usage = u;
+                            }
+                            e.op_mixed |= a.kind.writes() || e.op_usage != u;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.buf_memo_node != self.cur_hint {
+                self.buf_memo_reset(self.cur_hint);
+            }
+            if let OpKind::Draw { target, .. } = op.kind {
+                match input.targets.get(target as usize) {
+                    Some(ts) => {
+                        let mut n = 0;
+                        for x in ts.color.iter().flatten().chain(ts.depth.iter()) {
+                            att[n] = x.res;
+                            n += 1;
+                            if let Some((rr, _)) = x.resolve {
+                                att[n] = rr;
+                                n += 1;
+                            }
+                        }
+                    }
+                    None => skip_img = false,
+                }
+            }
+        }
+        let heap_op = acc.iter().any(|a| a.range == Range::ImageHeap);
+        let cur = self.cur_hint;
+        for a in acc {
             let Some(sem) = access_sem(&op.kind, a) else {
                 info.invalid = true;
                 continue;
@@ -1613,6 +2037,54 @@ impl Planner {
                     if matches!(a.range, Range::Buffer { .. }) {
                         info.host_r |= sem.stage;
                     }
+                }
+                Range::Buffer { offset, len } if skip_buf && !sem.write => {
+                    info.buf_r |= sem.stage;
+                    let hi = offset.saturating_add(len);
+                    let own_w = bw[..nbw]
+                        .iter()
+                        .any(|&(r, l, h)| r == a.res && offset < h && l < hi);
+                    if !own_w {
+                        if self.buf_memo_hit(a.res, offset, hi, sem.stage, sem.access) {
+                            self.subs_partial = true;
+                            continue;
+                        }
+                        if let Some(t) = self.find_buf_track(a.res)
+                            && self.range_noop(t, offset, hi, sem.stage, sem.access, None, cur)
+                        {
+                            self.buf_memo_set(a.res, offset, hi, sem.stage, sem.access);
+                            self.subs_partial = true;
+                            continue;
+                        }
+                    }
+                    let t = self.track(a.res, BUFFER_PLANE, false);
+                    self.subs.push(Sub {
+                        track: t,
+                        res: a.res,
+                        lo: offset,
+                        hi,
+                        stage: sem.stage,
+                        access: sem.access,
+                        read: sem.read,
+                        write: sem.write,
+                        layout: Layout::Undefined,
+                        image: false,
+                        attach: false,
+                        feedback_ok: false,
+                        discard: false,
+                        heap: false,
+                        usage: a.usage,
+                        aspect: 0,
+                        mip: 0,
+                    });
+                }
+                Range::Image(r)
+                    if skip_img
+                        && !sem.write
+                        && !att.contains(&a.res)
+                        && self.image_read_noop(a, &sem, &r, heap_op, cur) =>
+                {
+                    self.subs_partial = true;
                 }
                 Range::Buffer { offset, len } => {
                     let t = self.track(a.res, BUFFER_PLANE, false);
@@ -1914,6 +2386,9 @@ impl Planner {
                     dst_usage: s.usage,
                 },
             };
+            if s.write && !s.image {
+                self.buf_memo_invalidate(s.res, s.lo, s.hi);
+            }
             if s.write && !s.image && self.host_prev_stage != 0 {
                 // A first GPU write of a range (never written before): an earlier input may
                 // have read it host-only (untracked). Order it after those reads.
@@ -1938,7 +2413,7 @@ impl Planner {
                 }
             }
             let tr = &mut self.tracks[s.track as usize];
-            let (res, pl) = (tr.res, tr.plane);
+            let (res, pl, ridx) = (tr.res, tr.plane, tr.ridx);
             // Fast path: nothing to do for this access (common for repeated reads).
             {
                 let mut need = false;
@@ -1971,6 +2446,8 @@ impl Planner {
                     continue;
                 }
             }
+            self.res[ridx as usize].version += 1;
+            let tr = &mut self.tracks[s.track as usize];
             let p = tr.segs.split_range(s.lo, s.hi, &mut self.seg_pool);
             for seg in tr.segs.range_mut_at(p, s.hi) {
                 seg.norm(full);
@@ -2146,6 +2623,9 @@ impl Planner {
                         continue;
                     }
                 }
+                let ridx = tr.ridx as usize;
+                self.res[ridx].version += 1;
+                let tr = &mut self.tracks[t];
                 let p = tr.segs.split_range(s.lo, s.hi, &mut self.seg_pool);
                 for seg in tr.segs.range_mut_at(p, s.hi) {
                     if s.write && s.feedback_ok && seg.w_attach && seg.w_node == cur && !seg.w_pre {

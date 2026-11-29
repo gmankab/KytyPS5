@@ -296,6 +296,8 @@ impl Checker {
             .copied()
             .unwrap_or((Layout::Undefined, false));
         let l = if image { l } else { Layout::Undefined };
+        // An image plane in `Undefined` layout holds no contents (Vulkan semantics).
+        let init = init && (!image || l != Layout::Undefined);
         self.tracks
             .entry((res, pl))
             .or_insert_with(|| vec![CSeg::new(l, init)])
@@ -922,11 +924,9 @@ impl Checker {
                     .map(|(k, _)| *k)
                     .collect();
                 for k in keys {
-                    let l = if k.1 == BUFFER_PLANE {
-                        Layout::Undefined
-                    } else {
-                        layout
-                    };
+                    let image = k.1 != BUFFER_PLANE;
+                    let l = if image { layout } else { Layout::Undefined };
+                    let init = init && (!image || l != Layout::Undefined);
                     self.tracks.insert(k, vec![CSeg::new(l, init)]);
                 }
                 return;
