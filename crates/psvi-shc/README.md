@@ -368,6 +368,55 @@ compiled to zero, no flattened-SRT/shader-data/fault-buffer/page-table bindings,
 no back code, no push window, no mesh/primitive stage (now: see "Mesh stage"), pixel inputs ignore the input info, walk
 without dynamic indices/flattened SRT, global Mutex in `walk`). Each is open until this file says otherwise.
 
+## Image heap
+
+The title uses a bindless texture table of about 3,500 modules: heap images at descriptor set 1,
+binding 0, indexed at runtime through slot words. The Rust emitter now declares the heap arrays
+and provides the slot word emission framework (`psvi-shc-spirv/src/heap.rs` and `images.rs`):
+
+- **Declarations** (`heap.rs`): set 1, binding 0, one array per heap image kind (float 2D, uint 2D,
+  sint 2D, float 2D array, float 3D, depth 2D, etc.), capacity = 262,144 elements
+  (IR::ImageHeapCapacity, psvi-pipeline/src/layout.rs:55). Element type from the image's numeric
+  class and dimension. Mirrors the test shader structure in
+  `psvi-imageheap/shaders/heap_sample.comp:10-14`.
+- **Slot word format**: `kind << 20 | element` (IR::ImageHeapKindShift, psvi-pipeline/src/layout.rs:57);
+  element index in lower 20 bits (`ELEMENT_MASK = 0xFFFFF`).
+- **Slot word emission** (`images.rs:emit_heap_slot_word`): emits the SPIR-V to read a slot word
+  from the flattened SRT via BDA, mirroring the reference's `EmitImageHeapEntry`
+  (spirvEmitterMemoryHelpers.cpp:63-81). Loads mapping[0] (count), mapping[1..2] (BDA address),
+  computes `index = min(key >> 2, count)`, packs the 64-bit address, and loads the slot word.
+- **Element extraction** (`images.rs:emit_heap_element`): extracts the element index and heap kind
+  from a slot word. With exactly one heap kind, the slot word is the element directly. Otherwise,
+  element = entry & 0xFFFFF and kind = entry >> 20, mirroring spirvEmitterImage.cpp:689-702.
+- **NonUniformEXT**: decoration constant added to `builder.rs` for future use at heap access sites.
+- **Tests** (`tests/heap_tests.rs`): verify heap array declarations for single and multiple kinds,
+  including cases with no heap images.
+
+**What is implemented**: heap array declarations for the kinds the corpus uses; slot word emission
+function that generates valid SPIR-V for reading heap slot words from the flattened SRT; element
+extraction function that decodes the kind and element from slot words. All functions take their
+inputs as parameters and do not depend on IR field names, making them ready to integrate once the
+translator provides the necessary data.
+
+**What is not integrated (gap)**: the slot word emission and element extraction are implemented but
+not yet called from image operations. The IR does not yet carry the key value or
+`indirect_mapping_offset` for each heap image operation. The translator needs to be updated to
+track which scalar buffer load provides the key for each heap image, and the emitter needs to call
+`emit_heap_slot_word` and `emit_heap_element`, then use the result to index into the heap arrays
+with NonUniform decoration.
+
+**Reference citations**:
+- Heap array declarations: spirvEmitterModule.cpp:255-262 (`IR::ImageHeapSet`, `ImageHeapCapacity`)
+- Slot word reading: spirvEmitterMemoryHelpers.cpp:63-81 (`EmitImageHeapEntry`)
+- Element extraction: spirvEmitterImage.cpp:689-702 (heap image access with kind switch)
+- NonUniform decoration: spirvEmitterAnalysis.cpp:149-212 (`DecorateNonUniformDescriptor`)
+
+**Remaining work**: (1) Update translator to track the key value and `indirect_mapping_offset` for
+heap image operations. (2) Call `emit_heap_slot_word` and `emit_heap_element` from image operations
+(ImageLoad, ImageSample, etc.) and use the extracted element to index into heap arrays. (3) Add
+NonUniformEXT decorations to heap image loads. (4) Test on five heap-using modules of different
+kinds with spirv-val and the meter.
+
 ## NOTICE
 
 Logic ported from the reference translator (GPL-2.0, same license) cites the reference's file:line

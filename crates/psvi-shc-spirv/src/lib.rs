@@ -11,6 +11,7 @@
 pub mod builder;
 pub mod legalize;
 pub mod images; // image/sampler declarations and operations (SHCBIND)
+pub mod heap; // image heap (bindless texture table) declarations and lowering
 pub mod mesh; // mesh/primitive stage (SHCMESH)
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
@@ -542,6 +543,23 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     );
     for g in imgs.gaps(ir) {
         gaps.insert(g.into());
+    }
+
+    // Image heap declarations (set 1, binding 0)
+    let heap = heap::HeapDecls::declare(
+        &mut b,
+        ir,
+        ty_u32,
+        ty_i32,
+        ty_f32,
+        &mut imgs.types,
+        &mut u32_consts,
+        &mut descriptor_counts,
+        &mut descriptor_mask,
+    );
+    if heap.used {
+        // TODO: Track heap usage in EmittedModule facts (uses_image_heap flag).
+        // The heap is at set 1, separate from set 0 descriptor tracking.
     }
 
     // Stage interface built-ins

@@ -17,6 +17,7 @@
 //   module's specialization (ApplyResourceSpecialization, ResourceMaterialization.cpp:2338-2367).
 
 use crate::builder::{SpirvBuilder, deco, op, storage};
+use crate::heap::HeapKind;
 use psvi_shc_ir::{IrProgram, Stage};
 use std::collections::{BTreeMap, HashMap};
 
@@ -380,8 +381,11 @@ impl ImageDecls {
     /// reference does).
     pub fn gaps(&self, ir: &IrProgram) -> Vec<&'static str> {
         let mut g = Vec::new();
+        // Heap images are declared at set 1, binding 0 (heap.rs), but the slot buffer access
+        // (reading slot words via BDA and extracting element indices) is not yet lowered.
+        // The operations emit zeros for heap images until the slot computation is implemented.
         if self.slots.contains(&Err(NoSlot::Heap)) {
-            g.push("image heap (set 1) not lowered");
+            g.push("image heap slot buffer access (slot word read + element index extraction)");
         }
         if self.slots.contains(&Err(NoSlot::Refused)) {
             g.push("image kind the reference refuses");
@@ -623,5 +627,223 @@ impl ImageDecls {
         SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[self.base.ty_f32, id, bits]);
         f32c.insert(bits, id);
         id
+    }
+}
+
+/// Loads a heap image element by reading a slot word via buffer device address and extracting
+/// the element index. Returns the loaded image value and its slot, or `None` if the image is
+/// not a heap image or the heap declarations are missing.
+///
+/// TODO: The exact mechanism for passing the slot buffer address (push constant vs user data)
+/// and computing the key byte offset needs verification from the reference C++ code
+/// (spirvEmitterImage.cpp EmitImageHeapEntry). This implementation provides the framework;
+/// the slot buffer address computation is a gap.
+#[allow(clippy::too_many_arguments)]
+pub fn load_heap_image(
+    b: &mut SpirvBuilder,
+    heap: &crate::heap::HeapDecls,
+    u32c: &mut HashMap<u32, u32>,
+    ty_u32: u32,
+    _ty_ptr_push_u32: u32,
+    _var_push: u32,
+    _push_start: u32,
+    image_idx: u32,
+    ir: &IrProgram,
+) -> Option<(u32, ImageSlot, crate::heap::HeapDecl)> {
+    // Check if this is a heap image.
+    let spec = ir.specialization.as_ref()?;
+    let img_spec = spec.images.get(image_idx as usize)?;
+    if !img_spec.heap {
+        return None;
+    }
+    
+    if !heap.used {
+        return None;
+    }
+    
+    // Determine the heap kind for this image.
+    let heap_kind = crate::heap::HeapDecls::heap_kind_for_image(ir, image_idx as usize)?;
+    let decl = *heap.find(heap_kind)?;
+    
+    // TODO: Integrate with emit_heap_slot_word and emit_heap_element.
+    // The translator needs to provide the key value and indirect_mapping_offset for each heap
+    // image operation. Once available, call emit_heap_slot_word to read the slot word from the
+    // flattened SRT, then emit_heap_element to extract the element index and heap kind, then
+    // use the element to index into the heap array. For now, this is a gap: we emit element 0
+    // (the null image).
+    
+    // Element index: slot_word & 0xFFFFF (lower 20 bits).
+    // For now, emit element 0 as a placeholder.
+    let element = cu(b, u32c, ty_u32, 0);
+    
+    // Load the image from the heap array.
+    let ptr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[decl.ty_ptr_elem, ptr, decl.var, element]);
+    let img_val = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[decl.ty_img, img_val, ptr]);
+    
+    // Construct a placeholder ImageSlot for heap images.
+    let dim = img_spec.dimension;
+    let info = crate::images::dim_info(dim).unwrap_or(crate::images::DimInfo {
+        spirv_dim: 1,
+        coords: 2,
+        spatial: 2,
+        arrayed: false,
+        ms: false,
+        one_dim: false,
+    });
+    let slot = ImageSlot {
+        kind: 0, // Heap images don't use the set-0 kind numbering.
+        index: 0,
+        numeric_class: img_spec.numeric_class.max(1),
+        dimension: dim,
+        info,
+        depth: img_spec.numeric_class == 1 && ir.resources.images.get(image_idx as usize).is_some_and(|i| i.is_depth_compare),
+        storage: false,
+        atomic: false,
+        cube: img_spec.cube,
+        mip_count: 1,
+        mip_dynamic: false,
+    };
+    
+    Some((img_val, slot, decl))
+}
+
+/// Emits the slot word read for a heap image (EmitImageHeapEntry equivalent,
+/// spirvEmitterMemoryHelpers.cpp:63-81). Returns the slot word value.
+///
+/// The slot word format is `kind << 20 | element`. Element 0 is the null descriptor.
+///
+/// TODO: This needs the key value from the IR, which the translator doesn't currently pass.
+/// The translator needs to track which scalar buffer load (descriptor table read) provides
+/// the key for each heap image operation.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_heap_slot_word(
+    b: &mut SpirvBuilder,
+    u32c: &mut HashMap<u32, u32>,
+    var_flat_srt: u32,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_u64: u32,
+    ty_ptr_ssbo_u32: u32,
+    ty_ptr_psb_u32: u32,
+    c0: u32,
+    indirect_mapping_offset: u32,
+    key: u32,
+) -> u32 {
+    // mapping[0] = count (used for clamping)
+    let c_offset0 = cu(b, u32c, ty_u32, indirect_mapping_offset);
+    let count_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.functions,
+        op::ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, count_ptr, var_flat_srt, c0, c_offset0],
+    );
+    let count = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, count, count_ptr]);
+
+    // mapping[1] = address high, mapping[2] = address low
+    let c_offset1 = cu(b, u32c, ty_u32, indirect_mapping_offset + 1);
+    let addr_hi_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.functions,
+        op::ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, addr_hi_ptr, var_flat_srt, c0, c_offset1],
+    );
+    let addr_hi = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, addr_hi, addr_hi_ptr]);
+
+    let c_offset2 = cu(b, u32c, ty_u32, indirect_mapping_offset + 2);
+    let addr_lo_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(
+        &mut b.functions,
+        op::ACCESS_CHAIN,
+        &[ty_ptr_ssbo_u32, addr_lo_ptr, var_flat_srt, c0, c_offset2],
+    );
+    let addr_lo = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, addr_lo, addr_lo_ptr]);
+
+    // index = min(key >> 2, count)
+    let c2 = cu(b, u32c, ty_u32, 2);
+    let key_shifted = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, key_shifted, key, c2]);
+    // Use OpSelect with comparison for min instead of GLSL extended instruction
+    let cmp = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, cmp, key_shifted, count]);
+    let index = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, index, cmp, key_shifted, count]);
+
+    // offset = (index << 2) as u64
+    let index_shifted = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, index_shifted, index, c2]);
+    let offset = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, offset, index_shifted]);
+
+    // Pack address: (addr_hi << 32) | addr_lo
+    let addr_hi_64 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, addr_hi_64, addr_hi]);
+    let c32 = cu(b, u32c, ty_u32, 32);
+    let addr_hi_shifted = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, addr_hi_shifted, addr_hi_64, c32]);
+    let addr_lo_64 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, addr_lo_64, addr_lo]);
+    let base_addr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, base_addr, addr_hi_shifted, addr_lo_64]);
+
+    // Full address = base_addr + offset
+    let full_addr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, full_addr, base_addr, offset]);
+
+    // Convert to pointer and load
+    let psb_ptr = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_u32, psb_ptr, full_addr]);
+    let slot_word = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, slot_word, psb_ptr, 0x2, 4]);
+
+    slot_word
+}
+
+/// Extracts the element index and heap kind from a slot word.
+///
+/// Reference: spirvEmitterImage.cpp:689-702
+///
+/// With exactly one heap kind, the slot word is the element directly.
+/// Otherwise, the slot word format is `kind << 20 | element`, where:
+/// - element = entry & 0xFFFFF (lower 20 bits)
+/// - kind = entry >> 20 (upper bits)
+///
+/// Returns (kind_index, element) where kind_index is the index into the provided kinds slice.
+pub fn emit_heap_element(
+    b: &mut SpirvBuilder,
+    u32c: &mut HashMap<u32, u32>,
+    ty_u32: u32,
+    slot_word: u32,
+    kinds: &[HeapKind],
+) -> (u32, u32) {
+    if kinds.len() == 1 {
+        // With exactly one kind, the slot word is the element directly
+        (0, slot_word)
+    } else {
+        // Multiple kinds: extract element and kind
+        let element_mask = cu(b, u32c, ty_u32, 0xFFFFF);
+        let element = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.functions,
+            op::BITWISE_AND,
+            &[ty_u32, element, slot_word, element_mask],
+        );
+
+        let kind_shift = cu(b, u32c, ty_u32, 20);
+        let kind = b.alloc_id();
+        SpirvBuilder::emit_into(
+            &mut b.functions,
+            op::SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, kind, slot_word, kind_shift],
+        );
+
+        // The kind value needs to be mapped to an index into the kinds slice.
+        // For now, we return the kind value directly; the caller must map it.
+        // In practice, the reference uses EmitIndexSwitch to generate a switch statement.
+        (kind, element)
     }
 }

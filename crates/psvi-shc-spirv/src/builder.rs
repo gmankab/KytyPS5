@@ -205,6 +205,7 @@ pub mod deco {
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
+    pub const NON_UNIFORM: u32 = 5631;
 }
 
 /// SPIR-V built-in IDs.
