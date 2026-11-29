@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod builder;
+pub mod legalize;
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
 use psvi_shc_ir::{
@@ -1938,7 +1939,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     }
 
     SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION_END, &[]);
-    let spirv = b.finish();
+    let spirv = legalize::legalize_types(&b.finish());
 
     Ok(EmittedModule {
         spirv,

@@ -183,6 +183,8 @@ pub enum SafeReason {
     ResourceDiscovery(String),
     #[error("SPIR-V emission failed: {0}")]
     SpirvEmit(String),
+    #[error("control flow cannot be structured: {0}")]
+    Unstructured(String),
 }
 
 /// Binding layout version (ARCHITECTURE §10).

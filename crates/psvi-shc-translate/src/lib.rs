@@ -11,7 +11,7 @@ use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program, image_
 use psvi_shc_ir::{
     AccessFlags, AtomicOp, BlockId, BranchCondition, ComputeMeta, DeviceAddressAccess, FailureKind,
     IrOp, IrProgram, IrTerminator, IrType, ResourceSource, SafeReason, Stage, TerminatorKind,
-    Uniformity, ValueId, build_graph, optimize,
+    Uniformity, ValueId, build_graph, optimize, ExprOp, Graph, structurize,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -60,10 +60,12 @@ struct RegState {
     vcc: ValueId,
     exec: ValueId,
     m0: ValueId,
+    goto_vars: HashMap<u32, ValueId>,
 }
 
 #[derive(Clone, Copy)]
 enum PhiTarget {
+    Goto(u32),
     Sgpr(u32),
     Vgpr(u32),
     Scc,
@@ -92,6 +94,8 @@ struct Translator<'a> {
     m0: ValueId,
     zero_u32: ValueId,
     true_val: ValueId,
+    /// Route variables and captured branch conditions of the structured graph (Bool).
+    goto_vars: HashMap<u32, ValueId>,
 }
 
 /// Translates a decoded guest [`Program`] into an analyzed (and optionally optimized) [`IrProgram`].
@@ -99,15 +103,21 @@ pub fn translate_program(
     program: &Program,
     config: &TranslateConfig,
 ) -> Result<IrProgram, SafeReason> {
-    let graph = build_graph(program);
-    if graph.failure_kind != FailureKind::None {
-        return Err(match graph.failure_kind {
+    let native = build_graph(program);
+    if native.failure_kind != FailureKind::None {
+        return Err(match native.failure_kind {
             FailureKind::IrreducibleControlFlow => SafeReason::IrreducibleCfg {
-                block: graph.failure_block.unwrap_or(0),
+                block: native.failure_block.unwrap_or(0),
             },
-            _ => SafeReason::DecodeError(graph.failure_reason),
+            _ => SafeReason::DecodeError(native.failure_reason),
         });
     }
+    if let Some(b) = native.blocks.iter().find(|b| b.terminator.kind == TerminatorKind::IndirectBranch) {
+        return Err(SafeReason::IndirectBranch { pc: b.end_pc.saturating_sub(4) });
+    }
+    // Structured control flow: the reference translates the goto-eliminated graph
+    // (ShaderRecompiler.cpp:606, ShaderCFG.cpp:1708) and emits merges from it.
+    let graph = structurize(&native).map_err(|r| SafeReason::Unstructured(r.to_owned()))?;
 
     let mut ir = IrProgram::new(config.stage, config.shader_hash, config.wave_size);
     ir.user_data_base = config.user_data_base;
@@ -146,9 +156,20 @@ pub fn translate_program(
         m0: zero_u32,
         zero_u32,
         true_val,
+        goto_vars: HashMap::new(),
     };
 
     t.init_stage_inputs();
+    // Every route variable starts false (ShaderCFG.cpp:1131, "SSA initializes route variables to
+    // false"); defining all of them at the entry gives loop headers a phi for each.
+    {
+        let false_val = t.ir.emit(entry, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false));
+        for b in &graph.blocks {
+            for a in &b.assignments {
+                t.goto_vars.insert(a.variable, false_val);
+            }
+        }
+    }
 
     let mut exit_states: Vec<Option<RegState>> = vec![None; graph.blocks.len()];
     let mut pending_phis: Vec<PendingPhi> = Vec::new();
@@ -263,6 +284,38 @@ pub fn translate_program(
                     }
                 }
 
+                // Merge route variables
+                let mut goto_keys = BTreeSet::new();
+                for &p in &ready_preds {
+                    goto_keys.extend(exit_states[p as usize].as_ref().unwrap().goto_vars.keys().copied());
+                }
+                t.goto_vars.clear();
+                for k in goto_keys {
+                    let incoming: Vec<(BlockId, ValueId)> = ready_preds
+                        .iter()
+                        .map(|&p| {
+                            let st = exit_states[p as usize].as_ref().unwrap();
+                            (BlockId(p), st.goto_vars.get(&k).copied().unwrap_or(t.true_val))
+                        })
+                        .collect();
+                    let all_same = incoming.windows(2).all(|w| w[0].1 == w[1].1);
+                    if !is_loop_or_incomplete && all_same {
+                        t.goto_vars.insert(k, incoming[0].1);
+                    } else {
+                        let inst_idx = t.ir.blocks[bi].insts.len();
+                        let phi = t.ir.emit(bb_ids[bi], IrType::Bool, Uniformity::Varying, IrOp::Phi { incoming });
+                        t.goto_vars.insert(k, phi);
+                        if is_loop_or_incomplete {
+                            pending_phis.push(PendingPhi {
+                                block_idx: bi,
+                                inst_idx,
+                                target: PhiTarget::Goto(k),
+                                missing_preds: missing_preds.clone(),
+                            });
+                        }
+                    }
+                }
+
                 // Merge flags (scc, vcc, exec, m0)
                 let merge_flag = |t: &mut Translator<'_>,
                                   pending: &mut Vec<PendingPhi>,
@@ -330,8 +383,13 @@ pub fn translate_program(
             }
         }
 
-        for inst in &program.instructions[cfg_bb.inst_begin..cfg_bb.inst_end] {
+        for inst in program.instructions.get(cfg_bb.inst_begin..cfg_bb.inst_end).unwrap_or(&[]) {
             t.translate_inst(inst)?;
+        }
+        // Route assignments after the block's instructions (reference Translate.cpp:778-780).
+        for a in &cfg_bb.assignments {
+            let v = t.eval_expression(&graph, a.expression, 0);
+            t.goto_vars.insert(a.variable, v);
         }
         t.ir.blocks[bi].terminator = match cfg_bb.terminator.kind {
             TerminatorKind::Return => IrTerminator::Return,
@@ -339,7 +397,11 @@ pub fn translate_program(
                 cfg_bb.terminator.true_block.unwrap_or(bi as u32),
             )),
             TerminatorKind::ConditionalBranch => {
-                let cond = t.eval_branch_condition(cfg_bb.terminator.condition);
+                // Reference Translate.cpp:796-801: the structured expression, else the native one.
+                let cond = match cfg_bb.terminator.expression {
+                    Some(e) => t.eval_expression(&graph, e, 0),
+                    None => t.eval_branch_condition(cfg_bb.terminator.condition),
+                };
                 IrTerminator::CondBranch {
                     cond,
                     true_bb: BlockId(cfg_bb.terminator.true_block.unwrap_or(bi as u32)),
@@ -372,6 +434,7 @@ pub fn translate_program(
                         PhiTarget::Vcc => st.vcc,
                         PhiTarget::Exec => st.exec,
                         PhiTarget::M0 => st.m0,
+                        PhiTarget::Goto(k) => st.goto_vars.get(&k).copied().unwrap_or(t.true_val),
                     };
                     incoming.push((BlockId(pred), val));
                 }
@@ -396,6 +459,39 @@ impl Translator<'_> {
             vcc: self.vcc,
             exec: self.exec,
             m0: self.m0,
+            goto_vars: self.goto_vars.clone(),
+        }
+    }
+
+    /// Evaluates a structured-graph condition expression (reference Translate.cpp:765-777).
+    fn eval_expression(&mut self, graph: &Graph, index: u32, depth: u32) -> ValueId {
+        let Some(e) = graph.expressions.get(index as usize).copied() else { return self.true_val };
+        if depth > 64 {
+            return self.true_val;
+        }
+        let bb = self.cur_bb;
+        match e.op {
+            ExprOp::Constant => {
+                if e.lhs != 0 {
+                    self.true_val
+                } else {
+                    self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false))
+                }
+            }
+            ExprOp::Variable => match self.goto_vars.get(&e.lhs) {
+                Some(&v) => v,
+                None => self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false)),
+            },
+            ExprOp::Native => self.eval_branch_condition(e.native),
+            ExprOp::Not => {
+                let v = self.eval_expression(graph, e.lhs, depth + 1);
+                self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::BoolNot(v))
+            }
+            ExprOp::Or => {
+                let a = self.eval_expression(graph, e.lhs, depth + 1);
+                let b = self.eval_expression(graph, e.rhs, depth + 1);
+                self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::BoolOr(a, b))
+            }
         }
     }
 
@@ -407,6 +503,7 @@ impl Translator<'_> {
         self.vcc = st.vcc;
         self.exec = st.exec;
         self.m0 = st.m0;
+        self.goto_vars = st.goto_vars.clone();
     }
 
     fn init_stage_inputs(&mut self) {

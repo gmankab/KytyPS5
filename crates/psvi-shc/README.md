@@ -70,6 +70,8 @@ cargo test -p psvi-xtask --test deps
 | step | compute (5353) | pixel (3865) | vertex (327) | mesh (1230) |
 |---|---|---|---|---|
 | level 1 baseline (meter introduced) | 5351 / 452 / 0 | 3865 / 49 / 0 | 327 / 215 / 0 | 0 / 0 / 0 |
+| L2: goto-eliminating structurizer (port of the reference's) | 5352 / 512 / 0 | 3867 / 53 / 0 | 327 / 217 / 0 | 0 / 0 / 0 |
+| L2: SPIR-V type legalization (bitcast / bool<->int at uses) | 5352 / 3536 / 0 | 3868 / 1873 / 0 | 327 / 326 / 0 | 0 / 0 / 0 |
 
 ## Known semantic gaps (open)
 

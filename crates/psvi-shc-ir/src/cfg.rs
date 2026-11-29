@@ -44,6 +44,9 @@ pub struct Terminator {
     pub merge_block: Option<u32>,
     pub continue_block: Option<u32>,
     pub loop_header: bool,
+    /// Structured graphs only: index into [`Graph::expressions`] of a conditional branch's
+    /// condition (replaces `condition`).
+    pub expression: Option<u32>,
 }
 
 /// One basic block in the guest shader CFG.
@@ -59,6 +62,8 @@ pub struct BasicBlock {
     pub successors: Vec<u32>,
     pub dominators: Vec<u32>,
     pub terminator: Terminator,
+    /// Structured graphs only: route-variable assignments evaluated after the instructions.
+    pub assignments: Vec<crate::structurize::Assignment>,
 }
 
 /// A back-edge `from -> to` in the CFG.
@@ -101,6 +106,8 @@ pub struct Graph {
     pub failure_kind: FailureKind,
     pub failure_block: Option<u32>,
     pub failure_reason: String,
+    /// Structured graphs only: condition expressions (route variables, captured native conditions).
+    pub expressions: Vec<crate::structurize::ConditionExpression>,
 }
 
 impl Graph {
@@ -243,6 +250,7 @@ pub fn build_graph(program: &Program) -> Graph {
             successors: succs,
             dominators: Vec::new(),
             terminator: term,
+            assignments: Vec::new(),
         });
     }
 
@@ -260,7 +268,151 @@ pub fn build_graph(program: &Program) -> Graph {
 
     compute_dominators(&mut graph);
     compute_loops_and_merges(&mut graph);
+    compute_components(&mut graph);
     graph
+}
+
+/// Blocks reachable from the entry block.
+pub fn reachable_blocks(graph: &Graph) -> Vec<bool> {
+    let n = graph.blocks.len();
+    let mut seen = vec![false; n];
+    let mut stack = vec![graph.entry_block];
+    while let Some(b) = stack.pop() {
+        let Some(bb) = graph.blocks.get(b as usize) else { continue };
+        if seen[b as usize] {
+            continue;
+        }
+        seen[b as usize] = true;
+        stack.extend(bb.successors.iter().copied());
+    }
+    seen
+}
+
+/// Rebuilds predecessor lists from successor lists (ShaderCFG.cpp:584-593).
+pub fn rebuild_predecessors(graph: &mut Graph) {
+    let n = graph.blocks.len();
+    let mut preds = vec![Vec::<u32>::new(); n];
+    for bb in &graph.blocks {
+        for &s in &bb.successors {
+            if let Some(p) = preds.get_mut(s as usize) {
+                p.push(bb.id);
+            }
+        }
+    }
+    for (i, p) in preds.into_iter().enumerate() {
+        graph.blocks[i].predecessors = p;
+    }
+}
+
+/// Dominators, back edges, natural loops and irreducibility, without touching merge/continue
+/// targets (reference `RecomputeAnalyses`, ShaderCFG.cpp:896-901).
+pub fn recompute_analyses(graph: &mut Graph) {
+    compute_dominators(graph);
+    graph.back_edges.clear();
+    graph.natural_loops.clear();
+    let n = graph.blocks.len();
+    for b in 0..n {
+        let succs = graph.blocks[b].successors.clone();
+        for s in succs {
+            if graph.dominates(s, b as u32) {
+                graph.back_edges.push(BackEdge { from: b as u32, to: s, natural: true });
+                let mut body = BTreeSet::new();
+                body.insert(s);
+                body.insert(b as u32);
+                let mut work = vec![b as u32];
+                while let Some(cur) = work.pop() {
+                    if cur == s {
+                        continue;
+                    }
+                    for &p in &graph.blocks[cur as usize].predecessors {
+                        if body.insert(p) {
+                            work.push(p);
+                        }
+                    }
+                }
+                graph.natural_loops.push(NaturalLoop { header: s, latch: b as u32, body_blocks: body.into_iter().collect() });
+            }
+        }
+    }
+    compute_components(graph);
+}
+
+/// Irreducibility: a cyclic strongly connected component with more than one entry block
+/// (reference `ComputeComponents`, ShaderCFG.cpp:787-894; iterative Tarjan).
+fn compute_components(graph: &mut Graph) {
+    let n = graph.blocks.len();
+    let reach = reachable_blocks(graph);
+    let mut index = vec![u32::MAX; n];
+    let mut low = vec![u32::MAX; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<u32> = Vec::new();
+    let mut next_index = 0u32;
+    for root in 0..n as u32 {
+        if index[root as usize] != u32::MAX {
+            continue;
+        }
+        let mut frames: Vec<(u32, usize)> = vec![(root, 0)];
+        while let Some(&(b, _)) = frames.last() {
+            let bu = b as usize;
+            if index[bu] == u32::MAX {
+                index[bu] = next_index;
+                low[bu] = next_index;
+                next_index += 1;
+                stack.push(b);
+                on_stack[bu] = true;
+            }
+            let succs = &graph.blocks[bu].successors;
+            let top = frames.len() - 1;
+            if frames[top].1 < succs.len() {
+                let s = succs[frames[top].1];
+                frames[top].1 += 1;
+                if (s as usize) >= n {
+                    continue;
+                }
+                if index[s as usize] == u32::MAX {
+                    frames.push((s, 0));
+                } else if on_stack[s as usize] {
+                    low[bu] = low[bu].min(index[s as usize]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(p, _)) = frames.last() {
+                low[p as usize] = low[p as usize].min(low[bu]);
+            }
+            if low[bu] != index[bu] {
+                continue;
+            }
+            let mut comp = Vec::new();
+            while let Some(m) = stack.pop() {
+                on_stack[m as usize] = false;
+                comp.push(m);
+                if m == b {
+                    break;
+                }
+            }
+            comp.sort_unstable();
+            let mut cyclic = comp.len() > 1;
+            let mut entries = BTreeSet::new();
+            for &m in &comp {
+                let mb = &graph.blocks[m as usize];
+                if mb.successors.contains(&m) {
+                    cyclic = true;
+                }
+                for p in &mb.predecessors {
+                    if reach[*p as usize] && comp.binary_search(p).is_err() {
+                        entries.insert(m);
+                    }
+                }
+            }
+            if cyclic && entries.len() > 1 && !graph.irreducible {
+                graph.irreducible = true;
+                graph.failure_kind = FailureKind::IrreducibleControlFlow;
+                graph.failure_block = entries.iter().next().copied();
+                graph.failure_reason = "irreducible CFG: cyclic component has multiple entries".to_owned();
+            }
+        }
+    }
 }
 
 fn compute_dominators(graph: &mut Graph) {
@@ -270,13 +422,28 @@ fn compute_dominators(graph: &mut Graph) {
     }
     let all: Vec<u32> = (0..n as u32).collect();
     let mut doms: Vec<Vec<u32>> = vec![all; n];
-    doms[0] = vec![0];
+    let entry = graph.entry_block as usize;
+    if entry >= n {
+        return;
+    }
+    doms[entry] = vec![entry as u32];
+    // Unreachable predecessors do not constrain dominance (the reference prunes them first).
+    let reachable = reachable_blocks(graph);
+    for (b, r) in reachable.iter().enumerate() {
+        if !r {
+            doms[b] = vec![b as u32];
+        }
+    }
 
     let mut changed = true;
     while changed {
         changed = false;
-        for b in 1..n {
-            let preds = &graph.blocks[b].predecessors;
+        for b in 0..n {
+            if b == entry || !reachable[b] {
+                continue;
+            }
+            let preds: Vec<u32> =
+                graph.blocks[b].predecessors.iter().copied().filter(|&p| reachable[p as usize]).collect();
             if preds.is_empty() {
                 let single = vec![b as u32];
                 if doms[b] != single {
@@ -308,6 +475,7 @@ fn compute_dominators(graph: &mut Graph) {
 
 fn compute_loops_and_merges(graph: &mut Graph) {
     let n = graph.blocks.len();
+    let reach = reachable_blocks(graph);
     // Identify back-edges (u -> v where v dominates u).
     for b in 0..n {
         let succs = graph.blocks[b].successors.clone();
@@ -331,7 +499,7 @@ fn compute_loops_and_merges(graph: &mut Graph) {
                         continue;
                     }
                     for &p in &graph.blocks[cur as usize].predecessors {
-                        if body.insert(p) {
+                        if reach[p as usize] && body.insert(p) {
                             work.push(p);
                         }
                     }
