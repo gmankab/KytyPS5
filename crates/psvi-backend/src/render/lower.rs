@@ -806,6 +806,13 @@ impl Lowering {
         self.taint.remove_range(lo, hi);
     }
 
+    /// [`Self::host_provided`] for the page-table writes of refused ops: the host vouches that
+    /// every range later ops read holds what those writes left (it supplied the ranges with
+    /// [`Self::host_provided`]); the "all memory" taint is dropped.
+    pub fn host_provided_page_table(&mut self) {
+        self.taint.all = None;
+    }
+
     /// [`Self::host_provided`] for an image a refused op wrote (canonical base), whose contents
     /// the host supplies (a target's end image, or guest memory the texture is read from).
     pub fn host_provided_image(&mut self, base: u64) {
