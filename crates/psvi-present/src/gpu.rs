@@ -159,10 +159,11 @@ impl<'a> HostImage<'a> {
         let image = unsafe { d.create_image(&ci, None) }.map_err(vk_err("vkCreateImage"))?;
         // SAFETY: image just created on this device.
         let req = unsafe { d.get_image_memory_requirements(image) };
-        // The wrapper's allocator is not reachable from outside psvi-vk: take the first memory
-        // type the image accepts (device-local on discrete GPUs and on lavapipe). Requested:
-        // an arbitrary-format image constructor in psvi-vk.
-        let type_index = req.memory_type_bits.trailing_zeros();
+        // The wrapper's allocator is not reachable from outside psvi-vk: the first device-local
+        // memory type the image accepts. Requested: an arbitrary-format image constructor in
+        // psvi-vk.
+        let type_index =
+            psvi_vk::device_local_type_index(req.memory_type_bits, &ctx.memory_type_flags());
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(type_index);
