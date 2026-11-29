@@ -203,16 +203,16 @@ impl LabelTable {
                 previous: g.last_completion,
             });
         }
+        // 32-bit labels (drain counters) are not 56-bit timeline values: no order check.
         if let Some(&previous) = g.last_value.get(&write.address)
             && width == Width::U64
+            && !label_reached(write.value, previous)
         {
-            if !label_reached(write.value, previous) {
-                return Err(SyncError::LabelNotMonotonic {
-                    address: write.address,
-                    value: write.value,
-                    previous,
-                });
-            }
+            return Err(SyncError::LabelNotMonotonic {
+                address: write.address,
+                value: write.value,
+                previous,
+            });
         }
         g.last_completion = completion;
         g.last_value.insert(write.address, write.value);
