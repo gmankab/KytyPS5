@@ -9,3 +9,6 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+psvi-shader = { path = "../psvi-shader" }
+rustc-hash.workspace = true
+xxhash-rust.workspace = true
