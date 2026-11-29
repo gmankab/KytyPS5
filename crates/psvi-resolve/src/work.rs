@@ -570,6 +570,7 @@ impl Shared<'_> {
             None => mem,
         };
         let direct_reads = self.direct_reads && ov.is_none();
+        let mut ov_ok = true;
         let start = mark(w);
         let mut op = WorkOp {
             item,
@@ -733,7 +734,9 @@ impl Shared<'_> {
             // Borrowed from the programs (no shared refcount traffic per stage); owned only for
             // a live call-program link.
             let linked_plan: Arc<Plan>;
-            let want_fast = self.walk != WalkMode::C;
+            // The CP overlay needs the Rust walker (the x86 walker reads the SRT at guest
+            // addresses, past any reader).
+            let want_fast = self.walk != WalkMode::C || ov.is_some();
             let stored = self.programs.plan_and_fast(key_hash, want_fast);
             // Variant table: translate flags of a call program the table selects.
             let call_flags = self
@@ -892,7 +895,11 @@ impl Shared<'_> {
                     r => rust_out = Some(r),
                 }
             }
-            let use_rust = rust_out.is_some() && self.walk == WalkMode::Rust;
+            let use_rust = rust_out.is_some() && (self.walk == WalkMode::Rust || ov.is_some());
+            if ov.is_some() && !use_rust {
+                // This stage's walk did not see the overlay: its loads stay as memory gives them.
+                ov_ok = false;
+            }
             let walk: Result<rwalk::Out<'_>, String> = if use_rust {
                 op.counters.rust_walks += 1;
                 match rust_out.take() {
@@ -1312,7 +1319,7 @@ impl Shared<'_> {
             out.push_loads(&mut w.loads);
             // Serial post-pass: bytes an overlay entry visible to the op covers are CPU-known
             // (entries are cut by every later-committed shader write over them).
-            if let (Some(o), None) = (ov, &self.post) {
+            if let (Some(o), None, true) = (ov, &self.post, use_rust) {
                 let mut keep = Vec::new();
                 for r in &w.loads[loads_before..] {
                     let mut p = Vec::new();
@@ -1405,7 +1412,7 @@ impl Shared<'_> {
         op.reasons = Span32::since(&w.arena.reasons, op.reasons.start as usize);
         op.details = Span32::since(&w.details, op.details.start as usize);
         if let Some(pf) = &self.post {
-            post_facts(pf, w, &mut op, ov, upto);
+            post_facts(pf, w, &mut op, ov.filter(|_| ov_ok), upto);
         }
         w.ops.push(op);
     }

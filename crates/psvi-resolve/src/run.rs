@@ -541,7 +541,12 @@ pub fn run(
     };
     let mut segs: Vec<(usize, psvi_ir::SegmentOutput)> = Vec::new();
     psvi_scan::capture::run_capture(cap, &opts, |frame, out| {
-        if !out.groups.is_empty() || !out.snapshots.is_empty() {
+        if cfg.live_cp {
+            // The CP overlay reads each segment's write packets.
+            let mut keep = out.clone();
+            keep.user_data.clear();
+            segs.push((ops.len(), keep));
+        } else if !out.groups.is_empty() || !out.snapshots.is_empty() {
             let mut keep = out.clone();
             keep.ops.clear();
             keep.user_data.clear();
@@ -1253,7 +1258,8 @@ pub fn run(
             && [x, y, z] == *g
         {
             eprintln!(
-                "FIND op {i} oracle {:?} frame {frame} initiator {:#x}: ours {:?}; oracle {:?}",
+                "FIND op {i} pos {:?} oracle {:?} frame {frame} initiator {:#x}: ours {:?}; oracle {:?}",
+                op_pos.get(i),
                 orec.map(|r| r.ordinal),
                 d.initiator,
                 out.stages
@@ -1576,7 +1582,9 @@ pub fn run(
         let c = &stage.counters;
         let l = programs.live().stats();
         println!(
-            "VARIANT stages (variant table): {}\nCP WRITES with CPU-known data (not GPU-written): {}{}\nLIVE TRANSLATION: stages no program {}, translated-live stages {} (module not emitted {}), known programs under a new specialization {} (stored module by formula {}); live keys {}: translated {}, call programs {}, failed {} ({:.1} ms); modules emitted {} (failed {}, id != key formula {}, by serial walks {}; {:.1} ms)",
+            "CP OVERLAY: {} entries collected, now {:?} (settled, pending)\nVARIANT stages (variant table): {}\nCP WRITES with CPU-known data (not GPU-written): {}{}\nLIVE TRANSLATION: stages no program {}, translated-live stages {} (module not emitted {}), known programs under a new specialization {} (stored module by formula {}); live keys {}: translated {}, call programs {}, failed {} ({:.1} ms); modules emitted {} (failed {}, id != key formula {}, by serial walks {}; {:.1} ms)",
+            c.cp_overlay_entries,
+            stage.cp_overlay_len(),
             c.variant_stages,
             c.cp_known,
             if cfg.cp_writes_gpu {

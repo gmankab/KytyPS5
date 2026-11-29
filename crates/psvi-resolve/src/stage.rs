@@ -88,6 +88,8 @@ pub struct StageCounters {
     pub variant_stages: u64,
     /// Command-processor writes with CPU-known data (not GPU-written).
     pub cp_known: u64,
+    /// CP overlay entries collected from scan segments.
+    pub cp_overlay_entries: u64,
     /// `PSVI_WALK` counters (see `work::OpCounters`).
     pub rust_walks: u64,
     pub rust_fallback: u64,
@@ -367,7 +369,22 @@ impl<'p> ResolveStage<'p> {
     pub fn add_segment(&mut self, out: &SegmentOutput) {
         self.snapshots.add_segment(out);
         if self.cp_overlay {
-            self.ov_pending.extend(crate::overlay::collect(out));
+            let v = crate::overlay::collect(out);
+            if let Some(t) = std::env::var("PSVI_OV_TRACE")
+                .ok()
+                .and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok())
+            {
+                for e in v.iter().filter(|e| e.address <= t && t < e.end()) {
+                    eprintln!(
+                        "OVTRACE entry pos {:?} {:#x}+{}",
+                        e.pos,
+                        e.address,
+                        e.data.len()
+                    );
+                }
+            }
+            self.counters.cp_overlay_entries += v.len() as u64;
+            self.ov_pending.extend(v);
         }
     }
 
@@ -1341,6 +1358,17 @@ impl<'p> ResolveStage<'p> {
                 self.dirty.add_clipped(r.address, r.bytes, &self.cpu_only);
                 if self.cp_overlay {
                     let pos = (it.id.segment, it.id.op);
+                    if let Some(t) = std::env::var("PSVI_OV_TRACE")
+                        .ok()
+                        .and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok())
+                        && r.address <= t
+                        && t < r.address + r.bytes
+                    {
+                        eprintln!(
+                            "OVTRACE cut by op {:?} write {:#x}+{:#x}",
+                            pos, r.address, r.bytes
+                        );
+                    }
                     self.ov_settled.remove(r.address, r.address + r.bytes);
                     self.ov_pending.retain(|e| {
                         !(e.pos < pos && e.address < r.address + r.bytes && r.address < e.end())
