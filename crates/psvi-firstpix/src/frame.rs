@@ -21,7 +21,7 @@ use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, Role};
 use psvi_vk::{Buffer, BufferDesc, Context, ContextConfig, DevicePolicy, Image, ImageDesc, ImageView, MemoryClass, ViewDesc};
 
-use crate::bind::{self, ARENA, Arena, GuestRead};
+use crate::bind::{self, ARENA, Arena, FAULT_BUFFER, GuestRead, PAGE_TABLE};
 use crate::gold::{self, StartSource};
 use crate::modules::Modules;
 use crate::pipes::{self, Pipes};
@@ -47,6 +47,10 @@ pub struct RunConfig {
     /// Timing runs after the verified run (0 = none): the frame is submitted again this many
     /// times with per-node GPU timestamps; the first is dropped, the median reported.
     pub repeat: usize,
+    /// Guest pages (16 KiB) read by device address that an earlier run reported as page-table
+    /// faults: copied into the arena and mapped (the reference maps such pages after their
+    /// fault, for later frames). Written by every run to `<out>/page-faults.txt`.
+    pub bda_pages: Vec<u64>,
     /// Whole-frame mode: `from`..=`pass` are all passes of this frame; only the frame-start GPU
     /// state and guest memory are inputs, every pass is compared, passes that cannot run are
     /// skipped and their targets taken from golden (counted as assisted).
@@ -265,6 +269,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         /// Program hash (PS, else VS; CS), as the reference's GPU timing keys regions.
         program: u64,
         resolve_ns: u64,
+        /// Reads memory through the address page table.
+        page_table: bool,
         /// Mesh draw push data (dwords 0..5), the index address resolved at device time.
         mesh: Option<MeshPush>,
         /// Indirect-buffer mesh modules: arena offset of the 6-dword parameter block whose
@@ -303,6 +309,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut descs = Vec::new();
             let mut push = vec![0u32; 32];
             let mut any_push = false;
+            let mut page_table = false;
             let mut buffers = Vec::new();
             let mut stage_ids = [0u64; 4];
             let mut rect = Vec::new();
@@ -353,6 +360,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     push[off..off + words.len()].copy_from_slice(words);
                     any_push = true;
                 }
+                page_table |= sd.page_table;
                 descs.extend(sd.descs);
                 buffers.extend(sd.buffers);
             }
@@ -475,7 +483,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             dispatch = None;
                             req = pipes::graphics_request(key, &rect);
                             st = Some(dec);
-                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, mesh_params: indirect_params }));
+                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
                             return Err(Error::Stage(format!("op {}: fast-launch mesh draw with indices (reference: not implemented)", po.ordinal)));
@@ -501,7 +509,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         req = pipes::graphics_request(key, &rect);
                         st = Some(dec);
                         let _ = object_id;
-                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, mesh_params: indirect_params }));
+                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
                     }
                     draw_args = Some(match d.kind {
                         DrawKind::IndexAuto { vertex_count } => {
@@ -569,7 +577,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
                 ));
             }
-            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, mesh_params: indirect_params }));
+            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
         })();
         match r {
             Ok(Some(p)) => preps.push(p),
@@ -581,6 +589,23 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             Err(e) => return Err(e),
         }
+    }
+    // Pages an earlier run saw faulting (device-address reads of unmapped pages).
+    if preps.iter().any(|p| p.page_table) && !cfg.bda_pages.is_empty() {
+        let mut added = 0;
+        for &pg in &cfg.bda_pages {
+            let page = 1u64 << PT.page_bits;
+            let a = pg & !(page - 1);
+            if arena.find_guest(a, page).is_some() {
+                continue;
+            }
+            let mut buf = vec![0u8; page as usize];
+            if mem.read(a, &mut buf) {
+                arena.put_guest(a, &buf);
+                added += 1;
+            }
+        }
+        rep.line(format!("page table: {added} pages from earlier faults copied into the arena"));
     }
     // GPU safety: CPU-side caps of every guest-derived count (frame mode: the pass is skipped).
     let mut refused: Vec<(usize, String)> = Vec::new();
@@ -642,13 +667,18 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             return Err(Error::Stage(format!("kernel log reports GPU trouble before the run, not starting: {h:?}")));
         }
     }
-    let ctx = Context::new(&ContextConfig {
-        app_name: "psvi-firstpix".into(),
-        policy: if cfg.real_gpu { DevicePolicy::RealGpuIfAllowed } else { DevicePolicy::CpuOnly },
-        validation: cfg.validation,
-        print_validation: true,
-        sync_validation: false,
-    })
+    // Robust buffer/image access as the reference's device enables it (out-of-range reads give
+    // zero, e.g. page-table entries past the table this harness sizes to the frame's pages).
+    let ctx = Context::with_options(
+        &ContextConfig {
+            app_name: "psvi-firstpix".into(),
+            policy: if cfg.real_gpu { DevicePolicy::RealGpuIfAllowed } else { DevicePolicy::CpuOnly },
+            validation: cfg.validation,
+            print_validation: true,
+            sync_validation: false,
+        },
+        &psvi_vk::DeviceOptions { robust_buffer_access2: true, robust_image_access2: true, ..Default::default() },
+    )
     .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
     rep.line(format!("device: {} ({}), validation {}, mesh shaders {}", ctx.caps().device_name, ctx.caps().driver_name, cfg.validation, ctx.mesh_shader().is_some()));
     if cfg.real_gpu && ctx.caps().is_cpu {
@@ -704,6 +734,14 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             ab.write(0, &arena.bytes).map_err(|e| Error::Stage(format!("arena write: {e}")))?;
         }
         res.set_buffer(ARENA, BufferEntry { raw: ab.raw(), size: arena_size, host_readable: true });
+        // Address page table over the arena's guest copies, sized to the pages the frame maps.
+        let pt = if preps.iter().any(|p| p.page_table) { Some(page_table(&ctx, &arena, arena_address, arena_size)?) } else { None };
+        if let Some(pt) = &pt {
+            res.set_buffer(PAGE_TABLE, BufferEntry { raw: pt.table.raw(), size: pt.table_bytes, host_readable: true });
+            res.set_buffer(FAULT_BUFFER, BufferEntry { raw: pt.faults.raw(), size: pt.fault_bytes, host_readable: true });
+            rep.line(format!("page table: {} pages mapped, {} KiB table, {} pages over the window cap", pt.mapped, pt.table_bytes / 1024, pt.unmapped));
+        }
+        let mut seen_faults: u64 = 0;
         keep_bufs.push(ab);
 
         // Targets (the run's list: TARGET_ID0 + index); depth and stencil share one image.
@@ -881,7 +919,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
         let t_plan = Instant::now();
-        submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, None, "setup")?;
+        submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, false, "setup")?;
         let mut plan_ns = t_plan.elapsed().as_nanos() as u64;
         let mut worker_ns = 0u64;
         let mut wall_ns = 0u64;
@@ -942,7 +980,15 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             for p in preps.iter().filter(|p| p.chain == ci && skipped[ci].is_none()) {
                 let slot = slots.iter().position(|s| *s == p.req).expect("slot") as u32;
                 let dstart = ri.descs.len() as u32;
-                ri.descs.extend_from_slice(&p.descs);
+                ri.descs.extend(p.descs.iter().map(|d| {
+                    let mut d = *d;
+                    if let DescKind::Buffer { res: r @ (PAGE_TABLE | FAULT_BUFFER), range, .. } = &mut d.kind
+                        && *range == crate::bind::WHOLE
+                    {
+                        *range = pt.as_ref().map_or(16, |pt| if *r == PAGE_TABLE { pt.table_bytes } else { pt.fault_bytes });
+                    }
+                    d
+                }));
                 let descs = Span { start: dstart, len: p.descs.len() as u32 };
                 let pstart = ri.push.len() as u32;
                 let mut pw = p.push.clone();
@@ -957,6 +1003,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let push = Span { start: pstart, len: p.push.len() as u32 };
                 let sh = if p.compute { shader::COMPUTE } else { shader::PRE_RASTER | shader::FRAGMENT };
                 let mut acc: Vec<Access> = Vec::new();
+                if p.page_table && let Some(pt) = &pt {
+                    // Device-address accesses can reach any mapped arena byte, and set fault bits.
+                    acc.push(Access { res: PAGE_TABLE, range: Range::Buffer { offset: 0, len: pt.table_bytes }, kind: AccessKind::Read, usage: Usage::Storage, shader: sh, flags: access_flags::CPU_ONLY });
+                    acc.push(Access { res: FAULT_BUFFER, range: Range::Buffer { offset: 0, len: pt.fault_bytes }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: sh, flags: 0 });
+                    acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: sh, flags: 0 });
+                }
                 // Arena: one read access over the whole arena for host-written words, plus exact
                 // read/write accesses for written guest buffers.
                 acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Storage, shader: sh, flags: access_flags::CPU_ONLY });
@@ -994,7 +1046,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         acc.push(Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Vertex, shader: 0, flags: acc[0].flags });
                     }
                     let target_idx = p.chain as u32;
-                    let depth = if tsets[p.chain].depth.is_some() { if s.depth_write { DepthUse::ReadWrite } else { DepthUse::ReadOnly } } else { DepthUse::None };
+                    // Always read-write when the pass has a depth target: the dynamic state masks writes,
+                    // and read-only attachment layouts disagreed with the planner's layout state
+                    // across batches (validation: oldLayout mismatch after a read-only pass).
+                    let depth = if tsets[p.chain].depth.is_some() { DepthUse::ReadWrite } else { DepthUse::None };
                     push_op(
                         &mut pi,
                         &mut ri,
@@ -1048,8 +1103,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 readbacks.push(rb);
             }
             let t_plan = Instant::now();
-            let pool = if frame_mode { Some(stage.timing_pool(&plan).map_err(|e| Error::Stage(format!("timing pool: {e}")))?) } else { None };
-            let fr = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, pool.as_ref(), &format!("pass {}", cp.pass))?;
+            let (fr, pool) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, frame_mode, &format!("pass {}", cp.pass))?;
             plan_ns += t_plan.elapsed().as_nanos() as u64 - fr.wall_ns;
             worker_ns += fr.worker_ns;
             wall_ns += fr.wall_ns;
@@ -1108,6 +1162,22 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
             drop(readbacks);
             drop(pass_bufs);
+            if let Some(pt) = &pt {
+                let (n, first, pages) = pt.faults_set()?;
+                if let (Some(dir), true) = (&cfg.out, n > seen_faults) {
+                    let _ = std::fs::create_dir_all(dir);
+                    let mut all: Vec<u64> = cfg.bda_pages.iter().copied().chain(pages.iter().copied()).collect();
+                    all.sort_unstable();
+                    all.dedup();
+                    let txt: String = all.iter().map(|p| format!("{p:#x}\n")).collect();
+                    let _ = std::fs::write(dir.join("page-faults.txt"), txt);
+                }
+                if n > seen_faults {
+                    outcome.bda_faults = n - seen_faults;
+                    rep.line(format!("  pass {}: {} new page-table faults (unmapped pages read by device address; first {first:#x})", cp.pass, n - seen_faults));
+                    seen_faults = n;
+                }
+            }
             rep.passes.push(outcome);
             last = Some((pi, ri, std::mem::take(&mut plan)));
         }
@@ -1171,6 +1241,98 @@ pub struct PassOutcome {
     pub programs: Vec<(u64, f64)>,
     /// Device-local memory in use after the pass, bytes.
     pub vram: u64,
+    /// New page-table faults (unmapped guest pages the pass read by device address).
+    pub bda_faults: u64,
+}
+
+/// The page table and fault bitmap of a run.
+struct PageTableBufs {
+    table: Buffer,
+    faults: Buffer,
+    table_bytes: u64,
+    fault_bytes: u64,
+    mapped: u64,
+    unmapped: u64,
+}
+
+/// The reference layout of the translated shaders' page table (psvi-cache `PageTableLayout`).
+const PT: psvi_cache::buffers::PageTableLayout = psvi_cache::buffers::PageTableLayout::REFERENCE;
+
+impl PageTableBufs {
+    /// Fault bits set so far and the guest address of the first.
+    fn faults_set(&self) -> Result<(u64, u64, Vec<u64>), Error> {
+        let b = self.faults.read(0, self.fault_bytes).map_err(|e| Error::Stage(format!("fault buffer read: {e}")))?;
+        let mut n = 0u64;
+        let mut pages = Vec::new();
+        for (i, w) in b.chunks_exact(8).enumerate() {
+            let mut v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            n += u64::from(v.count_ones());
+            while v != 0 && pages.len() < 1 << 16 {
+                let bit = u64::from(v.trailing_zeros());
+                let page = i as u64 * 64 + bit;
+                if page < PT.pages() {
+                    pages.push(PT.guest_address(page));
+                }
+                v &= v - 1;
+            }
+        }
+        Ok((n, pages.first().copied().unwrap_or(0), pages))
+    }
+}
+
+/// Largest page table this harness creates (the reference's always covers 1.5 TiB of guest space
+/// in 768 MiB; here the table ends at the highest mapped page, so a frame whose buffers lie only in
+/// the lower window gets a few MiB, one with buffers in the extended window ~520 MiB);
+/// `PSVI_PAGE_TABLE_MAX_MIB` lowers the cap. Pages past the table read as unmapped (robust
+/// access gives zero) and set their fault bit.
+fn page_table_cap() -> u64 {
+    std::env::var("PSVI_PAGE_TABLE_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(768) << 20
+}
+
+/// Maps every 16 KiB guest page of the arena's guest copies to its arena device address. A page
+/// is mapped only when the whole page window lies inside the arena (an address outside the copy
+/// but inside its page then reads other arena bytes, never memory outside the buffer).
+fn page_table(ctx: &Context, arena: &Arena, arena_address: u64, arena_size: u64) -> Result<PageTableBufs, Error> {
+    let page = 1u64 << PT.page_bits;
+    let mut entries: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    for &(a, n, o) in arena.guest_copies() {
+        let (Some(p0), Some(p1)) = (PT.page_index(a), PT.page_index(a + n.max(1) - 1)) else { continue };
+        for p in p0..=p1 {
+            let start = PT.guest_address(p);
+            let Some(rel) = (o + start).checked_sub(a) else { continue };
+            if rel + page <= arena_size {
+                entries.entry(p).or_insert(arena_address + rel);
+            }
+        }
+    }
+    let cap_pages = page_table_cap() / 8;
+    let unmapped = entries.range(cap_pages..).count() as u64;
+    let max = entries.range(..cap_pages).next_back().map_or(0, |(p, _)| *p);
+    let table_bytes = ((max + 1) * 8).next_multiple_of(64 << 10);
+    let e = |w: &str, x: psvi_vk::VkError| Error::Stage(format!("{w}: {x}"));
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+    let mut table = Buffer::new(ctx, &BufferDesc { name: "page-table", size: table_bytes, usage, class: MemoryClass::Upload }).map_err(|x| e("page table", x))?;
+    let zero = vec![0u8; 1 << 20];
+    let mut off = 0;
+    while off < table_bytes {
+        let n = (table_bytes - off).min(zero.len() as u64);
+        table.write(off, &zero[..n as usize]).map_err(|x| e("page table write", x))?;
+        off += n;
+    }
+    let mut mapped = 0;
+    for (&p, &addr) in entries.range(..cap_pages) {
+        table.write(p * 8, &addr.to_le_bytes()).map_err(|x| e("page table write", x))?;
+        mapped += 1;
+    }
+    let fault_bytes = PT.fault_bitmap_bytes();
+    let mut faults = Buffer::new(ctx, &BufferDesc { name: "page-faults", size: fault_bytes, usage, class: MemoryClass::Readback }).map_err(|x| e("fault buffer", x))?;
+    let mut off = 0;
+    while off < fault_bytes {
+        let n = (fault_bytes - off).min(zero.len() as u64);
+        faults.write(off, &zero[..n as usize]).map_err(|x| e("fault buffer write", x))?;
+        off += n;
+    }
+    Ok(PageTableBufs { table, faults, table_bytes, fault_bytes, mapped, unmapped })
 }
 
 /// CPU time of the run's stages.
@@ -1194,13 +1356,14 @@ fn submit_batch(
     res: &ResourceTable,
     src: &dyn psvi_record::pipelines::PipelineSource,
     plan: &mut Plan,
-    pool: Option<&psvi_vk::TimestampPool>,
+    timing: bool,
     label: &str,
-) -> Result<psvi_record::stage::FrameReport, Error> {
+) -> Result<(psvi_record::stage::FrameReport, Option<psvi_vk::TimestampPool>), Error> {
     ri.validate(pi.ops.len()).map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
     planner.plan(pi, plan).map_err(|e| Error::Stage(format!("{label}: plan: {e}")))?;
+    let pool = if timing { Some(stage.timing_pool(plan).map_err(|e| Error::Stage(format!("{label}: timing pool: {e}")))?) } else { None };
     let fr = stage
-        .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: None, labels: None }, pool)
+        .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: None, labels: None }, pool.as_ref())
         .map_err(|e| Error::Stage(format!("{label}: record: {e}")))?;
     if let Some(&v) = fr.batch_values.last()
         && let Err(e) = ctx.queue().wait(v, Some(Duration::from_secs(20)))
@@ -1208,7 +1371,7 @@ fn submit_batch(
         return Err(Error::Stage(format!("{label}: GPU wait failed: {e}; breadcrumbs: {:?}; VRAM in use {} MiB", stage.breadcrumbs().map(|b| b.read()), ctx.memory_budget().device_local_usage() >> 20)));
     }
     safety::host_visibility(ctx)?;
-    Ok(fr)
+    Ok((fr, pool))
 }
 
 /// `--repeat`: the last batch submitted again with per-node timestamps (median after the first).

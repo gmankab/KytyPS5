@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! `psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>]
-//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list]`
+//! [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--bda-pages FILE] [--list]`
 //!
 //! Runs golden pass N of the trace through PSVI's own stages (scan, resolve, pipelines from the
 //! shader store, descriptors, plan, record) on the device and compares every target with the
@@ -115,6 +115,10 @@ fn main() -> ExitCode {
         repeat: arg("--repeat").and_then(|v| v.parse().ok()).unwrap_or(0),
         from,
         frame,
+        bda_pages: arg("--bda-pages")
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| t.lines().filter_map(|l| u64::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok()).collect())
+            .unwrap_or_default(),
     };
     match run(&trace, &oracle, &cap, &programs, &cfg) {
         Ok(rep) => {

@@ -25,6 +25,13 @@ const RUNTIME_STRIDE: u32 = 1 << 31;
 
 /// Plan-visible id of the upload arena.
 pub const ARENA: u32 = 50;
+/// Plan-visible id of the address page table (one device address per 16 KiB guest page).
+pub const PAGE_TABLE: u32 = 51;
+/// Plan-visible id of the page-table fault bitmap.
+pub const FAULT_BUFFER: u32 = 52;
+/// Descriptor range placeholder for the page table / fault buffer (patched with the real size
+/// at device time).
+pub const WHOLE: u64 = u64::MAX;
 
 /// The per-frame upload arena.
 pub struct Arena {
@@ -58,6 +65,10 @@ impl Arena {
         let (off, range) = self.put(data);
         self.guest.push((address, n, off));
         (off, range, false)
+    }
+    /// The guest copies: (guest address, bytes, arena offset).
+    pub fn guest_copies(&self) -> &[(u64, u64, u64)] {
+        &self.guest
     }
     /// Arena offset of a guest range that is already in the arena.
     pub fn find_guest(&self, address: u64, len: u64) -> Option<u64> {
@@ -108,6 +119,8 @@ pub struct StageDescs {
     pub images: Vec<ImageReq>,
     pub samplers: Vec<SamplerReq>,
     pub notes: Vec<String>,
+    /// The module reads memory through the address page table (device addresses).
+    pub page_table: bool,
 }
 
 /// Reads guest memory (the guest map as of the op).
@@ -240,7 +253,14 @@ pub fn stage_descs(sb: &StageBinding, m: &ModFacts, arena: &mut Arena, mem: &dyn
                     out.descs.push(Desc { binding, element: e as u16, kind: DescKind::Sampler { sampler: u32::MAX } });
                 }
             }
-            KIND_GDS | KIND_SHARED_MEMORY | KIND_BDA_PAGETABLE | KIND_FAULT_BUFFER => {
+            KIND_BDA_PAGETABLE | KIND_FAULT_BUFFER => {
+                // The reference binds the whole page table / fault bitmap (descriptors.cpp
+                // CommitBindings); the buffers are created at device time.
+                let res = if kind == KIND_BDA_PAGETABLE { PAGE_TABLE } else { FAULT_BUFFER };
+                out.page_table = true;
+                out.descs.push(Desc { binding, element: 0, kind: DescKind::Buffer { res, offset: 0, range: WHOLE } });
+            }
+            KIND_GDS | KIND_SHARED_MEMORY => {
                 return Err(Error::Input(format!("slot {}: binding kind {} not wired yet", sb.slot, pl::kind_name(kind))));
             }
             k if (KIND_FIRST_IMAGE..KIND_SAMPLERS).contains(&k) => {
