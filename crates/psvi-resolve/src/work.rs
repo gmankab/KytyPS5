@@ -196,6 +196,10 @@ pub struct OpCounters {
     pub live_new_spec: u32,
     /// Stages walked with a variant plan (variant table).
     pub variant_stages: u32,
+    /// Stages whose walk program came from the persistent cache / whose cached walk fell back
+    /// to the C walker (the C plan loaded then).
+    pub cache_hits: u32,
+    pub cache_plan_loads: u32,
     /// `PSVI_WALK`: stages the Rust walker resolved / left to the C walker (uncovered, too
     /// deep) / compared with the C walker (verify) / found different.
     pub rust_walks: u32,
@@ -739,7 +743,16 @@ impl Shared<'_> {
             // The CP overlay needs the Rust walker (the x86 walker reads the SRT at guest
             // addresses, past any reader).
             let want_fast = self.walk != WalkMode::C || ov.is_some();
-            let stored = self.programs.plan_and_fast(key_hash, want_fast);
+            // Persistent walk cache (Rust walker, no detail): the C plan is loaded only when a
+            // walk falls back to the C walker.
+            let cached = (self.walk != WalkMode::C)
+                .then(|| self.programs.cached_walk(key_hash))
+                .flatten();
+            let stored = if cached.is_some() {
+                None
+            } else {
+                self.programs.plan_and_fast(key_hash, want_fast)
+            };
             // Variant table: translate flags of a call program the table selects.
             let call_flags = self
                 .programs
@@ -750,9 +763,10 @@ impl Shared<'_> {
             // Neither stored nor in the recipes: translated live on this worker (compute
             // stages; a program with GPU-selected calls stays with the serial linker).
             let live = match stored {
-                None if sd.compute.is_some() => self
-                    .programs
-                    .live_program(key_hash, key, || live_input(&sd, self.shaders, mem)),
+                None if sd.compute.is_some() && cached.is_none() => {
+                    self.programs
+                        .live_program(key_hash, key, || live_input(&sd, self.shaders, mem))
+                }
                 _ => None,
             };
             let live_plan = live.as_ref().and_then(|l| l.plan());
@@ -760,68 +774,74 @@ impl Shared<'_> {
                 .as_ref()
                 .is_some_and(|l| live_plan.is_none() && !l.is_call());
             let mut fast = None;
-            let plan: &Arc<Plan> = match (stored, live_plan) {
-                (Some((p, f)), _) => {
-                    fast = f;
-                    p
-                }
-                (None, Some(p)) => {
-                    if want_fast {
-                        fast = live.as_ref().and_then(|l| l.fast());
+            let plan: Option<&Arc<Plan>> = if let Some(c) = cached {
+                fast = Some(&c.fast);
+                op.counters.cache_hits += 1;
+                None
+            } else {
+                Some(match (stored, live_plan) {
+                    (Some((p, f)), _) => {
+                        fast = f;
+                        p
                     }
-                    op.counters.live_programs += 1;
-                    p
-                }
-                (None, None) => {
-                    let linked = if sd.compute.is_some() && !live_failed {
-                        match calls.as_deref_mut() {
-                            Some(c) => c.link(&sd, &key(), key_hash, call_flags, mem),
+                    (None, Some(p)) => {
+                        if want_fast {
+                            fast = live.as_ref().and_then(|l| l.fast());
+                        }
+                        op.counters.live_programs += 1;
+                        p
+                    }
+                    (None, None) => {
+                        let linked = if sd.compute.is_some() && !live_failed {
+                            match calls.as_deref_mut() {
+                                Some(c) => c.link(&sd, &key(), key_hash, call_flags, mem),
+                                None => {
+                                    // A call program needs the serial linker.
+                                    rollback(w, &start);
+                                    w.details.truncate(op.details.start as usize);
+                                    w.hashes.truncate(hashes_before);
+                                    let mut o = WorkOp {
+                                        item,
+                                        serial: true,
+                                        zero: op.zero,
+                                        dispatch: op.dispatch,
+                                        ..Default::default()
+                                    };
+                                    o.hashes = Span32::new(hashes_before as u32, 0);
+                                    w.ops.push(o);
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        match linked {
+                            Some((plan, link, code)) => {
+                                function_code = Some((link, code));
+                                op.counters.live_links += 1;
+                                linked_plan = plan;
+                                &linked_plan
+                            }
                             None => {
-                                // A call program needs the serial linker.
-                                rollback(w, &start);
-                                w.details.truncate(op.details.start as usize);
-                                w.hashes.truncate(hashes_before);
-                                let mut o = WorkOp {
-                                    item,
-                                    serial: true,
-                                    zero: op.zero,
-                                    dispatch: op.dispatch,
-                                    ..Default::default()
-                                };
-                                o.hashes = Span32::new(hashes_before as u32, 0);
-                                w.ops.push(o);
-                                return;
+                                op.counters.no_program += 1;
+                                w.arena.reasons.push(SafeReason::NoProgram);
+                                if self.detail {
+                                    w.details.push(StageDetail {
+                                        key: key(),
+                                        key_hash,
+                                        desc: sd,
+                                        walk: None,
+                                        plan: None,
+                                        heap: Vec::new(),
+                                        live_call: false,
+                                        checks: 0,
+                                    });
+                                }
+                                continue;
                             }
-                        }
-                    } else {
-                        None
-                    };
-                    match linked {
-                        Some((plan, link, code)) => {
-                            function_code = Some((link, code));
-                            op.counters.live_links += 1;
-                            linked_plan = plan;
-                            &linked_plan
-                        }
-                        None => {
-                            op.counters.no_program += 1;
-                            w.arena.reasons.push(SafeReason::NoProgram);
-                            if self.detail {
-                                w.details.push(StageDetail {
-                                    key: key(),
-                                    key_hash,
-                                    desc: sd,
-                                    walk: None,
-                                    plan: None,
-                                    heap: Vec::new(),
-                                    live_call: false,
-                                    checks: 0,
-                                });
-                            }
-                            continue;
                         }
                     }
-                }
+                })
             };
             // GPU-side selection (variant table, off by default): the variant translation's
             // plan replaces the default one (not for live-linked call programs).
@@ -833,7 +853,7 @@ impl Shared<'_> {
             } else {
                 None
             };
-            let plan: &Arc<Plan> = match variant.as_ref().and_then(|v| v.plan()) {
+            let plan: Option<&Arc<Plan>> = match variant.as_ref().and_then(|v| v.plan()) {
                 Some(p) => {
                     fast = if want_fast {
                         variant.as_ref().and_then(|v| v.fast())
@@ -841,7 +861,7 @@ impl Shared<'_> {
                         None
                     };
                     op.counters.variant_stages += 1;
-                    p
+                    Some(p)
                 }
                 None => plan,
             };
@@ -876,7 +896,7 @@ impl Shared<'_> {
             // uncovered plans keep the C walk).
             if function_code.is_some() {
                 linked_fast = if ov.is_some() {
-                    rwalk::lower_plan(plan).map(Arc::new)
+                    plan.and_then(|p| rwalk::lower_plan(p)).map(Arc::new)
                 } else {
                     None
                 };
@@ -918,7 +938,18 @@ impl Shared<'_> {
                     None => Err(String::new()),
                 }
             } else {
-                let c = w.scratch.walk(plan, &input);
+                // (A cached program whose Rust walk fell back: its C plan now.)
+                let p = match plan {
+                    Some(p) => Some(p),
+                    None => {
+                        op.counters.cache_plan_loads += 1;
+                        self.programs.plan(key_hash)
+                    }
+                };
+                let c = match p {
+                    Some(p) => w.scratch.walk(p, &input),
+                    None => Err(psvi_shader::Error::Argument("no plan".into())),
+                };
                 if let Some(r) = &rust_out {
                     op.counters.verify_compared += 1;
                     if let Some(what) = rwalk::same(&c, r) {
@@ -983,7 +1014,7 @@ impl Shared<'_> {
                             key_hash,
                             desc: sd,
                             walk: Some(Err(e)),
-                            plan: Some(plan.clone()),
+                            plan: plan.cloned(),
                             heap: answers,
                             live_call: function_code.is_some(),
                             checks: 0,
@@ -1128,8 +1159,12 @@ impl Shared<'_> {
             let flat_srt = Span32::since(&a.words, words_before);
             // Access of walk-appended resources is their indirect root's (decoded only then).
             let (bufs, imgs, smps) = (out.buffers(), out.images(), out.samplers());
-            let bacc = plan.buffer_access();
-            let iacc = plan.image_access();
+            let (bacc, iacc): (&[psvi_shader::Access], &[psvi_shader::Access]) =
+                match (plan, cached) {
+                    (Some(p), _) => (p.buffer_access(), p.image_access()),
+                    (None, Some(c)) => (&c.buffers, &c.images),
+                    (None, None) => (&[], &[]),
+                };
             let decoded = if bufs.len() > bacc.len() || imgs.len() > iacc.len() {
                 Specialization::decode(spec).ok()
             } else {
@@ -1330,9 +1365,7 @@ impl Shared<'_> {
                 let mut keep = Vec::new();
                 for r in &w.loads[loads_before..] {
                     let mut p = Vec::new();
-                    crate::overlay::uncovered(
-                        o.trust, o.pending, upto, r.address, r.bytes, &mut p,
-                    );
+                    crate::overlay::uncovered(o.trust, o.pending, upto, r.address, r.bytes, &mut p);
                     keep.extend(
                         p.into_iter()
                             .map(|(address, bytes)| GuestRange { address, bytes }),
@@ -1348,7 +1381,19 @@ impl Shared<'_> {
             });
             op_checks |= checks;
             if self.detail {
-                let mut r = out.stage(plan, self.oracle_bytes);
+                // A cached program: the Rust walk's stage from the cached access lists (its C
+                // plan only when the walk fell back to the C walker).
+                let plan = plan.or_else(|| match &out {
+                    rwalk::Out::C(_) => self.programs.plan(key_hash),
+                    rwalk::Out::R(..) => None,
+                });
+                let staged = match plan {
+                    Some(p) => Some(out.stage(p, self.oracle_bytes)),
+                    None => out.stage_access(bacc, iacc, self.oracle_bytes),
+                };
+                let Some(mut r) = staged else {
+                    continue;
+                };
                 r.module_id = module_id;
                 let answers = w.heap_log[heap_start..]
                     .iter()
@@ -1359,7 +1404,7 @@ impl Shared<'_> {
                     key_hash,
                     desc: sd,
                     walk: Some(Ok(r)),
-                    plan: Some(plan.clone()),
+                    plan: plan.cloned(),
                     heap: answers,
                     live_call: function_code.is_some(),
                     checks,

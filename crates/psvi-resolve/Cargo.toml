@@ -24,3 +24,4 @@ thiserror.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 xxhash-rust.workspace = true
+postcard.workspace = true

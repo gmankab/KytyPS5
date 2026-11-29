@@ -16,6 +16,8 @@ struct Entry {
     plan: OnceLock<Option<Arc<Plan>>>,
     /// The plan's compiled walk program (`PSVI_WALK=rust|verify`; `None`: not covered).
     fast: OnceLock<Option<Arc<psvi_walk::fast::Fast>>>,
+    /// The walk program from the persistent cache (`crate::walkcache`).
+    cached: OnceLock<Option<Arc<crate::walkcache::CachedWalk>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,12 @@ pub struct Programs {
     /// are translated with the table's flags and walked with the variant plan.
     variants: Option<crate::variant::VariantTable>,
     first_sight: FirstSight,
+    /// The persistent walk-program cache (`None`: absent, stale or `PSVI_WALK_CACHE=0`).
+    walk_cache: Option<crate::walkcache::WalkCache>,
+    /// The store file and its cache stamp (building a cache).
+    pub store_file: std::path::PathBuf,
+    pub store_stamp: Option<u64>,
+    cache_hits: std::sync::atomic::AtomicU64,
     /// Code hash -> program key hashes (prewarm by registered shader).
     by_code: HashMap<u64, Vec<u64>>,
     /// Foreground first sights (plan loaded on a non-prewarm thread) and ns spent waiting for a
@@ -57,7 +65,7 @@ pub struct Programs {
 
 /// First-sight cost counters (count, ns, max ns) per kind.
 #[derive(Default)]
-struct FirstSight([[std::sync::atomic::AtomicU64; 3]; 3]);
+struct FirstSight([[std::sync::atomic::AtomicU64; 3]; 4]);
 
 impl FirstSight {
     fn note(&self, k: usize, ns: u64) {
@@ -66,7 +74,7 @@ impl FirstSight {
         self.0[k][1].fetch_add(ns, Relaxed);
         self.0[k][2].fetch_max(ns, Relaxed);
     }
-    fn get(&self) -> [(u64, u64, u64); 3] {
+    fn get(&self) -> [(u64, u64, u64); 4] {
         use std::sync::atomic::Ordering::Relaxed;
         let g = |k: usize| {
             (
@@ -75,7 +83,7 @@ impl FirstSight {
                 self.0[k][2].load(Relaxed),
             )
         };
-        [g(0), g(1), g(2)]
+        [g(0), g(1), g(2), g(3)]
     }
 }
 
@@ -164,6 +172,7 @@ impl Programs {
     /// `dir`: a pipeline-cache directory (or a .shaders file next to the .recipes file).
     pub fn open(dir: &Path) -> Result<Self> {
         let sp = files::locate_store(dir).map_err(|e| Error::Input(e.to_string()))?;
+        let stamp = crate::walkcache::store_stamp(&sp);
         let store = Store::open(&sp)?;
         let info = store.info()?;
         let mut by_hash = HashMap::default();
@@ -172,6 +181,7 @@ impl Programs {
             src,
             plan: OnceLock::new(),
             fast: OnceLock::new(),
+            cached: OnceLock::new(),
         };
         for i in 0..info.record_count {
             let r = store.record(i)?;
@@ -230,6 +240,19 @@ impl Programs {
             recipe_progs,
             variants: None,
             first_sight: FirstSight::default(),
+            walk_cache: stamp.and_then(|st| {
+                (std::env::var("PSVI_WALK_CACHE").as_deref() != Ok("0"))
+                    .then(|| {
+                        crate::walkcache::WalkCache::open(
+                            &crate::walkcache::cache_path(&sp, st),
+                            st,
+                        )
+                    })
+                    .flatten()
+            }),
+            store_file: sp.clone(),
+            store_stamp: stamp,
+            cache_hits: Default::default(),
             by_code,
             fg_first: Default::default(),
             fg_wait_ns: Default::default(),
@@ -394,6 +417,48 @@ impl Programs {
         r
     }
 
+    /// The program's walk program from the persistent cache (decoded on first use; `None`: no
+    /// cache or not in it).
+    pub fn cached_walk(&self, key_hash: u64) -> Option<&Arc<crate::walkcache::CachedWalk>> {
+        let cache = self.walk_cache.as_ref()?;
+        let e = self.by_hash.get(&key_hash)?;
+        e.cached
+            .get_or_init(|| {
+                let t = std::time::Instant::now();
+                let r = cache.get(key_hash).map(Arc::new);
+                if r.is_some() {
+                    self.cache_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.first_sight.note(3, t.elapsed().as_nanos() as u64);
+                }
+                r
+            })
+            .as_ref()
+    }
+
+    /// Entries in the walk cache (0: none) and first sights served from it.
+    pub fn walk_cache_stats(&self) -> (usize, u64) {
+        (
+            self.walk_cache.as_ref().map_or(0, |c| c.len()),
+            self.cache_hits.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// The program's plan loaded WITHOUT keeping it (building the walk cache: the plan is
+    /// released when the caller drops it).
+    pub fn load_plan_uncached(&self, key_hash: u64) -> Option<Plan> {
+        let e = self.by_hash.get(&key_hash)?;
+        match e.src {
+            Source::Store(i) => self.store.load_plan(i).ok(),
+            Source::Recipe(i) => self
+                .recipes
+                .as_ref()
+                .and_then(|rc| rc.get(i).ok())
+                .and_then(|r| r.translate(self.profile).ok())
+                .and_then(|p| p.plan().ok()),
+        }
+    }
+
     /// Whether the program's plan is loaded (or known to fail).
     pub fn plan_loaded(&self, key_hash: u64) -> bool {
         self.by_hash
@@ -417,7 +482,7 @@ impl Programs {
 
     /// First-sight costs so far: (count, total ns, max ns) for store plan loads, recipe
     /// translations, Rust walk-program lowerings.
-    pub fn first_sight(&self) -> [(u64, u64, u64); 3] {
+    pub fn first_sight(&self) -> [(u64, u64, u64); 4] {
         self.first_sight.get()
     }
 

@@ -40,7 +40,9 @@ pub const GATE_ALWAYS: u32 = u32::MAX;
 /// Upper bound on node, operand and list sizes.
 pub const MAX_ITEMS: usize = 1 << 20;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub enum Operand {
     #[default]
     Unknown,
@@ -58,7 +60,7 @@ impl Operand {
 
 /// Strict operations (an unknown argument makes the result unknown). Names follow the
 /// reference's IR opcodes; widths are explicit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AluOp {
     /// a | b << 32
     ConstructU64,
@@ -131,7 +133,7 @@ impl AluOp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoadKind {
     /// args: low, high, offset. Address = ((high & 0xffff) << 32 | low & !3) + (offset & !3) +
     /// `offset`; unknown when the address has bits above 47.
@@ -144,7 +146,7 @@ pub enum LoadKind {
     VectorBuffer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Alu(AluOp),
     /// predicate, if-nonzero, if-zero
@@ -170,14 +172,16 @@ pub enum Op {
     Alias,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Node {
     pub op: Op,
     pub args: u32,
     pub nargs: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct Range {
     pub start: u32,
     pub len: u32,
@@ -189,7 +193,9 @@ impl Range {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct Block {
     pub condition: Operand,
     /// into `Program::lists`
@@ -200,7 +206,9 @@ pub struct Block {
     pub rechecks: Range,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct FlatRead {
     pub value: Operand,
     /// flattened-SRT word; [`INVALID`] fails the walk when reached
@@ -208,7 +216,7 @@ pub struct FlatRead {
     pub branch_only: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Source {
     pub words: [Operand; 8],
     pub count: u32,
@@ -234,7 +242,7 @@ impl Default for Source {
 
 /// How an indirect root's selector keys are read (`SelectorRead`, ShaderIR.h): field meanings
 /// as in the reference; `rows` = (source, stride), `ranks` = (source, stride, offset).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Selector {
     pub source: u32,
     pub stride: u32,
@@ -254,7 +262,9 @@ pub struct Selector {
 }
 
 /// Child pointers of a pointer table (`PointerTable`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct PointerTable {
     pub offset: u32,
     pub stride: u32,
@@ -265,7 +275,7 @@ pub struct PointerTable {
 /// An indirect descriptor (`DescriptorSource::IndirectDescriptor`): the descriptor is selected
 /// on the GPU from a table; the materialization rules read the table's candidates
 /// (ResourceMaterialization.cpp:666-1260). Source indices are checked when used.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Indirect {
     pub selector: Option<Selector>,
     pub table_maximum: Option<u32>,
@@ -289,14 +299,18 @@ pub struct Indirect {
     pub selector_group: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct Output {
     pub value: Operand,
     pub gates: Range,
 }
 
 /// A walked 32-bit value as the materialization rules read it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub enum Walked {
     /// no value given (rule not used)
     #[default]
@@ -308,7 +322,9 @@ pub enum Walked {
 }
 
 /// A buffer root: descriptor source and the facts the specialization rules need.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct BufferRoot {
     pub source: u32,
     pub formatted: bool,
@@ -329,7 +345,9 @@ pub mod image_class {
     pub const STORAGE: u32 = 2;
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct ImageRoot {
     pub source: u32,
     pub class: u32,
@@ -356,13 +374,17 @@ pub struct ImageRoot {
     pub lod_sampled: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct SamplerRoot {
     pub source: u32,
     pub gather_lod: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash,
+)]
 pub struct UniformFill {
     pub kind: u32,
     pub resource: u32,
@@ -373,7 +395,7 @@ pub struct UniformFill {
     pub values: [Walked; 4],
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Program {
     /// Every walk fails (the source plan is incomplete).
     pub always_fails: bool,

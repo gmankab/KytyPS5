@@ -86,6 +86,9 @@ pub struct StageCounters {
     pub live_emit_failed: u64,
     pub live_new_spec: u64,
     pub variant_stages: u64,
+    /// Walk-cache hits / C plans loaded for a cached program's C fallback.
+    pub cache_hits: u64,
+    pub cache_plan_loads: u64,
     /// Command-processor writes with CPU-known data (not GPU-written).
     pub cp_known: u64,
     /// CP overlay entries collected from scan segments.
@@ -1093,6 +1096,8 @@ impl<'p> ResolveStage<'p> {
         c.live_emit_failed += u64::from(o.counters.live_emit_failed);
         c.live_new_spec += u64::from(o.counters.live_new_spec);
         c.variant_stages += u64::from(o.counters.variant_stages);
+        c.cache_hits += u64::from(o.counters.cache_hits);
+        c.cache_plan_loads += u64::from(o.counters.cache_plan_loads);
         c.rust_walks += u64::from(o.counters.rust_walks);
         c.rust_fallback += u64::from(o.counters.rust_fallback);
         c.verify_compared += u64::from(o.counters.verify_compared);
@@ -1383,6 +1388,8 @@ impl<'p> ResolveStage<'p> {
         self.counters.live_emit_failed += u64::from(o.counters.live_emit_failed);
         self.counters.live_new_spec += u64::from(o.counters.live_new_spec);
         self.counters.variant_stages += u64::from(o.counters.variant_stages);
+        self.counters.cache_hits += u64::from(o.counters.cache_hits);
+        self.counters.cache_plan_loads += u64::from(o.counters.cache_plan_loads);
         self.counters.rust_walks += u64::from(o.counters.rust_walks);
         self.counters.rust_fallback += u64::from(o.counters.rust_fallback);
         self.counters.verify_compared += u64::from(o.counters.verify_compared);

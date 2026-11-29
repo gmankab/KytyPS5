@@ -30,6 +30,7 @@ pub mod stage;
 pub mod targets;
 pub mod variant;
 pub mod verify;
+pub mod walkcache;
 pub mod why;
 pub mod work;
 

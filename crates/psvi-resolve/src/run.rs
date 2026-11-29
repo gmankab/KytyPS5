@@ -1637,9 +1637,15 @@ pub fn run(
                 wait
             );
         }
+        println!(
+            "WALK CACHE: stage hits {}, C plans loaded for a fallback {}, first sights served {}",
+            c.cache_hits,
+            c.cache_plan_loads,
+            programs.walk_cache_stats().1
+        );
         let fs = programs.first_sight();
         println!(
-            "FIRST SIGHT: store plan loads {} ({:.1} ms, max {:.1} ms), recipe translations {} ({:.1} ms, max {:.1} ms), Rust lowerings {} ({:.1} ms, max {:.1} ms)",
+            "FIRST SIGHT: store plan loads {} ({:.1} ms, max {:.1} ms), recipe translations {} ({:.1} ms, max {:.1} ms), Rust lowerings {} ({:.1} ms, max {:.1} ms), walk-cache reads {} ({:.1} ms, max {:.1} ms; cache entries {})",
             fs[0].0,
             fs[0].1 as f64 / 1e6,
             fs[0].2 as f64 / 1e6,
@@ -1648,7 +1654,11 @@ pub fn run(
             fs[1].2 as f64 / 1e6,
             fs[2].0,
             fs[2].1 as f64 / 1e6,
-            fs[2].2 as f64 / 1e6
+            fs[2].2 as f64 / 1e6,
+            fs[3].0,
+            fs[3].1 as f64 / 1e6,
+            fs[3].2 as f64 / 1e6,
+            programs.walk_cache_stats().0
         );
         for (h, e) in programs.live().failures().iter().take(8) {
             println!("    live key {h:016x} failed: {e}");

@@ -233,6 +233,20 @@ impl<'a> Out<'a> {
             })),
         }
     }
+    /// [`Self::stage`] of a Rust walk with the access lists given (no C plan); `None` for a C
+    /// walk.
+    pub fn stage_access(
+        &self,
+        bacc: &[psvi_shader::Access],
+        iacc: &[psvi_shader::Access],
+        oracle_bytes: bool,
+    ) -> Option<ResolvedStage> {
+        match self {
+            Out::C(_) => None,
+            Out::R(o, _) => Some(stage_from_rust_access(o, bacc, iacc, oracle_bytes)),
+        }
+    }
+
     /// The resolved stage (verification detail).
     pub fn stage(&self, plan: &Plan, oracle_bytes: bool) -> ResolvedStage {
         match self {
@@ -257,6 +271,16 @@ fn push_desc(o: &mut Vec<u8>, d: &psvi_walk::Descriptor) {
 pub fn stage_from_rust(
     out: &psvi_walk::WalkOutput<'_>,
     plan: &Plan,
+    oracle_bytes: bool,
+) -> ResolvedStage {
+    stage_from_rust_access(out, plan.buffer_access(), plan.image_access(), oracle_bytes)
+}
+
+/// [`stage_from_rust`] with the plan's access lists given (cached walk programs).
+pub fn stage_from_rust_access(
+    out: &psvi_walk::WalkOutput<'_>,
+    access: &[psvi_shader::Access],
+    iacc: &[psvi_shader::Access],
     oracle_bytes: bool,
 ) -> ResolvedStage {
     let (b, i, s, f) = (
@@ -319,8 +343,6 @@ pub fn stage_from_rust(
     } else {
         Vec::new()
     };
-    let access = plan.buffer_access();
-    let iacc = plan.image_access();
     let root_of = |k: usize, n: usize, f: &dyn Fn(&Specialization) -> Option<u32>| {
         if k < n {
             k

@@ -54,6 +54,32 @@ fn main() {
             }
         }
         let rss2 = rss_mib();
+        if std::env::var_os("SPLIT").is_some() {
+            // Lowering split: serialize (C) / decode / lower / Fast::new (Rust), plan bytes.
+            let (mut ts, mut td, mut tl, mut tf, mut bytes, mut n) = (0f64, 0f64, 0f64, 0f64, 0usize, 0usize);
+            for &k in &keys {
+                let Some(plan) = p.plan(k) else { continue };
+                let t = Instant::now();
+                let Ok(b) = plan.serialize() else { continue };
+                ts += t.elapsed().as_secs_f64();
+                bytes += b.bytes().len();
+                let t = Instant::now();
+                let Ok(d) = psvi_walk::old::decode::decode(b.bytes()) else { continue };
+                td += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let Ok(prog) = psvi_walk::old::lower(&d) else { continue };
+                tl += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let _f = psvi_walk::fast::Fast::new(prog);
+                tf += t.elapsed().as_secs_f64();
+                n += 1;
+            }
+            let ms = |x: f64| x * 1e3 / n.max(1) as f64;
+            println!(
+                "  lowering split over {n}: serialize {:.3} ms, decode {:.3} ms, lower {:.3} ms, Fast::new {:.3} ms per plan; plan bytes mean {:.0} KiB",
+                ms(ts), ms(td), ms(tl), ms(tf), bytes as f64 / 1024.0 / n.max(1) as f64
+            );
+        }
         println!(
             "  RSS: before {rss0:.0} MiB, after plans {rss1:.0} MiB ({:.2} MiB/plan), after {lowered} lowerings {rss2:.0} MiB ({:.2} MiB/lowering)",
             (rss1 - rss0) / keys.len().max(1) as f64,
