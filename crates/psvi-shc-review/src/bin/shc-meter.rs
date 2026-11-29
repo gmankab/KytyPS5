@@ -12,7 +12,7 @@
 
 use psvi_shc::ShaderCompiler;
 use psvi_shc::ir::LayoutVersion;
-use psvi_shc_review::{OwnedRecipe, diff, interface, reason_class};
+use psvi_shc_review::{OwnedRecipe, bindable, diff, interface, our_lists, reason_class, reference_lists, reference_prefix, resource_diff};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -33,6 +33,12 @@ struct Row {
     val_reason: String,
     iface_reason: String,
     unconsumed: String,
+    /// resource lists equal to the reference module's (count, order, class, access, pairs, user data)
+    res_equal: bool,
+    res_reason: String,
+    /// bindable by the existing backend (see `psvi_shc_review::bindable`)
+    bindable: bool,
+    bind_reason: String,
 }
 
 fn spirv_val(path: &Path, words: &[u32]) -> Result<(), String> {
@@ -56,6 +62,7 @@ fn measure(
     tmp: &Path,
     keep: Option<&Path>,
     dump: Option<&Path>,
+    detail: bool,
 ) -> Row {
     let mut row = Row::default();
     let input = r.input();
@@ -71,8 +78,9 @@ fn measure(
             row.reason = format!("not compiled: {}", reason_class(e.split(" at pc ").next().unwrap_or("")));
             return row;
         }
-        Ok(Ok((_, m))) => m,
+        Ok(Ok(pm)) => pm,
     };
+    let (prog, module) = module;
     row.compiled = true;
     match spirv_val(tmp, &module.spirv) {
         Ok(()) => row.val_clean = true,
@@ -92,8 +100,26 @@ fn measure(
                 let b = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
                 let _ = fs::write(d.join(format!("{:016x}.rust.spv", r.module_id)), b(&module.spirv));
                 let _ = fs::write(d.join(format!("{:016x}.ref.spv", r.module_id)), b(refm.spirv()));
+                let _ = fs::write(d.join(format!("{:016x}.code.bin", r.module_id)), b(&r.code));
             }
-            match diff(&interface(&module.spirv), &interface(refm.spirv())) {
+            let ours = our_lists(prog.ir());
+            let theirs = reference_prefix(&reference_lists(&refm), &r.specialization);
+            if detail {
+                eprintln!("module {:016x}\n  rust      {ours:?}\n  reference {theirs:?}", r.module_id);
+                let (a, b) = (interface(&module.spirv), interface(refm.spirv()));
+                eprintln!("  spec {:?}", psvi_shader::Specialization::decode(&r.specialization));
+                eprintln!("  rust iface      {:?}\n  reference iface {:?}", a, b);
+            }
+            match resource_diff(&ours, &theirs) {
+                None => row.res_equal = true,
+                Some(d) => row.res_reason = d,
+            }
+            let (ia, ib) = (interface(&module.spirv), interface(refm.spirv()));
+            match bindable(&ia, &ib) {
+                None => row.bindable = true,
+                Some(d) => row.bind_reason = reason_class(&d),
+            }
+            match diff(&ia, &ib) {
                 None => row.iface_equal = true,
                 Some(d) => row.iface_reason = reason_class(&d),
             }
@@ -128,6 +154,7 @@ fn main() {
     if let Some(d) = &dump {
         fs::create_dir_all(d).expect("create --dump dir");
     }
+    let detail = a.iter().any(|x| x == "--resources-detail");
     let only_module = arg("--module").and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok());
     if let Some(k) = &keep {
         fs::create_dir_all(k).expect("create --keep-spv dir");
@@ -177,7 +204,7 @@ fn main() {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(r) = work.get(i) else { break };
-                    let row = measure(r, comp, st, &tmp, keep, dump);
+                    let row = measure(r, comp, st, &tmp, keep, dump, detail);
                     if let Ok(mut g) = rows.lock() {
                         g[i] = Some(row);
                     }
@@ -190,18 +217,22 @@ fn main() {
     let rows: Vec<Row> = rows.into_inner().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
 
     let mut tsv = String::from(
-        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\n",
+        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\n",
     );
-    // stage -> [modules, programs, compiled, val, iface, both]
-    let mut table: BTreeMap<&str, [usize; 6]> = BTreeMap::new();
+    // stage -> [modules, programs, compiled, val, iface, both, bindable, val+bindable]
+    let mut table: BTreeMap<&str, [usize; 8]> = BTreeMap::new();
     let mut progs: HashMap<&str, HashSet<u64>> = HashMap::new();
     let mut reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut iface_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut res_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut bind_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    // stage -> [compared, equal]
+    let mut res_table: BTreeMap<&str, [usize; 2]> = BTreeMap::new();
     for (r, row) in work.iter().zip(&rows) {
         let s = r.stage_class();
         let _ = writeln!(
             tsv,
-            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.hash,
             r.module_id,
             u8::from(row.compiled),
@@ -210,7 +241,11 @@ fn main() {
             row.reason,
             row.val_reason,
             row.iface_reason,
-            row.unconsumed
+            row.unconsumed,
+            u8::from(row.res_equal),
+            row.res_reason,
+            u8::from(row.bindable),
+            row.bind_reason
         );
         let e = table.entry(s).or_default();
         e[0] += 1;
@@ -219,24 +254,41 @@ fn main() {
         e[3] += usize::from(row.val_clean);
         e[4] += usize::from(row.iface_equal);
         e[5] += usize::from(row.val_clean && row.iface_equal);
+        e[6] += usize::from(row.bindable);
+        e[7] += usize::from(row.val_clean && row.bindable);
+        if row.compiled && !row.bindable {
+            *bind_reasons.entry((s, row.bind_reason.clone())).or_default() += 1;
+        }
         if !row.reason.is_empty() {
             *reasons.entry((s, row.reason.clone())).or_default() += 1;
+        }
+        if row.has_ref {
+            let e = res_table.entry(s).or_default();
+            e[0] += 1;
+            e[1] += usize::from(row.res_equal);
+            if !row.res_equal {
+                *res_reasons.entry((s, row.res_reason.clone())).or_default() += 1;
+            }
         }
         if row.compiled && !row.iface_equal {
             *iface_reasons.entry((s, row.iface_reason.clone())).or_default() += 1;
         }
     }
     fs::write(&out, tsv).expect("write --out");
-    println!("{:<8} {:>7} {:>8} {:>8} {:>10} {:>10} {:>8}", "stage", "modules", "programs", "compiled", "spirv-val", "interface", "both");
-    let mut tot = [0usize; 6];
+    let hdr = ["stage", "modules", "programs", "compiled", "spirv-val", "iface-eq", "val+eq", "bindable", "val+bind"];
+    println!("{:<8} {:>7} {:>8} {:>8} {:>9} {:>8} {:>7} {:>8} {:>8}", hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8]);
+    let mut tot = [0usize; 8];
+    let line = |s: &str, e: &[usize; 8]| {
+        println!("{:<8} {:>7} {:>8} {:>8} {:>9} {:>8} {:>7} {:>8} {:>8}", s, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+    };
     for (s, e) in &mut table {
         e[1] = progs.get(s).map_or(0, HashSet::len);
-        println!("{:<8} {:>7} {:>8} {:>8} {:>10} {:>10} {:>8}", s, e[0], e[1], e[2], e[3], e[4], e[5]);
-        for k in 0..6 {
+        line(s, e);
+        for k in 0..8 {
             tot[k] += e[k];
         }
     }
-    println!("{:<8} {:>7} {:>8} {:>8} {:>10} {:>10} {:>8}", "total", tot[0], tot[1], tot[2], tot[3], tot[4], tot[5]);
+    line("total", &tot);
     let top = |m: &BTreeMap<(&str, String), usize>, title: &str| {
         let mut v: Vec<_> = m.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1));
@@ -247,4 +299,10 @@ fn main() {
     };
     top(&reasons, "first failure classes (top 25):");
     top(&iface_reasons, "interface difference classes among compiled modules (top 25):");
+    println!("\nresource lists equal to the reference module's (buffers/images/samplers/pairs/user data):");
+    for (s, e) in &res_table {
+        println!("{:<8} {:>6} / {:<6} {:5.1}%", s, e[1], e[0], 100.0 * e[1] as f64 / e[0].max(1) as f64);
+    }
+    top(&res_reasons, "resource-list difference classes (top 25):");
+    top(&bind_reasons, "not-bindable classes among compiled modules (top 25):");
 }

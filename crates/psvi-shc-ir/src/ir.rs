@@ -42,9 +42,29 @@ pub enum ResourceSource {
     Fixed(u32),
 }
 
+/// A descriptor as the translator found it: where the walker reads it from, and its identity
+/// (the canonical values of its dwords). The reference identifies a resource by its descriptor
+/// dwords' values under structural equivalence (ResourceTracking.cpp AddBuffer/AddImage compare
+/// `source`, a descriptor source deduplicated with EquivalentValue, Program.cpp:97-136).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRef {
+    pub source: ResourceSource,
+    /// canonical value ids of the descriptor dwords (empty: identify by `source`)
+    pub identity: Vec<u32>,
+}
+
+impl From<ResourceSource> for ResourceRef {
+    fn from(source: ResourceSource) -> Self {
+        Self { source, identity: Vec::new() }
+    }
+}
+
 /// Discovered buffer resource binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferResource {
+    /// descriptor identity (see [`ResourceRef`])
+    #[serde(default)]
+    pub identity: Vec<u32>,
     pub id: BufferId,
     pub source: ResourceSource,
     pub access: AccessFlags,
@@ -56,6 +76,9 @@ pub struct BufferResource {
 /// Discovered image resource binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageResource {
+    /// descriptor identity (see [`ResourceRef`])
+    #[serde(default)]
+    pub identity: Vec<u32>,
     pub id: ImageId,
     pub source: ResourceSource,
     pub access: AccessFlags,
@@ -63,11 +86,19 @@ pub struct ImageResource {
     pub is_depth_compare: bool,
     pub is_cube: bool,
     pub binding_kind: u32,
+    /// reference `ImageResourceClass::Storage` (else `Sampled`)
+    pub storage: bool,
+    /// reference `ImageMipMode::Dynamic`
+    pub mip_dynamic: bool,
+    pub r128: bool,
 }
 
 /// Discovered sampler resource binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SamplerResource {
+    /// descriptor identity (see [`ResourceRef`])
+    #[serde(default)]
+    pub identity: Vec<u32>,
     pub id: SamplerId,
     pub source: ResourceSource,
     pub is_depth_compare: bool,
@@ -93,12 +124,14 @@ pub struct ResourceTable {
 impl ResourceTable {
     pub fn get_or_insert_buffer(
         &mut self,
-        source: ResourceSource,
+        r: impl Into<ResourceRef>,
         access: AccessFlags,
         scalar_only: bool,
         formatted: bool,
     ) -> BufferId {
-        if let Some(existing) = self.buffers.iter_mut().find(|b| b.source == source) {
+        let ResourceRef { source, identity } = r.into();
+        let same = |s: &ResourceSource, i: &Vec<u32>| if identity.is_empty() || i.is_empty() { *s == source } else { *i == identity };
+        if let Some(existing) = self.buffers.iter_mut().find(|b| same(&b.source, &b.identity)) {
             existing.access = existing.access.merge(access);
             existing.scalar_only &= scalar_only;
             existing.formatted |= formatted;
@@ -106,6 +139,7 @@ impl ResourceTable {
         }
         let id = BufferId(self.buffers.len() as u32);
         self.buffers.push(BufferResource {
+            identity,
             id,
             source,
             access,
@@ -116,22 +150,38 @@ impl ResourceTable {
         id
     }
 
+    /// Image resource by the reference's identity: one resource per (descriptor source,
+    /// resource class, dimension, mip mode, depth compare, r128, atomic64)
+    /// (ResourceTracking.cpp:5638-5676 AddImage). The class follows the access: stores and
+    /// atomics are storage images, loads/samples/gathers/queries sampled ones
+    /// (ValueOpcodes.cpp:231-262).
+    #[allow(clippy::too_many_arguments)]
     pub fn get_or_insert_image(
         &mut self,
-        source: ResourceSource,
+        r: impl Into<ResourceRef>,
         access: AccessFlags,
         dimension: ImageDimension,
         is_depth_compare: bool,
         is_cube: bool,
+        mip_dynamic: bool,
+        r128: bool,
     ) -> ImageId {
-        if let Some(existing) = self.images.iter_mut().find(|img| img.source == source) {
+        let ResourceRef { source, identity } = r.into();
+        let same = |s: &ResourceSource, i: &Vec<u32>| if identity.is_empty() || i.is_empty() { *s == source } else { *i == identity };
+        let storage = access.written || access.atomic;
+        if let Some(existing) = self.images.iter_mut().find(|img| {
+            same(&img.source, &img.identity)
+                && img.storage == storage
+                && img.dimension == dimension
+                && img.mip_dynamic == mip_dynamic
+                && img.is_depth_compare == is_depth_compare
+                && img.r128 == r128
+        }) {
             existing.access = existing.access.merge(access);
-            existing.is_depth_compare |= is_depth_compare;
             existing.is_cube |= is_cube;
             return existing.id;
         }
         let id = ImageId(self.images.len() as u32);
-        // Compute v0 binding kind (matches `psvi-pipeline::layout.rs`).
         let dim_offset = match dimension {
             ImageDimension::Dim1D => 0,
             ImageDimension::Dim1DArray => 1,
@@ -142,7 +192,7 @@ impl ResourceTable {
             ImageDimension::Dim3D => 6,
             ImageDimension::Unknown => 2,
         };
-        let binding_kind = if access.written || access.atomic {
+        let binding_kind = if storage {
             29 + dim_offset.min(6)
         } else if is_depth_compare {
             22 + dim_offset
@@ -150,6 +200,7 @@ impl ResourceTable {
             1 + dim_offset
         };
         self.images.push(ImageResource {
+            identity,
             id,
             source,
             access,
@@ -157,21 +208,27 @@ impl ResourceTable {
             is_depth_compare,
             is_cube,
             binding_kind,
+            storage,
+            mip_dynamic,
+            r128,
         });
         id
     }
 
     pub fn get_or_insert_sampler(
         &mut self,
-        source: ResourceSource,
+        r: impl Into<ResourceRef>,
         is_depth_compare: bool,
     ) -> SamplerId {
-        if let Some(existing) = self.samplers.iter_mut().find(|s| s.source == source) {
+        let ResourceRef { source, identity } = r.into();
+        let same = |s: &ResourceSource, i: &Vec<u32>| if identity.is_empty() || i.is_empty() { *s == source } else { *i == identity };
+        if let Some(existing) = self.samplers.iter_mut().find(|s| same(&s.source, &s.identity)) {
             existing.is_depth_compare |= is_depth_compare;
             return existing.id;
         }
         let id = SamplerId(self.samplers.len() as u32);
         self.samplers.push(SamplerResource {
+            identity,
             id,
             source,
             is_depth_compare,

@@ -258,3 +258,225 @@ pub fn reason_class(s: &str) -> String {
     }
     out.chars().take(110).collect()
 }
+
+/// Reference image dimension number (`Decoder::ImageDimension`, ShaderDecoder.h:845-854) of ours.
+pub fn ref_dimension(d: psvi_shc::decode::ImageDimension) -> u32 {
+    use psvi_shc::decode::ImageDimension as D;
+    match d {
+        D::Unknown => 0,
+        D::Dim1D => 1,
+        D::Dim1DArray => 2,
+        D::Dim2D => 3,
+        D::Dim3D => 4,
+        D::Dim2DArray => 5,
+        D::Dim2DMsaa => 6,
+        D::Dim2DMsaaArray => 7,
+    }
+}
+
+/// Resource lists of one module in comparable form (reference `ShaderInfo` fields that decide
+/// the interface: ShaderIR.h:184-252, spirvEmitterModule.cpp:235-299).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResourceLists {
+    /// per buffer: (read, written, atomic)
+    pub buffers: Vec<(bool, bool, bool)>,
+    /// per image: (resource class 1 sampled / 2 storage, dimension, read, written, atomic, depth compare)
+    pub images: Vec<(u32, u32, bool, bool, bool, bool)>,
+    pub samplers: usize,
+    /// (image, sampler) pairs
+    pub sampled_pairs: Vec<(u32, u32)>,
+    /// user-data registers read as shader data (relative to the user-data base)
+    pub user_data: Vec<u32>,
+}
+
+/// The reference module's lists (module accessors of `psvi-shader`).
+pub fn reference_lists(m: &psvi_shader::Module) -> ResourceLists {
+    use psvi_shader as r;
+    let f = |flags: u32, bit: u32| flags & bit != 0;
+    ResourceLists {
+        buffers: m
+            .buffers()
+            .iter()
+            .map(|b| (f(b.flags, r::BUFFER_READ), f(b.flags, r::BUFFER_WRITTEN), f(b.flags, r::BUFFER_ATOMIC)))
+            .collect(),
+        images: m
+            .images()
+            .iter()
+            .map(|i| {
+                (
+                    i.resource_class,
+                    i.dimension,
+                    f(i.flags, r::IMAGE_READ),
+                    f(i.flags, r::IMAGE_WRITTEN),
+                    f(i.flags, r::IMAGE_ATOMIC),
+                    f(i.flags, r::IMAGE_DEPTH_COMPARE),
+                )
+            })
+            .collect(),
+        samplers: m.samplers().len(),
+        sampled_pairs: m.sampled_pairs().iter().map(|p| (p.image, p.sampler)).collect(),
+        user_data: m.user_data_registers().to_vec(),
+    }
+}
+
+/// This compiler's lists from its resource table.
+pub fn our_lists(ir: &psvi_shc::ir::IrProgram) -> ResourceLists {
+    let t = &ir.resources;
+    let mut user_data: Vec<u32> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| if let psvi_shc::ir::IrOp::GetUserData(r) = i.op { Some(r) } else { None })
+        .collect();
+    user_data.sort_unstable();
+    user_data.dedup();
+    ResourceLists {
+        buffers: t.buffers.iter().map(|b| (b.access.read, b.access.written, b.access.atomic)).collect(),
+        images: t
+            .images
+            .iter()
+            .map(|i| {
+                (
+                    if i.storage { 2 } else { 1 },
+                    ref_dimension(i.dimension),
+                    i.access.read,
+                    i.access.written,
+                    i.access.atomic,
+                    i.is_depth_compare,
+                )
+            })
+            .collect(),
+        samplers: t.samplers.len(),
+        sampled_pairs: t.sampled_pairs.iter().map(|(i, s)| (i.0, s.0)).collect(),
+        user_data,
+    }
+}
+
+/// First difference between our resource lists and the reference's, as a reason class.
+pub fn resource_diff(pr: &ResourceLists, rf: &ResourceLists) -> Option<String> {
+    let cmp = |what: &str, a: usize, b: usize| {
+        format!("{what} count {}", match a.cmp(&b) {
+            std::cmp::Ordering::Less => "lower",
+            std::cmp::Ordering::Greater => "higher",
+            std::cmp::Ordering::Equal => "equal",
+        })
+    };
+    if pr.buffers.len() != rf.buffers.len() {
+        return Some(cmp("buffer", pr.buffers.len(), rf.buffers.len()));
+    }
+    if pr.images.len() != rf.images.len() {
+        return Some(cmp("image", pr.images.len(), rf.images.len()));
+    }
+    if pr.samplers != rf.samplers {
+        return Some(cmp("sampler", pr.samplers, rf.samplers));
+    }
+    if let Some((a, b)) = pr.buffers.iter().zip(&rf.buffers).find(|(a, b)| a != b) {
+        return Some(format!("buffer access differs (rust rwa {a:?}, reference {b:?})"));
+    }
+    if let Some((a, b)) = pr.images.iter().zip(&rf.images).find(|(a, b)| a != b) {
+        return Some(if a.0 != b.0 {
+            "image resource class differs".into()
+        } else if a.1 != b.1 {
+            "image dimension differs".into()
+        } else if a.5 != b.5 {
+            "image depth-compare differs".into()
+        } else {
+            "image access differs".into()
+        });
+    }
+    if pr.sampled_pairs != rf.sampled_pairs {
+        return Some("sampled pairs differ".into());
+    }
+    if pr.user_data.len() != rf.user_data.len() {
+        return Some(cmp("user-data register", pr.user_data.len(), rf.user_data.len()));
+    }
+    if pr.user_data != rf.user_data {
+        return Some("user-data registers differ".into());
+    }
+    None
+}
+
+/// Resources of the reference's translation before specialization: the specialization appends
+/// copies of indirect roots (ResourceMaterialization.cpp:2316-2321, :2342-2347, :2382-2388) and
+/// the sampler plan appends per-class sampler copies (:2400-2412); roots point to themselves.
+/// Truncates `rf` to the translated prefix.
+pub fn reference_prefix(rf: &ResourceLists, spec: &[u8]) -> ResourceLists {
+    let Ok(s) = psvi_shader::Specialization::decode(spec) else { return rf.clone() };
+    fn first_copy(roots: impl Iterator<Item = u32>) -> Option<usize> {
+        roots.enumerate().find(|&(i, r)| r != u32::MAX && (r as usize) < i).map(|(i, _)| i)
+    }
+    let nb = first_copy(s.buffers.iter().map(|b| b.indirect_root)).unwrap_or(rf.buffers.len());
+    let ni = first_copy(s.images.iter().map(|b| b.indirect_root)).unwrap_or(rf.images.len());
+    let ns = first_copy(s.samplers.iter().map(|b| b.indirect_root)).unwrap_or(s.samplers.len());
+    let mut out = rf.clone();
+    out.buffers.truncate(nb);
+    out.images.truncate(ni);
+    out.samplers = out.samplers.min(ns);
+    out.sampled_pairs.retain(|p| (p.0 as usize) < ni);
+    out
+}
+
+/// Splits one variable signature into (type without the outer array length, array length).
+fn split_array(v: &str) -> (&str, Option<u32>) {
+    if let Some(stripped) = v.strip_suffix(']') {
+        if let Some(p) = stripped.rfind('[') {
+            if let Ok(n) = stripped[p + 1..].parse::<u32>() {
+                return (&v[..p], Some(n));
+            }
+        }
+    }
+    (v, None)
+}
+
+/// Whether the module is BINDABLE by the existing backend, which fills the reference's fixed
+/// binding scheme for the stored module: every descriptor we declare sits at a (set, binding)
+/// the reference module declares, with the same descriptor type (storage class, element type,
+/// image type), an array no longer than the reference's, and only variables (aliases) the
+/// reference also declares there; a push block, if declared, has the reference's members at
+/// the reference's offsets (a prefix is fine); every stage input/output at a location exists in
+/// the reference with the same type (built-in inputs may be omitted or added; built-in outputs
+/// must exist in the reference). Returns the first reason it is not, as a class.
+pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
+    for (k, v) in &pr.descriptors {
+        let Some(r) = rf.descriptors.get(k) else {
+            return Some(format!("binding (set {}, kind {}) not bound by the backend", k.0, k.1 % 58));
+        };
+        let rvars: Vec<(&str, Option<u32>)> = r.split(" + ").map(split_array).collect();
+        for var in v.split(" + ") {
+            let (ty, n) = split_array(var);
+            let Some(&(_, rn)) = rvars.iter().find(|(rt, _)| *rt == ty) else {
+                return Some(if rvars.len() > 1 || v.contains(" + ") {
+                    format!("variable type not among the reference's aliases (kind {})", k.1 % 58)
+                } else if ty.contains("image(") && rvars[0].0.contains("image(") {
+                    format!("image type differs (kind {})", k.1 % 58)
+                } else {
+                    format!("descriptor type differs (kind {})", k.1 % 58)
+                });
+            };
+            match (n, rn) {
+                (Some(a), Some(b)) if a > b => return Some(format!("array longer than the reference's (kind {})", k.1 % 58)),
+                (Some(_), None) | (None, Some(_)) => return Some(format!("array vs single descriptor (kind {})", k.1 % 58)),
+                _ => {}
+            }
+        }
+    }
+    if !pr.push.is_empty() && (rf.push.len() < pr.push.len() || rf.push[..pr.push.len()] != pr.push[..]) {
+        return Some("push-constant members differ from the reference's".into());
+    }
+    for (k, v) in &pr.io {
+        let builtin = k.contains("builtin");
+        if builtin && k.starts_with("in:") {
+            continue;
+        }
+        match rf.io.get(k) {
+            None => return Some(format!("stage {} not in the reference", if builtin { "built-in output" } else { "input/output location" })),
+            Some(r) if r != v => return Some("stage input/output type differs".into()),
+            _ => {}
+        }
+    }
+    // outputs the next stage / render targets consume must be written
+    if let Some(k) = rf.io.keys().find(|k| k.starts_with("out:") && !pr.io.contains_key(*k)) {
+        return Some(format!("reference output {} missing", if k.contains("builtin") { "built-in" } else { "location" }));
+    }
+    None
+}

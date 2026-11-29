@@ -8,12 +8,24 @@
 > stored module. Corpus: 10,781 stored modules of 3,209 programs (451 recipe module ids without a stored
 > module are skipped). Current table (see "Status log" below for history):
 >
-> | stage | modules | programs | compiled | spirv-val clean | interface equal | both |
+> Since 2026-11-29 the gate is BINDABLE, not equal (owner decision): every descriptor the module
+> declares sits at a (set, binding) the stored module declares, with the same descriptor type, an
+> array no longer than the reference's and only aliases the reference declares; a declared push
+> block has the reference's members at its offsets; located stage I/O matches; outputs the
+> reference writes are written (`psvi_shc_review::bindable`). Interface equality stays a column.
+> Corpus snapshot: 10,785 stored modules.
+>
+> | stage | modules | compiled | spirv-val clean | interface equal | bindable | resource lists equal |
 > |---|---|---|---|---|---|---|
-> | compute | 5354 | 1313 | 5352 | 5352 | 0 | 0 |
-> | pixel | 3868 | 1140 | 3868 | 3868 | 0 | 0 |
-> | vertex | 327 | 212 | 327 | 327 | 0 | 0 |
-> | mesh/primitive | 1232 | 544 | 0 | 0 | 0 | 0 |
+> | compute | 5354 | 5352 | 5352 | 0 | 1023 | 645 (12.1%) |
+> | pixel | 3869 | 3869 | 3869 | 0 | 41 | 82 (2.1%) |
+> | vertex | 327 | 327 | 327 | 0 | 0 | 18 (5.5%) |
+> | mesh/primitive | 1235 | 0 | 0 | 0 | 0 | - |
+>
+> "Resource lists equal": our buffers / images / samplers (count, order, sampled vs storage class,
+> dimension, read/written/atomic, depth compare), sampled pairs and the user-data registers read
+> as data, against the stored module's lists truncated to the reference's translated resources
+> (the specialization's appended indirect candidates removed). Before this round: 0.1% / 0.8% / 2.8%.
 >
 > Proven: decoder instruction boundaries equal the reference decoder on every program (review);
 > every module that compiles passes `spirv-val` (structured control flow from a port of the reference's
@@ -80,6 +92,7 @@ cargo test -p psvi-xtask --test deps
 | L3 (partial): cmpx/compare masks with EXEC, named cndmask mask, carries, signed-overflow SCC, class mask | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | A: EXEC-masked writes/stores, mask words + SGPR mask tags, wave-vote branches, loop-carried registers | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+| R1: resource discovery after DCE, image identity, descriptor value equivalence (corpus 10,785) | 5352 / 5352 / 0 (bindable 1023) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
 length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
@@ -109,6 +122,17 @@ of both words, EXEC word counts/first-bit, execz/vccz votes, SGPR mask logic, lo
 Open in level A: V_MAD_U64_U32 (2 modules not compiled); exports are not predicated by EXEC; loads run in
 every lane (only their register write is masked); the reference's own unit-test expectations
 (ShaderRecompiler*.cpp, shaderCfgTests.cpp) are not ported yet.
+
+Resource discovery (R1, ResourceTracking.cpp): resources are registered from the LIVE program
+after dead-code elimination in block order (Run/Collect :590-603, :5760; was: at translation,
+dead loads included), images are identified by (descriptor, sampled/storage class, dimension,
+mip mode, depth compare, r128) (AddImage :5638-5676; was: descriptor only, loads and stores of
+one texture merged), and descriptors by the structural equivalence of their dword values with
+trivial Phis resolved (EquivalentValue, Program.cpp:97-136; was: the register's SRT origin, and
+descriptors built in SGPRs collapsed onto user data). Scalar loads into VCC/EXEC/M0 are written
+(were dropped). Remaining resource-list classes (shc-meter): compute buffer count higher 2702 /
+lower 588, user-data registers higher 1221; pixel buffer count lower 2185 / higher 1161. The
+specialization decoder exists (`psvi_shc_ir::spec`), not consumed yet.
 
 Level B (binding layout) status: started. Done: the shader-data placement rule (user-data registers the
 program reads + per-buffer offsets/sizes/strides; in the push block at `PushData::Window::StartFor` with the

@@ -589,6 +589,7 @@ pub fn translate_program_with_state(
         })
         .unwrap_or_default();
     let mut ir = t.ir;
+    psvi_shc_ir::merge_equivalent_resources(&mut ir);
     if config.run_optimizations {
         optimize(&mut ir);
     }
@@ -1432,6 +1433,20 @@ impl Translator<'_> {
         *self.vgpr.entry(reg).or_insert(self.zero_u32)
     }
 
+    /// Dword `i` of a scalar memory destination that is not an SGPR (VCC, EXEC, M0): the
+    /// reference writes every destination dword through its scalar-register path
+    /// (Memory.cpp scalar loads write `dst + i`).
+    fn write_scalar_dword(&mut self, dst: &Operand, i: u32, val: ValueId) {
+        let kind = match (dst.kind, i) {
+            (k, 0) => k,
+            (OperandKind::VccLo, 1) => OperandKind::VccHi,
+            (OperandKind::ExecLo, 1) => OperandKind::ExecHi,
+            _ => return,
+        };
+        let op = Operand { kind, ..*dst };
+        self.write_operand(&op, val);
+    }
+
     fn write_operand(&mut self, dst: &Operand, val: ValueId) {
         let bb = self.cur_bb;
         let final_val = if dst.explicit_sdwa_dst && dst.sdwa_sel != 6 && dst.kind == OperandKind::Vgpr
@@ -1793,7 +1808,17 @@ impl Translator<'_> {
             .emit(self.cur_bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(v))
     }
 
-    fn resolve_resource_source(&mut self, base_sgpr: u32, dwords: u32) -> ResourceSource {
+    /// The descriptor in `dwords` SGPRs from `base_sgpr`: walker source and value identity.
+    fn resolve_resource_source(&mut self, base_sgpr: u32, dwords: u32) -> psvi_shc_ir::ResourceRef {
+        let identity = (0..dwords)
+            .map(|i| {
+                self.read_sgpr(base_sgpr + i).0
+            })
+            .collect();
+        psvi_shc_ir::ResourceRef { source: self.resolve_walk_source(base_sgpr, dwords), identity }
+    }
+
+    fn resolve_walk_source(&mut self, base_sgpr: u32, dwords: u32) -> ResourceSource {
         if let Some(origin) = self.srt_origin.get(&base_sgpr).cloned() {
             match origin {
                 SrtOrigin::UserData(sgpr) => {
@@ -2795,6 +2820,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     false,
                     inst.image_cube,
+                    false,
+                    inst.image_r128,
                 );
                 let coords = self.read_mimg_coords(inst, 2);
                 let val = self.read_vgpr(inst.dst.reg);
@@ -4846,6 +4873,8 @@ impl Translator<'_> {
                     if inst.dst.kind == OperandKind::Sgpr {
                         self.sgpr.insert(inst.dst.reg + i as u32, val);
                         self.srt_origin.remove(&(inst.dst.reg + i as u32));
+                    } else {
+                        self.write_scalar_dword(&inst.dst, i as u32, val);
                     }
                 }
                 Ok(())
@@ -4906,6 +4935,8 @@ impl Translator<'_> {
                             }
                             self.srt_origin.insert(inst.dst.reg + i, lane_orig);
                         }
+                    } else {
+                        self.write_scalar_dword(&inst.dst, i, v);
                     }
                 }
                 Ok(())
@@ -5316,6 +5347,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     false,
                     inst.image_cube,
+                    false,
+                    inst.image_r128,
                 );
                 let coords = self.read_mimg_coords(inst, 2);
                 let res = self.ir.emit(
@@ -5340,6 +5373,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     false,
                     inst.image_cube,
+                    inst.opcode == Opcode::ImageStoreMip,
+                    inst.image_r128,
                 );
                 let coords = self.read_mimg_coords(inst, 2);
                 let mut values = Vec::new();
@@ -5370,6 +5405,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     is_cmp,
                     inst.image_cube,
+                    false,
+                    inst.image_r128,
                 );
                 let samp = self.ir.resources.get_or_insert_sampler(samp_src, is_cmp);
                 if !self.ir.resources.sampled_pairs.contains(&(img, samp)) {
@@ -5403,6 +5440,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     is_cmp,
                     inst.image_cube,
+                    (inst.image_sample_flags & image_sample_flag::LOD) != 0,
+                    inst.image_r128,
                 );
                 let samp = self.ir.resources.get_or_insert_sampler(samp_src, is_cmp);
                 if !self.ir.resources.sampled_pairs.contains(&(img, samp)) {
@@ -5439,6 +5478,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     false,
                     inst.image_cube,
+                    false,
+                    inst.image_r128,
                 );
                 let lod = self.read_vgpr(inst.src0.reg);
                 let res = self.ir.emit(
@@ -5475,6 +5516,8 @@ impl Translator<'_> {
                     inst.image_dimension,
                     false,
                     inst.image_cube,
+                    false,
+                    inst.image_r128,
                 );
                 let samp = self.ir.resources.get_or_insert_sampler(samp_src, false);
                 if !self.ir.resources.sampled_pairs.contains(&(img, samp)) {

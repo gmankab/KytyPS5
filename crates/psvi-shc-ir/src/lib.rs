@@ -7,6 +7,7 @@
 pub mod cfg;
 pub mod ir;
 pub mod opt;
+pub mod spec;
 pub mod structurize;
 pub mod types;
 
@@ -14,9 +15,12 @@ pub use cfg::{BackEdge, BasicBlock, BranchCondition, FailureKind, Graph, Natural
 pub use structurize::{Assignment, ConditionExpression, ExprOp, structurize};
 pub use ir::{
     AtomicOp, BufferResource, ComputeMeta, ImageResource, IrBlock, IrInst, IrOp, IrProgram,
-    IrTerminator, ResourceSource, ResourceTable, SamplerResource,
+    IrTerminator, ResourceRef, ResourceSource, ResourceTable, SamplerResource,
 };
-pub use opt::{OptStats, coalesce_constant_loads, eliminate_dead_code, fold_constants, optimize, propagate_uniformity};
+pub use opt::{
+    OptStats, coalesce_constant_loads, compact_resources, eliminate_dead_code, fold_constants,
+    merge_equivalent_resources, optimize, propagate_uniformity,
+};
 pub use types::{
     AccessFlags, BlockId, BufferId, DeviceAddressAccess, HostProfile, ImageId, IrType,
     LayoutVersion, SafeReason, SamplerId, Stage, Uniformity, ValueId,

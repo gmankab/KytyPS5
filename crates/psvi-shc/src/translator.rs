@@ -425,12 +425,17 @@ mod tests {
         let dyn_t: &dyn ShaderTranslator = &t;
 
         // Compute shader (RDNA2 SMEM 0xF4 prefix):
-        // s_load_dwordx4 s[4:7], s[0:1], 0x0; s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0; s_endpgm
-        let code: [u32; 5] = [
+        // s_load_dwordx4 s[4:7], s[0:1], 0x0; s_buffer_load_dword s8, s[4:7], 0x0;
+        // v_mov_b32 v1, s8; buffer_store_dword v1, off, s[4:7], 0; s_endpgm
+        // (the loaded value is stored: a dead load creates no resource, as in the reference)
+        let code: [u32; 8] = [
             0xF408_0100,
-            0x0000_0000,
-            0xF428_0202,
-            0x0000_0000,
+            0xFA00_0000,
+            0xF420_0202,
+            0xFA00_0000,
+            0x7E02_0208,
+            0xE070_0000,
+            0x8001_0100,
             0xBF81_0000,
         ];
         let req = TranslateRequest {
@@ -454,7 +459,7 @@ mod tests {
         let facts = dyn_t.plan_facts(loaded).expect("plan_facts");
         assert_eq!(facts.buffers.len(), 1);
         assert!(facts.buffers[0].read);
-        assert!(!facts.buffers[0].written);
+        assert!(facts.buffers[0].written);
         assert!(!facts.uses_device_address);
 
         // Guest memory with a 4-dword buffer descriptor at 0x2000.

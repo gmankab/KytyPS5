@@ -24,6 +24,7 @@ pub fn optimize(program: &mut IrProgram) -> OptStats {
     stats.folded_constants += fold_constants(program);
     stats.coalesced_loads += coalesce_constant_loads(program);
     stats.removed_dead_insts += eliminate_dead_code(program);
+    compact_resources(program);
     propagate_uniformity(program);
     recompute_device_address_access(program);
     stats
@@ -359,4 +360,228 @@ pub fn eliminate_dead_code(program: &mut IrProgram) -> usize {
         removed += before - block.insts.len();
     }
     removed
+}
+
+/// Rebuilds the resource table from the live instructions, in block and instruction order, as
+/// the reference registers resources only after its dead-code elimination, walking the program's
+/// blocks in order (ResourceTracking.cpp:590-603, Collect :5760). Dead loads no longer create
+/// resources, ids are dense in first-use order, and access flags come from the live operations
+/// only (Merge, :5622-5636 / :5678-5688). Sampled pairs follow the first use of each pair
+/// (AddSampledPair :5719-5727).
+pub fn compact_resources(program: &mut IrProgram) {
+    use crate::types::{AccessFlags, ImageId, SamplerId};
+    let res = &mut program.resources;
+    let old_buffers = std::mem::take(&mut res.buffers);
+    let old_images = std::mem::take(&mut res.images);
+    let old_samplers = std::mem::take(&mut res.samplers);
+    let mut bmap: Vec<Option<u32>> = vec![None; old_buffers.len()];
+    let mut imap: Vec<Option<u32>> = vec![None; old_images.len()];
+    let mut smap: Vec<Option<u32>> = vec![None; old_samplers.len()];
+    let mut pairs: Vec<(ImageId, SamplerId)> = Vec::new();
+    let mut buffer = |id: &mut BufferId, access: AccessFlags, res: &mut crate::ResourceTable| {
+        let Some(old) = old_buffers.get(id.0 as usize) else { return };
+        let n = *bmap[id.0 as usize].get_or_insert_with(|| {
+            let mut b = old.clone();
+            b.id = BufferId(res.buffers.len() as u32);
+            b.access = AccessFlags::default();
+            res.buffers.push(b);
+            res.buffers.len() as u32 - 1
+        });
+        res.buffers[n as usize].access = res.buffers[n as usize].access.merge(access);
+        *id = BufferId(n);
+    };
+    let mut image = |id: &mut ImageId, access: AccessFlags, res: &mut crate::ResourceTable| {
+        let Some(old) = old_images.get(id.0 as usize) else { return };
+        let n = *imap[id.0 as usize].get_or_insert_with(|| {
+            let mut i = old.clone();
+            i.id = ImageId(res.images.len() as u32);
+            i.access = AccessFlags::default();
+            res.images.push(i);
+            res.images.len() as u32 - 1
+        });
+        res.images[n as usize].access = res.images[n as usize].access.merge(access);
+        *id = ImageId(n);
+    };
+    let mut sampler = |id: &mut SamplerId, res: &mut crate::ResourceTable| {
+        let Some(old) = old_samplers.get(id.0 as usize) else { return };
+        let n = *smap[id.0 as usize].get_or_insert_with(|| {
+            let mut s = old.clone();
+            s.id = SamplerId(res.samplers.len() as u32);
+            res.samplers.push(s);
+            res.samplers.len() as u32 - 1
+        });
+        *id = SamplerId(n);
+    };
+    for block in &mut program.blocks {
+        for inst in &mut block.insts {
+            match &mut inst.op {
+                IrOp::BufferLoad { buffer: b, .. } => buffer(b, AccessFlags::READ, res),
+                IrOp::BufferStore { buffer: b, .. } => buffer(b, AccessFlags::WRITE, res),
+                IrOp::BufferAtomic { buffer: b, .. } => buffer(b, AccessFlags::ATOMIC, res),
+                IrOp::ImageLoad { image: i, .. } | IrOp::ImageQuerySize { image: i, .. } => {
+                    image(i, AccessFlags::READ, res);
+                }
+                IrOp::ImageStore { image: i, .. } => image(i, AccessFlags::WRITE, res),
+                IrOp::ImageAtomic { image: i, .. } => image(i, AccessFlags::ATOMIC, res),
+                IrOp::ImageSample { image: i, sampler: s, .. }
+                | IrOp::ImageGather4 { image: i, sampler: s, .. }
+                | IrOp::ImageQueryLod { image: i, sampler: s, .. } => {
+                    image(i, AccessFlags::READ, res);
+                    sampler(s, res);
+                    if !pairs.contains(&(*i, *s)) {
+                        pairs.push((*i, *s));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    res.sampled_pairs = pairs;
+}
+
+/// Merges resources whose descriptors are equal under structural value equivalence, before
+/// dead-code elimination removes the descriptor values. The reference deduplicates descriptor
+/// sources with EquivalentValue (same opcode, flags and type, equivalent arguments;
+/// Program.cpp:97-136) after its SSA rewrite has removed trivial Phis; here a Phi whose incoming
+/// values (other than itself) are all equivalent is that value. Each resource's `identity` holds
+/// its descriptor dwords' value ids at registration. Images also keep the reference's identity
+/// fields apart (class, dimension, mip mode, depth compare, r128; ResourceTracking.cpp:5648-5652).
+pub fn merge_equivalent_resources(program: &mut IrProgram) {
+    use crate::types::{ImageId, SamplerId};
+    let mut ops: HashMap<u32, &IrOp> = HashMap::new();
+    let mut tys: HashMap<u32, IrType> = HashMap::new();
+    for block in &program.blocks {
+        for inst in &block.insts {
+            ops.insert(inst.id.0, &inst.op);
+            tys.insert(inst.id.0, inst.ty);
+        }
+    }
+    struct Canon<'a> {
+        ops: HashMap<u32, &'a IrOp>,
+        tys: HashMap<u32, IrType>,
+        memo: HashMap<u32, u32>,
+        table: HashMap<String, u32>,
+        active: HashSet<u32>,
+    }
+    impl Canon<'_> {
+        fn get(&mut self, v: u32, depth: u32) -> u32 {
+            if let Some(&c) = self.memo.get(&v) {
+                return c;
+            }
+            if depth > 48 || !self.active.insert(v) {
+                return v;
+            }
+            let c = match self.ops.get(&v).copied() {
+                None => v,
+                Some(IrOp::Phi { incoming }) => {
+                    let incoming: Vec<u32> = incoming.iter().map(|(_, x)| x.0).collect();
+                    let mut seen: Option<u32> = None;
+                    let mut trivial = true;
+                    for x in incoming {
+                        if x == v {
+                            continue;
+                        }
+                        let cx = self.get(x, depth + 1);
+                        if cx == v {
+                            continue;
+                        }
+                        match seen {
+                            None => seen = Some(cx),
+                            Some(s) if s == cx => {}
+                            _ => {
+                                trivial = false;
+                                break;
+                            }
+                        }
+                    }
+                    if trivial { seen.unwrap_or(v) } else { v }
+                }
+                Some(op) => {
+                    let dbg = format!("{op:?}");
+                    let mut key = format!("{:?}|", self.tys.get(&v));
+                    let mut rest = dbg.as_str();
+                    while let Some(p) = rest.find("ValueId(") {
+                        key.push_str(&rest[..p]);
+                        let tail = &rest[p + 8..];
+                        let end = tail.find(')').unwrap_or(tail.len());
+                        let n: u32 = tail[..end].parse().unwrap_or(u32::MAX);
+                        let cn = if n == u32::MAX { n } else { self.get(n, depth + 1) };
+                        key.push_str(&format!("V{cn}"));
+                        rest = tail.get(end + 1..).unwrap_or("");
+                    }
+                    key.push_str(rest);
+                    *self.table.entry(key).or_insert(v)
+                }
+            };
+            self.active.remove(&v);
+            self.memo.insert(v, c);
+            c
+        }
+    }
+    let mut cn = Canon { ops, tys, memo: HashMap::new(), table: HashMap::new(), active: HashSet::new() };
+    let res = &program.resources;
+    let canon_ids = |ids: &[u32], cn: &mut Canon<'_>| ids.iter().map(|&x| cn.get(x, 0)).collect::<Vec<u32>>();
+    let mut bmap: Vec<u32> = Vec::with_capacity(res.buffers.len());
+    let mut keys: Vec<Vec<u32>> = Vec::new();
+    for b in &res.buffers {
+        let k = canon_ids(&b.identity, &mut cn);
+        let rep = if b.identity.is_empty() { None } else { keys.iter().position(|x| *x == k) };
+        bmap.push(rep.map_or(b.id.0, |r| bmap[r]));
+        keys.push(k);
+    }
+    let mut imap: Vec<u32> = Vec::with_capacity(res.images.len());
+    let mut ikeys: Vec<(Vec<u32>, bool, psvi_shc_decode::ImageDimension, bool, bool, bool)> = Vec::new();
+    for i in &res.images {
+        let k = (canon_ids(&i.identity, &mut cn), i.storage, i.dimension, i.mip_dynamic, i.is_depth_compare, i.r128);
+        let rep = if i.identity.is_empty() { None } else { ikeys.iter().position(|x| *x == k) };
+        imap.push(rep.map_or(i.id.0, |r| imap[r]));
+        ikeys.push(k);
+    }
+    let mut smap: Vec<u32> = Vec::with_capacity(res.samplers.len());
+    let mut skeys: Vec<Vec<u32>> = Vec::new();
+    for s in &res.samplers {
+        let k = canon_ids(&s.identity, &mut cn);
+        let rep = if s.identity.is_empty() { None } else { skeys.iter().position(|x| *x == k) };
+        smap.push(rep.map_or(s.id.0, |r| smap[r]));
+        skeys.push(k);
+    }
+    drop(cn);
+    for (i, &r) in imap.iter().enumerate() {
+        if r as usize != i {
+            let cube = program.resources.images[i].is_cube;
+            program.resources.images[r as usize].is_cube |= cube;
+        }
+    }
+    for block in &mut program.blocks {
+        for inst in &mut block.insts {
+            match &mut inst.op {
+                IrOp::BufferLoad { buffer, .. }
+                | IrOp::BufferStore { buffer, .. }
+                | IrOp::BufferAtomic { buffer, .. } => {
+                    if let Some(&r) = bmap.get(buffer.0 as usize) {
+                        *buffer = BufferId(r);
+                    }
+                }
+                IrOp::ImageLoad { image, .. }
+                | IrOp::ImageStore { image, .. }
+                | IrOp::ImageAtomic { image, .. }
+                | IrOp::ImageQuerySize { image, .. } => {
+                    if let Some(&r) = imap.get(image.0 as usize) {
+                        *image = ImageId(r);
+                    }
+                }
+                IrOp::ImageSample { image, sampler, .. }
+                | IrOp::ImageGather4 { image, sampler, .. }
+                | IrOp::ImageQueryLod { image, sampler, .. } => {
+                    if let Some(&r) = imap.get(image.0 as usize) {
+                        *image = ImageId(r);
+                    }
+                    if let Some(&r) = smap.get(sampler.0 as usize) {
+                        *sampler = SamplerId(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
