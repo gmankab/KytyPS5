@@ -19,6 +19,7 @@ pub mod device;
 mod hang;
 pub mod heap;
 pub mod lower;
+pub mod producer;
 pub mod tex;
 
 use std::time::Instant;
@@ -31,6 +32,7 @@ pub use lower::{
     CarriedFrame, CarryStats, GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn,
     PipelineDesc, PipelineRequests, Refusal, RegFacts, TaintCarry, Unit,
 };
+pub use producer::{WaitBudget, WaitClass, WaitEnd, WaitMode, WaitStats};
 pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};
 pub use heap::{HeapElementView, HeapHost, HeapKey};
 pub use tex::{NoSeeds, SeedImage, Seeds};

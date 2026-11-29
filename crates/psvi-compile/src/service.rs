@@ -169,6 +169,13 @@ impl<O> Handle<O> {
             first
         }
     }
+    /// Blocks until the first result or `timeout` elapsed (`None`: still pending).
+    #[cfg(not(loom))]
+    #[must_use]
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> Option<Outcome<O>> {
+        let first = self.0.first.wait_timeout(timeout)?;
+        Some(self.0.optimized.try_get().unwrap_or(first))
+    }
     /// Whether two handles are the same request.
     #[must_use]
     pub fn same(&self, other: &Self) -> bool {
@@ -705,6 +712,24 @@ mod tests {
         let before = svc.stats().hitches;
         assert!(matches!(svc.for_draw(7), DrawDecision::Use(_)));
         assert_eq!(svc.stats().hitches, before);
+    }
+
+    #[test]
+    fn wait_timeout_returns_pending_then_the_result() {
+        let f = Arc::new(Fake::default());
+        let svc = Service::new(
+            Arc::clone(&f),
+            ServiceConfig {
+                workers: 1,
+                policy: FirstSeenPolicy::Skip,
+            },
+        );
+        let h = svc.request(5, Priority::Registered);
+        assert!(h.wait_timeout(Duration::from_millis(20)).is_none());
+        open(&f);
+        assert!(h.wait_timeout(Duration::from_secs(30)).is_some_and(|o| o.ready().is_some()));
+        // Ready: returns at once whatever the timeout.
+        assert!(h.wait_timeout(Duration::ZERO).is_some());
     }
 
     #[test]
