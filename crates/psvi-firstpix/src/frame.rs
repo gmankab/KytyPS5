@@ -935,9 +935,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         let period = f64::from(ctx.caps().limits.timestamp_period_ns);
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
-        let t_plan = Instant::now();
-        submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, false, "setup")?;
-        let mut plan_ns = t_plan.elapsed().as_nanos() as u64;
+        let (_, _, mut plan_ns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, false, "setup")?;
         let mut worker_ns = 0u64;
         let mut wall_ns = 0u64;
         let mut last: Option<(PlanInput, RecordInput, Plan)> = None;
@@ -1119,9 +1117,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 );
                 readbacks.push(rb);
             }
-            let t_plan = Instant::now();
-            let (fr, pool) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, frame_mode, &format!("pass {}", cp.pass))?;
-            plan_ns += t_plan.elapsed().as_nanos() as u64 - fr.wall_ns;
+            let (fr, pool, pns) = submit_batch(&ctx, &mut planner, &mut stage, &pi, &ri, &res, &src, &mut plan, frame_mode, &format!("pass {}", cp.pass))?;
+            plan_ns += pns;
             worker_ns += fr.worker_ns;
             wall_ns += fr.wall_ns;
             let mut outcome = PassOutcome { pass: cp.pass, skipped: skipped[ci].clone(), executed: (fr.ops.draws + fr.ops.dispatches) as usize, rejected: fr.ops.rejected_total(), ..Default::default() };
@@ -1375,9 +1372,11 @@ fn submit_batch(
     plan: &mut Plan,
     timing: bool,
     label: &str,
-) -> Result<(psvi_record::stage::FrameReport, Option<psvi_vk::TimestampPool>), Error> {
+) -> Result<(psvi_record::stage::FrameReport, Option<psvi_vk::TimestampPool>, u64), Error> {
     ri.validate(pi.ops.len()).map_err(|e| Error::Stage(format!("{label}: record input: {e}")))?;
+    let tp = Instant::now();
     planner.plan(pi, plan).map_err(|e| Error::Stage(format!("{label}: plan: {e}")))?;
+    let plan_ns = tp.elapsed().as_nanos() as u64;
     let pool = if timing { Some(stage.timing_pool(plan).map_err(|e| Error::Stage(format!("{label}: timing pool: {e}")))?) } else { None };
     let fr = stage
         .run(&FrameIn { plan_input: pi, plan, input: ri, resources: res, source: src, host: None, labels: None }, pool.as_ref())
@@ -1388,7 +1387,7 @@ fn submit_batch(
         return Err(Error::Stage(format!("{label}: GPU wait failed: {e}; breadcrumbs: {:?}; VRAM in use {} MiB", stage.breadcrumbs().map(|b| b.read()), ctx.memory_budget().device_local_usage() >> 20)));
     }
     safety::host_visibility(ctx)?;
-    Ok((fr, pool))
+    Ok((fr, pool, plan_ns))
 }
 
 /// `--repeat`: the last batch submitted again with per-node timestamps (median after the first).

@@ -150,7 +150,19 @@ fn main() -> ExitCode {
                     c.wall_ns as f64 / 1e6,
                     c.ops
                 );
-                let gpu: f64 = rep.passes.iter().map(|p| p.gpu_ns).sum();
+                let gpu: f64 = rep.passes.iter().filter(|p| p.skipped.is_none()).map(|p| p.gpu_ns).sum();
+                let mut progs: std::collections::HashMap<u64, (f64, u32)> = std::collections::HashMap::new();
+                for (h, ns) in rep.passes.iter().filter(|p| p.skipped.is_none()).flat_map(|p| p.programs.iter()) {
+                    let e = progs.entry(*h).or_default();
+                    e.0 += ns;
+                    e.1 += 1;
+                }
+                let mut top: Vec<_> = progs.into_iter().collect();
+                top.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                println!("top GPU programs (rendered passes; node time incl. its barrier):");
+                for (h, (ns, n)) in top.iter().take(12) {
+                    println!("  {h:016x}: {:.1} us total, {n} nodes, {:.1} us per node", ns / 1e3, ns / 1e3 / f64::from(*n));
+                }
                 let vram = rep.passes.iter().map(|p| p.vram).max().unwrap_or(0);
                 println!("GPU: {:.2} ms over the rendered passes (timestamps, a barrier per node); peak VRAM {:.2} GiB; clock {}", gpu / 1e6, vram as f64 / (1u64 << 30) as f64, psvi_firstpix::safety::gpu_sclk().unwrap_or_default());
                 if let Some(dir) = &cfg.out {
