@@ -796,8 +796,10 @@ name = "psvi-shc-review"
 version = "0.1.0"
 dependencies = [
  "psvi-capture",
+ "psvi-oracle",
  "psvi-shader",
  "psvi-shc",
+ "psvi-trace",
 ]
 
 [[package]]

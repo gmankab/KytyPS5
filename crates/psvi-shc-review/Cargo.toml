@@ -11,3 +11,5 @@ publish = false
 psvi-shader = { path = "../psvi-shader" }
 psvi-shc = { path = "../psvi-shc" }
 psvi-capture = { path = "../psvi-capture" }
+psvi-trace = { path = "../psvi-trace" }
+psvi-oracle = { path = "../psvi-oracle" }
