@@ -366,6 +366,46 @@ impl<'a> ImageDesc<'a> {
     }
 }
 
+/// Memory for an optimal-tiling image in host memory ([`Image::new_host_memory`]): the memory
+/// types of `type_bits` in heaps that are not device-local (system RAM). The CPU never maps
+/// these images (contents go through transfer copies), so host visibility is not required:
+/// NVIDIA allows optimal images in no host-visible type, only in its plain system-RAM type,
+/// while RADV allows them in its host-visible GTT types (kept: the location as before).
+/// Without such a type (all heaps device-local, UMA) the bits are left as they are.
+fn host_image_location(shared: &DeviceShared, type_bits: &mut u32) -> MemoryLocation {
+    // SAFETY: instance and physical device are valid for the device's lifetime.
+    let mp = unsafe {
+        shared
+            .instance
+            .get_physical_device_memory_properties(shared.physical)
+    };
+    let heaps = mp.memory_heaps_as_slice();
+    let types = mp.memory_types_as_slice();
+    let system: u32 = types
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            heaps
+                .get(t.heap_index as usize)
+                .is_some_and(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        })
+        .fold(0, |m, (i, _)| m | (1 << i));
+    if *type_bits & system == 0 {
+        return MemoryLocation::GpuToCpu;
+    }
+    *type_bits &= system;
+    let host_visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let mappable = types
+        .iter()
+        .enumerate()
+        .any(|(i, t)| *type_bits & (1 << i) != 0 && t.property_flags.contains(host_visible));
+    if mappable {
+        MemoryLocation::GpuToCpu
+    } else {
+        MemoryLocation::Unknown
+    }
+}
+
 /// Number of levels of a full mip chain.
 #[must_use]
 pub fn full_mip_count(e: vk::Extent3D) -> u32 {
@@ -474,18 +514,19 @@ impl Image {
         // SAFETY: valid device; create info is a local and was checked against the limits.
         let raw = unsafe { shared.device.create_image(&ci, None) }.ctx("vkCreateImage")?;
         // SAFETY: raw was just created on this device.
-        let req = unsafe { shared.device.get_image_memory_requirements(raw) };
+        let mut req = unsafe { shared.device.get_image_memory_requirements(raw) };
         let linear = d.tiling == vk::ImageTiling::LINEAR;
+        let location = if linear {
+            MemoryLocation::CpuToGpu
+        } else if host {
+            host_image_location(shared, &mut req.memory_type_bits)
+        } else {
+            MemoryLocation::GpuOnly
+        };
         let alloc = shared.lock_allocator().allocate(&AllocationCreateDesc {
             name: d.name,
             requirements: req,
-            location: if linear {
-                MemoryLocation::CpuToGpu
-            } else if host {
-                MemoryLocation::GpuToCpu
-            } else {
-                MemoryLocation::GpuOnly
-            },
+            location,
             linear,
             allocation_scheme: AllocationScheme::GpuAllocatorManaged,
         });
