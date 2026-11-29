@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod mesh; // mesh stage (SHCMESH)
+
 use std::collections::{BTreeMap, HashMap};
 
 pub fn le_u32(b: &[u8], off: usize) -> Option<u32> {
