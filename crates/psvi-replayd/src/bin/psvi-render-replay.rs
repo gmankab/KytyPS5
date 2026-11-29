@@ -253,6 +253,32 @@ impl psvi_firstpix::drive::LateWords for GoldWords<'_> {
     }
 }
 
+/// `--isolate`: image writes of `ops` into golden targets `tgt` whose end images the host
+/// supplies: the image and its memory are no longer tainted by a refused writer. Returns how
+/// many tainted writes were covered.
+fn untaint_target_writes(lower: &mut psvi_backend::render::Lowering, ops: &[OpIn<'_>], tgt: &[u64]) -> usize {
+    let mut n = 0;
+    for op in ops {
+        let Some(w) = op.op.kind.shader_work() else { continue };
+        let first = w.accesses.start as usize;
+        for (i, a) in op.seg.op_accesses(w).iter().enumerate() {
+            use psvi_ir::resolved::AccessUsage as U;
+            if !a.write || !matches!(a.usage, U::Sampled | U::StorageImage) || !tgt.contains(&a.range.address) {
+                continue;
+            }
+            let base = op.seg.canonical_base(a.range.address);
+            let mut hit = lower.image_tainted(base);
+            lower.host_provided_image(base);
+            for cr in op.seg.canonical_ranges(first + i) {
+                hit |= lower.tainted(cr.address, cr.address + cr.bytes).is_some();
+                lower.untaint(cr.address, cr.address + cr.bytes);
+            }
+            n += usize::from(hit);
+        }
+    }
+    n
+}
+
 /// Outputs supplied from the capture (counters).
 #[derive(Default)]
 struct FcStats {
@@ -2678,10 +2704,19 @@ fn main() -> ExitCode {
                     ));
                 }
                 if meter[ci].skipped.is_none() {
+                    let mut tgt = Vec::new();
                     for (t, a, bytes) in assist.skipped_group(ci as u64) {
                         if let Ok(ti) = r.lower.ensure_target(t.address, t.width, t.height, t.format, t.color) {
                             r.lower.host_contents(ti, a, bytes);
+                            tgt.push(t.address);
                         }
+                    }
+                    // The golden end images are the reference's contents of these targets: what
+                    // a refused op of the pass wrote into them (storage-image writes, gold run-06
+                    // pass 49 op 2322) is supplied, so its taint must not refuse later readers.
+                    let n = untaint_target_writes(&mut r.lower, &pass_inputs, &tgt);
+                    if n > 0 {
+                        println!("  isolation after pass {}: {n} refused-op writes into golden targets supplied by their end images (untainted)", c.pass);
                     }
                 }
             }
