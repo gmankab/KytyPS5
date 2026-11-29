@@ -224,6 +224,15 @@ pub fn int_cases() -> Vec<Case> {
     v.extend(iv("v_max3_u32", "VMax3U32", mn, "v_max3_u32 v10, v1, v2, v3", &[1, 2, 3], 10, &[IE, IE, IE], 1, &|i, _| i[0].max(i[1]).max(i[2])));
     v.extend(iv("v_sad_u32", "VSadU32", "frontend/translate/Integer.cpp:290-297", "v_sad_u32 v10, v1, v2, v3", &[1, 2, 3], 10, &[IE, IE, IE], 1, &|i, _| i[0].abs_diff(i[1]).wrapping_add(i[2])));
     v.extend(iv("v_mov_b32", "VMovB32", "frontend/translate/Control.cpp:280-286", "v_mov_b32 v10, v1", &[1], 10, &[IE], 1, &|i, _| i[0]));
+    // SHCWAVE (GPU finding F5): VOP3 neg/abs turn V_MOV_B32 into a float move
+    // (llvm-mc refuses the modifiers on v_mov_b32: raw VOP3 words, abs = word 0 bit 8, neg = word 1 bit 29)
+    for (asm, f) in [
+        (".dwords 0xd581000a 0x22010101 ; v_mov_b32_e64 v10, -v1", (|x: u32| x ^ 0x8000_0000) as fn(u32) -> u32),
+        (".dwords 0xd581010a 0x02010101 ; v_mov_b32_e64 v10, |v1|", |x: u32| x & 0x7fff_ffff),
+        (".dwords 0xd581010a 0x22010101 ; v_mov_b32_e64 v10, -|v1|", |x: u32| x | 0x8000_0000),
+    ] {
+        v.extend(iv(asm, "VMovB32", "frontend/translate/Control.cpp:280-286 (float modifiers make V_MOV_B32 an F32 move)", asm, &[1], 10, &[FE], 1, &move |i, _| f(i[0])));
+    }
     // V_CNDMASK_B32 with VCC and with an SGPR mask computed by a compare (Integer.cpp:576-588)
     let cnd = "frontend/translate/Integer.cpp:576-588 (V_CNDMASK: S1 where the mask bit is set, else S0)";
     for (k, vcc) in [0x0123_4567_89ab_cdefu64, 0, u64::MAX].into_iter().enumerate() {

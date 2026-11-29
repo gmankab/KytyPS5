@@ -65,12 +65,27 @@ pub fn resolve_labels(lines: &[String], size: &dyn Fn(&str) -> Option<usize>) ->
         .collect()
 }
 
+/// A line `.dwords 0x... 0x...` (SHCWAVE): raw little-endian instruction words, for
+/// encodings llvm-mc refuses to assemble (e.g. VOP3 V_MOV_B32 with neg/abs source modifiers).
+pub fn raw_line(line: &str) -> Option<Vec<u8>> {
+    let rest = line.trim().strip_prefix(".dwords ")?;
+    let mut out = Vec::new();
+    for w in rest.split_whitespace().take_while(|w| !w.starts_with(';')) {
+        out.extend_from_slice(&u32::from_str_radix(w.trim_start_matches("0x"), 16).ok()?.to_le_bytes());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Words of a program (lines + s_endpgm); labels resolved.
 pub fn assemble(lines: &[String]) -> Result<Vec<u32>, String> {
-    let lines = resolve_labels(lines, &|l| encode_line(l).ok().map(<[u8]>::len))?;
+    let size = |l: &str| raw_line(l).map(|r| r.len()).or_else(|| encode_line(l).ok().map(<[u8]>::len));
+    let lines = resolve_labels(lines, &size)?;
     let mut bytes = Vec::new();
     for l in &lines {
-        bytes.extend_from_slice(encode_line(l)?);
+        match raw_line(l) {
+            Some(r) => bytes.extend_from_slice(&r),
+            None => bytes.extend_from_slice(encode_line(l)?),
+        }
     }
     bytes.extend_from_slice(&[0x00, 0x00, 0x81, 0xbf]); // s_endpgm
     if bytes.len() % 4 != 0 {

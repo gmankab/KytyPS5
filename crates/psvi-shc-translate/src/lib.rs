@@ -4391,6 +4391,15 @@ impl Translator<'_> {
                 Ok(())
             }
             Opcode::VMovB32 => {
+                // SHCWAVE: VOP3 neg/abs make the move a float move (FNegate/FAbs, then the
+                // float result modifiers); without them the bits move unchanged (reference
+                // MOV_B32 apply_float_modifiers, Control.cpp:280-286; WriteOperand F32 path
+                // Translate.cpp:381-389)
+                if inst.src0.negate || inst.src0.absolute {
+                    let f = self.read_f32(&inst.src0);
+                    self.write_f32(&inst.dst, f);
+                    return Ok(());
+                }
                 let v = self.read_u32(&inst.src0);
                 self.write_operand(&inst.dst, v);
                 Ok(())
