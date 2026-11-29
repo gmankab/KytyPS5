@@ -1459,6 +1459,17 @@ impl<'p> ResolveStage<'p> {
 
     /// Resolves one draw/dispatch (legacy interface: a batch of one, old output types).
     pub fn resolve_op(&mut self, mem: &dyn StageMemory, inp: &OpInput<'_>) -> OpOutcome {
+        self.resolve_op_at(mem, inp, None)
+    }
+
+    /// [`Self::resolve_op`] with the op's stream position (segment seq, op index in the
+    /// segment): the command-processor overlay orders by it.
+    pub fn resolve_op_at(
+        &mut self,
+        mem: &dyn StageMemory,
+        inp: &OpInput<'_>,
+        pos: Option<(u32, u32)>,
+    ) -> OpOutcome {
         let mut outcome = OpOutcome {
             op: None,
             stages: Vec::new(),
@@ -1472,8 +1483,9 @@ impl<'p> ResolveStage<'p> {
             start: 0,
             counts: inp.counts,
         };
+        let (seg, idx) = pos.unwrap_or((0, inp.index));
         let Some(item) = self.item(
-            OpId::new(0, inp.index, inp.queue, 0),
+            OpId::new(seg, idx, inp.queue, 0),
             inp.index,
             inp.op,
             inp.snapshot,

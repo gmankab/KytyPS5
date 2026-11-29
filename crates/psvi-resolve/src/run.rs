@@ -526,6 +526,8 @@ pub fn run(
     let events =
         psvi_scan::capture::intake_events(cap).map_err(|e| Error::Capture(e.to_string()))?;
     let mut ops: Vec<ScanOp> = Vec::new();
+    // Stream position (segment seq, op index) of every op (the CP overlay's order).
+    let mut op_pos: Vec<(u32, u32)> = Vec::new();
     let mut ud: Vec<u32> = Vec::new();
     let opts = psvi_scan::capture::RunOptions {
         scan: psvi_scan::ScanConfig {
@@ -549,12 +551,13 @@ pub fn run(
         let call = events
             .get(out.segment.event_seq as usize)
             .map_or(0, |e| e.origin);
-        for op in &out.ops {
+        for (op, id) in out.ops.iter().zip(out.op_ids()) {
             let (snapshot, r) = match op {
                 Op::Draw(d) => (d.snapshot, d.user_data),
                 Op::Dispatch(d) => (d.snapshot, d.user_data),
                 _ => continue,
             };
+            op_pos.push((id.segment, id.op));
             let start = ud.len();
             let s = r.start as usize;
             ud.extend_from_slice(out.user_data.get(s..s + r.total() as usize).unwrap_or(&[]));
@@ -837,7 +840,7 @@ pub fn run(
         };
         let unknown_before = stage.counters.zero_work_unknown;
         let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
-            stage.resolve_op(&reader, &inp)
+            stage.resolve_op_at(&reader, &inp, op_pos.get(i).copied())
         })?;
         if stage.counters.zero_work_unknown > unknown_before {
             fstats.zero_unknown_exec += 1;
