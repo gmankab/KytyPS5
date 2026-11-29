@@ -60,8 +60,10 @@ impl Effect {
     pub const MISC: u32 = 1 << 12;
     /// The perturbed walk failed.
     pub const FAIL: u32 = 1 << 13;
+    /// A changed buffer is written or atomically accessed by the shader (a store V#).
+    pub const BUFFER_WRITTEN: u32 = 1 << 14;
 
-    pub const NAMES: [&'static str; 14] = [
+    pub const NAMES: [&'static str; 15] = [
         "flat",
         "buffer",
         "image",
@@ -76,6 +78,7 @@ impl Effect {
         "loads-path",
         "misc",
         "fail",
+        "buffer-written",
     ];
 
     pub fn has(self, bits: u32) -> bool {
@@ -119,7 +122,8 @@ pub enum UseClass {
     Insensitive,
     /// (a) value forwarded into the flattened SRT.
     Forwarded,
-    /// (b) selects or is a buffer descriptor (incl. that buffer's own specialization fields).
+    /// (b) selects or is the descriptor of a buffer the shader only reads (incl. that buffer's
+    /// own specialization fields).
     Buffer,
     /// (c) selects or is an image or sampler descriptor.
     Texture,
@@ -127,13 +131,16 @@ pub enum UseClass {
     Branch,
     /// (e) a specialization field beyond a selected buffer's own fields.
     Specialization,
+    /// (b') selects or is the descriptor of a buffer the shader writes or accesses atomically.
+    BufferWrite,
 }
 
 impl UseClass {
-    pub const ALL: [UseClass; 6] = [
+    pub const ALL: [UseClass; 7] = [
         UseClass::Insensitive,
         UseClass::Forwarded,
         UseClass::Buffer,
+        UseClass::BufferWrite,
         UseClass::Texture,
         UseClass::Branch,
         UseClass::Specialization,
@@ -147,6 +154,7 @@ impl UseClass {
             UseClass::Texture => "c",
             UseClass::Branch => "d",
             UseClass::Specialization => "e",
+            UseClass::BufferWrite => "w",
         }
     }
 
@@ -262,6 +270,14 @@ pub fn diff(
         .collect();
     if !changed_buffers.is_empty() {
         e |= Effect::BUFFER;
+        let written = |s: &ResolvedStage, k: usize| {
+            s.buffer_ranges
+                .get(k)
+                .is_some_and(|r| r.access.written || r.access.atomic)
+        };
+        if changed_buffers.iter().any(|&k| written(base, k) || written(alt, k)) {
+            e |= Effect::BUFFER_WRITTEN;
+        }
     }
     if base.images != alt.images {
         e |= Effect::IMAGE;
@@ -318,6 +334,36 @@ pub fn diff(
     Effect(e)
 }
 
+/// Whether a variant's specialization is the base's with some buffer entries dropped: images and
+/// samplers equal, the variant's buffers a subsequence of the base's (fields other than
+/// `indirect_root` compared). This is what precompiling a variant from a recipe's recorded
+/// (base) specialization needs. `None` when either blob does not decode.
+pub fn spec_is_projection(base: &[u8], variant: &[u8]) -> Option<bool> {
+    spec_projection_detail(base, variant).map(|d| d == "projection")
+}
+
+/// [`spec_is_projection`] with the reason: "projection", "images", "samplers", "buffers".
+pub fn spec_projection_detail(base: &[u8], variant: &[u8]) -> Option<&'static str> {
+    let (b, v) = (Specialization::decode(base).ok()?, Specialization::decode(variant).ok()?);
+    if b.images != v.images {
+        return Some("images");
+    }
+    if b.samplers != v.samplers {
+        return Some("samplers");
+    }
+    let key = |x: &psvi_shader::BufferSpec| {
+        let mut y = *x;
+        y.indirect_root = 0;
+        y
+    };
+    let mut it = b.buffers.iter().map(key);
+    Some(if v.buffers.iter().map(key).all(|x| it.any(|y| y == x)) {
+        "projection"
+    } else {
+        "buffers"
+    })
+}
+
 /// The class of one load from its tag and the effects of its perturbations.
 pub fn classify(tag: Tag, effects: &[Effect]) -> UseClass {
     let all = effects.iter().fold(0u32, |m, e| m | e.0);
@@ -334,6 +380,9 @@ pub fn classify(tag: Tag, effects: &[Effect]) -> UseClass {
     if all.has(Effect::IMAGE | Effect::SAMPLER) {
         return UseClass::Texture;
     }
+    if all.has(Effect::BUFFER_WRITTEN) {
+        return UseClass::BufferWrite;
+    }
     if all.has(Effect::BUFFER | Effect::TABLE | Effect::SPEC_SELECTED_BUFFER) {
         return UseClass::Buffer;
     }
@@ -345,12 +394,13 @@ pub fn classify(tag: Tag, effects: &[Effect]) -> UseClass {
 }
 
 /// Remedy sets in the order they would be built (cumulative), as class bit masks.
-pub const REMEDIES: [(&str, u8); 5] = [
+pub const REMEDIES: [(&str, u8); 6] = [
     ("a", 1 << 1),
     ("a+b", (1 << 1) | (1 << 2)),
-    ("a+b+d", (1 << 1) | (1 << 2) | (1 << 4)),
-    ("a+b+c+d", (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
-    ("all", 0x3f),
+    ("a+b+w", (1 << 1) | (1 << 2) | (1 << 6)),
+    ("a+b+w+d", (1 << 1) | (1 << 2) | (1 << 6) | (1 << 4)),
+    ("a+b+w+c+d", (1 << 1) | (1 << 2) | (1 << 6) | (1 << 3) | (1 << 4)),
+    ("all", 0x7f),
 ];
 
 /// A stage is covered by a remedy set when every class of its sensitive GPU-dependent loads is in
@@ -672,6 +722,22 @@ mod tests {
         let e = diff(&b, &[], &a, &[], 0, &mut f);
         assert!(e.has(Effect::SPEC_BUFFER_OTHER));
         assert_eq!(classify(Tag::None, &[e]), UseClass::Specialization);
+    }
+
+    #[test]
+    fn projection() {
+        let mut s = Specialization::default();
+        for k in 0..3 {
+            s.buffers.push(psvi_shader::BufferSpec {
+                packed_stride: k,
+                ..Default::default()
+            });
+        }
+        let mut v = s.clone();
+        v.buffers.remove(1);
+        assert_eq!(spec_is_projection(&s.encode(), &v.encode()), Some(true));
+        v.buffers.swap(0, 1);
+        assert_eq!(spec_is_projection(&s.encode(), &v.encode()), Some(false));
     }
 
     #[test]

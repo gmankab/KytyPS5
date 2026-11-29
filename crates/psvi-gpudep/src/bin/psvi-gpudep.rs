@@ -476,8 +476,8 @@ fn analyse(a: &Args) -> Result<(), String> {
     let mut writers = Writers::default();
     // Variant check: recipes by program key, variants translated on first use.
     let variant_on = a.variant.is_some();
-    if variant_on && !psvi_shader::store_variant().unwrap_or_default().contains("sw2") {
-        return Err("--variant needs KYTY_GPU_DESCRIPTORS=1 (store variant -sw2...)".into());
+    if variant_on && psvi_shader::store_variant().unwrap_or_default().is_empty() {
+        return Err("--variant needs KYTY_GPU_DESCRIPTORS=1|2 (store variant -sw...)".into());
     }
     let recipes = if variant_on {
         psvi_shader::files::recipes_file(&sp).and_then(|p| psvi_shader::Recipes::open(&p).ok())
@@ -831,6 +831,7 @@ fn analyse(a: &Args) -> Result<(), String> {
                         })
                     });
                     let mut vr = VariantRow::default();
+                    let mut projection = "-";
                     match entry {
                         None => vr.emit = "no-variant".into(),
                         Some(var) => {
@@ -892,6 +893,8 @@ fn analyse(a: &Args) -> Result<(), String> {
                                     };
                                     let (bf, vf) = (fl(&base.specialization), fl(&vs.specialization));
                                     vr.removed_fields = bf.difference(&vf).cloned().collect();
+                                    projection = psvi_gpudep::spec_projection_detail(&base.specialization, &vs.specialization)
+                                        .unwrap_or("undecodable");
                                     // Late values on the variant: does its walk still change?
                                     let mut saved: Vec<(u64, [u8; 4])> = Vec::new();
                                     for &x in &vd {
@@ -920,6 +923,18 @@ fn analyse(a: &Args) -> Result<(), String> {
                                     {
                                         let h = xxh(&vs.specialization);
                                         let path = dir.join(format!("{:016x}-{h:016x}.spv", sd.code_hash));
+                                        // The reference module of the base walk (store), for a
+                                        // validation baseline with the same flags.
+                                        if let Some(id) = r.module_id
+                                            && let Ok(ix) = programs.store().find_module(id)
+                                            && let Ok(m) = programs.store().load_module(ix)
+                                        {
+                                            let bp = dir.join(format!("base-{:016x}-{id:016x}.spv", sd.code_hash));
+                                            if !bp.exists() {
+                                                let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+                                                let _ = std::fs::write(&bp, bytes);
+                                            }
+                                        }
                                         if !path.exists() {
                                             match var.program.emit(&vs.specialization, var.window, programs.profile) {
                                                 Ok(m) => {
@@ -940,7 +955,7 @@ fn analyse(a: &Args) -> Result<(), String> {
                         }
                     }
                     vrows.push(format!(
-                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        "{set}\t{frame}\t{}\t{}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         row.op, row.kind, row.program,
                         row.loads, vr.loads, row.dirty, vr.dirty, row.dirty_pages, vr.dirty_pages,
                         row.changed, vr.changed,
@@ -949,7 +964,8 @@ fn analyse(a: &Args) -> Result<(), String> {
                         base.buffers.len(), vr.buffers, base.flat_srt.len(), vr.flat,
                         class_letters(row.classes_changed),
                         if vr.removed_fields.is_empty() { "-".to_string() } else { vr.removed_fields.iter().cloned().collect::<Vec<_>>().join(",") },
-                        vr.emit
+                        vr.emit,
+                        projection
                     ));
                 }
                 rows.push(row);
@@ -983,7 +999,7 @@ fn analyse(a: &Args) -> Result<(), String> {
     }
     if let Some(p) = &a.variant {
         let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
-        writeln!(f, "set\tframe\top\tkind\tprogram\tloads\tv_loads\tdirty\tv_dirty\tdirty_pages\tv_dirty_pages\tchanged\tv_changed\tclasses\tv_classes\tlate_differs\tv_late_differs\tbuffers\tv_buffers\tflat\tv_flat\tclasses_changed\tremoved_buffer_specs\temit").map_err(|e| e.to_string())?;
+        writeln!(f, "set\tframe\top\tkind\tprogram\tloads\tv_loads\tdirty\tv_dirty\tdirty_pages\tv_dirty_pages\tchanged\tv_changed\tclasses\tv_classes\tlate_differs\tv_late_differs\tbuffers\tv_buffers\tflat\tv_flat\tclasses_changed\tremoved_buffer_specs\temit\tspec_projection").map_err(|e| e.to_string())?;
         for r in &vrows {
             writeln!(f, "{r}").map_err(|e| e.to_string())?;
         }
