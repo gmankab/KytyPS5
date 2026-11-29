@@ -9,5 +9,6 @@ publish.workspace = true
 
 [dependencies]
 psvi-capture.workspace = true
+psvi-ir.workspace = true
 thiserror.workspace = true
 libc.workspace = true

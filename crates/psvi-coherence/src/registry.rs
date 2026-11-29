@@ -411,6 +411,9 @@ pub struct FrameDriver {
     /// Class B declarations waiting to be armed (bounded work per frame).
     pending: std::collections::VecDeque<Range<u64>>,
     arm_budget: u64,
+    /// Memory identity ([`Self::set_aliases`]): a write seen at one guest address of aliased
+    /// memory also stamps the other guest addresses of the same physical pages.
+    aliases: Option<Arc<psvi_ir::alias::AliasMap>>,
 }
 
 impl FrameDriver {
@@ -456,7 +459,35 @@ impl FrameDriver {
             coalesce_gap: cfg.coalesce_gap,
             pending: Default::default(),
             arm_budget: 0,
+            aliases: None,
         })
+    }
+
+    /// The guest's memory identity (from the host's mapping events; replace it on every
+    /// mapping change). Writes collected or declared at one guest address of an aliased page are
+    /// stamped at every guest address of that page, so a cache asking through another address
+    /// sees the change.
+    pub fn set_aliases(&mut self, aliases: Option<Arc<psvi_ir::alias::AliasMap>>) {
+        self.aliases = aliases.filter(|m| !m.is_identity());
+    }
+
+    /// Stamps the other guest addresses of the pages of `r` (aliased memory only).
+    fn stamp_aliases(&self, r: &Range<u64>, stamp: u64) -> u64 {
+        let Some(m) = &self.aliases else { return 0 };
+        if r.is_empty() || !m.may_alias(r.start, r.end - r.start) {
+            return 0;
+        }
+        let mut n = 0;
+        let mut al = Vec::new();
+        let mut p = r.start & !(PAGE - 1);
+        while p < r.end {
+            m.aliases(p, &mut al);
+            for &a in al.iter().skip(1) {
+                n += self.stamp_range(a..a + PAGE, stamp);
+            }
+            p += PAGE;
+        }
+        n
     }
 
     /// The shared query side.
@@ -562,7 +593,7 @@ impl FrameDriver {
     /// (owner thread). Same rule as [`ChangeTable::written`].
     pub fn note_written(&mut self, range: Range<u64>) -> u64 {
         let new = self.shared.epoch() + 1;
-        self.stamp_range(range, new)
+        self.stamp_range(range.clone(), new) + self.stamp_aliases(&range, new)
     }
 
     fn stamp_range(&self, range: Range<u64>, stamp: u64) -> u64 {
@@ -696,7 +727,9 @@ impl FrameDriver {
             let w0 = std::time::Instant::now();
             let mut budget = self.arm_budget;
             while budget > 0 {
-                let Some(r) = self.pending.pop_front() else { break };
+                let Some(r) = self.pending.pop_front() else {
+                    break;
+                };
                 let take = (r.end - r.start).min(budget);
                 let piece = r.start..r.start + take;
                 if piece.end < r.end {
@@ -725,9 +758,13 @@ impl FrameDriver {
             let end = (first + (r.end - r.start) / PAGE).min(self.shared.pages);
             rep.stamped_pages += self.shared.stamp(first, end, new);
         }
+        for r in &self.runs {
+            rep.stamped_pages += self.stamp_aliases(r, new);
+        }
         // Writes no tracker sees (declared by the host).
         for r in written {
-            rep.written_pages += self.stamp_range(r, new);
+            rep.written_pages += self.stamp_range(r.clone(), new);
+            rep.written_pages += self.stamp_aliases(&r, new);
         }
         // Descriptor tables: compare dirty slots with the shadow.
         for (i, t) in self.tables.iter_mut().enumerate() {

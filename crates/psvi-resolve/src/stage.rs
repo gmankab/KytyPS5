@@ -215,6 +215,10 @@ pub struct ResolveStage<'p> {
     pub write_log: Option<Vec<(u64, u64, u32)>>,
     /// Diagnostic: per GPU-dependent op, (op index, load address, newest writer covering it).
     pub dep_log: Vec<DepRecord>,
+    /// Memory identity (host-provided, [`Self::set_aliases`]): the GPU-written set and the
+    /// CPU-owned pages are keyed canonically, and the output carries canonical ranges / bases.
+    aliases: Option<Arc<psvi_ir::alias::AliasMap>>,
+    canon_scratch: Vec<(u64, u64)>,
 }
 
 impl<'p> ResolveStage<'p> {
@@ -246,7 +250,31 @@ impl<'p> ResolveStage<'p> {
             cpu_only: Vec::new(),
             write_log: None,
             dep_log: Vec::new(),
+            aliases: None,
+            canon_scratch: Vec::new(),
         })
+    }
+
+    /// The guest's memory identity (offline: `psvi_guestmap::alias_map` of the capture; live:
+    /// kept current from the host's mapping events). Call before the first op and again after
+    /// every mapping change (a new generation); `None` or an identity map: guest addresses are
+    /// the identity.
+    pub fn set_aliases(&mut self, aliases: Option<Arc<psvi_ir::alias::AliasMap>>) {
+        let aliases = aliases.filter(|m| !m.is_identity());
+        self.dirty.set_aliases(aliases.clone());
+        self.aliases = aliases;
+    }
+
+    /// The memory identity in use.
+    pub fn aliases(&self) -> Option<&Arc<psvi_ir::alias::AliasMap>> {
+        self.aliases.as_ref()
+    }
+
+    /// Canonical page of a guest page address (itself without aliasing).
+    fn canon_page(&self, page: u64) -> u64 {
+        self.aliases
+            .as_ref()
+            .map_or(page, |m| m.canonical_addr(page) & !0xfff)
     }
 
     pub fn name(&self) -> &'static str {
@@ -310,7 +338,10 @@ impl<'p> ResolveStage<'p> {
     pub fn cpu_wrote(&mut self, pages: &[u64]) {
         self.note_heap_pages(pages);
         self.dirty.cpu_wrote_pages(pages);
-        self.cpu_owned.extend(pages.iter().map(|p| p & !0xfff));
+        for &p in pages {
+            let c = self.canon_page(p & !0xfff);
+            self.cpu_owned.insert(c);
+        }
     }
 
     /// Guest pages whose bytes changed without a CPU write (GPU results written back): the
@@ -334,7 +365,8 @@ impl<'p> ResolveStage<'p> {
         }
         let mut p = address & !0xfff;
         while p < address.saturating_add(bytes) {
-            self.cpu_owned.remove(&p);
+            let c = self.canon_page(p);
+            self.cpu_owned.remove(&c);
             p += 0x1000;
         }
     }
@@ -705,8 +737,10 @@ impl<'p> ResolveStage<'p> {
                     return false;
                 }
                 let known = !self.dirty.overlaps(address, 12)
-                    && self.cpu_owned.contains(&(address & !0xfff))
-                    && self.cpu_owned.contains(&((address + 11) & !0xfff));
+                    && self.cpu_owned.contains(&self.canon_page(address & !0xfff))
+                    && self
+                        .cpu_owned
+                        .contains(&self.canon_page((address + 11) & !0xfff));
                 if !known {
                     self.counters.zero_work_unknown += 1;
                 }
@@ -826,6 +860,50 @@ impl<'p> ResolveStage<'p> {
             out.accesses.push(g);
             if let Some(l) = legacy {
                 l.push(legacy_access(&g, 0xff, &self.dirty));
+            }
+        }
+        // Memory identity, translated once here: canonical pieces of every access in aliased
+        // memory, canonical bases of images and targets there.
+        if let Some(m) = &self.aliases {
+            out.alias_generation = m.generation();
+            let scratch = &mut self.canon_scratch;
+            for i in acc_before..out.accesses.len() {
+                let g = out.accesses[i];
+                // Descriptors without a real size: their first 64 MiB (what consumers bind).
+                let bytes = if g.range.bytes >= 0xffff_ff00 {
+                    g.range.bytes.min(64 << 20)
+                } else {
+                    g.range.bytes
+                };
+                if !m.may_alias(g.range.address, bytes) {
+                    continue;
+                }
+                scratch.clear();
+                m.canonical(g.range.address, bytes, scratch);
+                out.push_canon(i, scratch);
+                if let Some((k, _)) = g.image {
+                    out.push_canon_base(k.address, m.canonical_addr(k.address));
+                }
+            }
+            if let Some(t) = &o.targets {
+                let mut bases: [u64; 11] = [0; 11];
+                for (j, c) in t.color.iter().enumerate() {
+                    if let Some(c) = c {
+                        bases[j] = c.image.address;
+                        if let Some((r, _)) = c.resolve {
+                            bases[8] = r.address;
+                        }
+                    }
+                }
+                if let Some(d) = &t.depth {
+                    bases[9] = d.image.address;
+                    bases[10] = d.stencil_address;
+                }
+                for b in bases {
+                    if b != 0 && m.may_alias(b, 1) {
+                        out.push_canon_base(b, m.canonical_addr(b));
+                    }
+                }
             }
         }
         let reasons = o.reasons.get(&a.reasons);

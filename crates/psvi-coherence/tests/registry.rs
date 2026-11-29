@@ -478,7 +478,10 @@ fn written_events_stamp_tracked_pages() {
     // No CPU write through the tracked view: only the declaration says the bytes changed.
     c.written(tracked.start + 3 * PAGE + 100..tracked.start + 5 * PAGE);
     c.written(m.base + (3 << 20)..m.base + (3 << 20) + PAGE); // untracked: no stamp
-    assert!(!c.changed(tracked.clone(), f1.epoch), "applied at the boundary");
+    assert!(
+        !c.changed(tracked.clone(), f1.epoch),
+        "applied at the boundary"
+    );
     let f2 = d.begin_frame().unwrap();
     assert_eq!(f2.written_events, 2);
     assert_eq!(f2.written_pages, 2);
@@ -490,6 +493,46 @@ fn written_events_stamp_tracked_pages() {
     // Owner-side immediate form.
     assert_eq!(d.note_written(tracked.start..tracked.start + 1), 1);
     assert!(c.changed(tracked.start..tracked.start + PAGE, f2.epoch));
+    unhook(ids);
+}
+
+/// Memory identity: a write declared at one guest address of an aliased page also stamps the
+/// other guest address of that page.
+#[test]
+fn aliased_pages_are_stamped_at_every_address() {
+    use psvi_ir::alias::{AliasMap, PhysMapping};
+    let m = Mapping::new(4 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::UffdAsync);
+    let c = d.coherence();
+    let tracked = m.base..m.base + (4 << 20);
+    c.declare(tracked.clone(), Class::B);
+    // The first and the third MiB show the same physical memory.
+    let (a, b) = (m.base, m.base + (2 << 20));
+    d.set_aliases(Some(std::sync::Arc::new(AliasMap::from_mappings([
+        PhysMapping {
+            va: a,
+            len: 1 << 20,
+            phys: 0x100_0000,
+        },
+        PhysMapping {
+            va: b,
+            len: 1 << 20,
+            phys: 0x100_0000,
+        },
+    ]))));
+    let f1 = d.begin_frame().unwrap();
+    assert!(!c.changed(tracked.clone(), f1.epoch));
+    c.written(b + 5 * PAGE..b + 5 * PAGE + 8);
+    let f2 = d.begin_frame().unwrap();
+    assert_eq!(f2.written_pages, 2);
+    assert!(
+        c.changed(a + 5 * PAGE..a + 6 * PAGE, f1.epoch),
+        "seen through the alias"
+    );
+    assert!(c.changed(b + 5 * PAGE..b + 6 * PAGE, f1.epoch));
+    assert!(!c.changed(a + 6 * PAGE..a + (1 << 20), f1.epoch));
+    assert_eq!(d.note_written(a..a + 1), 2);
+    assert!(c.changed(b..b + PAGE, f2.epoch));
     unhook(ids);
 }
 

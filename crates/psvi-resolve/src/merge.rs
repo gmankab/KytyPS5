@@ -46,7 +46,24 @@ pub fn append_op(dst: &mut ResolvedSegment, src: &ResolvedSegment, op: &Resolved
                 append_stage(dst, src, sb);
             }
             w.stages = Span32::since(&dst.stages, before);
+            let old_acc = w.accesses;
             w.accesses = copy(&mut dst.accesses, &src.accesses, w.accesses);
+            // Memory identity: canonical pieces follow their accesses, bases are merged.
+            for k in 0..old_acc.len as usize {
+                let si = old_acc.start as usize + k;
+                let di = w.accesses.start as usize + k;
+                if let psvi_ir::resolved::CanonRanges::Many(it) = src.canonical_ranges(si) {
+                    let pieces: Vec<(u64, u64)> =
+                        it.map(|c| (c.range.address, c.range.bytes)).collect();
+                    dst.push_canon(di, &pieces);
+                }
+            }
+            for b in &src.canon_bases {
+                dst.push_canon_base(b.address, b.canonical);
+            }
+            if src.alias_generation != 0 {
+                dst.alias_generation = src.alias_generation;
+            }
             w.uploads = copy(&mut dst.uploads, &src.uploads, w.uploads);
             if let Some(st) = &mut w.state {
                 st.colors = copy(&mut dst.color_states, &src.color_states, st.colors);

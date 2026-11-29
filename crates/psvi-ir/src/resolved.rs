@@ -593,6 +593,40 @@ impl ResolvedKind {
     }
 }
 
+/// Canonical memory of one access (memory aliasing, [`crate::alias`]): a piece of the access's
+/// guest range expressed as canonical addresses. Only accesses whose canonical ranges differ
+/// from their guest range have entries; the others are their own canonical range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CanonRange {
+    /// Index into the segment's `accesses`.
+    pub access: u32,
+    pub range: GuestRange,
+}
+
+/// Canonical base address of an image or render target whose base lies in aliased memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CanonBase {
+    pub address: u64,
+    pub canonical: u64,
+}
+
+/// Iterator over an access's canonical ranges ([`ResolvedSegment::canonical_ranges`]).
+#[derive(Clone, Debug)]
+pub enum CanonRanges<'a> {
+    One(Option<GuestRange>),
+    Many(std::slice::Iter<'a, CanonRange>),
+}
+
+impl Iterator for CanonRanges<'_> {
+    type Item = GuestRange;
+    fn next(&mut self) -> Option<GuestRange> {
+        match self {
+            Self::One(r) => r.take(),
+            Self::Many(it) => it.next().map(|c| c.range),
+        }
+    }
+}
+
 /// One op after resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedOp {
@@ -630,9 +664,74 @@ pub struct ResolvedSegment {
     pub words: Vec<u32>,
     pub bytes: Vec<u8>,
     pub reasons: Vec<SafeReason>,
+    /// Memory identity (additive, [`crate::alias`]): guest addresses stay the addresses to read
+    /// and to compare with the reference; identity, dependencies, GPU-written sets and caches use
+    /// the canonical form. Generation of the alias map the canonical data was taken under
+    /// (0: no aliasing known; every address is canonical).
+    pub alias_generation: u64,
+    /// Canonical pieces of accesses whose canonical ranges differ from the guest range, sorted
+    /// by access index ([`Self::canonical_ranges`]).
+    pub canon: Vec<CanonRange>,
+    /// Canonical bases of images / targets in aliased memory, sorted by address
+    /// ([`Self::canonical_base`]).
+    pub canon_bases: Vec<CanonBase>,
 }
 
 impl ResolvedSegment {
+    /// Canonical ranges of access `index` (its own guest range when it has no entries).
+    pub fn canonical_ranges(&self, index: usize) -> CanonRanges<'_> {
+        let i = index as u32;
+        let lo = self.canon.partition_point(|c| c.access < i);
+        let hi = lo + self.canon[lo..].partition_point(|c| c.access == i);
+        if lo == hi {
+            CanonRanges::One(self.accesses.get(index).map(|a| a.range))
+        } else {
+            CanonRanges::Many(self.canon[lo..hi].iter())
+        }
+    }
+
+    /// Canonical address of an image / target base (the address itself when not aliased).
+    pub fn canonical_base(&self, address: u64) -> u64 {
+        match self
+            .canon_bases
+            .binary_search_by_key(&address, |b| b.address)
+        {
+            Ok(i) => self.canon_bases[i].canonical,
+            Err(_) => address,
+        }
+    }
+
+    /// Records canonical data for access `index` from the pieces of its guest range (no entry
+    /// when the pieces are the range itself). Call in access order.
+    pub fn push_canon(&mut self, index: usize, pieces: &[(u64, u64)]) {
+        let Some(a) = self.accesses.get(index) else {
+            return;
+        };
+        if pieces.len() == 1 && pieces[0] == (a.range.address, a.range.bytes) {
+            return;
+        }
+        for &(address, bytes) in pieces {
+            self.canon.push(CanonRange {
+                access: index as u32,
+                range: GuestRange { address, bytes },
+            });
+        }
+    }
+
+    /// Records the canonical base of an image / target base address (kept sorted, deduped;
+    /// nothing when it is its own canonical address).
+    pub fn push_canon_base(&mut self, address: u64, canonical: u64) {
+        if address == canonical {
+            return;
+        }
+        match self
+            .canon_bases
+            .binary_search_by_key(&address, |b| b.address)
+        {
+            Ok(_) => {}
+            Err(i) => self.canon_bases.insert(i, CanonBase { address, canonical }),
+        }
+    }
     /// Empties every table, keeping capacity.
     pub fn clear(&mut self) {
         self.ops.clear();
@@ -652,6 +751,8 @@ impl ResolvedSegment {
         self.words.clear();
         self.bytes.clear();
         self.reasons.clear();
+        self.canon.clear();
+        self.canon_bases.clear();
     }
 
     /// Starts the output of a scan segment.
@@ -972,6 +1073,20 @@ impl ResolvedSegment {
                 }
             }
         }
+        let mut last = 0u32;
+        for c in &self.canon {
+            if c.access as usize >= self.accesses.len() || c.access < last {
+                return bad("canonical range out of range or unsorted");
+            }
+            last = c.access;
+        }
+        if self
+            .canon_bases
+            .windows(2)
+            .any(|w| w[0].address >= w[1].address)
+        {
+            return bad("canonical bases unsorted");
+        }
         Ok(())
     }
 }
@@ -1169,5 +1284,48 @@ mod tests {
         assert_eq!(r.ops[3].safe, Some(SafeReason::CopyData));
         assert_eq!(r.op_reasons(&r.ops[3]), &[SafeReason::CopyData]);
         r.validate().unwrap();
+    }
+
+    #[test]
+    fn canonical_side_tables() {
+        let mut r = ResolvedSegment::default();
+        let acc = |address, bytes| GuestAccess {
+            range: GuestRange { address, bytes },
+            read: true,
+            write: false,
+            usage: AccessUsage::StorageBuffer,
+            stages: 0,
+            host_only: false,
+            image: None,
+        };
+        r.accesses.push(acc(0x1000, 0x100));
+        r.accesses.push(acc(0xfc00_0000, 0x2_0000));
+        r.push_canon(0, &[(0x1000, 0x100)]);
+        r.push_canon(1, &[(0xfb00_0000, 0x1_0000), (0xfd00_0000, 0x1_0000)]);
+        assert_eq!(r.canon.len(), 2);
+        let one: Vec<_> = r.canonical_ranges(0).collect();
+        assert_eq!(
+            one,
+            vec![GuestRange {
+                address: 0x1000,
+                bytes: 0x100
+            }]
+        );
+        let two: Vec<_> = r.canonical_ranges(1).map(|g| g.address).collect();
+        assert_eq!(two, vec![0xfb00_0000, 0xfd00_0000]);
+        assert_eq!(r.canonical_ranges(5).count(), 0);
+        r.push_canon_base(0xfc00_0000, 0xfb00_0000);
+        r.push_canon_base(0x2000, 0x2000);
+        r.push_canon_base(0xfa00_0000, 0xf900_0000);
+        assert_eq!(r.canonical_base(0xfc00_0000), 0xfb00_0000);
+        assert_eq!(r.canonical_base(0x2000), 0x2000);
+        r.validate().unwrap();
+        let b = crate::codec::to_bytes(&r).unwrap();
+        let back: ResolvedSegment = crate::codec::from_bytes(&b).unwrap();
+        assert_eq!(back, r);
+        r.canon.swap(0, 1);
+        r.canon[0].access = 1;
+        r.canon[1].access = 0;
+        assert!(r.validate().is_err());
     }
 }

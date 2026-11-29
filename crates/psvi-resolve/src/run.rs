@@ -632,6 +632,13 @@ pub fn run(
     let mut lc_frame = crate::why::LatePages::new(last_call);
     let mut lc_end = crate::why::LatePages::new(last_call);
     let mut stage = ResolveStage::new(programs, cfg.host)?;
+    // Memory identity from the capture's mappings (`PSVI_NO_ALIASES=1`: guest addresses only).
+    let aliases = std::sync::Arc::new(psvi_guestmap::alias_map(cap));
+    if std::env::var_os("PSVI_NO_ALIASES").is_none() {
+        stage.set_aliases(Some(aliases.clone()));
+    }
+    let mut alias_report =
+        std::env::var_os("PSVI_ALIAS_REPORT").map(|p| (p, crate::aliasdep::AliasReport::default()));
     if cfg.gpu_pages_from_capture {
         // Records after the last release can only be the recorder's GPU write-back: the
         // pages the GPU modified (the stand-in for a GPU-side dirty-page record).
@@ -804,6 +811,15 @@ pub fn run(
         };
         done += 1;
         fstats.resolved_ops += 1;
+        if let (Some((_, r)), Some(seg)) = (&mut alias_report, &out.segment) {
+            r.op(
+                &aliases,
+                seg,
+                i as u32,
+                orec.map_or(u64::MAX, |o| o.ordinal),
+                fs_frame,
+            );
+        }
         if let Some(e) = &out.derive_error {
             if oracle_executed {
                 fstats.ops_compared += 1;
@@ -1270,6 +1286,20 @@ pub fn run(
     }
     rep.resolve_time = t.elapsed();
     red.report();
+    if let Some((path, r)) = &alias_report {
+        let st = aliases.stats();
+        let head = format!(
+            "alias map: generation {} {:?}\nops touching aliased memory: {}; cross-address dependencies: {} uses, {} distinct (frame, reader, writer) pairs\n",
+            aliases.generation(),
+            st,
+            r.ops_in_aliased,
+            r.hits,
+            r.pairs()
+        );
+        let head = head + &r.liveness();
+        eprint!("{head}");
+        let _ = std::fs::write(path, head + &r.lines);
+    }
     if let Some(log) = &stage.write_log {
         dep_report(&stage.dep_log, log, &ops);
         let pool = crate::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call));

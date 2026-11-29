@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aliasdep;
 pub mod census;
 pub mod chain;
 pub mod derive;

@@ -58,6 +58,19 @@ Memory must not change during a batch.
 - `DrawState::{mesh_launch, user_clip_planes}`: the launch info the mesh module was selected
   with and the clip-plane mask.
 
+- **Memory identity** (`psvi_ir::alias`, `ResolveStage::set_aliases`): the title maps one
+  physical page at several guest addresses (a static GPU-only pool of 64 KiB pages at `0xfb..`,
+  ~700 MiB mapped 2-9 times, mapped before the first captured call; a few CPU+GPU ranges). With
+  the host's alias map the GPU-written set and the CPU-owned pages are keyed by canonical
+  address (the lowest guest address of the physical page; every other address is its own), and
+  the output carries `ResolvedSegment::{alias_generation, canon, canon_bases}`: canonical pieces
+  of every access in aliased memory and canonical bases of images / targets there. Guest
+  addresses stay what is read and compared with the oracle; identity, dependencies, GPU-written
+  sets and caches use `canonical_ranges` / `canonical_base`. The harness builds the map from the
+  capture (`psvi_guestmap::alias_map`; `PSVI_NO_ALIASES=1` turns it off) and
+  `PSVI_ALIAS_REPORT=<file>` lists dependencies between ops that use one memory under different
+  addresses plus a liveness census per canonical granule.
+
 `host_only` in the contract output is left `false` (the plan side decides it). The legacy
 per-op interface (`resolve_op`, `output` types, legacy `host_only`) is a batch of one op on one
 thread and stays until its users (psvi-chainprobe, psvi-firstpix) move to the contract.

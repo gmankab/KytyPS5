@@ -453,6 +453,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "psvi-cache",
+ "psvi-ir",
  "thiserror",
  "xxhash-rust",
 ]
@@ -561,6 +562,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "psvi-capture",
+ "psvi-ir",
  "thiserror",
 ]
 

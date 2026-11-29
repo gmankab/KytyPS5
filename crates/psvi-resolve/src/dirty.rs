@@ -2,8 +2,14 @@
 //! from the write sets of the ops it resolved: a range a dispatch or draw writes is GPU-owned
 //! until the CPU writes its page again. The old renderer asks the same question
 //! (`BufferCache::HasGpuDirtyBytes`) before it reads indirect dispatch arguments on the CPU.
+//!
+//! With an alias map ([`GpuDirty::set_aliases`]) the set holds **canonical** ranges
+//! (`psvi_ir::alias`): every method takes guest addresses and translates them, so a write
+//! through one guest address of aliased memory is seen by a query through another.
 
+use psvi_ir::alias::AliasMap;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const PAGE: u64 = 4096;
 
@@ -11,9 +17,29 @@ const PAGE: u64 = 4096;
 #[derive(Clone, Debug, Default)]
 pub struct GpuDirty {
     ranges: BTreeMap<u64, u64>,
+    aliases: Option<Arc<AliasMap>>,
 }
 
 impl GpuDirty {
+    /// Keys the set by canonical address from now on (call before the first add; ranges added
+    /// earlier stay as they were).
+    pub fn set_aliases(&mut self, aliases: Option<Arc<AliasMap>>) {
+        self.aliases = aliases.filter(|m| !m.is_identity());
+    }
+
+    /// Calls `f` with each canonical piece of a guest range.
+    #[inline]
+    fn pieces(&self, start: u64, bytes: u64, mut f: impl FnMut(u64, u64) -> bool) -> bool {
+        match &self.aliases {
+            Some(m) if m.may_alias(start, bytes) => {
+                let mut v = Vec::new();
+                m.canonical(start, bytes, &mut v);
+                v.into_iter().any(|(a, n)| f(a, n))
+            }
+            _ => f(start, bytes),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
@@ -29,6 +55,19 @@ impl GpuDirty {
 
     /// Marks `[start, start + bytes)` GPU-written.
     pub fn add(&mut self, start: u64, bytes: u64) {
+        match self.aliases.clone() {
+            Some(m) if m.may_alias(start, bytes) => {
+                let mut v = Vec::new();
+                m.canonical(start, bytes, &mut v);
+                for (a, n) in v {
+                    self.raw_add(a, n);
+                }
+            }
+            _ => self.raw_add(start, bytes),
+        }
+    }
+
+    fn raw_add(&mut self, start: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
@@ -78,6 +117,19 @@ impl GpuDirty {
 
     /// Removes `[start, start + bytes)`.
     pub fn remove(&mut self, start: u64, bytes: u64) {
+        match self.aliases.clone() {
+            Some(m) if m.may_alias(start, bytes) => {
+                let mut v = Vec::new();
+                m.canonical(start, bytes, &mut v);
+                for (a, n) in v {
+                    self.raw_remove(a, n);
+                }
+            }
+            _ => self.raw_remove(start, bytes),
+        }
+    }
+
+    fn raw_remove(&mut self, start: u64, bytes: u64) {
         if bytes == 0 || self.ranges.is_empty() {
             return;
         }
@@ -112,6 +164,13 @@ impl GpuDirty {
 
     /// Any byte of `[start, start + bytes)` GPU-written?
     pub fn overlaps(&self, start: u64, bytes: u64) -> bool {
+        if self.ranges.is_empty() {
+            return false;
+        }
+        self.pieces(start, bytes, |a, n| self.raw_overlaps(a, n))
+    }
+
+    fn raw_overlaps(&self, start: u64, bytes: u64) -> bool {
         let end = start.saturating_add(bytes);
         self.ranges
             .range(..end)
@@ -134,6 +193,36 @@ mod tests {
         assert!(d.overlaps(0x4ffc, 4));
         d.add_clipped(0x8000, 0x100, &[(0, 0x10000)]);
         assert!(!d.overlaps(0x8000, 0x100));
+    }
+
+    #[test]
+    fn aliased_writes_seen_through_every_address() {
+        use psvi_ir::alias::{AliasMap, PhysMapping};
+        let g = 0x1_0000u64;
+        let m = AliasMap::from_mappings([
+            PhysMapping {
+                va: 0xfb00_0000,
+                len: 2 * g,
+                phys: 0,
+            },
+            PhysMapping {
+                va: 0xfc00_0000,
+                len: g,
+                phys: g,
+            },
+        ]);
+        let mut d = GpuDirty::default();
+        d.set_aliases(Some(Arc::new(m)));
+        d.add(0xfc00_0010, 0x10);
+        assert!(d.overlaps(0xfb00_0000 + g + 0x18, 4));
+        assert!(!d.overlaps(0xfb00_0000, 4));
+        // A CPU write through the other address makes it CPU-owned again.
+        d.cpu_wrote_pages(&[0xfb00_0000 + g]);
+        assert!(!d.overlaps(0xfc00_0010, 0x10));
+        // Clipped adds straddling the pool edge.
+        d.add_clipped(0xfaff_fff0, 0x20, &[]);
+        assert!(d.overlaps(0xfaff_fff8, 1));
+        assert!(d.overlaps(0xfb00_0004, 1));
     }
 
     #[test]

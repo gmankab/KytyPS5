@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alias;
 pub mod codec;
 pub mod id;
 pub mod intake;

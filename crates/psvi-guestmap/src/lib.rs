@@ -41,6 +41,7 @@
 //! would use placeholder mappings; not written yet.)
 
 use psvi_capture::{Call, Capture, format::iter_pages};
+pub use psvi_ir::alias::{AliasMap, AliasStats, PhysMapping};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
@@ -140,6 +141,27 @@ impl Aliases {
             }
         }
     }
+}
+
+/// The memory identity of a capture ([`psvi_ir::alias`]): every direct / pooled range is a
+/// physical mapping. Captures record the mappings once (`ranges.bin`, no map/unmap calls), so the
+/// map is valid for the whole capture (generation 1 when anything aliases).
+pub fn alias_map(cap: &Capture) -> AliasMap {
+    alias_map_of(cap.ranges())
+}
+
+/// [`alias_map`] from a range list.
+pub fn alias_map_of(ranges: &[psvi_capture::format::RangeInfo]) -> AliasMap {
+    AliasMap::from_mappings(
+        ranges
+            .iter()
+            .filter(|r| r.kind.is_physical() && r.size > 0)
+            .map(|r| PhysMapping {
+                va: r.start,
+                len: r.size,
+                phys: r.offset,
+            }),
+    )
 }
 
 /// Guest memory of a capture mapped at its guest addresses, filled on demand.
@@ -667,6 +689,11 @@ mod tests {
         assert_eq!(d[0], 0x3333_3333);
         assert!(m.read_dwords(base + 0x100_0000 + 4096, &mut d));
         assert_eq!(d[0], 0x3333_3333);
+        // Memory identity: the alias's canonical address is the lower mapping.
+        let am = alias_map(&cap);
+        assert_eq!(am.generation(), 1);
+        assert_eq!(am.canonical_addr(base + 0x100_0000 + 4100), base + 4100);
+        assert_eq!(am.canonical_addr(base + 4100), base + 4100);
         assert_eq!(m.guard_load(0x10), Some(0)); // outside: 0, no fault
         assert!(!m.read(0x10, &mut [0u8; 4]));
         assert_eq!(m.populated_pages().len(), 3);
