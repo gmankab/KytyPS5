@@ -498,6 +498,8 @@ pub struct LiveStats {
     pub live_modules: u64,
     /// Ops refused for a module that needs host data PSVI does not write (ray query).
     pub ops_unsupported_module: u64,
+    /// Dispatches lowered with a uniform buffer fill fact (resolve).
+    pub ops_fill: u64,
     /// Resolve derivation failures by kind, with the first examples.
     pub derive_no_mapping: u64,
     pub derive_unreadable_code: u64,
@@ -686,6 +688,18 @@ struct Alt {
     /// Scan op index -> (op index in `seg`, its GPU-written loads). Re-resolved ops missing
     /// here were zero work in the new walk.
     at: HashMap<u32, (usize, Vec<GuestRange>)>,
+    /// Scan op index -> the new walk's uniform buffer fill ([`buffer_fill`]).
+    fills: HashMap<u32, Option<(u64, u64, u32)>>,
+}
+
+/// The uniform buffer fill resolve proved for a dispatch (the reference consumes it instead of
+/// executing it; the renderer still executes it and uses the fact for its depth/stencil plane
+/// bookkeeping), as the render replay passes it: buffer kind only (the stencil-image kind is
+/// not consumed yet). Fills the reference executes after its texture-cache checks are passed
+/// too (harmless: the dispatch runs either way).
+fn buffer_fill(f: Option<psvi_resolve::fill::ComputeFill>) -> Option<(u64, u64, u32)> {
+    f.filter(|f| f.kind == psvi_resolve::fill::FillKind::Buffer)
+        .map(|f| (f.base, f.bytes, f.value))
 }
 
 /// The newest walk of a deferred op: (alt index, op index in its segment, GPU-written loads),
@@ -875,6 +889,13 @@ impl<'s> LiveRender<'s> {
             Some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        // The render replay's planner declarations: ops declare their buffers' arena ranges
+        // instead of the whole arena (PSVI_RENDER_PRECISE_READS=0 restores the harness rule).
+        // The replay's heap wildcard (image-heap ops read the heap class) stays opt-in
+        // (PSVI_RENDER_HEAP_WILDCARD=1): in the live entry's op order it left heap textures in
+        // GENERAL where a draw sampled them read-only (validation, gold-1b offline).
+        renderer.lower.heap_wildcard = std::env::var("PSVI_RENDER_HEAP_WILDCARD").as_deref() == Ok("1");
+        renderer.lower.precise_arena_reads = std::env::var("PSVI_RENDER_PRECISE_READS").as_deref() != Ok("0");
         renderer.lower.descriptor_guard = std::env::var("PSVI_RENDER_DESC_GUARD").as_deref() != Ok("0");
         // PSVI_RENDER_INDIRECT_CAP (default 2^22, 0 = global caps only): every guarded indirect
         // record (draw elements, groups) is clamped to it while scenes are new.
@@ -1209,7 +1230,11 @@ impl<'s> LiveRender<'s> {
             );
             h.borrow_mut().mirror = Some(m);
         }
-        let r = self.renderer.flush(&NoSeeds, self.pipes, label);
+        // Guest memory for the contents the device reads at flush time (image-heap textures
+        // deferred to the device, new texture-cache images), as the render replay passes it.
+        let mem = Arc::clone(&self.mem);
+        let rd = LiveRead { mem: &mem, seq: self.seq() };
+        let r = self.renderer.flush_mem(&NoSeeds, self.pipes, label, Some(&rd));
         if let Some(h) = &self.heap
             && let Some(m) = h.borrow_mut().mirror.take()
         {
@@ -1349,6 +1374,7 @@ impl<'s> LiveRender<'s> {
     }
 
     /// Lowers one resolved draw/dispatch into the open unit (refusals taint its writes).
+    #[allow(clippy::too_many_arguments)]
     fn lower_op(
         &mut self,
         rd: &LiveRead<'_>,
@@ -1357,6 +1383,7 @@ impl<'s> LiveRender<'s> {
         snapshot: psvi_ir::SnapshotId,
         seg: &ResolvedSegment,
         op: &ResolvedOp,
+        fill: Option<(u64, u64, u32)>,
     ) {
         let Some(w) = op.kind.shader_work().copied() else {
             return;
@@ -1368,9 +1395,8 @@ impl<'s> LiveRender<'s> {
                 db: DbRegs::from_cx(|o| f.cx(o)),
                 index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
                 prim_type: f.uc(0x242) & 0x3f,
-                // Facts the renderer adds later (DCC of the colour targets) keep their
-                // defaults until this adapter fills them.
-                ..Default::default()
+                // DCC of the colour targets, as the render replay passes it.
+                dcc: RegFacts::dcc_from_cx(|o| f.cx(o)),
             })
             .unwrap_or_default();
         self.tag += 1;
@@ -1380,8 +1406,11 @@ impl<'s> LiveRender<'s> {
             op,
             scan: sop,
             regs,
-            fill: None,
+            fill,
         };
+        if fill.is_some() {
+            self.stats.ops_fill += 1;
+        }
         // Modules that need host data PSVI does not write (ray query) are refused.
         for sb in w.stages.get(&seg.stages) {
             let Some(id) = sb.module.module_id else { continue };
@@ -2006,14 +2035,16 @@ impl<'s> LiveRender<'s> {
         let res = self.resolve.resolve_items(rd, &work, &mut seg);
         self.heap_end(rd);
         let mut at = HashMap::new();
+        let mut fills = HashMap::new();
         for (it, r) in work.iter().zip(res) {
             if let Some(k) = r.out {
+                fills.insert(it.id.op, buffer_fill(r.fill));
                 at.insert(it.id.op, (k as usize, r.gpu_loads));
             }
         }
         self.stats.defer.reresolved_ops += work.len() as u64;
         self.stats.defer.reresolve_ns += t.elapsed().as_nanos() as u64;
-        Alt { seg, at }
+        Alt { seg, at, fills }
     }
 
     /// Holds GPU-dependent op `s` until its producers completed: one batch brings back the
@@ -2226,6 +2257,8 @@ impl RenderSide for LiveRender<'_> {
         }
         // GPU-written loads of each emitted draw/dispatch, in output order (deferred resolve).
         let mut dep: Vec<Vec<GuestRange>> = Vec::new();
+        // Uniform buffer fills of each emitted draw/dispatch, in output order.
+        let mut fills: Vec<Option<(u64, u64, u32)>> = Vec::new();
         if !barrier_only {
             let t = Instant::now();
             self.heap_begin();
@@ -2244,12 +2277,11 @@ impl RenderSide for LiveRender<'_> {
                     self.stats.derive_examples.push(format!("{e:?}"));
                 }
             }
-            if self.cfg.defer {
-                dep = res
-                    .into_iter()
-                    .filter(|r| r.out.is_some())
-                    .map(|r| r.gpu_loads)
-                    .collect();
+            for r in res.into_iter().filter(|r| r.out.is_some()) {
+                fills.push(buffer_fill(r.fill));
+                if self.cfg.defer {
+                    dep.push(r.gpu_loads);
+                }
             }
         } else {
             resolved.begin(scan);
@@ -2276,6 +2308,7 @@ impl RenderSide for LiveRender<'_> {
             match op.kind {
                 ResolvedKind::Draw(w0) | ResolvedKind::Dispatch(w0) => {
                     let loads0 = dep.get_mut(wk).map(std::mem::take).unwrap_or_default();
+                    let fill0 = fills.get(wk).copied().flatten();
                     wk += 1;
                     if barrier_only {
                         continue;
@@ -2394,11 +2427,12 @@ impl RenderSide for LiveRender<'_> {
                         Some(Some((ai, k, _))) => {
                             let (ai, k) = (*ai, *k);
                             let a = &alts[ai];
+                            let fill = a.fills.get(&s).copied().flatten();
                             self.cur_deferred = true;
-                            self.lower_op(&rd, scan, sop, snapshot, &a.seg, &a.seg.ops[k]);
+                            self.lower_op(&rd, scan, sop, snapshot, &a.seg, &a.seg.ops[k], fill);
                             self.cur_deferred = false;
                         }
-                        _ => self.lower_op(&rd, scan, sop, snapshot, &resolved, op),
+                        _ => self.lower_op(&rd, scan, sop, snapshot, &resolved, op, fill0),
                     }
                 }
                 ResolvedKind::Flip(f) => {
@@ -2572,7 +2606,7 @@ impl RenderSide for LiveRender<'_> {
         }
         let refused_n: u64 = refused.values().sum::<u64>() - lref.values().sum::<u64>();
         let line = format!(
-            "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] not_ready={} call_prog={} derive_fail(nomap={} code={} unsup={}) \
+            "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
              | units={} submits={} cmdbufs={} passes={} draws={} disp={} rec_rejected={} \
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
              | flip_readback={} presented={} not_rendered={} unknown_buf={} shots={} \
@@ -2585,6 +2619,7 @@ impl RenderSide for LiveRender<'_> {
             by.join(" "),
             s.ops_pipeline_not_ready - ls.ops_pipeline_not_ready,
             s.ops_call_program - ls.ops_call_program,
+            s.ops_fill - ls.ops_fill,
             s.derive_no_mapping - ls.derive_no_mapping,
             s.derive_unreadable_code - ls.derive_unreadable_code,
             s.derive_unsupported - ls.derive_unsupported,
@@ -2641,6 +2676,16 @@ impl RenderSide for LiveRender<'_> {
             )
         };
 
+        let line = match self.renderer.device.as_ref() {
+            // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
+            Some(d) if self.cfg.heap => format!(
+                "{line} | heap_tex uploaded_mib={:.1} failed={} first_failure={:?}",
+                d.heap.uploaded_bytes as f64 / 1048576.0,
+                d.heap.failed.len(),
+                d.heap.notes.first().map(|n| n.chars().take(120).collect::<String>())
+            ),
+            _ => line,
+        };
         let line = match &self.oracle {
             // Cumulative counts of the offline oracle guard.
             Some(o) => {
