@@ -19,6 +19,8 @@ pub mod buffer_flags {
 
 /// `KYTY_SHADER_IMAGE_*` resource flags.
 pub mod image_flags {
+    /// The module samples the image with a depth comparison (`KYTY_SHADER_IMAGE_DEPTH_COMPARE`).
+    pub const DEPTH_COMPARE: u32 = 1 << 6;
     pub const SKIP_DEGAMMA: u32 = 1 << 7;
     pub const HEAP: u32 = 1 << 10;
 }

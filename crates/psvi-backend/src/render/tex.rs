@@ -217,6 +217,18 @@ pub struct Textures {
     pub heap_shared: HashMap<(u64, u32, u32), (u32, TexImage)>,
 }
 
+/// The depth format a depth-compare binding of a colour texture of `f` is held in: the
+/// reference's `SampledDepthCompareFormat` (imageInfo.h:199-246: 16_UNORM -> D16, 32_FLOAT ->
+/// D32F), so the comparison has a depth format on every vendor (R32_SFLOAT has no
+/// SAMPLED_IMAGE_DEPTH_COMPARISON on NVIDIA).
+fn depth_compare_format(f: vk::Format) -> Option<vk::Format> {
+    match f {
+        vk::Format::R32_SFLOAT => Some(vk::Format::D32_SFLOAT),
+        vk::Format::R16_UNORM => Some(vk::Format::D16_UNORM),
+        _ => None,
+    }
+}
+
 fn aspect_of(f: vk::Format) -> u8 {
     match f {
         vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => {
@@ -495,6 +507,7 @@ impl Textures {
             _ => {}
         }
         let dyn_mip = usage.dynamic_mip.then_some(req.mip);
+        let compare = !req.storage && req.resource.flags & image_flags::DEPTH_COMPARE != 0;
         self.materialise(
             &b,
             usage,
@@ -507,6 +520,7 @@ impl Textures {
             rendering,
             seeds,
             false,
+            compare,
         )
     }
 
@@ -567,6 +581,7 @@ impl Textures {
             &[],
             seeds,
             true,
+            false,
         )?;
         let ii = self.views[v].image;
         let depth = self.images[ii].aspect != aspect::COLOR;
@@ -667,9 +682,13 @@ impl Textures {
         rendering: &[u32],
         seeds: &dyn Seeds,
         defer: bool,
+        compare: bool,
     ) -> Result<usize, String> {
         let k = b.image;
-        let ikey = (k.address, 0, k.width, k.height, k.levels, k.layers);
+        // `compare`: a depth-compare binding; a texture of its own is a separate image in the
+        // depth format (the reference's texture key carries the sampled pixel format, which
+        // SampledDepthCompareFormat makes a depth format: descriptors.cpp:527).
+        let ikey = (k.address, if compare { 2 } else { 0 }, k.width, k.height, k.levels, k.layers);
         if let Some(&i) = self.image_by_key.get(&ikey)
             && !(storage
                 && matches!(self.images[i].source, TexSource::Target(_))
@@ -680,6 +699,7 @@ impl Textures {
         // Frame table: a surface held by a shared heap texture binds that image (its levels and
         // layers cover the T#'s), whatever the binding.
         if !defer
+            && !compare
             && let Some((slot, shape)) = self.heap_shared.get(&(k.address, k.width, k.height))
             && shape.levels >= k.levels
             && shape.layers >= k.layers
@@ -850,6 +870,19 @@ impl Textures {
                 defer,
             )?
         };
+        let mut ti = ti;
+        if compare && ti.aspect == aspect::COLOR {
+            match depth_compare_format(ti.format) {
+                Some(f) => {
+                    ti.format = f;
+                    ti.aspect = aspect::DEPTH;
+                }
+                None => self.notes.push(format!(
+                    "texture {:#x}: depth-compare binding of a {:?} texture (no depth format of that size)",
+                    k.address, ti.format
+                )),
+            }
+        }
         let i = self.images.len();
         self.images.push(ti);
         self.image_by_key.insert(ikey, i);
