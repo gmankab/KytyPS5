@@ -696,6 +696,31 @@ pub fn run(
             }
         }
     }
+    // One arena copy per overlapping group of guest buffer ranges (see `bind::reserve_union`).
+    {
+        let mut ranges: Vec<(u64, u64)> = driven
+            .ops
+            .iter()
+            .filter_map(|po| po.resolved.as_ref())
+            .flat_map(|r| r.stages.iter())
+            .flat_map(|sb| sb.buffers.iter())
+            .filter(|bb| bb.range.address != 0 && bb.range.bytes != 0)
+            .map(|bb| {
+                let cap = if bb.vsharp[2] == u32::MAX {
+                    bind::MAX_UNBOUNDED
+                } else {
+                    bind::MAX_BUFFER
+                };
+                (bb.range.address, bb.range.bytes.min(cap))
+            })
+            .collect();
+        let (n, bytes) = bind::reserve_union(&mut arena, &mem, &mut ranges);
+        rep.line(format!(
+            "arena: {} buffer ranges reserved as {n} disjoint copies ({} MiB)",
+            ranges.len(),
+            bytes >> 20
+        ));
+    }
     let mut preps: Vec<Prep> = Vec::new();
     let mut guard_slots: u32 = 0;
     // Frame mode: chain passes that cannot run (first reason); their targets come from golden.
@@ -1992,8 +2017,32 @@ pub fn run(
                 }
             }
         }
+        // Any guest bytes held by two copies: a GPU write through one copy is invisible to
+        // readers of the other (and the page table maps each page to one copy only).
+        let mut sorted: Vec<(u64, u64, u64)> = copies.to_vec();
+        sorted.sort_unstable();
+        let (mut pairs, mut written_pairs) = (0usize, 0usize);
+        for i in 0..sorted.len() {
+            let (a, n, _) = sorted[i];
+            for &(b, m, _) in &sorted[i + 1..] {
+                if b >= a + n {
+                    break;
+                }
+                pairs += 1;
+                let (lo, hi) = (b, (a + n).min(b + m));
+                let w = preps.iter().any(|p| p.writes(lo, hi - lo) && !p.writes_memory);
+                if w {
+                    written_pairs += 1;
+                    if written_pairs <= 8 {
+                        rep.line(format!(
+                            "  ARENA ALIAS: copies {a:#x}+{n:#x} and {b:#x}+{m:#x} overlap ({lo:#x}..{hi:#x}), an op writes there"
+                        ));
+                    }
+                }
+            }
+        }
         rep.line(format!(
-            "arena: {} guest copies; {aliased} guarded indirect sources lie in more than one copy",
+            "arena: {} guest copies; {aliased} guarded indirect sources lie in more than one copy; {pairs} overlapping copy pairs, {written_pairs} of them in GPU-written bytes",
             copies.len()
         ));
     }
@@ -2153,6 +2202,7 @@ pub fn run(
             ));
         }
         let mut seen_faults: u64 = 0;
+        let arena_buf = keep_bufs.len();
         keep_bufs.push(ab);
         // Indirect guard: slot buffer (clamped records; read back after the frame) and jobs.
         let guard_pipe = if preps.iter().any(|p| p.guard.is_some()) {
@@ -3678,6 +3728,45 @@ pub fn run(
             }
             drop(readbacks);
             drop(pass_bufs);
+            // Diagnostic: guest ranges (`PSVI_FP_DUMP_GUEST=addr:len,...`, hex) as the GPU left
+            // them in the arena after this pass, against the uploaded bytes.
+            if let Ok(spec) = std::env::var("PSVI_FP_DUMP_GUEST") {
+                for item in spec.split(',') {
+                    let mut it = item.split(':').map(|s| {
+                        u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap_or(0)
+                    });
+                    let (a, n) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+                    let Some(off) = arena.find_guest(a, n) else {
+                        rep.line(format!("  dump {a:#x}+{n:#x}: not in one arena copy"));
+                        continue;
+                    };
+                    let got = keep_bufs[arena_buf]
+                        .read(off, n)
+                        .map_err(|e| Error::Stage(format!("dump read: {e}")))?;
+                    let was = &arena.bytes[off as usize..(off + n) as usize];
+                    let w = |b: &[u8]| -> Vec<u32> {
+                        b.chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect()
+                    };
+                    let (g, o) = (w(&got), w(was));
+                    let changed = g.iter().zip(&o).filter(|(x, y)| x != y).count();
+                    let nz = g.iter().filter(|x| **x != 0).count();
+                    let head: Vec<String> = g.iter().take(24).map(|x| format!("{x:08x}")).collect();
+                    rep.line(format!(
+                        "  dump after pass {} {a:#x}+{n:#x}: {changed} of {} dwords changed by the GPU, {nz} nonzero: {}",
+                        cp.pass,
+                        g.len(),
+                        head.join(" ")
+                    ));
+                    if let Some(dir) = &cfg.out {
+                        let _ = std::fs::write(
+                            dir.join(format!("guest-{a:x}-after-pass{}.bin", cp.pass)),
+                            &got,
+                        );
+                    }
+                }
+            }
             if let Some(pt) = &pt {
                 let (n, first, pages) = pt.faults_set()?;
                 if let (Some(dir), true) = (&cfg.out, n > seen_faults) {

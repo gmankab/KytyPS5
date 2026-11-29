@@ -20,8 +20,14 @@ use psvi_resolve::output::StageBinding;
 use crate::Error;
 use crate::modules::ModFacts;
 
-/// Largest guest buffer copied into the arena (the reference clamps unbounded V#s to 256 MiB).
-pub const MAX_BUFFER: u64 = 64 << 20;
+/// Largest guest buffer copied into the arena. The reference binds a bounded V# whole below
+/// 1 GiB (larger ones clamped to mapped memory) and clamps unbounded V#s (NUM_RECORDS all ones)
+/// to 256 MiB (descriptors.cpp `FindBuffers`). A lower cap here silently zeroes reads past it:
+/// the 64 MiB cap of earlier runs cut the 174 MiB geometry buffer of the depth-prepass culling
+/// dispatches, which then emitted empty indirect records.
+pub const MAX_BUFFER: u64 = 1 << 30;
+/// Unbounded V#s (NUM_RECORDS = 0xffffffff): the reference's 256 MiB clamp.
+pub const MAX_UNBOUNDED: u64 = 256 << 20;
 const RUNTIME_STRIDE: u32 = 1 << 31;
 
 /// Plan-visible id of the upload arena.
@@ -171,8 +177,16 @@ fn binding_size(
     if !scalar && size != 0 && stride == 0 && oob == 2 {
         size = size.max(u64::from(b.max_byte_extent));
     }
-    size = size.min(MAX_BUFFER);
-    // Clamp to readable guest memory (page granular).
+    size = size.min(if v[2] == u32::MAX {
+        MAX_UNBOUNDED
+    } else {
+        MAX_BUFFER
+    });
+    readable_len(mem, addr, size)
+}
+
+/// `size` clamped to the readable prefix of guest memory at `addr` (page granular).
+pub fn readable_len(mem: &dyn GuestRead, addr: u64, size: u64) -> u64 {
     let mut ok = 0u64;
     let mut probe = [0u8; 1];
     while ok < size {
@@ -182,6 +196,38 @@ fn binding_size(
         ok = ((addr + ok) & !0xfff) + 0x1000 - addr;
     }
     size.min(ok)
+}
+
+/// Copies the union of `ranges` (merged where they overlap or touch) into the arena before any
+/// op binds a buffer, so every later binding inside one of them shares one copy: GPU writes
+/// through one binding then reach every reader of the same bytes, and the page table maps each
+/// page to that copy. Without it a range bound first and a larger overlapping range bound later
+/// get separate copies. Returns (intervals, bytes).
+pub fn reserve_union(arena: &mut Arena, mem: &dyn GuestRead, ranges: &mut [(u64, u64)]) -> (usize, u64) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(a, n) in ranges.iter() {
+        let n = readable_len(mem, a, n.min(MAX_BUFFER));
+        if n == 0 {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((b, m)) if a <= *b + *m => *m = (*m).max(a + n - *b),
+            _ => merged.push((a, n)),
+        }
+    }
+    let mut bytes = 0;
+    for &(a, n) in &merged {
+        if n > MAX_BUFFER {
+            continue;
+        }
+        let mut data = vec![0u8; n as usize];
+        if mem.read(a, &mut data) {
+            arena.put_guest(a, &data);
+            bytes += n;
+        }
+    }
+    (merged.len(), bytes)
 }
 
 /// Materialises one stage.
@@ -248,6 +294,12 @@ pub fn stage_descs(
         if size == 0 {
             // Null binding: reads zero, drops writes (size word 0).
             continue;
+        }
+        if bb.range.bytes > MAX_BUFFER {
+            out.notes.push(format!(
+                "slot {} buffer {i}: guest range {:#x}+{:#x} capped to {size:#x} (reads past it give zero)",
+                sb.slot, bb.range.address, bb.range.bytes
+            ));
         }
         let mut data = vec![0u8; size as usize];
         if !mem.read(bb.range.address, &mut data) {

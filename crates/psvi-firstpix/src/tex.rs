@@ -345,6 +345,16 @@ impl Textures {
         if d.is_null() {
             return Ok(self.null_view(req));
         }
+        // Diagnostic: `PSVI_FP_NULL_TEX=addr,...` (hex) binds those textures as null (zero).
+        if let Ok(list) = std::env::var("PSVI_FP_NULL_TEX") {
+            let base = ((u64::from(req.tsharp[0]) | (u64::from(req.tsharp[1] & 0xff) << 32)) << 8)
+                & 0xffff_ffff_ffff;
+            if list.split(',').any(|s| {
+                u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok() == Some(base)
+            }) {
+                return Ok(self.null_view(req));
+            }
+        }
         let mut b = d
             .binding(usage)
             .map_err(|e| Error::Input(format!("T# {:08x?}: {e:?}", req.tsharp)))?;
