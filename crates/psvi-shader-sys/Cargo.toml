@@ -9,6 +9,10 @@ publish.workspace = true
 build = "build.rs"
 links = "kyty_shader"
 
+[features]
+# Library ABI >= 1.5 entry points (kyty_shader_call_link_emit). Off: links against ABI 1.3 bundles.
+abi-1-5 = []
+
 [dependencies]
 
 [build-dependencies]

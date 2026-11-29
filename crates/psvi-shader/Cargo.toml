@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# call_link_emit (library ABI >= 1.5). Off: builds against ABI 1.3 bundles.
+call-link-emit = ["psvi-shader-sys/abi-1-5"]
+
 [dependencies]
 psvi-shader-sys = { path = "../psvi-shader-sys" }
 thiserror.workspace = true

@@ -828,6 +828,53 @@ ffi! {
     pub fn kyty_shader_recipe_translate_input(recipe: *const kyty_shader_recipe, out: *mut kyty_shader_translate_input) -> kyty_shader_status;
 }
 
+/// ABI 1.5 additions (feature `abi-1-5`; the linked bundle must export them).
+#[cfg(feature = "abi-1-5")]
+pub mod abi_1_5 {
+    use super::{
+        kyty_shader_error, kyty_shader_host_profile, kyty_shader_module, kyty_shader_plan,
+        kyty_shader_push_window, kyty_shader_status, kyty_shader_translate_input,
+    };
+
+    #[cfg(not(kyty_shader_stub))]
+    unsafe extern "C" {
+        pub fn kyty_shader_call_link_emit(
+            input: *const kyty_shader_translate_input,
+            profile: kyty_shader_host_profile,
+            function_code: *const u32,
+            function_code_dwords: u32,
+            callee_addresses: *const u64,
+            callee_count: u32,
+            specialization: *const u8,
+            specialization_size: usize,
+            window: kyty_shader_push_window,
+            module_out: *mut *mut kyty_shader_module,
+            plan_out: *mut *mut kyty_shader_plan,
+            error: *mut kyty_shader_error,
+        ) -> kyty_shader_status;
+    }
+
+    /// Stub mode: unsupported.
+    #[cfg(kyty_shader_stub)]
+    #[allow(unused_variables, clippy::too_many_arguments)]
+    pub unsafe extern "C" fn kyty_shader_call_link_emit(
+        input: *const kyty_shader_translate_input,
+        profile: kyty_shader_host_profile,
+        function_code: *const u32,
+        function_code_dwords: u32,
+        callee_addresses: *const u64,
+        callee_count: u32,
+        specialization: *const u8,
+        specialization_size: usize,
+        window: kyty_shader_push_window,
+        module_out: *mut *mut kyty_shader_module,
+        plan_out: *mut *mut kyty_shader_plan,
+        error: *mut kyty_shader_error,
+    ) -> kyty_shader_status {
+        super::KYTY_SHADER_ERROR_UNSUPPORTED
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

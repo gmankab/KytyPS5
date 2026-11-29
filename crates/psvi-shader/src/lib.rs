@@ -557,6 +557,54 @@ impl ProgramKey {
     }
 }
 
+/// Emits a call program's module from a known link (library ABI 1.5, feature `call-link-emit`):
+/// `input` as for [`CallProgram::new`], `function_code` the link's linked function code
+/// ([`CallLink::function_code`], resolve's call link), `specialization` the walk of that link's plan,
+/// `flags` the translate flags (0 = the reference's module and id). The module id equals
+/// [`ProgramKey::module_id_with_code`] with that code (for flags 0). `callee_addresses` (optional,
+/// one per call site) only name the plan's code reads; `want_plan` also returns the link's plan.
+/// Reads no guest memory; thread-safe.
+#[cfg(feature = "call-link-emit")]
+#[allow(clippy::too_many_arguments)]
+pub fn call_link_emit(
+    input: &TranslateInput<'_>,
+    flags: u32,
+    profile: HostProfile,
+    function_code: &[u32],
+    callee_addresses: &[u64],
+    specialization: &[u8],
+    window: PushWindow,
+    want_plan: bool,
+) -> Result<(Module, Option<Plan>)> {
+    need_lib()?;
+    let mut raw = raw_translate_input(input);
+    raw.reserved = flags; // ABI >= 1.4: `flags`.
+    let mut module = ptr::null_mut();
+    let mut plan = ptr::null_mut();
+    let mut err = sys::kyty_shader_error::default();
+    // SAFETY: every pointer references a live slice or local for the duration of the synchronous
+    // call; the library copies what it keeps and writes only the out pointers.
+    let st = unsafe {
+        sys::abi_1_5::kyty_shader_call_link_emit(
+            &raw,
+            profile,
+            ptr_or_null(function_code),
+            function_code.len() as u32,
+            ptr_or_null(callee_addresses),
+            callee_addresses.len() as u32,
+            ptr_or_null(specialization),
+            specialization.len(),
+            window,
+            &mut module,
+            if want_plan { &mut plan } else { ptr::null_mut() },
+            &mut err,
+        )
+    };
+    check(st, Some(&err))?;
+    let plan = (!plan.is_null()).then(|| Plan(plan, PlanAccess::default()));
+    Ok((Module(module), plan))
+}
+
 /// A translated program with its resource plan.
 pub struct Program(*mut sys::kyty_shader_program);
 // SAFETY: header: translate/emit are safe concurrently on the same program; release from any thread.
