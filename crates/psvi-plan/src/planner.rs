@@ -93,7 +93,8 @@ pub struct Config {
     pub known: KnownOrdering,
     /// Image-heap wildcard reads put every image they reach in the preferred sampled layout
     /// (`ShaderReadOnly` / `DepthReadOnly`), never keep `General`: for hosts whose heap
-    /// descriptors name that layout.
+    /// descriptors name that layout. The op's own sampled reads in a heap-reading op too (the
+    /// host's sampled descriptors name the preferred layout unless the op also writes the image).
     pub heap_preferred_layouts: bool,
 }
 
@@ -1137,7 +1138,10 @@ impl Planner {
         self.marks.cached = false;
         self.subs_partial = false;
         let info = self.build_subs(input, op, partial);
-        if info.heap != 0 {
+        // With `heap_preferred_layouts` the op's own sampled reads take the preferred layout
+        // too: the host's descriptor for them names it (keeping GENERAL there broke
+        // VUID-vkCmdDispatch-imageLayout-00344).
+        if info.heap != 0 && !self.cfg.heap_preferred_layouts {
             self.heap_sampled_layouts();
         }
         self.resolve_op_layouts();
@@ -1968,7 +1972,8 @@ impl Planner {
         {
             return true;
         }
-        let sampled_any = heap_op && a.usage == Usage::Sampled;
+        let sampled_any =
+            heap_op && a.usage == Usage::Sampled && !self.cfg.heap_preferred_layouts;
         let (lo, hi) = (r.layer_base as u64, r.layer_end());
         for ab in aspect_bits(r.aspects) {
             for mip in r.mip_base..mend {
