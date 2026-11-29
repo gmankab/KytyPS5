@@ -251,6 +251,7 @@ pub trait CallLinker {
         sd: &StageDesc,
         key: &ProgramKey,
         key_hash: u64,
+        flags: u32,
         mem: &dyn StageMemory,
     ) -> Option<(Arc<Plan>, u64, Vec<u32>)>;
 }
@@ -710,6 +711,13 @@ impl Shared<'_> {
             let linked_plan: Arc<Plan>;
             let want_fast = self.walk != WalkMode::C;
             let stored = self.programs.plan_and_fast(key_hash, want_fast);
+            // Variant table: translate flags of a call program the table selects.
+            let call_flags = self
+                .programs
+                .variants()
+                .and_then(|t| t.lookup(sd.code_hash))
+                .filter(|e| e.status != crate::variant::VariantStatus::Default)
+                .map_or(0, |e| e.flags);
             // Neither stored nor in the recipes: translated live on this worker (compute
             // stages; a program with GPU-selected calls stays with the serial linker).
             let live = match stored {
@@ -738,7 +746,7 @@ impl Shared<'_> {
                 (None, None) => {
                     let linked = if sd.compute.is_some() && !live_failed {
                         match calls.as_deref_mut() {
-                            Some(c) => c.link(&sd, &key(), key_hash, mem),
+                            Some(c) => c.link(&sd, &key(), key_hash, call_flags, mem),
                             None => {
                                 // A call program needs the serial linker.
                                 rollback(w, &start);
@@ -953,7 +961,13 @@ impl Shared<'_> {
             let live = variant.clone().or_else(|| live.clone());
             let (module_id, facts) = match (&function_code, &live) {
                 (Some((_, code)), _) => {
-                    let m = key().module_id_with_code(sd.push_window.0, spec, code).ok();
+                    let m = key()
+                        .module_id_with_code(sd.push_window.0, spec, code)
+                        .ok()
+                        .and_then(|id| psvi_shader::module_id_variant(id, call_flags).ok());
+                    if call_flags != 0 {
+                        op.counters.variant_stages += 1;
+                    }
                     (m, m.and_then(|m| self.programs.facts(m)))
                 }
                 // Translated live: the module is emitted for this specialization on first use.

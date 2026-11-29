@@ -103,6 +103,9 @@ pub struct StageCounters {
     pub zero_work_unknown: u64,
 }
 
+/// End of the "all guest memory" range a device-address writer is given (48-bit GPU VA).
+const PT_WILDCARD_END: u64 = 1 << 48;
+
 /// Where the data of a command-processor write comes from ([`ResolveStage::cp_wrote_applied`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpData {
@@ -141,10 +144,13 @@ impl CallLinker for Calls<'_> {
         sd: &StageDesc,
         key: &ProgramKey,
         key_hash: u64,
+        flags: u32,
         mem: &dyn StageMemory,
     ) -> Option<(Arc<Plan>, u64, Vec<u32>)> {
         let cf = sd.compute?;
-        let cp = self.calls.entry(key_hash).or_insert_with(|| {
+        // (Variants live under their own entry.)
+        let entry = key_hash ^ (u64::from(flags) << 56);
+        let cp = self.calls.entry(entry).or_insert_with(|| {
             let map = self.shaders.get(&sd.code_addr)?;
             let code = crate::derive::code_words(map, mem)?;
             let info = cf.input_info().ok()?;
@@ -160,7 +166,7 @@ impl CallLinker for Calls<'_> {
                 shader_hash: sd.code_hash,
                 static_state: &key.static_state,
             };
-            psvi_shader::CallProgram::new(&input, self.profile).ok()
+            psvi_shader::CallProgram::new_flags(&input, flags, self.profile).ok()
         });
         let link = cp.as_mut()?.link(&sd.user_data, sd.code_addr, mem).ok()?;
         Some((Arc::new(link.plan), link.link_id, link.function_code))
@@ -245,6 +251,10 @@ pub struct ResolveStage<'p> {
     pub serial_post: bool,
     /// The current batch uses the restructured post-pass (facts from the parallel phase).
     fast_post: bool,
+    /// A stage that writes through device addresses (or whose page-table use is unknown:
+    /// live-linked call programs) counts as writing all guest memory
+    /// (`PSVI_RESOLVE_PT_WRITES=all` at construction; measurement of the conservative rule).
+    pub pt_writes_everywhere: bool,
     windex: WriteIndex,
     locals: Vec<ResolvedSegment>,
 }
@@ -285,6 +295,7 @@ impl<'p> ResolveStage<'p> {
             canon_scratch: Vec::new(),
             serial_post: std::env::var_os("PSVI_RESOLVE_SERIAL_POST").is_some(),
             fast_post: false,
+            pt_writes_everywhere: std::env::var("PSVI_RESOLVE_PT_WRITES").as_deref() == Ok("all"),
             windex: WriteIndex::default(),
             locals: Vec::new(),
         })
@@ -864,6 +875,9 @@ impl<'p> ResolveStage<'p> {
             self.cpu_owned.clear();
         }
         let order = emits.len() as u32;
+        if o.pt_write && self.pt_writes_everywhere {
+            bw.push((0, PT_WILDCARD_END, order));
+        }
         for &(a, n) in o.cwrites.get(&w.cwrites) {
             bw.push((a, a + n, order));
         }
@@ -1227,6 +1241,9 @@ impl<'p> ResolveStage<'p> {
                 .any(|g| g.write && g.usage == psvi_ir::resolved::AccessUsage::PageTable)
             {
                 self.cpu_owned.clear();
+                if self.pt_writes_everywhere {
+                    self.dirty.add(0, PT_WILDCARD_END);
+                }
             }
         }
         if let Some(ai) = o.args_access {

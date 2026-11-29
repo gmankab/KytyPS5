@@ -514,6 +514,21 @@ impl CallProgram {
         Ok(Self(out))
     }
 
+    /// [`CallProgram::new`] with translate flags (library ABI >= 1.5; 0 = as `new`).
+    pub fn new_flags(input: &TranslateInput<'_>, flags: u32, profile: HostProfile) -> Result<Self> {
+        need_lib()?;
+        let mut raw = raw_translate_input(input);
+        raw.reserved = flags; // ABI >= 1.5 for call programs: `flags`.
+        let mut out = ptr::null_mut();
+        let mut err = sys::kyty_shader_error::default();
+        // SAFETY: `raw` points to buffers that outlive the call (copied by the library).
+        check(
+            unsafe { sys::kyty_shader_call_program_create(&raw, profile, &mut out, &mut err) },
+            Some(&err),
+        )?;
+        Ok(Self(out))
+    }
+
     /// Resolves the callees for these inputs and returns that link's plan.
     ///
     /// GUEST MEMORY: as [`WalkScratch::walk`] (the x86 walker reads the SRT at guest addresses).
