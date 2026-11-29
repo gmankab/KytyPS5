@@ -206,6 +206,19 @@ pub fn gpu_dependence(
     dep
 }
 
+/// Every load of an emitted op's walk inside the GPU-page filter (guest ranges, walk order),
+/// appended to `out`: the loads [`gpu_dependence`] judges, hit or not.
+pub fn walk_loads(v: &View<'_>, o: &WorkOp, out: &mut Vec<GuestRange>) {
+    for mk in o.marks.get(v.marks) {
+        let s = mk.loads.start as usize;
+        for (i, r) in mk.loads.get(v.loads).iter().enumerate() {
+            if v.load_flags.get(s + i).copied().unwrap_or(0) & load_flag::IN_GPU_PAGES != 0 {
+                out.push(*r);
+            }
+        }
+    }
+}
+
 /// Appends one op to `out` exactly as the serial post-pass did (stages with their tables,
 /// accesses, canonical data, draw state, reasons). `uploads_len`: the output's upload count
 /// (resolve emits none; ops carry an empty span there).
