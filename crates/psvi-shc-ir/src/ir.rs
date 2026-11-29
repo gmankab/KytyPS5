@@ -554,12 +554,50 @@ impl SrtExpr {
     }
 }
 
-/// One flattened-SRT word: the dword at `(hi << 32 | lo) + byte_offset`.
+/// One flattened-SRT word: the dword at `(hi << 32 | lo) + byte_offset` (a scalar address
+/// read), or, with `buffer`, a scalar buffer read through the V# whose dwords 0/1 are `lo`/`hi`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SrtSlot {
     pub lo: SrtExpr,
     pub hi: SrtExpr,
     pub byte_offset: u32,
+    /// A planned scalar buffer read (reference `ReadConstBuffer`, SHC6).
+    #[serde(default)]
+    pub buffer: Option<SrtBufferRead>,
+}
+
+/// The rest of a planned scalar buffer read: the V#'s dwords 2 (record count) and 3. Only reads
+/// with a constant offset are planned (CollectScalarRead, ResourceTracking.cpp:1506-1508), so the
+/// SGPR offset is folded into `SrtSlot::byte_offset`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SrtBufferRead {
+    pub num_records: SrtExpr,
+    pub dword3: SrtExpr,
+}
+
+impl SrtSlot {
+    /// The guest address the walker reads for this slot: `None` when not evaluable,
+    /// `Some(None)` when the walker reads zero (a buffer read past the V#'s range). Address reads
+    /// use 48-bit addresses. Buffer reads follow the walker (SrtWalker.cpp EmitRead :1238-1307):
+    /// base = dword0 | dword1[15:0] << 32, offset = (soffset & ~3) + (immediate & ~3), size =
+    /// records * stride (stride = dword1[29:16], records alone when 0), zero when offset + 4 >
+    /// size.
+    pub fn address(&self, user: &dyn Fn(u32) -> u32, slots: &[u32]) -> Option<Option<u64>> {
+        let lo = self.lo.eval(user, slots)?;
+        let hi = self.hi.eval(user, slots)?;
+        let base = (u64::from(hi & 0xffff) << 32) | u64::from(lo);
+        let Some(b) = &self.buffer else {
+            return Some(Some(base.wrapping_add(u64::from(self.byte_offset))));
+        };
+        let records = u64::from(b.num_records.eval(user, slots)?);
+        let offset = i64::from(self.byte_offset as i32) & !3;
+        let stride = u64::from((hi >> 16) & 0x3fff);
+        let size = if stride != 0 { records * stride } else { records };
+        if offset.wrapping_add(4) as u64 > size || offset < 0 {
+            return Some(None);
+        }
+        Some(Some(base.wrapping_add(offset as u64)))
+    }
 }
 
 impl IrOp {
@@ -988,6 +1026,12 @@ pub struct IrProgram {
     /// (ResourceTracking.cpp:1634-1648; MemoryInfo, ShaderIR.h:75-101).
     #[serde(default)]
     pub scalar_reads: std::collections::BTreeMap<u32, (u32, bool, u32)>,
+    /// Value ids of the `BufferLoad`s that are scalar buffer reads (S_BUFFER_LOAD; reference
+    /// `ReadConstBuffer`, Memory.cpp S_LOAD :356-379): (component index, V# base SGPR, immediate
+    /// byte offset of the component, SGPR offset value). The flattened-SRT plan may turn them into
+    /// slot reads (SHC6).
+    #[serde(default)]
+    pub scalar_buffer_reads: std::collections::BTreeMap<u32, (u32, u32, u32, Option<ValueId>)>,
     /// Flattened-SRT words in the reference's slot order (see [`IrOp::SrtRead`]).
     #[serde(default)]
     pub srt_slots: Vec<SrtSlot>,
@@ -1010,6 +1054,10 @@ pub struct IrProgram {
     /// target classes, early fragment tests.
     #[serde(default)]
     pub pixel: Option<crate::pixel::PixelInputInfo>,
+    /// Guest pc of every resource-bearing memory operation (value id -> pc; SHC6): the key that
+    /// pairs an operation with the reference plan's memory entry (`crate::refplan`).
+    #[serde(default)]
+    pub mem_pc: std::collections::BTreeMap<u32, u32>,
 }
 
 impl IrProgram {

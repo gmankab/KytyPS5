@@ -10,6 +10,7 @@ pub mod ir;
 pub mod mesh; // mesh stage (SHCMESH)
 pub mod opt;
 pub mod pixel; // pixel input info (SHCBIND)
+pub mod refplan; // SHC6: resources from the reference plan
 pub mod spec;
 pub mod srt;
 pub mod structurize;
@@ -19,7 +20,7 @@ pub use cfg::{BackEdge, BasicBlock, BranchCondition, FailureKind, Graph, Natural
 pub use structurize::{Assignment, ConditionExpression, ExprOp, structurize};
 pub use ir::{
     AtomicOp, BufferResource, ComputeInputs, ComputeMeta, ImageResource, IrBlock, IrInst, IrOp, IrProgram,
-    IrTerminator, ResourceRef, ResourceSource, ResourceTable, SamplerResource, SrtExpr, SrtSlot,
+    IrTerminator, ResourceRef, ResourceSource, ResourceTable, SamplerResource, SrtBufferRead, SrtExpr, SrtSlot,
 };
 pub use opt::{
     OptStats, coalesce_constant_loads, compact_resources, eliminate_dead_code, fold_constants,

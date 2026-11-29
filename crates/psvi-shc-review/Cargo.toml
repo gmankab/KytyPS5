@@ -13,3 +13,4 @@ psvi-shc = { path = "../psvi-shc" }
 psvi-capture = { path = "../psvi-capture" }
 psvi-trace = { path = "../psvi-trace" }
 psvi-oracle = { path = "../psvi-oracle" }
+psvi-walk = { path = "../psvi-walk" }

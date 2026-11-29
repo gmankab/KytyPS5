@@ -547,6 +547,29 @@ pub fn translate_program_with_state(
             if exec_before != t.true_val {
                 t.predicate_memory_writes(bi, first, exec_before);
             }
+            // SHC6: the guest pc of every resource-bearing operation (pairs it with the
+            // reference plan's memory entry, psvi_shc_ir::refplan)
+            for i in t.ir.blocks[bi].insts.get(first..).unwrap_or(&[]) {
+                if matches!(
+                    i.op,
+                    IrOp::BufferLoad { .. }
+                        | IrOp::BufferStore { .. }
+                        | IrOp::BufferAtomic { .. }
+                        | IrOp::BufferLoadFormat { .. }
+                        | IrOp::BufferStoreFormat { .. }
+                        | IrOp::BufferStride { .. }
+                        | IrOp::ImageLoad { .. }
+                        | IrOp::ImageStore { .. }
+                        | IrOp::ImageAtomic { .. }
+                        | IrOp::ImageQuerySize { .. }
+                        | IrOp::ImageSample { .. }
+                        | IrOp::ImageGather4 { .. }
+                        | IrOp::ImageQueryLod { .. }
+                        | IrOp::DeviceAddrLoad { .. }
+                ) {
+                    t.ir.mem_pc.insert(i.id.0, inst.pc);
+                }
+            }
         }
         // Route assignments after the block's instructions (reference Translate.cpp:778-780).
         for a in &cfg_bb.assignments {
@@ -5492,10 +5515,12 @@ impl Translator<'_> {
                     .resources
                     .get_or_insert_buffer(source, AccessFlags::READ, true, false);
                 let base_dword = inst.offset / 4;
+                let mut soffset = None;
                 let dyn_off = if inst.src1.kind == OperandKind::Null {
                     None
                 } else {
                     let s = self.read_u32(&inst.src1);
+                    soffset = Some(s);
                     let two = self.const_u32(2);
                     Some(self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::LShr(s, two)))
                 };
@@ -5525,6 +5550,8 @@ impl Translator<'_> {
                         },
                     );
                     self.buffer_loaded.insert(val);
+                    // SHC6: a scalar buffer read the flattened-SRT plan may take (ReadConstBuffer)
+                    self.ir.scalar_buffer_reads.insert(val.0, (i as u32, base_sgpr, inst.offset + 4 * i as u32, soffset));
                     if inst.dst.kind == OperandKind::Sgpr {
                         self.sgpr.insert(inst.dst.reg + i as u32, val);
                         self.srt_origin.remove(&(inst.dst.reg + i as u32));

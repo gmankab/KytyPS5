@@ -16,6 +16,7 @@ psvi-shc-ir = { path = "../psvi-shc-ir" }
 psvi-shc-plan = { path = "../psvi-shc-plan" }
 psvi-shc-spirv = { path = "../psvi-shc-spirv" }
 psvi-shc-translate = { path = "../psvi-shc-translate" }
+psvi-walk = { path = "../psvi-walk" }
 rustc-hash.workspace = true
 serde.workspace = true
 thiserror.workspace = true

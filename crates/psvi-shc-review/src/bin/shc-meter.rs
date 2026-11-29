@@ -146,9 +146,19 @@ fn measure(
     keep: Option<&Path>,
     dump: Option<&Path>,
     detail: bool,
+    plan_source: bool,
 ) -> Row {
     let mut row = Row::default();
-    let input = r.input();
+    // SHC6: --source plan compiles with the reference plan's resources
+    let blob = if plan_source { r.stored_plan(store) } else { None };
+    if plan_source && blob.is_none() {
+        row.reason = "not compiled: no stored plan".into();
+        return row;
+    }
+    let input = match &blob {
+        Some(b) => r.input_with(psvi_shc::ResourceSource::ReferencePlan(b.bytes())),
+        None => r.input(),
+    };
     row.unconsumed = input.reference.unconsumed().join(",");
     let res = catch_unwind(AssertUnwindSafe(|| comp.compile(&input)));
     let module = match res {
@@ -158,6 +168,9 @@ fn measure(
         }
         Ok(Err(e)) => {
             let e = e.to_string();
+            if detail {
+                eprintln!("module {:016x}: {e}", r.module_id);
+            }
             row.reason = format!("not compiled: {}", reason_class(e.split(" at pc ").next().unwrap_or("")));
             return row;
         }
@@ -251,11 +264,13 @@ fn measure(
                 Ok(ri) => layout_diff(&module, &ri).unwrap_or_default(),
                 Err(e) => format!("module info: {}", reason_class(&e.to_string())),
             };
-            row.srt = match (store.find_program(&r.key).and_then(|ix| store.load_plan(ix)), scratch) {
+            // plan source: every scalar read has the reference's slot by construction
+            // (psvi_shc_ir::refplan::apply_srt); the walk comparison applies to own discovery
+            row.srt = if plan_source { String::new() } else { match (store.find_program(&r.key).and_then(|ix| store.load_plan(ix)), scratch) {
                 (Ok(plan), Some(sc)) => srt_parity(&plan, prog.ir(), sc).err().unwrap_or_default(),
                 (Err(e), _) => format!("stored plan: {}", reason_class(&e.to_string())),
                 (_, None) => "no walk scratch".into(),
-            };
+            } };
         }
     }
     // SHC5: pixel and vertex modules are READY under the same gate plus equal stage I/O
@@ -281,7 +296,7 @@ fn main() {
     let arg = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let (Some(recipes), Some(store), Some(out)) = (arg("--recipes"), arg("--store"), arg("--out")) else {
         eprintln!(
-            "usage: shc-meter --recipes <file> --store <file> --out <file.tsv> [--threads N] [--limit N] [--stage compute|pixel|vertex|mesh] [--keep-spv DIR] [--modules FILE] [--every N] [--module ID] [--resources-detail]"
+            "usage: shc-meter --recipes <file> --store <file> --out <file.tsv> [--threads N] [--limit N] [--stage compute|pixel|vertex|mesh] [--keep-spv DIR] [--modules FILE] [--every N] [--module ID] [--resources-detail] [--source own|plan]"
         );
         std::process::exit(2);
     };
@@ -296,6 +311,13 @@ fn main() {
         fs::create_dir_all(d).expect("create --dump dir");
     }
     let detail = a.iter().any(|x| x == "--resources-detail");
+    // --source own|plan (SHC6): resources from our discovery (default) or the reference plan
+    let plan_source = match arg("--source").as_deref() {
+        None | Some("own") => false,
+        Some("plan") => true,
+        Some(o) => panic!("--source {o}: own or plan"),
+    };
+    println!("resource source: {}", if plan_source { "reference plan" } else { "own discovery" });
     let only_module = arg("--module").and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok());
     // --modules FILE: module ids (hex, first column) to measure; --every N: every Nth module (sampled runs)
     let only_modules: Option<HashSet<u64>> = arg("--modules").map(|f| {
@@ -366,7 +388,7 @@ fn main() {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(r) = work.get(i) else { break };
-                    let row = measure(r, comp, st, scratch.as_mut(), &tmp, keep, dump, detail);
+                    let row = measure(r, comp, st, scratch.as_mut(), &tmp, keep, dump, detail, plan_source);
                     if let Ok(mut g) = rows.lock() {
                         g[i] = Some(row);
                     }
@@ -382,7 +404,7 @@ fn main() {
     let rows: Vec<Row> = rows.into_inner().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
 
     let mut tsv = String::from(
-        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tdiscovery_only\tgaps\tlayout\tsrt\tready\tmesh_structure\timage_ops\n",
+        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tdiscovery_only\tgaps\tlayout\tsrt\tready\tmesh_structure\timage_ops\tsource\n",
     );
     // mesh stage (SHCMESH): [compared, structure equal] and difference classes
     let mut mesh_table = [0usize; 2];
@@ -408,7 +430,7 @@ fn main() {
         let s = r.stage_class();
         let _ = writeln!(
             tsv,
-            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.hash,
             r.module_id,
             u8::from(row.compiled),
@@ -428,7 +450,8 @@ fn main() {
             row.srt,
             u8::from(row.ready),
             row.mesh,
-            row.image_ops
+            row.image_ops,
+            if plan_source { "plan" } else { "own" }
         );
         if r.stage == 4 && row.compiled && row.has_ref {
             mesh_table[0] += 1;

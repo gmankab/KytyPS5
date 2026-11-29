@@ -10,7 +10,7 @@
 // walker-computable (`ValidateSource` / `ValidateRuntimeValue`, SrtWalker.cpp:290-460) gets no
 // slot and stays a device-address load.
 
-use crate::ir::{IrOp, IrProgram, SrtExpr, SrtSlot};
+use crate::ir::{IrOp, IrProgram, SrtBufferRead, SrtExpr, SrtSlot};
 use crate::types::{Uniformity, ValueId};
 use std::collections::{HashMap, HashSet};
 
@@ -25,8 +25,34 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
         }
     }
     let scalar: HashMap<u32, (u32, bool, u32)> = program.scalar_reads.clone().into_iter().collect();
+    // SHC6: scalar buffer reads (ReadConstBuffer) with a constant SGPR offset are planned too
+    // (CollectScalarRead, ResourceTracking.cpp:1481-1518; the walker's EmitRead, SrtWalker.cpp
+    // :1238-1307): their dependencies are the V#'s four dwords; the constant offset folds into the
+    // immediate one.
+    let ids = |v: &[u32]| v.iter().map(|&x| ValueId(x)).collect::<Vec<_>>();
+    // value -> (the V#'s four dwords, folded byte offset, scalar-read tag)
+    type BufferRead = (Vec<ValueId>, u32, (u32, bool, u32));
+    let mut buffer_reads: HashMap<ValueId, BufferRead> = HashMap::new();
+    for b in &program.blocks {
+        for i in &b.insts {
+            let IrOp::BufferLoad { buffer, count: 1, .. } = &i.op else { continue };
+            let Some(&(comp, base, imm, soff)) = program.scalar_buffer_reads.get(&i.id.0) else { continue };
+            let soff = match soff {
+                None => 0,
+                Some(v) => match defs.get(&v) {
+                    Some((IrOp::ConstU32(c), _)) => *c,
+                    _ => continue,
+                },
+            };
+            let Some(words) = program.resources.buffers.get(buffer.0 as usize).map(|r| ids(&r.identity)) else { continue };
+            if words.len() != 4 {
+                continue;
+            }
+            buffer_reads.insert(i.id, (words, imm.wrapping_add(soff & !3), (comp, true, base)));
+        }
+    }
     let is_read = |v: ValueId, defs: &HashMap<ValueId, (IrOp, Uniformity)>| {
-        scalar.contains_key(&v.0) && matches!(defs.get(&v), Some((IrOp::DeviceAddrLoad { .. }, _)))
+        (scalar.contains_key(&v.0) && matches!(defs.get(&v), Some((IrOp::DeviceAddrLoad { .. }, _)))) || buffer_reads.contains_key(&v)
     };
 
     let mut order: Vec<ValueId> = Vec::new();
@@ -50,6 +76,11 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
                     stack.push((v, true));
                     stack.push((*addr_hi, false));
                     stack.push((*addr_lo, false));
+                } else if let Some((words, _, _)) = buffer_reads.get(&v) {
+                    stack.push((v, true));
+                    for w in words.iter().rev() {
+                        stack.push((*w, false));
+                    }
                 }
                 continue;
             }
@@ -61,7 +92,6 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
         }
     };
 
-    let ids = |v: &[u32]| v.iter().map(|&x| ValueId(x)).collect::<Vec<_>>();
     let res = &program.resources;
     for b in &program.blocks {
         for i in &b.insts {
@@ -104,9 +134,11 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
             }
         }
     }
+    // then the address reads that only feed values (ResourceTracking.cpp:1559-1569: LoadAddressU32
+    // only; a scalar buffer read is planned only when a descriptor or address depends on it)
     for b in &program.blocks {
         for i in &b.insts {
-            if is_read(i.id, &defs) {
+            if scalar.contains_key(&i.id.0) && is_read(i.id, &defs) {
                 collect(i.id, &mut order, &mut visited);
             }
         }
@@ -119,12 +151,19 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
     let mut by_key: HashMap<(SrtSlot, (u32, bool, u32)), u32> = HashMap::new();
     let ud = (program.user_data_base, program.user_data_count);
     for v in order {
-        let Some((IrOp::DeviceAddrLoad { addr_lo, addr_hi, byte_offset, .. }, _)) = defs.get(&v) else { continue };
-        let (Some(lo), Some(hi)) = (expr(*addr_lo, &defs, &slot_of, ud, 0), expr(*addr_hi, &defs, &slot_of, ud, 0)) else {
-            continue;
+        let (key, tag) = if let Some((words, imm, tag)) = buffer_reads.get(&v) {
+            let e = |w: ValueId| expr(w, &defs, &slot_of, ud, 0);
+            let (Some(lo), Some(hi), Some(num_records), Some(dword3)) = (e(words[0]), e(words[1]), e(words[2]), e(words[3])) else {
+                continue;
+            };
+            (SrtSlot { lo, hi, byte_offset: *imm, buffer: Some(SrtBufferRead { num_records, dword3 }) }, *tag)
+        } else {
+            let Some((IrOp::DeviceAddrLoad { addr_lo, addr_hi, byte_offset, .. }, _)) = defs.get(&v) else { continue };
+            let (Some(lo), Some(hi)) = (expr(*addr_lo, &defs, &slot_of, ud, 0), expr(*addr_hi, &defs, &slot_of, ud, 0)) else {
+                continue;
+            };
+            (SrtSlot { lo, hi, byte_offset: *byte_offset as u32, buffer: None }, scalar.get(&v.0).copied().unwrap_or_default())
         };
-        let key = SrtSlot { lo, hi, byte_offset: *byte_offset as u32 };
-        let tag = scalar.get(&v.0).copied().unwrap_or_default();
         let n = *by_key.entry((key.clone(), tag)).or_insert_with(|| {
             slots.push(key);
             slots.len() as u32 - 1

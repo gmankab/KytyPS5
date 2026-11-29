@@ -225,6 +225,11 @@ impl OwnedRecipe {
 
     /// Exactly the reference's inputs for this module, as a psvi-shc translate input.
     pub fn input(&self) -> psvi_shc::TranslateInput<'_> {
+        self.input_with(psvi_shc::ResourceSource::Own)
+    }
+
+    /// [`OwnedRecipe::input`] with the given resource source (SHC6).
+    pub fn input_with<'a>(&'a self, resources: psvi_shc::ResourceSource<'a>) -> psvi_shc::TranslateInput<'a> {
         use psvi_shc::ir::{ComputeMeta, Stage};
         let mut compute = ComputeMeta::default();
         if self.stage == 3 && self.input_info.len() >= 16 {
@@ -252,8 +257,14 @@ impl OwnedRecipe {
                 input_info: &self.input_info,
                 specialization: &self.specialization,
                 push_window: self.window,
+                resources,
             },
         }
+    }
+
+    /// The serialized stored resource plan of this recipe's program (SHC6 plan source).
+    pub fn stored_plan(&self, store: &psvi_shader::Store) -> Option<psvi_shader::Blob> {
+        store.find_program(&self.key).and_then(|p| store.load_plan(p)).and_then(|p| p.serialize()).ok()
     }
 }
 
@@ -617,12 +628,12 @@ pub fn srt_parity(
         let mut ours: Vec<u32> = Vec::with_capacity(ir.srt_slots.len());
         for (k, slot) in ir.srt_slots.iter().enumerate() {
             let user = |r: u32| ud.get(r.wrapping_sub(ir.user_data_base) as usize).copied().unwrap_or(0);
-            let (Some(lo), Some(hi)) = (slot.lo.eval(&user, &ours), slot.hi.eval(&user, &ours)) else {
-                return Err(format!("slot {k} not evaluable"));
-            };
-            // scalar reads use 48-bit addresses (the walker masks the high word)
-            let addr = ((u64::from(hi & 0xffff) << 32) | u64::from(lo)).wrapping_add(u64::from(slot.byte_offset));
-            ours.push(synthetic_word(addr));
+            // scalar reads use 48-bit addresses; buffer reads past the V#'s range read 0
+            match slot.address(&user, &ours) {
+                None => return Err(format!("slot {k} not evaluable")),
+                Some(None) => ours.push(0),
+                Some(Some(addr)) => ours.push(synthetic_word(addr)),
+            }
         }
         if detail {
             eprintln!("srt seed {seed:x}: user data {:x?}\n  reference {:x?}\n  ours      {:x?}\n  slots {:?}", &ud[..n.min(16)], theirs, ours, ir.srt_slots);
