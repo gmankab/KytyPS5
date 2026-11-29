@@ -212,6 +212,7 @@ pub mod builtin {
     pub const POSITION: u32 = 0;
     pub const CLIP_DISTANCE: u32 = 3;
     pub const FRAG_COORD: u32 = 15;
+    pub const FRONT_FACING: u32 = 17;
     pub const FRAG_DEPTH: u32 = 22;
     pub const WORKGROUP_ID: u32 = 26;
     pub const LOCAL_INVOCATION_ID: u32 = 27;

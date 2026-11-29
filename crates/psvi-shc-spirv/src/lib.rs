@@ -623,14 +623,17 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         var_global_id = Some(gid);
     }
     if matches!(ir.stage, Stage::Vertex | Stage::Local) {
+        // SHCBIND: signed as the reference declares them (DefineInputs :548-555); the legalizer
+        // converts the loads
+        let ty_ptr_in_i32 = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_i32]);
         let vid = b.alloc_id();
-        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32, vid, storage::INPUT]);
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_i32, vid, storage::INPUT]);
         b.decorate(vid, deco::BUILT_IN, &[builtin::VERTEX_INDEX]);
         interfaces.push(vid);
         var_vertex_id = Some(vid);
 
         let iid = b.alloc_id();
-        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32, iid, storage::INPUT]);
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_i32, iid, storage::INPUT]);
         b.decorate(iid, deco::BUILT_IN, &[builtin::INSTANCE_INDEX]);
         interfaces.push(iid);
         var_instance_id = Some(iid);
@@ -660,11 +663,22 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             var_out_clip = Some(clip);
         }
     } else if ir.stage == Stage::Pixel {
-        let fc = b.alloc_id();
-        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v4f32, fc, storage::INPUT]);
-        b.decorate(fc, deco::BUILT_IN, &[builtin::FRAG_COORD]);
-        interfaces.push(fc);
-        var_frag_coord = Some(fc);
+        // SHCBIND: FragCoord when the input info enables a position input or the program reads
+        // it, FrontFacing as the input info says (CollectPixelInputs :84-90)
+        if ir.pixel.is_none_or(|p| p.ps_pos.iter().any(|&x| x)) || uses(&|o| matches!(o, IrOp::GetFragCoord(_))) {
+            let fc = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v4f32, fc, storage::INPUT]);
+            b.decorate(fc, deco::BUILT_IN, &[builtin::FRAG_COORD]);
+            interfaces.push(fc);
+            var_frag_coord = Some(fc);
+        }
+        if ir.pixel.is_some_and(|p| p.ps_front_face) {
+            let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_bool]);
+            let v = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::INPUT]);
+            b.decorate(v, deco::BUILT_IN, &[builtin::FRONT_FACING]);
+            interfaces.push(v);
+        }
     }
 
     // Workgroup shared memory if used
@@ -716,6 +730,38 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         var_lds = Some(var);
     }
 
+    // SHCBIND: every pixel parameter input the input info lists (CollectPixelInputs,
+    // ShaderInfoCollection.cpp:84-117; DefineInputs, spirvEmitterModule.cpp:532-608): vec4 at
+    // ShaderPixelParameterLocation, inputs at one location sharing a variable, Flat /
+    // NoPerspective as the input info says; per-vertex (barycentric) inputs are not lowered
+    if let (Stage::Pixel, Some(p)) = (ir.stage, ir.pixel) {
+        let mut by_location: HashMap<u32, u32> = HashMap::new();
+        for attr in 0..p.input_num {
+            if p.per_vertex(attr) {
+                var_in_attrs.insert(attr, 0);
+                continue;
+            }
+            let loc = p.location(attr);
+            if let Some(&v) = by_location.get(&loc) {
+                var_in_attrs.insert(attr, v);
+                continue;
+            }
+            let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_v4f32]);
+            let v = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::INPUT]);
+            let flat = p.is_flat(attr);
+            if flat {
+                b.decorate(v, deco::FLAT, &[]);
+            } else if p.ps_no_perspective {
+                b.decorate(v, deco::NO_PERSPECTIVE, &[]);
+            }
+            b.decorate(v, deco::LOCATION, &[loc]);
+            interfaces.push(v);
+            by_location.insert(loc, v);
+            var_in_attrs.insert(attr, v);
+        }
+    }
+
     // Pre-declare graphics output locations referenced by IR
     for block in &ir.blocks {
         for inst in &block.insts {
@@ -758,26 +804,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     interfaces.push(v);
                     var_out_colors.insert(target, (v, ty));
                 }
-                IrOp::LoadInputAttr { location: attr, .. } if ir.stage == Stage::Pixel && !var_in_attrs.contains_key(&attr) => {
-                    // SHCBIND: pixel parameter inputs (DefineInputs, spirvEmitterModule.cpp:532-608):
-                    // vec4 at ShaderPixelParameterLocation, Flat / NoPerspective as the input
-                    // info says; per-vertex (barycentric) inputs are not lowered
-                    let Some(p) = ir.pixel.filter(|p| attr < p.input_num && !p.per_vertex(attr)) else {
-                        var_in_attrs.insert(attr, 0);
-                        continue;
-                    };
-                    let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_v4f32]);
-                    let v = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::INPUT]);
-                    let flat = p.is_flat(attr);
-                    if flat {
-                        b.decorate(v, deco::FLAT, &[]);
-                    } else if p.ps_no_perspective {
-                        b.decorate(v, deco::NO_PERSPECTIVE, &[]);
-                    }
-                    b.decorate(v, deco::LOCATION, &[p.location(attr)]);
-                    interfaces.push(v);
-                    var_in_attrs.insert(attr, v);
+                IrOp::LoadInputAttr { location: attr, .. } if ir.stage == Stage::Pixel => {
+                    // inputs outside the input info (or without one) are not lowered
+                    var_in_attrs.entry(attr).or_insert(0);
                 }
                 IrOp::ExportParam { location, .. } => {
                     var_out_params.entry(location).or_insert_with(|| {
