@@ -368,6 +368,11 @@ pub struct LowerConfig {
     pub texture_cache: bool,
 }
 
+/// Default bytes of the arena's persistent region (guest copies kept across frames).
+pub const ARENA_PERSIST_BYTES: u64 = 2048 << 20;
+/// Default bytes of each of the arena's two frame regions.
+pub const ARENA_FRAME_BYTES: u64 = 512 << 20;
+
 impl Default for LowerConfig {
     fn default() -> Self {
         Self {
@@ -451,6 +456,20 @@ pub struct Lowering {
     pub dcc_cleared: u64,
     pub dcc_checked: u64,
     pub stats: LowerStats,
+    /// Queue-ordered copies inside the arena (refreshes of changed guest bytes, retired copies
+    /// moved into their replacement), each before the prepared op at its position.
+    arena_copies: Vec<(usize, psvi_record::upload::ArenaCopy)>,
+    /// Upload counters of the last finished frame.
+    pub arena_last: psvi_record::upload::ArenaStats,
+    /// Image-heap ops declare one class-level read (the planner's heap wildcard) instead of a
+    /// read of every render target the heap shows. Default off until a GPU run verified it.
+    pub heap_wildcard: bool,
+    /// Ops declare their guest buffers' arena ranges (tracked) and their CPU data as one
+    /// host-only read of the frame region, instead of the harness's whole-arena read. Default
+    /// off until a GPU run verified it.
+    pub precise_arena_reads: bool,
+    /// Caller tags of the ops rendered in the open frame (built units), in order.
+    pub rendered_tags: Vec<u64>,
 }
 
 /// Texture-cache counters.
@@ -475,9 +494,11 @@ impl Lowering {
         let heap = cfg
             .heap
             .then(|| super::heap::HeapCpu::new(cfg.heap_budget));
+        // Per-frame arena until a GPU run verified the persistent one ([`Self::configure_arena`]).
+        let arena = Arena::new(256);
         Self {
             cfg,
-            arena: Arena::new(256),
+            arena,
             textures: Textures::default(),
             targets: Vec::new(),
             free_target_ids: Vec::new(),
@@ -510,7 +531,22 @@ impl Lowering {
             dcc_cleared: 0,
             dcc_checked: 0,
             stats: LowerStats::default(),
+            arena_copies: Vec::new(),
+            arena_last: Default::default(),
+            heap_wildcard: false,
+            precise_arena_reads: false,
+            rendered_tags: Vec::new(),
         }
+    }
+
+    /// Arena layout (before the first op): persistent guest copies (ARCHITECTURE section 7,
+    /// class B) in a region of `persist_bytes`, two frame regions of `frame_bytes`;
+    /// `persist_bytes == 0`: per-frame arena (everything copied again every frame, the
+    /// harness's model, the default until a GPU run verified the persistent arena; then
+    /// [`ARENA_PERSIST_BYTES`] / [`ARENA_FRAME_BYTES`] are the intended sizes).
+    pub fn configure_arena(&mut self, persist_bytes: u64, frame_bytes: u64) {
+        debug_assert!(self.arena.end() == 0 && self.arena.guest_copies().is_empty());
+        self.arena = Arena::with_regions(256, persist_bytes, frame_bytes);
     }
 
     /// The current position of the open unit.
@@ -530,6 +566,9 @@ impl Lowering {
         self.preps.truncate(m.preps);
         self.guard_slots = m.guard_slots;
         self.contents.truncate(m.contents);
+        for c in &mut self.arena_copies {
+            c.0 = c.0.min(m.preps);
+        }
         self.stats.prepared -= n as u64;
         n
     }
@@ -560,13 +599,37 @@ impl Lowering {
     /// reach every reader of the same bytes). The host passes the ranges of a released batch
     /// (offline: of the whole window). Returns (copies, bytes).
     pub fn reserve_ranges(&mut self, ranges: &mut [(u64, u64)], mem: &dyn GuestRead) -> (usize, u64) {
+        self.refresh_arena(mem);
         // Groups over the per-binding cap are left to the bindings (the harness's rule).
-        self.arena.reserve_union(
+        let r = self.arena.reserve_union(
             ranges,
             psvi_record::bind::MAX_UNION,
             |a, n| mem.readable_len(a, n.min(psvi_record::bind::MAX_BUFFER)),
             |a, out| mem.read(a, out),
-        )
+        );
+        self.queue_arena_copies();
+        r
+    }
+
+    /// Re-reads guest bytes reported changed under live arena copies (before the next op).
+    fn refresh_arena(&mut self, mem: &dyn GuestRead) {
+        if self.arena.has_dirty() {
+            self.arena.refresh(|a, out| mem.read(a, out));
+            self.queue_arena_copies();
+        }
+    }
+
+    fn queue_arena_copies(&mut self) {
+        let pos = self.preps.len();
+        for c in self.arena.take_gpu_copies() {
+            self.arena_copies.push((pos, c));
+        }
+    }
+
+    /// Class A guest ranges (address, bytes; e.g. the command-chunk pool): their copies are
+    /// per frame, never kept in the persistent region.
+    pub fn set_transient_ranges(&mut self, ranges: Vec<(u64, u64)>) {
+        self.arena.set_transient_ranges(ranges);
     }
 
     /// Guest buffer ranges an op binds (V# range clipped to the binding cap): what
@@ -603,6 +666,7 @@ impl Lowering {
     /// detection calls this).
     pub fn memory_changed(&mut self, lo: u64, hi: u64) {
         self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
+        self.arena.memory_changed(lo, hi);
     }
 
     /// Texture addresses some op binds directly (heap rank 1).
@@ -631,7 +695,10 @@ impl Lowering {
             .stats
             .arena_bytes_max
             .max(self.arena.bytes.len() as u64);
+        self.arena_last = self.arena.take_stats();
         self.arena.reset();
+        self.rendered_tags.clear();
+        self.arena_copies.clear();
         self.stale_images = (0..self.images_made as u32)
             .filter(|&i| {
                 !matches!(
@@ -856,8 +923,12 @@ impl Lowering {
             return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
         }
         // Lowering works on copies; on refusal the arena/texture growth is rolled back.
+        self.refresh_arena(mem);
         let mark = (self.arena.bytes.len(), self.guard_slots);
-        match self.prepare(op, &w, mem, modules, pipelines, seeds) {
+        let r = self.prepare(op, &w, mem, modules, pipelines, seeds);
+        // Copies the op's bindings caused (retired copies moved over) go before it either way.
+        self.queue_arena_copies();
+        match r {
             Ok(p) => {
                 self.preps.push(p);
                 self.stats.prepared += 1;
@@ -1770,7 +1841,8 @@ impl Lowering {
             }
         }
         let target_id = |targets: &[TargetSlot], i: u32| targets.get(i as usize).map(|t| t.id);
-        let arena_size = (self.arena.bytes.len() as u64).max(256);
+        let arena_size = self.arena.whole_len();
+        let cpu_region = self.arena.cpu_region();
 
         // New textures of this unit: define, clear (null) or upload from the arena.
         needs.new_images = self.images_made..self.textures.images.len();
@@ -2063,6 +2135,48 @@ impl Lowering {
         let preps = std::mem::take(&mut self.preps);
         let contents = std::mem::take(&mut self.contents);
         let mut next_content = 0usize;
+        let arena_copies = std::mem::take(&mut self.arena_copies);
+        let mut next_copy = 0usize;
+        let emit_copy = |pi: &mut PlanInput, ri: &mut RecordInput, c: &psvi_record::upload::ArenaCopy| {
+            push_op(
+                pi,
+                ri,
+                OpKind::Copy,
+                &[
+                    Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: c.src,
+                            len: c.len,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::TransferSrc,
+                        shader: 0,
+                        flags: 0,
+                    },
+                    Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: c.dst,
+                            len: c.len,
+                        },
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    },
+                ],
+                RecOp::Copy(Copy {
+                    src: ARENA,
+                    dst: ARENA,
+                    region: CopyRegion::Buffer {
+                        src_offset: c.src,
+                        dst_offset: c.dst,
+                        size: c.len,
+                    },
+                }),
+            );
+        };
         let emit_content = |pi: &mut PlanInput,
                             ri: &mut RecordInput,
                             needs: &mut UnitNeeds,
@@ -2133,6 +2247,10 @@ impl Lowering {
             .filter_map(|(ti, a)| target_id(&self.targets, ti).map(|id| (id, a, ti)))
             .collect();
         for (pidx, p) in preps.iter().enumerate() {
+            while next_copy < arena_copies.len() && arena_copies[next_copy].0 <= pidx {
+                emit_copy(pi, ri, &arena_copies[next_copy].1);
+                next_copy += 1;
+            }
             while next_content < contents.len() && contents[next_content].0 <= pidx {
                 emit_content(pi, ri, needs, &mut staging, &self.targets, &contents[next_content]);
                 next_content += 1;
@@ -2326,34 +2444,113 @@ impl Lowering {
                     flags: 0,
                 });
             }
-            acc.push(Access {
-                res: ARENA,
-                range: Range::Buffer {
-                    offset: 0,
-                    len: arena_size,
-                },
-                kind: AccessKind::Read,
-                usage: Usage::Storage,
-                shader: sh,
-                flags: access_flags::CPU_ONLY,
-            });
-            let arena_read = acc.len() - 1;
-            for b in p.buffers.iter().filter(|b| b.written) {
+            if !self.precise_arena_reads {
+                // The harness's rule: one host-only read of the whole arena, tracked once the
+                // op writes a buffer or reads the page table; written buffers precisely.
                 acc.push(Access {
                     res: ARENA,
                     range: Range::Buffer {
-                        offset: b.arena_offset,
-                        len: b.bytes,
+                        offset: 0,
+                        len: arena_size,
                     },
-                    kind: AccessKind::ReadWrite,
+                    kind: AccessKind::Read,
                     usage: Usage::Storage,
                     shader: sh,
-                    flags: 0,
+                    flags: access_flags::CPU_ONLY,
                 });
-            }
-            if acc.len() > 1 {
-                acc[0].flags = 0;
-                acc[arena_read].flags = 0;
+                let arena_read = acc.len() - 1;
+                for b in p.buffers.iter().filter(|b| b.written) {
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: b.arena_offset,
+                            len: b.bytes,
+                        },
+                        kind: AccessKind::ReadWrite,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: 0,
+                    });
+                }
+                if acc.len() > 1 {
+                    acc[0].flags = 0;
+                    acc[arena_read].flags = 0;
+                }
+                if !p.compute && !p.vertex.is_empty() {
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: arena_size,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Vertex,
+                        shader: 0,
+                        flags: acc[0].flags,
+                    });
+                }
+            } else {
+                // Arena reads: the op's guest buffers precisely (tracked: earlier GPU writes into
+                // them order before it, its writes before later readers), its CPU data (SRTs, shader
+                // data, CPU-read indices, parameter blocks: the frame region) host-only. Ops that
+                // read arena bytes through device addresses or guest copies without a binding
+                // (page table, indirect guard, mesh index/parameter copies) read the whole arena.
+                let imprecise =
+                    p.page_table || p.guard.is_some() || p.mesh.is_some() || p.mesh_params.is_some();
+                if imprecise {
+                    if let Some(a) = acc.first_mut() {
+                        // The page table read stays tracked (the harness's rule).
+                        a.flags = 0;
+                    }
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: arena_size,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: 0,
+                    });
+                } else {
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: cpu_region.0,
+                            len: cpu_region.1,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Storage,
+                        shader: sh,
+                        flags: access_flags::CPU_ONLY,
+                    });
+                }
+                for (k, b) in p.buffers.iter().enumerate() {
+                    if b.bytes == 0
+                        || p.buffers[..k].iter().any(|x| {
+                            x.arena_offset == b.arena_offset && x.bytes == b.bytes && x.written == b.written
+                        })
+                    {
+                        continue;
+                    }
+                    let vertex = !b.written && p.vertex.contains(&b.arena_offset);
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: b.arena_offset,
+                            len: b.bytes,
+                        },
+                        kind: if b.written {
+                            AccessKind::ReadWrite
+                        } else {
+                            AccessKind::Read
+                        },
+                        usage: if vertex { Usage::Vertex } else { Usage::Storage },
+                        shader: if vertex { 0 } else { sh },
+                        flags: 0,
+                    });
+                }
             }
             if let Some(g) = &p.guard {
                 let range = Range::Buffer {
@@ -2461,7 +2658,18 @@ impl Lowering {
                     flags: 0,
                 });
             }
-            if p.heap {
+            if p.heap && self.heap_wildcard {
+                // One class-level read: the planner's image-heap wildcard (every image written
+                // since it was last made sampleable, except the op's own attachments).
+                acc.push(Access {
+                    res: 0,
+                    range: Range::ImageHeap,
+                    kind: AccessKind::Read,
+                    usage: Usage::Sampled,
+                    shader: sh,
+                    flags: 0,
+                });
+            } else if p.heap {
                 for &(id, a, ti) in &heap_targets {
                     let written_here = p.views.iter().any(|(w, _)| {
                         let tv = &self.textures.views[*w];
@@ -2599,19 +2807,7 @@ impl Lowering {
                     start: vstart,
                     len: p.vertex.len() as u32,
                 };
-                if !p.vertex.is_empty() {
-                    acc.push(Access {
-                        res: ARENA,
-                        range: Range::Buffer {
-                            offset: 0,
-                            len: arena_size,
-                        },
-                        kind: AccessKind::Read,
-                        usage: Usage::Vertex,
-                        shader: 0,
-                        flags: acc[0].flags,
-                    });
-                }
+                // Vertex buffers: tracked above (their guest copies, Usage::Vertex).
                 let target = sets.iter().position(|s| *s == p.targets).unwrap_or(0) as u32;
                 let depth = if p.targets.depth.is_some() {
                     DepthUse::ReadWrite
@@ -2643,6 +2839,10 @@ impl Lowering {
             }
             out.ops += 1;
             needs.tags.push(p.tag);
+            self.rendered_tags.push(p.tag);
+        }
+        for (_, c) in &arena_copies[next_copy..] {
+            emit_copy(pi, ri, c);
         }
         for c in &contents[next_content..] {
             emit_content(pi, ri, needs, &mut staging, &self.targets, c);
@@ -2724,6 +2924,15 @@ pub const GUARD_KEY: u64 = u64::MAX;
 /// Texture view ids in record descriptors: the frame's view index plus this base (sampler and
 /// view tables are separate in the resource table; views of frames do not collide).
 pub const VIEW_FRAME_BASE: u32 = 0;
+
+/// The planner settings of the renderer: heap-wildcard reads use the preferred sampled layouts
+/// (the heap's element descriptors name `SHADER_READ_ONLY` / `DEPTH_STENCIL_READ_ONLY`).
+pub fn plan_config() -> psvi_plan::Config {
+    psvi_plan::Config {
+        heap_preferred_layouts: true,
+        ..Default::default()
+    }
+}
 
 /// Whether a draw's depth target is bound as the render pass's depth/stencil attachment. The
 /// pipeline key carries a depth format only when the reference binds the depth target

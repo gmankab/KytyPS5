@@ -62,6 +62,25 @@ pub struct RenderStats {
     pub record_instr: u64,
     /// CPU time of the record workers (sum), ns.
     pub record_worker_ns: u64,
+    /// Planner counters summed over the units: groups, node splits by cause (hazard, target or
+    /// kind change, batch cut, full barrier), full barrier sets.
+    pub groups: u64,
+    pub split_hazard: u64,
+    pub split_change: u64,
+    pub split_cut: u64,
+    pub split_full: u64,
+    pub full_barriers: u64,
+}
+
+impl RenderStats {
+    fn add_plan(&mut self, p: &psvi_ir::plan::output::PlanStats) {
+        self.groups += u64::from(p.groups);
+        self.split_hazard += u64::from(p.split_hazard);
+        self.split_change += u64::from(p.split_change);
+        self.split_cut += u64::from(p.split_cut);
+        self.split_full += u64::from(p.split_full);
+        self.full_barriers += u64::from(p.full_barriers);
+    }
 }
 
 /// Reads the calling thread's running user-space instruction count (host-supplied meter).
@@ -85,7 +104,7 @@ impl<'c> Renderer<'c> {
         Self {
             lower: Lowering::new(cfg),
             device,
-            dry_planner: psvi_plan::Planner::new(psvi_plan::Config::default()),
+            dry_planner: psvi_plan::Planner::new(lower::plan_config()),
             dry_plan: Default::default(),
             unit: Unit::default(),
             frame: 0,
@@ -253,6 +272,7 @@ impl<'c> Renderer<'c> {
                 self.stats.plan_instr += r.plan_instr;
                 self.stats.record_instr += r.record_instr;
                 self.stats.record_worker_ns += r.record_worker_ns;
+                self.stats.add_plan(&r.plan_stats);
                 Ok(Some(r))
             }
             None => {
@@ -267,7 +287,9 @@ impl<'c> Renderer<'c> {
                 self.stats.nodes += self.dry_plan.nodes.len() as u64;
                 self.stats.barrier_cmds += u64::from(self.dry_plan.stats.barrier_cmds);
                 self.stats.submits += u64::from(self.dry_plan.stats.batches);
-                self.lower.arena.flushed = self.lower.arena.bytes.len() as u64;
+                let ps = self.dry_plan.stats.clone();
+                self.stats.add_plan(&ps);
+                self.lower.arena.mark_uploaded();
                 Ok(None)
             }
         }

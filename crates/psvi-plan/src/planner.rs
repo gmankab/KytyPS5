@@ -91,6 +91,10 @@ pub struct Config {
     pub fold_clears: bool,
     /// Ordering of hazards between known accesses.
     pub known: KnownOrdering,
+    /// Image-heap wildcard reads put every image they reach in the preferred sampled layout
+    /// (`ShaderReadOnly` / `DepthReadOnly`), never keep `General`: for hosts whose heap
+    /// descriptors name that layout.
+    pub heap_preferred_layouts: bool,
 }
 
 impl Default for Config {
@@ -103,6 +107,7 @@ impl Default for Config {
             max_batch_ops: 4000,
             fold_clears: true,
             known: KnownOrdering::Always,
+            heap_preferred_layouts: false,
         }
     }
 }
@@ -1214,6 +1219,7 @@ impl Planner {
             }
         }
         let (trust, epoch) = (self.trust, self.epoch);
+        let strict = self.cfg.heap_preferred_layouts;
         let before = self.subs.len();
         let mut w = 0usize;
         for k in 0..cand.len() {
@@ -1242,8 +1248,9 @@ impl Planner {
                     continue;
                 }
                 // A layout that allows sampling is kept (no transition back and forth
-                // between storage writes and heap reads).
-                let layout = if sampleable(g.layout, ab) {
+                // between storage writes and heap reads), unless the host's descriptors name
+                // the preferred one.
+                let layout = if sampleable(g.layout, ab) && !strict {
                     g.layout
                 } else {
                     preferred_layout(Usage::Sampled, ab)

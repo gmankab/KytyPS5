@@ -290,7 +290,7 @@ pub fn stage_descs_with(
         }
         // A range inside an earlier copy shares its bytes: no guest read.
         let (off, range) = match arena.find_guest(bb.range.address, size) {
-            Some(off) => (off, size.max(16).min(arena.bytes.len() as u64 - off)),
+            Some(off) => (off, size.max(16).min(arena.end().saturating_sub(off))),
             None => {
                 data.clear();
                 data.resize(size as usize, 0);
@@ -549,7 +549,7 @@ pub fn vertex_buffers(
         let (off, bytes, guest) = match base {
             Some(g) if g != 0 && size != 0 && arena.find_guest(g, size).is_some() => {
                 let o = arena.find_guest(g, size).unwrap_or(0);
-                (o, size.max(16).min(arena.bytes.len() as u64 - o), g)
+                (o, size.max(16).min(arena.end().saturating_sub(o)), g)
             }
             Some(g) if g != 0 && size != 0 => {
                 data.clear();

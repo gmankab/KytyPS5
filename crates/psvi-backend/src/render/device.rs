@@ -89,6 +89,8 @@ pub struct UnitReport {
     pub record_worker_ns: u64,
     /// Readback bytes: (target index, aspect, bytes).
     pub readbacks: Vec<(u32, u8, Vec<u8>)>,
+    /// The planner's counters of the unit (splits by cause, barrier kinds).
+    pub plan_stats: psvi_ir::plan::output::PlanStats,
 }
 
 impl UnitReport {
@@ -130,6 +132,11 @@ pub struct DeviceHalf<'c> {
     guard: Option<IndirectGuard>,
     arena: Option<FrameArena>,
     arena_frame: u64,
+    /// Persistent arena: last submitted value of the frame that used each frame region.
+    half_value: [u64; 2],
+    persist_epoch: u64,
+    /// Arena generation the page table was built for.
+    pt_generation: u64,
     page_table: Option<PageTable>,
     targets: Vec<Option<TargetImage>>,
     tex_images: Vec<Option<Arc<Image>>>,
@@ -171,12 +178,15 @@ impl<'c> DeviceHalf<'c> {
             ctx,
             cfg,
             stage,
-            planner: psvi_plan::Planner::new(psvi_plan::Config::default()),
+            planner: psvi_plan::Planner::new(super::lower::plan_config()),
             plan: Plan::default(),
             res: ResourceTable::new(),
             guard: None,
             arena: None,
             arena_frame: u64::MAX,
+            half_value: [0; 2],
+            persist_epoch: 0,
+            pt_generation: 0,
             page_table: None,
             targets: Vec::new(),
             tex_images: Vec::new(),
@@ -318,14 +328,54 @@ impl<'c> DeviceHalf<'c> {
         let mut rep = UnitReport::default();
         let mut keep: Vec<Buffer> = Vec::new();
         // ---- frame resources ----
+        // Per-frame arena: one buffer per frame. Persistent arena (class B guest copies kept
+        // across frames): one buffer; the frame region of this frame's parity is rewritten only
+        // after the frame two back completed, an emptied persistent region only after
+        // everything submitted completed.
+        let persistent = low.arena.capacity();
         if self.arena_frame != frame {
-            self.arena = None;
-            self.page_table = None;
+            match persistent {
+                None => {
+                    self.arena = None;
+                    self.page_table = None;
+                }
+                Some(_) => {
+                    let v = self.half_value[(low.arena.frame_half() & 1) as usize];
+                    if v > 0 {
+                        self.ctx.queue().wait(v, Some(Duration::from_secs(20)))?;
+                    }
+                }
+            }
             self.arena_frame = frame;
         }
-        let need = low.arena.bytes.len() as u64;
+        if let Some(cap) = persistent {
+            if low.arena.persist_epoch != self.persist_epoch {
+                let v = self.ctx.queue().timeline().last_submitted();
+                if v > 0 {
+                    self.ctx.queue().wait(v, Some(Duration::from_secs(20)))?;
+                }
+                self.persist_epoch = low.arena.persist_epoch;
+            }
+            if self.arena.as_ref().is_some_and(|a| a.cap != cap) {
+                self.arena = None;
+            }
+            if low.arena.generation != self.pt_generation {
+                self.page_table = None;
+            }
+        }
+        self.pt_generation = low.arena.generation;
+        let need = low.arena.end();
+        if let Some(fc) = low.arena.frame_capacity()
+            && low.arena.bytes.len() as u64 > fc
+        {
+            return Err(DeviceError::ArenaOverflow {
+                need: low.arena.bytes.len() as u64,
+                cap: fc,
+            });
+        }
         if self.arena.is_none() {
-            let cap = self.cfg.arena_bytes.max(need.next_multiple_of(1 << 20));
+            let cap = persistent
+                .unwrap_or_else(|| self.cfg.arena_bytes.max(need.next_multiple_of(1 << 20)));
             let buf = self.buffer(
                 "upload-arena",
                 cap,
@@ -349,14 +399,20 @@ impl<'c> DeviceHalf<'c> {
                 cap: arena.cap,
             });
         }
-        // New arena bytes of the frame (the CPU half marks what was flushed).
-        let flushed = low.arena.flushed.min(need);
-        if need > flushed {
+        // New persistent guest copies (never in flight: written directly), then the frame
+        // region's new bytes (the CPU half marks what was flushed).
+        for (off, data) in low.arena.take_pending() {
+            arena.buf.write(off, &data)?;
+        }
+        let len = low.arena.bytes.len() as u64;
+        let base = low.arena.frame_base();
+        let flushed = low.arena.flushed.min(len);
+        if len > flushed {
             arena
                 .buf
-                .write(flushed, &low.arena.bytes[flushed as usize..need as usize])?;
+                .write(base + flushed, &low.arena.bytes[flushed as usize..len as usize])?;
         }
-        low.arena.flushed = need;
+        low.arena.flushed = len;
         let arena_address = arena.address;
         for &(po, idx) in &unit.needs.mesh_blocks {
             let a = idx.map_or(0, |o| arena_address + o);
@@ -716,6 +772,7 @@ impl<'c> DeviceHalf<'c> {
         rep.passes = self.plan.stats.passes;
         rep.nodes = self.plan.nodes.len() as u32;
         rep.barrier_commands = self.plan.stats.barrier_cmds;
+        rep.plan_stats = self.plan.stats.clone();
         let src = UnitSource {
             host: pipelines,
             guard: self.guard.as_ref().map(IndirectGuard::bound),
@@ -750,6 +807,9 @@ impl<'c> DeviceHalf<'c> {
         rep.rejected = fr.ops.rejected_total();
         if let Some(host) = self.heap_host.as_mut() {
             host.after_unit(self.ctx, rep.last_value());
+        }
+        if let Some(v) = rep.last_value() {
+            self.half_value[(low.arena.frame_half() & 1) as usize] = v;
         }
         drop(keep);
         if !readbacks.is_empty()

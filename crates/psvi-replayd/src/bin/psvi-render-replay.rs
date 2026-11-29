@@ -37,7 +37,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -491,6 +491,36 @@ fn plan_aspect(a: Aspect) -> u8 {
 }
 
 #[allow(clippy::too_many_lines)]
+/// Profiling of the measured repeat only: with `PSVI_PERF_CTL=<fifo>` (perf record
+/// `--control fifo:<fifo> -D -1`), the last repeat enables and disables the counters.
+fn perf_ctl(cmd: &str) {
+    if let Some(p) = std::env::var_os("PSVI_PERF_CTL") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p) {
+            let _ = writeln!(f, "{cmd}");
+        }
+    }
+}
+
+/// One frame's arena upload counters.
+fn print_arena(s: &psvi_record::upload::ArenaStats, frame: u32) {
+    let m = |b: u64| b as f64 / (1u64 << 20) as f64;
+    println!(
+        "uploads frame {frame}: {:.1} MiB written by the CPU (frame region {:.1} MiB, {} new persistent copies {:.1} MiB, {} refreshed ranges {:.1} MiB staged, {:.1} MiB moved on the GPU from {} retired copies, {:.1} MiB overflow, {} resets, {} shared bindings)",
+        m(s.upload_bytes()),
+        m(s.frame_bytes),
+        s.guest_new,
+        m(s.guest_new_bytes),
+        s.refreshes,
+        m(s.refresh_bytes),
+        m(s.migrated_bytes),
+        s.retired,
+        m(s.overflow_bytes),
+        s.resets,
+        s.shared
+    );
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: &str| {
@@ -815,6 +845,31 @@ fn main() -> ExitCode {
             },
             device,
         );
+        // Persistent guest copies (class B); --per-frame-arena: everything copied again every
+        // frame (the harness's model).
+        let mib = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(d)
+                << 20
+        };
+        r.lower.configure_arena(
+            if flag("--per-frame-arena") {
+                0
+            } else {
+                mib("PSVI_RENDER_PERSIST_MIB", 3072)
+            },
+            mib("PSVI_RENDER_FRAME_MIB", 768),
+        );
+        r.lower.heap_wildcard = !flag("--heap-target-reads");
+        r.lower.precise_arena_reads = !flag("--whole-arena-reads");
+        println!(
+            "renderer paths: arena {}, heap reads {}, arena reads {}",
+            if r.lower.arena.persistent() { "persistent" } else { "per frame" },
+            if r.lower.heap_wildcard { "wildcard" } else { "per target" },
+            if r.lower.precise_arena_reads { "per buffer" } else { "whole arena (harness rule)" }
+        );
         r.begin_frame(frame.unwrap_or(0));
         // Depth-block facts of every draw of the window (the harness sees all ops at once).
         for po in &driven.ops {
@@ -932,6 +987,13 @@ fn main() -> ExitCode {
             d.set_heap_host(Box::new(rh));
         }
         let chain_of = |ord: u64| chain.iter().position(|c| c.ops().contains(&ord));
+        // Ops per golden pass (indices into driven.ops), computed once.
+        let mut pass_ops: Vec<Vec<usize>> = vec![Vec::new(); chain.len()];
+        for (k, po) in driven.ops.iter().enumerate() {
+            if let Some(ci) = chain_of(po.ordinal) {
+                pass_ops[ci].push(k);
+            }
+        }
         let assist = ReplayAssist::new(&driven.ops, &oracle, &facts, &trace, &chain, atomic);
         let mut skipped_passes = 0u32;
         let mut all_ok = true;
@@ -950,6 +1012,29 @@ fn main() -> ExitCode {
             // caches); counters restart.
             r.begin_frame(frame.unwrap_or(0) + it);
             r.stats = Default::default();
+            print_arena(&r.lower.arena_last, it - 1);
+            // Change information from the capture: every page the window's memory records or
+            // the command processor wrote (the drive's versioned pages) was written again by
+            // the time the window repeats; contiguous pages as one range.
+            let mut pages: Vec<u64> = driven.versions.keys().copied().collect();
+            pages.sort_unstable();
+            let mut runs = 0usize;
+            let mut i = 0;
+            while i < pages.len() {
+                let lo = pages[i];
+                let mut hi = lo + 4096;
+                i += 1;
+                while i < pages.len() && pages[i] == hi {
+                    hi += 4096;
+                    i += 1;
+                }
+                r.lower.memory_changed(lo, hi);
+                runs += 1;
+            }
+            println!(
+                "repeat {it}: {} changed pages ({runs} ranges) reported as memory_changed",
+                pages.len()
+            );
             let mut ranges: Vec<(u64, u64)> = driven
                 .ops
                 .iter()
@@ -961,6 +1046,9 @@ fn main() -> ExitCode {
             r.lower.reserve_ranges(&mut ranges, &mem);
             skipped_passes = 0;
             t_cpu = Instant::now();
+            if it == repeat {
+                perf_ctl("enable");
+            }
         }
         for (ci, c) in chain.iter().enumerate() {
             if heap_flush_before[ci] && r.pending() > 0 {
@@ -971,11 +1059,7 @@ fn main() -> ExitCode {
             }
             heap_batch.set(ci as u64 + 1);
             let mut pass_inputs: Vec<OpIn<'_>> = Vec::new();
-            for po in driven
-                .ops
-                .iter()
-                .filter(|po| chain_of(po.ordinal) == Some(ci))
-            {
+            for po in pass_ops[ci].iter().map(|&k| &driven.ops[k]) {
                 let (Some(seg), Some(_)) = (&po.contract, &po.resolved) else {
                     continue;
                 };
@@ -1164,6 +1248,41 @@ fn main() -> ExitCode {
         }
         }
         let cpu_s = t_cpu.elapsed().as_secs_f64();
+        if repeat > 0 {
+            perf_ctl("disable");
+        }
+        // The planner on the same ops through the plan adapter (the chain's planning of the
+        // contract): the figures the shared path's passes and barriers compare with.
+        {
+            let mut ad = psvi_backend::plan_adapter::PlanAdapter::new();
+            let mut input = psvi_ir::plan::input::PlanInput::default();
+            for &tag in &r.lower.rendered_tags {
+                let Some(po) = driven.ops.iter().find(|po| po.ordinal == tag) else {
+                    continue;
+                };
+                let Some(seg) = &po.contract else { continue };
+                if let Some(op) = seg.ops.iter().find(|o| o.kind.is_shader_work()) {
+                    ad.append_ops(seg, std::slice::from_ref(op), &mut input);
+                }
+            }
+            ad.mark_host_only(&mut input);
+            let mut planner = psvi_plan::Planner::new(psvi_plan::Config::default());
+            let mut plan = psvi_ir::plan::output::Plan::default();
+            match planner.plan(&input, &mut plan) {
+                Ok(()) => println!(
+                    "planner on the same {} ops (plan adapter, frame unit): {} passes, {} groups, {} barrier commands; splits hazard {} change {} cut {} full {}",
+                    r.lower.rendered_tags.len(),
+                    plan.stats.passes,
+                    plan.stats.groups,
+                    plan.stats.barrier_cmds,
+                    plan.stats.split_hazard,
+                    plan.stats.split_change,
+                    plan.stats.split_cut,
+                    plan.stats.split_full
+                ),
+                Err(e) => println!("planner on the same ops: {e}"),
+            }
+        }
         let s = &r.stats;
         let ops = s.rendered_ops.max(1) as f64;
         println!(
@@ -1186,6 +1305,10 @@ fn main() -> ExitCode {
             s.barrier_cmds
         );
         println!(
+            "plan: {} groups; node splits: hazard {}, target/kind change {}, batch cut {}, full barrier {}; {} full barrier sets",
+            s.groups, s.split_hazard, s.split_change, s.split_cut, s.split_full, s.full_barriers
+        );
+        println!(
             "CPU ns/op: lower {:.0}, unit build {:.0}, device setup {:.0}, plan {:.0}, record+submit {:.0}; wall {:.2} s",
             s.lower_ns as f64 / ops,
             s.build_ns as f64 / ops,
@@ -1204,7 +1327,14 @@ fn main() -> ExitCode {
             s.record_instr as f64 / ops_all,
             s.record_worker_ns as f64 / ops_all
         );
-        println!("arena: {} KiB", r.lower.arena.bytes.len() / 1024);
+        let last = r.lower.arena.take_stats();
+        print_arena(&last, repeat);
+        println!(
+            "arena: {} KiB in use ({} live guest copies, mode {})",
+            r.lower.arena.end() / 1024,
+            r.lower.arena.guest_copies().len(),
+            if r.lower.arena.persistent() { "persistent" } else { "per frame" }
+        );
         println!("skipped passes (harness rule): {skipped_passes}");
         if let Some(st) = &heap_stats {
             let st = st.get();

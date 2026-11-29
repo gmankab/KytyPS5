@@ -87,6 +87,8 @@ pub struct AdapterStats {
     pub ids_reused: u64,
     /// Guest ranges capped at [`UNBOUNDED_CAP`].
     pub unbounded_capped: u64,
+    /// Shadow guest-memory accesses of image accesses and render targets.
+    pub shadows: u64,
 }
 
 /// The adapter (keep one per stream: it carries image identities across frames).
@@ -105,6 +107,9 @@ pub struct PlanAdapter {
     /// Guest-memory ranges any GPU op has written (disjoint, merged; lo -> hi).
     gpu_written: std::collections::BTreeMap<u64, u64>,
     pub stats: AdapterStats,
+    /// Image accesses and render targets also access their guest memory (default on): see
+    /// [`PlanAdapter::new`].
+    pub aliasing_shadows: bool,
 }
 
 /// The guest storage of an image: what the bytes are, independent of the view format.
@@ -159,6 +164,7 @@ impl PlanAdapter {
     pub fn new() -> Self {
         Self {
             next: GUEST_MEMORY + 1,
+            aliasing_shadows: true,
             ..Default::default()
         }
     }
@@ -359,6 +365,34 @@ impl PlanAdapter {
                     }
                 }
             };
+            // Image accesses also touch their guest memory (shadow, canonical pieces): an image
+            // and a buffer on the same memory, or two partly overlapping images of different
+            // identity, are ordered through it.
+            if self.aliasing_shadows
+                && acc.res != GUEST_MEMORY
+                && matches!(acc.range, Range::Image(_))
+                && a.range.bytes > 0
+            {
+                self.acc.push(acc);
+                let shadow = Access {
+                    res: GUEST_MEMORY,
+                    range: Range::Buffer { offset: 0, len: 1 },
+                    kind: acc.kind,
+                    usage: Usage::Storage,
+                    shader: a.stages,
+                    flags: 0,
+                };
+                for r in seg.canonical_ranges(index) {
+                    let mut s = shadow;
+                    s.range = Range::Buffer {
+                        offset: r.address,
+                        len: r.bytes.clamp(1, UNBOUNDED_CAP),
+                    };
+                    self.acc.push(s);
+                    self.stats.shadows += 1;
+                }
+                continue;
+            }
             // Guest-memory ranges in canonical form: an access whose memory is aliased becomes
             // one access per canonical piece.
             if let (GUEST_MEMORY, Range::Buffer { .. }) = (acc.res, acc.range)
@@ -406,6 +440,8 @@ impl PlanAdapter {
                     range: single_mip(&c.window, pi::aspect::COLOR),
                     resolve,
                 });
+                let bpe = psvi_desc::format::BufferFormat(c.image.format as u16).element_bytes();
+                self.shadow_target(canon(c.image), bpe, AccessKind::ReadWrite);
             }
             if let Some(d) = &rt.depth
                 && (d.has_depth || d.has_stencil)
@@ -432,6 +468,20 @@ impl PlanAdapter {
                 } else {
                     DepthUse::ReadWrite
                 };
+                let kind = if ro {
+                    AccessKind::Read
+                } else {
+                    AccessKind::ReadWrite
+                };
+                if d.has_depth {
+                    let z = d.image.format & 0xff;
+                    self.shadow_target(canon(d.image), if z == 1 { 2 } else { 4 }, kind);
+                }
+                if d.has_stencil && d.stencil_address != 0 {
+                    let mut k = d.image;
+                    k.address = d.stencil_address;
+                    self.shadow_target(canon(k), 1, kind);
+                }
             }
         }
         if out.targets.last() != Some(&t) {
@@ -439,6 +489,31 @@ impl PlanAdapter {
             self.stats.target_sets += 1;
         }
         (out.targets.len() as u32 - 1, depth)
+    }
+
+    /// Shadow guest-memory access of a render target (its estimated bytes: texels x element
+    /// bytes x layers x samples, rounded up to 64 KiB tiles), in the fragment stage.
+    fn shadow_target(&mut self, k: ImageKey, element_bytes: u32, kind: AccessKind) {
+        if !self.aliasing_shadows || k.address == 0 {
+            return;
+        }
+        let bytes = u64::from(k.width.max(1))
+            * u64::from(k.height.max(1))
+            * u64::from(element_bytes.max(1))
+            * u64::from(k.layers.max(1))
+            * u64::from(k.samples.max(1));
+        self.acc.push(Access {
+            res: GUEST_MEMORY,
+            range: Range::Buffer {
+                offset: k.address,
+                len: bytes.next_multiple_of(64 << 10).min(UNBOUNDED_CAP),
+            },
+            kind,
+            usage: Usage::Storage,
+            shader: pi::shader::FRAGMENT,
+            flags: 0,
+        });
+        self.stats.shadows += 1;
     }
 
     /// Appends `ops` (a range of `seg.ops`) to `out`.
@@ -888,8 +963,12 @@ mod tests {
         ));
         assert_eq!(input.ops[8].safe, Some(SafeReason::CopyData));
         assert!(matches!(input.meta[12].host, HostAction::Present(_)));
-        // Two views of one texture: one resource, two ranges.
-        let acc = input.op_accesses(&input.ops[draw]);
+        // Two views of one texture: one resource, two ranges (each followed by its shadow).
+        let acc: Vec<&Access> = input
+            .op_accesses(&input.ops[draw])
+            .iter()
+            .filter(|a| matches!(a.range, Range::Image(_)))
+            .collect();
         assert_eq!(acc[0].res, acc[1].res);
         assert_ne!(acc[0].range, acc[1].range);
         assert_eq!(ad.stats.state_resets_dropped, 1);
@@ -1035,6 +1114,7 @@ mod tests {
     #[test]
     fn canonical_ranges_and_bases_give_one_identity() {
         let mut a = PlanAdapter::new();
+        a.aliasing_shadows = false;
         let mut out = PlanInput::default();
         let mut s = ResolvedSegment::default();
         // Op 0 writes 0x2000..0x2100 seen canonically at 0x1000; op 1 reads 0x1000.
@@ -1072,5 +1152,52 @@ mod tests {
         assert_eq!(imgs.len(), 2);
         assert_eq!(imgs[0], imgs[1]);
         assert_eq!(a.stats.defines, 1);
+    }
+
+    /// Aliasing: a texture sampled from memory a dispatch wrote as a buffer, and a buffer read
+    /// from memory a draw rendered into, are ordered through the shadow guest-memory accesses
+    /// (without them the planner sees unrelated resources). The checker accepts both plans.
+    #[test]
+    fn images_and_buffers_on_the_same_memory_are_ordered() {
+        let plan = |shadows: bool| {
+            let mut a = PlanAdapter::new();
+            a.aliasing_shadows = shadows;
+            let mut s = ResolvedSegment::default();
+            let w0 = work(&mut s, &[storage_buf(0x10000, true)], None);
+            s.push_op(OpId::new(0, 0, 0, 0), 0, ResolvedKind::Dispatch(w0), &[]);
+            let w1 = work(&mut s, &[sampled(key(0x10000, 32), win(0, 1))], None);
+            s.push_op(OpId::new(0, 1, 0, 0), 0, ResolvedKind::Dispatch(w1), &[]);
+            let mut rt = RenderTargets::default();
+            rt.color[0] = Some(ColorAttachment {
+                slot: 0,
+                image: key(0x80000, 64),
+                window: win(0, 1),
+                view_format: 37,
+                resolve: None,
+            });
+            rt.extent = [64, 64];
+            let w2 = work(&mut s, &[], Some(rt));
+            s.push_op(OpId::new(0, 2, 0, 0), 0, ResolvedKind::Draw(w2), &[]);
+            let w3 = work(&mut s, &[storage_buf(0x80100, false)], None);
+            s.push_op(OpId::new(0, 3, 0, 0), 0, ResolvedKind::Dispatch(w3), &[]);
+            s.validate().unwrap();
+            let mut out = PlanInput::default();
+            a.append(&s, &mut out);
+            a.mark_host_only(&mut out);
+            let mut planner = psvi_plan::Planner::new(psvi_plan::Config::default());
+            let mut p = psvi_ir::plan::output::Plan::default();
+            planner.plan(&out, &mut p).unwrap();
+            let mut checker = psvi_plan::Checker::new(psvi_plan::WildcardOrdering::Strict);
+            checker.check(&out, &p).unwrap();
+            (a.stats, p.stats.barrier_cmds)
+        };
+        let (on, b_on) = plan(true);
+        let (off, b_off) = plan(false);
+        assert_eq!(off.shadows, 0);
+        // One shadow for the sampled image, one for the colour target.
+        assert_eq!(on.shadows, 2);
+        // The texture read and the buffer read after the draw are tracked (GPU-written memory).
+        assert!(on.tracked_reads >= off.tracked_reads + 2);
+        assert!(b_on > b_off, "{b_on} barriers with shadows, {b_off} without");
     }
 }

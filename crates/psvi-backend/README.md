@@ -19,8 +19,8 @@ keeps its own copy until it switches over (mapping in the PIPE report).
 | Image heap: set 1, slot arena, mirror, packets | host (`render::HeapHost`; offline `psvi_replayd::render_heap::ReplayHeap`) | host |
 | Image heap textures | `Lowering::heap` (`HeapCpu`: residency, persistent table) + `DeviceHalf::heap` | renderer; never evicted yet |
 | Samplers | renderer | persistent, deduplicated by S# words |
-| Upload arena | CPU bytes in `Lowering` (`psvi_record::upload::Arena`), one device buffer per frame in `DeviceHalf` | per frame; new bytes are written before each unit is submitted; guest copies are shared within the frame, so GPU writes of one op reach later readers (class C stays on the GPU within a frame) |
-| Page table, fault bitmap | `DeviceHalf` | per frame, grown and updated per unit over the arena's guest copies |
+| Upload arena | `Lowering::arena` (`psvi_record::upload::Arena`), one device buffer in `DeviceHalf`: `[persistent guest copies | frame region 0 | frame region 1]` | guest copies persist across frames (class B; re-read only where `memory_changed` reported CPU writes, staged and copied in queue order, so GPU-written bytes survive); CPU data of a frame (SRTs, shader data, staging, class A ranges from `set_transient_ranges`) in the frame region of its parity, rewritten after the frame two back completed. Default: the per-frame arena (one buffer per frame, everything copied again); `configure_arena(ARENA_PERSIST_BYTES, ARENA_FRAME_BYTES)` turns the persistent one on (the offline replay's default; not yet verified on the GPU) |
+| Page table, fault bitmap | `DeviceHalf` | rebuilt when a guest copy is dropped or retired (`Arena::generation`), else updated per unit with the new copies |
 | Guard slots and jobs, staging, readback buffers | `DeviceHalf` | per unit, dropped after submission (deferred by psvi-vk) |
 | Command pools | `psvi_record::RecordStage`: one per record worker + one for the submit thread | renderer |
 | Plan state | one `psvi_plan::Planner` in the renderer | stream; ids retired/reused through Define/Retire |
@@ -78,8 +78,11 @@ element keys (`Lowering::heap_admit`) and applies its packets per unit in batch 
 an own submit, waited; `after_unit`: `gpu_completed`). The renderer decides residency with the
 harness's rule (render targets, directly bound textures (`heap_hint_direct`), table order; byte
 budget `heap_budget`; only levels from BASE_LEVEL + MIN_LOD up must be resident), uploads heap
-textures in 256 MiB chunks outside the plan and makes every heap op read the render targets the
-heap shows. A unit holds packets of several batches only when no slot word is rewritten in it
+textures in 256 MiB chunks outside the plan. With `Lowering::heap_wildcard` (replay
+default; renderer default off until verified on the GPU) a heap op declares one class-level read
+(the planner's image-heap wildcard; the renderer's planner puts what it reaches in the preferred
+sampled layouts, the layouts the element descriptors name); otherwise it reads every render
+target the heap shows. A unit holds packets of several batches only when no slot word is rewritten in it
 (the offline replay flushes earlier otherwise).
 
 ## Offline shortcuts (`render::Assist`)
@@ -100,6 +103,16 @@ module-equality refusal -> `Assist::check`; golden copies of skipped passes ->
 -> `Lowering::reserve_ranges`; DCC / HTile / plane-fill clears, thread dimensions -> lowering
 (`RegFacts::dcc_from_cx`); readbacks -> `Lowering::readback`; metrics and pictures stay in the
 harness (`report::compare_target` on the readback bytes, as `psvi-render-replay` does).
+
+## Arena accesses in the plan
+
+With `Lowering::precise_arena_reads` (replay default; renderer default off until verified on the
+GPU) an op's guest buffers are tracked at their arena ranges (read, read-write; vertex buffers with
+vertex usage), its CPU data as one host-only read of the frame region; ops reading arena bytes
+without a binding (page table, indirect guard, mesh index/parameter copies) read the whole
+arena. Otherwise the harness's rule: one whole-arena read, host-only unless the op writes a
+buffer or reads the page table. Refresh and retire copies (`Arena::take_gpu_copies`) are plan copies before the op that
+caused them.
 
 ## Contract requests (open)
 
