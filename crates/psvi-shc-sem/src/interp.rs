@@ -161,6 +161,8 @@ pub struct Wave<'a> {
     pub faults: Vec<String>,
     pub steps: usize,
     pub ops_executed: usize,
+    /// names of IR ops this executor does not know (treated as producing nothing)
+    pub unmodelled: std::collections::BTreeSet<String>,
 }
 
 fn lsb(v: u32) -> u32 {
@@ -196,6 +198,7 @@ impl<'a> Wave<'a> {
             faults: Vec::new(),
             steps: 0,
             ops_executed: 0,
+            unmodelled: std::collections::BTreeSet::new(),
         }
     }
 
@@ -960,6 +963,16 @@ impl<'a> Wave<'a> {
             }
             IrOp::ExportDepth(_) | IrOp::Discard => return Ok(None),
             IrOp::PredBegin(_) | IrOp::PredEnd => return Ok(None),
+            // ops added to the IR after this executor was written (the compiler crates move under
+            // it): they produce no value here; a use of their result traps as "used before
+            // definition", and their names are recorded
+            #[allow(unreachable_patterns)]
+            other => {
+                let name = format!("{other:?}");
+                let name = name.split(['(', ' ', '{']).next().unwrap_or("?").to_string();
+                self.unmodelled.insert(name);
+                return Ok(None);
+            }
         };
         Ok(Some(r))
     }

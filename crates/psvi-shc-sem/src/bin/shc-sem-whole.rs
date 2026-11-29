@@ -150,7 +150,15 @@ fn whole(recipes: &Path, count: usize, skip: usize) {
         let mut pre = vec![0xbefe_03ffu32, elo, 0xbeff_03ffu32, ehi];
         pre.extend_from_slice(&code);
         let exec_mask = u64::from(elo) | (u64::from(ehi) << 32);
+        // a program that sets EXEC from a constant or inverts it re-enables lanes on its own
+        let sets_exec = prog.instructions.iter().any(|i| {
+            matches!(i.dst.kind, OperandKind::ExecLo | OperandKind::ExecHi)
+                && (matches!(i.src0.kind, OperandKind::IntegerInlineConstant | OperandKind::LiteralConstant)
+                    || format!("{:?}", i.opcode).starts_with("SNot")
+                    || format!("{:?}", i.opcode).starts_with("SXor"))
+        });
         let exec_res = match decode_program(&pre).ok().and_then(|p| translate_program(&p, &cfg).ok()) {
+            Some(_) if sets_exec => "n/a (program sets EXEC itself)".to_string(),
             Some(ir2) => {
                 let r = run(&ir2, mk(hash));
                 let bad: Vec<&Write> = r.writes.iter().filter(|w| w.space != Space::Export && exec_mask >> w.lane & 1 == 0).collect();
@@ -249,10 +257,34 @@ fn features(recipes: &Path, hashes: &Path) {
     }
 }
 
+/// Prints the decoded instructions of one program (opcode, dst kind/reg) to inspect a finding.
+fn dump(recipes: &Path, hash: u64) {
+    psvi_shader::init(true, true).ok();
+    let rec = psvi_shader::Recipes::open(recipes).expect("recipes");
+    let info = rec.info().expect("info");
+    for i in 0..info.variant_count {
+        let Ok(r) = rec.get(i) else { continue };
+        if r.key.hash != hash {
+            continue;
+        }
+        println!("user_data_count {} wave {}", r.key.user_data_count, r.wave_size);
+        if let Ok(p) = decode_program(r.code) {
+            for inst in &p.instructions {
+                println!(
+                    "{:5x} {:?} dst {:?}{} src0 {:?}{} src1 {:?}{}",
+                    inst.pc, inst.opcode, inst.dst.kind, inst.dst.reg, inst.src0.kind, inst.src0.reg, inst.src1.kind, inst.src1.reg
+                );
+            }
+        }
+        return;
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("whole") => whole(Path::new(&a[2]), a.get(3).and_then(|s| s.parse().ok()).unwrap_or(20), a.get(4).and_then(|s| s.parse().ok()).unwrap_or(0)),
+        Some("dump") => dump(Path::new(&a[2]), u64::from_str_radix(&a[3], 16).unwrap_or(0)),
         Some("features") => features(Path::new(&a[2]), Path::new(&a[3])),
         _ => eprintln!("usage: shc-sem-whole whole <recipes> [count] [skip translated] | features <recipes> <hashes>"),
     }
