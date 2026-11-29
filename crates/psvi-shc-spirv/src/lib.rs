@@ -24,6 +24,8 @@ pub const BINDING_KIND_COUNT: usize = 58;
 pub const KIND_BUFFERS: u32 = 0;
 pub const KIND_SAMPLERS: u32 = 51;
 pub const KIND_BDA_PAGETABLE: u32 = 53;
+/// Shader data (user data + buffer offsets/sizes/strides) when it does not fit the push window.
+pub const KIND_SHADER_DATA: u32 = 56;
 pub const PUSH_DWORDS: u32 = 32;
 
 /// Native set-0 binding index matching `psvi_pipeline::layout::native_binding`.
@@ -180,12 +182,39 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         op::TYPE_POINTER,
         &[ty_ptr_push_u32, storage::PUSH_CONSTANT, ty_u32],
     );
+    // Shader data placement (reference DefineDescriptors, spirvEmitterModule.cpp:279-296 and
+    // Bindings::ShaderDataDwords, ShaderIR.h:672-687): the user-data registers the program reads,
+    // then per buffer the packed 8-bit offsets, bound sizes and 16-bit strides. They live in the
+    // push block at `PushData::Window::StartFor` when they fit the window, else in the
+    // shader-data binding. Layout v1 keeps user data at push dword = register.
+    let mut user_regs: Vec<u32> = ir
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.insts.iter())
+        .filter_map(|i| if let IrOp::GetUserData(r) = i.op { Some(r) } else { None })
+        .collect();
+    user_regs.sort_unstable();
+    user_regs.dedup();
+    let n_buf = ir.resources.buffers.len() as u32;
+    let shader_data_dwords = user_regs.len() as u32 + n_buf.div_ceil(4) + n_buf + n_buf.div_ceil(2);
+    let [win_begin, win_end] = if ir.push_window == [0, 0] { [0, PUSH_DWORDS] } else { ir.push_window };
+    let push_start: Option<u32> = if profile.layout == LayoutVersion::V1 {
+        Some(0)
+    } else if shader_data_dwords == 0 || shader_data_dwords > win_end.saturating_sub(win_begin) {
+        None
+    } else if ir.stage == Stage::Pixel {
+        Some(win_end - shader_data_dwords)
+    } else {
+        Some(win_begin)
+    };
     let var_push = b.alloc_id();
-    SpirvBuilder::emit_into(
-        &mut b.types_globals,
-        op::VARIABLE,
-        &[ty_ptr_push_struct, var_push, storage::PUSH_CONSTANT],
-    );
+    if push_start.is_some() {
+        SpirvBuilder::emit_into(
+            &mut b.types_globals,
+            op::VARIABLE,
+            &[ty_ptr_push_struct, var_push, storage::PUSH_CONSTANT],
+        );
+    }
 
     // Storage buffer runtime array type: struct { u32 data[]; }
     let ty_rt_u32 = b.alloc_id();
@@ -205,6 +234,20 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // Descriptor counts / mask tracking (v0 contract)
     let mut descriptor_counts = vec![0u32; BINDING_KIND_COUNT];
     let mut descriptor_mask = 0u64;
+    let mut var_shader_data = None;
+    if push_start.is_none() && shader_data_dwords != 0 {
+        let ty_ptr = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[ty_ptr, storage::STORAGE_BUFFER, ty_ssbo_struct]);
+        let var = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, var, storage::STORAGE_BUFFER]);
+        b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+        b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_SHADER_DATA)]);
+        b.decorate(var, deco::NON_WRITABLE, &[]);
+        b.decorate(var, deco::RESTRICT, &[]);
+        descriptor_counts[KIND_SHADER_DATA as usize] = 1;
+        descriptor_mask |= 1u64 << KIND_SHADER_DATA;
+        var_shader_data = Some(var);
+    }
     let mut info_flags = 0u64;
     if ir.resources.uses_subgroup_ops {
         info_flags |= 1 << 14;
@@ -433,25 +476,35 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut var_out_colors: HashMap<u32, u32> = HashMap::new();
     let mut var_out_params: HashMap<u32, u32> = HashMap::new();
 
-    if ir.stage == Stage::Compute {
+    // built-ins are declared only when the program reads them (reference: inputs collected
+    // from live uses, ShaderInfoCollection.cpp:436-487)
+    let uses = |f: &dyn Fn(&IrOp) -> bool| ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| f(&i.op)));
+    let uses_lid = uses(&|o| matches!(o, IrOp::GetLocalInvocationId(_)));
+    let uses_wid = uses(&|o| matches!(o, IrOp::GetWorkgroupId(_)));
+    let uses_gid = uses(&|o| matches!(o, IrOp::GetGlobalInvocationId(_)));
+    let uses_lane = uses(&|o| matches!(o, IrOp::GetSubgroupLocalInvocationId));
+    if ir.stage == Stage::Compute && uses_lid {
         let lid = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, lid, storage::INPUT]);
         b.decorate(lid, deco::BUILT_IN, &[builtin::LOCAL_INVOCATION_ID]);
         interfaces.push(lid);
         var_local_id = Some(lid);
-
+    }
+    if ir.stage == Stage::Compute && uses_wid {
         let wid = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, wid, storage::INPUT]);
         b.decorate(wid, deco::BUILT_IN, &[builtin::WORKGROUP_ID]);
         interfaces.push(wid);
         var_wg_id = Some(wid);
-
+    }
+    if ir.stage == Stage::Compute && uses_gid {
         let gid = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, gid, storage::INPUT]);
         b.decorate(gid, deco::BUILT_IN, &[builtin::GLOBAL_INVOCATION_ID]);
         interfaces.push(gid);
         var_global_id = Some(gid);
-    } else if matches!(ir.stage, Stage::Vertex | Stage::Local) {
+    }
+    if matches!(ir.stage, Stage::Vertex | Stage::Local) {
         let vid = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_u32, vid, storage::INPUT]);
         b.decorate(vid, deco::BUILT_IN, &[builtin::VERTEX_INDEX]);
@@ -479,7 +532,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     // Workgroup shared memory if used
     let mut var_subgroup_local_id = None;
-    if ir.resources.uses_subgroup_ops {
+    if uses_lane {
         let sg_id = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
@@ -738,13 +791,26 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                 }
                 IrOp::GetUserData(idx) => {
-                    let c_idx = get_const_u32(&mut b, &mut u32_consts, (*idx).min(PUSH_DWORDS - 1));
+                    // v0: the register's position among the read user-data registers
+                    // (spirvEmitterFlow.cpp:16), at the push start or in shader data
+                    let pos = if profile.layout == LayoutVersion::V1 {
+                        *idx
+                    } else {
+                        user_regs.binary_search(idx).unwrap_or(0) as u32
+                    };
                     let ptr = b.alloc_id();
-                    SpirvBuilder::emit_into(
-                        &mut b.functions,
-                        op::ACCESS_CHAIN,
-                        &[ty_ptr_push_u32, ptr, var_push, c0, c_idx],
-                    );
+                    if let (None, Some(sd)) = (push_start, var_shader_data) {
+                        let c_pos = get_const_u32(&mut b, &mut u32_consts, pos);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, sd, c0, c_pos]);
+                    } else {
+                        let at = (push_start.unwrap_or(0) + pos).min(PUSH_DWORDS - 1);
+                        let c_idx = get_const_u32(&mut b, &mut u32_consts, at);
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::ACCESS_CHAIN,
+                            &[ty_ptr_push_u32, ptr, var_push, c0, c_idx],
+                        );
+                    }
                     let id = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
                     id
@@ -946,8 +1012,21 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     id
                 }
                 IrOp::FFma(a, rhs, c) => {
+                    // fused, NoContraction (reference EmitFPFma32, spirvEmitterAlu.cpp:201-205)
                     let id = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, id, glsl_ext, glsl::FMA, get(*a, &val_map), get(*rhs, &val_map), get(*c, &val_map)]);
+                    b.decorate(id, deco::NO_CONTRACTION, &[]);
+                    id
+                }
+                IrOp::FMad(a, rhs, c) => {
+                    // unfused multiply then add, both NoContraction (reference EmitFPMad32,
+                    // spirvEmitterAlu.cpp:207-220)
+                    let p = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[ty_f32, p, get(*a, &val_map), get(*rhs, &val_map)]);
+                    b.decorate(p, deco::NO_CONTRACTION, &[]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ADD, &[ty_f32, id, p, get(*c, &val_map)]);
+                    b.decorate(id, deco::NO_CONTRACTION, &[]);
                     id
                 }
                 IrOp::FMin(a, rhs) => {

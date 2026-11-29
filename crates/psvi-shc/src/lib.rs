@@ -126,9 +126,6 @@ impl ReferenceInputs<'_> {
         if !self.specialization.is_empty() {
             v.push("specialization");
         }
-        if self.push_window != [0, 0] {
-            v.push("push_window");
-        }
         v
     }
 }
@@ -187,7 +184,8 @@ pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
         compute: input.compute,
         run_optimizations: true,
     };
-    let ir = translate_program(&decoded, &cfg)?;
+    let mut ir = translate_program(&decoded, &cfg)?;
+    ir.push_window = input.reference.push_window;
     let plan = ResourcePlan::from_ir(&ir);
     Ok(Program { ir, plan })
 }

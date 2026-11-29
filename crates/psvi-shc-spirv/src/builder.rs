@@ -184,6 +184,8 @@ pub mod deco {
     pub const ARRAY_STRIDE: u32 = 6;
     pub const BUILT_IN: u32 = 11;
     pub const NON_WRITABLE: u32 = 24;
+    pub const RESTRICT: u32 = 19;
+    pub const NO_CONTRACTION: u32 = 42;
     pub const LOCATION: u32 = 30;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;

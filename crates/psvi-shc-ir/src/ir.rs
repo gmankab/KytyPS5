@@ -237,6 +237,9 @@ pub enum IrOp {
     FSub(ValueId, ValueId),
     FMul(ValueId, ValueId),
     FFma(ValueId, ValueId, ValueId),
+    /// `a * b + c` with two roundings (no fusion), the reference's `FPMad32`
+    /// (spirvEmitterAlu.cpp:207-220: OpFMul and OpFAdd, both NoContraction).
+    FMad(ValueId, ValueId, ValueId),
     FMin(ValueId, ValueId),
     FMax(ValueId, ValueId),
     FAbs(ValueId),
@@ -543,6 +546,7 @@ impl IrOp {
                 f(*b);
             }
             Self::FFma(a, b, c)
+            | Self::FMad(a, b, c)
             | Self::Select { cond: a, if_true: b, if_false: c }
             | Self::BitFieldExtractU { base: a, offset: b, count: c }
             | Self::BitFieldExtractS { base: a, offset: b, count: c } => {
@@ -751,6 +755,10 @@ pub struct IrProgram {
     pub resources: ResourceTable,
     pub blocks: Vec<IrBlock>,
     pub next_value_id: u32,
+    /// Push-constant window `[begin, end)` in dwords no earlier stage has taken (reference
+    /// `PushData::Window`, ShaderIR.h:540-551); `[0, 0]` = not given (the whole block).
+    #[serde(default)]
+    pub push_window: [u32; 2],
     /// Type of every value by id (maintained by [`IrProgram::emit`]; not serialized).
     #[serde(skip)]
     pub value_types: Vec<IrType>,

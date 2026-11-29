@@ -55,6 +55,10 @@ struct Wave<'a> {
 
 const LANES: usize = 64;
 
+fn f(v: V) -> f32 {
+    f32::from_bits(v.u())
+}
+
 impl<'a> Wave<'a> {
     fn new(ir: &'a IrProgram, user: &'a [u32]) -> Self {
         Self { ir, user, vals: HashMap::new(), mem: HashMap::new() }
@@ -150,6 +154,25 @@ impl<'a> Wave<'a> {
             IrOp::BoolAnd(a, b) => bin(self, a, b, &|x, y| V::B(x.b() & y.b())),
             IrOp::BoolOr(a, b) => bin(self, a, b, &|x, y| V::B(x.b() | y.b())),
             IrOp::BoolXor(a, b) => bin(self, a, b, &|x, y| V::B(x.b() ^ y.b())),
+            IrOp::FAdd(a, b) => bin(self, a, b, &|x, y| V::U((f(x) + f(y)).to_bits())),
+            IrOp::FSub(a, b) => bin(self, a, b, &|x, y| V::U((f(x) - f(y)).to_bits())),
+            IrOp::FMul(a, b) => bin(self, a, b, &|x, y| V::U((f(x) * f(y)).to_bits())),
+            IrOp::FMax(a, b) => bin(self, a, b, &|x, y| V::U(f(x).max(f(y)).to_bits())),
+            IrOp::FMin(a, b) => bin(self, a, b, &|x, y| V::U(f(x).min(f(y)).to_bits())),
+            IrOp::FNeg(a) => lane_map(self, a, &|x| V::U((-f(x)).to_bits())),
+            IrOp::FAbs(a) => lane_map(self, a, &|x| V::U(f(x).abs().to_bits())),
+            IrOp::U32ToF32(a) => lane_map(self, a, &|x| V::U((x.u() as f32).to_bits())),
+            IrOp::F32ToU32(a) => lane_map(self, a, &|x| V::U(f(x) as u32)),
+            IrOp::FFma(a, b, c) | IrOp::FMad(a, b, c) => {
+                let fused = matches!(op, IrOp::FFma(..));
+                let (x, y, z) = (self.get(a).clone(), self.get(b).clone(), self.get(c).clone());
+                (0..LANES)
+                    .map(|l| {
+                        let r = if fused { f(x[l]).mul_add(f(y[l]), f(z[l])) } else { f(x[l]) * f(y[l]) + f(z[l]) };
+                        V::U(r.to_bits())
+                    })
+                    .collect()
+            }
             IrOp::SubgroupBallot(a) => {
                 let v = self.get(a);
                 let mut w = [0u32; 4];
@@ -465,4 +488,51 @@ fn loop_carried_registers() {
         assert_eq!(w.get(st.vgpr[&1])[lane].u(), 10, "s3 after 5 iterations");
         assert_eq!(w.get(st.vgpr[&4])[lane].u(), 5 * lane as u32, "v4 lane {lane}");
     }
+}
+
+/// VALU float classes the top programs use most (V_MUL/V_MAC/V_MAX/V_FMA/V_ADD, conversions;
+/// reference Vector.cpp:489-504, Convert.cpp).
+#[test]
+fn float_alu_and_conversions() {
+    // v_cvt_f32_u32 v1, v0 ; v_mul_f32 v2, 0.5, v1 ; v_mov_b32 v3, 1.0 ; v_mac_f32 v3, v1, v2 ;
+    // v_max_f32_e64 v4, v3, s0 ; v_cvt_u32_f32 v5, v4 ; v_fma_f32 v6, v1, 2.0, -v1 ;
+    // v_add_f32_e64 v7, v1, -4.0
+    let code = [
+        0x00, 0x0d, 0x02, 0x7e, 0xf0, 0x02, 0x04, 0x10, 0xf2, 0x02, 0x06, 0x7e, 0x01, 0x05, 0x06, 0x3e, 0x04, 0x00, 0x10,
+        0xd5, 0x03, 0x01, 0x00, 0x02, 0x04, 0x0f, 0x0a, 0x7e, 0x06, 0x00, 0x4b, 0xd5, 0x01, 0xe9, 0x05, 0x84, 0x07, 0x00,
+        0x03, 0xd5, 0x01, 0xef, 0x01, 0x02,
+    ];
+    let user = [100.0f32.to_bits()];
+    let (ir, st) = run(&code, &user);
+    let w = exec(&ir, &user);
+    for lane in 0..64usize {
+        let l = lane as f32;
+        let at = |r: u32| f32::from_bits(w.get(st.vgpr[&r])[lane].u());
+        assert_eq!(at(2), l * 0.5);
+        assert_eq!(at(3), 1.0 + l * (l * 0.5), "mac lane {lane}");
+        assert_eq!(at(4), (1.0 + l * (l * 0.5)).max(100.0));
+        assert_eq!(w.get(st.vgpr[&5])[lane].u(), (1.0 + l * (l * 0.5)).max(100.0) as u32);
+        assert_eq!(at(6), l);
+        assert_eq!(at(7), l - 4.0);
+    }
+}
+
+/// V_MAC_F32 / V_MAD_F32 round the product before the add; V_FMA_F32 does not (reference
+/// EmitFPMad32 vs EmitFPFma32, spirvEmitterAlu.cpp:201-220). a = 1 + 2^-12: a*a rounds to
+/// 1 + 2^-11, so a*a - (1 + 2^-11) is 0 unfused and 2^-24 fused.
+#[test]
+fn mac_is_unfused_fma_is_fused() {
+    // v_mov_b32 v1, s0 ; v_mov_b32 v2, s0 ; v_mov_b32 v3, s1 ; v_mac_f32 v3, v1, v2 ;
+    // v_fma_f32 v4, s0, s0, s1
+    let code = [
+        0x00, 0x02, 0x02, 0x7e, 0x00, 0x02, 0x04, 0x7e, 0x01, 0x02, 0x06, 0x7e, 0x01, 0x05, 0x06, 0x3e, 0x04, 0x00, 0x4b,
+        0xd5, 0x00, 0x00, 0x04, 0x00,
+    ];
+    let a = 1.0f32 + 2f32.powi(-12);
+    let c = -(1.0f32 + 2f32.powi(-11));
+    let user = [a.to_bits(), c.to_bits()];
+    let (ir, st) = run(&code, &user);
+    let w = exec(&ir, &user);
+    assert_eq!(f32::from_bits(w.get(st.vgpr[&3])[0].u()), 0.0, "mac unfused");
+    assert_eq!(f32::from_bits(w.get(st.vgpr[&4])[0].u()), 2f32.powi(-24), "fma fused");
 }

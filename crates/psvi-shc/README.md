@@ -5,7 +5,7 @@
 > The meter is `shc-meter` (crate `psvi-shc-review`): for every stored reference module of the corpus it
 > compiles exactly the reference's recipe inputs and checks `spirv-val --target-env vulkan1.3` and
 > interface equality (descriptor set/binding/kind/array length, push-constant block, stage I/O) with the
-> stored module. Corpus: 10,775 stored modules of 3,209 programs (451 recipe module ids without a stored
+> stored module. Corpus: 10,781 stored modules of 3,209 programs (451 recipe module ids without a stored
 > module are skipped). Current table (see "Status log" below for history):
 >
 > | stage | modules | programs | compiled | spirv-val clean | interface equal | both |
@@ -13,7 +13,7 @@
 > | compute | 5354 | 1313 | 5352 | 5352 | 0 | 0 |
 > | pixel | 3868 | 1140 | 3868 | 3868 | 0 | 0 |
 > | vertex | 327 | 212 | 327 | 327 | 0 | 0 |
-> | mesh/primitive | 1230 | 544 | 0 | 0 | 0 | 0 |
+> | mesh/primitive | 1232 | 544 | 0 | 0 | 0 | 0 |
 >
 > Proven: decoder instruction boundaries equal the reference decoder on every program (review);
 > every module that compiles passes `spirv-val` (structured control flow from a port of the reference's
@@ -79,6 +79,14 @@ cargo test -p psvi-xtask --test deps
 | L2: non-compute LDS as a per-invocation array, R32ui images for atomics | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | L3 (partial): cmpx/compare masks with EXEC, named cndmask mask, carries, signed-overflow SCC, class mask | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | A: EXEC-masked writes/stores, mask words + SGPR mask tags, wave-vote branches, loop-carried registers | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+| B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+
+First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
+length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
+reference built-in missing 256, binding not in reference 138, extra built-in 108; pixel: array length 2302,
+push block 1151 (was 168: the rule now follows the reference, but our resource counts differ, so the
+shader-data size does not match), several variables on one binding 293, descriptor type 71; vertex:
+reference binding missing 156, array length 89, push block 42.
 
 Level 3 (execution model) status. Proven by CPU instruction-level tests (`psvi-shc-translate/tests/semantics.rs`:
 assembler encodings, the IR evaluated per lane by a test-only interpreter, expectations from the
@@ -101,6 +109,17 @@ of both words, EXEC word counts/first-bit, execz/vccz votes, SGPR mask logic, lo
 Open in level A: V_MAD_U64_U32 (2 modules not compiled); exports are not predicated by EXEC; loads run in
 every lane (only their register write is masked); the reference's own unit-test expectations
 (ShaderRecompiler*.cpp, shaderCfgTests.cpp) are not ported yet.
+
+Level B (binding layout) status: started. Done: the shader-data placement rule (user-data registers the
+program reads + per-buffer offsets/sizes/strides; in the push block at `PushData::Window::StartFor` with the
+recipe's push window when it fits, else the shader-data binding, kind 56; spirvEmitterModule.cpp:279-296,
+ShaderIR.h:540-551, 672-687), user data read at its position among the read registers; compute built-ins
+declared only when read. Open: per-kind descriptor arrays with the reference's resource counts (needs the
+reference's resource tracking: our discovery gives different buffer/image/sampler counts), buffer
+u8/u16/u64 aliases, image kinds by numeric class/dimension (needs the specialization, level C), the
+flattened-SRT binding and SRT reads at the reference's offsets, page table / fault buffer, LocalInvocationIndex.
+Also fixed: V_MAC_F32 / V_MAD_F32 / V_MADMK / V_MADAK round the product before the add (reference FPMad32,
+spirvEmitterAlu.cpp:207-220; was a fused FMA); FMA results carry NoContraction.
 
 ## Known semantic gaps (open)
 

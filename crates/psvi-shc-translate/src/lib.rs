@@ -4421,9 +4421,13 @@ impl Translator<'_> {
                 let a = self.read_f32(&inst.src0);
                 let b = self.read_f32(&inst.src1);
                 let c = self.read_f32(&inst.src2);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a, b, c));
+                // V_MAD* round twice, V_FMA* once (reference Vector.cpp:497-504, FPMad32 / FPFma32)
+                let op = if matches!(inst.opcode, Opcode::VMadF32 | Opcode::VMadmkF32 | Opcode::VMadakF32) {
+                    IrOp::FMad(a, b, c)
+                } else {
+                    IrOp::FFma(a, b, c)
+                };
+                let r = self.ir.emit(bb, IrType::F32, Uniformity::Varying, op);
                 self.write_f32(&inst.dst, r);
                 Ok(())
             }
@@ -4431,9 +4435,8 @@ impl Translator<'_> {
                 let a = self.read_f32(&inst.src0);
                 let b = self.read_f32(&inst.src1);
                 let c = self.read_f32(&inst.dst);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a, b, c));
+                let op = if inst.opcode == Opcode::VMacF32 { IrOp::FMad(a, b, c) } else { IrOp::FFma(a, b, c) };
+                let r = self.ir.emit(bb, IrType::F32, Uniformity::Varying, op);
                 self.write_f32(&inst.dst, r);
                 Ok(())
             }

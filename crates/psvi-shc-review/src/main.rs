@@ -579,12 +579,49 @@ fn walk(a: &[String]) {
     }
 }
 
+/// `classes <recipes> <hashes file>`: opcode histogram (occurrences, programs) of the given
+/// programs (one hex hash per line, first field), decoded with psvi-shc's decoder.
+fn classes(a: &[String]) {
+    let rec = psvi_shader::Recipes::open(Path::new(&a[0])).expect("recipes");
+    let want: HashSet<u64> = fs::read_to_string(&a[1])
+        .expect("hashes file")
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.split([',', '\t', ' ']).next()?.trim(), 16).ok())
+        .collect();
+    let info = rec.info().expect("info");
+    let mut seen = HashSet::new();
+    let mut hist: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for i in 0..info.variant_count {
+        let Ok(r) = rec.get(i) else { continue };
+        if !want.contains(&r.key.hash) || !seen.insert(r.key.hash) {
+            continue;
+        }
+        let Ok(p) = psvi_shc::decode::decode_program(r.code) else { continue };
+        let mut in_prog = BTreeSet::new();
+        for inst in &p.instructions {
+            let n = format!("{:?}", inst.opcode);
+            hist.entry(n.clone()).or_default().0 += 1;
+            in_prog.insert(n);
+        }
+        for n in in_prog {
+            hist.entry(n).or_default().1 += 1;
+        }
+    }
+    println!("programs {} of {}", seen.len(), want.len());
+    let mut v: Vec<_> = hist.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+    for (n, (occ, progs)) in v {
+        println!("{n}\t{occ}\t{progs}");
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("corpus") => corpus(Path::new(&a[2]), Path::new(&a[3]), !a.iter().any(|x| x == "--no-ref")),
         Some("words") => words(&a[2..]),
         Some("walk") => walk(&a[2..]),
+        Some("classes") => classes(&a[2..]),
         Some("fuzz") => fuzz(a[2].parse().unwrap(), a.get(3).map(PathBuf::from)),
         _ => eprintln!("usage: psvi-shc-review corpus <recipes> <out> [--no-ref] | fuzz <seconds> [corpus_out]"),
     }

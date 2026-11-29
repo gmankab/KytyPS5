@@ -1,4 +1,5 @@
-//! `shc-meter --recipes <file> --store <file> --out <file.tsv> [--threads N] [--limit N] [--stage S] [--keep-spv DIR]`
+//! `shc-meter --recipes <file> --store <file> --out <file.tsv> [--threads N] [--limit N] [--stage S] [--keep-spv DIR]
+//!  [--dump DIR] [--module HEXID]`
 //!
 //! The corpus meter of psvi-shc. For EVERY stored reference module named by the recipes (one row
 //! per distinct module id), compiles exactly the inputs the reference had (code, back code, stage,
@@ -48,7 +49,14 @@ fn spirv_val(path: &Path, words: &[u32]) -> Result<(), String> {
     }
 }
 
-fn measure(r: &OwnedRecipe, comp: &ShaderCompiler, store: &psvi_shader::Store, tmp: &Path, keep: Option<&Path>) -> Row {
+fn measure(
+    r: &OwnedRecipe,
+    comp: &ShaderCompiler,
+    store: &psvi_shader::Store,
+    tmp: &Path,
+    keep: Option<&Path>,
+    dump: Option<&Path>,
+) -> Row {
     let mut row = Row::default();
     let input = r.input();
     row.unconsumed = input.reference.unconsumed().join(",");
@@ -79,6 +87,12 @@ fn measure(r: &OwnedRecipe, comp: &ShaderCompiler, store: &psvi_shader::Store, t
         Err(e) => row.iface_reason = format!("stored module not found: {}", reason_class(&e.to_string())),
         Ok(refm) => {
             row.has_ref = true;
+            // --dump writes this compiler's module and the stored reference module side by side
+            if let Some(d) = dump {
+                let b = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                let _ = fs::write(d.join(format!("{:016x}.rust.spv", r.module_id)), b(&module.spirv));
+                let _ = fs::write(d.join(format!("{:016x}.ref.spv", r.module_id)), b(refm.spirv()));
+            }
             match diff(&interface(&module.spirv), &interface(refm.spirv())) {
                 None => row.iface_equal = true,
                 Some(d) => row.iface_reason = reason_class(&d),
@@ -110,6 +124,11 @@ fn main() {
     let limit: usize = arg("--limit").and_then(|t| t.parse().ok()).unwrap_or(usize::MAX);
     let only_stage = arg("--stage");
     let keep = arg("--keep-spv").map(PathBuf::from);
+    let dump = arg("--dump").map(PathBuf::from);
+    if let Some(d) = &dump {
+        fs::create_dir_all(d).expect("create --dump dir");
+    }
+    let only_module = arg("--module").and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok());
     if let Some(k) = &keep {
         fs::create_dir_all(k).expect("create --keep-spv dir");
     }
@@ -131,6 +150,9 @@ fn main() {
             continue;
         }
         let o = OwnedRecipe::from_recipe(&r);
+        if only_module.is_some_and(|m| m != o.module_id) {
+            continue;
+        }
         if only_stage.as_deref().is_some_and(|s| s != o.stage_class()) {
             continue;
         }
@@ -148,13 +170,14 @@ fn main() {
     let rows: Mutex<Vec<Option<Row>>> = Mutex::new(vec![None; work.len()]);
     std::thread::scope(|sc| {
         for t in 0..threads.max(1) {
-            let (work, comp, st, next, rows, tmpdir, keep) = (&work, &comp, &st, &next, &rows, &tmpdir, keep.as_deref());
+            let (work, comp, st, next, rows, tmpdir, keep, dump) =
+                (&work, &comp, &st, &next, &rows, &tmpdir, keep.as_deref(), dump.as_deref());
             sc.spawn(move || {
                 let tmp = tmpdir.join(format!("t{t}.spv"));
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(r) = work.get(i) else { break };
-                    let row = measure(r, comp, st, &tmp, keep);
+                    let row = measure(r, comp, st, &tmp, keep, dump);
                     if let Ok(mut g) = rows.lock() {
                         g[i] = Some(row);
                     }
