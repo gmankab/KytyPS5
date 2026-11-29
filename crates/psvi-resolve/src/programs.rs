@@ -51,6 +51,8 @@ pub struct Programs {
     /// The store file and its cache stamp (building a cache).
     pub store_file: std::path::PathBuf,
     pub store_stamp: Option<u64>,
+    /// The distinct depth and stencil attachment formats of the stored graphics pipeline keys.
+    stored_depth_formats: Vec<i32>,
     cache_hits: std::sync::atomic::AtomicU64,
     /// Code hash -> program key hashes (prewarm by registered shader).
     by_code: HashMap<u64, Vec<u64>>,
@@ -170,6 +172,21 @@ fn stored_compute_shared_memory<'a>(
     (header != 0 && compute.all(|key| agrees(&key.static_state))).then_some(header)
 }
 
+/// The recording host's format for Z16 with S8, as the stored graphics pipeline keys' depth /
+/// stencil attachment formats (`formats`) show it: D16S8 only arises from Z16 with S8 on a
+/// device that has it, D24S8 only from the fallback on one that has not (NVIDIA; Z32F never
+/// takes D24S8). `None` when neither or both are stored (no Z16 stencil target, or programs
+/// from different hosts); D32S8 cannot be told apart from Z32F with S8.
+fn stored_z16_stencil_format(formats: &[i32]) -> Option<ash::vk::Format> {
+    use ash::vk::Format as F;
+    let has = |f: F| formats.contains(&f.as_raw());
+    match (has(F::D16_UNORM_S8_UINT), has(F::D24_UNORM_S8_UINT)) {
+        (true, false) => Some(F::D16_UNORM_S8_UINT),
+        (false, true) => Some(F::D24_UNORM_S8_UINT),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod subgroup_tests {
     use super::*;
@@ -283,6 +300,23 @@ mod subgroup_tests {
         let pixel = key(stage::PIXEL, &[0; 3]);
         assert_eq!(stored_compute_shared_memory(49152, [&pixel].into_iter()), Some(49152));
     }
+
+    #[test]
+    fn stored_z16_stencil() {
+        use ash::vk::Format as F;
+        let raw = |fs: &[F]| fs.iter().map(|f| f.as_raw()).collect::<Vec<_>>();
+        // RADV store: D16S8 beside D32 / D32S8 / no attachment.
+        let radv = raw(&[F::UNDEFINED, F::D16_UNORM_S8_UINT, F::D32_SFLOAT_S8_UINT]);
+        assert_eq!(stored_z16_stencil_format(&radv), Some(F::D16_UNORM_S8_UINT));
+        // NVIDIA store: the fallback D24S8.
+        let nv = raw(&[F::UNDEFINED, F::D24_UNORM_S8_UINT, F::D16_UNORM, F::D32_SFLOAT]);
+        assert_eq!(stored_z16_stencil_format(&nv), Some(F::D24_UNORM_S8_UINT));
+        // No Z16 stencil target, or both (programs from two hosts): undecided.
+        assert_eq!(stored_z16_stencil_format(&raw(&[F::D32_SFLOAT_S8_UINT])), None);
+        assert_eq!(stored_z16_stencil_format(&[]), None);
+        let both = raw(&[F::D16_UNORM_S8_UINT, F::D24_UNORM_S8_UINT]);
+        assert_eq!(stored_z16_stencil_format(&both), None);
+    }
 }
 
 /// What the resolve output needs of a compiled module.
@@ -334,12 +368,21 @@ impl Programs {
             fast: OnceLock::new(),
             cached: OnceLock::new(),
         };
+        let mut depth_formats = Vec::new();
         for i in 0..info.record_count {
             let r = store.record(i)?;
             if r.kind == RecordKind::Module && r.plan_size > 0 {
                 by_hash
                     .entry(r.key.packed_hash())
                     .or_insert_with(|| entry(r.key, Source::Store(i)));
+            } else if r.kind == RecordKind::GraphicsPipeline
+                && let Ok(k) = psvi_pipeline::key::GraphicsPipelineKey::from_bytes(&r.pipeline_key)
+            {
+                for f in [k.rendering.depth_format, k.rendering.stencil_format] {
+                    if !depth_formats.contains(&f) {
+                        depth_formats.push(f);
+                    }
+                }
             }
         }
         let recipes = files::locate_recipes(&sp)
@@ -403,6 +446,7 @@ impl Programs {
             }),
             store_file: sp.clone(),
             store_stamp: stamp,
+            stored_depth_formats: depth_formats,
             cache_hits: Default::default(),
             by_code,
             fg_first: Default::default(),
@@ -512,7 +556,16 @@ impl Programs {
         if let Some(bytes) = stored_compute_shared_memory(header, keys()) {
             host.max_compute_shared_memory = bytes;
         }
+        if let Some(f) = self.stored_z16_stencil_format() {
+            host.z16_stencil_format = f;
+        }
         host
+    }
+
+    /// The host format for Z16 with S8 the stored graphics pipeline keys record (`None`: they
+    /// do not tell; the default D16S8 stays).
+    pub fn stored_z16_stencil_format(&self) -> Option<ash::vk::Format> {
+        stored_z16_stencil_format(&self.stored_depth_formats)
     }
 
     /// Every known program key (store and recipes).

@@ -937,8 +937,15 @@ impl<'s> LiveRender<'s> {
         if dry_render {
             cfg.defer = false;
         }
+        // Z16 with stencil: the device's format, as the reference probes it (NVIDIA has no
+        // D16_UNORM_S8_UINT and takes D24_UNORM_S8_UINT).
+        let z16_stencil_format = psvi_backend::render::z16_stencil_format(ctx);
+        log.line(&format!(
+            "PSVI-RENDER: depth host format for Z16 with stencil: {z16_stencil_format:?} (device)"
+        ));
         let host_cfg = psvi_resolve::derive::HostConfig {
             cpu_reads_thread_dimension_args: dims_cpu,
+            z16_stencil_format,
             ..Default::default()
         };
         let mut resolve = ResolveStage::new(programs, host_cfg)

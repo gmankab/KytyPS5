@@ -762,6 +762,7 @@ dependencies = [
 name = "psvi-resolve"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "postcard",
  "psvi-capture",

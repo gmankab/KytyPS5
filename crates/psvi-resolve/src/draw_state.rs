@@ -316,7 +316,12 @@ struct DepthBound {
 }
 
 /// `ResolveRenderDepthTarget` / `MakeDepthTargetDesc`: the bound depth target, if any.
-fn depth_target(f: &RegFile, notes: &mut Vec<StateNote>) -> Option<DepthBound> {
+/// `z16_s8`: the host's format for Z16 with S8 (`HostConfig::z16_stencil_format`).
+fn depth_target(
+    f: &RegFile,
+    z16_s8: ash::vk::Format,
+    notes: &mut Vec<StateNote>,
+) -> Option<DepthBound> {
     let d = DepthTarget::decode(&f.cx);
     let rc = f.cx(reg::DB_RENDER_CONTROL);
     let dc = f.cx(reg::DB_DEPTH_CONTROL);
@@ -339,7 +344,7 @@ fn depth_target(f: &RegFile, notes: &mut Vec<StateNote>) -> Option<DepthBound> {
     let mip = u32::from(d.mip_level);
     let w = (d.width >> mip).max(1);
     let h = (d.height >> mip).max(1);
-    let view_format = d.host_format().as_raw();
+    let view_format = d.host_format(z16_s8).as_raw();
     // `ImageAspectMask(format)`: the aspects of the host format.
     let (fd, fs) = match view_format {
         124 | 126 => (true, false), // D16, D32
@@ -361,13 +366,14 @@ fn depth_target(f: &RegFile, notes: &mut Vec<StateNote>) -> Option<DepthBound> {
 }
 
 /// Builds the draw state into `out` (colour key states, vertex tables, viewports, clip-plane
-/// words are appended to its tables). `notes`: approximations made.
+/// words are appended to its tables). `host`: the device facts the state depends on (viewport
+/// limits, the Z16-with-stencil format). `notes`: approximations made.
 pub fn draw_state(
     f: &RegFile,
     d: &DrawRecord,
     facts: &DrawFacts,
     modules: ModuleOutputs,
-    max_viewport: [u32; 2],
+    host: &crate::derive::HostConfig,
     out: &mut ResolvedSegment,
     notes: &mut Vec<StateNote>,
 ) -> DrawState {
@@ -455,7 +461,7 @@ pub fn draw_state(
             extent: (((t.width) >> mip).max(1), ((t.height) >> mip).max(1)),
         });
     }
-    let mut depth = depth_target(f, notes);
+    let mut depth = depth_target(f, host.z16_stencil_format, notes);
     // Attachments whose sample count differs from the pass's are dropped (PrepareDrawRenderState).
     let pass_samples = depth.map_or_else(
         || cols.first().map_or(0, |c| c.key.samples),
@@ -556,7 +562,7 @@ pub fn draw_state(
         rect,
         facts,
         modules,
-        max_viewport,
+        host.max_viewport_dimensions,
         out,
         notes,
     );
@@ -1181,7 +1187,7 @@ mod tests {
             &d,
             &DrawFacts::default(),
             ModuleOutputs::default(),
-            [16384, 16384],
+            &crate::derive::HostConfig::default(),
             &mut out,
             &mut notes,
         );
@@ -1189,5 +1195,24 @@ mod tests {
         assert!(st.depth.is_none());
         assert_eq!(st.msaa_samples, 1);
         assert_eq!(out.viewports.len(), 1);
+    }
+
+    #[test]
+    fn z16_stencil_target_takes_the_host_format() {
+        use ash::vk::Format as F;
+        // DB_Z_INFO (0x10) Z16, DB_STENCIL_INFO (0x11) S8, depth test on.
+        let r = regs(&[(0x10, 1), (0x11, 1), (reg::DB_DEPTH_CONTROL, 2)]);
+        for (host, aspects) in [
+            (F::D16_UNORM_S8_UINT, (true, true)),
+            (F::D24_UNORM_S8_UINT, (true, true)),
+        ] {
+            let d = depth_target(&r, host, &mut Vec::new()).unwrap();
+            assert_eq!(d.key.view_format, host.as_raw());
+            assert_eq!((d.key.has_depth_aspect, d.key.has_stencil_aspect), aspects);
+        }
+        // Without stencil: D16 whatever the host takes for Z16 with S8.
+        let r = regs(&[(0x10, 1), (reg::DB_DEPTH_CONTROL, 2)]);
+        let d = depth_target(&r, F::D24_UNORM_S8_UINT, &mut Vec::new()).unwrap();
+        assert_eq!(d.key.view_format, F::D16_UNORM.as_raw());
     }
 }

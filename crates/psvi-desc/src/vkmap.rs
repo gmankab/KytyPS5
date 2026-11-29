@@ -258,11 +258,42 @@ pub fn render_target_host_format(
     ))
 }
 
+/// Host formats of a Z16 target with S8 stencil, in the order the reference tries them
+/// (KytyPS5 `DEPTH_FORMAT_POLICIES`, imageInfo.h). Z16 without stencil and Z32F have one
+/// candidate each (D16, D32 / D32S8), no fallback.
+pub const Z16_S8_FORMATS: [F; 3] = [
+    F::D16_UNORM_S8_UINT,
+    F::D24_UNORM_S8_UINT,
+    F::D32_SFLOAT_S8_UINT,
+];
+
+/// The image usage the reference asks the device about for a depth target format
+/// (`DepthTargetImageUsage`, imageInfo.h).
+pub const DEPTH_TARGET_USAGE: ash::vk::ImageUsageFlags = ash::vk::ImageUsageFlags::from_raw(
+    ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw()
+        | ash::vk::ImageUsageFlags::SAMPLED.as_raw()
+        | ash::vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | ash::vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
+
+/// The reference's host format for Z16 with S8 (`ResolveHostDepthAttachmentFormat`,
+/// depthRenderTarget.cpp): the first of [`Z16_S8_FORMATS`] the device supports as a 2D
+/// optimal-tiling image with [`DEPTH_TARGET_USAGE`] (`supported`); `UNDEFINED` when none is.
+/// RADV takes D16_UNORM_S8_UINT, NVIDIA (no D16S8) D24_UNORM_S8_UINT.
+pub fn z16_s8_host_format(supported: impl Fn(F) -> bool) -> F {
+    Z16_S8_FORMATS
+        .into_iter()
+        .find(|&f| supported(f))
+        .unwrap_or(F::UNDEFINED)
+}
+
 /// Depth formats (`DB_Z_INFO.FORMAT`: 1 Z16, 3 Z32F; `DB_STENCIL_INFO.FORMAT`: 1 S8).
-pub fn depth_host_format(z_format: u8, stencil: bool) -> F {
+/// `z16_s8`: the host's format for Z16 with S8 ([`z16_s8_host_format`]; D16_UNORM_S8_UINT on
+/// RADV).
+pub fn depth_host_format(z_format: u8, stencil: bool, z16_s8: F) -> F {
     match (z_format, stencil) {
         (1, false) => F::D16_UNORM,
-        (1, true) => F::D16_UNORM_S8_UINT,
+        (1, true) => z16_s8,
         (3, false) => F::D32_SFLOAT,
         (3, true) => F::D32_SFLOAT_S8_UINT,
         (0, true) => F::S8_UINT,
@@ -312,5 +343,25 @@ mod tests {
         assert_eq!(rt.format, F::B8G8R8A8_UNORM);
         assert_eq!(g, BufferFormat::R8G8B8A8_UNORM);
         assert!(!conversion_table().is_empty());
+    }
+
+    #[test]
+    fn z16_s8_fallback() {
+        // RADV: D16S8. NVIDIA: no D16S8, D24S8. Neither: D32S8. Nothing: undefined.
+        assert_eq!(z16_s8_host_format(|_| true), F::D16_UNORM_S8_UINT);
+        assert_eq!(
+            z16_s8_host_format(|f| f != F::D16_UNORM_S8_UINT),
+            F::D24_UNORM_S8_UINT
+        );
+        assert_eq!(
+            z16_s8_host_format(|f| f == F::D32_SFLOAT_S8_UINT),
+            F::D32_SFLOAT_S8_UINT
+        );
+        assert_eq!(z16_s8_host_format(|_| false), F::UNDEFINED);
+        let d24 = F::D24_UNORM_S8_UINT;
+        assert_eq!(depth_host_format(1, true, d24), d24);
+        assert_eq!(depth_host_format(1, false, d24), F::D16_UNORM);
+        assert_eq!(depth_host_format(3, true, d24), F::D32_SFLOAT_S8_UINT);
+        assert_eq!(depth_host_format(0, true, d24), F::S8_UINT);
     }
 }

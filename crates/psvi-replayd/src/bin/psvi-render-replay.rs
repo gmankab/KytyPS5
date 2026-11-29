@@ -1062,6 +1062,31 @@ fn main() -> ExitCode {
             Err(e) => return fail("vulkan", e.to_string()),
         }
     };
+    // Z16 with stencil: resolve takes the capture's format (its golden depth images are in it);
+    // the device has to support it (NVIDIA has no D16_UNORM_S8_UINT, the reference took
+    // D24_UNORM_S8_UINT there).
+    {
+        let capture = programs.capture_host().z16_stencil_format;
+        let source = if programs.stored_z16_stencil_format().is_some() {
+            "the store's pipeline keys"
+        } else {
+            "default, the store's pipeline keys do not tell"
+        };
+        match &ctx {
+            Some(c) => {
+                let device = psvi_backend::render::z16_stencil_format(c);
+                println!(
+                    "depth host format (Z16 with stencil): capture {capture:?} ({source}), device {device:?}{}",
+                    if device == capture {
+                        ""
+                    } else {
+                        " -- MISMATCH: the reference would take the device's format here; the capture's is kept (its golden depth images are in it)"
+                    }
+                );
+            }
+            None => println!("depth host format (Z16 with stencil): capture {capture:?} ({source})"),
+        }
+    }
     let heap_cap = programs
         .store()
         .info()
