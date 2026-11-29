@@ -42,8 +42,8 @@ struct Row {
     /// bindable by the existing backend (see `psvi_shc_review::bindable`)
     bindable: bool,
     bind_reason: String,
-    /// not bindable only because of resource counts (array lengths) while the resource lists
-    /// differ from the reference's: a discovery matter (SHCBIND)
+    /// not bindable only because of resource counts (array lengths: more buffers/images/samplers
+    /// found or live than the reference has): a discovery / memory-path matter (SHCBIND)
     discovery_only: bool,
     /// gap classes of the module (places it does not compute what the reference does), `;`-joined
     gaps: String,
@@ -237,7 +237,7 @@ fn measure(
                 // the bindable reasons carry binding kinds, not ids: kept as they are (SHCBIND)
                 Some(d) => row.bind_reason = d,
             }
-            row.discovery_only = !row.bindable && !row.res_equal && psvi_shc_review::bindable_modulo_counts(&ia, &ib).is_none();
+            row.discovery_only = !row.bindable && psvi_shc_review::bindable_modulo_counts(&ia, &ib).is_none();
             match diff(&ia, &ib) {
                 None => row.iface_equal = true,
                 Some(d) => row.iface_reason = reason_class(&d),
@@ -491,7 +491,7 @@ fn main() {
     }
     top(&res_reasons, "resource-list difference classes (top 25):");
     top(&bind_reasons, "not-bindable classes among compiled modules (top 25):");
-    println!("\nnot bindable ONLY because of resource counts (array lengths; resource lists differ: discovery):");
+    println!("\nnot bindable ONLY because of resource counts (array lengths: discovery / live buffers):");
     for (s, n) in &discovery_only {
         println!("{s:<8} {n:>6}");
     }

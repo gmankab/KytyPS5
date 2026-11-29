@@ -299,10 +299,22 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // operation accesses ("live", ShaderInfoCollection.cpp:296-315), not runtime-indexed table
     // roots (DefineDescriptors, spirvEmitterModule.cpp:240-247). Scalar reads that became
     // flattened-SRT reads and descriptor-table reads do not make a buffer live.
+    // SHCBIND: scalar reads of a buffer the specialization marks scalar-empty (and not
+    // indirect) read 0 and do not make it live (ApplyResourceSpecialization,
+    // ResourceMaterialization.cpp:2414-2426)
+    let scalar_empty = |id: u32| {
+        ir.resources.buffers.get(id as usize).is_some_and(|b| b.scalar_only)
+            && ir.specialization.as_ref().and_then(|s| s.buffers.get(id as usize)).is_some_and(|b| b.scalar_empty && b.indirect_root == u32::MAX)
+    };
     let buf_desc: Vec<u32> = {
         let n = ir.resources.buffers.len();
         let mut live = vec![false; n];
         for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+            if let IrOp::BufferLoad { buffer, .. } = &i.op {
+                if scalar_empty(buffer.0) {
+                    continue;
+                }
+            }
             if let IrOp::BufferLoad { buffer, .. }
             | IrOp::BufferStore { buffer, .. }
             | IrOp::BufferAtomic { buffer, .. }
@@ -582,6 +594,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut var_out_depth = None;
     let mut var_out_colors: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut var_in_attrs: HashMap<u32, u32> = HashMap::new();
+    let mut color_locations: HashMap<u32, u32> = HashMap::new();
     let mut var_out_params: HashMap<u32, u32> = HashMap::new();
 
     // built-ins are declared only when the program reads them (reference: inputs collected
@@ -797,11 +810,17 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         },
                         None => (target, ty_v4f32),
                     };
+                    // exports that reach one render target share its variable
+                    if let Some(&(v, t)) = var_out_colors.values().find(|&&(v, _)| v != 0 && color_locations.get(&v) == Some(&location)) {
+                        var_out_colors.insert(target, (v, t));
+                        continue;
+                    }
                     let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::OUTPUT, ty]);
                     let v = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::OUTPUT]);
                     b.decorate(v, deco::LOCATION, &[location]);
                     interfaces.push(v);
+                    color_locations.insert(v, location);
                     var_out_colors.insert(target, (v, ty));
                 }
                 IrOp::LoadInputAttr { location: attr, .. } if ir.stage == Stage::Pixel => {
@@ -1606,6 +1625,20 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         &[ty_u32, id, get(*composite, &val_map), u32::from(*index)],
                     );
                     id
+                }
+                IrOp::BufferLoad { buffer, count, .. } if profile.layout == LayoutVersion::V0 && scalar_empty(buffer.0) => {
+                    // SHCBIND: a scalar-empty table reads 0 (see `scalar_empty`)
+                    let n = u32::from((*count).max(1));
+                    if n == 1 {
+                        c0
+                    } else {
+                        let (ty, k) = if n == 2 { (ty_v2u32, 2) } else { (ty_v4u32, 4) };
+                        let id = b.alloc_id();
+                        let mut ops = vec![ty, id];
+                        ops.extend(std::iter::repeat_n(c0, k));
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &ops);
+                        id
+                    }
                 }
                 IrOp::BufferLoad { buffer, dword_offset, count, .. }
                     if profile.layout == LayoutVersion::V0 =>
@@ -2490,7 +2523,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                         let id = b.alloc_id();
                         let tt = imgs.texel_type(&mut b, &s);
-                        if s.depth {
+                        if s.depth && s.info.spirv_dim == 2 {
+                            // Vulkan has no depth-compare sampling of 3D images
+                            gaps.insert("depth-compare sampling of a 3D image (compare not applied)".into());
+                        }
+                        if s.depth && s.info.spirv_dim != 2 {
                             let d = dref.map_or(c_f0, |d| fbits(&mut b, d));
                             let opc = if implicit { op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD } else { op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD };
                             let mut ops = vec![ty_f32, id, combined, coord, d];
