@@ -734,6 +734,8 @@ impl Shared<'_> {
             // Borrowed from the programs (no shared refcount traffic per stage); owned only for
             // a live call-program link.
             let linked_plan: Arc<Plan>;
+            // A live-linked call program's plan lowered for the Rust walker (CP overlay only).
+            let linked_fast: Option<Arc<psvi_walk::fast::Fast>>;
             // The CP overlay needs the Rust walker (the x86 walker reads the SRT at guest
             // addresses, past any reader).
             let want_fast = self.walk != WalkMode::C || ov.is_some();
@@ -873,7 +875,12 @@ impl Shared<'_> {
             // PSVI_WALK=rust|verify: the compiled Rust walk program (live call programs and
             // uncovered plans keep the C walk).
             if function_code.is_some() {
-                fast = None;
+                linked_fast = if ov.is_some() {
+                    rwalk::lower_plan(plan).map(Arc::new)
+                } else {
+                    None
+                };
+                fast = linked_fast.as_ref();
             }
             let mut rust_out = None;
             if let Some(f) = fast {
