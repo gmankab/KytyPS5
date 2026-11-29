@@ -17,6 +17,11 @@ path = "src/bin/psvi-replay.rs"
 
 # First-pixels baseline for one golden pass (moved from psvi-record: harness code does not
 # belong in a stage crate).
+# Offline replay of a reference capture through the shared rendering path.
+[[bin]]
+name = "psvi-render-replay"
+path = "src/bin/psvi-render-replay.rs"
+
 [[bin]]
 name = "psvi-first-pixels"
 path = "src/bin/psvi-first-pixels.rs"
@@ -32,6 +37,17 @@ thiserror.workspace = true
 psvi-record = { path = "../psvi-record" }
 psvi-plan = { path = "../psvi-plan" }
 psvi-vk.workspace = true
+psvi-backend = { path = "../psvi-backend", features = ["render"] }
+psvi-firstpix = { path = "../psvi-firstpix" }
+psvi-resolve = { path = "../psvi-resolve" }
+psvi-oracle.workspace = true
+psvi-capture.workspace = true
+psvi-shader = { path = "../psvi-shader" }
+psvi-compile = { path = "../psvi-compile" }
+psvi-pipeline = { path = "../psvi-pipeline" }
+psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-ir.workspace = true
+ash.workspace = true
 
 [dev-dependencies]
 psvi-trace.workspace = true

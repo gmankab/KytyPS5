@@ -56,6 +56,12 @@ pub struct BuiltPipeline {
     pub driver_ns: u64,
 }
 
+impl psvi_pipeline::vk::HasPipeline for BuiltPipeline {
+    fn pipeline(&self) -> &psvi_pipeline::vk::Pipeline {
+        &self.pipeline
+    }
+}
+
 impl BuiltPipeline {
     /// The layout description (where each descriptor kind is bound).
     #[must_use]

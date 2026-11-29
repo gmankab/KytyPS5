@@ -1171,7 +1171,7 @@ fn first_seen_policies() {
                     .wait();
             }
         }
-        let src = psvi_record::pipelines::ServiceSource {
+        let src = common::ServiceSource {
             service: &service,
             requests: (0..PIPES.len() as u64).collect(),
         };

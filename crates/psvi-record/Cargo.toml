@@ -8,18 +8,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Host-side adapters kept for the offline harness until it switches to the backend renderer
-# (psvi-compile's built pipelines / service as a pipeline source; psvi-gputime node categories).
-# The shared renderer in psvi-backend uses psvi-record with default features off.
-default = ["compile", "gputime"]
-compile = ["dep:psvi-compile"]
+# psvi-gputime node categories, kept for the offline harness until it switches to the backend
+# renderer. The shared renderer in psvi-backend uses psvi-record with default features off.
+default = ["gputime"]
 gputime = ["dep:psvi-gputime"]
 
 [dependencies]
 ash.workspace = true
 psvi-vk.workspace = true
 psvi-ir.workspace = true
-psvi-compile = { path = "../psvi-compile", optional = true }
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-gputime = { path = "../psvi-gputime", optional = true }
 serde.workspace = true
@@ -34,6 +31,7 @@ loom.workspace = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [dev-dependencies]
+psvi-compile = { path = "../psvi-compile" }
 psvi-plan = { path = "../psvi-plan" }
 psvi-sync.workspace = true
 psvi-cache = { path = "../psvi-cache" }

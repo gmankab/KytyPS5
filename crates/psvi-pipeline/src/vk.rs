@@ -228,6 +228,24 @@ impl Pipeline {
     }
 }
 
+/// Something that owns a built pipeline (the compile service's output, test doubles): what
+/// the record stage binds is derived from it without knowing the owner's crate.
+pub trait HasPipeline {
+    fn pipeline(&self) -> &Pipeline;
+}
+
+impl HasPipeline for Pipeline {
+    fn pipeline(&self) -> &Pipeline {
+        self
+    }
+}
+
+impl<T: HasPipeline + ?Sized> HasPipeline for Arc<T> {
+    fn pipeline(&self) -> &Pipeline {
+        (**self).pipeline()
+    }
+}
+
 impl Drop for Pipeline {
     fn drop(&mut self) {
         // Deferred until the GPU has passed every batch that may use it (review B2).

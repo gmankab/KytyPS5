@@ -952,7 +952,12 @@ mod tests {
                 ..Default::default()
             };
             let w = work(&mut s, &[sampled(k, win(0, 1))], None);
-            s.push_op(OpId::new(frame, 0, 0, frame), 0, ResolvedKind::Dispatch(w), &[]);
+            s.push_op(
+                OpId::new(frame, 0, 0, frame),
+                0,
+                ResolvedKind::Dispatch(w),
+                &[],
+            );
             s
         };
         let ka = key(0x10_0000, 64);

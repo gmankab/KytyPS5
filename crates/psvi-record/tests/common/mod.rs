@@ -727,3 +727,44 @@ pub fn shader_pre() -> u8 {
 pub fn shader_frag() -> u8 {
     shader::FRAGMENT
 }
+
+/// psvi-compile's service as a pipeline source (test glue; hosts have their own): key `k` is
+/// request `requests[k]`; the service applies its first-seen policy.
+pub struct ServiceSource<'s, C: psvi_compile::service::Compiler>
+where
+    C::Output: psvi_record::pipelines::AsBound,
+{
+    pub service: &'s psvi_compile::service::Service<C>,
+    pub requests: Vec<C::Request>,
+}
+
+impl<C: psvi_compile::service::Compiler> psvi_record::pipelines::PipelineSource
+    for ServiceSource<'_, C>
+where
+    C::Output: psvi_record::pipelines::AsBound,
+{
+    fn resolve(
+        &self,
+        key: u64,
+    ) -> (
+        psvi_record::pipelines::Slot,
+        Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
+        use psvi_compile::service::DrawDecision;
+        use psvi_record::pipelines::{AsBound, Slot};
+        let Some(req) = self.requests.get(key as usize) else {
+            return (Slot::SafeLane, None);
+        };
+        match self.service.for_draw(req.clone()) {
+            DrawDecision::Use(p) => {
+                let b = p.bound();
+                (
+                    Slot::Ready(b),
+                    Some(p as std::sync::Arc<dyn std::any::Any + Send + Sync>),
+                )
+            }
+            DrawDecision::Skip => (Slot::Skip, None),
+            DrawDecision::SafeLane(_) => (Slot::SafeLane, None),
+        }
+    }
+}

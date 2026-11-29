@@ -3,18 +3,15 @@
 //! [`PipelineSource`] that applies the first-seen policy (ARCHITECTURE §8). Per draw the hot
 //! path is one `OnceLock` load (an atomic) and an index.
 //!
-//! [`ServiceSource`] adapts psvi-compile's service (ready-once handles, first-seen policies);
-//! any other source (tests, a fixed set) implements the trait directly.
+//! Sources are supplied by the host (psvi-compile's service with its first-seen policies, a
+//! fixed set, test doubles); this crate does not depend on the compile service.
 
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ash::vk;
-#[cfg(feature = "compile")]
-use psvi_compile::service::{Compiler, DrawDecision, Service};
-#[cfg(feature = "compile")]
-use psvi_compile::store::BuiltPipeline;
+use psvi_pipeline::vk::HasPipeline;
 
 use crate::input::PipelineKey;
 
@@ -118,61 +115,24 @@ impl PipelineTable {
     }
 }
 
-/// psvi-compile's built pipeline as a bound pipeline (feature `compile`: the host side; the
-/// shared renderer takes bound pipelines from a host-provided source).
-#[cfg(feature = "compile")]
-pub fn bound_from_built(b: &BuiltPipeline) -> BoundPipeline {
-    let d = b.layout();
+/// A built pipeline (psvi-compile's `BuiltPipeline`, or anything owning a
+/// `psvi_pipeline::vk::Pipeline`) as a bound pipeline.
+pub fn bound_from_built<B: HasPipeline + ?Sized>(b: &B) -> BoundPipeline {
+    let p = b.pipeline();
+    let d = &p.layout.desc;
     BoundPipeline {
-        raw: b.pipeline.raw(),
-        layout: b.pipeline.layout.raw(),
-        bind_point: b.pipeline.bind_point,
+        raw: p.raw(),
+        layout: p.layout.raw(),
+        bind_point: p.bind_point,
         push_stages: vk::ShaderStageFlags::from_raw(d.push_stages),
         set0_push: d.push_descriptor,
         uses_heap: d.uses_image_heap,
-        set0_layout: b.pipeline.layout.set0(),
+        set0_layout: p.layout.set0(),
     }
 }
 
-/// Outputs of a [`Compiler`] that can be bound.
+/// Outputs of a pipeline compiler that can be bound (the compile service adapter that uses it
+/// lives with the host, e.g. psvi-record's tests and psvi-backend).
 pub trait AsBound: Send + Sync + 'static {
     fn bound(&self) -> BoundPipeline;
-}
-
-#[cfg(feature = "compile")]
-impl AsBound for BuiltPipeline {
-    fn bound(&self) -> BoundPipeline {
-        bound_from_built(self)
-    }
-}
-
-/// psvi-compile's service as a source: key `k` is request `requests[k]`; the service applies
-/// its first-seen policy (`for_draw`: wait, fast-link, or skip).
-#[cfg(feature = "compile")]
-pub struct ServiceSource<'s, C: Compiler>
-where
-    C::Output: AsBound,
-{
-    pub service: &'s Service<C>,
-    pub requests: Vec<C::Request>,
-}
-
-#[cfg(feature = "compile")]
-impl<C: Compiler> PipelineSource for ServiceSource<'_, C>
-where
-    C::Output: AsBound,
-{
-    fn resolve(&self, key: PipelineKey) -> (Slot, Option<Arc<dyn Any + Send + Sync>>) {
-        let Some(req) = self.requests.get(key as usize) else {
-            return (Slot::SafeLane, None);
-        };
-        match self.service.for_draw(req.clone()) {
-            DrawDecision::Use(p) => {
-                let b = p.bound();
-                (Slot::Ready(b), Some(p as Arc<dyn Any + Send + Sync>))
-            }
-            DrawDecision::Skip => (Slot::Skip, None),
-            DrawDecision::SafeLane(_) => (Slot::SafeLane, None),
-        }
-    }
 }
