@@ -438,7 +438,39 @@ pub fn drive_with<'c>(
     run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
     reference_srts: Option<&crate::srt::ReferenceSrts>,
 ) -> Result<Driven<'c>, Error> {
+    drive_late(cap, oracle_ops, want, programs, resolve_prefix, heap, late_memory, run_words, reference_srts, None)
+}
+
+/// The reference's GPU-written words as late-memory points (isolation: golden per-pass buffer
+/// records). Tried before the frame end, in order; the first point whose walk gives the
+/// reference's modules and pointer words is taken (oracle-assisted, counted).
+pub trait LateWords {
+    /// Number of memory points.
+    fn points(&self) -> usize;
+    /// The dword at `addr` (aligned) as op `ord` would see it at memory point `point`, when the
+    /// source holds it (otherwise the release-time word stays).
+    fn word(&self, ord: u64, point: usize, addr: u64) -> Option<[u8; 4]>;
+    /// A name for point `point` (notes).
+    fn name(&self, point: usize) -> String;
+}
+
+/// [`drive_with`] with extra late-memory points before the frame end ([`LateWords`]).
+#[allow(clippy::too_many_arguments)]
+pub fn drive_late<'c>(
+    cap: &'c Capture,
+    oracle_ops: &[psvi_oracle::OpRecord],
+    want: std::ops::Range<u64>,
+    programs: &Programs,
+    resolve_prefix: bool,
+    heap: Option<&HeapDrive<'_>>,
+    late_memory: bool,
+    run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
+    reference_srts: Option<&crate::srt::ReferenceSrts>,
+    late_words: Option<&dyn LateWords>,
+) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
+    let n_words = late_words.map_or(0, LateWords::points);
+    let mut word_picks: Vec<u64> = vec![0; n_words];
     // ---- scan ----
     let events =
         psvi_scan::capture::intake_events(cap).map_err(|e| Error::Stage(format!("intake: {e}")))?;
@@ -870,14 +902,18 @@ pub fn drive_with<'c>(
             };
             let release_ok = modules_ok(&out);
             let release_out = out;
-            let ends = [at, cap.num_calls().saturating_sub(1)];
+            // Candidates: the late-word points (isolation), then frame end, capture end.
+            let cap_end = cap.num_calls().saturating_sub(1);
+            let mut cands: Vec<(Option<usize>, u32)> = (0..n_words).map(|p| (Some(p), at)).collect();
+            cands.push((None, at));
+            if cap_end != at {
+                cands.push((None, cap_end));
+            }
             let mut first: Option<psvi_resolve::stage::OpOutcome> = None;
             let mut chosen = None;
-            for (ci, &end) in ends.iter().enumerate() {
-                if ci > 0 && end == ends[0] {
-                    continue;
-                }
-                let cache = if ci == 0 {
+            for (ci, &(wp, end)) in cands.iter().enumerate() {
+                let frame_end = wp.is_none() && end == at;
+                let cache = if frame_end {
                     &mut late_pages
                 } else {
                     &mut end_pages
@@ -903,14 +939,21 @@ pub fn drive_with<'c>(
                         if !map.read(a, &mut x) {
                             continue;
                         }
-                        let pg = a & !4095;
-                        let page = cache.entry(pg).or_insert_with(|| {
-                            let mut b = Box::new([0u8; 4096]);
-                            cap.memory_at(end).read(pg, &mut b[..]).ok().map(|_| b)
-                        });
-                        let Some(page) = page.as_ref() else { continue };
-                        let o = (a - pg) as usize;
-                        let y = [page[o], page[o + 1], page[o + 2], page[o + 3]];
+                        let y = if let (Some(p), Some(lw)) = (wp, late_words) {
+                            match lw.word(target.unwrap_or(0), p, a) {
+                                Some(y) => y,
+                                None => continue,
+                            }
+                        } else {
+                            let pg = a & !4095;
+                            let page = cache.entry(pg).or_insert_with(|| {
+                                let mut b = Box::new([0u8; 4096]);
+                                cap.memory_at(end).read(pg, &mut b[..]).ok().map(|_| b)
+                            });
+                            let Some(page) = page.as_ref() else { continue };
+                            let o = (a - pg) as usize;
+                            [page[o], page[o + 1], page[o + 2], page[o + 3]]
+                        };
                         if x != y {
                             sv.push((a, x));
                             map.write(a, &y);
@@ -941,16 +984,23 @@ pub fn drive_with<'c>(
                 for &(a, x) in sv.iter().rev() {
                     map.write(a, &x);
                 }
-                if ci == 0 {
+                if frame_end {
                     first = cur;
                 }
             }
             out = match chosen {
                 Some((cur, sv, ci)) => {
                     saved = sv;
-                    if ci > 0 {
-                        late_oracle_pick = true;
-                        late_picks += 1;
+                    match cands[ci] {
+                        (Some(p), _) => {
+                            late_oracle_pick = true;
+                            word_picks[p] += 1;
+                        }
+                        (None, end) if end != at => {
+                            late_oracle_pick = true;
+                            late_picks += 1;
+                        }
+                        _ => {}
                     }
                     cur.unwrap_or(release_out)
                 }
@@ -1421,6 +1471,10 @@ pub fn drive_with<'c>(
             srt_still_bad.len(),
             &srt_still_bad[..srt_still_bad.len().min(40)]
         ));
+    }
+    if let Some(lw) = late_words {
+        let picks: Vec<String> = word_picks.iter().enumerate().map(|(p, n)| format!("{}: {n}", lw.name(p))).collect();
+        notes.push(format!("late words (reference's GPU-written words): ops whose walk took them: {}", picks.join(", ")));
     }
     if let Some(r) = run_words {
         notes.push(format!(

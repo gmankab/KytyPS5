@@ -53,7 +53,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -90,6 +90,39 @@ struct FcMem<'a, 'c> {
     /// return each page as the op `cur` saw it instead of the window-end memory.
     versions: Option<&'a psvi_firstpix::drive::MemVersions>,
     cur: std::cell::Cell<u64>,
+    /// `--isolate`: golden bytes of GPU-written buffer ranges of earlier passes (start, end,
+    /// bytes of exactly that span), sorted and disjoint; they win over every other source.
+    gold: RefCell<Vec<(u64, u64, &'a [u8])>>,
+}
+impl<'a> FcMem<'a, '_> {
+    /// `--isolate`: `[lo, lo + data.len())` reads `data` from now on (the newest record wins:
+    /// overlapped parts of older records are cut away).
+    fn gold_put(&self, lo: u64, data: &'a [u8]) {
+        let hi = lo + data.len() as u64;
+        if data.is_empty() {
+            return;
+        }
+        let mut v = self.gold.borrow_mut();
+        let mut out: Vec<(u64, u64, &'a [u8])> = Vec::with_capacity(v.len() + 2);
+        for &(a, b, d) in v.iter() {
+            if b <= lo || a >= hi {
+                out.push((a, b, d));
+                continue;
+            }
+            if a < lo {
+                out.push((a, lo, &d[..(lo - a) as usize]));
+            }
+            if b > hi {
+                out.push((hi, b, &d[(hi - a) as usize..]));
+            }
+        }
+        out.push((lo, hi, data));
+        out.sort_unstable_by_key(|x| x.0);
+        *v = out;
+    }
+    fn gold_bytes(&self) -> u64 {
+        self.gold.borrow().iter().map(|x| x.1 - x.0).sum()
+    }
 }
 impl FcMem<'_, '_> {
     fn provide(&self, lo: u64, hi: u64) {
@@ -131,19 +164,81 @@ impl GuestRead for FcMem<'_, '_> {
                 page += 4096;
             }
         }
-        let Some(late) = &self.late else { return true };
         let end = addr.saturating_add(out.len() as u64);
-        let v = self.ranges.borrow();
-        let i = v.partition_point(|r| r.1 <= addr);
-        for &(a, b) in v[i..].iter().take_while(|r| r.0 < end) {
+        if let Some(late) = &self.late {
+            let v = self.ranges.borrow();
+            let i = v.partition_point(|r| r.1 <= addr);
+            for &(a, b) in v[i..].iter().take_while(|r| r.0 < end) {
+                let (lo, hi) = (a.max(addr), b.min(end));
+                let o = (lo - addr) as usize;
+                let _ = late.read(lo, &mut out[o..o + (hi - lo) as usize]);
+            }
+        }
+        let g = self.gold.borrow();
+        let i = g.partition_point(|r| r.1 <= addr);
+        for &(a, b, d) in g[i..].iter().take_while(|r| r.0 < end) {
             let (lo, hi) = (a.max(addr), b.min(end));
             let o = (lo - addr) as usize;
-            let _ = late.read(lo, &mut out[o..o + (hi - lo) as usize]);
+            out[o..o + (hi - lo) as usize].copy_from_slice(&d[(lo - a) as usize..(hi - a) as usize]);
         }
         true
     }
     fn readable_len(&self, addr: u64, size: u64) -> u64 {
         self.base.readable_len(addr, size)
+    }
+}
+
+/// `--isolate`: the reference's GPU-written words for the drive's late walks (golden/buffers):
+/// point 0 = what the passes before the op's pass left, point 1 = also the op's own pass's end.
+/// One pass's record: (pass, first op, last op, ranges (address, bytes) sorted by address).
+type GoldPass<'t> = (u32, u64, u64, Vec<(u64, &'t [u8])>);
+struct GoldWords<'t> {
+    /// By pass number.
+    passes: Vec<GoldPass<'t>>,
+}
+impl<'t> GoldWords<'t> {
+    fn new(trace: &'t Trace) -> Self {
+        let mut passes: Vec<GoldPass<'t>> = trace
+            .gold()
+            .pass_buffers()
+            .iter()
+            .map(|pb| {
+                let mut v: Vec<(u64, &'t [u8])> = pb
+                    .ranges
+                    .iter()
+                    .filter(|r| r.status == DataStatus::Ok)
+                    .filter_map(|r| Some((r.address, trace.golden_bytes(&r.data)?)))
+                    .collect();
+                v.sort_unstable_by_key(|x| x.0);
+                (pb.pass, pb.first_op.max(0) as u64, pb.last_op.max(0) as u64, v)
+            })
+            .collect();
+        passes.sort_unstable_by_key(|x| x.0);
+        Self { passes }
+    }
+}
+impl psvi_firstpix::drive::LateWords for GoldWords<'_> {
+    fn points(&self) -> usize {
+        2
+    }
+    fn word(&self, ord: u64, point: usize, addr: u64) -> Option<[u8; 4]> {
+        // The op's pass: the last record starting at or before it.
+        let k = self.passes.partition_point(|p| p.1 <= ord);
+        let upto = if point == 0 && k > 0 && ord <= self.passes[k - 1].2 { k - 1 } else { k };
+        for (_, _, _, v) in self.passes[..upto].iter().rev() {
+            let i = v.partition_point(|r| r.0 <= addr);
+            if i > 0 {
+                let (a, d) = v[i - 1];
+                let o = (addr - a) as usize;
+                if let Some(w) = d.get(o..o + 4) {
+                    return Some([w[0], w[1], w[2], w[3]]);
+                }
+            }
+        }
+        None
+    }
+    fn name(&self, point: usize) -> String {
+        if point == 0 { "golden before the op's pass".into() } else { "golden at the op's pass end".into() }
     }
 }
 
@@ -1003,7 +1098,8 @@ fn main() -> ExitCode {
     // The reference's flattened SRTs: the drive's judge between release-time and late walks
     // (`--no-srt-judge` off) and the SRT guard.
     let srt_all = psvi_firstpix::srt::reference_srts(&oracle);
-    let mut driven = match psvi_firstpix::drive::drive_with(
+    let gold_words = flag("--isolate").then(|| GoldWords::new(&trace));
+    let mut driven = match psvi_firstpix::drive::drive_late(
         &cap,
         &oracle.ops,
         ops_range.clone(),
@@ -1016,6 +1112,7 @@ fn main() -> ExitCode {
         true,
         None,
         (!flag("--no-srt-judge")).then_some(&srt_all),
+        gold_words.as_ref().map(|g| g as &dyn psvi_firstpix::drive::LateWords),
     ) {
         Ok(d) => d,
         Err(e) => return fail("drive", e.to_string()),
@@ -1311,7 +1408,16 @@ fn main() -> ExitCode {
         ranges: RefCell::new(Vec::new()),
         versions: as_of_op.then_some(&driven.versions),
         cur: std::cell::Cell::new(ops_range.start),
+        gold: RefCell::new(Vec::new()),
     };
+    // `--isolate`: every pass runs on the reference's inputs: after each pass the GPU-written
+    // buffer ranges the capture recorded for it (golden/buffers) replace the arena's bytes and
+    // its targets get the golden end images, so the next pass reads what the reference's did and
+    // each pass gets its own verdict (nothing cascades).
+    let isolate = flag("--isolate");
+    if isolate {
+        println!("isolation: after every pass its golden buffer ranges and end images replace the run's (inputs of the next pass from the reference)");
+    }
     if as_of_op {
         println!(
             "memory as of op: {} page change events in the window (reads return the memory of the unit's first op)",
@@ -1723,6 +1829,7 @@ fn main() -> ExitCode {
         let mut refused_ops = 0u32;
         let mut module_refusals = 0u32;
         let mut pending_cmp: Vec<(u32, GoldenTarget, u32)> = Vec::new();
+        let mut iso_rows: Vec<String> = Vec::new();
         if let Some(mut c) = psvi_replayd::perf::InstructionCounter::new() {
             c.start();
             let c = Arc::new(c);
@@ -2196,6 +2303,113 @@ fn main() -> ExitCode {
                         }
                         Err(e) => println!("  buffers vs golden (pass {}): {e}", chain[ci].pass),
                     }
+                    if isolate {
+                        let (mut eq, mut ne, mut absent, mut supplied) = (0u32, 0u32, 0u32, 0u64);
+                        let mut first: Option<String> = None;
+                        let mut canon = Vec::new();
+                        const G: u64 = 64 << 10;
+                        for (x, g) in gb.ranges.iter().zip(&got) {
+                            let Some(w) = trace.golden_bytes(&x.data).filter(|_| x.status == DataStatus::Ok) else {
+                                continue;
+                            };
+                            match g {
+                                Some(g) if g.as_slice() == w => eq += 1,
+                                Some(g) => {
+                                    ne += 1;
+                                    if first.is_none() {
+                                        let k = g.iter().zip(w).position(|(p, q)| p != q).unwrap_or(0) & !3;
+                                        let words = |b: &[u8]| -> String {
+                                            b.get(k..(k + 16).min(b.len()))
+                                                .unwrap_or(&[])
+                                                .chunks_exact(4)
+                                                .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                        };
+                                        let nd = g.iter().zip(w).filter(|(p, q)| p != q).count();
+                                        first = Some(format!(
+                                            "{:#x}+{:#x} writers {:?}: {nd} bytes differ, first at +{k:#x}: ours [{}] reference [{}]",
+                                            x.address,
+                                            x.size,
+                                            x.writer_ops,
+                                            words(g),
+                                            words(w)
+                                        ));
+                                    }
+                                }
+                                None => absent += 1,
+                            }
+                            // The golden bytes become the run's memory (guest and canonical
+                            // addresses); only granules that differ are read again by the arena.
+                            mem.gold_put(x.address, w);
+                            canon.clear();
+                            amap.canonical(x.address, x.size, &mut canon);
+                            let mut off = 0usize;
+                            for &(c0, cn) in &canon {
+                                if c0 != x.address + off as u64 {
+                                    mem.gold_put(c0, &w[off..off + cn as usize]);
+                                }
+                                let mut a = 0u64;
+                                while a < cn {
+                                    let n = (cn - a).min(G - ((c0 + a) & (G - 1)));
+                                    let (lo, hi) = (off + a as usize, off + (a + n) as usize);
+                                    let same = g.as_ref().is_some_and(|g| g.get(lo..hi) == w.get(lo..hi));
+                                    if same {
+                                        r.lower.untaint(c0 + a, c0 + a + n);
+                                    } else {
+                                        r.lower.host_provided(c0 + a, c0 + a + n);
+                                        supplied += n;
+                                    }
+                                    a += n;
+                                }
+                                off += cn as usize;
+                            }
+                        }
+                        // Device-address stores are in the record too: the "all memory" taint
+                        // of a refused page-table writer is covered.
+                        r.lower.host_provided_page_table();
+                        iso_rows.push(format!(
+                            "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: ranges {:3} compared {:3} equal {:3} differ {:2} absent{}",
+                            chain[ci].pass,
+                            chain[ci].first_op,
+                            chain[ci].last_op,
+                            meter[ci].ops,
+                            meter[ci].refused,
+                            if meter[ci].skipped.is_some() { " (SKIPPED)" } else { "" },
+                            eq + ne,
+                            eq,
+                            ne,
+                            absent,
+                            first.as_ref().map_or(String::new(), |f| format!("; first differing {f}"))
+                        ));
+                        println!(
+                            "  isolation after pass {}: {} MiB of golden bytes supplied to the arena ({} MiB golden overlay in all)",
+                            chain[ci].pass,
+                            supplied >> 20,
+                            mem.gold_bytes() >> 20
+                        );
+                    }
+                }
+            }
+            // Isolation: the pass's targets hold the golden end images for the passes after it.
+            if isolate && it == 0 {
+                if trace.gold().pass_buffers_for(c.pass).is_none() {
+                    iso_rows.push(format!(
+                        "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: no buffer record",
+                        c.pass,
+                        c.first_op,
+                        c.last_op,
+                        meter[ci].ops,
+                        meter[ci].refused,
+                        if meter[ci].skipped.is_some() { " (SKIPPED)" } else { "" },
+                    ));
+                }
+                if meter[ci].skipped.is_none() {
+                    for (t, a, bytes) in assist.skipped_group(ci as u64) {
+                        if let Ok(ti) = r.lower.ensure_target(t.address, t.width, t.height, t.format, t.color) {
+                            r.lower.host_contents(ti, a, bytes);
+                        }
+                    }
                 }
             }
             if let Some(rep) = rep {
@@ -2405,6 +2619,12 @@ fn main() -> ExitCode {
         }
         println!("{}", psvi_firstpix::safety::rss_line("end of the passes"));
         print_meter(&meter, &driven, &assist, &from_capture, (fc.ranges, fc.bytes, fc.uncovered));
+        if isolate {
+            println!("ISOLATION TABLE (each pass on the reference's inputs; buffers vs golden/buffers):");
+            for l in &iso_rows {
+                println!("  {l}");
+            }
+        }
         if fc_ops.ranges + fc_ops.uncovered > 0 || !assist.omit.is_empty() {
             println!(
                 "SHORTCUTS (ops from capture): {} ops left out (SRT guard; --omit-srt-refused): {} written ranges ({} MiB) supplied from the capture, {} outputs not covered {:?}",
