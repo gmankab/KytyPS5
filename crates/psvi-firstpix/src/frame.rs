@@ -345,8 +345,8 @@ pub fn run(
 
     // ---- device first: the image heap's slot-word arena (a device address) goes into the
     // walks' flattened SRTs. `--no-gpu`: an offline mirror with placeholder addresses. ----
-    let store_path = psvi_shader::files::store_file(&programs_dir()?)
-        .ok_or_else(|| Error::Input("no .shaders file".into()))?;
+    let store_path = psvi_shader::files::locate_store(&programs_dir()?)
+        .map_err(|e| Error::Input(e.to_string()))?;
     let store_info =
         psvi_shader::Store::open(&store_path).map_err(|e| Error::Stage(format!("store: {e}")))?;
     let heap_cap = store_info

@@ -200,11 +200,17 @@ pub fn preflight(cfg: &RenderConfig) -> Result<(), Vec<String>> {
     if std::env::var(psvi_vk_allow_env()).ok().as_deref() != Some("1") {
         missing.push(format!("{}=1 (real GPU) is not set", psvi_vk_allow_env()));
     }
-    if !cfg.store.is_dir() {
+    if !cfg.store.is_dir() && !cfg.store.is_file() {
         missing.push(format!(
-            "PSVI_SHADER_STORE {} is not a directory",
+            "PSVI_SHADER_STORE {} is neither a directory nor a .shaders file",
             cfg.store.display()
         ));
+    } else {
+        // Several stores side by side (variants, other titles): the lookup's error lists them.
+        #[cfg(feature = "render")]
+        if let Err(e) = psvi_shader::files::locate_store(&cfg.store) {
+            missing.push(e.to_string());
+        }
     }
     if let Err(e) = std::fs::create_dir_all(&cfg.out) {
         missing.push(format!("PSVI_RENDER_OUT {}: {e}", cfg.out.display()));
