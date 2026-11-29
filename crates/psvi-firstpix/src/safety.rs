@@ -142,7 +142,7 @@ pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
             }
         }
         // Launch read from a guard slot: clamped on the GPU by the indirect guard.
-        DrawArgs::MeshIndirect { .. } => {}
+        DrawArgs::MeshIndirect { .. } | DrawArgs::MeshTask { .. } => {}
         DrawArgs::Indirect { .. } | DrawArgs::IndirectCount { .. } => {
             return bad("indirect draws are not wired".into());
         }

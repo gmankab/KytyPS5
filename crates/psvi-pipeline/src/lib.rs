@@ -11,6 +11,8 @@
 //! - [`device`]: [`device::PipelineDevice`], a device that only creates layouts, modules and
 //!   pipelines (no queue is ever retrieved, nothing can be submitted); a compile-only device of
 //!   our own with the feature set the translated SPIR-V needs, or an adopted one.
+//! - [`task`] (pure data): PSVI's task stage for `mesh_task` modules (built from
+//!   `shaders/mesh_task.task`).
 //! - [`vk`]: Vulkan creation (descriptor set layouts, pipeline layouts, shader modules, compute
 //!   and graphics pipelines, driver pipeline cache).
 //!
@@ -23,6 +25,7 @@ pub mod device;
 pub mod key;
 pub mod layout;
 pub mod rect_list;
+pub mod task;
 pub mod vk;
 
 pub use ash;

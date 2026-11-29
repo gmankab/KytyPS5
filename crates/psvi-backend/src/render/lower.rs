@@ -151,8 +151,6 @@ pub enum Refusal {
     NoFacts(u64),
     #[error("needs the image heap (no host heap slot)")]
     ImageHeap,
-    #[error("needs a task shader")]
-    TaskShader,
     #[error("mesh module without mesh launch info")]
     NoMeshLaunch,
     #[error("no draw state in the contract")]
@@ -187,7 +185,6 @@ impl Refusal {
             Self::NoModule(_) => "no-module",
             Self::NoFacts(_) => "no-facts",
             Self::ImageHeap => "image-heap",
-            Self::TaskShader => "task-shader",
             Self::NoMeshLaunch => "no-mesh-launch",
             Self::NoDrawState => "no-draw-state",
             Self::Key(_) => "pipeline-key",
@@ -262,6 +259,9 @@ struct Prep {
     mesh: Option<MeshPush>,
     mesh_params: Option<u64>,
     guard: Option<GuardUse>,
+    /// The mesh module reads its draw parameters from a task payload (`mesh_task`): the
+    /// pipeline's task stage forwards the guard slot of the draw's record.
+    task: bool,
     writes_memory: bool,
     db_clear: Option<(u8, f32, u32)>,
     db_values: (f32, u32),
@@ -362,6 +362,8 @@ pub enum PushPatch {
     ArenaBlock(u64),
     /// The mesh parameters of a guard slot.
     GuardSlot(u32),
+    /// The task stage's guard slot: its mesh parameters and launch.
+    TaskSlot(u32),
 }
 
 /// One built unit.
@@ -546,6 +548,19 @@ pub struct Lowering {
     pub mesh_dump: bool,
     /// Budgets of one unit's guarded indirect records (shared out over its records).
     pub guard_caps: psvi_record::guard::UnitCaps,
+}
+
+/// The draw of a guarded indirect mesh record in guard slot `slot`: the slot's launch read by
+/// `vkCmdDrawMeshTasksIndirectEXT` (indirect-buffer modules: renderDraw.cpp's prepass path), or
+/// one task workgroup whose task stage forwards the slot (task-payload modules:
+/// `drawMeshTasksEXT(records, 1, 1)` with gpu_mesh_indirect.task).
+fn guarded_mesh_args(task: bool, slot: u32) -> DrawArgs {
+    let offset = u64::from(slot) * SLOT_BYTES;
+    if task {
+        DrawArgs::MeshTask { res: GUARD, offset }
+    } else {
+        DrawArgs::MeshIndirect { res: GUARD, offset }
+    }
 }
 
 /// One `[mesh-dry]` line: the indirect mesh record at `a` as guest memory holds it, its groups
@@ -1334,6 +1349,7 @@ impl Lowering {
         let mut views = Vec::new();
         let mut program = 0u64;
         let mut uses_heap = false;
+        let mut task = false;
         // DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS (bit 5) of a direct dispatch: the packet's
         // sizes are thread counts (the shader data carries them).
         // With `thread_dims_from_memory` an INDIRECT dispatch with bit 5 is what the reference's
@@ -1374,9 +1390,7 @@ impl Lowering {
                 uses_heap = true;
             }
             any_xor |= m.has_xor();
-            if m.mesh_task {
-                return Err(Refusal::TaskShader);
-            }
+            task |= m.mesh_task;
             if sb.slot == 3 {
                 rect = m.rect.clone();
             }
@@ -1541,6 +1555,7 @@ impl Lowering {
             mesh: None,
             mesh_params: None,
             guard: None,
+            task,
             writes_memory: addr_writes,
             db_clear,
             db_values,
@@ -1826,6 +1841,22 @@ impl Lowering {
         instances: u32,
         mem: &dyn GuestRead,
     ) -> Result<(), Refusal> {
+        // Records of indirect-buffer modules (GPU parameter block) and of task-payload modules
+        // (task stage) go through the guard: the GPU reads them, as in the reference.
+        let task = p.task;
+        let guarded = ml.indirect_buffer || task;
+        if task
+            && !matches!(
+                d.kind,
+                DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
+            )
+        {
+            // The reference marks modules for the task stage only for indirect draws.
+            return Err(Refusal::NotWired(format!(
+                "task-payload mesh module with mesh draw kind {:?}",
+                d.kind
+            )));
+        }
         let (count, index_addr, elem) = match d.kind {
             DrawKind::IndexAuto { vertex_count } => (vertex_count, None, 0u32),
             DrawKind::Index {
@@ -1850,16 +1881,13 @@ impl Lowering {
                 data_offset,
                 vertex_offset_reg: 0x280,
                 instance_offset_reg: 0x280,
-            } if ml.indirect_buffer => {
+            } if guarded => {
                 let a = base.wrapping_add(u64::from(data_offset));
                 if self.mesh_dump {
                     eprintln!("{} modules {:x?}", mesh_dry_line(p.tag, mem, ml, a, false), p.modules);
                 }
                 let g = rl::mesh_guard(&mut self.arena, mem, ml, a, None, &mut self.guard_slots)?;
-                p.draw_args = Some(DrawArgs::MeshIndirect {
-                    res: GUARD,
-                    offset: u64::from(g.slot) * SLOT_BYTES,
-                });
+                p.draw_args = Some(guarded_mesh_args(task, g.slot));
                 p.guard = Some(g);
                 return Ok(());
             }
@@ -1869,7 +1897,7 @@ impl Lowering {
                 vertex_offset_reg: 0x280,
                 instance_offset_reg: 0x280,
                 index_offset_reg: None,
-            } if ml.indirect_buffer => {
+            } if guarded => {
                 let a = base.wrapping_add(u64::from(data_offset));
                 let e = index_elem(d.index_type);
                 if self.mesh_dump {
@@ -1883,10 +1911,7 @@ impl Lowering {
                     Some((d.index_base, d.index_buffer_size, e)),
                     &mut self.guard_slots,
                 )?;
-                p.draw_args = Some(DrawArgs::MeshIndirect {
-                    res: GUARD,
-                    offset: u64::from(g.slot) * SLOT_BYTES,
-                });
+                p.draw_args = Some(guarded_mesh_args(task, g.slot));
                 p.guard = Some(g);
                 return Ok(());
             }
@@ -2836,7 +2861,9 @@ impl Lowering {
             };
             let pstart = ri.push.len() as u32;
             ri.push.extend_from_slice(&p.push);
-            if let Some(g) = p.guard.as_ref().filter(|g| g.mesh_params) {
+            if let Some(g) = p.guard.as_ref().filter(|_| p.task) {
+                needs.push_patches.push((pstart, PushPatch::TaskSlot(g.slot)));
+            } else if let Some(g) = p.guard.as_ref().filter(|g| g.mesh_params) {
                 needs
                     .push_patches
                     .push((pstart, PushPatch::GuardSlot(g.slot)));
@@ -3004,14 +3031,17 @@ impl Lowering {
                     offset: u64::from(g.slot) * SLOT_BYTES,
                     len: SLOT_BYTES,
                 };
-                acc.push(Access {
-                    res: GUARD,
-                    range,
-                    kind: AccessKind::Read,
-                    usage: Usage::Indirect,
-                    shader: 0,
-                    flags: 0,
-                });
+                // A task-stage draw reads its slot only in the task stage (by device address).
+                if !p.task {
+                    acc.push(Access {
+                        res: GUARD,
+                        range,
+                        kind: AccessKind::Read,
+                        usage: Usage::Indirect,
+                        shader: 0,
+                        flags: 0,
+                    });
+                }
                 if g.mesh_params {
                     acc.push(Access {
                         res: GUARD,
@@ -3808,6 +3838,20 @@ mod tests {
         // Next frame (taint cleared): the indirect dispatch lowers.
         l.begin_frame(1);
         assert!(l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, &super::super::NoSeeds).is_ok());
+    }
+
+    /// Guarded indirect mesh records: indirect-buffer modules draw the slot's launch indirectly,
+    /// task-payload modules one task workgroup that reads the same slot.
+    #[test]
+    fn guarded_mesh_records_draw_by_module_kind() {
+        assert_eq!(
+            guarded_mesh_args(false, 3),
+            DrawArgs::MeshIndirect { res: GUARD, offset: 3 * SLOT_BYTES }
+        );
+        assert_eq!(
+            guarded_mesh_args(true, 3),
+            DrawArgs::MeshTask { res: GUARD, offset: 3 * SLOT_BYTES }
+        );
     }
 
     /// A nearly full frame region refuses the next op (no unit failing at upload time).

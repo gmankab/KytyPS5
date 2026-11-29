@@ -729,15 +729,23 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                     return;
                 }
             }
-            DrawArgs::MeshIndirect { res: r, offset } => {
+            DrawArgs::MeshIndirect { res: r, offset } | DrawArgs::MeshTask { res: r, offset } => {
                 if !self.cmd.has_mesh() {
                     self.stats.reject(Reject::Unsupported);
                     return;
                 }
-                // Only a guard slot may feed a mesh launch (GPU-written, clamped there).
+                // Only a guard slot may feed a mesh launch (GPU-written, clamped there); the task
+                // stage reads the whole slot (launch and mesh parameters).
+                let need = if matches!(d.args, DrawArgs::MeshTask { .. }) {
+                    crate::guard::SLOT_BYTES
+                } else {
+                    12
+                };
                 match self.f.res.buffer(r) {
                     Some(b)
-                        if b.guarded && offset % 4 == 0 && check::range_ok(offset, 12, b.size) => {}
+                        if b.guarded
+                            && offset % 4 == 0
+                            && check::range_ok(offset, need, b.size) => {}
                     Some(b) if !b.guarded => {
                         self.stats.reject(Reject::UnguardedIndirect);
                         return;
@@ -949,6 +957,14 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                 };
                 self.stats.indirect_gpu_written += 1;
                 if !self.cmd.draw_mesh_indirect(b.raw, offset) {
+                    self.stats.reject(Reject::Unsupported);
+                    return;
+                }
+            }
+            DrawArgs::MeshTask { .. } => {
+                // The task stage reads the slot by device address (the draw's push words).
+                self.stats.indirect_gpu_written += 1;
+                if !self.cmd.draw_mesh(1, 1, 1) {
                     self.stats.reject(Reject::Unsupported);
                     return;
                 }

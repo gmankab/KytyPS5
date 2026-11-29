@@ -82,7 +82,7 @@ pub fn check_draw(a: &DrawArgs) -> Result<(), LowerError> {
                 return Err(cap(format!("mesh groups {x}x{y}x{z} over the cap")));
             }
         }
-        DrawArgs::MeshIndirect { .. } => {}
+        DrawArgs::MeshIndirect { .. } | DrawArgs::MeshTask { .. } => {}
         DrawArgs::Indirect { .. } | DrawArgs::IndirectCount { .. } => {
             return Err(cap("unguarded indirect draw".into()));
         }
@@ -178,6 +178,21 @@ impl MeshPush {
 #[must_use]
 pub fn address_words(address: u64) -> [u32; 5] {
     [address as u32, (address >> 32) as u32, 0, 0, 0]
+}
+
+/// Push dwords 0..3 of a task-stage mesh draw (psvi-pipeline `task`): the guard slot at
+/// `slot_address`, its mesh parameters (the task payload) in dwords 0..1, its launch (groups,
+/// instances) in dwords 2..3.
+#[must_use]
+pub fn task_words(slot_address: u64) -> [u32; 5] {
+    let p = slot_address + crate::guard::MESH_PARAMS_OFFSET;
+    [
+        p as u32,
+        (p >> 32) as u32,
+        slot_address as u32,
+        (slot_address >> 32) as u32,
+        0,
+    ]
 }
 
 /// One indirect mesh record's launch and draw parameters, with the clamps of the reference's
@@ -758,6 +773,22 @@ mod tests {
             ..ml
         };
         assert!(mesh_guard(&mut a, &Mem, &none, 0x1000, None, &mut slots).is_err());
+    }
+
+    /// A task-stage mesh draw: one task workgroup (no CPU launch to cap), its push words name
+    /// the guard slot's mesh parameters (the payload, dwords 0..1) and launch (dwords 2..3).
+    #[test]
+    fn task_draw_push_words_name_the_guard_slot() {
+        assert!(check_draw(&DrawArgs::MeshTask { res: 7, offset: 96 }).is_ok());
+        let slot = 0x1_2345_6780u64;
+        let w = task_words(slot);
+        let p = u64::from(w[0]) | (u64::from(w[1]) << 32);
+        let l = u64::from(w[2]) | (u64::from(w[3]) << 32);
+        assert_eq!(p, slot + crate::guard::MESH_PARAMS_OFFSET);
+        assert_eq!(l, slot);
+        assert_eq!(w[4], 0);
+        // The parameters lie in the slot: 6 words from MESH_PARAMS_OFFSET.
+        assert!(crate::guard::MESH_PARAMS_OFFSET + 24 <= crate::guard::SLOT_BYTES);
     }
 
     #[test]

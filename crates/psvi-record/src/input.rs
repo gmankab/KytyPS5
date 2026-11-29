@@ -228,6 +228,12 @@ pub enum DrawArgs {
     /// Mesh-shader draw whose launch (`VkDrawMeshTasksIndirectCommandEXT`) is read at
     /// `res + offset`; `res` must be a guard buffer (the launch is clamped on the GPU).
     MeshIndirect { res: ResourceId, offset: u64 },
+    /// Mesh-shader draw through the pipeline's task stage (task-payload mesh modules,
+    /// renderDraw.cpp `drawMeshTasksEXT(records, 1, 1)`): one task workgroup, recorded as
+    /// `vkCmdDrawMeshTasksEXT(1, 1, 1)`, launches the groups of the guard slot at
+    /// `res + offset` (read by device address from the draw's push words); `res` must be a guard
+    /// buffer, as for [`DrawArgs::MeshIndirect`].
+    MeshTask { res: ResourceId, offset: u64 },
 }
 
 /// A draw.

@@ -1,0 +1,43 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// PSVI task stage of indirect mesh draws whose mesh module reads its draw parameters from a task
+// payload (`mesh_task` modules: compiled for a host with task shaders, static word 9 with the
+// indirect-draw bit and without bit 17). The reference's gpu_mesh_indirect.task reads the guest
+// record itself, clamps it and passes the parameters in the payload
+// (IR::PushData::MeshTaskPayloadDwordCount = 6). Here the indirect guard (psvi-record
+// indirect_guard.comp) has already turned the record into a clamped launch and the same six
+// parameters in its slot; this stage only forwards them: one workgroup per record, drawn as
+// vkCmdDrawMeshTasksEXT(1, 1, 1).
+//
+// Push dwords 0..1: the parameter block (vertices, base vertex, index size, index address lo/hi,
+// first instance); dwords 2..3: the launch (groups, instances). In task-payload mesh modules
+// push dwords 0..4 carry no draw data (they read the payload), as in the reference, where the
+// task shader's parameter address takes dwords 0..1.
+
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Params {
+    uint words[6];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Launch {
+    uint groups;
+    uint instances;
+};
+
+layout(push_constant) uniform Push {
+    Params params;
+    Launch launch;
+};
+
+taskPayloadSharedEXT uint payload[6];
+
+void main() {
+    for (uint i = 0u; i < 6u; i++) {
+        payload[i] = params.words[i];
+    }
+    EmitMeshTasksEXT(launch.groups, launch.instances, 1u);
+}

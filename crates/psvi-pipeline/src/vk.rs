@@ -498,11 +498,20 @@ fn graphics_state<R>(
     if mesh && !info.mesh_shader {
         return Err(Error::Unsupported("mesh shader not enabled".into()));
     }
-    if vertex.facts.mesh_task {
+    // Task-payload mesh modules get PSVI's task stage (crate::task), as CreateHostPipeline adds
+    // GPU_MESH_INDIRECT_SPV for them. The device enables taskShader with meshShader.
+    let task = if mesh && vertex.facts.mesh_task {
+        let words = crate::task::spirv_words().ok_or(Error::Unsupported(
+            "mesh task stage not built (glslc missing at build time)".into(),
+        ))?;
+        Some(RawModule::new(dev, &words)?)
+    } else if vertex.facts.mesh_task {
         return Err(Error::Unsupported(
-            "mesh task stage (indirect mesh draws) needs the renderer's task SPIR-V".into(),
+            "mesh task flag on a module that is not a mesh stage".into(),
         ));
-    }
+    } else {
+        None
+    };
     let rect = if key.is_rect_list() {
         let sh = build_rect_list_shaders(rect_parameters, vertex.facts.param_export_mask);
         let tc = RawModule::new(dev, &sh.control)?;
@@ -534,6 +543,14 @@ fn graphics_state<R>(
             ci = ci.push_next(sz);
         }
         cis.push(ci);
+    }
+    if let Some(t) = &task {
+        cis.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TASK_EXT)
+                .module(t.raw)
+                .name(c"main"),
+        );
     }
     if let Some((tc, te)) = &rect {
         for (bit, m) in [
@@ -700,8 +717,8 @@ fn graphics_state<R>(
 /// `CreateHostPipeline(key, stages)`: a graphics pipeline for dynamic rendering.
 ///
 /// `stages` follows `key.stage_ids`: VS/LS/mesh, HS, TES, PS. Rectangle lists get generated
-/// tessellation stages from `rect_parameters` (the pixel module's stored rect parameters).
-/// Mesh task stages need the renderer's task SPIR-V and return [`Error::Unsupported`].
+/// tessellation stages from `rect_parameters` (the pixel module's stored rect parameters);
+/// task-payload mesh modules (`mesh_task`) get the task stage of [`crate::task`].
 pub fn create_graphics(
     dev: &Arc<PipelineDevice>,
     layout: &Arc<Layout>,

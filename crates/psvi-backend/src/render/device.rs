@@ -17,7 +17,7 @@ use psvi_record::aspect;
 use psvi_record::bind::{ARENA, FAULT_BUFFER, PAGE_TABLE, WHOLE};
 use psvi_record::guard::{IndirectGuard, MESH_PARAMS_OFFSET, SLOT_BYTES};
 use psvi_record::input::DescKind;
-use psvi_record::lower::{MESH_BLOCK_INDEX_ADDRESS, address_words};
+use psvi_record::lower::{MESH_BLOCK_INDEX_ADDRESS, address_words, task_words};
 use psvi_record::pipelines::{BoundPipeline, PipelineSource, Slot};
 use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView, ViewEntry};
 use psvi_record::{FrameIn, RecordConfig, RecordStage};
@@ -600,6 +600,7 @@ impl<'c> DeviceHalf<'c> {
                 PushPatch::GuardSlot(s) => {
                     address_words(guard_address + u64::from(s) * SLOT_BYTES + MESH_PARAMS_OFFSET)
                 }
+                PushPatch::TaskSlot(s) => task_words(guard_address + u64::from(s) * SLOT_BYTES),
             };
             let s = pstart as usize;
             if let Some(dst) = unit.ri.push.get_mut(s..s + 5) {
