@@ -540,6 +540,46 @@ pub struct Lowering {
     /// Cap of every guarded indirect record (vertices/indices per draw and over its instances,
     /// work groups / mesh groups in total); `None`: the global caps only.
     pub indirect_cap: Option<u32>,
+    /// Diagnostics: every guarded indirect mesh record is printed (`[mesh-dry]`) with the
+    /// groups the guard launches from the record's CPU-visible words, with the group step
+    /// before and after d63b0b4, against the device limits.
+    pub mesh_dump: bool,
+}
+
+/// One `[mesh-dry]` line: the indirect mesh record at `a` as guest memory holds it, its groups
+/// under the guard's formula with the fixed group step (`ppg * input primitive step`) and with
+/// the old one (the step alone), and whether the guard zeroes it (device limits 65535 per
+/// dimension, 2^22 in total).
+fn mesh_dry_line(tag: u64, mem: &dyn GuestRead, ml: &psvi_ir::resolved::MeshLaunch, a: u64, indexed: bool) -> String {
+    let mut b = [0u8; 20];
+    let n = if indexed { 20 } else { 16 };
+    if !mem.read(a, &mut b[..n]) {
+        return format!("[mesh-dry] tag {tag} record {a:#x}: unreadable");
+    }
+    let w: Vec<u32> = b[..n].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let prim = rl::mesh::input_primitive_size(ml);
+    let new_step = rl::mesh_group_step(ml);
+    let old_step = rl::mesh::input_primitive_step(ml).max(1);
+    let vertices = w[0].min(1 << 24);
+    let instances = w[1];
+    let groups = |step: u32| if vertices < prim { 0 } else { (vertices - prim) / step + 1 };
+    let verdict = |g: u32| {
+        if g > rl::MAX_GROUPS || instances > rl::MAX_GROUPS || u64::from(g) * u64::from(instances) > rl::MAX_TOTAL_GROUPS {
+            "ZEROED"
+        } else {
+            "ok"
+        }
+    };
+    let (gn, go) = (groups(new_step), groups(old_step));
+    format!(
+        "[mesh-dry] tag {tag} record {a:#x} words {w:08x?} ppg {} input_prim {} prim_size {prim} | fixed: step {new_step} groups {gn} x inst {instances} = {} {} | old: step {old_step} groups {go} = {} {}",
+        ml.primitives_per_group,
+        ml.input_primitive,
+        u64::from(gn) * u64::from(instances),
+        verdict(gn),
+        u64::from(go) * u64::from(instances),
+        verdict(go)
+    )
 }
 
 /// Largest plausible buffer extent of one V# with a stride (`stride * num_records`): larger
@@ -653,6 +693,7 @@ impl Lowering {
             thread_dims_from_memory: false,
             descriptor_guard: true,
             indirect_cap: None,
+            mesh_dump: false,
         }
     }
 
@@ -835,6 +876,12 @@ impl Lowering {
     }
 
     /// Diagnostics: what is tainted now (ranges, images, all-memory) with a few examples.
+    /// Whether a refused op of the open frame wrote the image at `address` (its contents are
+    /// incomplete: a host should not present it).
+    pub fn image_tainted(&self, address: u64) -> bool {
+        self.taint.images.contains_key(&address)
+    }
+
     pub fn taint_summary(&self) -> String {
         format!(
             "{} ranges {:x?}, {} images {:x?}, all {:?}",
@@ -1799,6 +1846,9 @@ impl Lowering {
                 instance_offset_reg: 0x280,
             } if ml.indirect_buffer => {
                 let a = base.wrapping_add(u64::from(data_offset));
+                if self.mesh_dump {
+                    eprintln!("{} modules {:x?}", mesh_dry_line(p.tag, mem, ml, a, false), p.modules);
+                }
                 let g = rl::mesh_guard(&mut self.arena, mem, ml, a, None, &mut self.guard_slots)?;
                 p.draw_args = Some(DrawArgs::MeshIndirect {
                     res: GUARD,
@@ -1816,6 +1866,9 @@ impl Lowering {
             } if ml.indirect_buffer => {
                 let a = base.wrapping_add(u64::from(data_offset));
                 let e = index_elem(d.index_type);
+                if self.mesh_dump {
+                    eprintln!("{} modules {:x?}", mesh_dry_line(p.tag, mem, ml, a, true), p.modules);
+                }
                 let g = rl::mesh_guard(
                     &mut self.arena,
                     mem,

@@ -677,6 +677,11 @@ impl Textures {
                 && key.tile_mode == k.tile_mode
                 && key.dim == k.dim
                 && (k.layers > key.layers || k.levels > key.levels)
+                // Only while the image is not on the device yet: a device image keeps its
+                // levels/layers (a view of the grown range on it is outside the image: the live
+                // entry, whose images outlive frames, stopped on such a view). A frozen image
+                // that is too small is left alone; a new image is made below.
+                && i >= self.frozen
             {
                 let mut grown = key;
                 grown.layers = key.layers.max(k.layers);

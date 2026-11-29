@@ -500,6 +500,10 @@ pub struct LiveStats {
     pub ops_unsupported_module: u64,
     /// Dispatches lowered with a uniform buffer fill fact (resolve).
     pub ops_fill: u64,
+    /// Flips not presented: the display buffer was last rendered in an earlier frame / a
+    /// refused op of this frame wrote it.
+    pub flips_stale: u64,
+    pub flips_incomplete: u64,
     /// Resolve derivation failures by kind, with the first examples.
     pub derive_no_mapping: u64,
     pub derive_unreadable_code: u64,
@@ -671,6 +675,11 @@ pub struct LiveRender<'s> {
     writer_log: Vec<(u64, u64, u64, Option<u64>)>,
     /// Guard refusals in the open unit: (descriptor guard, oracle guard) totals at its start.
     unit_guard_base: (u64, u64),
+    /// DCC facts of the colour targets passed to the renderer (PSVI_RENDER_DCC_FACTS=0: none).
+    dcc_facts: bool,
+    /// PSVI_RENDER_TOGGLE_FILE: switches re-read at frame changes (one run, several arms):
+    /// lines `dcc=0|1`, `precise=0|1`; (path, last contents).
+    toggles: Option<(std::path::PathBuf, String)>,
 }
 
 /// A command-processor write of the frame (deferred resolve replays it).
@@ -841,6 +850,12 @@ impl<'s> LiveRender<'s> {
         // GPU-dependent: deferred), the renderer dispatches directly.
         // PSVI_RENDER_THREAD_DIMS=gpu keeps them indirect (their variant needs a live translation).
         let dims_cpu = std::env::var("PSVI_RENDER_THREAD_DIMS").as_deref() != Ok("gpu");
+        let dry = std::env::var("PSVI_RENDER_DRY").as_deref() == Ok("1");
+        let dry_render = dry && std::env::var("PSVI_RENDER_DRY_GPU_DEP").as_deref() == Ok("render");
+        let mut cfg = cfg;
+        if dry_render {
+            cfg.defer = false;
+        }
         let host_cfg = psvi_resolve::derive::HostConfig {
             cpu_reads_thread_dimension_args: dims_cpu,
             ..Default::default()
@@ -880,15 +895,22 @@ impl<'s> LiveRender<'s> {
         };
         let mut renderer = Renderer::new(
             LowerConfig {
-                gpu_dependent: GpuDependentPolicy::Refuse,
+                // PSVI_RENDER_DRY=1 with PSVI_RENDER_DRY_GPU_DEP=render (CPU only, diagnostics):
+                // GPU-dependent ops are lowered over the memory as it is (a trace's memory holds
+                // the reference's GPU results), so their records can be inspected.
+                gpu_dependent: if dry_render { GpuDependentPolicy::Render } else { GpuDependentPolicy::Refuse },
                 heap: cfg.heap,
                 heap_budget: cfg.heap_mib << 20,
                 target_max_age: 8,
                 ..Default::default()
             },
-            Some(device),
+            // PSVI_RENDER_DRY=1 (offline diagnostics): no device half, nothing is submitted;
+            // units are built and planned on the CPU only (deferred ops cannot read back).
+            (!dry).then_some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        // PSVI_RENDER_MESH_DRY=1: every guarded indirect mesh record printed ([mesh-dry]).
+        renderer.lower.mesh_dump = std::env::var("PSVI_RENDER_MESH_DRY").as_deref() == Ok("1");
         // The render replay's planner declarations: ops declare their buffers' arena ranges
         // instead of the whole arena (PSVI_RENDER_PRECISE_READS=0 restores the harness rule).
         // The replay's heap wildcard (image-heap ops read the heap class) stays opt-in
@@ -978,9 +1000,34 @@ impl<'s> LiveRender<'s> {
                 _ => None,
             },
             unit_guard_base: (0, 0),
+            dcc_facts: std::env::var("PSVI_RENDER_DCC_FACTS").as_deref() != Ok("0"),
+            toggles: std::env::var_os("PSVI_RENDER_TOGGLE_FILE").map(|p| (p.into(), String::new())),
             assist_frame: Vec::new(),
             writer_log: Vec::new(),
         })
+    }
+
+    /// Re-reads PSVI_RENDER_TOGGLE_FILE (between frames, after the last unit was submitted).
+    fn apply_toggles(&mut self) {
+        let Some((path, last)) = self.toggles.as_mut() else { return };
+        let Ok(t) = std::fs::read_to_string(&*path) else { return };
+        if t == *last {
+            return;
+        }
+        *last = t.clone();
+        for l in t.lines() {
+            match l.trim().split_once('=') {
+                Some(("dcc", v)) => self.dcc_facts = v.trim() == "1",
+                Some(("precise", v)) => self.renderer.lower.precise_arena_reads = v.trim() == "1",
+                _ => {}
+            }
+        }
+        self.log.line(&format!(
+            "PSVI-RENDER: toggles at frame {:?}: dcc={} precise={}",
+            self.frame,
+            u8::from(self.dcc_facts),
+            u8::from(self.renderer.lower.precise_arena_reads)
+        ));
     }
 
     /// (descriptor-guard refusals, oracle-guard refusals) so far.
@@ -1101,6 +1148,28 @@ impl<'s> LiveRender<'s> {
         if found.is_none() {
             self.stats.flips_not_rendered += 1;
         }
+        // Only a display buffer this frame rendered completely is presented (the window keeps
+        // the last good image): not one last drawn in an earlier frame (stale or reused memory),
+        // not one a refused / not-compiled op of this frame should have drawn into.
+        let fr = self.frame.unwrap_or(0);
+        let found = match found {
+            Some((ti, _, _))
+                if self
+                    .renderer
+                    .lower
+                    .targets
+                    .get(ti as usize)
+                    .is_some_and(|t| t.last_frame != fr) =>
+            {
+                self.stats.flips_stale += 1;
+                None
+            }
+            Some(_) if self.renderer.lower.image_tainted(fb.address) => {
+                self.stats.flips_incomplete += 1;
+                None
+            }
+            f => f,
+        };
         // PSVI_RENDER_FLIP_FALLBACK=1 (diagnostics): the flipped buffer was not rendered; the
         // largest defined colour target PSVI rendered in this frame is read back instead.
         let fallback = (found.is_none()
@@ -1396,7 +1465,7 @@ impl<'s> LiveRender<'s> {
                 index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
                 prim_type: f.uc(0x242) & 0x3f,
                 // DCC of the colour targets, as the render replay passes it.
-                dcc: RegFacts::dcc_from_cx(|o| f.cx(o)),
+                dcc: if self.dcc_facts { RegFacts::dcc_from_cx(|o| f.cx(o)) } else { Default::default() },
             })
             .unwrap_or_default();
         self.tag += 1;
@@ -2333,6 +2402,7 @@ impl RenderSide for LiveRender<'_> {
                         if self.cfg.defer && self.cfg.frame_writeback && self.frame.is_some() {
                             self.frame_write_back(&rd);
                         }
+                        self.apply_toggles();
                         self.renderer.begin_frame(op.id.frame);
                         self.frame = Some(op.id.frame);
                         self.unrendered.clear();
@@ -2609,7 +2679,7 @@ impl RenderSide for LiveRender<'_> {
             "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
              | units={} submits={} cmdbufs={} passes={} draws={} disp={} rec_rejected={} \
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
-             | flip_readback={} presented={} not_rendered={} unknown_buf={} shots={} \
+             | flip_readback={} presented={} not_rendered={} stale={} incomplete={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
              | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} stopped={}",
             s.flips - ls.flips,
             s.ops_released - ls.ops_released,
@@ -2639,8 +2709,12 @@ impl RenderSide for LiveRender<'_> {
             s.flips_read_back - ls.flips_read_back,
             s.images_presented - ls.images_presented,
             s.flips_not_rendered - ls.flips_not_rendered,
+            s.flips_stale - ls.flips_stale,
+            s.flips_incomplete - ls.flips_incomplete,
             s.flips_unknown_buffer - ls.flips_unknown_buffer,
             s.screenshots,
+            self.renderer.lower.dcc_checked,
+            self.renderer.lower.dcc_cleared,
             (s.resolve_ns - ls.resolve_ns) as f64 / 1e6 / flips,
             (s.lower_ns - ls.lower_ns) as f64 / 1e6 / flips,
             (s.flush_ns - ls.flush_ns) as f64 / 1e6 / flips,
