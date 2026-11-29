@@ -50,6 +50,8 @@ pub struct RefFacts {
     pub buffers: Vec<(u32, u32, u32, u32)>,
     pub image_count: u32,
     pub sampler_count: u32,
+    /// Guest wave size (the reference renderer requires it as the compute subgroup size).
+    pub wave_size: u32,
 }
 
 /// Static driver statistics of one pipeline (RADV executable statistics).
@@ -60,13 +62,16 @@ pub struct Stats {
     pub vgprs: i64,
     pub sgprs: i64,
     pub waves: i64,
+    /// Subgroup size the driver compiled the executable with.
+    pub subgroup: u32,
 }
 
 impl Stats {
     fn from(p: &ComputePipeline) -> Self {
-        let mut s = Self { instructions: -1, code_size: -1, vgprs: -1, sgprs: -1, waves: -1 };
+        let mut s = Self { instructions: -1, code_size: -1, vgprs: -1, sgprs: -1, waves: -1, subgroup: 0 };
         let Ok(ex) = p.executable_statistics() else { return s };
         for e in ex {
+            s.subgroup = e.subgroup_size;
             for st in e.statistics {
                 let v = match st.value {
                     StatValue::I64(v) => v,
@@ -559,6 +564,7 @@ pub fn facts_of(m: &psvi_shader::Module) -> Result<RefFacts> {
         buffers: m.buffers().iter().map(|b| (b.descriptor_index, b.max_byte_extent, b.packed_stride, b.flags)).collect(),
         image_count: i.image_count,
         sampler_count: i.sampler_count,
+        wave_size: i.wave_size,
     })
 }
 

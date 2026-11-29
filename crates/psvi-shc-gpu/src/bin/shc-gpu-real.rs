@@ -255,7 +255,12 @@ fn run(a: &Args) -> Result<()> {
             };
             let groups = format!("{:?}\t{:?}", p.groups_real, s.groups);
             let res = if a.mode == "diff" { diff(gpu, &c, rp, op, &s, &p) } else { time(gpu, &c, rp, op, &s, a, rs, os) };
-            let res = res.map(|l| if probe.is_empty() { l } else { format!("{l}; {probe}") });
+            let sg = if rs.subgroup == pair.facts.wave_size && os.subgroup == pair.facts.wave_size {
+                String::new()
+            } else {
+                format!("; SUBGROUP guest wave {} vs executable reference {} rust {}", pair.facts.wave_size, rs.subgroup, os.subgroup)
+            };
+            let res = res.map(|l| if probe.is_empty() { format!("{l}{sg}") } else { format!("{l}; {probe}{sg}") });
             match res {
                 Ok(line) => {
                     writeln!(tsv, "{:016x}\t{}\t{}\t{groups}\t{line}", c.module, c.ordinal, c.frame)?;
