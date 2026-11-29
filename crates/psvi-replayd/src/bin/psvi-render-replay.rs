@@ -60,7 +60,7 @@ use psvi_replayd::gpu_resolve::{self, RunWords};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--compare-buffers 49,122] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--gold-buffers-before] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--compare-buffers 49,122] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--gold-buffers-before] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE] [--dump-before OP --dump-ranges ADDR:LEN,..] [--page-faults] [--fault-pages FILE]";
 
 /// Whether the environment variable `k` is `1`.
 fn env_on(k: &str) -> bool {
@@ -985,6 +985,88 @@ fn print_meter(
 /// The run stopped at a `--gpu-resolve` deferral point (exit status 3: run again).
 const GPU_RESOLVE_DEFERRED: &str = "GPU-RESOLVE DEFERRED";
 
+/// The run found page faults of pages not in `--fault-pages FILE` yet: its results are not
+/// final (exit status 3, "run again").
+const PAGE_FAULTS_AGAIN: &str = "PAGE-FAULTS";
+
+/// `--fault-pages FILE` / `--page-faults`: the bench form of the renderer's page-fault handling
+/// (`psvi_backend::render::faults`). A replayed frame cannot be "one frame later" as in the
+/// reference, where a faulted page is mapped after the fault: the pages a run faults on are
+/// appended to FILE (hex, one per line), the next run enters FILE's pages into the arena before
+/// the window, and a run that found new pages ends with status 3.
+struct FaultBench {
+    file: Option<PathBuf>,
+    /// `--page-faults`: a line per scan (also "none").
+    verbose: bool,
+    /// Pages appended to the file by this run.
+    new_pages: usize,
+}
+
+impl FaultBench {
+    fn on(&self) -> bool {
+        self.verbose || self.file.is_some()
+    }
+
+    /// Scans the fault bitmap after the submitted work completed (`label`: which work), reports,
+    /// and with a file remembers the new pages (entered into the arena for the units after this).
+    fn step(&mut self, r: &mut Renderer<'_>, mem: &dyn GuestRead, label: &str) -> Result<(), String> {
+        if !self.on() {
+            return Ok(());
+        }
+        let Some(f) = r.take_page_faults() else {
+            return Ok(());
+        };
+        if f.is_empty() {
+            if self.verbose {
+                println!("  page faults {label}: none");
+            }
+            return Ok(());
+        }
+        let page = r.fault_pages.page_bytes();
+        let runs = psvi_backend::render::faults::page_runs(f.pages.iter().copied(), page);
+        let probe = |a: u64| {
+            let mut b = [0u8; 1];
+            mem.read(a, &mut b)
+        };
+        let in_capture = f.pages.iter().filter(|p| (0..page).step_by(4096).any(|o| probe(**p + o))).count();
+        let known = f.pages.iter().filter(|p| r.fault_pages.contains(**p)).count();
+        println!(
+            "  page faults {label}: {} guest pages ({} KiB) read by device address had no page-table entry (the shaders read zeros); {in_capture} mapped in the capture's memory, {known} from the fault-pages file; {} heap rows; {} runs{}",
+            f.pages.len(),
+            (f.pages.len() as u64 * page) >> 10,
+            f.heap_rows.len(),
+            runs.len(),
+            runs.iter()
+                .take(if self.verbose { 24 } else { 4 })
+                .map(|(a, n)| format!("\n      {a:#x}+{n:#x}"))
+                .collect::<String>()
+        );
+        if let Some(file) = &self.file {
+            let new = r.enter_fault_pages(&f.pages, mem);
+            if !new.is_empty() {
+                use std::io::Write;
+                let text: String = new.iter().map(|p| format!("{p:x}\n")).collect();
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(file)
+                    .and_then(|mut o| o.write_all(text.as_bytes()))
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                self.new_pages += new.len();
+                println!(
+                    "  page faults {label}: {} new pages appended to {} and entered into the arena for the units after this (this run's results are not final)",
+                    new.len(),
+                    file.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The run stopped at a `--dump-before` op after writing its dumps (exit status 0).
+const DUMP_BEFORE_DONE: &str = "DUMP-BEFORE";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: &str| {
@@ -1845,6 +1927,32 @@ fn main() -> ExitCode {
             );
             println!("{}", psvi_firstpix::safety::rss_line("after the arena reservation"));
         }
+        // `--fault-pages FILE`: the pages earlier runs faulted on are in the arena (and so in
+        // the page table) from the window's first op on.
+        let mut fault_bench = FaultBench {
+            file: arg("--fault-pages").map(PathBuf::from),
+            verbose: flag("--page-faults"),
+            new_pages: 0,
+        };
+        if let Some(file) = &fault_bench.file {
+            let pages: Vec<u64> = std::fs::read_to_string(file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+                .collect();
+            let known = r.enter_fault_pages(&pages, &mem);
+            let st = r.fault_pages.stats;
+            println!(
+                "fault pages: {} of {} pages of {} entered into the arena ({} new extents, {} KiB; {} not mapped in the capture's memory, {} over the cap)",
+                known.len(),
+                pages.len(),
+                file.display(),
+                st.extents,
+                st.extent_bytes >> 10,
+                st.unmapped,
+                st.over_cap
+            );
+        }
         // Image-heap residency over every element of the window's packets.
         r.lower.heap_hint_direct(
             driven
@@ -2107,6 +2215,24 @@ fn main() -> ExitCode {
             }
         }
         let stop_before: Option<u64> = deferral.as_ref().and_then(|d| d.at).filter(|_| ctx.is_some()).map(|a| a.1);
+        // `--dump-before OP --dump-ranges ADDR:LEN,..` (hex; bisection inside a pass): the run
+        // stops before op OP as at a deferral point (everything before it flushed and waited
+        // for), writes the arena's bytes of each range to <dir>/before<OP>-<addr>.bin (dir:
+        // PSVI_RR_BUF_DUMP, else <out>) and exits. The golden record holds a pass's END state
+        // only; this gives the run's state between two ops of it. An earlier `--gpu-resolve`
+        // deferral point wins (run the rounds first).
+        let dump_before: Option<u64> = arg("--dump-before").and_then(|v| v.parse().ok());
+        let dump_ranges: Vec<(u64, u64)> = arg("--dump-ranges")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|x| {
+                let (a, n) = x.split_once(':')?;
+                let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
+                Some((hex(a)?, hex(n)?))
+            })
+            .collect();
+        let dump_stop = dump_before.filter(|d| ctx.is_some() && stop_before.is_none_or(|s| *d <= s));
+        let stop_before = dump_stop.or(stop_before);
         // Strict = no shortcut: no pass from the capture, no up-front refusal, no late memory.
         let shortcut_free = from_capture.is_empty()
             && assist.refuse.is_empty()
@@ -2310,6 +2436,10 @@ fn main() -> ExitCode {
                         if !h.is_empty() {
                             return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
                         }
+                        if fault_bench.on() && let (Some(a), Some(z)) = (part.first(), part.last()) {
+                            let l = format!("pass {} ops {}..={}", chain[ci].pass, a.tag, z.tag);
+                            fault_bench.step(&mut r, &mem, &l)?;
+                        }
                         // What the indirect guard did in this unit (pre-submit log).
                         let _ = r.device.as_mut().and_then(|d| d.guard_summary());
                         let b = c.memory_budget();
@@ -2323,6 +2453,63 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+            }
+            if stop_here
+                && let (Some(c), Some(at)) = (&ctx, dump_stop)
+            {
+                let label = format!("pass {} (chain {ci}) up to the --dump-before op {at}", chain[ci].pass);
+                if r.pending() > 0 {
+                    r.flush_mem(&seeds, &pipes, &label, Some(&mem)).map_err(|e| e.to_string())?;
+                }
+                let v = c.queue().timeline().last_submitted();
+                c.queue()
+                    .wait(v, Some(std::time::Duration::from_secs(10)))
+                    .map_err(|e| format!("unit wait after {label}: {e}"))?;
+                let h = psvi_firstpix::safety::kernel_hits();
+                if !h.is_empty() {
+                    return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
+                }
+                let on = std::mem::replace(&mut fault_bench.verbose, true);
+                fault_bench.step(&mut r, &mem, &format!("before op {at}"))?;
+                fault_bench.verbose = on;
+                let dir = std::env::var("PSVI_RR_BUF_DUMP")
+                    .ok()
+                    .map(PathBuf::from)
+                    .or_else(|| out.clone())
+                    .ok_or("--dump-before needs PSVI_RR_BUF_DUMP or --out")?;
+                let _ = std::fs::create_dir_all(&dir);
+                for &(a, n) in &dump_ranges {
+                    let mut cv = Vec::new();
+                    amap.canonical(a, n, &mut cv);
+                    let taint = cv.iter().find_map(|&(c0, cn)| r.lower.tainted(c0, c0 + cn));
+                    match r.read_back_guest(a, n).map(|v| v.concat()) {
+                        Some(b) => {
+                            let f = dir.join(format!("before{at}-{a:x}.bin"));
+                            std::fs::write(&f, &b).map_err(|e| format!("{}: {e}", f.display()))?;
+                            println!(
+                                "  dump before op {at}: {a:#x}+{n:#x}: {} bytes{} -> {}",
+                                b.len(),
+                                taint.map_or(String::new(), |t| format!(" (TAINTED: {t:?})")),
+                                f.display()
+                            );
+                        }
+                        None => println!("  dump before op {at}: {a:#x}+{n:#x}: not in the arena (canonical {cv:x?})"),
+                    }
+                }
+                if fault_bench.new_pages > 0 {
+                    return Err(format!(
+                        "{PAGE_FAULTS_AGAIN}: {} new pages before the --dump-before op {at}: the dumps are of a run that read zeros there; run again",
+                        fault_bench.new_pages
+                    ));
+                }
+                return Err(format!(
+                    "{DUMP_BEFORE_DONE} op {at} (pass {}): {} ranges; {} ops of this pass pushed, {} refused, {} dropped by the recorder so far",
+                    chain[ci].pass,
+                    dump_ranges.len(),
+                    o.ops,
+                    refused_ops + o.refused,
+                    r.stats.rejected
+                ));
             }
             if stop_here
                 && let (Some(c), Some(d), Some(f)) = (&ctx, &deferral, &gpu_resolve)
@@ -2341,6 +2528,15 @@ fn main() -> ExitCode {
                 let h = psvi_firstpix::safety::kernel_hits();
                 if !h.is_empty() {
                     return Err(format!("kernel log reports GPU trouble after {label}: {h:?}"));
+                }
+                // Ops that read zeros through page faults wrote words that are not this frame's:
+                // nothing is read back from such a run (the pages are in the file now).
+                fault_bench.step(&mut r, &mem, &label)?;
+                if fault_bench.new_pages > 0 {
+                    return Err(format!(
+                        "{PAGE_FAULTS_AGAIN}: {} new pages up to {label}: no words read back; run again",
+                        fault_bench.new_pages
+                    ));
                 }
                 // An op the recorder dropped wrote nothing on the GPU: the arena holds the
                 // capture's words where it would have written, not PSVI's output. Nothing is
@@ -2625,6 +2821,9 @@ fn main() -> ExitCode {
                         "kernel log reports GPU trouble after {label}: {h:?}"
                     ));
                 }
+                // `--page-faults` / `--fault-pages`: the guest pages this pass's shaders read by
+                // device address without a page-table entry (zeros read).
+                fault_bench.step(&mut r, &mem, &format!("pass {} (its last unit)", chain[ci].pass))?;
                 // Diagnostic `PSVI_RR_DUMP_GUEST=pass:addr:len` (hex addr/len): the arena's bytes
                 // of the range after that pass, as a histogram of its dwords.
                 if let Ok(spec) = std::env::var("PSVI_RR_DUMP_GUEST") {
@@ -3123,6 +3322,12 @@ fn main() -> ExitCode {
             let _ = c.queue().wait(v, Some(std::time::Duration::from_secs(20)));
             let _ = c.queue().timeline().collect();
         }
+        if fault_bench.new_pages > 0 {
+            return Err(format!(
+                "{PAGE_FAULTS_AGAIN}: {} new pages in this run: ops read zeros there, the results are not final; run again",
+                fault_bench.new_pages
+            ));
+        }
         Ok(all_ok)
     };
     let result = match &ctx {
@@ -3147,9 +3352,13 @@ fn main() -> ExitCode {
         println!("kernel log clean");
     }
     match result {
-        Err(e) if e.starts_with(GPU_RESOLVE_DEFERRED) => {
+        Err(e) if e.starts_with(GPU_RESOLVE_DEFERRED) || e.starts_with(PAGE_FAULTS_AGAIN) => {
             println!("{e}");
             ExitCode::from(3)
+        }
+        Err(e) if e.starts_with(DUMP_BEFORE_DONE) => {
+            println!("{e}");
+            ExitCode::SUCCESS
         }
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
