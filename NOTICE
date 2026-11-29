@@ -20,6 +20,12 @@ PSVI contains knowledge ported from KytyPS5 (GPL-2.0), the PS5 emulator it is bu
   (psvi-present) follow KytyPS5's src/graphics (guest_gpu/gpu_format.*, host_gpu/renderer/,
   graphics/shader/ir/ShaderIR.h, graphics/presentation/).
 
+- the experimental shader compiler (crates psvi-shc*) ports logic from KytyPS5's shader translator
+  (src/graphics/shader: control-flow structurizer, instruction semantics); the resolve stage
+  (psvi-resolve), the completion stage (psvi-backend), the record stage and rendering harness
+  (psvi-record, psvi-firstpix), the image heap (psvi-imageheap) and the timing and counter formats
+  (psvi-gputime, psvi-stats) follow KytyPS5's renderer and tools (src/graphics/host_gpu, src/common).
+
 PSVI includes source files copied from KytyPS5 (GPL-2.0, copyright the KytyPS5 authors):
 
 - crates/psvi-cache/shaders/: the GLSL detiling and conversion compute shaders from KytyPS5's

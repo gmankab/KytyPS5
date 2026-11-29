@@ -578,7 +578,22 @@ dependencies = [
 name = "psvi-imageheap"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "psvi-cache",
+ "psvi-capture",
+ "psvi-desc",
+ "psvi-detile",
+ "psvi-guestmap",
+ "psvi-host",
+ "psvi-ir",
+ "psvi-resolve",
+ "psvi-scan",
+ "psvi-shader",
+ "psvi-title",
+ "psvi-vk",
+ "rustc-hash",
  "thiserror",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -738,7 +753,6 @@ dependencies = [
  "serde",
  "thiserror",
  "xxhash-rust",
- "zstd",
 ]
 
 [[package]]
@@ -767,6 +781,15 @@ dependencies = [
  "serde",
  "thiserror",
  "xxhash-rust",
+]
+
+[[package]]
+name = "psvi-shc-review"
+version = "0.1.0"
+dependencies = [
+ "psvi-capture",
+ "psvi-shader",
+ "psvi-shc",
 ]
 
 [[package]]
