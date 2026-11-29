@@ -379,11 +379,17 @@ dependencies = [
 name = "psvi-backend"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "psvi-cache",
  "psvi-capture",
+ "psvi-desc",
+ "psvi-detile",
  "psvi-host",
  "psvi-ir",
+ "psvi-pipeline",
  "psvi-plan",
  "psvi-pm4",
+ "psvi-record",
  "psvi-scan",
  "psvi-sync",
  "psvi-trace",
@@ -492,15 +498,27 @@ dependencies = [
 name = "psvi-ffi"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "libc",
+ "png",
  "psvi-backend",
+ "psvi-capture",
  "psvi-coherence",
+ "psvi-compile",
  "psvi-host",
+ "psvi-imageheap",
  "psvi-ir",
+ "psvi-oracle",
+ "psvi-pipeline",
  "psvi-pm4",
+ "psvi-present",
+ "psvi-record",
+ "psvi-resolve",
  "psvi-scan",
+ "psvi-shader",
  "psvi-title",
  "psvi-trace",
+ "psvi-vk",
  "psvi-window",
  "serde",
  "serde_json",
@@ -513,6 +531,7 @@ name = "psvi-firstpix"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "psvi-backend",
  "psvi-cache",
  "psvi-capture",
  "psvi-compile",
@@ -537,6 +556,20 @@ dependencies = [
  "serde_json",
  "thiserror",
  "xxhash-rust",
+]
+
+[[package]]
+name = "psvi-gpudep"
+version = "0.1.0"
+dependencies = [
+ "psvi-capture",
+ "psvi-guestmap",
+ "psvi-ir",
+ "psvi-resolve",
+ "psvi-scan",
+ "psvi-shader",
+ "psvi-shader-sys",
+ "thiserror",
 ]
 
 [[package]]
@@ -588,6 +621,7 @@ dependencies = [
  "psvi-detile",
  "psvi-guestmap",
  "psvi-host",
+ "psvi-imageheap-core",
  "psvi-ir",
  "psvi-resolve",
  "psvi-scan",
@@ -596,6 +630,15 @@ dependencies = [
  "psvi-vk",
  "rustc-hash",
  "thiserror",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "psvi-imageheap-core"
+version = "0.1.0"
+dependencies = [
+ "psvi-shader",
+ "rustc-hash",
  "xxhash-rust",
 ]
 
@@ -620,6 +663,7 @@ name = "psvi-pipeline"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "psvi-ir",
  "serde",
  "serde_json",
  "thiserror",
@@ -668,10 +712,12 @@ name = "psvi-record"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "loom",
  "psvi-cache",
  "psvi-compile",
  "psvi-gputime",
  "psvi-host",
+ "psvi-ir",
  "psvi-pipeline",
  "psvi-plan",
  "psvi-sync",
@@ -686,12 +732,26 @@ dependencies = [
 name = "psvi-replayd"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "libc",
  "libloading",
+ "psvi-backend",
  "psvi-capture",
+ "psvi-compile",
+ "psvi-firstpix",
+ "psvi-guestmap",
  "psvi-host",
+ "psvi-imageheap",
+ "psvi-ir",
+ "psvi-oracle",
+ "psvi-pipeline",
+ "psvi-plan",
  "psvi-pm4",
+ "psvi-record",
+ "psvi-resolve",
+ "psvi-shader",
  "psvi-trace",
+ "psvi-vk",
  "serde",
  "serde_json",
  "thiserror",
@@ -701,15 +761,19 @@ dependencies = [
 name = "psvi-resolve"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "postcard",
  "psvi-capture",
  "psvi-desc",
  "psvi-guestmap",
+ "psvi-imageheap-core",
  "psvi-ir",
  "psvi-pipeline",
  "psvi-pm4",
  "psvi-scan",
  "psvi-shader",
  "psvi-title",
+ "psvi-walk",
  "rustc-hash",
  "serde",
  "thiserror",
@@ -759,6 +823,7 @@ dependencies = [
  "psvi-shc-spirv",
  "psvi-shc-translate",
  "psvi-vk",
+ "psvi-walk",
  "rustc-hash",
  "serde",
  "thiserror",
@@ -771,6 +836,24 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "psvi-shc-gpu"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "psvi-capture",
+ "psvi-firstpix",
+ "psvi-guestmap",
+ "psvi-ir",
+ "psvi-oracle",
+ "psvi-record",
+ "psvi-resolve",
+ "psvi-shader",
+ "psvi-shc",
+ "psvi-shc-review",
+ "psvi-vk",
 ]
 
 [[package]]
@@ -802,6 +885,7 @@ dependencies = [
  "psvi-shader",
  "psvi-shc",
  "psvi-trace",
+ "psvi-walk",
 ]
 
 [[package]]
@@ -901,6 +985,23 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "psvi-walk"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "psvi-capture",
+ "psvi-guestmap",
+ "psvi-ir",
+ "psvi-resolve",
+ "psvi-scan",
+ "psvi-shader",
+ "rustc-hash",
+ "serde",
+ "thiserror",
+ "xxhash-rust",
 ]
 
 [[package]]
