@@ -27,7 +27,7 @@ pub const AVAILABLE: bool = true;
 pub const AVAILABLE: bool = false;
 
 pub const KYTY_SHADER_ABI_MAJOR: u32 = 1;
-pub const KYTY_SHADER_ABI_MINOR: u32 = 2;
+pub const KYTY_SHADER_ABI_MINOR: u32 = 3;
 /// Bit 31 of `kyty_shader_image_heap_request::root_key`: the key is valid (ABI 1.1).
 pub const KYTY_SHADER_HEAP_ROOT_VALID: u32 = 1 << 31;
 pub const KYTY_SHADER_ABI_VERSION: u32 = (KYTY_SHADER_ABI_MAJOR << 16) | KYTY_SHADER_ABI_MINOR;
@@ -441,6 +441,15 @@ pub struct kyty_shader_module_info {
     pub reserved1: u32,
 }
 
+/// ABI 1.3: one stage output of a module (`IR::StageOutput`; `kind` = `IR::StageOutputKind`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct kyty_shader_stage_output {
+    pub kind: u32,
+    pub index: u32,
+    pub location: u32,
+}
+
 pub const KYTY_SHADER_BUFFER_READ: u32 = 1 << 0;
 pub const KYTY_SHADER_BUFFER_WRITTEN: u32 = 1 << 1;
 pub const KYTY_SHADER_BUFFER_ATOMIC: u32 = 1 << 2;
@@ -798,6 +807,7 @@ ffi! {
     pub fn kyty_shader_module_ray_query_tlases(module: *const kyty_shader_module, pair_count: *mut u32) -> *const u32;
     pub fn kyty_shader_module_user_data_registers(module: *const kyty_shader_module, count: *mut u32) -> *const u32;
     pub fn kyty_shader_module_rect_parameters(module: *const kyty_shader_module, count: *mut u32) -> *const kyty_shader_rect_parameter;
+    pub fn kyty_shader_module_get_outputs(module: *const kyty_shader_module, out: *mut kyty_shader_stage_output, capacity: u32, count: *mut u32) -> kyty_shader_status;
     pub fn kyty_shader_module_info_blob(module: *const kyty_shader_module, size: *mut usize) -> *const u8;
     pub fn kyty_shader_module_specialization(module: *const kyty_shader_module, size: *mut usize) -> *const u8;
 

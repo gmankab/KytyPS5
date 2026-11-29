@@ -738,6 +738,24 @@ fn module_slice<T>(p: *const T, n: usize) -> &'static [T] {
     }
 }
 
+/// One stage output of a module (`IR::StageOutput`).
+pub use sys::kyty_shader_stage_output as StageOutput;
+
+/// `IR::StageOutputKind` values of [`StageOutput::kind`].
+pub mod output_kind {
+    pub const POSITION: u32 = 0;
+    pub const PARAMETER: u32 = 1;
+    pub const MRT: u32 = 2;
+    pub const OBJECT_PRIMITIVE_ID: u32 = 3;
+    pub const DEPTH: u32 = 4;
+    pub const SAMPLE_MASK: u32 = 5;
+    pub const POINT_SIZE: u32 = 6;
+    pub const CLIP_DISTANCE: u32 = 7;
+    pub const CULL_DISTANCE: u32 = 8;
+    pub const LAYER: u32 = 9;
+    pub const VIEWPORT_INDEX: u32 = 10;
+}
+
 impl Module {
     pub fn spirv(&self) -> &[u32] {
         let mut n = 0usize;
@@ -764,6 +782,25 @@ impl Module {
         // SAFETY: as spirv().
         let p = unsafe { sys::kyty_shader_module_specialization(self.0, &mut n) };
         module_slice(p, n)
+    }
+
+    /// The module's stage outputs (ABI 1.3; `StageOutput::kind` is one of the `output_kind`
+    /// constants).
+    pub fn outputs(&self) -> Result<Vec<StageOutput>> {
+        let mut n = 0u32;
+        // SAFETY: self.0 live; a null buffer with capacity 0 only reports the count.
+        check(
+            unsafe { sys::kyty_shader_module_get_outputs(self.0, std::ptr::null_mut(), 0, &mut n) },
+            None,
+        )?;
+        let mut v = vec![StageOutput::default(); n as usize];
+        // SAFETY: `v` has room for `n` entries.
+        check(
+            unsafe { sys::kyty_shader_module_get_outputs(self.0, v.as_mut_ptr(), n, &mut n) },
+            None,
+        )?;
+        v.truncate(n as usize);
+        Ok(v)
     }
 
     /// The serialized CompiledShaderInfo.
