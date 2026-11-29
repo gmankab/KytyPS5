@@ -602,6 +602,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let c_f0 = get_f32_const(&mut b, &mut f32_consts, 0.0_f32.to_bits());
     let c_f1 = get_f32_const(&mut b, &mut f32_consts, 1.0_f32.to_bits());
 
+    // IR type of every value: OpSelect takes its result type from its operands (the translator
+    // does not always give a Select the operands' type) and needs a boolean condition.
+    let value_types: HashMap<ValueId, psvi_shc_ir::IrType> = ir
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.insts.iter().map(|i| (i.id, i.ty)))
+        .collect();
+
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
 
@@ -983,11 +991,23 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     id
                 }
                 IrOp::Select { cond, if_true, if_false } => {
+                    use psvi_shc_ir::IrType as T;
+                    let ty = match value_types.get(if_true) {
+                        Some(T::Bool) => ty_bool,
+                        Some(T::F32) => ty_f32,
+                        _ => ty_u32,
+                    };
+                    let mut c = get(*cond, &val_map);
+                    if value_types.get(cond).is_some_and(|t| *t != T::Bool) {
+                        let nz = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, nz, c, c0]);
+                        c = nz;
+                    }
                     let id = b.alloc_id();
                     SpirvBuilder::emit_into(
                         &mut b.functions,
                         op::SELECT,
-                        &[ty_u32, id, get(*cond, &val_map), get(*if_true, &val_map), get(*if_false, &val_map)],
+                        &[ty, id, c, get(*if_true, &val_map), get(*if_false, &val_map)],
                     );
                     id
                 }
