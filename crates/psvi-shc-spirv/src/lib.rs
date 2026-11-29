@@ -2351,11 +2351,17 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         c0
                     }
                 }
-                IrOp::ImageSample { image, sampler, coords, lod, bias, dref } => {
+                IrOp::ImageSample { image, sampler, coords, lod, bias, dref, offset, grad } => {
                     // (EmitImageSample, spirvEmitterImage.cpp; CoordF32 :150-175): implicit LOD
                     // only in the pixel stage, depth compare returns (d, 0, 0, 0)
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let (lod, bias, dref) = (lod.map(|v| get(v, &val_map)), bias.map(|v| get(v, &val_map)), dref.map(|v| get(v, &val_map)));
+                    let offset_const = offset.and_then(|o| match defs.get(&o) {
+                        Some(IrOp::ConstU32(c)) => Some(*c),
+                        _ => None,
+                    });
+                    let offset = offset.map(|v| get(v, &val_map));
+                    let grad: Vec<u32> = grad.iter().map(|v| get(*v, &val_map)).collect();
                     let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage);
                     let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
                     if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
@@ -2367,19 +2373,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, v]);
                             id
                         };
-                        let implicit = ir.stage == Stage::Pixel && lod.is_none();
+                        let implicit = ir.stage == Stage::Pixel && lod.is_none() && grad.is_empty();
                         let mut operands: Vec<u32> = Vec::new();
-                        let mask = if implicit {
+                        // image operands in mask-bit order: Bias, Lod, Grad, ConstOffset/Offset
+                        let mut mask = if implicit {
                             if let Some(bv) = bias {
                                 operands.push(fbits(&mut b, bv));
                                 0x1 // Bias
                             } else {
                                 0
                             }
+                        } else if !grad.is_empty() {
+                            let (dx, dy) = imgs.grad_operands(&mut b, &mut f32_consts, &s, &grad);
+                            operands.extend([dx, dy]);
+                            0x4 // Grad
                         } else {
                             operands.push(lod.map_or(c_f0, |l| fbits(&mut b, l)));
                             0x2 // Lod
                         };
+                        if let Some(o) = offset {
+                            let (m, id) = imgs.offset_operand(&mut b, &mut u32_consts, &s, o, offset_const);
+                            mask |= m;
+                            operands.push(id);
+                        }
                         let id = b.alloc_id();
                         let tt = imgs.texel_type(&mut b, &s);
                         if s.depth {
@@ -2410,9 +2426,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         z
                     }
                 }
-                IrOp::ImageGather4 { image, sampler, coords, component, dref } => {
+                IrOp::ImageGather4 { image, sampler, coords, component, dref, offset, lod } => {
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let dref = dref.map(|v| get(v, &val_map));
+                    let offset_const = offset.and_then(|o| match defs.get(&o) {
+                        Some(IrOp::ConstU32(c)) => Some(*c),
+                        _ => None,
+                    });
+                    let offset = offset.map(|v| get(v, &val_map));
+                    let lod_nonzero = lod.is_some_and(|l| !matches!(defs.get(&l), Some(IrOp::ConstU32(0))));
                     let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && s.info.spirv_dim == 1);
                     let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
                     if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
@@ -2420,15 +2442,36 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
                         let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &s, &guest);
                         let tt = imgs.texel_type(&mut b, &s);
+                        // gather operands: offsets (an explicit LOD needs ImageGatherBiasLodAMD:
+                        // a nonzero LOD is a gap, level 0 is what Vulkan gathers)
+                        let mut operands: Vec<u32> = Vec::new();
+                        let mut mask = 0u32;
+                        if lod_nonzero {
+                            gaps.insert("gather with a nonzero explicit LOD (level 0 used)".into());
+                        }
+                        if let Some(o) = offset {
+                            let (m, oid) = imgs.offset_operand(&mut b, &mut u32_consts, &s, o, offset_const);
+                            mask |= m;
+                            operands.push(oid);
+                        }
                         let id = b.alloc_id();
+                        let mut tail = Vec::new();
+                        if mask != 0 {
+                            tail.push(mask);
+                            tail.extend(&operands);
+                        }
                         if s.depth {
                             let d = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, d, dref.unwrap_or(c0)]);
-                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_DREF_GATHER, &[ty_v4f32, id, combined, coord, d]);
+                            let mut ops = vec![ty_v4f32, id, combined, coord, d];
+                            ops.extend(&tail);
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_DREF_GATHER, &ops);
                             id
                         } else {
                             let comp_c = get_const_u32(&mut b, &mut u32_consts, u32::from(*component));
-                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_GATHER, &[tt, id, combined, coord, comp_c]);
+                            let mut ops = vec![tt, id, combined, coord, comp_c];
+                            ops.extend(&tail);
+                            SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_GATHER, &ops);
                             imgs.texel_to_bits(&mut b, &s, id)
                         }
                     } else {

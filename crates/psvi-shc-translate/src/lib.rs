@@ -16,6 +16,7 @@ use psvi_shc_ir::{
 use std::collections::{BTreeSet, HashMap};
 
 pub mod mesh; // mesh/primitive stage (SHCMESH)
+mod image; // MIMG address operands (SHCBIND)
 
 /// Translation configuration supplied by the caller (stage, user data, workgroup size, etc.).
 #[derive(Clone, Debug)]
@@ -3238,7 +3239,7 @@ impl Translator<'_> {
                     false,
                     inst.image_r128,
                 );
-                let coords = self.read_mimg_coords(inst, 2);
+                let coords = self.mimg_texel_address(inst, false).coords; // SHCBIND
                 let val = self.read_vgpr(inst.dst.reg);
                 let cmp = if inst.opcode == Opcode::ImageAtomicCmpswap {
                     Some(self.read_vgpr(inst.dst.reg + 1))
@@ -5947,15 +5948,15 @@ impl Translator<'_> {
                     false,
                     inst.image_r128,
                 );
-                let coords = self.read_mimg_coords(inst, 2);
+                let addr = self.mimg_texel_address(inst, inst.opcode == Opcode::ImageLoadMip); // SHCBIND
                 let res = self.ir.emit(
                     bb,
                     IrType::Vec4F32,
                     Uniformity::Varying,
                     IrOp::ImageLoad {
                         image: img,
-                        coords,
-                        lod: None,
+                        coords: addr.coords,
+                        lod: addr.lod,
                     },
                 );
                 self.unpack_vec4_to_vgprs(inst.dst.reg, inst.dmask, res);
@@ -5973,7 +5974,7 @@ impl Translator<'_> {
                     inst.opcode == Opcode::ImageStoreMip,
                     inst.image_r128,
                 );
-                let coords = self.read_mimg_coords(inst, 2);
+                let addr = self.mimg_texel_address(inst, inst.opcode == Opcode::ImageStoreMip); // SHCBIND
                 let mut values = Vec::new();
                 for i in 0..inst.data_dwords {
                     values.push(self.read_vgpr(inst.dst.reg + i));
@@ -5984,8 +5985,8 @@ impl Translator<'_> {
                     Uniformity::Varying,
                     IrOp::ImageStore {
                         image: img,
-                        coords,
-                        lod: None,
+                        coords: addr.coords,
+                        lod: addr.lod,
                         values,
                     },
                 );
@@ -6009,7 +6010,7 @@ impl Translator<'_> {
                 if !self.ir.resources.sampled_pairs.contains(&(img, samp)) {
                     self.ir.resources.sampled_pairs.push((img, samp));
                 }
-                let coords = self.read_mimg_coords(inst, 2);
+                let addr = self.mimg_sample_address(inst); // SHCBIND
                 let res = self.ir.emit(
                     bb,
                     IrType::Vec4F32,
@@ -6017,10 +6018,12 @@ impl Translator<'_> {
                     IrOp::ImageSample {
                         image: img,
                         sampler: samp,
-                        coords,
-                        lod: None,
-                        bias: None,
-                        dref: None,
+                        coords: addr.coords,
+                        lod: addr.lod,
+                        bias: addr.bias,
+                        dref: addr.dref,
+                        offset: addr.offset,
+                        grad: addr.grad,
                     },
                 );
                 self.unpack_vec4_to_vgprs(inst.dst.reg, inst.dmask, res);
@@ -6044,13 +6047,8 @@ impl Translator<'_> {
                 if !self.ir.resources.sampled_pairs.contains(&(img, samp)) {
                     self.ir.resources.sampled_pairs.push((img, samp));
                 }
-                let coords = self.read_mimg_coords(inst, 2);
+                let addr = self.mimg_sample_address(inst); // SHCBIND
                 let component = inst.dmask.trailing_zeros().min(3) as u8;
-                let dref = if is_cmp {
-                    Some(self.read_vgpr(inst.src0.reg))
-                } else {
-                    None
-                };
                 let res = self.ir.emit(
                     bb,
                     IrType::Vec4F32,
@@ -6058,9 +6056,11 @@ impl Translator<'_> {
                     IrOp::ImageGather4 {
                         image: img,
                         sampler: samp,
-                        coords,
+                        coords: addr.coords,
                         component,
-                        dref,
+                        dref: addr.dref,
+                        offset: addr.offset,
+                        lod: addr.lod,
                     },
                 );
                 self.unpack_vec4_to_vgprs(inst.dst.reg, 0xf, res);
@@ -6120,7 +6120,7 @@ impl Translator<'_> {
                 if !self.ir.resources.sampled_pairs.contains(&(img, samp)) {
                     self.ir.resources.sampled_pairs.push((img, samp));
                 }
-                let coords = self.read_mimg_coords(inst, 2);
+                let coords = self.mimg_sample_address(inst).coords; // SHCBIND
                 let res = self.ir.emit(
                     bb,
                     IrType::Vec2U32,
@@ -6466,19 +6466,6 @@ impl Translator<'_> {
         let byte = self.compute_mubuf_byte_address(inst, buf);
         let two = self.const_u32(2);
         self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte, two))
-    }
-
-    fn read_mimg_coords(&mut self, inst: &Instruction, count: u32) -> Vec<ValueId> {
-        let mut coords = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let reg = if inst.image_nsa_dwords > 0 && i > 0 {
-                inst.image_nsa_addr[(i - 1) as usize]
-            } else {
-                inst.src0.reg + i
-            };
-            coords.push(self.read_vgpr(reg));
-        }
-        coords
     }
 
     fn unpack_vec4_to_vgprs(&mut self, dst_base: u32, dmask: u32, vec: ValueId) {

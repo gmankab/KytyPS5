@@ -40,6 +40,7 @@ pub mod numeric {
 
 /// Capabilities the image operations need.
 pub mod cap {
+    pub const IMAGE_GATHER_EXTENDED: u32 = 25;
     pub const STORAGE_IMAGE_MULTISAMPLE: u32 = 27;
     pub const STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
     pub const STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
@@ -529,6 +530,76 @@ impl ImageDecls {
             v[2] = hf;
         }
         self.construct(b, tf, &v)
+    }
+
+    /// Texel offset operand (PackedOffset, spirvEmitterImage.cpp:328-363): signed six-bit offsets
+    /// in the low bits of each byte, a 1D image's host row taking none. A constant becomes
+    /// ConstOffset (0x8), else Offset (0x10, ImageGatherExtended).
+    pub fn offset_operand(&mut self, b: &mut SpirvBuilder, u32c: &mut HashMap<u32, u32>, s: &ImageSlot, value: u32, constant: Option<u32>) -> (u32, u32) {
+        let ti = self.base.ty_i32;
+        let n = s.info.spatial as usize;
+        let mut comps: Vec<u32> = Vec::with_capacity(n + 1);
+        let const_i = |b: &mut SpirvBuilder, v: i32| {
+            let id = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ti, id, v as u32]);
+            id
+        };
+        if let Some(c) = constant {
+            for i in 0..n {
+                let bits = (c >> (i * 8)) & 0x3f;
+                comps.push(const_i(b, (bits ^ 0x20) as i32 - 0x20));
+            }
+            if s.info.one_dim {
+                comps.insert(1, const_i(b, 0));
+            }
+            let ty = self.vec(b, ti, comps.len() as u32);
+            let id = b.alloc_id();
+            let mut ops = vec![ty, id];
+            ops.extend(&comps);
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_COMPOSITE, &ops);
+            return (0x8, id);
+        }
+        self.caps.insert(cap::IMAGE_GATHER_EXTENDED);
+        let packed = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ti, packed, value]);
+        let six = cu(b, u32c, self.base.ty_u32, 6);
+        for i in 0..n {
+            let at = cu(b, u32c, self.base.ty_u32, 8 * i as u32);
+            let id = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_S_EXTRACT, &[ti, id, packed, at, six]);
+            comps.push(id);
+        }
+        if s.info.one_dim {
+            comps.insert(1, const_i(b, 0));
+        }
+        (0x10, self.construct(b, ti, &comps))
+    }
+
+    /// Derivative operands (Grad, 0x4): d/dx and d/dy over the spatial components, a 1D image's
+    /// host row with zero derivative.
+    pub fn grad_operands(&mut self, b: &mut SpirvBuilder, f32c: &mut HashMap<u32, u32>, s: &ImageSlot, grad: &[u32]) -> (u32, u32) {
+        let n = s.info.spatial as usize;
+        let tf = self.base.ty_f32;
+        let fz = self.cf(b, f32c, 0.0);
+        let half = |b: &mut SpirvBuilder, this: &mut Self, first: usize| {
+            let mut v: Vec<u32> = (0..n)
+                .map(|i| match grad.get(first + i) {
+                    Some(&g) => {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[tf, id, g]);
+                        id
+                    }
+                    None => fz,
+                })
+                .collect();
+            if s.info.one_dim {
+                v.insert(1, fz);
+            }
+            this.construct(b, tf, &v)
+        };
+        let dx = half(b, self, 0);
+        let dy = half(b, self, n);
+        (dx, dy)
     }
 
     pub fn construct(&mut self, b: &mut SpirvBuilder, scalar: u32, v: &[u32]) -> u32 {
