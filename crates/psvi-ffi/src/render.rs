@@ -13,7 +13,9 @@
 //!   brings the loaded GPU-written ranges back from the renderer's arena (written back into
 //!   guest memory, as a GPU writes unified memory), resolves it again over those bytes and
 //!   renders it only when the new walk no longer depends on GPU-written memory; ranges whose
-//!   producers did not render this frame are refused. The offline-only shortcuts (late-memory
+//!   producers did not render this frame are refused, unless no op of this frame wrote them
+//!   and no (carried) taint covers them (an earlier frame's rendered bytes in the persistent
+//!   arena; needs `PSVI_RENDER_TAINT_CARRY` 1 or strict). The offline-only shortcuts (late-memory
 //!   re-resolve, oracle module checks, trace seeds) do not exist here.
 //! - `PSVI_RENDER_HEAP=1`: the image heap through a live heap slot (set 1, slot arena, mirror
 //!   batches per resolve call, residency in the renderer); off: heap ops are refused.
