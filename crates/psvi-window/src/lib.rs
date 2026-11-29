@@ -7,12 +7,16 @@
 //! the process). [`WindowPresenter`] then owns a `psvi_vk::Context` with platform surfaces, a
 //! surface for that window and a swapchain, all on a presenter thread of its own.
 //!
-//! No rendering stage is attached yet, so each title flip presents a **diagnostic frame** built
-//! on the CPU into a small canvas, uploaded and blitted (nearest) to the window: no shaders, so
-//! this is tier-1 GPU work (copy + blit only). The frame visibly animates at the title's flip
-//! rate (see [`draw`] for the layout). Flips arrive through [`WindowPresenter::frame`], which
-//! never blocks: the newest frame wins, so a slow present can never stall the caller (the
-//! complete stage).
+//! Without a rendering stage each title flip presents a **diagnostic frame** built on the CPU
+//! into a small canvas, uploaded and blitted (nearest) to the window: no shaders, so this is
+//! tier-1 GPU work (copy + blit only). The frame visibly animates at the title's flip rate (see
+//! [`draw`] for the layout). Flips arrive through [`WindowPresenter::frame`], which never blocks:
+//! the newest frame wins, so a slow present can never stall the caller (the complete stage).
+//!
+//! With live rendering the presenter runs on the RENDERING device
+//! ([`WindowPresenter::start_shared`]: the renderer's `Context`, created with platform surfaces)
+//! and [`WindowPresenter::image`] presents the image the title flipped, as the renderer produced
+//! it (RGBA8, already converted), scaled to the window (linear blit). Copy + blit only.
 
 #![deny(unsafe_code)]
 
@@ -87,6 +91,9 @@ pub struct PresenterStats {
     pub width: AtomicU64,
     pub height: AtomicU64,
     pub running: AtomicBool,
+    /// Rendered images handed over / presented.
+    pub images_in: AtomicU64,
+    pub images_presented: AtomicU64,
 }
 
 /// What the presenter thread reports once at start.
@@ -104,12 +111,26 @@ enum Msg {
     Stop,
 }
 
+/// A rendered image to present: tightly packed RGBA8 rows (`width * height * 4` bytes).
+#[derive(Clone, Debug, Default)]
+pub struct ImageFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// What waits in the presenter's slot.
+enum Pending {
+    Diag(DiagFrame),
+    Image(ImageFrame),
+}
+
 /// The presenter: a thread with its own Vulkan device presenting into the window.
 pub struct WindowPresenter {
     tx: SyncSender<Msg>,
     /// The newest frame not yet taken by the presenter thread (newest wins: a frame handed
     /// over while one waits replaces it; the replaced one counts as dropped).
-    pending: Arc<Mutex<Option<DiagFrame>>>,
+    pending: Arc<Mutex<Option<Pending>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     pub stats: Arc<PresenterStats>,
     pub info: StartInfo,
@@ -165,7 +186,7 @@ fn make_surface(ctx: &Context, w: NativeWindow) -> Result<Surface, Error> {
 }
 
 struct Gpu {
-    ctx: Context,
+    ctx: Arc<Context>,
     surface: Arc<Surface>,
     swapchain: Option<Swapchain>,
     desc: SwapchainDesc,
@@ -174,6 +195,11 @@ struct Gpu {
     pool: CommandPool,
     slot: usize,
     canvas_fresh: bool,
+    /// Rendered-image path: the frame image (RGBA8, the image's size) and its upload buffers.
+    frame_img: Option<(Image, u32, u32)>,
+    frame_fresh: bool,
+    frame_staging: Vec<(Buffer, u64)>,
+    frame_slot: usize,
 }
 
 fn choose_desc(surface: &Surface, low_latency: bool, old: Option<&SwapchainDesc>) -> Result<SwapchainDesc, Error> {
@@ -213,7 +239,7 @@ fn choose_desc(surface: &Surface, low_latency: bool, old: Option<&SwapchainDesc>
 
 impl Gpu {
     fn new(w: NativeWindow, cfg: &PresenterConfig) -> Result<Self, Error> {
-        let ctx = Context::with_options(
+        let ctx = Arc::new(Context::with_options(
             &ContextConfig {
                 app_name: "psvi-window".into(),
                 policy: if cfg.real_gpu {
@@ -233,7 +259,12 @@ impl Gpu {
                 },
                 ..DeviceOptions::default()
             },
-        )?;
+        )?);
+        Self::on(ctx, w, cfg)
+    }
+
+    /// On an existing context (the rendering device; it must have platform surfaces).
+    fn on(ctx: Arc<Context>, w: NativeWindow, cfg: &PresenterConfig) -> Result<Self, Error> {
         let surface = Arc::new(make_surface(&ctx, w)?);
         if !surface.supported()? {
             return Err(Error::Setup("the queue cannot present to this surface".into()));
@@ -241,7 +272,7 @@ impl Gpu {
         let desc = choose_desc(&surface, cfg.low_latency, None)?;
         let swapchain = Some(Swapchain::new(&ctx, &surface, &desc, None)?);
         let canvas = Image::new(
-            &ctx,
+            &*ctx,
             &ImageDesc::new_2d(
                 "psvi-diag-canvas",
                 vk::Format::R8G8B8A8_UNORM,
@@ -254,7 +285,7 @@ impl Gpu {
         for _ in 0..3 {
             staging.push((
                 Buffer::new(
-                    &ctx,
+                    &*ctx,
                     &BufferDesc {
                         name: "psvi-diag-staging",
                         size: u64::from(CANVAS_W * CANVAS_H * 4),
@@ -276,7 +307,171 @@ impl Gpu {
             pool,
             slot: 0,
             canvas_fresh: true,
+            frame_img: None,
+            frame_fresh: true,
+            frame_staging: Vec::new(),
+            frame_slot: 0,
         })
+    }
+
+    /// Uploads a rendered image and presents it scaled to the window (linear blit).
+    /// `Ok(false)`: the swapchain needs recreating.
+    #[allow(clippy::too_many_lines)]
+    fn present_image(&mut self, f: &ImageFrame) -> Result<bool, Error> {
+        let (iw, ih) = (f.width.max(1), f.height.max(1));
+        let bytes = u64::from(iw) * u64::from(ih) * 4;
+        if f.rgba.len() as u64 != bytes {
+            return Err(Error::Setup("image frame size does not match its extent".into()));
+        }
+        // (Re)create the frame image and its staging buffers on a size change.
+        if self.frame_img.as_ref().is_none_or(|(_, w, h)| (*w, *h) != (iw, ih)) {
+            let last = self.ctx.queue().timeline().last_submitted();
+            self.ctx.queue().wait(last, WAIT)?;
+            self.frame_img = Some((
+                Image::new(
+                    &*self.ctx,
+                    &ImageDesc::new_2d(
+                        "psvi-present-frame",
+                        vk::Format::R8G8B8A8_UNORM,
+                        iw,
+                        ih,
+                        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+                    ),
+                )?,
+                iw,
+                ih,
+            ));
+            self.frame_fresh = true;
+            self.frame_staging.clear();
+            for _ in 0..2 {
+                self.frame_staging.push((
+                    Buffer::new(
+                        &*self.ctx,
+                        &BufferDesc {
+                            name: "psvi-present-staging",
+                            size: bytes,
+                            usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                            class: MemoryClass::Upload,
+                        },
+                    )?,
+                    0,
+                ));
+            }
+            self.frame_slot = 0;
+        }
+        {
+            let (buf, last) = &mut self.frame_staging[self.frame_slot];
+            if *last != 0 {
+                self.ctx.queue().wait(*last, WAIT)?;
+            }
+            buf.mapped_mut(0, bytes)?.copy_from_slice(&f.rgba);
+            buf.flush_range(0, bytes)?;
+        }
+        let Some(sc) = self.swapchain.as_mut() else {
+            return Ok(false);
+        };
+        let frame = match sc.acquire(WAIT)? {
+            Acquired::Image(fr) => fr,
+            Acquired::Timeout => return Ok(true),
+            Acquired::OutOfDate | Acquired::SurfaceLost | Acquired::Unknown(_) => return Ok(false),
+        };
+        let img = Arc::clone(&sc.images()[frame.index as usize]);
+        let Some((fimg, _, _)) = self.frame_img.as_ref() else {
+            return Ok(false);
+        };
+        let (buf, last) = &mut self.frame_staging[self.frame_slot];
+        let mut r = self.pool.begin_primary()?;
+        let old = if self.frame_fresh {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
+        r.barrier(
+            &[],
+            &[],
+            &[
+                ImageBarrier::new(fimg, old, vk::ImageLayout::TRANSFER_DST_OPTIMAL, FROM_ANY),
+                ImageBarrier::new(&img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, FROM_ANY),
+            ],
+        )?;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        r.copy_buffer_to_image(
+            buf,
+            fimg,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: layers,
+                image_offset: vk::Offset3D::default(),
+                image_extent: vk::Extent3D {
+                    width: iw,
+                    height: ih,
+                    depth: 1,
+                },
+            }],
+        )?;
+        r.barrier(
+            &[],
+            &[],
+            &[ImageBarrier::new(
+                fimg,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                XFER,
+            )],
+        )?;
+        let (w, h) = self.desc.extent;
+        r.blit_image(
+            fimg,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            &img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[vk::ImageBlit {
+                src_subresource: layers,
+                src_offsets: [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: iw as i32,
+                        y: ih as i32,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: layers,
+                dst_offsets: [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: w as i32,
+                        y: h as i32,
+                        z: 1,
+                    },
+                ],
+            }],
+            vk::Filter::LINEAR,
+        )?;
+        r.barrier(
+            &[],
+            &[],
+            &[ImageBarrier::new(
+                &img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                TO_PRESENT,
+            )],
+        )?;
+        let list = r.finish()?;
+        let v = self.ctx.queue().submit(Batch::new().with(list).presenting(&frame))?;
+        *last = v;
+        self.frame_fresh = false;
+        self.frame_slot = (self.frame_slot + 1) % self.frame_staging.len();
+        let p = self.ctx.queue().present(sc, frame)?;
+        Ok(matches!(p, Presented::Ok))
     }
 
     fn recreate(&mut self, cfg: &PresenterConfig) -> Result<(), Error> {
@@ -408,15 +603,26 @@ impl WindowPresenter {
     /// Creates PSVI's device, the surface on `w` and the swapchain (on the presenter thread);
     /// returns once the first swapchain exists, or the setup error.
     pub fn start(w: NativeWindow, cfg: PresenterConfig) -> Result<Self, Error> {
+        Self::spawn(w, cfg, None)
+    }
+
+    /// Like [`Self::start`], on an existing context (the rendering device, created with
+    /// `SurfaceSupport::Platform`): rendered images are presented from the device that made them.
+    /// The presenter shares the context's queue (submissions are serialised by psvi-vk).
+    pub fn start_shared(w: NativeWindow, ctx: Arc<Context>, cfg: PresenterConfig) -> Result<Self, Error> {
+        Self::spawn(w, cfg, Some(ctx))
+    }
+
+    fn spawn(w: NativeWindow, cfg: PresenterConfig, ctx: Option<Arc<Context>>) -> Result<Self, Error> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(1);
         let (itx, irx) = std::sync::mpsc::channel::<Result<StartInfo, String>>();
         let stats = Arc::new(PresenterStats::default());
         let st = stats.clone();
-        let pending: Arc<Mutex<Option<DiagFrame>>> = Arc::default();
+        let pending: Arc<Mutex<Option<Pending>>> = Arc::default();
         let pend = pending.clone();
         let thread = std::thread::Builder::new()
             .name("psvi-present".into())
-            .spawn(move || run(w, cfg, rx, itx, st, pend))
+            .spawn(move || run(w, cfg, ctx, rx, itx, st, pend))
             .map_err(|e| Error::Setup(e.to_string()))?;
         match irx.recv() {
             Ok(Ok(info)) => Ok(Self {
@@ -439,6 +645,20 @@ impl WindowPresenter {
 
     /// Hands a frame to the presenter; never blocks (a frame still waiting is replaced).
     pub fn frame(&self, f: DiagFrame) {
+        if self.stats.images_in.load(Relaxed) > 0 {
+            // A rendered image is being shown: diagnostic frames no longer replace it.
+            return;
+        }
+        self.offer(Pending::Diag(f));
+    }
+
+    /// Hands a rendered image to the presenter; never blocks (newest wins, like [`Self::frame`]).
+    pub fn image(&self, f: ImageFrame) {
+        self.stats.images_in.fetch_add(1, Relaxed);
+        self.offer(Pending::Image(f));
+    }
+
+    fn offer(&self, f: Pending) {
         self.stats.frames_in.fetch_add(1, Relaxed);
         let replaced = match self.pending.lock() {
             Ok(mut p) => p.replace(f).is_some(),
@@ -473,12 +693,17 @@ impl Drop for WindowPresenter {
 fn run(
     w: NativeWindow,
     cfg: PresenterConfig,
+    ctx: Option<Arc<Context>>,
     rx: Receiver<Msg>,
     info: std::sync::mpsc::Sender<Result<StartInfo, String>>,
     st: Arc<PresenterStats>,
-    pending: Arc<Mutex<Option<DiagFrame>>>,
+    pending: Arc<Mutex<Option<Pending>>>,
 ) {
-    let mut gpu = match Gpu::new(w, &cfg) {
+    let made = match ctx {
+        Some(c) => Gpu::on(c, w, &cfg),
+        None => Gpu::new(w, &cfg),
+    };
+    let mut gpu = match made {
         Ok(g) => g,
         Err(e) => {
             let _ = info.send(Err(e.to_string()));
@@ -500,9 +725,16 @@ fn run(
         st.height.store(u64::from(gpu.desc.extent.1), Relaxed);
         let mut tries = 0;
         loop {
-            match gpu.present(&f) {
+            let r = match &f {
+                Pending::Diag(d) => gpu.present(d),
+                Pending::Image(i) => gpu.present_image(i),
+            };
+            match r {
                 Ok(true) => {
                     st.presented.fetch_add(1, Relaxed);
+                    if matches!(f, Pending::Image(_)) {
+                        st.images_presented.fetch_add(1, Relaxed);
+                    }
                     break;
                 }
                 Ok(false) if tries < 2 => {

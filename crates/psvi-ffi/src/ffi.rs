@@ -89,17 +89,15 @@ pub unsafe extern "C" fn psvi_ffi_create(
         let timeline = unsafe { psvi_backend::ffi::VtTimeline::new(h) };
         let mem = std::sync::Arc::new(LiveMemory::new(timeline, cfg.view));
         let drive_host = if cfg.mode == crate::Mode::Drive {
-            // SAFETY: caller contract (null checked).
-            let Some(d) = (unsafe { drive.as_ref() }).copied() else {
+            if drive.is_null() {
                 log.line("PSVI: drive mode without a drive table");
                 return None;
-            };
-            if d.version != crate::drive::DRIVE_TABLE_VERSION
-                || d.size as usize != size_of::<crate::drive::DriveVTable>()
-            {
-                log.line("PSVI: drive table version or size mismatch");
-                return None;
             }
+            // SAFETY: caller contract: `drive` points to a table of the size it declares.
+            let Some(d) = (unsafe { crate::drive::DriveVTable::read(drive) }) else {
+                log.line("PSVI: drive table version or size mismatch (versions 1 and 2 are accepted)");
+                return None;
+            };
             // SAFETY: caller contract: callbacks valid and callable from any thread until destroy.
             Some(unsafe { crate::drive::DriveHost::new(d, mem.clone()) })
         } else {
@@ -181,6 +179,55 @@ pub unsafe extern "C" fn psvi_ffi_shader(
     if let Some(c) = unsafe { ctx_ref(ctx) } {
         guarded(|| c.rt.intake().shader(addr, shader_type, code_bytes));
     }
+}
+
+/// Interface v5: a shader registration with its full record (user-data header, input
+/// semantics, scratch size). Takes the place of `psvi_ffi_shader` for that registration.
+///
+/// # Safety
+/// `ctx` null or live; `record` null or valid for `(*record).size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_shader_record(
+    ctx: *const PsviFfi,
+    record: *const crate::abi::PsviShaderRecord,
+) {
+    // SAFETY: caller contract.
+    let (Some(c), Some(r)) = (unsafe { ctx_ref(ctx) }, unsafe { record.as_ref() }) else {
+        return;
+    };
+    if r.size as usize != size_of::<crate::abi::PsviShaderRecord>() {
+        return;
+    }
+    let r = *r;
+    guarded(|| c.rt.intake().shader_record(r));
+}
+
+/// Interface v5: the census of the guest's direct-memory mappings (guest address, length,
+/// direct-memory offset): the memory identity of aliased memory. Replaces the previous census.
+///
+/// # Safety
+/// `ctx` null or live; `ranges` valid for `count` entries (or null with `count` 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_phys_census(
+    ctx: *const PsviFfi,
+    ranges: *const crate::abi::PsviPhysRange,
+    count: usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return status::BAD_ARG;
+    };
+    if ranges.is_null() && count != 0 || count > 1 << 22 {
+        return status::BAD_ARG;
+    }
+    let v = if count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: caller contract.
+        unsafe { std::slice::from_raw_parts(ranges, count) }.to_vec()
+    };
+    guarded(|| c.rt.intake().phys_census(v));
+    status::OK
 }
 
 /// Switches the observer on (non-zero) or off. Off: hooks return at once. On again: the scan
@@ -368,7 +415,15 @@ pub unsafe extern "C" fn psvi_ffi_attach_window(ctx: *const PsviFfi, w: *const P
             real_gpu: w.flags & 2 == 0,
             low_latency: true,
         };
-        match psvi_window::WindowPresenter::start(native, cfg) {
+        #[cfg(feature = "render")]
+        let started = match d.render_ctx.get() {
+            // Live rendering: present from the device that renders (one device, one queue).
+            Some(ctx) => psvi_window::WindowPresenter::start_shared(native, ctx.clone(), cfg),
+            None => psvi_window::WindowPresenter::start(native, cfg),
+        };
+        #[cfg(not(feature = "render"))]
+        let started = psvi_window::WindowPresenter::start(native, cfg);
+        match started {
             Ok(p) => {
                 c.rt.log(&format!("PSVI: window attached: {:?}", p.info));
                 let _ = d.window.set(p);

@@ -39,6 +39,8 @@ mod cputime;
 pub mod drive;
 pub mod drive_run;
 pub mod render;
+#[cfg(feature = "render")]
+pub mod live;
 pub mod engine;
 mod ffi;
 pub mod hist;
@@ -216,6 +218,8 @@ impl Runtime {
         log: HostLog,
         drive: Option<drive::DriveHost>,
     ) -> Result<Self, Error> {
+        #[cfg(feature = "render")]
+        let mut render_on: Option<(render::RenderConfig, Arc<psvi_vk::Context>)> = None;
         if cfg.mode == Mode::Drive {
             if drive.is_none() {
                 return Err(Error::Config("drive mode needs the drive table".into()));
@@ -232,6 +236,22 @@ impl Runtime {
                         );
                         log.line(&msg);
                         return Err(Error::Config(msg));
+                    }
+                    #[cfg(feature = "render")]
+                    {
+                        let ctx = live::make_context(&rc).map_err(|e| {
+                            let msg = format!("PSVI_RENDER=1: rendering device: {e}");
+                            log.line(&msg);
+                            Error::Config(msg)
+                        })?;
+                        log.line(&format!(
+                            "PSVI: live rendering ON: device {} ({}), validation {}, out {}",
+                            ctx.caps().device_name,
+                            ctx.caps().driver_name,
+                            rc.validation,
+                            rc.out.display()
+                        ));
+                        render_on = Some((rc, Arc::new(ctx)));
                     }
                 }
             }
@@ -251,6 +271,11 @@ impl Runtime {
         mem.view_on.store(cfg.view, Relaxed);
         let published = Arc::new(Mutex::new(Published::default()));
         let drive = drive.map(Arc::new);
+        #[cfg(feature = "render")]
+        if let (Some(d), Some((_, ctx))) = (drive.as_ref(), render_on.as_ref()) {
+            // The window presenter (attached later) presents from this device.
+            let _ = d.render_ctx.set(Arc::clone(ctx));
+        }
         #[cfg(target_os = "linux")]
         let coh = drive
             .is_some()
@@ -267,6 +292,8 @@ impl Runtime {
             drive: drive.clone(),
             #[cfg(target_os = "linux")]
             coh: coh.clone(),
+            #[cfg(feature = "render")]
+            render: render_on,
         };
         let (fi, flog, fdrive) = (intake.clone(), log, cfg_drive);
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));

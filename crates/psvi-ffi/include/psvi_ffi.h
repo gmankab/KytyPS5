@@ -37,8 +37,12 @@
 extern "C" {
 #endif
 
-#define PSVI_FFI_ABI_VERSION 4u
-#define PSVI_DRIVE_TABLE_VERSION 1u
+/* 5 (additive over 4): psvi_ffi_shader_record (the full registration record resolve needs), psvi_ffi_phys_census
+ * (direct-memory mappings: memory identity) and drive table
+ * version 2 (flip_buffer: the display buffer behind a flip). A version-1 drive table (72 bytes) is still
+ * accepted; a v5 host loads a v4 library by passing the version-1 table and psvi_ffi_shader. */
+#define PSVI_FFI_ABI_VERSION 5u
+#define PSVI_DRIVE_TABLE_VERSION 2u
 #define PSVI_HOST_TABLE_VERSION 2u
 
 #define PSVI_FFI_OK 0
@@ -85,6 +89,22 @@ typedef void (*PsviDriveFlipFn)(const void* ctx, uint32_t queue, uint32_t handle
                                 uint64_t flip_arg);
 typedef int32_t (*PsviDriveWaitFlipFn)(const void* ctx, int32_t buffer_index, uint64_t label); /* 1 = safe */
 
+/* Version 2 (interface v5): what the video-out registration says about display buffer (handle, index). */
+typedef struct PsviFlipBuffer {
+	uint32_t size;              /* sizeof(PsviFlipBuffer), set by the host */
+	uint32_t vk_format;         /* VkFormat of the pixels as the presenter reads them */
+	uint64_t address;           /* guest address of the pixels */
+	uint64_t metadata_address;  /* DCC metadata, 0 = uncompressed */
+	uint32_t width;
+	uint32_t height;
+	uint32_t guest_format;      /* the GPU's buffer format */
+	uint32_t bytes_per_element;
+	uint32_t flags;             /* bit 0: DCC-compressed */
+	uint32_t reserved;
+} PsviFlipBuffer;
+/* Fills *out for the display buffer (handle, buffer_index); returns 1 when filled, 0 when unknown. */
+typedef int32_t (*PsviDriveFlipBufferFn)(const void* ctx, uint32_t handle, int32_t buffer_index, PsviFlipBuffer* out);
+
 typedef struct PsviDriveVTable {
 	uint32_t              size;    /* sizeof(PsviDriveVTable) */
 	uint32_t              version; /* PSVI_DRIVE_TABLE_VERSION */
@@ -96,7 +116,24 @@ typedef struct PsviDriveVTable {
 	PsviDriveInterruptFn  interrupt;      /* optional */
 	PsviDriveFlipFn       flip;           /* required */
 	PsviDriveWaitFlipFn   wait_flip_done; /* required */
+	PsviDriveFlipBufferFn flip_buffer;    /* version 2; optional (NULL: live rendering cannot present) */
 } PsviDriveVTable;
+#define PSVI_DRIVE_TABLE_V1_SIZE 72u
+
+/* Interface v5: a shader registration (sceAgcCreateShader) with everything resolve needs. Replaces
+ * psvi_ffi_shader for a v5 library (call one of the two per registration). Rare (shader creation), may take a
+ * short lock. */
+typedef struct PsviShaderRecord {
+	uint32_t size;                /* sizeof(PsviShaderRecord) */
+	uint32_t shader_type;         /* ShaderBinaryType */
+	uint64_t code_address;        /* guest address of the code */
+	uint64_t user_data;           /* guest pointer to the ShaderUserData header, 0 = none */
+	uint64_t input_semantics;     /* guest pointer to the input semantics, 0 = none */
+	uint32_t num_input_semantics;
+	uint32_t code_size_bytes;
+	uint32_t scratch_size_dwords;
+	uint32_t reserved;
+} PsviShaderRecord;
 
 typedef struct PsviFfiCounters {
 	uint64_t events_enqueued;
@@ -141,6 +178,18 @@ void psvi_ffi_release(const PsviFfi* ctx, uint64_t rewind, uint32_t exposed_dwor
 void psvi_ffi_flip(const PsviFfi* ctx, uint64_t flip);
 void psvi_ffi_suspend_point(const PsviFfi* ctx);
 void psvi_ffi_shader(const PsviFfi* ctx, uint64_t addr, uint32_t shader_type, uint32_t code_bytes);
+void psvi_ffi_shader_record(const PsviFfi* ctx, const PsviShaderRecord* record); /* v5 */
+/* Interface v5: census of the guest's direct-memory mappings (memory identity of aliased memory: one physical
+ * page mapped at several guest addresses). Each call replaces the previous census; send it once the title mapped
+ * its pools and again when mappings change. Returns PSVI_FFI_OK. */
+typedef struct PsviPhysRange {
+	uint64_t va;          /* guest address */
+	uint64_t len;
+	uint64_t phys;        /* offset in direct memory */
+	uint32_t prot;
+	uint32_t memory_type;
+} PsviPhysRange;
+int32_t psvi_ffi_phys_census(const PsviFfi* ctx, const PsviPhysRange* ranges, size_t count);
 
 /* Drive mode (version 3): PSVI's own Vulkan device presents into the emulator's window, one diagnostic frame per
  * title flip. The emulator releases its own swapchain on that window first (one live swapchain per native window).
@@ -207,13 +256,19 @@ void psvi_ffi_destroy(PsviFfi* ctx);
 } /* extern "C" */
 static_assert(sizeof(PsviHostVTable) == 40, "PsviHostVTable layout");
 static_assert(sizeof(PsviFfiCounters) == 24 * 8, "PsviFfiCounters layout");
-static_assert(sizeof(PsviDriveVTable) == 72, "PsviDriveVTable layout");
+static_assert(sizeof(PsviDriveVTable) == 80, "PsviDriveVTable layout");
+static_assert(sizeof(PsviFlipBuffer) == 48, "PsviFlipBuffer layout");
+static_assert(sizeof(PsviShaderRecord) == 48, "PsviShaderRecord layout");
+static_assert(sizeof(PsviPhysRange) == 32, "PsviPhysRange layout");
 static_assert(sizeof(PsviWindow) == 32, "PsviWindow layout");
 static_assert(sizeof(PsviLockEntry) == 64, "PsviLockEntry layout");
 #else
 _Static_assert(sizeof(PsviHostVTable) == 40, "PsviHostVTable layout");
 _Static_assert(sizeof(PsviFfiCounters) == 24 * 8, "PsviFfiCounters layout");
-_Static_assert(sizeof(PsviDriveVTable) == 72, "PsviDriveVTable layout");
+_Static_assert(sizeof(PsviDriveVTable) == 80, "PsviDriveVTable layout");
+_Static_assert(sizeof(PsviFlipBuffer) == 48, "PsviFlipBuffer layout");
+_Static_assert(sizeof(PsviShaderRecord) == 48, "PsviShaderRecord layout");
+_Static_assert(sizeof(PsviPhysRange) == 32, "PsviPhysRange layout");
 _Static_assert(sizeof(PsviWindow) == 32, "PsviWindow layout");
 _Static_assert(sizeof(PsviLockEntry) == 64, "PsviLockEntry layout");
 #endif

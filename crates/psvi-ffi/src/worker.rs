@@ -50,6 +50,9 @@ pub struct Worker {
     pub drive: Option<Arc<crate::drive::DriveHost>>,
     #[cfg(target_os = "linux")]
     pub coh: Option<Arc<crate::coh_audit::CohAudit>>,
+    /// Drive mode with `PSVI_RENDER=1`: the live renderer's settings and its device.
+    #[cfg(feature = "render")]
+    pub render: Option<(crate::render::RenderConfig, Arc<psvi_vk::Context>)>,
 }
 
 /// The backend owns its memory as a box; this shares the live adapter with the worker.
@@ -159,7 +162,7 @@ struct Mark {
     at_s: f64,
 }
 
-struct Run {
+struct Run<'r> {
     pipe: Pipe,
     /// Counters of pipelines replaced by a reset.
     retired: Counters,
@@ -185,7 +188,7 @@ struct Run {
     records: u64,
     capture: Option<Capture>,
     /// Drive mode: resolve + complete after each scanned batch.
-    drive: Option<crate::drive_run::DriveRun>,
+    drive: Option<crate::drive_run::DriveRun<'r>>,
     affinity: crate::affinity::Affinity,
     /// Coherence audit: the chunk pool was found and sent.
     pool_sent: bool,
@@ -278,6 +281,32 @@ impl Worker {
 
     pub fn run(self) {
         let _ = self.intake.consumer.set(std::thread::current());
+        #[cfg(feature = "render")]
+        if let (Some(host), Some((rc, ctx))) = (self.drive.clone(), self.render.clone()) {
+            // Live rendering: the device scope, the compile service, the walker guard and the
+            // renderer live on this thread's stack for the whole loop.
+            let r = crate::live::with_live(
+                &rc,
+                &ctx,
+                host,
+                self.intake.clone(),
+                self.mem.clone(),
+                self.log,
+                |side| self.run_loop(side),
+            );
+            if let Err(e) = r {
+                // Setup failed after the preflight passed: the title must not run unrendered
+                // without saying so (fail loud, REVIEW-2 D5).
+                let msg = format!("live rendering setup failed: {e}");
+                self.log.line(&format!("PSVI-FATAL {msg}"));
+                self.intake.set_fatal(msg);
+            }
+            return;
+        }
+        self.run_loop(None);
+    }
+
+    fn run_loop<'r>(&self, render: Option<Box<dyn crate::drive_run::RenderSide + 'r>>) {
         let perf = if self.cfg.perf { Perf::new() } else { None };
         let drive_mode = self.drive.is_some();
         // Drive mode: always the backend pipeline; verification outputs only if asked for.
@@ -314,15 +343,24 @@ impl Worker {
             affinity: crate::affinity::Affinity::new(self.cfg.affinity),
             pool_sent: false,
             drive: self.drive.as_ref().map(|h| {
-                crate::drive_run::DriveRun::new(
+                let d = crate::drive_run::DriveRun::new(
                     h.clone(),
                     self.intake.gate.clone(),
                     self.cfg.complete.clone(),
-                )
+                );
+                match render {
+                    Some(side) => d.with_render(side),
+                    None => d,
+                }
             }),
         };
         if drive_mode {
-            self.log.line("PSVI: drive mode: PSVI completes the title's command stream (null rendering)");
+            let rendering = r.drive.as_ref().is_some_and(|d| d.rendering());
+            self.log.line(if rendering {
+                "PSVI: drive mode: PSVI completes the title's command stream and RENDERS it (PSVI_RENDER=1)"
+            } else {
+                "PSVI: drive mode: PSVI completes the title's command stream (null rendering)"
+            });
         }
         r.last.perf = r.perf.as_ref().map(Perf::read).unwrap_or_default();
         let interval = Duration::from_secs_f64(self.cfg.report_seconds.max(0.5));
@@ -413,6 +451,22 @@ impl Worker {
             {
                 self.log.line(&w);
             }
+            // Live rendering, queue empty: submit what the renderer holds, then wait (bounded)
+            // for the GPU work the FIFO head's host ops are gated on.
+            if let Some(d) = r.drive.as_mut()
+                && d.rendering()
+            {
+                d.pump(true, false);
+                if d.gpu_wait_value().is_some() {
+                    d.wait_gpu(Duration::from_millis(2));
+                    d.pump(true, false);
+                    if Instant::now() >= *next_report {
+                        self.report(r, false);
+                        *next_report += interval;
+                    }
+                    continue;
+                }
+            }
             let now = Instant::now();
             if now >= *next_report {
                 self.report(r, false);
@@ -443,7 +497,7 @@ impl Worker {
             {
                 // Retry the blocked head: woken by an event, or the back-off ran out.
                 let by_timer = t.elapsed() >= limit;
-                d.drain(by_timer);
+                d.pump(true, by_timer);
             }
         }
     }
@@ -894,6 +948,23 @@ impl Worker {
         if let (Some(d), Pipe::Backend(b)) = (r.drive.as_mut(), &mut r.pipe) {
             let outs = b.take_outputs();
             let first = batch.first().map_or_else(Instant::now, |(_, at)| *at);
+            if d.rendering() {
+                // Registrations of this batch before its segments (registration is additive).
+                for (e, _) in batch.iter() {
+                    if e.event_kind() == EventKind::ShaderRegistration {
+                        let rec = self.intake.shader_record_of(e.addr).unwrap_or(
+                            crate::abi::PsviShaderRecord {
+                                size: 48,
+                                shader_type: u32::from(e.queue),
+                                code_address: e.addr,
+                                code_size_bytes: e.aux as u32,
+                                ..Default::default()
+                            },
+                        );
+                        d.shader(rec);
+                    }
+                }
+            }
             d.push_segments(outs, first);
             let frame_end = batch
                 .iter()
@@ -901,7 +972,7 @@ impl Worker {
             if frame_end {
                 d.push_suspend();
             }
-            d.drain(false);
+            d.pump(self.intake.pending() == 0, false);
             #[cfg(target_os = "linux")]
             if let Some(c) = &self.coh {
                 for (e, _) in batch.iter() {
@@ -1101,6 +1172,14 @@ impl Worker {
             per(s.rbw_segments - l.rbw_segments, frames),
         );
         self.log.line(&line);
+        // A label whose value is still the title's placeholder was released before the title
+        // filled it in: in drive mode PSVI would write a wrong value (loud, every interval).
+        let ph = c.get(C::PlaceholderLabels);
+        if ph > 0 && r.drive.is_some() {
+            self.log.line(&format!(
+                "PSVI-ERROR labels.placeholder_value={ph} in this interval: labels released with the placeholder value (would be written wrong)"
+            ));
+        }
         if let Some(d) = r.drive.as_mut() {
             if let Ok(mut g) = d.host.diag.lock() {
                 g.releases_per_frame = per(c.get(C::EvRelease), frames) as f32;
@@ -1113,6 +1192,9 @@ impl Worker {
                 "{l} full_waits={}",
                 self.intake.full_waits.load(Relaxed)
             ));
+            if let Some(rl) = d.render_line(now_s, now_s - r.last.at_s) {
+                self.log.line(&rl);
+            }
         }
         if !r.rbw_interval.is_empty() {
             let mut v: Vec<(RegRef, u64)> =

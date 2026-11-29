@@ -8,6 +8,14 @@
 //! guest action that could have written the awaited word is followed by a hook call on the
 //! same frame) and on a back-off timer (50 µs doubling to 2 ms), counted separately so the run
 //! tells who actually released each wait.
+//!
+//! Live rendering (`PSVI_RENDER=1`, a [`RenderSide`]): segments are handed to the renderer in
+//! FIFO order as soon as they arrive (resolve + lowering, release-time memory), the renderer
+//! accumulates them into a planning unit and submits it at a flush point (flip, GPU-side wait,
+//! frame end, unit size, or an idle intake queue); each segment then carries the timeline value
+//! of the unit that covers it, and its host ops (labels, memory writes, flips, waits) complete
+//! only once the GPU reached that value. A segment holding a wait is a barrier: nothing behind
+//! it is rendered before its host ops (the wait itself included) completed.
 
 use crate::drive::DriveHost;
 use crate::hist::Hist;
@@ -60,9 +68,70 @@ impl SuspendGate {
     }
 }
 
+/// Completion gate of a segment (live rendering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// Not handed to the renderer yet.
+    Unrendered,
+    /// In the renderer's open unit (not submitted).
+    Held,
+    /// Covered by work submitted with this timeline value.
+    Value(u64),
+}
+
 enum Item {
-    Seg { scan: Box<SegmentOutput>, at: Instant },
-    Suspend(u64),
+    Seg {
+        scan: Box<SegmentOutput>,
+        at: Instant,
+        gate: Gate,
+        /// Holds a wait (rendering stops behind it until it completed).
+        barrier: bool,
+    },
+    Suspend { n: u64, gate: Gate },
+}
+
+/// What the renderer says about one segment it took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegRender {
+    /// Flush the open unit now (flip, wait, urgent label).
+    pub flush: bool,
+    /// The segment holds a GPU-side wait: render nothing behind it before it completed.
+    pub barrier: bool,
+}
+
+/// The live renderer as drive mode sees it (`crate::live` implements it).
+pub trait RenderSide {
+    /// A shader registration (interface v5 record, or the plain event's fields).
+    fn shader(&mut self, rec: crate::abi::PsviShaderRecord);
+    /// Resolves and lowers one segment into the open unit (memory as of now).
+    fn segment(&mut self, scan: &SegmentOutput) -> SegRender;
+    /// Ops in the open unit.
+    fn pending(&self) -> usize;
+    /// Largest unit (ops) before a flush.
+    fn max_unit_ops(&self) -> usize;
+    /// Submits the open unit (if any); returns the value covering everything handed over.
+    fn flush(&mut self) -> u64;
+    /// Timeline value the GPU reached.
+    fn completed(&self) -> u64;
+    /// Waits (bounded) for `value`; returns the value reached.
+    fn wait(&self, value: u64, timeout: Duration) -> u64;
+    /// The title's frame boundary (in stream order).
+    fn suspend_point(&mut self);
+    /// One `PSVI-RENDER` line for the interval since the last call.
+    fn report_line(&mut self, now_s: f64, dt: f64) -> String;
+    fn json(&self) -> serde_json::Value;
+}
+
+/// Rendering counters of the drive loop.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RenderGateStats {
+    pub flushes: u64,
+    pub idle_flushes: u64,
+    pub size_flushes: u64,
+    pub barrier_stalls: u64,
+    /// Times the head waited for the GPU, and how long (scan thread blocked in a timeline wait).
+    pub gpu_waits: u64,
+    pub gpu_wait_ns: u64,
 }
 
 /// Cumulative drive counters (beside the complete stage's).
@@ -85,7 +154,7 @@ pub struct DriveStats {
     pub longest_block: String,
 }
 
-pub struct DriveRun {
+pub struct DriveRun<'r> {
     pub host: Arc<DriveHost>,
     pub gate: Arc<SuspendGate>,
     stage: CompleteStage,
@@ -98,6 +167,11 @@ pub struct DriveRun {
     last_stats: (DriveStats, CompleteStats, u64),
     /// When the watchdog last reported the current blocked episode.
     watchdog_at: Option<Instant>,
+    /// Live rendering (None: null rendering, a batch completes once scanned).
+    render: Option<Box<dyn RenderSide + 'r>>,
+    /// Rendered barrier segments not yet completed.
+    barriers: usize,
+    pub gate_stats: RenderGateStats,
 }
 
 /// A blocked guest-visible wait is reported after this long, then every [`WATCHDOG_REPEAT`].
@@ -107,7 +181,7 @@ pub const WATCHDOG_REPEAT: Duration = Duration::from_secs(10);
 const BACKOFF_MIN: Duration = Duration::from_micros(50);
 const BACKOFF_MAX: Duration = Duration::from_millis(2);
 
-impl DriveRun {
+impl<'r> DriveRun<'r> {
     pub fn new(host: Arc<DriveHost>, gate: Arc<SuspendGate>, cfg: CompleteConfig) -> Self {
         Self {
             host,
@@ -121,7 +195,191 @@ impl DriveRun {
             stats: DriveStats::default(),
             last_stats: Default::default(),
             watchdog_at: None,
+            render: None,
+            barriers: 0,
+            gate_stats: RenderGateStats::default(),
         }
+    }
+
+    /// Renders through `r` (live rendering): host ops complete at their unit's timeline value.
+    pub fn with_render(mut self, r: Box<dyn RenderSide + 'r>) -> Self {
+        self.render = Some(r);
+        self
+    }
+
+    pub fn rendering(&self) -> bool {
+        self.render.is_some()
+    }
+
+    /// A shader registration for the renderer.
+    pub fn shader(&mut self, rec: crate::abi::PsviShaderRecord) {
+        if let Some(r) = self.render.as_mut() {
+            r.shader(rec);
+        }
+    }
+
+    fn initial_gate(&self) -> Gate {
+        if self.render.is_some() {
+            Gate::Unrendered
+        } else {
+            Gate::Value(0)
+        }
+    }
+
+    /// Hands every arrived segment to the renderer (stops behind a barrier); flushes at flush
+    /// points and at the unit size.
+    pub fn render_ahead(&mut self) {
+        let Some(r) = self.render.as_mut() else {
+            return;
+        };
+        let max = r.max_unit_ops().max(1);
+        let mut flush_now = false;
+        for i in 0..self.fifo.len() {
+            if self.barriers > 0 {
+                self.gate_stats.barrier_stalls += 1;
+                break;
+            }
+            match &mut self.fifo[i] {
+                Item::Seg {
+                    scan,
+                    gate,
+                    barrier,
+                    ..
+                } => {
+                    if *gate != Gate::Unrendered {
+                        continue;
+                    }
+                    let sr = r.segment(scan);
+                    *barrier = sr.barrier;
+                    *gate = Gate::Held;
+                    if sr.barrier {
+                        self.barriers += 1;
+                    }
+                    if sr.flush || sr.barrier {
+                        flush_now = true;
+                    } else if r.pending() >= max {
+                        self.gate_stats.size_flushes += 1;
+                        flush_now = true;
+                    }
+                }
+                Item::Suspend { gate, .. } => {
+                    if *gate != Gate::Unrendered {
+                        continue;
+                    }
+                    r.suspend_point();
+                    *gate = Gate::Held;
+                    flush_now = true;
+                }
+            }
+            if flush_now {
+                Self::flush_into(r.as_mut(), &mut self.fifo, &mut self.gate_stats);
+                flush_now = false;
+            }
+        }
+    }
+
+    fn flush_into(r: &mut dyn RenderSide, fifo: &mut VecDeque<Item>, st: &mut RenderGateStats) {
+        let v = r.flush();
+        st.flushes += 1;
+        for it in fifo.iter_mut() {
+            let g = match it {
+                Item::Seg { gate, .. } | Item::Suspend { gate, .. } => gate,
+            };
+            if *g == Gate::Held {
+                *g = Gate::Value(v);
+            }
+        }
+    }
+
+    /// Renders what arrived, flushes when `idle` (the intake queue is empty), completes what the
+    /// GPU finished; repeats while a completed barrier lets more segments render.
+    pub fn pump(&mut self, idle: bool, by_timer: bool) {
+        if self.render.is_none() {
+            self.drain(by_timer);
+            return;
+        }
+        for _ in 0..16 {
+            let before = (self.fifo.len(), self.barriers);
+            self.render_ahead();
+            if idle {
+                self.idle_flush();
+            }
+            self.drain(by_timer);
+            if (self.fifo.len(), self.barriers) == before {
+                break;
+            }
+        }
+    }
+
+    /// The intake queue is empty: submit what the renderer holds (adaptive unit size).
+    pub fn idle_flush(&mut self) {
+        let Some(r) = self.render.as_mut() else {
+            return;
+        };
+        let held = self.fifo.iter().any(|it| {
+            matches!(
+                it,
+                Item::Seg {
+                    gate: Gate::Held,
+                    ..
+                } | Item::Suspend {
+                    gate: Gate::Held,
+                    ..
+                }
+            )
+        });
+        if held {
+            self.gate_stats.idle_flushes += 1;
+            Self::flush_into(r.as_mut(), &mut self.fifo, &mut self.gate_stats);
+        }
+    }
+
+    /// The timeline value the FIFO head waits for, when it waits for the GPU.
+    pub fn gpu_wait_value(&self) -> Option<u64> {
+        let r = self.render.as_ref()?;
+        let v = match self.fifo.front()? {
+            Item::Seg {
+                gate: Gate::Value(v),
+                ..
+            }
+            | Item::Suspend {
+                gate: Gate::Value(v),
+                ..
+            } => *v,
+            _ => return None,
+        };
+        (v > r.completed()).then_some(v)
+    }
+
+    /// Blocks (bounded) until the GPU reached the head's value, then completes what it can.
+    pub fn wait_gpu(&mut self, timeout: Duration) {
+        let Some(v) = self.gpu_wait_value() else {
+            return;
+        };
+        let t = Instant::now();
+        if let Some(r) = self.render.as_ref() {
+            r.wait(v, timeout);
+        }
+        self.gate_stats.gpu_waits += 1;
+        self.gate_stats.gpu_wait_ns += t.elapsed().as_nanos() as u64;
+        self.drain(false);
+    }
+
+    /// The renderer's interval line (live rendering only).
+    pub fn render_line(&mut self, now_s: f64, dt: f64) -> Option<String> {
+        let g = &self.gate_stats;
+        let tail = format!(
+            " | gate flushes={} idle={} size={} barrier_stalls={} gpu_waits={} gpu_wait_ms={:.1}",
+            g.flushes,
+            g.idle_flushes,
+            g.size_flushes,
+            g.barrier_stalls,
+            g.gpu_waits,
+            g.gpu_wait_ns as f64 / 1e6
+        );
+        self.render
+            .as_mut()
+            .map(|r| r.report_line(now_s, dt) + &tail)
     }
 
     /// Queues the scan outputs of one batch (`at`: its first event's enqueue time).
@@ -131,11 +389,14 @@ impl DriveRun {
     /// in the segment length through `SegmentOutput::op_id`, which cost the first live run
     /// ~40k instructions per op once segments grew to a frame).
     pub fn push_segments(&mut self, outs: Vec<SegmentOutput>, at: Instant) {
+        let gate = self.initial_gate();
         for s in outs {
             self.stats.segments += 1;
             self.fifo.push_back(Item::Seg {
                 scan: Box::new(s),
                 at,
+                gate,
+                barrier: false,
             });
         }
     }
@@ -143,7 +404,11 @@ impl DriveRun {
     /// Queues a suspend-point marker (after the segments of the events before it).
     pub fn push_suspend(&mut self) {
         self.suspend_seen += 1;
-        self.fifo.push_back(Item::Suspend(self.suspend_seen));
+        let gate = self.initial_gate();
+        self.fifo.push_back(Item::Suspend {
+            n: self.suspend_seen,
+            gate,
+        });
     }
 
     pub fn is_blocked(&self) -> bool {
@@ -160,17 +425,34 @@ impl DriveRun {
     pub fn drain(&mut self, by_timer: bool) {
         self.stats.fifo_max = self.stats.fifo_max.max(self.fifo.len() as u64);
         let t = Instant::now();
+        let reached = self.render.as_ref().map(|r| r.completed());
         while let Some(item) = self.fifo.front() {
+            // Live rendering: host ops wait for the GPU work before them.
+            if let Some(reached) = reached {
+                let g = match item {
+                    Item::Seg { gate, .. } | Item::Suspend { gate, .. } => *gate,
+                };
+                match g {
+                    Gate::Value(v) if v <= reached => {}
+                    _ => break,
+                }
+            }
             match item {
-                Item::Suspend(n) => {
+                Item::Suspend { n, .. } => {
                     self.gate.done(*n);
                     self.stats.suspend_points += 1;
                 }
-                Item::Seg { scan, at } => {
+                Item::Seg {
+                    scan, at, barrier, ..
+                } => {
+                    let barrier = *barrier;
                     match self.stage.run_scan(&*self.host, scan, self.from) {
                         Step::Done => {
                             self.stats.lag_us.add(at.elapsed().as_micros() as u64);
                             self.from = 0;
+                            if barrier {
+                                self.barriers = self.barriers.saturating_sub(1);
+                            }
                             if let Some((since, w)) = self.blocked.take() {
                                 let ns = since.elapsed().as_nanos() as u64;
                                 self.stats.blocked_ns += ns;
@@ -338,6 +620,8 @@ impl DriveRun {
 
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
+            "render": self.render.as_ref().map(|r| r.json()),
+            "render_gate": &self.gate_stats,
             "window": self.window_json(),
             "drive": &self.stats,
             "complete": &self.stage.stats,

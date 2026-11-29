@@ -78,6 +78,13 @@ pub struct Intake {
     pub last_seq: AtomicU64,
     pub last_kind: AtomicU64,
     pub last_addr: AtomicU64,
+    /// Interface v5: full shader registration records by code address (the 48-byte event has no
+    /// room for them). Written by the registration hook (rare: shader creation), read by the
+    /// scan thread when it reaches the registration event.
+    pub shader_records: Mutex<std::collections::HashMap<u64, crate::abi::PsviShaderRecord>>,
+    pub shader_records_in: AtomicU64,
+    /// Interface v5: the latest census of direct-memory mappings (generation, ranges).
+    pub phys_census: Mutex<(u64, Vec<crate::abi::PsviPhysRange>)>,
 }
 
 impl Intake {
@@ -109,6 +116,9 @@ impl Intake {
             last_seq: AtomicU64::new(0),
             last_kind: AtomicU64::new(0),
             last_addr: AtomicU64::new(0),
+            shader_records: Mutex::new(std::collections::HashMap::new()),
+            shader_records_in: AtomicU64::new(0),
+            phys_census: Mutex::new((0, Vec::new())),
         }
     }
 
@@ -316,6 +326,37 @@ impl Intake {
         );
     }
 
+    /// Interface v5: a registration with its full record. The record is kept by code address
+    /// (the scan thread takes it when it reaches the event); the event itself is the same as
+    /// [`Self::shader`]'s, so ordering, recordings and v4 consumers are unchanged.
+    pub fn shader_record(&self, r: crate::abi::PsviShaderRecord) {
+        if let Ok(mut m) = self.shader_records.lock() {
+            m.insert(r.code_address, r);
+        }
+        self.shader_records_in.fetch_add(1, Relaxed);
+        self.shader(r.code_address, r.shader_type, r.code_size_bytes);
+    }
+
+    /// Interface v5: a full census of the guest's direct-memory mappings replaces the previous one.
+    pub fn phys_census(&self, ranges: Vec<crate::abi::PsviPhysRange>) {
+        if let Ok(mut c) = self.phys_census.lock() {
+            c.0 += 1;
+            c.1 = ranges;
+        }
+    }
+
+    /// Offline hosts: a record known ahead of its registration event (no event is pushed).
+    pub fn preload_shader_record(&self, r: crate::abi::PsviShaderRecord) {
+        if let Ok(mut m) = self.shader_records.lock() {
+            m.insert(r.code_address, r);
+        }
+    }
+
+    /// The full record of the shader registered at `addr` (interface v5 hosts).
+    pub fn shader_record_of(&self, addr: u64) -> Option<crate::abi::PsviShaderRecord> {
+        self.shader_records.lock().ok()?.get(&addr).copied()
+    }
+
     /// Switches the observer on or off. Switching on resets the scan state first: events were
     /// missed, so the parked walks no longer describe the guest's chain.
     pub fn set_enabled(&self, on: bool) {
@@ -403,6 +444,33 @@ mod tests {
         i.gate.wait_previous(5, Duration::from_secs(10));
         assert!(t.elapsed() < Duration::from_secs(1));
         assert_eq!(i.fatal.get().map(String::as_str), Some("test"));
+    }
+
+    /// A v5 registration record is kept and its event is the plain registration event.
+    #[test]
+    fn shader_records_are_kept() {
+        let (i, rx) = blocking_intake(8);
+        let r = crate::abi::PsviShaderRecord {
+            size: 48,
+            shader_type: 1,
+            code_address: 0x9000,
+            user_data: 0x8800,
+            input_semantics: 0x8900,
+            num_input_semantics: 3,
+            code_size_bytes: 256,
+            scratch_size_dwords: 0,
+            reserved: 0,
+        };
+        i.shader_record(r);
+        assert_eq!(i.shader_record_of(0x9000), Some(r));
+        assert_eq!(i.shader_record_of(0x9100), None);
+        match rx.try_recv() {
+            Ok(Msg::Event { ev, .. }) => {
+                assert_eq!(ev.kind, kind::SHADER);
+                assert_eq!((ev.addr, ev.queue, ev.aux), (0x9000, 1, 256));
+            }
+            _ => panic!("no event"),
+        }
     }
 
     /// Memory events take the same sequence as the other hooks.

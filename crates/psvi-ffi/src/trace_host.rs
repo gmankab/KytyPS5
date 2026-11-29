@@ -16,6 +16,12 @@ use std::sync::Mutex;
 pub struct TraceHost {
     pub trace: Trace,
     misses: Mutex<BTreeSet<u64>>,
+    /// Optional fallback for pages the trace did not record (offline live rendering: shader
+    /// code and resources the scan never read): the source capture's memory at the event's call.
+    capture: Option<psvi_capture::Capture>,
+    /// Capture call index of each trace event (by seq).
+    sources: Vec<u32>,
+    pub capture_reads: std::sync::atomic::AtomicU64,
 }
 
 impl TraceHost {
@@ -23,7 +29,36 @@ impl TraceHost {
         Ok(Self {
             trace: Trace::open(dir).map_err(|e| e.to_string())?,
             misses: Mutex::new(BTreeSet::new()),
+            capture: None,
+            sources: Vec::new(),
+            capture_reads: Default::default(),
         })
+    }
+
+    /// Serves pages the trace lacks from the capture the trace was converted from.
+    pub fn with_capture(mut self, dir: &std::path::Path) -> Result<Self, String> {
+        let c = psvi_capture::Capture::open(dir).map_err(|e| e.to_string())?;
+        self.sources = self.trace.events().map(|e| e.source).collect();
+        self.capture = Some(c);
+        Ok(self)
+    }
+
+    fn capture_read(&self, seq: u64, addr: u64, out: &mut [u8]) -> bool {
+        let Some(c) = &self.capture else {
+            return false;
+        };
+        let src = self
+            .sources
+            .get(seq as usize)
+            .or(self.sources.last())
+            .copied()
+            .unwrap_or(0);
+        let ok = c.memory_at(src).read(addr, out).is_ok();
+        if ok {
+            self.capture_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ok
     }
 
     pub fn take_misses(&self) -> BTreeSet<u64> {
@@ -106,6 +141,7 @@ unsafe extern "C" fn host_read(
         };
         match host.trace.memory_at(seq).read(addr, buf) {
             Ok(()) => (mem_status::OK, 0),
+            Err(_) if host.capture_read(seq, addr, buf) => (mem_status::OK, 0),
             Err(e) => {
                 host.miss(e.addr);
                 abi::mem_error_code(&MemError::NotRecorded { addr: e.addr })
@@ -137,6 +173,8 @@ unsafe extern "C" fn host_view(
             // Borrowed slices point into the trace mapping, which outlives the runtime.
             Ok(std::borrow::Cow::Borrowed(s)) => (mem_status::OK, s.as_ptr(), 0),
             Ok(std::borrow::Cow::Owned(_)) => (mem_status::NOT_CONTIGUOUS, std::ptr::null(), 0),
+            // Let the reader copy (the capture fallback serves reads only).
+            Err(_) if host.capture.is_some() => (mem_status::NOT_CONTIGUOUS, std::ptr::null(), 0),
             Err(e) => {
                 host.miss(e.addr);
                 let (c, a) = abi::mem_error_code(&MemError::NotRecorded { addr: e.addr });

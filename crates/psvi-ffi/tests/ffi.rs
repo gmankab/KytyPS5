@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn psvi_ffi_shutdown(ctx: *const c_void);
     fn psvi_ffi_destroy(ctx: *mut c_void);
     fn psvi_ffi_attach_window(ctx: *const c_void, w: *const c_void) -> i32;
+    fn psvi_ffi_shader_record(ctx: *const c_void, r: *const psvi_ffi::abi::PsviShaderRecord);
 }
 
 const BASE: u64 = 0x10_0000_0000;
@@ -362,8 +363,14 @@ unsafe extern "C" fn d_wait_flip(_: *const c_void, _: i32, _: u64) -> i32 {
 }
 
 fn create_drive(g: &Guest, cfg: &str) -> *mut c_void {
+    create_drive_v(g, cfg, DRIVE_TABLE_VERSION)
+}
+
+/// `version` 1: the interface-v4 table (72 bytes, no `flip_buffer`), as a v5 emulator passes it
+/// to a v4 library and a v4 emulator passes it to this one.
+fn create_drive_v(g: &Guest, cfg: &str, version: u32) -> *mut c_void {
     let h = host(g);
-    let d = DriveVTable {
+    let mut d = DriveVTable {
         size: size_of::<DriveVTable>() as u32,
         version: DRIVE_TABLE_VERSION,
         ctx: g as *const Guest as *const c_void,
@@ -374,7 +381,12 @@ fn create_drive(g: &Guest, cfg: &str) -> *mut c_void {
         interrupt: None,
         flip: d_flip,
         wait_flip_done: d_wait_flip,
+        flip_buffer: None,
     };
+    if version == 1 {
+        d.size = psvi_ffi::drive::DRIVE_TABLE_V1_SIZE as u32;
+        d.version = 1;
+    }
     // SAFETY: valid tables; cfg bytes valid.
     unsafe {
         psvi_ffi_create(
@@ -508,6 +520,44 @@ fn drive_mode_completes_labels_writes_and_waits_in_order() {
         .collect();
     assert_eq!(values, [10, 11, 20, 21, 30, 31], "in op order across batches");
     assert_eq!(g.lines("PSVI-DRIVE").len(), 1);
+}
+
+/// Interface v5 is additive: a version-1 drive table still creates a drive-mode context, a
+/// wrong size/version does not, and the v5 registration record is accepted next to the plain
+/// registration hook.
+#[test]
+fn drive_table_v1_still_loads_and_records_are_accepted() {
+    let g = Guest::new();
+    let ctx = create_drive_v(&g, r#"{"mode": "drive", "report_seconds": 60}"#, 1);
+    assert!(!ctx.is_null(), "a v4 host's table must still load");
+    let rec = psvi_ffi::abi::PsviShaderRecord {
+        size: 48,
+        shader_type: 1,
+        code_address: a(0x2000),
+        user_data: a(0x2100),
+        input_semantics: 0,
+        num_input_semantics: 0,
+        code_size_bytes: 256,
+        scratch_size_dwords: 0,
+        reserved: 0,
+    };
+    let bad = psvi_ffi::abi::PsviShaderRecord { size: 40, ..rec };
+    // SAFETY: live ctx; valid records; destroy last.
+    unsafe {
+        psvi_ffi_shader_record(ctx, &rec);
+        psvi_ffi_shader_record(ctx, &bad);
+        psvi_ffi_shader_record(ctx, std::ptr::null());
+        psvi_ffi_shader(ctx, a(0x2400), 0, 64);
+        drain(ctx);
+        let c = counters(ctx);
+        assert_eq!(c.events_dropped, 0);
+        assert!(c.events_enqueued >= 2, "the record and the plain hook each enqueue one event");
+        psvi_ffi_destroy(ctx);
+    }
+    let ctx = create_drive_v(&g, r#"{"mode": "drive"}"#, 2);
+    assert!(!ctx.is_null());
+    // SAFETY: live ctx.
+    unsafe { psvi_ffi_destroy(ctx) };
 }
 
 #[test]

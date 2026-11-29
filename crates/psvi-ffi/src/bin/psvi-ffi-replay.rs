@@ -141,13 +141,70 @@ extern "C" fn nd_wait(_: *const std::ffi::c_void, _: i32, _: u64) -> i32 {
     1
 }
 
+/// Display buffers for offline live rendering: `PSVI_FFI_REPLAY_FLIP=idx=0xADDR:W:H:VKFORMAT,...`
+/// (the trace has no video-out registration table; the golden `final.json` names the buffers).
+fn flip_table() -> Vec<(i32, psvi_ffi::drive::FlipBuffer)> {
+    let Ok(v) = std::env::var("PSVI_FFI_REPLAY_FLIP") else {
+        return Vec::new();
+    };
+    v.split(',')
+        .filter_map(|e| {
+            let (i, rest) = e.split_once('=')?;
+            let mut p = rest.split(':');
+            let a = p.next()?;
+            let address = u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?;
+            let width = p.next()?.parse().ok()?;
+            let height = p.next()?.parse().ok()?;
+            let vk_format = p.next()?.parse().ok()?;
+            Some((
+                i.parse().ok()?,
+                psvi_ffi::drive::FlipBuffer {
+                    size: 48,
+                    vk_format,
+                    address,
+                    width,
+                    height,
+                    bytes_per_element: 4,
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect()
+}
+
+extern "C" fn nd_flip_buffer(
+    ctx: *const std::ffi::c_void,
+    _: u32,
+    index: i32,
+    out: *mut psvi_ffi::drive::FlipBuffer,
+) -> i32 {
+    if ctx.is_null() || out.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is the leaked flip table of `null_drive` (lives for the process).
+    #[allow(unsafe_code)]
+    let t = unsafe { &*ctx.cast::<Vec<(i32, psvi_ffi::drive::FlipBuffer)>>() };
+    match t.iter().find(|(i, _)| *i == index) {
+        Some((_, b)) => {
+            // SAFETY: `out` is a valid slot (drive table contract).
+            #[allow(unsafe_code)]
+            unsafe {
+                *out = *b
+            };
+            1
+        }
+        None => 0,
+    }
+}
+
 /// A drive host that drops every guest-visible effect (offline drive-mode cost).
 fn null_drive(mem: Arc<psvi_ffi::memory::LiveMemory>) -> psvi_ffi::drive::DriveHost {
     use psvi_ffi::drive::{DRIVE_TABLE_VERSION, DriveVTable};
+    let table: &'static Vec<(i32, psvi_ffi::drive::FlipBuffer)> = Box::leak(Box::new(flip_table()));
     let vt = DriveVTable {
         size: size_of::<DriveVTable>() as u32,
         version: DRIVE_TABLE_VERSION,
-        ctx: std::ptr::null(),
+        ctx: (table as *const Vec<(i32, psvi_ffi::drive::FlipBuffer)>).cast(),
         write_label: nd_label,
         wake: None,
         write: nd_write,
@@ -155,6 +212,7 @@ fn null_drive(mem: Arc<psvi_ffi::memory::LiveMemory>) -> psvi_ffi::drive::DriveH
         interrupt: None,
         flip: nd_flip,
         wait_flip_done: nd_wait,
+        flip_buffer: Some(nd_flip_buffer),
     };
     // SAFETY: the callbacks are plain functions callable from any thread forever.
     #[allow(unsafe_code)]
@@ -170,8 +228,16 @@ fn runtime_pass(
     pace: bool,
     load: usize,
 ) -> Result<(Vec<FrameStat>, Value, f64), String> {
-    let host = TraceHost::open(trace)?;
-    let sink = LineSink::default();
+    let mut host = TraceHost::open(trace)?;
+    // PSVI_FFI_REPLAY_CAPTURE=<capture dir>: pages the trace lacks come from the capture.
+    if let Some(c) = std::env::var_os("PSVI_FFI_REPLAY_CAPTURE") {
+        host = host.with_capture(std::path::Path::new(&c))?;
+    }
+    // PSVI_FFI_REPLAY_ECHO=1: every runtime log line also to stderr (live-rendering runs).
+    let sink = LineSink {
+        echo: std::env::var("PSVI_FFI_REPLAY_ECHO").as_deref() == Ok("1"),
+        ..Default::default()
+    };
     // SAFETY: `host` and `sink` outlive the runtime (it is shut down and dropped below).
     #[allow(unsafe_code)]
     let (mem, log) = unsafe { (host.memory(cfg.view), sink.log()) };
@@ -183,6 +249,42 @@ fn runtime_pass(
     // accepts every write and drops it (the trace's memory is immutable).
     let drive = (cfg.mode == psvi_ffi::Mode::Drive).then(|| null_drive(mem.clone()));
     let rt = Runtime::start_with(cfg.clone(), mem, log, drive).map_err(|e| e.to_string())?;
+    // Interface v5 census of direct-memory mappings from the capture (memory identity).
+    if let Some(c) = std::env::var_os("PSVI_FFI_REPLAY_CAPTURE")
+        && let Ok(cap) = psvi_capture::Capture::open(std::path::Path::new(&c))
+    {
+        let v: Vec<psvi_ffi::abi::PsviPhysRange> = cap
+            .ranges()
+            .iter()
+            .filter(|r| r.kind.is_physical() && r.size > 0)
+            .map(|r| psvi_ffi::abi::PsviPhysRange {
+                va: r.start,
+                len: r.size,
+                phys: r.offset,
+                prot: 0,
+                memory_type: 0,
+            })
+            .collect();
+        rt.intake().phys_census(v);
+    }
+    // Interface v5 records from the trace (the converter keeps a shader call's arguments as the
+    // event payload): the live renderer takes them when it reaches each registration event.
+    for e in host.trace.events() {
+        if e.kind == psvi_ffi::abi::kind::SHADER && e.payload.len() >= 56 {
+            let a = |i: usize| i64::from_le_bytes(e.payload[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            rt.intake().preload_shader_record(psvi_ffi::abi::PsviShaderRecord {
+                size: 48,
+                shader_type: a(1) as u32,
+                code_address: a(0) as u64,
+                user_data: a(2) as u64,
+                input_semantics: a(3) as u64,
+                num_input_semantics: a(4) as u32,
+                code_size_bytes: a(5) as u32,
+                scratch_size_dwords: a(6) as u32,
+                reserved: 0,
+            });
+        }
+    }
     let t0 = Instant::now();
     let base = times.first().copied().unwrap_or(0);
     for (ev, t) in events.into_iter().zip(times) {
@@ -194,6 +296,20 @@ fn runtime_pass(
             }
         }
         rt.intake().push_event(ev);
+    }
+    // Live rendering is slower than the replay feeds events: let the scan thread finish the
+    // queue before the bounded shutdown (PSVI_FFI_REPLAY_DRAIN_S, default 900 s).
+    let drain_s: u64 = std::env::var("PSVI_FFI_REPLAY_DRAIN_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(900);
+    let td = Instant::now();
+    while td.elapsed() < Duration::from_secs(drain_s) {
+        let c = rt.counters();
+        if c.events_processed >= c.events_enqueued {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
     rt.shutdown();
     let wall = t0.elapsed().as_secs_f64();

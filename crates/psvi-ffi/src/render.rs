@@ -11,6 +11,14 @@
 //!   what they write, so no shader variant chosen from stale memory can run. The offline-only
 //!   shortcuts (late-memory re-resolve, oracle module checks, trace seeds) do not exist here.
 //! - `PSVI_RENDER_UNIT_OPS` = largest planning unit in ops (default 4096).
+//! - `PSVI_RENDER_OUT` = directory for the pre-submit log (GPU rule 5) and PSVI's screenshots
+//!   (required).
+//! - `PSVI_RENDER_VALIDATION=1`: Vulkan validation layer on the rendering device.
+//! - `PSVI_RENDER_SHOT_SECONDS` = seconds between saved PNGs of PSVI's own output (default 10;
+//!   0 = none). `PSVI_RENDER_RESOLVE_THREADS` (4), `PSVI_RENDER_COMPILE_THREADS` (4),
+//!   `PSVI_RENDER_RECORD_THREADS` (4), `PSVI_RENDER_ARENA_MIB` (1024),
+//!   `PSVI_RENDER_URGENT_FLUSH=1` (flush at every urgent label; default: flush when the intake
+//!   queue runs empty).
 //! - `PSVI_ALLOW_REAL_GPU=1` and `PSVI_SHADER_STORE` (the translator's store) are required.
 
 /// Settings of the live renderer.
@@ -18,6 +26,23 @@
 pub struct RenderConfig {
     pub unit_ops: usize,
     pub store: std::path::PathBuf,
+    pub out: std::path::PathBuf,
+    pub validation: bool,
+    pub resolve_threads: usize,
+    pub compile_threads: usize,
+    pub record_threads: usize,
+    pub arena_mib: u64,
+    /// Seconds between screenshots (0: none). Stored in milliseconds for `Eq`.
+    pub shot_seconds_ms: u64,
+    pub urgent_flush: bool,
+    /// When the switch was read (screenshot names carry seconds since then).
+    pub started: std::time::Instant,
+}
+
+impl RenderConfig {
+    pub fn shot_seconds(&self) -> f64 {
+        self.shot_seconds_ms as f64 / 1000.0
+    }
 }
 
 /// The switch.
@@ -27,29 +52,31 @@ pub enum RenderSwitch {
     On(RenderConfig),
 }
 
-/// What the live path lacks today for rendering, each a hard precondition of `PSVI_RENDER=1`
-/// (removed from this list as the pieces land).
-pub const MISSING: &[&str] = &[
-    "live shader mappings: the drive intake carries (address, type, code bytes) of a shader \
-     registration; resolve needs the user-data header pointer, input semantics and scratch size \
-     (psvi_resolve::derive::ShaderMapping) -> emulator ABI v5 (registration record) or a reader \
-     of the shader header in guest memory",
-    "live resolve slot: psvi_resolve::stage::ResolveStage::run over the live memory \
-     (GuestReader/GuestBytes/TableReader adapters of LiveMemory) as a chain ResolveSlot, with \
-     the register facts of render::RegFacts taken from resolve's snapshot store",
-    "pipelines: a host PipelineSource over psvi-compile's service (first-seen policy Wait) on a \
-     psvi_pipeline::device::PipelineDevice adopting the rendering context",
-    "presentation: psvi-window owns its own device; rendered flip targets live on the rendering \
-     device (present from the rendering context or share the image; REVIEW-2 D10), and the flip \
-     buffer address of a FlipRequest (video-out registration) is not in the drive table",
-    "completion: drive mode completes host ops right after scan (CompleteStage::run_scan); with \
-     rendering they must wait for the unit's timeline value (Chain::complete, or a synchronous \
-     wait per released batch as a first step)",
-];
+/// What the live path lacks today for rendering, each a hard precondition of `PSVI_RENDER=1`.
+/// Empty since interface v5 (registration records, flip buffers), the live resolve slot, the
+/// pipeline source, presentation on the rendering device and completion at the unit's timeline
+/// value landed (`crate::live`); the remaining checks are in [`preflight`].
+pub const MISSING: &[&str] = &[];
 
 /// Reads the switch from the environment. Errors on values that are not accepted.
 pub fn from_env() -> Result<RenderSwitch, String> {
     parse(|k| std::env::var(k).ok())
+}
+
+fn num<T: std::str::FromStr>(
+    get: &impl Fn(&str) -> Option<String>,
+    k: &str,
+    default: T,
+    ok: impl Fn(&T) -> bool,
+) -> Result<T, String> {
+    match get(k) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<T>()
+            .ok()
+            .filter(|n| ok(n))
+            .ok_or_else(|| format!("{k}={v}: not an accepted number")),
+    }
 }
 
 fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
@@ -67,18 +94,46 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
             ));
         }
     }
-    let unit_ops = match get("PSVI_RENDER_UNIT_OPS") {
-        None => 4096,
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or_else(|| format!("PSVI_RENDER_UNIT_OPS={v}: expected a positive number"))?,
-    };
+    let unit_ops = num(&get, "PSVI_RENDER_UNIT_OPS", 4096usize, |n| *n > 0)?;
     let store = get("PSVI_SHADER_STORE")
         .map(std::path::PathBuf::from)
         .ok_or("PSVI_RENDER=1 needs PSVI_SHADER_STORE (the translator's store)")?;
-    Ok(RenderSwitch::On(RenderConfig { unit_ops, store }))
+    let out = get("PSVI_RENDER_OUT")
+        .map(std::path::PathBuf::from)
+        .ok_or("PSVI_RENDER=1 needs PSVI_RENDER_OUT (pre-submit log and screenshots)")?;
+    let shot: f64 = num(&get, "PSVI_RENDER_SHOT_SECONDS", 10.0f64, |s| *s >= 0.0 && s.is_finite())?;
+    Ok(RenderSwitch::On(RenderConfig {
+        unit_ops,
+        store,
+        out,
+        validation: get("PSVI_RENDER_VALIDATION").as_deref() == Some("1"),
+        resolve_threads: num(&get, "PSVI_RENDER_RESOLVE_THREADS", 4usize, |n| (1..=16).contains(n))?,
+        compile_threads: num(&get, "PSVI_RENDER_COMPILE_THREADS", 4usize, |n| (1..=16).contains(n))?,
+        record_threads: num(&get, "PSVI_RENDER_RECORD_THREADS", 4usize, |n| (1..=16).contains(n))?,
+        arena_mib: num(&get, "PSVI_RENDER_ARENA_MIB", 1024u64, |n| (64..=4096).contains(n))?,
+        shot_seconds_ms: (shot * 1000.0) as u64,
+        urgent_flush: get("PSVI_RENDER_URGENT_FLUSH").as_deref() == Some("1"),
+        started: std::time::Instant::now(),
+    }))
+}
+
+/// Kernel-log lines that mean GPU trouble in the last two minutes (GPU rule 6). Empty when the
+/// log cannot be read (the run scripts check it too).
+pub fn kernel_gpu_trouble() -> Vec<String> {
+    let Ok(o) = std::process::Command::new("journalctl")
+        .args(["-k", "--since", "-2 min", "--no-pager"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter(|l| {
+            let l = l.to_ascii_lowercase();
+            (l.contains("ring ") && l.contains("timeout")) || l.contains("gpu reset") || l.contains("wedged")
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Checks every precondition of live rendering; `Err` lists all that fail.
@@ -92,6 +147,20 @@ pub fn preflight(cfg: &RenderConfig) -> Result<(), Vec<String>> {
             "PSVI_SHADER_STORE {} is not a directory",
             cfg.store.display()
         ));
+    }
+    if let Err(e) = std::fs::create_dir_all(&cfg.out) {
+        missing.push(format!("PSVI_RENDER_OUT {}: {e}", cfg.out.display()));
+    }
+    if !cfg!(feature = "render") {
+        missing.push("this library was built without the `render` feature".into());
+    }
+    #[cfg(feature = "render")]
+    if !psvi_shader::available() {
+        missing.push("the translator library is the stub (build with KYTY_SHADER_LIB_DIR)".into());
+    }
+    let k = kernel_gpu_trouble();
+    if !k.is_empty() {
+        missing.push(format!("kernel log reports GPU trouble: {}", k.join(" / ")));
     }
     missing.extend(MISSING.iter().map(|s| (*s).to_string()));
     if missing.is_empty() {
@@ -128,23 +197,43 @@ mod tests {
             .is_err(),
             "GPU-dependent ops can only be refused live"
         );
-        let on = parse(env(&[("PSVI_RENDER", "1"), ("PSVI_SHADER_STORE", "/x")])).unwrap();
-        assert_eq!(
-            on,
-            RenderSwitch::On(RenderConfig {
-                unit_ops: 4096,
-                store: "/x".into()
-            })
+        assert!(
+            parse(env(&[("PSVI_RENDER", "1"), ("PSVI_SHADER_STORE", "/x")])).is_err(),
+            "needs the output directory"
+        );
+        let on = parse(env(&[
+            ("PSVI_RENDER", "1"),
+            ("PSVI_SHADER_STORE", "/x"),
+            ("PSVI_RENDER_OUT", "/o"),
+        ]))
+        .unwrap();
+        let RenderSwitch::On(c) = on else { panic!() };
+        assert_eq!((c.unit_ops, c.store.to_str(), c.out.to_str()), (4096, Some("/x"), Some("/o")));
+        assert_eq!((c.resolve_threads, c.shot_seconds(), c.validation), (4, 10.0, false));
+        assert!(
+            parse(env(&[
+                ("PSVI_RENDER", "1"),
+                ("PSVI_SHADER_STORE", "/x"),
+                ("PSVI_RENDER_OUT", "/o"),
+                ("PSVI_RENDER_RESOLVE_THREADS", "0"),
+            ]))
+            .is_err()
         );
     }
 
     #[test]
     fn preflight_lists_what_is_missing() {
-        let e = preflight(&RenderConfig {
-            unit_ops: 1,
-            store: "/nonexistent".into(),
-        })
-        .unwrap_err();
-        assert!(e.len() >= MISSING.len());
+        let RenderSwitch::On(mut c) = parse(env(&[
+            ("PSVI_RENDER", "1"),
+            ("PSVI_SHADER_STORE", "/nonexistent"),
+            ("PSVI_RENDER_OUT", "/proc/psvi-no-such-dir"),
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        c.unit_ops = 1;
+        let e = preflight(&c).unwrap_err();
+        assert!(e.iter().any(|l| l.contains("PSVI_SHADER_STORE")));
+        assert!(e.iter().any(|l| l.contains("PSVI_RENDER_OUT")));
     }
 }

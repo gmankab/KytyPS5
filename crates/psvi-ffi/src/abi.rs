@@ -17,7 +17,39 @@ pub use psvi_host::abi::HostVTable;
 /// `psvi_ffi_attach_window` (presentation into the emulator's window).
 /// 4: coherence: `psvi_ffi_lock_ring` (dynamic-resource lock ring), `psvi_ffi_mem_region`
 /// (guest range census), `psvi_ffi_fault` (the emulator's fault handler asks PSVI first).
-pub const FFI_ABI_VERSION: u32 = 4;
+/// 5 (additive): `psvi_ffi_shader_record` (the full registration record: user-data header, input
+/// semantics, scratch size) and drive table version 2 (`flip_buffer`: the display buffer behind a
+/// flip). Version-1 drive tables are still accepted (a v5 host passes one to a v4 library).
+pub const FFI_ABI_VERSION: u32 = 5;
+
+/// `PsviPhysRange` (interface v5): one guest mapping of direct (physical) memory, for the memory
+/// identity of aliased guest memory (`psvi_ir::alias::AliasMap`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PsviPhysRange {
+    pub va: u64,
+    pub len: u64,
+    /// Offset in direct memory.
+    pub phys: u64,
+    pub prot: u32,
+    pub memory_type: u32,
+}
+
+/// `PsviShaderRecord` (interface v5): a shader registration as `sceAgcCreateShader` saw it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PsviShaderRecord {
+    pub size: u32,
+    pub shader_type: u32,
+    pub code_address: u64,
+    /// Guest pointer to the `ShaderUserData` header (0: none).
+    pub user_data: u64,
+    pub input_semantics: u64,
+    pub num_input_semantics: u32,
+    pub code_size_bytes: u32,
+    pub scratch_size_dwords: u32,
+    pub reserved: u32,
+}
 
 /// Status codes of the `i32` results.
 pub mod status {
@@ -97,6 +129,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<HostVTable>(), 40);
         assert_eq!(std::mem::align_of::<HostVTable>(), 8);
         assert_eq!(std::mem::size_of::<PsviFfiCounters>(), 24 * 8);
+        assert_eq!(std::mem::size_of::<PsviShaderRecord>(), 48);
+        assert_eq!(std::mem::size_of::<PsviPhysRange>(), 32);
         assert_eq!(kind::RELEASE, psvi_host::EventKind::Release.raw());
         assert_eq!(kind::SHADER, psvi_host::EventKind::ShaderRegistration.raw());
         assert_eq!(

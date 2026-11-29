@@ -14,12 +14,40 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 name = "psvi-ffi-replay"
 path = "src/bin/psvi-ffi-replay.rs"
 
+[features]
+# Live rendering (PSVI_RENDER=1 in drive mode): resolve, the shared renderer, the compile service
+# and the translator library (a PIC bundle through KYTY_SHADER_LIB_DIR, else the stub: rendering
+# then refuses to start).
+default = ["render"]
+render = [
+    "psvi-backend/render",
+    "dep:psvi-resolve",
+    "dep:psvi-shader",
+    "dep:psvi-compile",
+    "dep:psvi-pipeline",
+    "dep:psvi-record",
+    "dep:psvi-vk",
+    "dep:psvi-present",
+    "dep:ash",
+    "dep:png",
+]
+
 [dependencies]
 psvi-backend = { path = "../psvi-backend" }
+psvi-resolve = { path = "../psvi-resolve", optional = true }
+psvi-shader = { path = "../psvi-shader", optional = true }
+psvi-compile = { path = "../psvi-compile", optional = true }
+psvi-pipeline = { path = "../psvi-pipeline", optional = true }
+psvi-record = { path = "../psvi-record", default-features = false, optional = true }
+psvi-vk = { workspace = true, optional = true }
+psvi-present = { path = "../psvi-present", optional = true }
+ash = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 psvi-window = { path = "../psvi-window" }
 psvi-coherence = { path = "../psvi-coherence" }
 psvi-title.workspace = true
 psvi-trace = { workspace = true, default-features = false }
+psvi-capture.workspace = true
 xxhash-rust.workspace = true
 psvi-host = { workspace = true, default-features = false }
 psvi-ir.workspace = true
