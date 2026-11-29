@@ -192,6 +192,8 @@ pub struct Textures {
     /// storage usage.
     pub frozen: usize,
     pub frozen_storage: Vec<bool>,
+    /// (address, width, height) of every image key inserted (`has_surface`).
+    surfaces: std::collections::HashSet<(u64, u32, u32)>,
 }
 
 fn aspect_of(f: vk::Format) -> u8 {
@@ -284,6 +286,7 @@ impl Textures {
         self.view_log.clear();
         self.frozen = 0;
         self.frozen_storage.clear();
+        self.surfaces.clear();
     }
 
     fn view_for(
@@ -412,9 +415,7 @@ impl Textures {
 
     /// Whether this table holds an image for a guest surface (any T# range).
     pub fn has_surface(&self, address: u64, width: u32, height: u32) -> bool {
-        self.image_by_key
-            .keys()
-            .any(|k| k.0 == address && k.2 == width && k.3 == height)
+        self.surfaces.contains(&(address, width, height))
     }
 
     /// Forgets the images whose guest bytes overlap `[lo, hi)` (their memory changed): the next
@@ -691,6 +692,7 @@ impl Textures {
                 && key.levels >= k.levels
             {
                 self.image_by_key.insert(ikey, i);
+        self.surfaces.insert((ikey.0, ikey.2, ikey.3));
         self.image_log.push((ikey, i));
                 return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
             }
@@ -744,6 +746,7 @@ impl Textures {
                 deferred: None,
             });
             self.image_by_key.insert(ikey2, i);
+        self.surfaces.insert((ikey2.0, ikey2.2, ikey2.3));
         self.image_log.push((ikey2, i));
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
@@ -790,6 +793,7 @@ impl Textures {
         let i = self.images.len();
         self.images.push(ti);
         self.image_by_key.insert(ikey, i);
+        self.surfaces.insert((ikey.0, ikey.2, ikey.3));
         self.image_log.push((ikey, i));
         Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic))
     }
@@ -858,6 +862,7 @@ impl Textures {
                     deferred: None,
                 });
                 self.image_by_key.insert(key, i);
+        self.surfaces.insert((key.0, key.2, key.3));
         self.image_log.push((key, i));
                 i
             }

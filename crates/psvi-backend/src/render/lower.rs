@@ -446,6 +446,8 @@ pub struct Lowering {
     /// Guest buffers written by rendered ops of the frame: address -> (unit, max bytes) (DCC
     /// metadata writers).
     written: HashMap<u64, (u64, u64)>,
+    /// Seed availability per surface (seeds are static per frame).
+    seeded: HashMap<(u64, u32, u32), bool>,
     pub dcc_cleared: u64,
     pub dcc_checked: u64,
     pub stats: LowerStats,
@@ -504,6 +506,7 @@ impl Lowering {
             cache_views_made: 0,
             cache_stats: CacheStats::default(),
             written: HashMap::new(),
+            seeded: HashMap::new(),
             dcc_cleared: 0,
             dcc_checked: 0,
             stats: LowerStats::default(),
@@ -640,6 +643,7 @@ impl Lowering {
             .collect();
         self.textures.reset_frame();
         self.written.clear();
+        self.seeded.clear();
         self.images_made = 0;
         self.views_made = 0;
         self.taint.clear();
@@ -993,7 +997,10 @@ impl Lowering {
                             .iter()
                             .any(|t| t.address == a && t.width == w && t.height == h)
                             && !self.textures.has_surface(a, w, h)
-                            && !seeds.has_texture(a, w, h)
+                            && !*self
+                                .seeded
+                                .entry((a, w, h))
+                                .or_insert_with(|| seeds.has_texture(a, w, h))
                     });
                 if cached {
                     self.cache_stats.lookups += 1;

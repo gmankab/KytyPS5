@@ -14,7 +14,10 @@ keeps its own copy until it switches over (mapping in the PIPE report).
 | Pipelines, shader modules | host's compile service (`PipelineRequests` interns a description and starts the compile; `psvi_record::pipelines::PipelineSource` resolves the key per unit) | service; the record stage pins the pipelines a unit uses until its last batch completed |
 | Module binding facts | host (`render::ModuleSource`, from its shader store) | `Arc`, shared |
 | Render targets | `render::Lowering::targets` (CPU slot: address, extent, format) + `DeviceHalf` image and attachment view | persistent across units and frames; retired after `target_max_age` frames unused (id freed, image dropped) |
-| Textures, views | per planning frame (CPU table + device images) | dropped at the next frame (psvi-vk defers destruction until the queue passed the last submitted value) |
+| Textures, views (GPU-written, seeds, storage, render-target views) | per planning frame (CPU table + device images) | dropped at the next frame (psvi-vk defers destruction until the queue passed the last submitted value) |
+| Texture cache (sampled CPU-written textures) | `Lowering::cache` (persistent CPU table, detiled bytes until uploaded) + `DeviceHalf::cache` (images, views at `CACHE_VIEW0`) | renderer; an entry is read again after `Lowering::memory_changed` over its bytes; uploaded outside the plan, read-only layouts |
+| Image heap: set 1, slot arena, mirror, packets | host (`render::HeapHost`; offline `psvi_replayd::render_heap::ReplayHeap`) | host |
+| Image heap textures | `Lowering::heap` (`HeapCpu`: residency, persistent table) + `DeviceHalf::heap` | renderer; never evicted yet |
 | Samplers | renderer | persistent, deduplicated by S# words |
 | Upload arena | CPU bytes in `Lowering` (`psvi_record::upload::Arena`), one device buffer per frame in `DeviceHalf` | per frame; new bytes are written before each unit is submitted; guest copies are shared within the frame, so GPU writes of one op reach later readers (class C stays on the GPU within a frame) |
 | Page table, fault bitmap | `DeviceHalf` | per frame, grown and updated per unit over the arena's guest copies |
@@ -64,9 +67,44 @@ ARCHITECTURE section 8: `Wait` (default, output identical) blocks only the recor
 slot; other slots keep recording and the submit thread waits for that slot only; `Skip` (opt-in)
 drops the draw and counts it.
 
+## Image heap (host slot)
+
+The heap's mirror and set 1 link the translator, so the host owns them (`HeapHost`): it creates
+`psvi_imageheap::GpuHeap` before resolve (the slot arena's addresses go into the walks), feeds
+resolve's walks from the mirror (live: `ResolveStage::set_heap`; offline: the drive's re-walk,
+whose slot addresses the replay copies into the contract segments), hands the renderer the new
+element keys (`Lowering::heap_admit`) and applies its packets per unit in batch order
+(`before_unit`: descriptor writes resolved through the renderer's element views, slot words in
+an own submit, waited; `after_unit`: `gpu_completed`). The renderer decides residency with the
+harness's rule (render targets, directly bound textures (`heap_hint_direct`), table order; byte
+budget `heap_budget`; only levels from BASE_LEVEL + MIN_LOD up must be resident), uploads heap
+textures in 256 MiB chunks outside the plan and makes every heap op read the render targets the
+heap shows. A unit holds packets of several batches only when no slot word is rewritten in it
+(the offline replay flushes earlier otherwise).
+
+## Offline shortcuts (`render::Assist`)
+
+`Renderer::push_group(group, ops, .., &dyn Assist)`; live passes `NoAssist`.
+
+| Shortcut | Offline | Live |
+|---|---|---|
+| late memory (GPU-dependent walks re-resolved over frame-end memory) | the drive does it; `late_memory()` lets `gpu_dependent` ops render | refused |
+| oracle check (module equality, unresolved ops) | `check()` | absent |
+| harness pass semantics (a pass with a refused op is not rendered; golden end images) | `atomic_groups()`, `skipped_group()` | per-op refusal and taint |
+
+Mapping for a harness on top of the renderer (what psvi-firstpix `frame::run` keeps today):
+drive -> unchanged (input); `skipped[]` / upstream rule -> `Assist::atomic_groups` + taint;
+module-equality refusal -> `Assist::check`; golden copies of skipped passes ->
+`Assist::skipped_group`; start contents / GPU-state textures -> `Seeds`; heap residency ->
+`Lowering::heap_admit` + `HeapHost`; deferred uploads -> `render::heap::HeapDevice`; arena union
+-> `Lowering::reserve_ranges`; DCC / HTile / plane-fill clears, thread dimensions -> lowering
+(`RegFacts::dcc_from_cx`); readbacks -> `Lowering::readback`; metrics and pictures stay in the
+harness (`report::compare_target` on the readback bytes, as `psvi-render-replay` does).
+
 ## Contract requests (open)
 
 - `DrawState` should carry GE_INDX_OFFSET, VGT_PRIMITIVE_TYPE and the depth-block registers the
   renderer reads (`render::RegFacts`, today from a host `RegSource`).
 - `ShaderWork` should carry the translator's uniform-fill proof of a dispatch.
-- Heap ops need a host heap slot (set 1, slot uploads per unit); until then they are refused.
+- `DrawState` should carry the DCC facts of the colour targets (today `RegFacts::dcc` from the
+  host's registers).

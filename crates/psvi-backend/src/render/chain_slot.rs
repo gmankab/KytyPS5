@@ -107,6 +107,7 @@ impl RenderSlot for ChainRender<'_, '_> {
         scan: &SegmentOutput,
         seg: &ResolvedSegment,
     ) -> Result<(), Error> {
+        let mut reserved = false;
         for op in &seg.ops {
             if self.frame != Some(op.id.frame) {
                 if let Some(v) = self.flush()? {
@@ -120,6 +121,17 @@ impl RenderSlot for ChainRender<'_, '_> {
                     let Some(sop) = scan.ops.get(op.id.op as usize) else {
                         continue;
                     };
+                    // One arena copy per overlapping group of the segment's buffer ranges.
+                    if !reserved {
+                        reserved = true;
+                        let mut ranges = Vec::new();
+                        for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                            super::Lowering::bound_ranges(seg, w, &mut ranges);
+                        }
+                        self.renderer
+                            .lower
+                            .reserve_ranges(&mut ranges, self.host.mem);
+                    }
                     let inp = OpIn {
                         tag: (u64::from(op.id.segment) << 32) | u64::from(op.id.op),
                         seg,
