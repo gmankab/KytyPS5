@@ -173,6 +173,8 @@ pub enum Refusal {
     Host(String),
     #[error("render targets: {0}")]
     Targets(String),
+    #[error("descriptor guard: {0}")]
+    Descriptor(String),
 }
 
 impl Refusal {
@@ -196,6 +198,7 @@ impl Refusal {
             Self::Upstream(_) => "upstream-missing",
             Self::Host(_) => "host",
             Self::Targets(_) => "targets",
+            Self::Descriptor(_) => "descriptor",
         }
     }
 }
@@ -438,6 +441,24 @@ impl Taint {
         self.images.clear();
         self.all = None;
     }
+    /// Drops `[lo, hi)` from the tainted ranges (entries partly inside keep their remainders).
+    fn remove_range(&mut self, lo: u64, hi: u64) {
+        let hit: Vec<(u64, (u64, u64))> = self
+            .ranges
+            .range(..hi)
+            .filter(|(l, (h, _))| **l < hi && *h > lo)
+            .map(|(l, v)| (*l, *v))
+            .collect();
+        for (l, (h, op)) in hit {
+            self.ranges.remove(&l);
+            if l < lo {
+                self.ranges.insert(l, (lo, op));
+            }
+            if h > hi {
+                self.ranges.insert(hi, (h, op));
+            }
+        }
+    }
     fn hit_range(&self, lo: u64, hi: u64) -> Option<u64> {
         if let Some(op) = self.all {
             return Some(op);
@@ -510,6 +531,42 @@ pub struct Lowering {
     /// from guest memory (the reference's command processor; resolve configured with
     /// `cpu_reads_thread_dimension_args`).
     pub thread_dims_from_memory: bool,
+    /// Buffer descriptors are checked before an op is lowered ([`descriptor_insane`]): a V#
+    /// whose base is not readable guest memory, or whose extent is implausible, refuses the op
+    /// (a walk that read stale or wrong descriptor words; a GPU run on such words wrote to
+    /// bogus addresses and looped forever). Default on.
+    pub descriptor_guard: bool,
+}
+
+/// Largest plausible buffer extent of one V# with a stride (`stride * num_records`): larger
+/// strided extents are not buffers the title binds (raw buffers with stride 0 may be unbounded,
+/// the binding clamps those).
+pub const MAX_STRIDED_EXTENT: u64 = 2 << 30;
+
+/// Why a stage's buffer descriptor is not sane, if it is not: the base (48 bits) must be
+/// readable guest memory, a strided extent at most [`MAX_STRIDED_EXTENT`] (record counts from
+/// 2^30 up are taken as unbounded), and the extent must
+/// not wrap the 48-bit address space. Null descriptors (base 0 or no records) are sane.
+#[must_use]
+pub fn descriptor_insane(v: &[u32; 4], range: &psvi_ir::resolved::GuestRange, mem: &dyn GuestRead) -> Option<String> {
+    let base = u64::from(v[0]) | (u64::from(v[1] & 0xffff) << 32);
+    let stride = u64::from((v[1] >> 16) & 0x3fff);
+    let records = u64::from(v[2]);
+    if range.address == 0 || range.bytes == 0 || records == 0 {
+        return None;
+    }
+    let extent = if stride == 0 { records } else { stride * records };
+    // Record counts from 2^30 up are the "unbounded" idiom (the binding clamps them).
+    if stride != 0 && records < (1 << 30) && extent > MAX_STRIDED_EXTENT {
+        return Some(format!("V# {v:08x?}: {extent:#x} bytes (stride {stride} x {records} records)"));
+    }
+    if base.saturating_add(extent.min(range.bytes)) > (1u64 << 48) {
+        return Some(format!("V# {v:08x?}: extent wraps the address space"));
+    }
+    if mem.readable_len(range.address, 1) == 0 {
+        return Some(format!("V# {v:08x?}: base {:#x} not in mapped guest memory", range.address));
+    }
+    None
 }
 
 /// Three dispatch argument dwords at `a` (guest memory).
@@ -586,6 +643,7 @@ impl Lowering {
             precise_arena_reads: false,
             rendered_tags: Vec::new(),
             thread_dims_from_memory: false,
+            descriptor_guard: true,
         }
     }
 
@@ -737,6 +795,21 @@ impl Lowering {
     pub fn memory_changed(&mut self, lo: u64, hi: u64) {
         self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
         self.arena.memory_changed(lo, hi);
+    }
+
+    /// The host supplies the bytes of guest range `[lo, hi)` (canonical addresses) that a refused
+    /// op should have written (offline shortcut: a pass kept off the GPU whose outputs come from
+    /// the capture's write-back): the range is no longer tainted and the arena re-reads it from
+    /// the memory passed with the next op.
+    pub fn host_provided(&mut self, lo: u64, hi: u64) {
+        self.memory_changed(lo, hi);
+        self.taint.remove_range(lo, hi);
+    }
+
+    /// [`Self::host_provided`] for an image a refused op wrote (canonical base), whose contents
+    /// the host supplies (a target's end image, or guest memory the texture is read from).
+    pub fn host_provided_image(&mut self, base: u64) {
+        self.taint.images.remove(&base);
     }
 
     /// Guest memory `[lo, hi)` now holds bytes read back from the arena (deferred resolve):
@@ -997,6 +1070,16 @@ impl Lowering {
         }
         if let Some(o) = self.upstream(op.seg, &w) {
             return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
+        }
+        if self.descriptor_guard {
+            for sb in w.stages.get(&op.seg.stages) {
+                for bb in sb.buffers.get(&op.seg.buffers) {
+                    if let Some(why) = descriptor_insane(&bb.vsharp, &bb.range, mem) {
+                        let r = Refusal::Descriptor(format!("slot {}: {why}", sb.slot));
+                        return Err(self.refuse(op, Some(&w), r));
+                    }
+                }
+            }
         }
         // Lowering works on copies; on refusal the arena/texture growth is rolled back.
         self.refresh_arena(mem);
@@ -3288,6 +3371,13 @@ mod tests {
             Err(Refusal::Upstream(1))
         ));
         assert_eq!(l.pending(), 0);
+        // Bytes the host supplies clear the taint of their range.
+        let mut t2 = Taint::default();
+        t2.ranges.insert(0x1000, (0x3000, 9));
+        t2.remove_range(0x1800, 0x2000);
+        assert_eq!(t2.hit_range(0x1800, 0x2000), None);
+        assert_eq!(t2.hit_range(0x1000, 0x1001), Some(9));
+        assert_eq!(t2.hit_range(0x2fff, 0x3000), Some(9));
         // A new frame clears the taint.
         l.begin_frame(1);
         assert!(
@@ -3329,5 +3419,86 @@ mod tests {
             DispatchArgs::Indirect { res: GUARD, .. }
         ));
         assert_eq!(u.ri.pipelines[0], GUARD_KEY);
+    }
+
+    /// Guard (b): a buffer descriptor whose base is not mapped guest memory, or whose strided
+    /// extent is implausible, refuses the op before anything is recorded (and taints).
+    #[test]
+    fn insane_buffer_descriptors_refuse_the_op() {
+        let reqs = Reqs::default();
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        // The V# words of the harness's op 1464 (stale descriptor table): base 0xdaa_0000_0da9.
+        let (mut s, op) = dispatch_segment(false, false);
+        s.buffers[0].vsharp = [0xda9, 0xdaa, 0x1c, 0];
+        s.buffers[0].range = GuestRange { address: 0x0daa_0000_0da9, bytes: 0x1c };
+        let m = Mem2(0x100_0000_0000);
+        let r = l.push(&op_in(&s, &op), &m, &Facts, &reqs, &super::super::NoSeeds);
+        assert!(matches!(r, Err(Refusal::Descriptor(_))), "{r:?}");
+        assert_eq!(l.pending(), 0);
+        assert_eq!(l.stats.refused.get("descriptor"), Some(&1));
+        // Implausible strided extent: stride 16 x 2^29 records = 8 GiB.
+        let v = [0x2000, 16 << 16, 1 << 29, 0];
+        let g = GuestRange { address: 0x2000, bytes: 256 };
+        assert!(descriptor_insane(&v, &g, &Mem).is_some());
+        // Unbounded idiom (2^32-1 records) and null descriptors are sane.
+        assert!(descriptor_insane(&[0x2000, 16 << 16, u32::MAX, 0], &g, &Mem).is_none());
+        assert!(descriptor_insane(&[0, 0, 0, 0], &GuestRange { address: 0, bytes: 0 }, &Mem).is_none());
+        assert!(descriptor_insane(&[0x2000, 0, 256, 0], &g, &Mem).is_none());
+        // The guard off: the same op lowers.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.descriptor_guard = false;
+        l.begin_frame(0);
+        let (s2, op2) = dispatch_segment(false, false);
+        assert!(l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, &super::super::NoSeeds).is_ok());
+    }
+
+    /// Guest memory readable only in `[0x1000, .0)`.
+    struct Mem2(u64);
+    impl GuestRead for Mem2 {
+        fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+            out.fill(1);
+            (0x1000..self.0).contains(&addr)
+        }
+    }
+
+    /// Guard (c): group counts of every dispatch are bounded: direct ones on the CPU, indirect
+    /// ones by the guard job's caps (per dimension and total).
+    #[test]
+    fn dispatch_group_counts_are_bounded() {
+        let reqs = Reqs::default();
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let (s, _) = dispatch_segment(false, false);
+        for (x, y, z, ok) in [
+            (4, 1, 1, true),
+            (psvi_record::lower::MAX_GROUPS_X + 1, 1, 1, false),
+            (1, 70_000, 1, false),
+            (4096, 4096, 1, false),
+        ] {
+            let op = Op::Dispatch(DispatchRecord {
+                packet: 0x10,
+                kind: DispatchKind::Direct { x, y, z },
+                initiator: 0,
+                snapshot: SnapshotId(1),
+                user_data: Default::default(),
+            });
+            let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
+            assert_eq!(r.is_ok(), ok, "{x} {y} {z}: {r:?}");
+            l.begin_frame(l.frame.unwrap_or(0) + 1);
+        }
+        // Indirect: the guard job carries the caps.
+        let (s, op) = dispatch_segment(false, true);
+        l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds).unwrap();
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        let job = u.needs.guard.first().map(|g| g.job).expect("guard job");
+        match job {
+            psvi_record::guard::GuardJob::Dispatch { max, max_total, .. } => {
+                assert_eq!(max, [psvi_record::lower::MAX_GROUPS_X, psvi_record::lower::MAX_GROUPS, psvi_record::lower::MAX_GROUPS]);
+                assert_eq!(u64::from(max_total), psvi_record::lower::MAX_TOTAL_GROUPS);
+            }
+            j => panic!("{j:?}"),
+        }
     }
 }
