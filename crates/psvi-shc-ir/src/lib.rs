@@ -25,6 +25,6 @@ pub use opt::{
 };
 pub use types::{
     AccessFlags, BlockId, BufferId, DeviceAddressAccess, HostProfile, ImageId, IrType,
-    LayoutVersion, SafeReason, SamplerId, Stage, Uniformity, ValueId,
+    LayoutVersion, ModeSemantics, SafeReason, SamplerId, Stage, Uniformity, ValueId,
 };
 pub use mesh::MeshInputInfo; // mesh stage (SHCMESH)

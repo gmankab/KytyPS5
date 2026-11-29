@@ -94,6 +94,15 @@ pub fn float_cases() -> Vec<Case> {
     v.extend(fv("v_mul_f32_e64 clamp", "VMulF32", modc, "v_mul_f32_e64 v10, v1, v2 clamp", &[1, 2], 10, &[FE, FE], 4, Cmp::NanAny, &|i, _| m::saturate(b(f(i[0]) * f(i[1])))));
     v.extend(fv("v_mul_f32_e64 mul:2", "VMulF32", modc, "v_mul_f32_e64 v10, v1, v2 mul:2", &[1, 2], 10, &[FE, FE], 2, Cmp::NanAny, &|i, _| b(f(i[0]) * f(i[1]) * 2.0)));
     v.extend(fv("v_add_f32_e64 div:2", "VAddF32", modc, "v_add_f32_e64 v10, v1, v2 div:2", &[1, 2], 10, &[FE, FE], 2, Cmp::NanAny, &|i, _| b((f(i[0]) + f(i[1])) * 0.5)));
+    // ModeSemantics::Hardware (IEEE mode assumed): the output modifier is not applied (LLVM AMDGPU
+    // documentation; the reference ignores MODE and applies it)
+    let hw = "ModeSemantics::Hardware: omod ignored under IEEE_MODE (reference: Translate.cpp:365-379 applies it)";
+    for c in fv("v_mul_f32_e64 mul:2 hardware mode", "VMulF32", hw, "v_mul_f32_e64 v10, v1, v2 mul:2", &[1, 2], 10, &[FE, FE], 2, Cmp::NanAny, &|i, _| b(f(i[0]) * f(i[1]))) {
+        v.push(c.mode(psvi_shc_ir::ModeSemantics::Hardware));
+    }
+    for c in fv("v_add_f32_e64 div:2 hardware mode", "VAddF32", hw, "v_add_f32_e64 v10, v1, v2 div:2", &[1, 2], 10, &[FE, FE], 2, Cmp::NanAny, &|i, _| b(f(i[0]) + f(i[1]))) {
+        v.push(c.mode(psvi_shc_ir::ModeSemantics::Hardware));
+    }
     v.extend(fv("v_max_f32_e64 clamp", "VMaxF32", modc, "v_max_f32_e64 v10, v1, v2 clamp", &[1, 2], 10, &[FE, FE], 4, Cmp::NanAny, &|i, _| m::saturate(m::fminmax(i[0], i[1], true))));
     let m3 = "backend/spirv/spirvEmitterAlu.cpp:57-59 (EmitFMinMax3: cascaded EmitMinMaxF32Value)";
     v.extend(fv("v_max3_f32", "VMax3F32", m3, "v_max3_f32 v10, v1, v2, v3", &[1, 2, 3], 10, &[FE, FE, FE], 4, Cmp::Exact, &|i, _| m::fminmax3(i[0], i[1], i[2], true)));

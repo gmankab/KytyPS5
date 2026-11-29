@@ -187,6 +187,18 @@ pub enum SafeReason {
     Unstructured(String),
 }
 
+/// How float modifiers that depend on the shader MODE register are compiled. The reference
+/// translator ignores MODE (it always applies the output modifier and DX10 clamping); the hardware
+/// ignores the output modifier when IEEE mode is set (the recipes do not carry the program's MODE
+/// bits; `Hardware` assumes IEEE_MODE = 1 and DX10_CLAMP = 1, the usual compute setting). The
+/// default stays the reference's (the pictures compared against come from it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModeSemantics {
+    #[default]
+    Reference,
+    Hardware,
+}
+
 /// Binding layout version (ARCHITECTURE §10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LayoutVersion {

@@ -108,6 +108,8 @@ pub struct Setup {
     pub scc: Option<bool>,
     pub lds: Vec<(u32, u32)>,
     pub mem: Vec<(u64, Vec<u32>)>,
+    /// MODE-dependent float semantics the case is translated with (default: the reference's)
+    pub mode: psvi_shc_ir::ModeSemantics,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +135,11 @@ impl Case {
     }
     pub fn asm_s(mut self, l: Vec<String>) -> Self {
         self.lines.extend(l);
+        self
+    }
+    /// Translates the case with the given MODE semantics.
+    pub fn mode(mut self, m: psvi_shc_ir::ModeSemantics) -> Self {
+        self.setup.mode = m;
         self
     }
     pub fn user(mut self, reg: u32, v: u32) -> Self {
@@ -293,7 +300,7 @@ pub fn config() -> TranslateConfig {
 pub fn translate(case: &Case, optimize: bool) -> Result<(IrProgram, FinalState), Outcome> {
     let words = asm::assemble(&case.program()).map_err(Outcome::Harness)?;
     let prog = decode_program(&words).map_err(|e| Outcome::Harness(format!("decode: {e:?}")))?;
-    let cfg = TranslateConfig { run_optimizations: optimize, ..config() };
+    let cfg = TranslateConfig { run_optimizations: optimize, mode: case.setup.mode, ..config() };
     translate_program_with_state(&prog, &cfg).map_err(|r| Outcome::NoTranslate(format!("{r:?}")))
 }
 

@@ -170,6 +170,11 @@ impl Program {
 
 /// Translates guest machine code into a compiled [`Program`] (decode -> CFG -> SSA IR -> opt -> plan).
 pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
+    translate_with(input, psvi_shc_ir::ModeSemantics::Reference)
+}
+
+/// [`translate`] with the given MODE semantics.
+pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemantics) -> Result<Program, Error> {
     let decoded =
         decode_program(input.code).map_err(|e| SafeReason::DecodeError(e.to_string()))?;
     let mut cfg = TranslateConfig {
@@ -181,6 +186,7 @@ pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
         compute: input.compute,
         run_optimizations: true,
         mesh: None,
+        mode,
     };
     if input.stage == Stage::Mesh {
         // mesh stage (SHCMESH): the launch facts live in the vertex input info; the workgroup
@@ -261,6 +267,8 @@ impl CoverageReport {
 pub struct ShaderCompiler {
     pub mode: CompilerMode,
     pub profile: HostProfile,
+    /// MODE-dependent float semantics (default: the reference's)
+    pub semantics: psvi_shc_ir::ModeSemantics,
 }
 
 impl Default for ShaderCompiler {
@@ -268,6 +276,7 @@ impl Default for ShaderCompiler {
         Self {
             mode: CompilerMode::RustWithFallback,
             profile: HostProfile::default(),
+            semantics: psvi_shc_ir::ModeSemantics::Reference,
         }
     }
 }
@@ -280,6 +289,7 @@ impl ShaderCompiler {
                 layout,
                 ..HostProfile::default()
             },
+            semantics: psvi_shc_ir::ModeSemantics::Reference,
         }
     }
 
@@ -293,7 +303,7 @@ impl ShaderCompiler {
         if self.mode == CompilerMode::ReferenceOnly {
             return Err(Error::ReferenceUnavailable);
         }
-        let prog = translate(input)?;
+        let prog = translate_with(input, self.semantics)?;
         let module = prog.emit(&self.profile)?;
         Ok((prog, module))
     }

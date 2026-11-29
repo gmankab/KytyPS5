@@ -29,6 +29,8 @@ pub struct TranslateConfig {
     pub run_optimizations: bool,
     /// Mesh stage launch facts (SHCMESH; required for `Stage::Mesh`).
     pub mesh: Option<psvi_shc_ir::MeshInputInfo>,
+    /// MODE-dependent float modifiers (output modifier under IEEE mode).
+    pub mode: psvi_shc_ir::ModeSemantics,
 }
 
 impl Default for TranslateConfig {
@@ -42,6 +44,7 @@ impl Default for TranslateConfig {
             compute: ComputeMeta::default(),
             run_optimizations: true,
             mesh: None,
+            mode: psvi_shc_ir::ModeSemantics::Reference,
         }
     }
 }
@@ -133,6 +136,12 @@ struct Translator<'a> {
     goto_vars: HashMap<u32, ValueId>,
     /// values read by scalar buffer loads (descriptor tables)
     buffer_loaded: std::collections::HashSet<ValueId>,
+    /// V_WRITELANE results: (constant lane, written value, previous register value)
+    writelanes: HashMap<ValueId, (Option<u32>, ValueId, ValueId)>,
+    /// V_READLANE results with a constant lane: (result, source, lane), resolved after translation
+    readlanes: Vec<(ValueId, ValueId, u32)>,
+    /// whether loop-header Phis are complete (after the back edges are patched)
+    phis_complete: bool,
     /// DPP write condition of the instruction being translated (None = write every EXEC lane)
     dpp_keep: Option<ValueId>,
 }
@@ -245,6 +254,9 @@ pub fn translate_program_with_state(
         written,
         goto_vars: HashMap::new(),
         buffer_loaded: std::collections::HashSet::new(),
+        writelanes: HashMap::new(),
+        readlanes: Vec::new(),
+        phis_complete: false,
         dpp_keep: None,
     };
 
@@ -595,6 +607,19 @@ pub fn translate_program_with_state(
         }
     }
 
+    // V_READLANEs of lanes written in a loop: resolvable once the loop Phis are complete; the
+    // read becomes the written value (`x | 0`, folded later)
+    t.phis_complete = true;
+    for (r, src, lane) in std::mem::take(&mut t.readlanes) {
+        if let Some(v) = t.written_lane(src, lane, &mut HashMap::new(), 0) {
+            let zero = t.zero_u32;
+            for b in &mut t.ir.blocks {
+                if let Some(i) = b.insts.iter_mut().find(|i| i.id == r) {
+                    i.op = IrOp::BitOr(v, zero);
+                }
+            }
+        }
+    }
     let fin = exit_states
         .last()
         .and_then(Option::as_ref)
@@ -1875,7 +1900,9 @@ impl Translator<'_> {
 
     fn write_f32(&mut self, dst: &Operand, mut f: ValueId) {
         let bb = self.cur_bb;
-        if dst.omod != 0 {
+        // the hardware ignores the output modifier in IEEE mode (LLVM AMDGPU: omod is not
+        // applied when IEEE mode is enabled); the reference always applies it
+        if dst.omod != 0 && self.cfg.mode == psvi_shc_ir::ModeSemantics::Reference {
             let scale_bits = match dst.omod {
                 1 => 2.0_f32.to_bits(),
                 2 => 4.0_f32.to_bits(),
@@ -1901,6 +1928,61 @@ impl Translator<'_> {
             IrOp::BitcastF32ToU32(f),
         );
         self.write_operand(dst, bits);
+    }
+
+    /// The value lane `lane` of `v` holds when a chain of V_WRITELANEs (through Phis whose
+    /// incoming chains all agree) wrote it; `None` when unknown.
+    fn written_lane(&self, v: ValueId, lane: u32, memo: &mut HashMap<ValueId, Option<ValueId>>, depth: u32) -> Option<ValueId> {
+        if depth > 64 {
+            return None;
+        }
+        if let Some(&r) = memo.get(&v) {
+            return r;
+        }
+        memo.insert(v, None);
+        let r = if let Some(&(l, val, old)) = self.writelanes.get(&v) {
+            match l {
+                Some(l) if l == lane => Some(val),
+                Some(_) => self.written_lane(old, lane, memo, depth + 1),
+                None => None,
+            }
+        } else {
+            // loop-header Phis get their back-edge values only after translation: not followed
+            let phi = self.ir.blocks.iter().filter(|b| self.phis_complete || !b.is_loop_header).find_map(|b| {
+                b.insts.iter().find(|i| i.id == v).and_then(|i| match &i.op {
+                    IrOp::Phi { incoming } => Some(incoming.clone()),
+                    _ => None,
+                })
+            });
+            match phi {
+                Some(incoming) => {
+                    let mut out: Option<ValueId> = None;
+                    let mut ok = true;
+                    for (_, x) in incoming {
+                        if x == v {
+                            continue;
+                        }
+                        match self.written_lane(x, lane, memo, depth + 1) {
+                            Some(y) if out.is_none_or(|o| o == y) => out = Some(y),
+                            // a cycle back to a Phi being resolved agrees with any value
+                            None if memo.get(&x) == Some(&None) && self.is_phi(x) => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok { out } else { None }
+                }
+                None => None,
+            }
+        };
+        memo.insert(v, r);
+        r
+    }
+
+    fn is_phi(&self, v: ValueId) -> bool {
+        self.ir.blocks.iter().any(|b| b.insts.iter().any(|i| i.id == v && matches!(i.op, IrOp::Phi { .. })))
     }
 
     /// The constant a value is, when it is a `ConstU32` emitted so far.
@@ -3425,6 +3507,8 @@ impl Translator<'_> {
                         if_false: old,
                     },
                 );
+                let lane_const = self.const_value(lane_raw).map(|l| l & if self.cfg.wave_size == 32 { 31 } else { 63 });
+                self.writelanes.insert(r, (lane_const, val, old));
                 // V_WRITELANE writes its lane whatever EXEC says (reference Control.cpp:489,
                 // SetVectorReg without the EXEC select)
                 if inst.dst.kind == OperandKind::Vgpr {
@@ -3438,6 +3522,14 @@ impl Translator<'_> {
                 let lane_raw = self.read_u32(&inst.src1);
                 // lane & (wave size - 1) (reference V_READLANE_B32, Control.cpp:475-480)
                 let m = self.const_u32(self.cfg.wave_size.max(1) - 1);
+                // a lane an earlier V_WRITELANE wrote (an SGPR spilled to a VGPR lane) reads that
+                // value (reference ReadLaneElimination.cpp:18-60)
+                if let Some(l) = self.const_value(lane_raw).map(|l| l & (self.cfg.wave_size.max(1) - 1)) {
+                    if let Some(v) = self.written_lane(val, l, &mut HashMap::new(), 0) {
+                        self.write_operand(&inst.dst, v);
+                        return Ok(());
+                    }
+                }
                 let lane = self.u32_op(IrOp::BitAnd(lane_raw, m));
                 let r = self.ir.emit(
                     bb,
@@ -3445,6 +3537,9 @@ impl Translator<'_> {
                     Uniformity::Uniform,
                     IrOp::SubgroupShuffle(val, lane),
                 );
+                if let Some(l) = self.const_value(lane_raw) {
+                    self.readlanes.push((r, val, l & (self.cfg.wave_size.max(1) - 1)));
+                }
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
