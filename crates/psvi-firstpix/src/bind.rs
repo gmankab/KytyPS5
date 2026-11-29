@@ -26,6 +26,8 @@ use crate::modules::ModFacts;
 /// the 64 MiB cap of earlier runs cut the 174 MiB geometry buffer of the depth-prepass culling
 /// dispatches, which then emitted empty indirect records.
 pub const MAX_BUFFER: u64 = 1 << 30;
+/// Largest merged group of overlapping bindings held in one arena copy.
+pub const MAX_UNION: u64 = 2 << 30;
 /// Unbounded V#s (NUM_RECORDS = 0xffffffff): the reference's 256 MiB clamp.
 pub const MAX_UNBOUNDED: u64 = 256 << 20;
 const RUNTIME_STRIDE: u32 = 1 << 31;
@@ -218,7 +220,9 @@ pub fn reserve_union(arena: &mut Arena, mem: &dyn GuestRead, ranges: &mut [(u64,
     }
     let mut bytes = 0;
     for &(a, n) in &merged {
-        if n > MAX_BUFFER {
+        // Overlapping large bindings merge past one binding's cap; one copy is still far
+        // cheaper than one copy per binding (and keeps GPU writes coherent).
+        if n > MAX_UNION {
             continue;
         }
         let mut data = vec![0u8; n as usize];
