@@ -68,6 +68,7 @@ pub mod op {
     pub const I_MUL: u16 = 132;
     pub const F_MUL: u16 = 133;
     pub const F_DIV: u16 = 136;
+    pub const LOGICAL_NOT_EQUAL: u16 = 165;
     pub const LOGICAL_OR: u16 = 166;
     pub const LOGICAL_AND: u16 = 167;
     pub const LOGICAL_NOT: u16 = 168;

@@ -738,6 +738,9 @@ pub struct IrProgram {
     pub resources: ResourceTable,
     pub blocks: Vec<IrBlock>,
     pub next_value_id: u32,
+    /// Type of every value by id (maintained by [`IrProgram::emit`]; not serialized).
+    #[serde(skip)]
+    pub value_types: Vec<IrType>,
 }
 
 impl IrProgram {
@@ -768,6 +771,10 @@ impl IrProgram {
     ) -> ValueId {
         let id = ValueId(self.next_value_id);
         self.next_value_id += 1;
+        if self.value_types.len() <= id.0 as usize {
+            self.value_types.resize(id.0 as usize + 1, IrType::U32);
+        }
+        self.value_types[id.0 as usize] = ty;
         self.blocks[block.0 as usize].insts.push(IrInst {
             id,
             ty,
@@ -775,6 +782,11 @@ impl IrProgram {
             op,
         });
         id
+    }
+
+    /// Type of a value emitted through [`IrProgram::emit`].
+    pub fn value_type(&self, v: ValueId) -> Option<IrType> {
+        self.value_types.get(v.0 as usize).copied()
     }
 
     pub fn inst_count(&self) -> usize {

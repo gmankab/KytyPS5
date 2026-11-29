@@ -1138,6 +1138,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_OR, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
                     id
                 }
+                IrOp::BoolXor(a, rhs) => {
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_NOT_EQUAL, &[ty_bool, id, get(*a, &val_map), get(*rhs, &val_map)]);
+                    id
+                }
                 IrOp::SubgroupReadFirstLane(a) => {
                     let id = b.alloc_id();
                     SpirvBuilder::emit_into(

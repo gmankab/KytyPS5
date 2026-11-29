@@ -77,6 +77,21 @@ cargo test -p psvi-xtask --test deps
 | L2: SPIR-V type legalization (bitcast / bool<->int at uses) | 5352 / 3536 / 0 | 3868 / 1873 / 0 | 327 / 326 / 0 | 0 / 0 / 0 |
 | L2: opcode fixes (ImageTexelPointer, ImageQueryLod), storage-image read/size, group-op typing, Flat, DepthReplacing | 5352 / 5306 / 0 | 3868 / 2822 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | L2: non-compute LDS as a per-invocation array, R32ui images for atomics | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+| L3 (partial): cmpx/compare masks with EXEC, named cndmask mask, carries, signed-overflow SCC, class mask | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+
+Level 3 (execution model) status. Proven by CPU instruction-level tests (`psvi-shc-translate/tests/semantics.rs`:
+assembler encodings, the IR evaluated per lane by a test-only interpreter, expectations from the
+reference's semantics with file:line): V_CMPX is EXEC &= result and every VALU compare result is
+EXEC-masked (Translate.cpp:732-738); V_CNDMASK_B32 (VOP3) uses the mask register it names, a
+compare result or mask words tested at the lane's bit (Integer.cpp:576, Translate.cpp:625-653);
+S_ADD_U32/S_ADDC_U32 and S_SUB_U32/S_SUBB_U32 carry/borrow through SCC, S_ADD_I32/S_SUB_I32 set SCC on
+signed overflow (Control.cpp:89-139, Scalar.cpp); V_ADD_CO/V_ADD_CO_CI and V_SUB(REV)_CO(_CI) carry out
+to the named mask and in from it; V_CMP_CLASS tests every mask bit (spirvEmitterAluHelpers.cpp:32-86).
+Open in level 3: VALU register writes and memory stores/exports are not predicated by EXEC (reference
+`Select(exec, new, old)`, Translate.cpp:336); masks are per-lane Booleans, not also wave mask words
+(S_*_B64 on EXEC/VCC/SGPR pairs, SAVEEXEC writing both words, S_BCNT/S_FF on masks); branches on
+EXEC/VCC use the lane value, not the wave vote; V_MAD_U64_U32 (2 modules not compiled); the reference's
+own unit-test expectations (ShaderRecompiler*.cpp, shaderCfgTests.cpp) are not ported yet.
 
 ## Known semantic gaps (open)
 

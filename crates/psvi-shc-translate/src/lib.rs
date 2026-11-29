@@ -98,11 +98,30 @@ struct Translator<'a> {
     goto_vars: HashMap<u32, ValueId>,
 }
 
+/// Register state at the end of the last block in placement order (the program's exit for
+/// straight-line code). Used by instruction-level tests that evaluate the IR on the CPU.
+#[derive(Clone, Debug, Default)]
+pub struct FinalState {
+    pub sgpr: HashMap<u32, ValueId>,
+    pub vgpr: HashMap<u32, ValueId>,
+    pub scc: Option<ValueId>,
+    pub vcc: Option<ValueId>,
+    pub exec: Option<ValueId>,
+}
+
 /// Translates a decoded guest [`Program`] into an analyzed (and optionally optimized) [`IrProgram`].
 pub fn translate_program(
     program: &Program,
     config: &TranslateConfig,
 ) -> Result<IrProgram, SafeReason> {
+    translate_program_with_state(program, config).map(|(ir, _)| ir)
+}
+
+/// [`translate_program`] that also returns the final register state.
+pub fn translate_program_with_state(
+    program: &Program,
+    config: &TranslateConfig,
+) -> Result<(IrProgram, FinalState), SafeReason> {
     let native = build_graph(program);
     if native.failure_kind != FailureKind::None {
         return Err(match native.failure_kind {
@@ -442,11 +461,22 @@ pub fn translate_program(
         }
     }
 
+    let fin = exit_states
+        .last()
+        .and_then(Option::as_ref)
+        .map(|st| FinalState {
+            sgpr: st.sgpr.clone(),
+            vgpr: st.vgpr.clone(),
+            scc: Some(st.scc),
+            vcc: Some(st.vcc),
+            exec: Some(st.exec),
+        })
+        .unwrap_or_default();
     let mut ir = t.ir;
     if config.run_optimizations {
         optimize(&mut ir);
     }
-    Ok(ir)
+    Ok((ir, fin))
 }
 
 impl Translator<'_> {
@@ -593,6 +623,151 @@ impl Translator<'_> {
                 IrOp::BoolNot(self.exec),
             ),
         }
+    }
+
+    fn emit_bool(&mut self, op: IrOp) -> ValueId {
+        self.ir.emit(self.cur_bb, IrType::Bool, Uniformity::Varying, op)
+    }
+
+    fn emit_u32(&mut self, op: IrOp) -> ValueId {
+        self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Varying, op)
+    }
+
+    /// This lane's bit of a wave mask held as two 32-bit words (reference `ThreadBit`).
+    fn thread_bit(&mut self, lo: ValueId, hi: ValueId) -> ValueId {
+        let lane = self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Varying, IrOp::GetSubgroupLocalInvocationId);
+        let c31 = self.const_u32(31);
+        let word = if self.cfg.wave_size == 64 {
+            let c32 = self.const_u32(32);
+            let low = self.emit_bool(IrOp::CmpLtU(lane, c32));
+            self.emit_u32(IrOp::Select { cond: low, if_true: lo, if_false: hi })
+        } else {
+            lo
+        };
+        let sh = self.emit_u32(IrOp::BitAnd(lane, c31));
+        let shifted = self.emit_u32(IrOp::LShr(word, sh));
+        let one = self.const_u32(1);
+        let bit = self.emit_u32(IrOp::BitAnd(shifted, one));
+        self.emit_bool(IrOp::CmpNe(bit, self.zero_u32))
+    }
+
+    /// A mask operand as this lane's Boolean (reference `ReadMask`, Translate.cpp:625-653): a
+    /// register holding a per-lane Boolean (a compare result) is used as is; a register pair or
+    /// constant holding mask words is tested at this lane's bit.
+    fn read_mask(&mut self, op: &Operand) -> ValueId {
+        match op.kind {
+            OperandKind::ExecLo | OperandKind::ExecHi => self.exec,
+            OperandKind::VccLo | OperandKind::VccHi => self.vcc,
+            OperandKind::Scc => self.scc,
+            OperandKind::Sgpr => {
+                let lo = self.read_sgpr(op.reg);
+                if self.ir.value_type(lo) == Some(IrType::Bool) {
+                    return lo;
+                }
+                let hi = if self.cfg.wave_size == 64 { self.read_sgpr(op.reg + 1) } else { self.zero_u32 };
+                let hi = if self.ir.value_type(hi) == Some(IrType::Bool) {
+                    let ones = self.const_u32(u32::MAX);
+                    self.emit_u32(IrOp::Select { cond: hi, if_true: ones, if_false: self.zero_u32 })
+                } else {
+                    hi
+                };
+                self.thread_bit(lo, hi)
+            }
+            OperandKind::LiteralConstant | OperandKind::IntegerInlineConstant | OperandKind::FloatInlineConstant => {
+                let lo = self.const_u32(op.value);
+                // 64-bit reads sign-extend negative inline integers
+                let hi_v = if op.kind == OperandKind::IntegerInlineConstant && (op.value as i32) < 0 { u32::MAX } else { 0 };
+                let hi = self.const_u32(hi_v);
+                self.thread_bit(lo, hi)
+            }
+            _ => {
+                let v = self.read_u32(op);
+                self.emit_bool(IrOp::CmpNe(v, self.zero_u32))
+            }
+        }
+    }
+
+    /// `select(mask, 1, 0)` (reference `ConditionBit`, Translate.cpp:621-623).
+    fn condition_bit(&mut self, op: &Operand) -> ValueId {
+        let m = self.read_mask(op);
+        let one = self.const_u32(1);
+        self.emit_u32(IrOp::Select { cond: m, if_true: one, if_false: self.zero_u32 })
+    }
+
+    /// VALU mask results only set lanes enabled by the incoming EXEC (reference
+    /// `WriteVectorMask`, Translate.cpp:732-738); for V_CMPX this makes EXEC = EXEC & result.
+    fn write_vector_mask(&mut self, dst: &Operand, value: ValueId) {
+        let active = self.emit_bool(IrOp::BoolAnd(self.exec, value));
+        self.write_operand(dst, active);
+    }
+
+    /// V_CMPX: EXEC &= result.
+    fn write_cmpx(&mut self, value: ValueId) {
+        self.exec = self.emit_bool(IrOp::BoolAnd(self.exec, value));
+    }
+
+    /// Floating-point class test of `bits` against the class mask (reference
+    /// `EmitClassMaskBits`, spirvEmitterAluHelpers.cpp:32-86).
+    fn class_mask(&mut self, bits: ValueId, mask: ValueId, half: bool) -> ValueId {
+        let (sign_m, exp_m, man_m, quiet_m) =
+            if half { (0x8000u32, 0x7c00u32, 0x03ffu32, 0x0200u32) } else { (0x8000_0000, 0x7f80_0000, 0x007f_ffff, 0x0040_0000) };
+        let c = |t: &mut Self, v: u32| t.const_u32(v);
+        let and = |t: &mut Self, a: ValueId, m: u32| {
+            let k = t.const_u32(m);
+            t.emit_u32(IrOp::BitAnd(a, k))
+        };
+        let sign_bits = and(self, bits, sign_m);
+        let abs_bits = and(self, bits, sign_m - 1);
+        let exp_bits = and(self, abs_bits, exp_m);
+        let man_bits = and(self, abs_bits, man_m);
+        let quiet_bits = and(self, man_bits, quiet_m);
+        let z = self.zero_u32;
+        let sign = self.emit_bool(IrOp::CmpNe(sign_bits, z));
+        let positive = self.emit_bool(IrOp::BoolNot(sign));
+        let exp_zero = self.emit_bool(IrOp::CmpEq(exp_bits, z));
+        let exp_nonzero = self.emit_bool(IrOp::BoolNot(exp_zero));
+        let em = c(self, exp_m);
+        let exp_inf = self.emit_bool(IrOp::CmpEq(exp_bits, em));
+        let finite = self.emit_bool(IrOp::BoolNot(exp_inf));
+        let man_zero = self.emit_bool(IrOp::CmpEq(man_bits, z));
+        let man_nonzero = self.emit_bool(IrOp::BoolNot(man_zero));
+        let quiet = self.emit_bool(IrOp::CmpNe(quiet_bits, z));
+        let not_quiet = self.emit_bool(IrOp::BoolNot(quiet));
+        let nan_common = self.emit_bool(IrOp::BoolAnd(exp_inf, man_nonzero));
+        let snan = self.emit_bool(IrOp::BoolAnd(nan_common, not_quiet));
+        let qnan = self.emit_bool(IrOp::BoolAnd(nan_common, quiet));
+        let inf = self.emit_bool(IrOp::BoolAnd(exp_inf, man_zero));
+        let normal = self.emit_bool(IrOp::BoolAnd(exp_nonzero, finite));
+        let denorm = self.emit_bool(IrOp::BoolAnd(exp_zero, man_nonzero));
+        let zero = self.emit_bool(IrOp::CmpEq(abs_bits, z));
+        let classes = [
+            (snan, None),
+            (qnan, None),
+            (inf, Some(true)),
+            (normal, Some(true)),
+            (denorm, Some(true)),
+            (zero, Some(true)),
+            (zero, Some(false)),
+            (denorm, Some(false)),
+            (normal, Some(false)),
+            (inf, Some(false)),
+        ];
+        let mut result = None;
+        for (bit, (cls, neg)) in classes.into_iter().enumerate() {
+            let cond = match neg {
+                None => cls,
+                Some(true) => self.emit_bool(IrOp::BoolAnd(cls, sign)),
+                Some(false) => self.emit_bool(IrOp::BoolAnd(cls, positive)),
+            };
+            let mb = and(self, mask, 1u32 << bit);
+            let set = self.emit_bool(IrOp::CmpNe(mb, z));
+            let m = self.emit_bool(IrOp::BoolAnd(set, cond));
+            result = Some(match result {
+                None => m,
+                Some(r) => self.emit_bool(IrOp::BoolOr(r, m)),
+            });
+        }
+        result.unwrap_or(self.true_val)
     }
 
     fn read_sgpr(&mut self, reg: u32) -> ValueId {
@@ -1872,9 +2047,9 @@ impl Translator<'_> {
                 };
                 let c = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, op);
                 if matches!(inst.opcode, Opcode::VCmpEqU64 | Opcode::VCmpNeU64 | Opcode::VCmpLtU64) {
-                    self.write_operand(&inst.dst, c);
+                    self.write_vector_mask(&inst.dst, c);
                 } else {
-                    self.exec = c;
+                    self.write_cmpx(c);
                 }
                 Ok(())
             }
@@ -2581,34 +2756,52 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, sel);
                 Ok(())
             }
-            Opcode::SAddU32 | Opcode::SAddI32 | Opcode::SAddcU32 => {
+            Opcode::SAddU32 | Opcode::SAddcU32 => {
+                // Control.cpp:89-106: carry out; S_ADDC adds SCC (0/1) and carries again on wrap
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(a, b));
+                let partial = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(a, b));
+                let mut r = partial;
+                let mut carry = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpLtU(partial, a));
+                if inst.opcode == Opcode::SAddcU32 {
+                    let one = self.const_u32(1);
+                    let cin = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::Select { cond: self.scc, if_true: one, if_false: self.zero_u32 });
+                    r = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(partial, cin));
+                    let c2 = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpLtU(r, partial));
+                    carry = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::BoolOr(carry, c2));
+                }
                 self.write_operand(&inst.dst, r);
-                self.scc = self.ir.emit(
-                    bb,
-                    IrType::Bool,
-                    Uniformity::Uniform,
-                    IrOp::CmpLtU(r, a),
-                );
+                self.scc = carry;
                 Ok(())
             }
-            Opcode::SSubU32 | Opcode::SSubI32 | Opcode::SSubbU32 => {
+            Opcode::SSubU32 | Opcode::SSubbU32 => {
+                // Control.cpp:108-139: borrow out; S_SUBB subtracts SCC (0/1)
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ISub(a, b));
+                let partial = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ISub(a, b));
+                let mut r = partial;
+                let mut borrow = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpGtU(b, a));
+                if inst.opcode == Opcode::SSubbU32 {
+                    let one = self.const_u32(1);
+                    let bin = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::Select { cond: self.scc, if_true: one, if_false: self.zero_u32 });
+                    r = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ISub(partial, bin));
+                    let b2 = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpGtU(bin, partial));
+                    borrow = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::BoolOr(borrow, b2));
+                }
                 self.write_operand(&inst.dst, r);
-                self.scc = self.ir.emit(
-                    bb,
-                    IrType::Bool,
-                    Uniformity::Uniform,
-                    IrOp::CmpGtU(b, a),
-                );
+                self.scc = borrow;
+                Ok(())
+            }
+            Opcode::SAddI32 | Opcode::SSubI32 => {
+                // Scalar.cpp S_ADD_SUB_I32: SCC = signed overflow
+                let sub = inst.opcode == Opcode::SSubI32;
+                let a = self.read_u32(&inst.src0);
+                let b = self.read_u32(&inst.src1);
+                let r = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, if sub { IrOp::ISub(a, b) } else { IrOp::IAdd(a, b) });
+                let moved = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, if sub { IrOp::CmpGeS(a, r) } else { IrOp::CmpGeS(r, a) });
+                let b_nonneg = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpGeS(b, self.zero_u32));
+                self.write_operand(&inst.dst, r);
+                self.scc = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::BoolXor(moved, b_nonneg));
                 Ok(())
             }
             Opcode::SMulI32 | Opcode::SMulkI32 => {
@@ -2968,7 +3161,8 @@ impl Translator<'_> {
             Opcode::VCndmaskB32 => {
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let cond = self.vcc;
+                // the condition register the instruction names (Integer.cpp:576-588)
+                let cond = if inst.src_count >= 3 { self.read_mask(&inst.src2) } else { self.vcc };
                 let r = self.ir.emit(
                     bb,
                     IrType::U32,
@@ -2982,31 +3176,80 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
-            Opcode::VAddNcU32 | Opcode::VAddI32 | Opcode::VAddcU32 => {
+            Opcode::VAddNcU32 => {
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(a, b));
+                let r = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(a, b));
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
-            Opcode::VSubNcU32 | Opcode::VSubI32 | Opcode::VSubCoCiU32 => {
+            Opcode::VAddI32 | Opcode::VAddcU32 => {
+                // V_ADD_CO_U32 / V_ADDC_CO_U32 (Control.cpp:89-106): carry out to dst2 (exec-masked),
+                // carry in from src2 (VCC for the VOP2 form)
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::U32, Uniformity::Varying, IrOp::ISub(a, b));
+                let partial = self.emit_u32(IrOp::IAdd(a, b));
+                let mut r = partial;
+                let mut carry = self.emit_bool(IrOp::CmpLtU(partial, a));
+                if inst.opcode == Opcode::VAddcU32 {
+                    let cin = self.condition_bit(&inst.src2);
+                    r = self.emit_u32(IrOp::IAdd(partial, cin));
+                    let c2 = self.emit_bool(IrOp::CmpLtU(r, partial));
+                    carry = self.emit_bool(IrOp::BoolOr(carry, c2));
+                }
+                self.write_operand(&inst.dst, r);
+                let dst2 = inst.dst2;
+                self.write_vector_mask(&dst2, carry);
+                Ok(())
+            }
+            Opcode::VSubNcU32 => {
+                let a = self.read_u32(&inst.src0);
+                let b = self.read_u32(&inst.src1);
+                let r = self.emit_u32(IrOp::ISub(a, b));
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
-            Opcode::VSubrevNcU32 | Opcode::VSubrevI32 | Opcode::VSubrevCoCiU32 => {
+            Opcode::VSubI32 | Opcode::VSubCoCiU32 => {
+                // V_SUB_CO_U32 / V_SUB_CO_CI_U32 (Control.cpp:108-139)
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let r = self
-                    .ir
-                    .emit(bb, IrType::U32, Uniformity::Varying, IrOp::ISub(b, a));
+                let partial = self.emit_u32(IrOp::ISub(a, b));
+                let mut r = partial;
+                let mut borrow = self.emit_bool(IrOp::CmpGtU(b, a));
+                if inst.opcode == Opcode::VSubCoCiU32 {
+                    let bin = self.condition_bit(&inst.src2);
+                    r = self.emit_u32(IrOp::ISub(partial, bin));
+                    let b2 = self.emit_bool(IrOp::CmpGtU(bin, partial));
+                    borrow = self.emit_bool(IrOp::BoolOr(borrow, b2));
+                }
                 self.write_operand(&inst.dst, r);
+                let dst2 = inst.dst2;
+                self.write_vector_mask(&dst2, borrow);
+                Ok(())
+            }
+            Opcode::VSubrevNcU32 => {
+                let a = self.read_u32(&inst.src0);
+                let b = self.read_u32(&inst.src1);
+                let r = self.emit_u32(IrOp::ISub(b, a));
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::VSubrevI32 | Opcode::VSubrevCoCiU32 => {
+                // reversed V_SUB_CO(_CI)_U32 (Control.cpp:108-139, reverse)
+                let a = self.read_u32(&inst.src1);
+                let b = self.read_u32(&inst.src0);
+                let partial = self.emit_u32(IrOp::ISub(a, b));
+                let mut r = partial;
+                let mut borrow = self.emit_bool(IrOp::CmpGtU(b, a));
+                if inst.opcode == Opcode::VSubrevCoCiU32 {
+                    let bin = self.condition_bit(&inst.src2);
+                    r = self.emit_u32(IrOp::ISub(partial, bin));
+                    let b2 = self.emit_bool(IrOp::CmpGtU(bin, partial));
+                    borrow = self.emit_bool(IrOp::BoolOr(borrow, b2));
+                }
+                self.write_operand(&inst.dst, r);
+                let dst2 = inst.dst2;
+                self.write_vector_mask(&dst2, borrow);
                 Ok(())
             }
             Opcode::VMulLoU32 | Opcode::VMulLoI32 | Opcode::VMulI32I24 | Opcode::VMulU32U24 => {
@@ -3803,34 +4046,28 @@ impl Translator<'_> {
                         | Opcode::VCmpxTruF16
                 );
                 if is_cmpx {
-                    self.exec = c;
+                    self.write_cmpx(c);
                 } else {
-                    self.write_operand(&inst.dst, c);
+                    self.write_vector_mask(&inst.dst, c);
                 }
                 Ok(())
             }
             Opcode::VCmpClassF32 | Opcode::VCmpxClassF32 | Opcode::VCmpClassF16 | Opcode::VCmpxClassF16 => {
-                let bits = self.read_u32(&inst.src0);
-                let mask = self.read_u32(&inst.src1);
-                let exp_mask = self.const_u32(0x7f80_0000);
-                let exp = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(bits, exp_mask));
-                let is_special = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpEq(exp, exp_mask));
-                let mask_nz = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpNe(mask, self.zero_u32));
-                let false_v = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false));
-                let c = self.ir.emit(
-                    bb,
-                    IrType::Bool,
-                    Uniformity::Varying,
-                    IrOp::Select {
-                        cond: is_special,
-                        if_true: mask_nz,
-                        if_false: false_v,
-                    },
-                );
-                if matches!(inst.opcode, Opcode::VCmpClassF32 | Opcode::VCmpClassF16) {
-                    self.write_operand(&inst.dst, c);
+                // Compare.cpp:80-87 + EmitClassMaskBits: every class bit of the mask is tested
+                let half = matches!(inst.opcode, Opcode::VCmpClassF16 | Opcode::VCmpxClassF16);
+                let raw = self.read_u32(&inst.src0);
+                let bits = if half {
+                    let m = self.const_u32(0xffff);
+                    self.emit_u32(IrOp::BitAnd(raw, m))
                 } else {
-                    self.exec = c;
+                    raw
+                };
+                let mask = self.read_u32(&inst.src1);
+                let c = self.class_mask(bits, mask, half);
+                if matches!(inst.opcode, Opcode::VCmpClassF32 | Opcode::VCmpClassF16) {
+                    self.write_vector_mask(&inst.dst, c);
+                } else {
+                    self.write_cmpx(c);
                 }
                 Ok(())
             }
@@ -3900,9 +4137,9 @@ impl Translator<'_> {
                         | Opcode::VCmpGeI32
                         | Opcode::VCmpNeI32
                 ) {
-                    self.write_operand(&inst.dst, c);
+                    self.write_vector_mask(&inst.dst, c);
                 } else {
-                    self.exec = c;
+                    self.write_cmpx(c);
                 }
                 Ok(())
             }
