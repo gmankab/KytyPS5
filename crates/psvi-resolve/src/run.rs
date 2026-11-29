@@ -64,6 +64,8 @@ pub struct RunConfig {
     /// Memory as of each segment's release (implies `late_memory = false`) and a census of the
     /// walker loads whose bytes differ from the paced memory ([`MemDiff`]).
     pub memory_diff: bool,
+    /// Classify every stage that differs from the oracle by cause ([`crate::why`]).
+    pub why: bool,
 }
 
 impl Default for RunConfig {
@@ -90,6 +92,7 @@ impl Default for RunConfig {
             direct_stage_timing: true,
             scale_threads: Vec::new(),
             memory_diff: false,
+            why: false,
         }
     }
 }
@@ -320,6 +323,8 @@ pub struct Report {
     pub upload_count: usize,
     /// Release-time vs paced memory census (`memory_diff`).
     pub memdiff: MemDiff,
+    /// Mismatch causes (`why`).
+    pub why: crate::why::Why,
 }
 
 /// Walker loads that read different bytes at the segment's release than in the paced replay
@@ -538,9 +543,27 @@ pub fn run(
     } else {
         HashMap::new()
     };
-    let regions = cfg
-        .memory_diff
-        .then(|| Regions::new(cap, ops.first().map_or(0, |o| o.call)));
+    let regions =
+        (cfg.memory_diff || cfg.why).then(|| Regions::new(cap, ops.first().map_or(0, |o| o.call)));
+    // Why-analysis: end of each frame (first call of the next frame's first op) and of the
+    // capture; whether an earlier op of the frame stores through device addresses.
+    let last_call = cap.num_calls().saturating_sub(1);
+    let mut frame_end: HashMap<u32, u32> = HashMap::new();
+    for o in &ops {
+        let f = o.frame.unwrap_or(0);
+        if f > 0 {
+            frame_end.entry(f - 1).or_insert(o.call);
+        }
+    }
+    let mut late_frame = crate::why::LatePages::new(last_call);
+    let mut late_end = crate::why::LatePages::new(last_call);
+    let mut why_scratch = if cfg.why {
+        Some(WalkScratch::new()?)
+    } else {
+        None
+    };
+    let mut pt_writer = false;
+    let mut why = crate::why::Why::default();
     let mut stage = ResolveStage::new(programs, cfg.host)?;
     stage.verify = oracle.is_some();
     // Timing passes resolve the timing frame's ops again: keep their snapshots.
@@ -577,6 +600,7 @@ pub fn run(
                 stage.suspend_point();
             }
             cur_frame = op.frame;
+            pt_writer = false;
         }
         let frame = op.frame.unwrap_or(0);
         let orec = oracle_of[i].and_then(|k| oracle.map(|o| &o.ops[k]));
@@ -797,6 +821,72 @@ pub fn run(
             if !diffs.is_empty() {
                 mismatch_slots.push(sd.slot);
             }
+            if let (Some(ws), Some(rg), Some(Ok(r)), Some(plan), Some(o)) =
+                (why_scratch.as_mut(), &regions, &st.walk, &st.plan, oracle)
+                && !diffs.is_empty()
+                && let Some(sn) = o.snaps.get(&(ord, u32::from(sd.slot)))
+            {
+                let module = diffs.iter().any(|d| d.class == "module_id");
+                let kind = match sd.stage {
+                    crate::derive::stage::MESH => "mesh",
+                    crate::derive::stage::VERTEX => "vertex",
+                    crate::derive::stage::PIXEL => "pixel",
+                    _ => "compute",
+                };
+                let m = crate::why::MemCtx {
+                    cap,
+                    at: map.ordinal(),
+                    dirty: &stage.dirty,
+                    pt_writer,
+                    texture_pool: rg.texture_pool,
+                    buffer_pool: rg.buffer_pool,
+                    chunk_pool: rg.chunk_pool,
+                    written: &rg.written,
+                };
+                let case = crate::why::StageCase {
+                    plan,
+                    key: &st.key,
+                    user_data: &sd.user_data,
+                    shader_base: sd.code_addr,
+                    workgroup_counts: sd.workgroup_counts,
+                    indirect_args: sd.indirect_args,
+                    heap: &st.heap,
+                    ours: r,
+                    snap: sn,
+                    oracle_module: slot.module_id,
+                };
+                late_frame.set(*frame_end.get(&frame).unwrap_or(&last_call));
+                let (cause, detail, delay) = crate::why::classify(
+                    ws,
+                    &map,
+                    &mut [&mut late_frame, &mut late_end],
+                    &m,
+                    &case,
+                );
+                let classes: Vec<&str> = diffs.iter().map(|d| d.class).collect();
+                let first = diffs
+                    .iter()
+                    .find(|d| d.class == "specialization")
+                    .or(diffs.first())
+                    .map(|d| d.detail.clone())
+                    .unwrap_or_default();
+                why.note(
+                    kind,
+                    &cause,
+                    module,
+                    format!(
+                        "op {ord} f{frame} code {:016x} {classes:?} {first} | {detail}",
+                        sd.code_hash
+                    ),
+                    ex,
+                );
+                if let Some(d) = delay {
+                    let e = why.delay.entry(cause).or_default();
+                    e.0 += d;
+                    e.1 = e.1.max(d);
+                    e.2 += 1;
+                }
+            }
             finish_stage(fstats, &diffs, unstable, !st.heap.is_empty(), ex, ord, sd);
             op_exact &= diffs.is_empty();
         }
@@ -855,8 +945,15 @@ pub fn run(
                 fstats.ops_exact += 1;
             }
         }
+        if let Some(seg) = &out.segment {
+            pt_writer |= seg
+                .accesses
+                .iter()
+                .any(|a| a.write && a.usage == psvi_ir::resolved::AccessUsage::PageTable);
+        }
     }
     rep.resolve_time = t.elapsed();
+    rep.why = why;
     rep.snapshots_held = stage.snapshot_counts();
     // Whole-stage timing: the timing frame's ops again, memory resident (populated by the
     // parity pass), no verification bytes, single thread.

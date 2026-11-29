@@ -160,6 +160,7 @@ fn main() -> ExitCode {
         examples_per_class: arg("--examples").and_then(|v| v.parse().ok()).unwrap_or(4),
         late_memory: !flag("--no-late-memory"),
         memory_diff: flag("--memory-diff"),
+        why: flag("--why"),
         late_slack: arg("--late-slack")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
@@ -212,6 +213,21 @@ fn main() -> ExitCode {
             "    differ from the oracle without a differing walker load: {} image-heap stages with descriptor-pool pages rewritten after release, {} other image-heap stages, {} others",
             md.mismatch_heap_pool_rewritten, md.mismatch_heap_other, md.mismatch_other
         );
+    }
+    if !rep.why.by_cause.is_empty() {
+        println!("  mismatch causes (stage kind, cause: stages, of them module-id mismatches):");
+        for ((kind, cause), (n, nm, ex)) in &rep.why.by_cause {
+            println!("    {kind:>7} | {cause}: {n} ({nm} module)");
+            for e in ex {
+                println!("        {e}");
+            }
+        }
+        for (cause, (sum, max, n)) in &rep.why.delay {
+            println!(
+                "    delay of the first rewrite after the paced point, {cause}: mean {:.1} calls, max {max} ({n} stages)",
+                *sum as f64 / (*n).max(1) as f64
+            );
+        }
     }
     let h = rep.heap;
     println!(
