@@ -222,6 +222,8 @@ pub struct ResolveStage<'p> {
     /// post-pass (sweep, write index, GPU-written set update, the final concatenation of the
     /// per-thread segments), not the output work done on the calling thread or the workers.
     pub post_hook_serial_only: bool,
+    /// With [`Self::post_hook_serial_only`]: leave the serial redos (walks) out as well.
+    pub post_hook_no_redo: bool,
     /// Guest ranges no shader writes (memory class A of ARCHITECTURE §7: the command-chunk
     /// pool, whose released bytes the GPU only reads; title facts handed in by the host).
     /// Shader write ranges are clipped against them before they enter the GPU-written set, so
@@ -274,6 +276,7 @@ impl<'p> ResolveStage<'p> {
             detail: false,
             post_pass_hook: None,
             post_hook_serial_only: false,
+            post_hook_no_redo: false,
             cpu_only: Vec::new(),
             write_log: None,
             dep_log: Vec::new(),
@@ -830,6 +833,17 @@ impl<'p> ResolveStage<'p> {
                 if !(ok && zero) {
                     return false;
                 }
+                // Cheapest conditions first (the result is their conjunction): the batch's
+                // writes are fed into the set only when the page conditions hold.
+                let known = self.cpu_owned.contains(&self.canon_page(address & !0xfff))
+                    && self
+                        .cpu_owned
+                        .contains(&self.canon_page((address + 11) & !0xfff))
+                    && !self.dirty.overlaps(address, 12);
+                if !known {
+                    self.counters.zero_work_unknown += 1;
+                    return false;
+                }
                 for &(a, b, _) in &bw[zw.fed..] {
                     zw.set.add_canonical(a, b - a);
                 }
@@ -844,16 +858,10 @@ impl<'p> ResolveStage<'p> {
                         .iter()
                         .any(|&(a, n)| zw.set.overlaps_canonical(a, n))
                 };
-                let known = !self.dirty.overlaps(address, 12)
-                    && !in_batch
-                    && self.cpu_owned.contains(&self.canon_page(address & !0xfff))
-                    && self
-                        .cpu_owned
-                        .contains(&self.canon_page((address + 11) & !0xfff));
-                if !known {
+                if in_batch {
                     self.counters.zero_work_unknown += 1;
                 }
-                known
+                !in_batch
             }
         }
     }
@@ -966,7 +974,14 @@ impl<'p> ResolveStage<'p> {
     /// Resolves `it` serially on worker `w` with the real heap/row state and the call linker.
     fn redo(&mut self, mem: &dyn StageMemory, it: &Item<'_>, k: u32, w: usize) {
         let t = std::time::Instant::now();
+        let hook = self.post_pass_hook.filter(|_| self.post_hook_no_redo);
+        if let Some(h) = hook {
+            h("disable");
+        }
         self.redo_inner(mem, it, k, w);
+        if let Some(h) = hook {
+            h("enable");
+        }
         self.phase_ns[2] += t.elapsed().as_nanos() as u64;
     }
 

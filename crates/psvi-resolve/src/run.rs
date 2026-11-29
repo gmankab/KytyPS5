@@ -1621,8 +1621,9 @@ fn scale(
             .unwrap_or(1usize)
             == n
             && std::env::var_os("PSVI_PERF_POST").is_none();
-        stage.post_hook_serial_only =
-            std::env::var("PSVI_PERF_POST").is_ok_and(|v| v == "serial");
+        let pp = std::env::var("PSVI_PERF_POST").unwrap_or_default();
+        stage.post_hook_serial_only = pp == "serial" || pp == "serial-noredo";
+        stage.post_hook_no_redo = pp == "serial-noredo";
         stage.post_pass_hook = (std::env::var_os("PSVI_PERF_POST").is_some()
             && std::env::var("PSVI_PERF_N")
                 .ok()
