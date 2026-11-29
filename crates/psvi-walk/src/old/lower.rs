@@ -11,7 +11,7 @@ use crate::program::{
     Op, Operand, Output, PointerTable, Program, Range, SamplerRoot, Selector, Source, UniformFill,
     Walked,
 };
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Why a plan is not lowered (the reference walker stays in charge of it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -264,7 +264,7 @@ impl<'a> Lw<'a> {
         }
         let mut invariant = Val::Void;
         let mut pending = vec![v];
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(c) = pending.pop() {
             let c = self.resolve(c);
             if let Val::Inst(i) = c
@@ -278,7 +278,7 @@ impl<'a> Lw<'a> {
             }
             if invariant == Val::Void {
                 invariant = c;
-            } else if !self.equivalent(invariant, c, &mut HashSet::new()) {
+            } else if !self.equivalent(invariant, c, &mut HashSet::default()) {
                 return Val::Void;
             }
         }
@@ -784,7 +784,7 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         p,
         masks: vec![Val::Void],
         nodes: Vec::new(),
-        memo: HashMap::new(),
+        memo: HashMap::default(),
         malformed: false,
     };
     // Consume (SrtWalker.cpp:655-696): descriptor gates and walked outputs, in the reference's
@@ -792,7 +792,7 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
     let mut gates: Vec<Vec<u32>> = vec![Vec::new(); srcs.len()];
     let mut out_values: Vec<Val> = Vec::new();
     let mut out_gates: Vec<Vec<u32>> = Vec::new();
-    let mut out_index: HashMap<u32, u32> = HashMap::new();
+    let mut out_index: HashMap<u32, u32> = HashMap::default();
     let mut add_output = |v: Val, gate: u32, lw: &Lw<'_>| {
         if let Val::Inst(i) = lw.resolve(v) {
             let k = *out_index.entry(i).or_insert_with(|| {

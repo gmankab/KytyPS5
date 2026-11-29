@@ -13,7 +13,7 @@ use crate::materialize::{
     walked_descriptor,
 };
 use crate::program::{BufferRoot, INVALID, Indirect, Program, Walked as WalkedValue, image_class};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 const MAX_PROBES: u64 = 65536;
 const MAX_SCALAR_ROWS: u64 = 262_144;

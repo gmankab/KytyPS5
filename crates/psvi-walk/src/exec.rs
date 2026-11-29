@@ -131,6 +131,7 @@ pub struct WalkContext {
     pub(crate) pages: Vec<u64>,
     pub(crate) mat: Materialized,
     pub(crate) lines: Vec<[u32; 64]>,
+    pub(crate) cells: Vec<crate::fast::Cell>,
     /// Statistics of the last walk.
     pub stats: WalkStats,
 }

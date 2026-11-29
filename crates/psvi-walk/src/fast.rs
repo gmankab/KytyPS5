@@ -60,6 +60,10 @@ struct Blk {
     succ: Range,
     rechecks: Range,
     flat: Range,
+    /// successors after this block without Phi rechecks (reaching them only sets their byte),
+    /// and the others in successor order
+    simple: Range,
+    complex: Range,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +79,8 @@ pub struct Fast {
     pub program: Program,
     node_base: u32,
     consts: Vec<u64>,
+    /// initial cells below `node_base` (unknown, base, constants, user data)
+    prefix: Vec<Cell>,
     /// user-data index of each user-data slot
     ud: Vec<u32>,
     nodes: Vec<N>,
@@ -85,7 +91,9 @@ pub struct Fast {
     lists: Vec<u32>,
     flat: Vec<FlatW>,
     /// per source then per image: blocks listing it (empty: always active)
-    listed: Vec<Range>,
+    listed_some: Vec<(u32, Range)>,
+    gated_src: Vec<u32>,
+    gated_out: Vec<u32>,
     src_gate: Vec<Gate>,
     src_words: Vec<[u32; 8]>,
     src_count: Vec<u32>,
@@ -96,6 +104,7 @@ pub struct Fast {
 
 impl Fast {
     /// Lowers a validated program.
+    #[allow(clippy::needless_range_loop)]
     pub fn new(p: Program) -> Self {
         let mut consts: Vec<u64> = Vec::new();
         let mut cidx: HashMap<u64, u32> = HashMap::new();
@@ -217,7 +226,21 @@ impl Fast {
                     succ: list(&mut b.successors.get(&p.lists).iter().copied()),
                     rechecks: list(&mut b.rechecks.get(&p.lists).iter().copied()),
                     flat: fr,
+                    simple: Range::default(),
+                    complex: Range::default(),
                 });
+            }
+            // Marking a later block without rechecks early is invisible: only Phis read reach
+            // bytes during the pass, and their predecessors all have rechecks.
+            for bi in 0..blocks.len() {
+                let succ: Vec<u32> = p.blocks[bi].successors.get(&p.lists).to_vec();
+                let simple = |t: u32| t as usize > bi && p.blocks[t as usize].rechecks.len == 0;
+                let mut s: Vec<u32> = succ.iter().copied().filter(|&t| simple(t)).collect();
+                s.sort_unstable();
+                s.dedup();
+                blocks[bi].simple = list(&mut s.into_iter());
+                blocks[bi].complex =
+                    list(&mut succ.iter().copied().filter(|&t| !simple(t)));
             }
         }
         let mut listed = Vec::new();
@@ -246,6 +269,19 @@ impl Fast {
         };
         let src_gate: Vec<Gate> = p.sources.iter().map(|s| gate(s.gates)).collect();
         let out_gate: Vec<Gate> = p.outputs.iter().map(|o| gate(o.gates)).collect();
+        let open = |g: &Gate| !matches!(g, Gate::Never);
+        let gated_src = (0..src_gate.len() as u32)
+            .filter(|&k| open(&src_gate[k as usize]))
+            .collect();
+        let gated_out = (0..out_gate.len() as u32)
+            .filter(|&k| open(&out_gate[k as usize]))
+            .collect();
+        let listed_some = listed
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.len != 0)
+            .map(|(k, r)| (k as u32, *r))
+            .collect();
         let src_words = p
             .sources
             .iter()
@@ -259,8 +295,17 @@ impl Fast {
             .map(|t| [slot(t[0]), slot(t[1])])
             .collect();
         let phi_blocks = p.phi_blocks.clone();
+        let mut prefix = vec![
+            Cell { v: 0, st: KNOWN };
+            node_base as usize
+        ];
+        prefix[0].st = RUNNING;
+        for (k, &c) in consts.iter().enumerate() {
+            prefix[2 + k].v = c;
+        }
         Fast {
             node_base,
+            prefix,
             consts,
             ud,
             nodes,
@@ -269,7 +314,9 @@ impl Fast {
             blocks,
             lists,
             flat,
-            listed,
+            listed_some,
+            gated_src,
+            gated_out,
             src_gate,
             src_words,
             src_count,
@@ -285,11 +332,17 @@ type PageRef<'m> = Option<&'m [u32; 1024]>;
 const TLB: usize = 8;
 const LINES: usize = 8;
 
-struct Run<'f, 'm, 's> {
+/// A slot: value and evaluation state (one bounds check per operand read).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cell {
+    v: u64,
+    st: u8,
+}
+
+struct Run<'f, 'm, 's, const R: bool> {
     f: &'f Fast,
     mem: &'m dyn WalkMemory,
-    state: &'s mut [u8],
-    slot: &'s mut [u64],
+    cells: &'s mut [Cell],
     reach: &'s mut [u8],
     loads: &'s mut Vec<(u64, u32)>,
     load_nodes: &'s mut Vec<u32>,
@@ -301,8 +354,9 @@ struct Run<'f, 'm, 's> {
     current: u32,
     depth: u32,
     max_depth: u32,
+    /// The program has enough nodes to exceed the depth bound (else the check is skipped).
+    check_depth: bool,
     abort: bool,
-    record_values: bool,
     stats: &'s mut WalkStats,
 }
 
@@ -330,21 +384,17 @@ impl WalkContext {
         }
         let nb = f.node_base as usize;
         let total = nb + f.nodes.len();
-        resize(&mut self.state, total);
-        if self.slot.len() < total {
-            self.slot.resize(total, 0);
+        if self.cells.len() < total {
+            self.cells.resize(total, Cell::default());
         }
-        let state = &mut self.state[..total];
-        let slot = &mut self.slot[..total];
-        state[0] = RUNNING;
-        state[1..nb].fill(KNOWN);
-        state[nb..].fill(UNEVALUATED);
-        slot[1] = inputs.shader_base;
-        let nc = f.consts.len();
-        slot[2..2 + nc].copy_from_slice(&f.consts);
+        let cells = &mut self.cells[..total];
+        cells[..nb].copy_from_slice(&f.prefix);
+        cells[1].v = inputs.shader_base;
+        let ub = 2 + f.consts.len();
         for (k, &u) in f.ud.iter().enumerate() {
-            slot[2 + nc + k] = u64::from(inputs.user_data.get(u as usize).copied().unwrap_or(0));
+            cells[ub + k].v = u64::from(inputs.user_data.get(u as usize).copied().unwrap_or(0));
         }
+        cells[nb..].fill(Cell::default());
         if self.lines.len() < LINES {
             self.lines.resize(LINES, [0; 64]);
         }
@@ -363,50 +413,61 @@ impl WalkContext {
         self.desc_known[..ns].fill(false);
         self.outputs.clear();
         self.outputs.resize(p.outputs.len(), u64::MAX);
-        {
-            let mut r = Run {
-                f,
-                mem,
-                state,
-                slot,
-                reach: &mut self.reach[..nblk],
-                loads: &mut self.loads,
-                load_nodes: &mut self.load_nodes,
-                ranges: &mut self.ranges,
-                tlb: [(u64::MAX, None); TLB],
-                line_tag: [u64::MAX; LINES],
-                lines: &mut self.lines[..LINES],
-                current: 0,
-                depth: 0,
-                max_depth: self.config.max_depth,
-                abort: false,
-                record_values: self.config.record_values,
-                stats: &mut self.stats,
-            };
-            let res = r.body(
-                &mut self.flat,
-                &mut self.active[..na],
-                &mut self.desc[..ns],
-                &mut self.desc_known[..ns],
-                &mut self.outputs,
-            );
-            if r.abort {
-                return Err(WalkError::TooDeep);
-            }
-            res?;
-            for t in &f.calls {
-                let lo = r.get(t[0]);
-                let hi = r.get(t[1]);
-                self.calls
-                    .push(lo.zip(hi).map(|(l, h)| (l & 0xffff_ffff) | (h << 32)));
-            }
-            if r.abort {
-                return Err(WalkError::TooDeep);
-            }
+        macro_rules! go {
+            ($r:literal) => {{
+                let mut r = Run::<$r> {
+                    f,
+                    mem,
+                    cells,
+                    reach: &mut self.reach[..nblk],
+                    loads: &mut self.loads,
+                    load_nodes: &mut self.load_nodes,
+                    ranges: &mut self.ranges,
+                    tlb: [(u64::MAX, None); TLB],
+                    line_tag: [u64::MAX; LINES],
+                    lines: &mut self.lines[..LINES],
+                    current: 0,
+                    depth: 0,
+                    max_depth: self.config.max_depth,
+                    check_depth: f.nodes.len() as u64 >= u64::from(self.config.max_depth),
+                    abort: false,
+                    stats: &mut self.stats,
+                };
+                let res = r.body(
+                    &mut self.flat,
+                    &mut self.active[..na],
+                    &mut self.desc[..ns],
+                    &mut self.desc_known[..ns],
+                    &mut self.outputs,
+                );
+                if r.abort {
+                    return Err(WalkError::TooDeep);
+                }
+                res?;
+                for t in &f.calls {
+                    let lo = r.get(t[0]);
+                    let hi = r.get(t[1]);
+                    self.calls
+                        .push(lo.zip(hi).map(|(l, h)| (l & 0xffff_ffff) | (h << 32)));
+                }
+                if r.abort {
+                    return Err(WalkError::TooDeep);
+                }
+            }};
         }
-        // The node states as the reference executor leaves them (node_states()).
-        self.state.copy_within(nb..total, 0);
-        self.state.truncate(f.nodes.len());
+        let record = self.config.record_values;
+        if record {
+            go!(true);
+        } else {
+            go!(false);
+        }
+        // The node states as the reference executor leaves them (node_states(); recording
+        // walks only).
+        if record {
+            self.state.clear();
+            self.state
+                .extend(self.cells[nb..total].iter().map(|c| c.st));
+        }
         if want_pages {
             for &(a, n) in &self.ranges {
                 let mut pg = a & !0xfff;
@@ -440,50 +501,57 @@ impl WalkContext {
     }
 }
 
-impl<'m> Run<'_, 'm, '_> {
+impl<'m, const R: bool> Run<'_, 'm, '_, R> {
     #[inline(always)]
     fn get(&mut self, s: u32) -> Option<u64> {
         let s = s as usize;
-        let st = self.state[s];
-        if st == KNOWN {
-            return Some(self.slot[s]);
+        let c = self.cells[s];
+        if c.st == KNOWN {
+            return Some(c.v);
         }
-        if st != UNEVALUATED {
+        if c.st != UNEVALUATED {
             return None;
         }
         self.run(s);
-        if self.state[s] == KNOWN {
-            Some(self.slot[s])
-        } else {
-            None
-        }
+        let c = self.cells[s];
+        (c.st == KNOWN).then_some(c.v)
     }
 
     #[inline(never)]
     fn run(&mut self, s: usize) {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            self.abort = true;
-            self.state[s] = RUNNING;
-            self.depth -= 1;
-            return;
+        if self.check_depth {
+            self.depth += 1;
+            if self.depth > self.max_depth {
+                self.abort = true;
+                self.cells[s].st = RUNNING;
+                self.depth -= 1;
+                return;
+            }
+            self.stats.max_depth = self.stats.max_depth.max(self.depth);
         }
-        self.stats.max_depth = self.stats.max_depth.max(self.depth);
         self.stats.nodes_evaluated += 1;
-        self.state[s] = RUNNING;
-        let i = s - self.f.node_base as usize;
-        let nd = self.f.nodes[i];
-        let saved = self.current;
-        self.current = i as u32;
-        let r = self.eval(s, &nd);
-        self.current = saved;
+        self.cells[s].st = RUNNING;
+        let f = self.f;
+        let i = s - f.node_base as usize;
+        let nd = &f.nodes[i];
+        let r = if R {
+            let saved = self.current;
+            self.current = i as u32;
+            let r = self.eval(s, nd);
+            self.current = saved;
+            r
+        } else {
+            self.eval(s, nd)
+        };
         if let Some(v) = r {
-            self.slot[s] = v;
-            self.state[s] = KNOWN;
+            self.cells[s] = Cell { v, st: KNOWN };
         }
-        self.depth -= 1;
+        if self.check_depth {
+            self.depth -= 1;
+        }
     }
 
+    #[inline(always)]
     fn eval(&mut self, s: usize, nd: &N) -> Option<u64> {
         macro_rules! fetch {
             ($o:expr) => {
@@ -613,22 +681,20 @@ impl<'m> Run<'_, 'm, '_> {
                         continue;
                     }
                     let v = fetch!(self.f.phi_args[nd.a[0] as usize + k]);
-                    if self.state[s] == RUNNING {
-                        self.slot[s] = v;
-                        self.state[s] = PHI_FIRST;
-                    } else if v != self.slot[s] {
+                    let c = self.cells[s];
+                    if c.st == RUNNING {
+                        self.cells[s] = Cell { v, st: PHI_FIRST };
+                    } else if v != c.v {
                         return None;
                     }
                 }
-                if self.state[s] != PHI_FIRST {
-                    return None;
-                }
-                Some(self.slot[s])
+                let c = self.cells[s];
+                (c.st == PHI_FIRST).then_some(c.v)
             }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn read(&mut self, address: u64) -> u32 {
         let page = address & !0xfff;
         let idx = ((address >> 12) as usize) & (TLB - 1);
@@ -636,15 +702,13 @@ impl<'m> Run<'_, 'm, '_> {
         let pg = if e.0 == page {
             e.1
         } else {
-            let pg = self.mem.page(page);
-            self.tlb[idx] = (page, pg);
-            pg
+            self.tlb_miss(page, idx)
         };
         let v = match pg {
             Some(pg) => pg[((address & 0xfff) >> 2) as usize],
             None => self.read_line(address),
         };
-        if self.record_values {
+        if R {
             self.loads.push((address, v));
             self.load_nodes.push(self.current);
         }
@@ -653,6 +717,13 @@ impl<'m> Run<'_, 'm, '_> {
             _ => self.ranges.push((address, 4)),
         }
         v
+    }
+
+    #[inline(never)]
+    fn tlb_miss(&mut self, page: u64, idx: usize) -> PageRef<'m> {
+        let pg = self.mem.page(page);
+        self.tlb[idx] = (page, pg);
+        pg
     }
 
     #[cold]
@@ -669,7 +740,8 @@ impl<'m> Run<'_, 'm, '_> {
     }
 
     fn mark(&mut self, block: usize, target: usize) -> Option<usize> {
-        let b = self.f.blocks[target];
+        let f = self.f;
+        let b = &f.blocks[target];
         if target > block && b.rechecks.len == 0 {
             self.reach[target] = 1;
             return None;
@@ -680,7 +752,7 @@ impl<'m> Run<'_, 'm, '_> {
         self.reach[target] = 1;
         let nb = self.f.node_base as usize;
         for &ph in b.rechecks.get(&self.f.lists) {
-            if self.state[nb + ph as usize] != UNEVALUATED {
+            if self.cells[nb + ph as usize].st != UNEVALUATED {
                 return Some(0);
             }
         }
@@ -702,7 +774,8 @@ impl<'m> Run<'_, 'm, '_> {
                 block += 1;
                 continue;
             }
-            let b = self.f.blocks[block];
+            let f = self.f;
+            let b = &f.blocks[block];
             let chosen = match b.fixed {
                 Some(k) => Some(k as usize),
                 None if b.cond == UNKNOWN_SLOT => None,
@@ -716,9 +789,12 @@ impl<'m> Run<'_, 'm, '_> {
                     jump = self.mark(block, t);
                 }
                 None => {
-                    for j in 0..succ.len as usize {
-                        let t = self.f.lists[succ.start as usize + j] as usize;
-                        if let Some(x) = self.mark(block, t) {
+                    let f = self.f;
+                    for &t in b.simple.get(&f.lists) {
+                        self.reach[t as usize] = 1;
+                    }
+                    for &t in b.complex.get(&f.lists) {
+                        if let Some(x) = self.mark(block, t as usize) {
                             jump = Some(x);
                             break;
                         }
@@ -729,7 +805,7 @@ impl<'m> Run<'_, 'm, '_> {
                 None => block += 1,
                 Some(0) => {
                     let nb = self.f.node_base as usize;
-                    self.state[nb..].fill(UNEVALUATED);
+                    self.cells[nb..].fill(Cell::default());
                     self.loads.clear();
                     self.load_nodes.clear();
                     self.ranges.clear();
@@ -751,6 +827,7 @@ impl<'m> Run<'_, 'm, '_> {
         }
     }
 
+    #[inline(always)]
     fn flat_read(&mut self, fw: FlatW, flat: &mut [u32]) -> Result<(), WalkError> {
         if fw.word == INVALID {
             return Err(WalkError::Failed("flat word out of range"));
@@ -788,17 +865,16 @@ impl<'m> Run<'_, 'm, '_> {
                 }
             }
         }
-        for (k, r) in f.listed.iter().enumerate() {
-            active[k] = if r.len == 0 {
-                1
-            } else {
-                r.get(&f.lists)
-                    .iter()
-                    .fold(0, |a, &b| a | self.reach[b as usize])
-            };
+        active.fill(1);
+        for &(k, r) in &f.listed_some {
+            active[k as usize] = r
+                .get(&f.lists)
+                .iter()
+                .fold(0, |a, &b| a | self.reach[b as usize]);
         }
-        for (k, &g) in f.src_gate.iter().enumerate() {
-            if !self.gate_open(g, active) {
+        for &k in &f.gated_src {
+            let k = k as usize;
+            if !self.gate_open(f.src_gate[k], active) {
                 continue;
             }
             let mut ok = true;
@@ -813,8 +889,9 @@ impl<'m> Run<'_, 'm, '_> {
             }
             known[k] = ok;
         }
-        for (k, &g) in f.out_gate.iter().enumerate() {
-            if !self.gate_open(g, active) {
+        for &k in &f.gated_out {
+            let k = k as usize;
+            if !self.gate_open(f.out_gate[k], active) {
                 continue;
             }
             if let Some(v) = self.get(f.out_slot[k]) {

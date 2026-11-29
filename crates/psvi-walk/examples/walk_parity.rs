@@ -461,6 +461,8 @@ fn main() {
     let mut no_values = false;
     // Timing over programs without indirect roots only (the set the first version covered).
     let mut direct_only = false;
+    // Writes the timing cases (plans, inputs, touched pages) for `walk_bench`.
+    let mut dump: Option<String> = None;
     let mut it = argv.iter();
     while let Some(x) = it.next() {
         let mut v = || it.next().cloned().unwrap_or_default();
@@ -473,6 +475,7 @@ fn main() {
             "--perf-walker" => perf_walker = Some(v()),
             "--ranges-only" => no_values = true,
             "--direct-only" => direct_only = true,
+            "--dump" => dump = Some(v()),
             o => {
                 eprintln!("unknown argument {o}");
                 std::process::exit(2);
@@ -989,6 +992,27 @@ fn main() {
         }
     })
     .expect("guard");
+    if let Some(path) = &dump {
+        // Pages the rules' table reads touch, too.
+        let rec = RecMem(MapMem(&map), Default::default());
+        for c in &cases {
+            let p = entries[c.entry].prog.as_ref().unwrap();
+            let _ = walk_case(&mut ctx, p, c, &rec, false);
+        }
+        for (a, n) in rec.1.borrow().iter() {
+            let mut pg = a & !0xfff;
+            while pg < a + 4 * *n as u64 {
+                pages.0.entry(pg).or_insert_with(|| {
+                    let mut b = Box::new([0u32; 1024]);
+                    let _ = map.read_dwords(pg, &mut b[..]);
+                    b
+                });
+                pg += 0x1000;
+            }
+        }
+        write_dump(path, &entries, &cases, &pages);
+        eprintln!("dumped {} cases, {} pages to {path}", cases.len(), pages.0.len());
+    }
     let progs: Vec<Option<Arc<Program>>> = entries
         .iter()
         .map(|e| e.prog.as_ref().ok().cloned())
@@ -1077,6 +1101,69 @@ fn main() {
             c / f
         );
     }
+}
+
+/// Records the rules' table reads (dump only).
+struct RecMem<'a, 'c>(MapMem<'a, 'c>, std::cell::RefCell<Vec<(u64, usize)>>);
+
+impl WalkMemory for RecMem<'_, '_> {
+    fn read_dword(&self, address: u64) -> Option<u32> {
+        self.0.read_dword(address)
+    }
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        self.1.borrow_mut().push((address, out.len()));
+        self.0.read_dwords(address, out)
+    }
+}
+
+fn write_dump(path: &str, entries: &[Entry], cases: &[Case], pages: &PageMem<'_, '_>) {
+    let mut o: Vec<u8> = b"WLKB1".to_vec();
+    let u32_ = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+    let u64_ = |o: &mut Vec<u8>, v: u64| o.extend_from_slice(&v.to_le_bytes());
+    u32_(&mut o, entries.len() as u32);
+    for e in entries {
+        match (&e.prog, e._plan.serialize()) {
+            (Ok(_), Ok(b)) => {
+                o.push(1);
+                u32_(&mut o, b.bytes().len() as u32);
+                o.extend_from_slice(b.bytes());
+            }
+            _ => o.push(0),
+        }
+    }
+    u32_(&mut o, cases.len() as u32);
+    for c in cases {
+        u32_(&mut o, c.entry as u32);
+        u32_(&mut o, c.user_data.len() as u32);
+        for &w in &c.user_data {
+            u32_(&mut o, w);
+        }
+        u64_(&mut o, c.base);
+        o.push(u8::from(c.wg.is_some()));
+        for w in c.wg.unwrap_or_default() {
+            u32_(&mut o, w);
+        }
+        u64_(&mut o, c.indirect);
+        u32_(&mut o, c.heap.len() as u32);
+        for (n, k) in &c.heap {
+            u32_(&mut o, *n);
+            u32_(&mut o, k.len() as u32);
+            for d in k.iter() {
+                for w in d.dwords {
+                    u32_(&mut o, w);
+                }
+                u32_(&mut o, d.dword_count);
+            }
+        }
+    }
+    u32_(&mut o, pages.0.len() as u32);
+    for (a, p) in &pages.0 {
+        u64_(&mut o, *a);
+        for &w in p.iter() {
+            u32_(&mut o, w);
+        }
+    }
+    let _ = std::fs::write(path, o);
 }
 
 /// The C walk as resolve's batched path runs it (direct table reads, loads kept).

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 xxhash-rust.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
 psvi-capture.workspace = true
