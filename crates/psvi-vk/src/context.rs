@@ -393,6 +393,20 @@ fn real_gpu_allowed() -> bool {
     std::env::var(ALLOW_REAL_GPU_ENV).is_ok_and(|v| v == "1")
 }
 
+/// Environment variable naming the device to use (a case-insensitive part of its name, e.g.
+/// `4070 Ti`): every device whose name does not contain it is rejected. Unset or empty: no
+/// restriction. For hosts with several GPUs, where the first acceptable one would be taken.
+pub const DEVICE_NAME_ENV: &str = "PSVI_VK_DEVICE";
+
+/// Whether `name` passes the [`DEVICE_NAME_ENV`] filter `filter`. Pure, for tests.
+#[must_use]
+pub fn device_name_selected(filter: Option<&str>, name: &str) -> bool {
+    match filter.map(str::trim) {
+        None | Some("") => true,
+        Some(f) => name.to_lowercase().contains(&f.to_lowercase()),
+    }
+}
+
 /// Decides whether a probed device is acceptable under the policy. Pure, for tests.
 pub fn device_acceptable(
     policy: DevicePolicy,
@@ -659,6 +673,7 @@ fn finish(
         extensions: instance_extensions,
     } = inst;
     let allow_env = real_gpu_allowed();
+    let name_filter = std::env::var(DEVICE_NAME_ENV).ok();
     // SAFETY: valid instance.
     let pds = unsafe { instance.enumerate_physical_devices() }.ctx("vkEnumeratePhysicalDevices")?;
     let mut rejected = Vec::new();
@@ -670,6 +685,13 @@ fn finish(
         let reject = |why: String| format!("{} ({}): {why}", c.device_name, c.device_type);
         if let Err(why) = device_acceptable(config.policy, c.is_cpu, allow_env) {
             rejected.push(reject(why.to_string()));
+            continue;
+        }
+        if !device_name_selected(name_filter.as_deref(), &c.device_name) {
+            rejected.push(reject(format!(
+                "name does not contain {DEVICE_NAME_ENV}={:?}",
+                name_filter.as_deref().unwrap_or_default()
+            )));
             continue;
         }
         if c.api_version[0] < 1 || (c.api_version[0] == 1 && c.api_version[1] < 3) {
@@ -1000,5 +1022,15 @@ mod tests {
         assert!(device_acceptable(DevicePolicy::CpuOnly, false, true).is_err());
         assert!(device_acceptable(DevicePolicy::RealGpuIfAllowed, false, false).is_err());
         assert!(device_acceptable(DevicePolicy::RealGpuIfAllowed, false, true).is_ok());
+    }
+
+    #[test]
+    fn device_name_filter() {
+        let a = "NVIDIA GeForce RTX 4070 Ti";
+        let b = "NVIDIA GeForce RTX 5060 Ti";
+        assert!(device_name_selected(None, a) && device_name_selected(Some(" "), b));
+        assert!(device_name_selected(Some("4070 ti"), a));
+        assert!(!device_name_selected(Some("4070 Ti"), b));
+        assert!(!device_name_selected(Some("llvmpipe"), a));
     }
 }
