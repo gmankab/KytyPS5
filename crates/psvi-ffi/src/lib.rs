@@ -59,6 +59,8 @@ pub mod perf;
 pub mod present_trace;
 pub mod record;
 pub mod trace_host;
+#[cfg(windows)]
+pub mod win_writes;
 mod worker;
 
 pub use worker::{FrameStat, ORIGIN_RESYNC, hash_segment, reg_writes};
@@ -211,6 +213,9 @@ pub struct Runtime {
     /// Drive mode, Linux: the coherence audit thread.
     #[cfg(target_os = "linux")]
     pub coh: Option<Arc<coh_audit::CohAudit>>,
+    /// Drive mode with live rendering, Windows: the CPU-write source (page protection).
+    #[cfg(windows)]
+    pub win_writes: Option<Arc<win_writes::WinWrites>>,
     log: HostLog,
     published: Arc<Mutex<Published>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -309,10 +314,18 @@ impl Runtime {
             let sh = Arc::clone(&c.shared);
             mem.set_write_source(Box::new(move |_, _, out| out.extend(sh.take_written())));
         }
+        // Windows: page protection of what PSVI reads (the coherence thread is Linux-only).
+        #[cfg(windows)]
+        let win_writes = {
+            #[cfg(feature = "render")]
+            let on = render_on.is_some() && !mem.has_write_source();
+            #[cfg(not(feature = "render"))]
+            let on = false;
+            if on { win_writes::start(&mem, log) } else { None }
+        };
         // Without a CPU-write source the persistent arena never re-reads guest memory the title
         // rewrites (per-frame constants, CPU-built vertex data): its GPU copies stay as first
-        // read. Windows has no source at all (the coherence thread is Linux-only); Linux only
-        // with coherence >= 2.
+        // read. Linux has one with coherence >= 2, Windows unless PSVI_WRITE_TRACK=0.
         #[cfg(feature = "render")]
         if let Some((rc, _)) = render_on.as_ref()
             && rc.arena_persist_mib > 0
@@ -370,6 +383,8 @@ impl Runtime {
             drive,
             #[cfg(target_os = "linux")]
             coh,
+            #[cfg(windows)]
+            win_writes,
             log,
             published,
             thread: Mutex::new(Some(thread)),
