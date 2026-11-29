@@ -10,6 +10,7 @@
 
 pub mod builder;
 pub mod legalize;
+pub mod mesh; // mesh/primitive stage (SHCMESH)
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
 use psvi_shc_ir::{
@@ -115,6 +116,9 @@ fn emit_guest_min_max(
 }
 
 pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule, SafeReason> {
+    if ir.stage == Stage::Mesh {
+        return mesh::emit(ir, profile); // mesh stage (SHCMESH)
+    }
     let model = match ir.stage {
         Stage::Compute => exec_model::GL_COMPUTE,
         Stage::Vertex | Stage::Local => exec_model::VERTEX,
@@ -309,7 +313,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         Some(win_begin)
     };
     let var_push = b.alloc_id();
-    if push_start.is_some() {
+    if push_start.is_some() || mesh::declares_push(ir) {
         SpirvBuilder::emit_into(
             &mut b.types_globals,
             op::VARIABLE,
@@ -837,6 +841,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // length is the size in dwords (PrepareStorageBufferResourceAccess :427-431).
     let mut buf_off: Vec<u32> = Vec::new();
     let mut buf_len: Vec<u32> = Vec::new();
+    let mut mesh_slots = mesh::MeshSlots::default(); // mesh stage (SHCMESH)
 
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
@@ -2752,6 +2757,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 IrOp::LoadInputAttr { .. } => {
                     gaps.insert("pixel input attribute not lowered (reads 0)".into());
                     c_f0
+                }
+                // mesh stage (SHCMESH): draw parameters and per-invocation output slots
+                IrOp::MeshDrawParameter(n) => {
+                    let c_n = get_const_u32(&mut b, &mut u32_consts, *n);
+                    mesh::draw_parameter(&mut b, var_push, ty_ptr_push_u32, ty_u32, c0, c_n)
+                }
+                IrOp::MeshExport { slot, values } => {
+                    mesh::export(&mut b, &mut mesh_slots, *slot, ty_v4u32, values.map(|v| get(v, &val_map)));
+                    0
                 }
                 // an IR op without a lowering must not silently become the constant 0 (bug 12)
                 other => {

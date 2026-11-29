@@ -494,6 +494,15 @@ pub enum IrOp {
     BufferLoadFormat { buffer: BufferId, byte_address: ValueId, components: u8, typed_format: u32 },
     /// A formatted buffer store (StoreFormattedPrepared, spirvEmitterMemory.cpp:1034-1117).
     BufferStoreFormat { buffer: BufferId, byte_address: ValueId, values: Vec<ValueId>, typed_format: u32 },
+    // ---- mesh/primitive stage (SHCMESH; see `crate::mesh`) ----
+    /// Draw parameter dword `n` of a mesh draw: push dwords 0..4 = vertices, base vertex, index
+    /// size, index address lo/hi (reference `MeshDrawParameter`, spirvEmitterFlow.cpp:748-766).
+    MeshDrawParameter(u32),
+    /// One per-invocation mesh output slot written with four raw dwords (`crate::mesh::slot`:
+    /// position, parameter, clip/cull distance, primitive, allocation). The emitter keeps one
+    /// private copy per invocation; the module epilogue writes invocation i's copy to vertex /
+    /// primitive i (reference mesh_data_variable, spirvEmitterMesh.cpp:80-88, :152-252).
+    MeshExport { slot: u32, values: [ValueId; 4] },
 }
 
 /// A walker-computable 32-bit value: how a flattened-SRT slot's address is formed from user data,
@@ -566,6 +575,7 @@ impl IrOp {
                 | Self::PredBegin(_)
                 | Self::PredEnd
                 | Self::DescriptorUse(_)
+                | Self::MeshExport { .. } // mesh stage (SHCMESH)
         )
     }
 
@@ -590,6 +600,7 @@ impl IrOp {
             | Self::SrtRead { .. }
             | Self::BufferStride { .. }
             | Self::GetDispatchThreadExtent(_)
+            | Self::MeshDrawParameter(_) // mesh stage (SHCMESH)
             | Self::Discard => {}
             Self::PredBegin(a) => f(*a),
             Self::DescriptorUse(v) => v.iter().copied().for_each(&mut f),
@@ -824,6 +835,7 @@ impl IrOp {
             }
             Self::ExportPosition(vals)
             | Self::ExportParam { values: vals, .. }
+            | Self::MeshExport { values: vals, .. } // mesh stage (SHCMESH)
             | Self::ExportColor { values: vals, .. } => {
                 for &v in vals {
                     f(v);
@@ -969,6 +981,9 @@ pub struct IrProgram {
     /// The host subgroup size when it differs from the wave size (0: equal or unknown).
     #[serde(default)]
     pub host_subgroup_size: u32,
+    /// Mesh/primitive stage launch facts (SHCMESH; `Stage::Mesh` only).
+    #[serde(default)]
+    pub mesh: Option<crate::mesh::MeshInputInfo>,
 }
 
 impl IrProgram {

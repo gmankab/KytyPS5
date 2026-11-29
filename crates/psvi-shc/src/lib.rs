@@ -172,7 +172,7 @@ impl Program {
 pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
     let decoded =
         decode_program(input.code).map_err(|e| SafeReason::DecodeError(e.to_string()))?;
-    let cfg = TranslateConfig {
+    let mut cfg = TranslateConfig {
         stage: input.stage,
         shader_hash: input.shader_hash,
         wave_size: input.wave_size,
@@ -180,7 +180,16 @@ pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
         user_data_count: input.user_data_count,
         compute: input.compute,
         run_optimizations: true,
+        mesh: None,
     };
+    if input.stage == Stage::Mesh {
+        // mesh stage (SHCMESH): the launch facts live in the vertex input info; the workgroup
+        // and its LDS come from them (reference ShaderWorkgroupInput for Mesh)
+        let m = psvi_shc_ir::MeshInputInfo::parse(input.reference.input_info)
+            .ok_or(SafeReason::UnsupportedStage(Stage::Mesh))?;
+        cfg.compute = ComputeMeta { workgroup_size: m.threads.map(|t| t.max(1)), lds_size_dwords: m.lds_size_dwords, ..ComputeMeta::default() };
+        cfg.mesh = Some(m);
+    }
     let mut ir = translate_program(&decoded, &cfg)?;
     ir.push_window = input.reference.push_window;
     // buffer strides (and later image kinds) by the reference's resource index

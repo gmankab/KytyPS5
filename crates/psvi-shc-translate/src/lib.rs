@@ -15,6 +15,8 @@ use psvi_shc_ir::{
 };
 use std::collections::{BTreeSet, HashMap};
 
+pub mod mesh; // mesh/primitive stage (SHCMESH)
+
 /// Translation configuration supplied by the caller (stage, user data, workgroup size, etc.).
 #[derive(Clone, Debug)]
 pub struct TranslateConfig {
@@ -25,6 +27,8 @@ pub struct TranslateConfig {
     pub user_data_count: u32,
     pub compute: ComputeMeta,
     pub run_optimizations: bool,
+    /// Mesh stage launch facts (SHCMESH; required for `Stage::Mesh`).
+    pub mesh: Option<psvi_shc_ir::MeshInputInfo>,
 }
 
 impl Default for TranslateConfig {
@@ -37,6 +41,7 @@ impl Default for TranslateConfig {
             user_data_count: 16,
             compute: ComputeMeta::default(),
             run_optimizations: true,
+            mesh: None,
         }
     }
 }
@@ -177,6 +182,12 @@ pub fn translate_program_with_state(
     ir.user_data_count = config.user_data_count;
     ir.guest_instruction_count = program.instructions.len() as u32;
     ir.compute = config.compute;
+    if config.stage == Stage::Mesh {
+        // mesh stage (SHCMESH)
+        let m = config.mesh.ok_or(SafeReason::UnsupportedStage(Stage::Mesh))?;
+        mesh::check_supported(&m, config.wave_size)?;
+        ir.mesh = Some(m);
+    }
     if config.compute.lds_size_dwords > 0 {
         ir.resources.uses_shared_memory = true;
         ir.resources.shared_memory_bytes = config.compute.lds_size_dwords * 4;
@@ -700,6 +711,7 @@ impl Translator<'_> {
                     self.vgpr.insert(u32::from(axis), bits);
                 }
             }
+            Stage::Mesh => self.init_mesh_inputs(), // mesh stage (SHCMESH)
             _ => {}
         }
     }
@@ -2109,6 +2121,12 @@ impl Translator<'_> {
 
     fn translate_inst(&mut self, inst: &Instruction) -> Result<(), SafeReason> {
         self.dpp_keep = None;
+        if self.cfg.stage == Stage::Mesh {
+            // mesh stage (SHCMESH): exports and the allocation message
+            if let Some(r) = self.translate_mesh_inst(inst) {
+                return r;
+            }
+        }
         if self.translate_mask_inst(inst) {
             return Ok(());
         }

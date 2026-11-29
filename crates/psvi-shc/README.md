@@ -31,7 +31,11 @@
 > | compute | 5354 | 5340 | 5340 | 0 | 846 | 2344 (43.9%) | 605 | 462 |
 > | pixel | 3869 | 3869 | 3869 | 1 | 66 | 324 (8.4%) | 11 | 0 |
 > | vertex | 327 | 327 | 327 | 0 | 0 | 19 (5.8%) | 201 | 0 |
-> | mesh/primitive | 1235 | 0 | 0 | 0 | 0 | - | - | 0 |
+> | mesh/primitive | 1235 | 1235 | 1235 | 0 | 62 | 524 (42.4%) | 0 | 0 |
+>
+> Mesh rows (branch shc-mesh, see "Mesh stage"): mesh structure equal to the stored module (execution
+> model, topology, max vertices/primitives, local size, outputs by location/built-in with types and
+> per-primitive decoration, built-ins written): 1235 / 1235.
 >
 > Proven: decoder boundaries equal the reference decoder; every compiled module passes spirv-val;
 > the IR's instruction semantics pass the CPU suite `psvi-shc-sem` (1,404 of 1,412 cases, 8 cannot be
@@ -98,6 +102,7 @@ cargo test -p psvi-xtask --test deps
 | B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | R1: resource discovery after DCE, image identity, descriptor value equivalence, descriptor-table reads live (corpus 10,785) | 5352 / 5352 / 0 (bindable 854) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 | SHC4: flattened SRT, buffer path, formats, compute inputs, semantic fixes 1-32 (READY 462 compute) | 5340 / 5340 / 0 (bindable 846) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
+| M1 (shc-mesh): mesh stage (entry registers, GS allocation, exports, MeshEXT module pass) | - | - | - | 1235 / 1235 / 0 (bindable 62, structure 1235) |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
 length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
@@ -188,26 +193,75 @@ spirvEmitterAlu.cpp:207-220; was a fused FMA); FMA results carry NoContraction.
 - Not lowered (gaps): device addresses through the page table / fault buffer, images (kinds,
   formats, arrays), BVH.
 
-## Mesh / primitive stage: plan (not started)
+## Mesh stage
 
-What the reference does: the translator gives `ShaderType::Mesh` the NGG entry setup
-(Translate.cpp:1217-1300: draw parameters `MeshDrawParameter`, from a device-address block for
-indirect draws without a task shader; vertex/primitive counts per group from `mesh.primitives_per_group`
-/ `vertices_per_group` / `fast_launch`; vertex and instance ids in v5/v6, user SGPRs from s8);
-`s_sendmsg MSG_GS_ALLOC_REQ` becomes `MeshAllocate` (Control.cpp:197-204) whose counts the first
-invocation stores in workgroup memory (spirvEmitterMesh.cpp:132-150); exports go to per-lane private
-arrays (`DefineMeshOutputs` :45-110, `MeshOutputPointer` :112-130) and the generated entry point runs
-the guest function, a barrier, `SetMeshOutputsEXT` with the allocated counts, then copies the arrays to
-the mesh outputs and primitive indices (`EmitMeshEntryPoint` :152-254); the push block always exists
-for the mesh draw dwords (spirvEmitterModule.cpp:293, 657, 773; `PushData::MeshDrawDwordCount`).
-Work items: (1) stage plumbing (`Stage::Mesh`, execution model MeshEXT, output topology, local size
-from the mesh input info); (2) the entry setup above, with `ComputeInputs`-style decoding of
-`ShaderMeshInputInfo` (shader.h:85-); (3) `MeshAllocate` + export lowering to private arrays and the
-generated entry/copy function; (4) push block with the mesh dwords and the user-clip/object-id window;
-(5) meter columns for mesh outputs (interface: per-vertex/per-primitive built-ins, locations);
-(6) GPU rule: mesh modules hung the device once (2026-11-29): no mesh module may be written as an
+Plan (written before the code). Reference = the C++ translator (paths below `recompiler/` unless noted).
+What the reference does with a guest NGG/primitive program (recipe stage 4, input info = vertex):
+- Input facts: `ShaderMeshInputInfo` inside the 2112-byte vertex input info (shader.h:76-120), filled
+  from registers in shader.cpp:592-656: threads = round_up(max(vpg or max_vertices, max_primitives),
+  wave); max_vertices = GE_MAX_OUTPUT_PER_SUBGROUP; max_primitives = ppg * GE_NGG_SUBGRP_CNTL[8:0];
+  output topology = VGT_GS_OUT_PRIM_TYPE + 1; provoking vertex; fast launch; indirect flags.
+  Corpus survey (`shc-mesh`): every stored mesh module is 128 threads, wave64 on a 64-lane host
+  subgroup, point-list input, fast launch, triangles, 128/128, no primitive id, no layer, no user clip
+  planes, no clip-space transform; about 30% indirect with a parameter block.
+- Entry (frontend/translate/Translate.cpp:1214-1338): draw parameters from push dwords 0..4
+  (`MeshDrawParameter`, spirvEmitterFlow.cpp:748-766) or, for indirect + parameter block, from the
+  device address in push 0..1; s2 = vertices<<12 | primitives<<22, s3 = wave id<<24 | waves<<28 |
+  per-wave prim count<<8 | per-wave vertex count; fast launch: v5 = base + workgroup, v6 = workgroup.y;
+  otherwise v0/v1 packed ES vertex offsets, strip parity, v2 primitive id, v5 = index fetched from
+  the guest index buffer by device address (guarded by `indexed && local < vertices`), v8 = instance.
+  Indirect draws patch user SGPRs s[8+slot] with the record's base vertex / first instance.
+- `s_sendmsg MSG_GS_ALLOC_REQ` -> `MeshAllocate(m0)` (Control.cpp:197-204): invocation 0 stores
+  m0[9:0] vertices and m0[22:12] primitives in a workgroup pair (spirvEmitterMesh.cpp:132-150).
+- Exports (Attribute.cpp:97-117, spirvEmitterFlow.cpp:534-674), inside `if (exec)`: pos0 and params go
+  to per-invocation private slots (the guest lane = output vertex); pos1..3 decode by
+  PA_CL_VS_OUT_CNTL into clip/cull distances, point size, layer, viewport (ShaderIR.h:438-478);
+  `exp prim` component 0 = packed indices (3 x 9 bits at 10-bit stride, bit 31 = null primitive),
+  component 1 = primitive id when enabled. User clip planes: dot(plane push dwords, position).
+  No zero-position clip guard in the mesh stage (it is Vertex only: spirvEmitterModule.cpp:657-668).
+- Module (spirvEmitterModule.cpp:773-795, spirvEmitterMesh.cpp:45-252): MeshEXT, OutputVertices =
+  max_vertices, OutputPrimitivesEXT = max_primitives, Output{Points,Lines,Triangles}, LocalSize =
+  threads; outputs are arrays [max_vertices] (Position, ClipDistance f32[n], CullDistance, params
+  vec4<f32> at Location = param index) and per-primitive arrays [max_primitives] (Primitive*IndicesEXT,
+  CullPrimitiveEXT, PrimitiveId, Layer). main = call guest function; workgroup barrier;
+  SetMeshOutputsEXT(alloc); invocation i < vertices writes vertex i, i < primitives writes primitive i.
+  Bindings as compute (group 0, push window begin 5 = after the 5 draw dwords, ShaderIR.h:527-561).
+  Specialization keys mesh fields (shader.cpp:466-474); they arrive through the input info.
+
+Work items: (1) `MeshInputInfo` parse in psvi-shc-ir (validated, untrusted bytes), (2) IR ops
+appended at the end of `IrOp`: `MeshDrawParameter`, `MeshAllocate`, `MeshExport{slot}`, (3) translator
+`mesh.rs`: entry registers for all launch modes, sendmsg, exports with EXEC, aux-position decode,
+(4) emitter `mesh.rs`: the guest body is emitted by the compute path (workgroup, LDS, built-ins),
+exports go to private slots, then a word-level pass turns the module into MeshEXT with the
+reference's outputs and the epilogue, (5) `shc-meter` mesh columns + `shc-mesh` survey and
+structural comparison, (6) psvi-shc-sem mesh cases from independent models, (7) refuse (SafeReason)
+what the corpus does not use and is not modelled: 32-lane host halves, layer/viewport/point size,
+primitive id output, user clip planes, clip-space transform.
+GPU rule: mesh modules hung the device once (2026-11-29): no mesh module may be written as an
 override before its interface and outputs equal the reference's.
 
+Status (M1). Meter, 1235 stored mesh modules: compiled 1235, spirv-val (vulkan1.3) 1235, bindable 62,
+resource lists equal 524, flattened SRT equal 676 (after rebase on SHC4), mesh structure equal 1235 (model, topology, 128/128, LocalSize 128,
+outputs and their types, built-ins written). Bindable and resource lists are limited by the shared
+resource discovery (buffer counts above the reference's: 1169 "array longer"), not by the stage.
+Where it lives: `psvi-shc-ir/src/mesh.rs` (input info, slots), `psvi-shc-translate/src/mesh.rs`,
+`psvi-shc-spirv/src/mesh.rs`, `psvi-shc-review/src/{mesh.rs,bin/shc-mesh.rs}`, `psvi-shc-sem/src/mesh.rs`.
+CPU checks: `psvi-shc-sem` tests/mesh.rs (entry registers of every launch path against an independent
+model, index fetch from host buffers with partial groups, exports with partial enable / compressed /
+EXEC mask / primitive / clip and cull, GS allocation, epilogue model, refusals; mutation-checked);
+`psvi-shc-spirv` tests/mesh_tests.rs (interface, execution modes, epilogue constants, spirv-val).
+Deliberate differences from the reference: SetMeshOutputsEXT counts are clamped to the declared
+maxima (the reference passes larger requests through; undefined in Vulkan); private slots start at
+zero (the reference's are undefined until written); the body uses LocalInvocationId.x, the epilogue
+LocalInvocationIndex (equal for the one-dimensional workgroup). Gaps carried by every module: LDS is
+the compute path's (at least 256 dwords, no bounds checks); the shared gaps (formatted buffers, image
+kinds, device-address loads: the indirect parameter block in v0) apply as for compute.
+Not verified without a GPU: that RADV builds and runs these modules, that the outputs match the
+reference's images, the epilogue (only its structure and spirv-val are checked on the CPU). GPU tests
+for an authorised worker, in this order: (1) one corpus mesh module whose stored module already
+renders correctly, pipeline creation only, validation layer on; (2) the same draw alone, inputs from
+golden data, outputs (positions, primitive indices, counts) read back and compared with the
+reference module's for the same inputs; (3) an indirect (parameter block) module the same way.
 
 ## Known semantic gaps (open)
 
@@ -224,7 +278,7 @@ From the review:
 See the review (exec-mask predication, `cmpx`, carries, select condition register, `v_cmp_class`
 mask, SGPR lane masks/saveexec, image-sampling modifiers, buffer stride/format, device-address loads
 compiled to zero, no flattened-SRT/shader-data/fault-buffer/page-table bindings, no specialisation,
-no back code, no push window, no mesh/primitive stage, pixel inputs ignore the input info, walk
+no back code, no push window, no mesh/primitive stage (now: see "Mesh stage"), pixel inputs ignore the input info, walk
 without dynamic indices/flattened SRT, global Mutex in `walk`). Each is open until this file says otherwise.
 
 ## NOTICE

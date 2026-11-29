@@ -6,6 +6,7 @@
 
 pub mod cfg;
 pub mod ir;
+pub mod mesh; // mesh stage (SHCMESH)
 pub mod opt;
 pub mod spec;
 pub mod srt;
@@ -26,3 +27,4 @@ pub use types::{
     AccessFlags, BlockId, BufferId, DeviceAddressAccess, HostProfile, ImageId, IrType,
     LayoutVersion, SafeReason, SamplerId, Stage, Uniformity, ValueId,
 };
+pub use mesh::MeshInputInfo; // mesh stage (SHCMESH)
