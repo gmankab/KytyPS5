@@ -103,6 +103,20 @@ pub fn float_cases() -> Vec<Case> {
     for c in fv("v_add_f32_e64 div:2 hardware mode", "VAddF32", hw, "v_add_f32_e64 v10, v1, v2 div:2", &[1, 2], 10, &[FE, FE], 2, Cmp::NanAny, &|i, _| b(f(i[0]) + f(i[1]))) {
         v.push(c.mode(psvi_shc_ir::ModeSemantics::Hardware));
     }
+    // ModeSemantics::Hardware: V_CVT_RPI_I32_F32 rounds half up exactly (XREF D2)
+    let rpi_exact = |x: u32| -> u32 {
+        let v = f(x);
+        if v.is_nan() {
+            return 0;
+        }
+        let fl = v.floor();
+        let r = if v - fl >= 0.5 { fl + 1.0 } else { fl };
+        m::cvt_f32_to_int(b(r), true)
+    };
+    let rpi_pool: &[u32] = &[0x3effffff, 0x4b000001, 0x4b000003, 0x3fc00000, 0xbfc00000, 0x40200000, 0xc0200000, 0x3f000000, 0x7fc00000, 0x00000000];
+    for c in cv("v_cvt_rpi_i32_f32 hardware mode", "VCvtRpiI32F32", "ModeSemantics::Hardware: exact round-half-up (reference Convert.cpp:59-64 floor(x+0.5) in f32)", "v_cvt_rpi_i32_f32 v10, v1", &[1], 10, &[rpi_pool], 1, Cmp::Exact, &|i, _| rpi_exact(i[0])) {
+        v.push(c.mode(psvi_shc_ir::ModeSemantics::Hardware));
+    }
     v.extend(fv("v_max_f32_e64 clamp", "VMaxF32", modc, "v_max_f32_e64 v10, v1, v2 clamp", &[1, 2], 10, &[FE, FE], 4, Cmp::NanAny, &|i, _| m::saturate(m::fminmax(i[0], i[1], true))));
     let m3 = "backend/spirv/spirvEmitterAlu.cpp:57-59 (EmitFMinMax3: cascaded EmitMinMaxF32Value)";
     v.extend(fv("v_max3_f32", "VMax3F32", m3, "v_max3_f32 v10, v1, v2, v3", &[1, 2, 3], 10, &[FE, FE, FE], 4, Cmp::Exact, &|i, _| m::fminmax3(i[0], i[1], i[2], true)));

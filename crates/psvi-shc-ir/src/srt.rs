@@ -162,6 +162,7 @@ fn expr(
     Some(match op {
         IrOp::ConstU32(c) => SrtExpr::Const(*c),
         IrOp::GetUserData(r) if *r < ud.1 => SrtExpr::UserData(*r),
+        IrOp::IAdd(a, b) | IrOp::BitOr(a, b) if matches!(defs.get(b), Some((IrOp::ConstU32(0), _))) => *e(*a)?,
         IrOp::IAdd(a, b) => SrtExpr::Add(e(*a)?, e(*b)?),
         IrOp::ISub(a, b) => SrtExpr::Sub(e(*a)?, e(*b)?),
         IrOp::IMul(a, b) => SrtExpr::Mul(e(*a)?, e(*b)?),

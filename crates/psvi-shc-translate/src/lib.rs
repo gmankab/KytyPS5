@@ -2646,8 +2646,19 @@ impl Translator<'_> {
             Opcode::VCvtRpiI32F32 => {
                 let a = self.read_f32(&inst.src0);
                 let half = self.ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0.5_f32.to_bits()));
-                let sum = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FAdd(a, half));
-                let fl = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FFloor(sum));
+                let fl = if self.cfg.mode == psvi_shc_ir::ModeSemantics::Hardware {
+                    // exact round-half-up: floor(x) + (x - floor(x) >= 0.5) (the reference's
+                    // f32 floor(x + 0.5) rounds twice; XREF D2)
+                    let f0 = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FFloor(a));
+                    let frac = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FSub(a, f0));
+                    let up = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::FCmpGe(frac, half));
+                    let one = self.ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(1.0_f32.to_bits()));
+                    let f1 = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FAdd(f0, one));
+                    self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::Select { cond: up, if_true: f1, if_false: f0 })
+                } else {
+                    let sum = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FAdd(a, half));
+                    self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FFloor(sum))
+                };
                 let r = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::F32ToI32(fl));
                 self.write_operand(&inst.dst, r);
                 Ok(())

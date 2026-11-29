@@ -559,8 +559,11 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
             if depth > 48 || !self.active.insert(v) {
                 return v;
             }
+            let is_zero = |s: &Self, x: ValueId| matches!(s.ops.get(&x.0), Some(IrOp::ConstU32(0)));
             let c = match self.ops.get(&v).copied() {
                 None => v,
+                // `x | 0` and `x + 0` are x (resolved lane reads are written as `x | 0`)
+                Some(IrOp::BitOr(a, b) | IrOp::IAdd(a, b)) if is_zero(self, *b) => self.get(a.0, depth + 1),
                 Some(IrOp::Phi { .. }) => {
                     // A web of Phis whose only non-Phi operands are one value is that value (the
                     // reference's SSA rewrite leaves no such Phis; loop headers merge registers
