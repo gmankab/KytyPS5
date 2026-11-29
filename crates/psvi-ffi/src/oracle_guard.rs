@@ -47,6 +47,9 @@ pub struct OracleStats {
     /// Re-resolved stages: pointers / V# bases that differ from the reference's but are valid
     /// GPU-built descriptors of this run (counted, not refused).
     pub deferred_gpu_layout: u64,
+    /// Re-resolved stages whose module is not the reference's (counted, not refused: another
+    /// specialization of the same program, selected by descriptors this run's GPU built).
+    pub deferred_module_differs: u64,
     pub examples: Vec<String>,
 }
 
@@ -165,6 +168,22 @@ impl OracleGuard {
             {
                 if sb.call_link != 0 {
                     self.stats.callprog_module_differs += 1;
+                } else if deferred && self.gpu_layout_lenient {
+                    // A re-resolved walk read descriptors the GPU built in THIS run: they select
+                    // the specialization, so a module that is not the reference's says "not the
+                    // reference's run", not "wrong" (TEST ORACLE, as the pointer comparison
+                    // below; the offline replay reports it the same way for ops resolved on the
+                    // run's own GPU words). What guards the op is validity: the pointer / V#
+                    // shape rule below, and the renderer's own refusal of a module it cannot
+                    // serve. Counted and logged, not refused.
+                    self.stats.deferred_module_differs += 1;
+                    all_equal = false;
+                    if self.stats.deferred_module_differs <= 16 {
+                        eprintln!(
+                            "[psvi-oracle] op {ord} slot {} (re-resolved): module {m:016x}, reference {:016x}: reported, not refused (descriptors of this run's GPU)",
+                            sb.slot, s.module_id
+                        );
+                    }
                 } else {
                     self.stats.refused_module += 1;
                     why = Some(format!(

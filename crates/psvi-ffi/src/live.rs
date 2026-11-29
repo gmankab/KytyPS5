@@ -3102,7 +3102,7 @@ impl RenderSide for LiveRender<'_> {
             Some(o) => {
                 let g = &o.stats;
                 format!(
-                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{} (all words {}) gpu_layout={}",
+                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{} (all words {}) gpu_layout={} deferred_mod_diff={}",
                     g.matched,
                     g.unmatched,
                     g.stages_compared,
@@ -3114,7 +3114,8 @@ impl RenderSide for LiveRender<'_> {
                     g.deferred_equal,
                     g.deferred_compared,
                     g.deferred_all_words_equal,
-                    g.deferred_gpu_layout
+                    g.deferred_gpu_layout,
+                    g.deferred_module_differs
                 )
             }
             None => line,
