@@ -51,6 +51,7 @@ fn end_to_end_decode_translate_plan_walk_and_spirv() {
             workgroup_size: [64, 1, 1],
             lds_size_dwords: 0,
         },
+        reference: Default::default(),
     };
 
     // Layout v0
@@ -148,6 +149,7 @@ fn end_to_end_images_fp16_lds_atomics_and_v1_bda() {
             workgroup_size: [64, 1, 1],
             lds_size_dwords: 1024,
         },
+        reference: Default::default(),
     };
 
     let comp_v1 = ShaderCompiler::with_layout(LayoutVersion::V1);
@@ -189,6 +191,7 @@ fn end_to_end_control_flow_diamond_emits_op_phi() {
         wave_size: 64,
         shader_hash: 0xd1a0_0001,
         compute: ComputeMeta::default(),
+        reference: Default::default(),
     };
 
     let comp = ShaderCompiler::with_layout(LayoutVersion::V0);
@@ -260,6 +263,7 @@ fn end_to_end_vop3p_sdwa_dpp_gather_resinfo_and_bvh() {
         wave_size: 64,
         shader_hash: 0xbeef_1234,
         compute: ComputeMeta::default(),
+        reference: Default::default(),
     };
     let comp = ShaderCompiler::with_layout(LayoutVersion::V1);
     let (prog, module) = comp.compile(&input).unwrap();

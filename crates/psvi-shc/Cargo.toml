@@ -23,4 +23,3 @@ xxhash-rust.workspace = true
 
 [dev-dependencies]
 psvi-vk.workspace = true
-zstd.workspace = true

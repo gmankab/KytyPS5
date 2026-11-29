@@ -1,19 +1,24 @@
 # `psvi-shc` — Pure-Rust Shader Compiler Pipeline for PSVI
 
-> **Status after review (2026-11-29): experimental, not usable for rendering, not used by any stage.**
-> Measured on the full 3,168-program corpus with real stages and recipe inputs (harness: `psvi-shc-review`):
-> the decoder matches the reference decoder's instruction boundaries on every program; 2,635 programs
-> compile (the mesh/primitive stage is not supported); 293 of those pass `spirv-val` after two emitter
-> fixes; no module has the same interface as the reference module, so nothing can be substituted per
-> program yet; the walk finds the reference's resources on 16% of real draws and errors on 64%.
-> Known semantic defects include execution-mask handling (writes are not masked, `cmpx` does not combine
-> with the current mask), carry-in/out of add-with-carry, select conditions other than VCC, ignored
-> image-sampling modifiers, device-address loads returning zero, and no input for specialisation.
-> The "Verified" figures further down describe a sweep that compiled every stage as compute and counted
-> IR operations; they do not describe correctness or speed. Next steps: make the corpus the test (real
-> stages, zero `spirv-val` failures, interface equality with stored modules), fix the execution model and
-> add a structurizer, implement the existing binding layout and consume the specialisation.
-
+> **Status (2026-11-29): experimental, not usable for rendering, not used by any stage, off by default.**
+>
+> The meter is `shc-meter` (crate `psvi-shc-review`): for every stored reference module of the corpus it
+> compiles exactly the reference's recipe inputs and checks `spirv-val --target-env vulkan1.3` and
+> interface equality (descriptor set/binding/kind/array length, push-constant block, stage I/O) with the
+> stored module. Corpus: 10,775 stored modules of 3,209 programs (451 recipe module ids without a stored
+> module are skipped). Current table (see "Status log" below for history):
+>
+> | stage | modules | programs | compiled | spirv-val clean | interface equal | both |
+> |---|---|---|---|---|---|---|
+> | compute | 5353 | 1313 | 5351 | 452 | 0 | 0 |
+> | pixel | 3865 | 1140 | 3865 | 49 | 0 | 0 |
+> | vertex | 327 | 212 | 327 | 215 | 0 | 0 |
+> | mesh/primitive | 1230 | 544 | 0 | 0 | 0 | 0 |
+>
+> Proven: decoder instruction boundaries equal the reference decoder on every program (review).
+> Not proven / known wrong: everything a substitution needs. No module can replace a stored one yet.
+> No claims about speed are made. GPU execution tests are `#[ignore]`d (modules from this compiler
+> crashed the real driver during review); all verification is CPU-side.
 
 GPL-2.0-only, `#![forbid(unsafe_code)]`, MSRV 1.85.
 
@@ -29,8 +34,8 @@ implementing [`psvi_host::ShaderTranslator`](../psvi-host/src/translator.rs) and
 | `psvi-shc-ir` | 0 (`formats`) | Structured CFG (dominators, loops, merge hints), typed SSA IR with `Uniform`/`Varying` split, `IrOp::Phi`, scalar constant-load coalescing (`Vec2`/`Vec4`), constant folding, DCE, post-DCE device-address classification |
 | `psvi-shc-translate` | 0 (`formats`) | ISA-to-SSA translator with SRT pointer-chain discovery, per-block SSA `Phi` construction, `VOP3P`, `SDWA`/`DPP`/`DPP8`, `MIMG` (`Load`/`Store`/`Sample`/`Gather4`/`QuerySize`/`QueryLod`/`Atomic`), LDS/buffer atomics, cubemap math, and BVH ops |
 | `psvi-shc-plan` | 0 (`formats`) | `Send + Sync` `postcard`-serialized `ResourcePlan` (`PSVIPL01`), reusable per-worker `WalkScratch` (zero hot-path allocations, no locks/signal handlers), indirect `WalkTable` support |
-| `psvi-shc-spirv` | 0 (`formats`) | SPIR-V 1.5 binary emitter for **Layout v0** (matches `psvi-pipeline` set-0 bindings + 128 B push constants) and **Layout v1** (`LAYOUT-V1.md`: `NonWritable` separate read-only buffers + direct `SPV_KHR_physical_storage_buffer` BDA) |
-| `psvi-shc` | 5 (`hosts`) | Front door, `RustShaderTranslator` (`impl psvi_host::ShaderTranslator`), versioned `ModuleInfo` (`PSVIMI01`), `CoverageReport`, offline `.recipes` sweep example, and Vulkan GPU tests |
+| `psvi-shc-spirv` | 0 (`formats`) | SPIR-V 1.5 binary emitter for **Layout v0** (intended to match the reference layout; measured interface equality is 0 today) and **Layout v1** (`LAYOUT-V1.md`: `NonWritable` separate read-only buffers + direct `SPV_KHR_physical_storage_buffer` BDA) |
+| `psvi-shc` | 5 (`hosts`) | Front door, `RustShaderTranslator` (`impl psvi_host::ShaderTranslator`), versioned `ModuleInfo` (`PSVIMI01`), `CoverageReport`, and Vulkan GPU tests (all `#[ignore]`d; CPU-side verification only) |
 
 ## Integration
 
@@ -41,32 +46,41 @@ migrating from `psvi-shader` to `psvi_host::ShaderTranslator`.
 
 See [`LAYOUT-V1.md`](LAYOUT-V1.md) for the proposed v1 descriptor/BDA binding contract.
 
-## Reproducible Verification
+## Reproducible Verification (CPU only)
 
 ```bash
-# 1. All unit & end-to-end tests (headless CI safe; GPU tests skip without PSVI_ALLOW_REAL_GPU=1)
-cargo test -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc-plan -p psvi-shc-spirv -p psvi-shc
+# 1. Unit and end-to-end tests (CPU). The gpu_verify tests are #[ignore]d on purpose: do not run them.
+cargo test -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc-plan -p psvi-shc-spirv -p psvi-shc -p psvi-shc-review
 
-# 2. Real-GPU bit-exact compute execution tests (7 shaders: ALU, coalesced constant load,
-#    OpPhi diamond, exact cubemap face/coords, DPP quad permute, Layout v1 BDA, VOP3P FP16 + SDWA)
-PSVI_ALLOW_REAL_GPU=1 cargo test -p psvi-shc --test gpu_verify -- --test-threads=1
+# 2. The corpus meter (needs the reference library: KYTY_SHADER_LIB_DIR / KYTY_SHADER_INCLUDE_DIR,
+#    and spirv-val on PATH). Writes one TSV row per stored module; keep the TSV outside git.
+cargo run --release -p psvi-shc-review --bin shc-meter -- \
+    --recipes "$PSVI_SHADER_STORE/<title>.recipes" --store "$PSVI_SHADER_STORE/<title>.shaders" --out <dir>/meter.tsv
 
-# 3. Offline corpus sweep + walker benchmark against any KytyPS5 `.recipes` file
-#    (add PSVI_ALLOW_REAL_GPU=1 to also run vkCreateShaderModule on every emitted module)
-cargo run --release -p psvi-shc --example corpus_sweep -- /path/to/cache.recipes
+# 3. Per-module override files, gated by spirv-val and interface equality (writes nothing today)
+cargo run --release -p psvi-shc-review --bin shc-override -- --recipes R --store S --modules all --out D
 
-# 4. Lint & architecture layer direction checks
-cargo clippy -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc-plan -p psvi-shc-spirv -p psvi-shc --all-targets -- -D warnings
+# 4. Lint and layer checks
+cargo clippy -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc-plan -p psvi-shc-spirv -p psvi-shc -p psvi-shc-review --all-targets -- -D warnings
 cargo test -p psvi-xtask --test deps
 ```
 
-## Current Status & Known Remaining Work
+## Status log (shc-meter, stored modules: compiled / spirv-val clean / interface equal)
 
-- **Verified:**
-  - 25/25 unit, end-to-end, and real-GPU bit-exact compute tests pass (`0` clippy warnings, `0` layer violations, `0` unsafe blocks).
-  - Offline sweep on a 1,404-program (4.17M guest RDNA2 instructions) `.recipes` corpus: 100.0% decoded, 100.0% compiled in Layout v0 and v1, 1,404/1,404 `vkCreateShaderModule` ok, ~3.76x SPIR-V/guest ratio, walker at ~0.07 us/draw over 100k walks.
-- **Not yet validated / open for follow-up:**
-  - External `spirv-val` sweep across the full corpus.
-  - RADV compile-only stats (`psvi-gpustat`) and GPU-time profiling vs the C++ reference.
-  - End-to-end golden-pass pixel comparison (`psvi-firstpix` + `psvi-verify`) once `psvi-firstpix` consumes `psvi_host::ShaderTranslator`.
-  - Exact semantic refinement for a few remaining specialized ops: ordered IEEE-754 float atomics (`BufferAtomicFmin`/`Fmax`, `DsMinF32`/`DsMaxF32`), full software BVH ray-box/triangle traversal loop, and bindless image-heap specialization.
+| step | compute (5353) | pixel (3865) | vertex (327) | mesh (1230) |
+|---|---|---|---|---|
+| level 1 baseline (meter introduced) | 5351 / 452 / 0 | 3865 / 49 / 0 | 327 / 215 / 0 | 0 / 0 / 0 |
+
+## Known semantic gaps (open)
+
+See the review (exec-mask predication, `cmpx`, carries, select condition register, `v_cmp_class`
+mask, SGPR lane masks/saveexec, image-sampling modifiers, buffer stride/format, device-address loads
+compiled to zero, no flattened-SRT/shader-data/fault-buffer/page-table bindings, no specialisation,
+no back code, no push window, no mesh/primitive stage, pixel inputs ignore the input info, walk
+without dynamic indices/flattened SRT, global Mutex in `walk`). Each is open until this file says otherwise.
+
+## NOTICE
+
+Logic ported from the reference translator (GPL-2.0, same license) cites the reference's file:line
+in comments. A NOTICE entry for the reference in the repository's root NOTICE file is requested from
+its owner (the root file is not owned by this crate's maintainers).

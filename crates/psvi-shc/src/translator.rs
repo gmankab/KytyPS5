@@ -196,6 +196,7 @@ impl ShaderTranslator for RustShaderTranslator {
             },
             shader_hash: request.shader_hash,
             compute,
+            reference: Default::default(),
         };
         let program = translate(&input).map_err(|e| TranslateError::Failed(e.to_string()))?;
         let id = self.alloc_id();

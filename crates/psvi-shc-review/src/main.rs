@@ -140,6 +140,7 @@ fn corpus(recipes: &Path, out: &Path, with_ref: bool) {
             wave_size: if r.wave_size == 0 { 64 } else { r.wave_size },
             shader_hash: r.key.hash,
             compute,
+            reference: Default::default(),
         };
         let mut pr_v0 = "fail".to_string();
         let mut pr_v1 = "fail".to_string();
@@ -346,6 +347,7 @@ fn fuzz(seconds: u64, seeds_dir: Option<PathBuf>) {
             wave_size: 64,
             shader_hash: 1,
             compute: ComputeMeta::default(),
+            reference: Default::default(),
         };
         runs += 1;
         let r = catch_unwind(AssertUnwindSafe(|| {
@@ -389,6 +391,7 @@ fn words(a: &[String]) {
         wave_size: 64,
         shader_hash: 1,
         compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: 0 },
+        reference: Default::default(),
     };
     match ShaderCompiler::with_layout(layout).compile(&input) {
         Ok((p, m)) => {
@@ -486,6 +489,7 @@ fn walk(a: &[String]) {
                 wave_size: 64,
                 shader_hash: code_hash,
                 compute: ComputeMeta::default(),
+                reference: Default::default(),
             };
             psvi_shc::translate(&input).ok()
         });

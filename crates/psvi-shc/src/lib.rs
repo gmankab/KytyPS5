@@ -96,6 +96,41 @@ pub struct TranslateInput<'a> {
     pub wave_size: u32,
     pub shader_hash: u64,
     pub compute: ComputeMeta,
+    /// The remaining inputs the reference translator receives for the same module (recipe
+    /// fields). Carried so callers pass exactly the reference's inputs; see
+    /// [`ReferenceInputs::unconsumed`] for what this compiler does not use yet.
+    pub reference: ReferenceInputs<'a>,
+}
+
+/// Recipe inputs of the reference translator beyond the ones `psvi-shc` consumes today.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReferenceInputs<'a> {
+    /// Second half of a merged stage (empty if none).
+    pub back_code: &'a [u32],
+    /// The stage's register-derived input-info blob (reference struct bytes).
+    pub input_info: &'a [u8],
+    /// Serialized specialization (descriptor-field facts the reference module is specialised on).
+    pub specialization: &'a [u8],
+    /// Push-constant window `[begin, end)` in dwords no earlier stage has taken.
+    pub push_window: [u32; 2],
+}
+
+impl ReferenceInputs<'_> {
+    /// Names of the inputs that are present but not consumed by this compiler yet (honest
+    /// accounting for the corpus meter).
+    pub fn unconsumed(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if !self.back_code.is_empty() {
+            v.push("back_code");
+        }
+        if !self.specialization.is_empty() {
+            v.push("specialization");
+        }
+        if self.push_window != [0, 0] {
+            v.push("push_window");
+        }
+        v
+    }
 }
 
 /// A translated Rust shader program (`Send + Sync`, immutable after creation).

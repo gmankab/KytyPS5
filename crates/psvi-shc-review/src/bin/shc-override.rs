@@ -9,166 +9,12 @@
 
 use psvi_shc::ir::{ComputeMeta, LayoutVersion, Stage};
 use psvi_shc::{ShaderCompiler, TranslateInput};
+use psvi_shc_review::{diff, interface, le_u32};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn le_u32(b: &[u8], off: usize) -> Option<u32> {
-    b.get(off..off + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-/// The interface of a SPIR-V module as comparable strings.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Interface {
-    /// (set, binding) -> descriptor kind incl. array length
-    descriptors: BTreeMap<(u32, u32), String>,
-    /// push-constant block signature (members with offsets), empty if none
-    push: Vec<String>,
-    /// "in"/"out" + location or builtin -> type
-    io: BTreeMap<String, String>,
-}
-
-fn interface(spv: &[u32]) -> Interface {
-    let mut deco: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-    let mut member_off: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut types: HashMap<u32, Vec<u32>> = HashMap::new(); // id -> [opcode, operands after id]
-    let mut consts: HashMap<u32, u32> = HashMap::new();
-    let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // (id, ptr type, storage class)
-    let mut i = 5;
-    while i < spv.len() {
-        let wc = (spv[i] >> 16) as usize;
-        let op = spv[i] & 0xffff;
-        if wc == 0 || i + wc > spv.len() {
-            break;
-        }
-        let w = &spv[i..i + wc];
-        match op {
-            71 if wc >= 3 => deco.entry(w[1]).or_default().push((w[2], *w.get(3).unwrap_or(&0))),
-            72 if wc >= 5 && w[3] == 35 => {
-                member_off.insert((w[1], w[2]), w[4]);
-            }
-            19..=30 | 32 if wc >= 2 => {
-                let mut v = vec![op];
-                v.extend_from_slice(&w[2..]);
-                types.insert(w[1], v);
-            }
-            43 if wc >= 4 => {
-                consts.insert(w[2], w[3]);
-            }
-            59 if wc >= 4 => vars.push((w[2], w[1], w[3])),
-            _ => {}
-        }
-        i += wc;
-    }
-    fn sig(t: u32, types: &HashMap<u32, Vec<u32>>, consts: &HashMap<u32, u32>, depth: u32) -> String {
-        if depth > 8 {
-            return "?".into();
-        }
-        let Some(v) = types.get(&t) else { return "?".into() };
-        let s = |x: u32| sig(x, types, consts, depth + 1);
-        match v[0] {
-            19 => "void".into(),
-            20 => "bool".into(),
-            21 => format!("{}{}", if v.get(2) == Some(&1) { "i" } else { "u" }, v[1]),
-            22 => format!("f{}", v[1]),
-            23 => format!("vec{}<{}>", v[2], s(v[1])),
-            24 => format!("mat{}<{}>", v[2], s(v[1])),
-            25 => format!(
-                "image(dim{},depth{},arr{},ms{},sampled{},fmt{},{})",
-                v[2], v[3], v[4], v[5], v[6], v[7], s(v[1])
-            ),
-            26 => "sampler".into(),
-            27 => format!("sampledimage<{}>", s(v[1])),
-            28 => format!("{}[{}]", s(v[1]), consts.get(&v[2]).copied().unwrap_or(0)),
-            29 => format!("{}[]", s(v[1])),
-            30 => format!("struct{{{}}}", v[1..].iter().map(|&m| s(m)).collect::<Vec<_>>().join(",")),
-            32 => format!("ptr<{}>", s(v[2])),
-            _ => "?".into(),
-        }
-    }
-    let get = |id: u32, d: u32| deco.get(&id).and_then(|v| v.iter().find(|x| x.0 == d)).map(|x| x.1);
-    let mut out = Interface::default();
-    for (id, pty, sc) in vars {
-        let pointee = types.get(&pty).and_then(|v| v.get(2)).copied().unwrap_or(0);
-        match sc {
-            0 | 2 | 12 => {
-                let set = get(id, 34).unwrap_or(u32::MAX);
-                let b = get(id, 33).unwrap_or(u32::MAX);
-                let kind = format!("sc{}:{}", sc, sig(pointee, &types, &consts, 0));
-                let e = out.descriptors.entry((set, b)).or_default();
-                if !e.is_empty() {
-                    e.push_str(" + "); // several variables on one binding (aliasing)
-                }
-                e.push_str(&kind);
-            }
-            9 => {
-                // members with offsets
-                if let Some(v) = types.get(&pointee) {
-                    for (m, &mt) in v[1..].iter().enumerate() {
-                        let off = member_off.get(&(pointee, m as u32)).copied().unwrap_or(u32::MAX);
-                        out.push.push(format!("{off}:{}", sig(mt, &types, &consts, 0)));
-                    }
-                }
-            }
-            1 | 3 => {
-                let dir = if sc == 1 { "in" } else { "out" };
-                let key = if let Some(bi) = get(id, 11) {
-                    format!("{dir}:builtin{bi}")
-                } else {
-                    format!("{dir}:loc{}c{}", get(id, 30).unwrap_or(u32::MAX), get(id, 31).unwrap_or(0))
-                };
-                out.io.insert(key, sig(pointee, &types, &consts, 0));
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// First difference between two interfaces as a short reason class (no ids).
-fn diff(pr: &Interface, rf: &Interface) -> Option<String> {
-    if pr.push != rf.push {
-        return Some(format!(
-            "push-constant block differs (rust {} members, reference {})",
-            pr.push.len(),
-            rf.push.len()
-        ));
-    }
-    for (k, v) in &pr.descriptors {
-        match rf.descriptors.get(k) {
-            None => return Some(format!("binding (set {}, kind {}) not in reference module", k.0, k.1 % 58)),
-            Some(r) if r != v => {
-                let strip = |s: &str| s.split('[').next().unwrap_or(s).to_string();
-                return Some(if v.contains(" + ") {
-                    "several variables on one binding".into()
-                } else if strip(v) == strip(r) {
-                    "array length differs".into()
-                } else {
-                    "descriptor type differs".into()
-                });
-            }
-            _ => {}
-        }
-    }
-    for k in rf.descriptors.keys() {
-        if !pr.descriptors.contains_key(k) {
-            return Some(format!("reference binding (set {}, kind {}) missing", k.0, k.1 % 58));
-        }
-    }
-    for (k, v) in &pr.io {
-        match rf.io.get(k) {
-            None => return Some(format!("stage input/output {k} not in reference")),
-            Some(r) if r != v => return Some("stage input/output type differs".into()),
-            _ => {}
-        }
-    }
-    if let Some(k) = rf.io.keys().find(|k| !pr.io.contains_key(*k)) {
-        return Some(format!("reference stage input/output {k} missing"));
-    }
-    None
-}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -245,6 +91,7 @@ fn main() {
             wave_size: if r.wave_size == 0 { 64 } else { r.wave_size },
             shader_hash: r.key.hash,
             compute,
+            reference: Default::default(),
         };
         // psvi-shc output depends only on the program (not on the specialization): compile once.
         let compiled = cache.entry((r.key.stage, r.key.hash)).or_insert_with(|| comp.compile(&input).map(|(_, m)| m).map_err(|e| e.to_string()));
