@@ -1,7 +1,7 @@
-//! Plans real frames today, before resolve speaks the contract: drives `psvi-resolve`'s
-//! current stage over a KytyPS5 capture (memory as of each op's intake event, no oracle
-//! pacing), converts its output (`psvi_resolve::output::ResolvedOp`) to the contract
-//! (`psvi_ir::resolved`) with [`push_legacy_op`], adds every non-draw scan op with
+//! Plans real frames: drives `psvi-resolve`'s stage over a KytyPS5 capture (memory as of each
+//! op's intake event, no oracle pacing), takes its contract output (`psvi_ir::resolved`: image
+//! identity by `ImageKey`, render-target sets, draw state; [`push_legacy_op`] converts the
+//! legacy output for ops without one), adds every non-draw scan op with
 //! `ResolvedSegment::push_scan_op`, and runs the backend's plan adapter, `psvi-plan`'s planner
 //! and its checker per frame (the flip packet ends a frame).
 //!
@@ -421,17 +421,25 @@ pub fn probe(
             let out = psvi_shader::WalkerGuard::scoped(map.guard_counts(), &load, || {
                 stage.resolve_op(&reader, &inp)
             })?;
-            match &out.op {
-                Some(o) => {
+            match (&out.op, &out.segment) {
+                (Some(_), Some(seg)) if !seg.ops.is_empty() => {
                     rep.resolved_shader_ops += 1;
-                    push_legacy_op(&mut rseg, id, op, o);
+                    // The contract op (image identity, render targets, draw state) with the
+                    // scan's op identity.
+                    let mut o = seg.ops[0];
+                    o.id = id;
+                    psvi_resolve::merge::append_op(&mut rseg, seg, &o);
                     if let Some(last) = rseg.ops.last() {
                         for r in rseg.op_reasons(last) {
                             reasons.add(*r, 1);
                         }
                     }
                 }
-                None => rep.zero_work += 1,
+                (Some(o), _) => {
+                    rep.resolved_shader_ops += 1;
+                    push_legacy_op(&mut rseg, id, op, o);
+                }
+                (None, _) => rep.zero_work += 1,
             }
         }
         adapter.append(&rseg, &mut input);
