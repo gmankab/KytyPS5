@@ -993,14 +993,21 @@ pub fn run(
                 if slot.program_key_hash == st.key_hash {
                     fstats.keys_exact += 1;
                 } else {
+                    let theirs = programs.get_key(slot.program_key_hash);
+                    let direct = theirs.is_some_and(|t| mesh_drawn_direct(&st.key, t));
                     diffs.push(Diff {
-                        class: "program_key",
+                        // A class of its own: the cause is how the capture was recorded.
+                        class: if direct {
+                            "program_key_mesh_drawn_direct"
+                        } else {
+                            "program_key"
+                        },
                         detail: key_diff(
                             &st.key,
-                            programs.get_key(slot.program_key_hash),
+                            theirs,
                             slot.code_hash,
                             slot.user_data_count,
-                        ),
+                        ) + if direct { MESH_DIRECT_REASON } else { "" },
                     });
                 }
                 if let Some(sn) = osnap {
@@ -1664,6 +1671,34 @@ fn finish_stage(
             );
         }
     }
+}
+
+/// Vertex/mesh key static word 9: indirect vertex (bit 0), instance (bit 8), draw (bit 16) and
+/// indirect-buffer (bit 17) flags (`derive::vertex_key`).
+const KEY_WORD_INDIRECT: usize = 9;
+const KEY_INDIRECT_DRAW_BITS: u32 = (1 << 16) | (1 << 17);
+
+const MESH_DIRECT_REASON: &str = " -- the reference drew this indirect draw direct (no \
+     indirect-draw/indirect-buffer bits in key word 9): the capture was most likely recorded \
+     with KYTY_MESH_INDIRECT_GPU=0, which neither header records; re-record without it \
+     (README: Recording a capture)";
+
+/// True when the keys differ only in the indirect-draw bits of word 9, ours having them and the
+/// reference not: the emulator read the indirect arguments on the CPU and drew direct
+/// (`KYTY_MESH_INDIRECT_GPU=0` at recording time).
+fn mesh_drawn_direct(ours: &ProgramKey, theirs: &ProgramKey) -> bool {
+    let (a, b) = (&ours.static_state, &theirs.static_state);
+    ours.stage == theirs.stage
+        && ours.hash == theirs.hash
+        && a.len() == b.len()
+        && a.get(KEY_WORD_INDIRECT).zip(b.get(KEY_WORD_INDIRECT)).is_some_and(|(&x, &y)| {
+            x & KEY_INDIRECT_DRAW_BITS == KEY_INDIRECT_DRAW_BITS
+                && y == x & !KEY_INDIRECT_DRAW_BITS
+        })
+        && a.iter()
+            .zip(b)
+            .enumerate()
+            .all(|(k, (x, y))| k == KEY_WORD_INDIRECT || x == y)
 }
 
 fn key_diff(ours: &ProgramKey, theirs: Option<&ProgramKey>, code_hash: u64, udc: u32) -> String {
@@ -2561,5 +2596,37 @@ impl Redundancy {
                 println!("{r}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(word9: u32, word0: u32) -> ProgramKey {
+        let mut static_state = vec![0u32; 12];
+        static_state[0] = word0;
+        static_state[KEY_WORD_INDIRECT] = word9;
+        ProgramKey {
+            stage: 1,
+            user_data_count: 16,
+            hash: 0x1234,
+            static_state,
+        }
+    }
+
+    #[test]
+    fn mesh_drawn_direct_detects_cpu_indirect_reference() {
+        // The tester's case: PSVI 0x3ffff, reference 0xffff.
+        assert!(mesh_drawn_direct(&key(0x3ffff, 0), &key(0xffff, 0)));
+        assert!(mesh_drawn_direct(&key(0x30000, 0), &key(0, 0)));
+        // Other differences, the reverse direction or only one bit: not this cause.
+        assert!(!mesh_drawn_direct(&key(0x3ffff, 0), &key(0xffff, 1)));
+        assert!(!mesh_drawn_direct(&key(0xffff, 0), &key(0x3ffff, 0)));
+        assert!(!mesh_drawn_direct(&key(0x1ffff, 0), &key(0xffff, 0)));
+        assert!(!mesh_drawn_direct(&key(0x3ffff, 0), &key(0x3ffff, 0)));
+        let mut short = key(0xffff, 0);
+        short.static_state.truncate(5);
+        assert!(!mesh_drawn_direct(&key(0x3ffff, 0), &short));
     }
 }

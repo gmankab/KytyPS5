@@ -56,6 +56,29 @@ target/release/psvi-replay ... run <trace dir> --verify-oracle <oracle dir>     
 PSVI_ORACLE_TRACES=<trace dir>:<oracle dir> cargo test --release -p psvi-backend --test oracle_regression
 ```
 
+**Recording a capture for PSVI** (KytyPS5 environment switches; directories are placeholders):
+
+```
+KYTY_FRAME_CAPTURE=<capture dir> KYTY_FRAME_CAPTURE_AT_FLIP=<flip> KYTY_FRAME_CAPTURE_FRAMES=<n> \
+KYTY_PSVI_GOLD=1 KYTY_PSVI_ORACLE=<capture dir>/oracle \
+KYTY_PSVI_ORACLE_SNAPSHOTS=1 KYTY_PSVI_ORACLE_FULL=1 <emulator> ...
+```
+
+- `KYTY_PSVI_ORACLE_SNAPSHOTS=1` (per op and stage the resolved resources and the
+  specialization, `oracle/snapshots/`) and `KYTY_PSVI_ORACLE_FULL=1` (the full register arrays,
+  not only their hashes) are required for psvi-resolve's detailed comparison; without them the
+  oracle holds hashes only.
+- Do NOT record with `KYTY_MESH_INDIRECT_GPU=0`: the emulator then reads indirect mesh draw
+  arguments on the CPU and draws direct, so the reference's mesh program keys differ from the
+  ones PSVI computes for the captured indirect draws (static word 9 is `0xffff` instead of
+  `0x3ffff`: no indirect-draw / indirect-buffer bits) and no mesh pass matches. Neither the
+  capture header nor the oracle header records this switch; psvi-resolve's harness reports
+  such ops as `program_key_mesh_drawn_direct` (when the reference key is in the store). Leave
+  the variable unset (the default draws indirect meshes on the GPU).
+- Changed translator code-generation switches (`KYTY_SHADER_LOOP_LIMIT` etc.) make the emulator
+  write a variant store `<title>-<variant>.shaders` next to the plain `<title>.shaders`; PSVI
+  reads the plain store unless `PSVI_SHADER_STORE` names the variant file itself.
+
 **Golden data and verification** (a capture with `gpu-state/`, `golden/` and `oracle/`
 converts into a trace with filled `gpu-state` / `golden` sections; see `psvi_trace::gold`):
 
