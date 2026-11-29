@@ -1,0 +1,11 @@
+[package]
+name = "psvi-imageheap"
+description = "Image heap: host mirror of the title's texture-descriptor table, the bindless sampled-image array (set 1) and the per-view slot-word buffers that translated shaders index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
