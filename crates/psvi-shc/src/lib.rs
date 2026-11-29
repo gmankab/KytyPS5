@@ -291,6 +291,7 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
         run_optimizations: true,
         mesh: None,
         mode,
+        keep_scalar_reads_split: matches!(input.reference.resources, ResourceSource::ReferencePlan(_)),
     };
     if input.stage == Stage::Mesh {
         // mesh stage (SHCMESH): the launch facts live in the vertex input info; the workgroup

@@ -32,6 +32,9 @@ pub struct TranslateConfig {
     pub mesh: Option<psvi_shc_ir::MeshInputInfo>,
     /// MODE-dependent float modifiers (output modifier under IEEE mode).
     pub mode: psvi_shc_ir::ModeSemantics,
+    /// Plan source (SHC7): keep scalar buffer reads one dword each, so every read keeps its
+    /// own plan entry (the reference plans per dword; coalesced loads have no entry).
+    pub keep_scalar_reads_split: bool,
 }
 
 impl Default for TranslateConfig {
@@ -46,6 +49,7 @@ impl Default for TranslateConfig {
             run_optimizations: true,
             mesh: None,
             mode: psvi_shc_ir::ModeSemantics::Reference,
+            keep_scalar_reads_split: false,
         }
     }
 }
@@ -692,7 +696,11 @@ pub fn translate_program_with_state(
     let mut ir = t.ir;
     psvi_shc_ir::merge_equivalent_resources(&mut ir);
     if config.run_optimizations {
-        optimize(&mut ir);
+        if config.keep_scalar_reads_split {
+            psvi_shc_ir::opt::optimize_with(&mut ir, false);
+        } else {
+            optimize(&mut ir);
+        }
     }
     Ok((ir, fin))
 }

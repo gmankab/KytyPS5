@@ -19,6 +19,11 @@ pub struct OptStats {
 
 /// Runs the standard optimization pipeline on `program`.
 pub fn optimize(program: &mut IrProgram) -> OptStats {
+    optimize_with(program, true)
+}
+
+/// [`optimize`]; `coalesce`: merge adjacent scalar constant loads into wide loads.
+pub fn optimize_with(program: &mut IrProgram, coalesce: bool) -> OptStats {
     let mut stats = OptStats::default();
     propagate_uniformity(program);
     stats.folded_constants += fold_constants(program);
@@ -27,7 +32,9 @@ pub fn optimize(program: &mut IrProgram) -> OptStats {
     stats.removed_dead_insts += eliminate_dead_code_keeping_descriptors(program);
     // scalar buffer reads are planned one dword each (SHC6): coalesce what stays a buffer read
     crate::srt::plan_scalar_reads(program);
-    stats.coalesced_loads += coalesce_constant_loads(program);
+    if coalesce {
+        stats.coalesced_loads += coalesce_constant_loads(program);
+    }
     stats.removed_dead_insts += eliminate_dead_code(program);
     compact_resources(program);
     propagate_uniformity(program);

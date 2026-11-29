@@ -216,7 +216,7 @@ fn measure(
                         &psvi_shc::decode::decode_program(&r.code).unwrap(),
                         &psvi_shc::translate::TranslateConfig {
                             stage: input.stage, shader_hash: r.hash, wave_size: 64, user_data_base: r.user_data_base,
-                            user_data_count: r.user_data_count, compute: input.compute, run_optimizations: false, mesh: None, mode: Default::default(),
+                            user_data_count: r.user_data_count, compute: input.compute, run_optimizations: false, mesh: None, mode: Default::default(), keep_scalar_reads_split: false,
                         },
                     );
                     if let Ok(ir) = raw {

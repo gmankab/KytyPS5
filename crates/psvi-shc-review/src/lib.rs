@@ -352,7 +352,18 @@ pub fn reference_lists(m: &psvi_shader::Module) -> ResourceLists {
             })
             .collect(),
         samplers: m.samplers().len(),
-        sampled_pairs: m.sampled_pairs().iter().map(|p| (p.image, p.sampler)).collect(),
+        // SHC7: a native filtering / border variant of a sampler (the sampler plan's copy,
+        // ResourceMaterialization.cpp:2400-2412) names the sampler whose descriptor it shares
+        sampled_pairs: {
+            let samplers = m.samplers();
+            m.sampled_pairs()
+                .iter()
+                .map(|p| {
+                    let snap = samplers.get(p.sampler as usize).map_or(p.sampler, |s| s.snapshot_index);
+                    (p.image, if snap < p.sampler { snap } else { p.sampler })
+                })
+                .collect()
+        },
         user_data: m.user_data_registers().to_vec(),
     }
 }

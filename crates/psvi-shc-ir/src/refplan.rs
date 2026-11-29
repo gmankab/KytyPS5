@@ -458,6 +458,13 @@ pub fn apply_srt(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u
             slot_map.entry(o).or_default().insert(r);
         }
     }
+    // reference slot of a kept read -> our slots of its reads (planned by us)
+    let mut other_slot: BTreeMap<u32, std::collections::BTreeSet<u32>> = BTreeMap::new();
+    for &(_, e, ours) in &reads {
+        if let (Some(o), Some(&r)) = (ours, kept.get(&(e as u32))) {
+            other_slot.entry(r).or_default().insert(o);
+        }
+    }
     let mut new_slot: BTreeMap<u32, u32> = BTreeMap::new();
     for &(id, e, ours) in &reads {
         let planned = refs.entries[e].planning_only;
@@ -475,12 +482,20 @@ pub fn apply_srt(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u
                         .filter(|&&(k, _)| refs.entries.get(k as usize) == Some(&refs.entries[e]))
                         .map(|&(_, r)| r)
                         .collect();
+                    // the kept reads our planner gave the same slot read the same address: the
+                    // reference kept several of them (its equivalence is narrower than ours), so
+                    // their slots hold the same word and any of them is the shared one
+                    let by_ours = || ours.and_then(|o| slot_map.get(&o)).and_then(|set| set.iter().copied().find(|r| same.contains(r)));
+                    // a kept read our planner gave ANOTHER slot reads another address (equal
+                    // expressions share a slot): of the rest, a single one is the shared read
+                    let elim = || {
+                        let o = ours?;
+                        let rest: Vec<u32> = same.iter().copied().filter(|r| !other_slot.get(r).is_some_and(|set| !set.contains(&o))).collect();
+                        if let [r] = rest.as_slice() { Some(*r) } else { None }
+                    };
                     match same.as_slice() {
                         [r] => Some(*r),
-                        _ => ours
-                            .and_then(|o| slot_map.get(&o))
-                            .and_then(|set| if set.len() == 1 { set.iter().next().copied() } else { None })
-                            .filter(|r| same.contains(r)),
+                        _ => by_ours().or_else(elim),
                     }
                 });
                 let r = r.ok_or_else(|| err(format!("read %{id}: the reference shares a slot this compiler cannot tell")))?;
