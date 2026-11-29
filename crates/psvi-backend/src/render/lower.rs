@@ -823,6 +823,12 @@ impl Lowering {
         self.taint.all = None;
     }
 
+    /// Drops the taint of `[lo, hi)` (canonical) without re-reading memory: the host supplied
+    /// the contents another way (a golden target image over that memory).
+    pub fn untaint(&mut self, lo: u64, hi: u64) {
+        self.taint.remove_range(lo, hi);
+    }
+
     /// Diagnostics: what is tainted now (ranges, images, all-memory) with a few examples.
     pub fn taint_summary(&self) -> String {
         format!(

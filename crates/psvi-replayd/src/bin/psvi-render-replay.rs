@@ -47,7 +47,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -114,6 +114,81 @@ impl GuestRead for FcMem<'_, '_> {
     }
     fn readable_len(&self, addr: u64, size: u64) -> u64 {
         self.base.readable_len(addr, size)
+    }
+}
+
+/// Outputs supplied from the capture (counters).
+#[derive(Default)]
+struct FcStats {
+    ranges: u64,
+    bytes: u64,
+    uncovered: u64,
+    examples: Vec<String>,
+}
+
+/// Supplies the buffer (and non-target image) writes of `ops` from the capture's memory at the
+/// write-back call: provided ranges of `mem`, untainted and re-read by the arena. Page-table
+/// writes are not covered here; unreadable ranges are counted as uncovered.
+fn provide_writes(
+    lower: &mut psvi_backend::render::Lowering,
+    mem: &FcMem<'_, '_>,
+    late: &psvi_capture::GuestMemory<'_>,
+    ops: &[&OpIn<'_>],
+    tgt: &[u64],
+    st: &mut FcStats,
+) {
+    let mut tmp = vec![0u8; 1 << 20];
+    let mut seen: std::collections::HashSet<(u64, u64)> = Default::default();
+    for op in ops {
+        let Some(w) = op.op.kind.shader_work() else { continue };
+        let first = w.accesses.start as usize;
+        for (i, a) in op.seg.op_accesses(w).iter().enumerate() {
+            use psvi_ir::resolved::AccessUsage as U;
+            if !a.write || matches!(a.usage, U::ImageHeap | U::PageTable) {
+                continue;
+            }
+            let image = matches!(a.usage, U::Sampled | U::StorageImage);
+            let (addr, bytes) = (a.range.address, a.range.bytes);
+            if image && tgt.contains(&addr) {
+                // A golden target: its end image supplies the contents (image and memory).
+                lower.host_provided_image(op.seg.canonical_base(addr));
+                for cr in op.seg.canonical_ranges(first + i) {
+                    lower.untaint(cr.address, cr.address + cr.bytes);
+                }
+                continue;
+            }
+            if !seen.insert((addr, bytes)) {
+                continue;
+            }
+            let mut ok = bytes > 0;
+            let mut off = 0u64;
+            while ok && off < bytes {
+                let n = (bytes - off).min(tmp.len() as u64) as usize;
+                ok = late.read(addr + off, &mut tmp[..n]).is_ok();
+                off += n as u64;
+            }
+            if !ok {
+                st.uncovered += 1;
+                if st.examples.len() < 8 {
+                    st.examples.push(format!(
+                        "op {}: {:?} {addr:#x}+{bytes:#x} unreadable at the write-back call",
+                        op.tag, a.usage
+                    ));
+                }
+                continue;
+            }
+            st.ranges += 1;
+            st.bytes += bytes;
+            mem.provide(addr, addr + bytes);
+            for cr in op.seg.canonical_ranges(first + i) {
+                mem.provide(cr.address, cr.address + cr.bytes);
+                lower.host_provided(cr.address, cr.address + cr.bytes);
+            }
+            lower.memory_changed(addr, addr + bytes);
+            if image {
+                lower.host_provided_image(op.seg.canonical_base(addr));
+            }
+        }
     }
 }
 
@@ -530,6 +605,9 @@ struct ReplayAssist<'t> {
     refuse: HashMap<u64, String>,
     /// Refusals by the SRT guard (also in `refuse`).
     srt_refused: u32,
+    /// `--omit-srt-refused`: SRT-guard refusals left out of their pass instead (outputs from
+    /// the capture); not in `refuse`.
+    omit: std::collections::HashSet<u64>,
     /// Ops whose flattened SRT differs from the reference's in a pointer-like word, per pass
     /// (all ops, also those refused for another reason).
     srt_per_pass: std::collections::BTreeMap<u32, u32>,
@@ -550,7 +628,9 @@ impl<'t> ReplayAssist<'t> {
         from_capture: &[u32],
         gpu_memory_call: Option<u32>,
         srt: Option<(&psvi_firstpix::srt::ReferenceSrts, &dyn Fn(u64) -> bool)>,
+        omit_srt: bool,
     ) -> Self {
+        let mut omit = std::collections::HashSet::new();
         let mut refuse = HashMap::new();
         let mut srt_refused = 0u32;
         let mut srt_per_pass: std::collections::BTreeMap<u32, u32> = Default::default();
@@ -625,10 +705,15 @@ impl<'t> ReplayAssist<'t> {
                 })
             });
             if let Some(w) = why {
-                refuse.insert(po.ordinal, w);
+                if omit_srt && w.starts_with("SRT guard") {
+                    omit.insert(po.ordinal);
+                } else {
+                    refuse.insert(po.ordinal, w);
+                }
             }
         }
         Self {
+            omit,
             refuse,
             srt_refused,
             srt_per_pass,
@@ -1025,6 +1110,22 @@ fn main() -> ExitCode {
         heap_packets.len(),
         patched_words
     );
+    // Diagnostic `--op-info a,b,..`: the accesses of these ops (oracle ordinals).
+    for ord in arg("--op-info")
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse::<u64>().ok()).collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        let Some(po) = driven.ops.iter().find(|p| p.ordinal == ord) else { continue };
+        let Some(seg) = &po.contract else { continue };
+        for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+            for (i, a) in seg.op_accesses(w).iter().enumerate() {
+                println!(
+                    "  op-info {ord}: access {i}: {:?} {:#x}+{:#x} read {} write {} (late {}, gpu-dependent {})",
+                    a.usage, a.range.address, a.range.bytes, a.read, a.write, po.late, w.gpu_dependent
+                );
+            }
+        }
+    }
     // ---- shortcuts ----
     let list = |k: &str, env: &str| -> Vec<u32> {
         arg(k)
@@ -1036,7 +1137,7 @@ fn main() -> ExitCode {
     let gpu_memory_call: Option<u32> = arg("--gpu-memory-call")
         .or_else(|| std::env::var("PSVI_FP_GPU_MEMORY_CALL").ok())
         .and_then(|v| v.parse().ok());
-    if !from_capture.is_empty() && gpu_memory_call.is_none() {
+    if (!from_capture.is_empty() || flag("--omit-srt-refused")) && gpu_memory_call.is_none() {
         eprintln!("--from-capture needs --gpu-memory-call C (the capture call whose memory holds the written-back outputs)");
         return ExitCode::from(2);
     }
@@ -1365,6 +1466,7 @@ fn main() -> ExitCode {
             &from_capture,
             gpu_memory_call,
             srt_strict.then_some((&srt_refs, &mapped as &dyn Fn(u64) -> bool)),
+            flag("--omit-srt-refused"),
         );
         println!(
             "assist: {} ops refused up front ({} by the SRT guard); SRT vs REFERENCE (pointer-like words) ops per pass: {:?}",
@@ -1383,8 +1485,8 @@ fn main() -> ExitCode {
                 ..Default::default()
             })
             .collect();
-        let (mut fc_ranges, mut fc_bytes, mut fc_uncovered) = (0u64, 0u64, 0u64);
-        let mut fc_examples: Vec<String> = Vec::new();
+        let mut fc = FcStats::default();
+        let mut fc_ops = FcStats::default();
         let mut skipped_passes = 0u32;
         let mut all_ok = true;
         let mut refused_ops = 0u32;
@@ -1474,6 +1576,22 @@ fn main() -> ExitCode {
             // Units of at most `unit_ops` ops (each flushed and waited for). A pass refused up
             // front is pushed whole (nothing of it reaches the GPU); a chunk dropped by the
             // renderer drops the rest of its pass.
+            // `--omit-srt-refused`: ops the SRT guard refused are left out; their outputs come
+            // from the capture before the pass (shortcut, counted).
+            if !assist.omit.is_empty() && pass_inputs.iter().any(|op| assist.omit.contains(&op.tag)) {
+                let left: Vec<&OpIn<'_>> = pass_inputs.iter().filter(|op| assist.omit.contains(&op.tag)).collect();
+                if let Some(late) = &mem.late {
+                    let tgt: Vec<u64> = psvi_firstpix::gold::targets(c).iter().map(|t| t.guest_address).collect();
+                    provide_writes(&mut r.lower, &mem, late, &left, &tgt, &mut fc_ops);
+                }
+                println!(
+                    "  pass {}: {} ops left out (SRT guard), outputs from the capture: {:?}",
+                    c.pass,
+                    left.len(),
+                    left.iter().map(|o| o.tag).collect::<Vec<_>>()
+                );
+                pass_inputs.retain(|op| !assist.omit.contains(&op.tag));
+            }
             let known = pass_inputs.iter().any(|op| assist.refuse.contains_key(&op.tag));
             let chunk = if known || per_frame { pass_inputs.len().max(1) } else { unit_ops };
             let mut o = psvi_backend::render::GroupOutcome::default();
@@ -1540,61 +1658,8 @@ fn main() -> ExitCode {
                     .iter()
                     .map(|t| t.guest_address)
                     .collect();
-                let mut tmp = vec![0u8; 1 << 20];
-                let mut seen: std::collections::HashSet<(u64, u64)> = Default::default();
-                for op in &pass_inputs {
-                    let Some(w) = op.op.kind.shader_work() else { continue };
-                    let first = w.accesses.start as usize;
-                    for (i, a) in op.seg.op_accesses(w).iter().enumerate() {
-                        if !a.write {
-                            continue;
-                        }
-                        use psvi_ir::resolved::AccessUsage as U;
-                        let image = matches!(a.usage, U::Sampled | U::StorageImage);
-                        match a.usage {
-                            U::ImageHeap => continue,
-                            // Covered below (ranges later ops read, from the capture).
-                            U::PageTable => continue,
-                            _ => {}
-                        }
-                        let (addr, bytes) = (a.range.address, a.range.bytes);
-                        if image && tgt.contains(&addr) {
-                            r.lower.host_provided_image(op.seg.canonical_base(addr));
-                            continue;
-                        }
-                        if !seen.insert((addr, bytes)) {
-                            continue;
-                        }
-                        let mut ok = bytes > 0;
-                        let mut off = 0u64;
-                        while ok && off < bytes {
-                            let n = (bytes - off).min(tmp.len() as u64) as usize;
-                            ok = late.read(addr + off, &mut tmp[..n]).is_ok();
-                            off += n as u64;
-                        }
-                        if !ok {
-                            fc_uncovered += 1;
-                            if fc_examples.len() < 8 {
-                                fc_examples.push(format!(
-                                    "op {}: {:?} {addr:#x}+{bytes:#x} unreadable at the write-back call",
-                                    op.tag, a.usage
-                                ));
-                            }
-                            continue;
-                        }
-                        fc_ranges += 1;
-                        fc_bytes += bytes;
-                        mem.provide(addr, addr + bytes);
-                        for cr in op.seg.canonical_ranges(first + i) {
-                            mem.provide(cr.address, cr.address + cr.bytes);
-                            r.lower.host_provided(cr.address, cr.address + cr.bytes);
-                        }
-                        r.lower.memory_changed(addr, addr + bytes);
-                        if image {
-                            r.lower.host_provided_image(op.seg.canonical_base(addr));
-                        }
-                    }
-                }
+                let all: Vec<&OpIn<'_>> = pass_inputs.iter().collect();
+                provide_writes(&mut r.lower, &mem, late, &all, &tgt, &mut fc);
                 // Page-table writes (any memory): every range a later op reads that no later op
                 // writes holds, at the write-back call, what passes up to this one left; the
                 // granules that differ from the run's memory are supplied from there. Ranges a
@@ -1683,13 +1748,17 @@ fn main() -> ExitCode {
                         same_bytes >> 20,
                         kept >> 20
                     );
-                    fc_bytes += diff_bytes;
+                    fc.bytes += diff_bytes;
                 }
+                println!("  taint after pass {} from capture: {}", c.pass, r.lower.taint_summary());
                 println!(
-                    "  PASS {} FROM CAPTURE (shortcut): {fc_ranges} written ranges ({} MiB) supplied from the capture's memory at call {}; {fc_uncovered} outputs not covered {fc_examples:?}",
+                    "  PASS {} FROM CAPTURE (shortcut): {} written ranges ({} MiB) supplied from the capture's memory at call {}; {} outputs not covered {:?}",
                     c.pass,
-                    fc_bytes >> 20,
-                    gpu_memory_call.unwrap_or(0)
+                    fc.ranges,
+                    fc.bytes >> 20,
+                    gpu_memory_call.unwrap_or(0),
+                    fc.uncovered,
+                    fc.examples
                 );
             }
             if it == 0 {
@@ -1969,7 +2038,17 @@ fn main() -> ExitCode {
         );
         println!("skipped passes (harness rule): {skipped_passes}");
         println!("{}", psvi_firstpix::safety::rss_line("end of the passes"));
-        print_meter(&meter, &driven, &assist, &from_capture, (fc_ranges, fc_bytes, fc_uncovered));
+        print_meter(&meter, &driven, &assist, &from_capture, (fc.ranges, fc.bytes, fc.uncovered));
+        if fc_ops.ranges + fc_ops.uncovered > 0 || !assist.omit.is_empty() {
+            println!(
+                "SHORTCUTS (ops from capture): {} ops left out (SRT guard; --omit-srt-refused): {} written ranges ({} MiB) supplied from the capture, {} outputs not covered {:?}",
+                assist.omit.len(),
+                fc_ops.ranges,
+                fc_ops.bytes >> 20,
+                fc_ops.uncovered,
+                fc_ops.examples
+            );
+        }
         if let Some(st) = &heap_stats {
             let st = st.get();
             println!(
