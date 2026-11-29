@@ -246,6 +246,7 @@ impl CompleteStage {
                         indirect: None,
                         targets: None,
                         state: None,
+                        gpu_dependent: false,
                     };
                     c.push_op(id, op.packet(), ResolvedKind::Draw(w), &[]);
                 }

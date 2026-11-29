@@ -239,6 +239,7 @@ pub fn push_legacy_op(seg: &mut ResolvedSegment, id: OpId, scan_op: &Op, op: &ol
         indirect,
         targets: (!compute).then_some(rt),
         state: None,
+        gpu_dependent: false,
     };
     let reasons: Vec<SafeReason> = op
         .unresolved

@@ -81,6 +81,7 @@ impl ResolveSlot for NonDrawResolve {
                 indirect: None,
                 targets: None,
                 state: None,
+                gpu_dependent: false,
             };
             let kind = if draw {
                 ResolvedKind::Draw(w)

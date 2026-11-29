@@ -768,6 +768,7 @@ impl<'p> ResolveStage<'p> {
                     copy_span(&mut out.words, &a.words, st.dynamic.clip_planes);
                 st
             }),
+            gpu_dependent,
         };
         let kind = if o.dispatch {
             ResolvedKind::Dispatch(work)
@@ -776,9 +777,6 @@ impl<'p> ResolveStage<'p> {
         };
         res.out = Some(out.ops.len() as u32);
         let before = out.reasons.len();
-        if gpu_dependent {
-            out.reasons.push(psvi_ir::SafeReason::WalkReadsGpuMemory);
-        }
         out.reasons.extend_from_slice(reasons);
         out.ops.push(psvi_ir::resolved::ResolvedOp {
             id: it.id,

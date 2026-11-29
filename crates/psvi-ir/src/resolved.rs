@@ -420,6 +420,12 @@ pub struct ShaderWork {
     /// Draws only: attachments and the draw state decode.
     pub targets: Option<RenderTargets>,
     pub state: Option<DrawState>,
+    /// The resource walk loaded bytes inside a range an earlier GPU op (or a command-processor
+    /// write ahead in the stream) can write: the bindings and the selected module are what the
+    /// CPU bytes give, not necessarily what the GPU will hold (`SafeReason::WalkReadsGpuMemory`).
+    /// Ordering is unaffected (not a safe-lane reason); running translated shaders must refuse
+    /// or defer such ops until the producers completed.
+    pub gpu_dependent: bool,
 }
 
 /// Width of a label / memory write.

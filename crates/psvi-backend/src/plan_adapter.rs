@@ -566,6 +566,7 @@ mod tests {
             indirect: None,
             targets,
             state: None,
+            gpu_dependent: false,
         }
     }
 

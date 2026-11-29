@@ -777,7 +777,13 @@ pub fn run(
             .as_ref()
             .and_then(|s| s.ops.first().map(|o| o.reasons.get(&s.reasons).to_vec()))
             .unwrap_or_default();
-        let gpu_dep = op_reasons.contains(&psvi_ir::SafeReason::WalkReadsGpuMemory);
+        let gpu_dep = out.segment.as_ref().is_some_and(|s| {
+            s.ops.first().is_some_and(|o| match o.kind {
+                psvi_ir::resolved::ResolvedKind::Draw(w)
+                | psvi_ir::resolved::ResolvedKind::Dispatch(w) => w.gpu_dependent,
+                _ => false,
+            })
+        });
         let self_check = op_reasons.contains(&psvi_ir::SafeReason::SelfCheckFailed);
         if let (Some(r), true) = (orec, oracle_executed) {
             for (slot_i, slot) in r.slots.iter().enumerate() {
