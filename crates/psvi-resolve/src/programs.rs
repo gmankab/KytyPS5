@@ -14,6 +14,8 @@ struct Entry {
     key: ProgramKey,
     src: Source,
     plan: OnceLock<Option<Arc<Plan>>>,
+    /// The plan's compiled walk program (`PSVI_WALK=rust|verify`; `None`: not covered).
+    fast: OnceLock<Option<Arc<psvi_walk::fast::Fast>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +82,7 @@ impl Programs {
             key,
             src,
             plan: OnceLock::new(),
+            fast: OnceLock::new(),
         };
         for i in 0..info.record_count {
             let r = store.record(i)?;
@@ -169,6 +172,19 @@ impl Programs {
                         .and_then(|p| p.plan().ok()),
                 }
                 .map(Arc::new)
+            })
+            .as_ref()
+    }
+
+    /// The compiled Rust walk program of the program's plan (built on first use; `None` when
+    /// front end A does not cover the plan).
+    pub fn fast(&self, key_hash: u64) -> Option<&Arc<psvi_walk::fast::Fast>> {
+        let e = self.by_hash.get(&key_hash)?;
+        e.fast
+            .get_or_init(|| {
+                self.plan(key_hash)
+                    .and_then(|p| crate::rwalk::lower_plan(p))
+                    .map(Arc::new)
             })
             .as_ref()
     }

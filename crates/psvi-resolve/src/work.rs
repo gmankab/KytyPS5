@@ -22,7 +22,8 @@ use crate::heap::{
 };
 use crate::programs::Programs;
 use crate::regs::RegFile;
-use crate::resolve::{ResolvedStage, stage_from_output, vsharp_range};
+use crate::resolve::{ResolvedStage, vsharp_range};
+use crate::rwalk::{self, WalkMode};
 use psvi_ir::plan::input::{aspect, shader as shader_bits};
 use psvi_ir::resolved::{
     AccessUsage, BindAccess, BufferBinding, GuestAccess, GuestRange, HeapUse, ImageBinding,
@@ -82,6 +83,8 @@ pub struct Shared<'a> {
     pub direct_reads: bool,
     /// Measurement only: walks without the load list (GPU dependence is then not computed).
     pub skip_loads: bool,
+    /// Which walker runs (`PSVI_WALK`).
+    pub walk: WalkMode,
 }
 
 /// Detail of one stage (verification, timing jobs).
@@ -160,6 +163,12 @@ pub struct OpCounters {
     pub no_program: u32,
     pub walk_failed: u32,
     pub live_links: u32,
+    /// `PSVI_WALK`: stages the Rust walker resolved / left to the C walker (uncovered, too
+    /// deep) / compared with the C walker (verify) / found different.
+    pub rust_walks: u32,
+    pub rust_fallback: u32,
+    pub verify_compared: u32,
+    pub verify_diffs: u32,
 }
 
 /// One op in a worker's arena.
@@ -208,6 +217,8 @@ pub trait CallLinker {
 /// Per-worker state.
 pub struct Worker {
     scratch: WalkScratch,
+    /// The Rust walker's per-thread state (`PSVI_WALK=rust|verify`).
+    rust: psvi_walk::WalkContext,
     pub(crate) arena: ResolvedSegment,
     pub(crate) ops: Vec<WorkOp>,
     pub(crate) marks: Vec<StageMark>,
@@ -228,6 +239,7 @@ impl Worker {
     pub fn new() -> crate::Result<Self> {
         Ok(Self {
             scratch: WalkScratch::new()?,
+            rust: psvi_walk::WalkContext::new(psvi_walk::Config::from_env()),
             arena: ResolvedSegment::default(),
             ops: Vec::new(),
             marks: Vec::new(),
@@ -414,7 +426,7 @@ fn rollback(w: &mut Worker, m: &Mark) {
 }
 
 /// Appends the walk's load addresses as coalesced dword runs.
-fn push_loads(out: &mut Vec<GuestRange>, loads: &[u64]) {
+pub(crate) fn push_loads(out: &mut Vec<GuestRange>, loads: &[u64]) {
     let mut cur: Option<(u64, u64)> = None;
     for c in loads.chunks_exact(2) {
         let a = c[0] & !3;
@@ -661,6 +673,8 @@ impl Shared<'_> {
             };
             let mut heap = RecordingHeap::new(self.heap);
             let rows = RecordingRows::new(self.rows);
+            let mut rheap = RecordingHeap::new(self.heap);
+            let mut rrows = RecordingRows::new(self.rows);
             let input = WalkInput {
                 flags: if self.direct_reads {
                     psvi_shader::WALK_DIRECT_TABLE_READS
@@ -684,15 +698,81 @@ impl Shared<'_> {
                 heap_rows: Some(&rows),
             };
             let timed = self.detail.then(std::time::Instant::now);
-            let walk = w.scratch.walk(plan, &input);
+            // PSVI_WALK=rust|verify: the compiled Rust walk program (live call programs and
+            // uncovered plans keep the C walk).
+            let fast = match (self.walk, &function_code) {
+                (WalkMode::C, _) | (_, Some(_)) => None,
+                _ => self.programs.fast(key_hash),
+            };
+            let mut rust_out = None;
+            if let Some(f) = fast {
+                w.rust.config.record_values = self.detail || self.walk == WalkMode::Verify;
+                let (hp, rw) = (rwalk::Heap(&rheap), rwalk::Rows(&rrows));
+                let rin = psvi_walk::Inputs {
+                    user_data: &sd.user_data,
+                    shader_base: sd.code_addr,
+                    indirect_args_address: sd.indirect_args,
+                    workgroup_counts: sd.workgroup_counts,
+                    image_heap: Some(&hp),
+                    heap_rows: Some(&rw),
+                };
+                let r = w.rust.walk_fast(f, &rin, &rwalk::Mem(mem), false);
+                match r {
+                    Err(psvi_walk::WalkError::Uncovered(_) | psvi_walk::WalkError::TooDeep) => {
+                        op.counters.rust_fallback += 1;
+                    }
+                    r => rust_out = Some(r),
+                }
+            }
+            let use_rust = rust_out.is_some() && self.walk == WalkMode::Rust;
+            let walk: Result<rwalk::Out<'_>, String> = if use_rust {
+                op.counters.rust_walks += 1;
+                match rust_out.take() {
+                    Some(Ok(o)) => {
+                        let h = rwalk::spec_hash(o.specialization());
+                        Ok(rwalk::Out::R(o, h))
+                    }
+                    Some(Err(e)) => Err(e.to_string()),
+                    None => Err(String::new()),
+                }
+            } else {
+                let c = w.scratch.walk(plan, &input);
+                if let Some(r) = &rust_out {
+                    op.counters.verify_compared += 1;
+                    if let Some(what) = rwalk::same(&c, r) {
+                        op.counters.verify_diffs += 1;
+                        if self.detail {
+                            let (a, b) = match (&c, r) {
+                                (Ok(c), Ok(r)) => (c.specialization().to_vec(), r.specialization().to_vec()),
+                                _ => (Vec::new(), Vec::new()),
+                            };
+                            let k = a.iter().zip(&b).position(|(x, y)| x != y);
+                            eprintln!(
+                                "WALK VERIFY op {} stage {:016x}: {what} (c {} r {} bytes, first diff {k:?}: {:x?} / {:x?})",
+                                it.index,
+                                sd.code_hash,
+                                a.len(),
+                                b.len(),
+                                k.map(|k| &a[k.saturating_sub(4)..(k + 8).min(a.len())]),
+                                k.map(|k| &b[k.saturating_sub(4)..(k + 8).min(b.len())])
+                            );
+                        }
+                    }
+                }
+                c.map(rwalk::Out::C).map_err(|e| e.to_string())
+            };
             let heap_start = w.heap_log.len();
-            let acquired = heap.acquired() > 0;
+            let (acquired, ok_heap, ok_rows) = if use_rust {
+                let a = rheap.acquired() > 0;
+                (a, rheap.drain(&mut w.heap_log), rrows.drain(&mut w.row_log))
+            } else {
+                let mut rows = rows;
+                let a = heap.acquired() > 0;
+                (a, heap.drain(&mut w.heap_log), rows.drain(&mut w.row_log))
+            };
             if let (Some(t), true) = (timed, acquired) {
                 w.heap_ns += t.elapsed().as_nanos() as u64;
             }
-            let mut rows = rows;
-            let ok_heap = heap.drain(&mut w.heap_log);
-            let ok_rows = rows.drain(&mut w.row_log);
             let frozen_miss = matches!(self.heap, HeapSource::Frozen(_))
                 && w.heap_log[heap_start..].iter().any(|e| e.answer.is_none())
                 || matches!(self.rows, RowSource::Frozen(_))
@@ -718,7 +798,7 @@ impl Shared<'_> {
                             key: key(),
                             key_hash,
                             desc: sd,
-                            walk: Some(Err(e.to_string())),
+                            walk: Some(Err(e)),
                             plan: Some(plan.clone()),
                             heap: answers,
                             live_call: function_code.is_some(),
@@ -985,7 +1065,7 @@ impl Shared<'_> {
                 call_link: function_code.as_ref().map_or(0, |c| c.0),
             });
             let loads_before = w.loads.len();
-            push_loads(&mut w.loads, out.walker_loads());
+            out.push_loads(&mut w.loads);
             w.marks.push(StageMark {
                 accesses: Span32::since(&a.accesses, acc_before),
                 writes: Span32::since(&w.writes, writes_before),
@@ -993,7 +1073,7 @@ impl Shared<'_> {
             });
             op_checks |= checks;
             if self.detail {
-                let mut r = stage_from_output(&out, plan, self.oracle_bytes);
+                let mut r = out.stage(plan, self.oracle_bytes);
                 r.module_id = module_id;
                 let answers = w.heap_log[heap_start..]
                     .iter()

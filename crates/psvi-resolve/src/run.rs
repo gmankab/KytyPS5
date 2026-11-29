@@ -68,6 +68,8 @@ pub struct RunConfig {
     pub why: bool,
     /// GPU-dependence check at page level from the capture's final GPU write-back.
     pub gpu_pages_from_capture: bool,
+    /// Walker override (`None`: `PSVI_WALK`).
+    pub walk: Option<crate::rwalk::WalkMode>,
     /// Every unflagged op is walked again over frame-end and capture-end memory: an op whose
     /// result changes through bytes that are not late CPU writes must have been flagged
     /// GPU-dependent ([`FrameStats::late_unflagged_differ`]).
@@ -102,6 +104,7 @@ impl Default for RunConfig {
             memory_diff: false,
             why: false,
             gpu_pages_from_capture: false,
+            walk: None,
             late_check: false,
             gpu_writes_pool: false,
         }
@@ -632,6 +635,9 @@ pub fn run(
     let mut lc_frame = crate::why::LatePages::new(last_call);
     let mut lc_end = crate::why::LatePages::new(last_call);
     let mut stage = ResolveStage::new(programs, cfg.host)?;
+    if let Some(w) = cfg.walk {
+        stage.walk = w;
+    }
     // Memory identity from the capture's mappings (`PSVI_NO_ALIASES=1`: guest addresses only).
     let aliases = std::sync::Arc::new(psvi_guestmap::alias_map(cap));
     if std::env::var_os("PSVI_NO_ALIASES").is_none() {
@@ -1392,6 +1398,13 @@ pub fn run(
     rep.heap_time = Duration::from_nanos(heap_ns);
     rep.heap = stage.heap.lock().unwrap().counters;
     rep.counters = stage.counters;
+    if stage.walk != crate::rwalk::WalkMode::C {
+        let c = &stage.counters;
+        println!(
+            "WALKER {:?}: stages walked by Rust {}, left to C (uncovered/too deep) {}, verify compared {} differing {}",
+            stage.walk, c.rust_walks, c.rust_fallback, c.verify_compared, c.verify_diffs
+        );
+    }
     rep.map_populated_bytes = map.populated_bytes();
     if !cfg.timing_threads.is_empty() && !rep.jobs.is_empty() {
         timing(&rep.jobs, rep.timing_ops, &map, cfg)?;
