@@ -31,7 +31,11 @@
 > | compute | 5354 | 5340 | 5340 | 0 | 846 | 2344 (43.9%) | 605 | 462 |
 > | pixel | 3869 | 3869 | 3869 | 1 | 66 | 324 (8.4%) | 11 | 0 |
 > | vertex | 327 | 327 | 327 | 0 | 0 | 19 (5.8%) | 201 | 0 |
-> | mesh/primitive | 1235 | 0 | 0 | 0 | 0 | - | - | 0 |
+> | mesh/primitive | 1235 | 1235 | 1235 | 0 | 62 | 524 (42.4%) | 0 | 0 |
+>
+> Mesh rows (branch shc-mesh, see "Mesh stage"): mesh structure equal to the stored module (execution
+> model, topology, max vertices/primitives, local size, outputs by location/built-in with types and
+> per-primitive decoration, built-ins written): 1235 / 1235.
 >
 > Proven: decoder boundaries equal the reference decoder; every compiled module passes spirv-val;
 > the IR's instruction semantics pass the CPU suite `psvi-shc-sem` (1,404 of 1,412 cases, 8 cannot be
@@ -98,6 +102,7 @@ cargo test -p psvi-xtask --test deps
 | B (started): shader-data/push placement rule, built-ins only when read; MAD unfused | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | R1: resource discovery after DCE, image identity, descriptor value equivalence, descriptor-table reads live (corpus 10,785) | 5352 / 5352 / 0 (bindable 854) | 3869 / 3869 / 0 (bindable 41) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
 | SHC4: flattened SRT, buffer path, formats, compute inputs, semantic fixes 1-32 (READY 462 compute) | 5340 / 5340 / 0 (bindable 846) | 3869 / 3869 / 1 (bindable 66) | 327 / 327 / 0 (bindable 0) | 0 / 0 / 0 |
+| M1 (shc-mesh): mesh stage (entry registers, GS allocation, exports, MeshEXT module pass) | - | - | - | 1235 / 1235 / 0 (bindable 62, structure 1235) |
 
 First interface difference per module after B (started), shc-meter: compute: descriptor type 2799, array
 length 1068, several variables on one binding 406, push block 305 (was 2221), reference binding missing 272,
@@ -235,6 +240,29 @@ primitive id output, user clip planes, clip-space transform.
 GPU rule: mesh modules hung the device once (2026-11-29): no mesh module may be written as an
 override before its interface and outputs equal the reference's.
 
+Status (M1). Meter, 1235 stored mesh modules: compiled 1235, spirv-val (vulkan1.3) 1235, bindable 62,
+resource lists equal 524, mesh structure equal 1235 (model, topology, 128/128, LocalSize 128,
+outputs and their types, built-ins written). Bindable and resource lists are limited by the shared
+resource discovery (buffer counts above the reference's: 1169 "array longer"), not by the stage.
+Where it lives: `psvi-shc-ir/src/mesh.rs` (input info, slots), `psvi-shc-translate/src/mesh.rs`,
+`psvi-shc-spirv/src/mesh.rs`, `psvi-shc-review/src/{mesh.rs,bin/shc-mesh.rs}`, `psvi-shc-sem/src/mesh.rs`.
+CPU checks: `psvi-shc-sem` tests/mesh.rs (entry registers of every launch path against an independent
+model, index fetch from host buffers with partial groups, exports with partial enable / compressed /
+EXEC mask / primitive / clip and cull, GS allocation, epilogue model, refusals; mutation-checked);
+`psvi-shc-spirv` tests/mesh_tests.rs (interface, execution modes, epilogue constants, spirv-val).
+Deliberate differences from the reference: SetMeshOutputsEXT counts are clamped to the declared
+maxima (the reference passes larger requests through; undefined in Vulkan); private slots start at
+zero (the reference's are undefined until written); the body uses LocalInvocationId.x, the epilogue
+LocalInvocationIndex (equal for the one-dimensional workgroup). Gaps carried by every module: LDS is
+the compute path's (at least 256 dwords, no bounds checks); the shared gaps (formatted buffers, image
+kinds, device-address loads: the indirect parameter block in v0) apply as for compute.
+Not verified without a GPU: that RADV builds and runs these modules, that the outputs match the
+reference's images, the epilogue (only its structure and spirv-val are checked on the CPU). GPU tests
+for an authorised worker, in this order: (1) one corpus mesh module whose stored module already
+renders correctly, pipeline creation only, validation layer on; (2) the same draw alone, inputs from
+golden data, outputs (positions, primitive indices, counts) read back and compared with the
+reference module's for the same inputs; (3) an indirect (parameter block) module the same way.
+
 ## Known semantic gaps (open)
 
 Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet the reference's semantics):
@@ -250,7 +278,7 @@ From the review:
 See the review (exec-mask predication, `cmpx`, carries, select condition register, `v_cmp_class`
 mask, SGPR lane masks/saveexec, image-sampling modifiers, buffer stride/format, device-address loads
 compiled to zero, no flattened-SRT/shader-data/fault-buffer/page-table bindings, no specialisation,
-no back code, no push window, no mesh/primitive stage, pixel inputs ignore the input info, walk
+no back code, no push window, no mesh/primitive stage (now: see "Mesh stage"), pixel inputs ignore the input info, walk
 without dynamic indices/flattened SRT, global Mutex in `walk`). Each is open until this file says otherwise.
 
 ## NOTICE
