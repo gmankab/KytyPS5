@@ -135,6 +135,8 @@ fn kind_name(stage: u32) -> &'static str {
 
 /// One program from a plan: lowered, or the reason it is not.
 struct Entry {
+    /// Keeps the plan alive: entries are found by plan address, which must not be reused.
+    _plan: Arc<Plan>,
     prog: Result<Arc<Program>, Coverage>,
     part: Partition,
     hash: u64,
@@ -231,6 +233,7 @@ fn rust_walk(
         &Inputs {
             user_data: &c.user_data,
             shader_base: c.base,
+            indirect_args_address: c.indirect,
         },
         mem,
         false,
@@ -327,6 +330,7 @@ fn main() {
     let mut repeats = 3usize;
     let mut examples = 3usize;
     let mut perf_walker: Option<String> = None;
+    let mut no_values = false;
     let mut it = argv.iter();
     while let Some(x) = it.next() {
         let mut v = || it.next().cloned().unwrap_or_default();
@@ -337,6 +341,7 @@ fn main() {
             "--repeats" => repeats = v().parse().unwrap_or(3),
             "--examples" => examples = v().parse().unwrap_or(3),
             "--perf-walker" => perf_walker = Some(v()),
+            "--ranges-only" => no_values = true,
             o => {
                 eprintln!("unknown argument {o}");
                 std::process::exit(2);
@@ -456,6 +461,8 @@ fn main() {
     // Material key recurrence: keys of frame f-1 vs frame f.
     let mut mat_keys: Vec<HashSet<u64>> = vec![HashSet::new(); frames as usize];
     let mut mat_keyed = vec![0u64; frames as usize];
+    // Content keys: program + the image and sampler descriptor words (what the material rules see).
+    let mut content_keys: Vec<HashSet<u64>> = vec![HashSet::new(); frames as usize];
     let mut next_cp = 0usize;
     let mut next_seg = 0usize;
     let mut cur_frame = ops.first().and_then(|o| o.frame);
@@ -545,6 +552,7 @@ fn main() {
                     .map(|p| partition::partition(p))
                     .unwrap_or_default();
                 entries.push(Entry {
+                    _plan: plan.clone(),
                     prog,
                     part,
                     hash: sd.code_hash,
@@ -601,6 +609,26 @@ fn main() {
                         *n += 1;
                         eprintln!("MISMATCH {set} f{frame} op {i} {kind} {:016x}: {v}", e.hash);
                         if let (Ok(a), Ok(b)) = (&c_out, &r_out) {
+                            let k = a
+                                .spec_reads
+                                .iter()
+                                .zip(&b.spec_reads)
+                                .position(|(x, y)| x != y);
+                            eprintln!(
+                                "  spec reads c {} r {} first diff {:?}: {:x?} / {:x?}",
+                                a.spec_reads.len(),
+                                b.spec_reads.len(),
+                                k,
+                                k.and_then(|k| a.spec_reads.get(k)),
+                                k.and_then(|k| b.spec_reads.get(k))
+                            );
+                            let k = a.loads.iter().zip(&b.loads).position(|(x, y)| x != y);
+                            eprintln!(
+                                "  loads first diff {:?}: c {:x?} r {:x?}",
+                                k,
+                                k.map(|k| &a.loads[k.saturating_sub(1)..(k + 3).min(a.loads.len())]),
+                                k.map(|k| &b.loads[k.saturating_sub(1)..(k + 3).min(b.loads.len())])
+                            );
                             let fa: Vec<_> = a.loads.iter().take(12).collect();
                             let fb: Vec<_> = b.loads.iter().take(12).collect();
                             eprintln!(
@@ -631,6 +659,7 @@ fn main() {
                         &Inputs {
                             user_data: &case.user_data,
                             shader_base: case.base,
+                            indirect_args_address: case.indirect,
                         },
                         &mem,
                         false,
@@ -651,6 +680,16 @@ fn main() {
                         .filter(|(_, n)| e.part.material_only(**n as usize))
                         .map(|(l, _)| *l)
                         .collect();
+                    if (frame as usize) < content_keys.len()
+                        && !(o.images().is_empty() && o.samplers().is_empty())
+                    {
+                        let mut h = std::hash::DefaultHasher::new();
+                        use std::hash::{Hash, Hasher};
+                        ei.hash(&mut h);
+                        o.images().hash(&mut h);
+                        o.samplers().hash(&mut h);
+                        content_keys[frame as usize].insert(h.finish());
+                    }
                     sum_nodes += evaluated;
                     sum_mat_nodes += mat;
                     sum_loads += o.loads().len() as u64;
@@ -761,6 +800,17 @@ fn main() {
         );
     }
     for f in 1..frames as usize {
+        let hits = content_keys[f]
+            .iter()
+            .filter(|k| content_keys[f - 1].contains(k))
+            .count();
+        println!(
+            "material content (program + T#/S# words) f{f}: {} distinct, {} recur from f{} ({:.1}%)",
+            content_keys[f].len(),
+            hits,
+            f - 1,
+            100.0 * hits as f64 / content_keys[f].len().max(1) as f64
+        );
         let hits = mat_keys[f]
             .iter()
             .filter(|k| mat_keys[f - 1].contains(k))
@@ -795,6 +845,7 @@ fn main() {
                 &Inputs {
                     user_data: &c.user_data,
                     shader_base: c.base,
+                    indirect_args_address: c.indirect,
                 },
                 &MapMem(&map),
                 true,
@@ -826,11 +877,23 @@ fn main() {
                 let counted = &counted;
                 s.spawn(move || {
                     let mut sc = WalkScratch::new().expect("scratch");
-                    let mut cx = WalkContext::new(cfg);
+                    let mut cx = WalkContext::new(Config {
+                        record_values: !no_values,
+                        ..cfg
+                    });
                     for _ in 0..reps {
                         for c in part {
                             if walker == "c" {
-                                let _ = c_walk_fast(&mut sc, c, &reader);
+                                let _ = c_walk_fast(
+                                    &mut sc,
+                                    c,
+                                    &reader,
+                                    if no_values {
+                                        psvi_shader::WALK_SKIP_LOADS
+                                    } else {
+                                        0
+                                    },
+                                );
                             } else {
                                 let p = progs[c.entry].as_ref().unwrap();
                                 let r = cx.walk(
@@ -838,6 +901,7 @@ fn main() {
                                     &Inputs {
                                         user_data: &c.user_data,
                                         shader_base: c.base,
+                                        indirect_args_address: c.indirect,
                                     },
                                     pages,
                                     false,
@@ -885,14 +949,14 @@ fn main() {
 }
 
 /// The C walk as resolve's batched path runs it (direct table reads, loads kept).
-fn c_walk_fast(s: &mut WalkScratch, c: &Case, reader: &MapReader<'_, '_>) -> bool {
+fn c_walk_fast(s: &mut WalkScratch, c: &Case, reader: &MapReader<'_, '_>, flags: u32) -> bool {
     let heap = Answers {
         answers: &c.heap,
         next: Default::default(),
     };
     let rows = HeapRows::default();
     let input = WalkInput {
-        flags: 0,
+        flags,
         user_data: &c.user_data,
         shader_base: c.base,
         memory: Some(reader),

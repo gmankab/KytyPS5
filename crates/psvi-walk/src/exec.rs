@@ -21,6 +21,8 @@ pub trait WalkMemory {
 pub struct Inputs<'a> {
     pub user_data: &'a [u32],
     pub shader_base: u64,
+    /// Guest address of an indirect dispatch's arguments (0: none).
+    pub indirect_args_address: u64,
 }
 
 /// Translation switches the materialization rules depend on (process-wide in the reference).
@@ -256,7 +258,23 @@ impl WalkContext {
             self.pages.sort_unstable();
             self.pages.dedup();
         }
+        // Indirect dispatch arguments (MaterializeResources :2028-2050).
+        let mut indirect_read = None;
+        if inputs.indirect_args_address != 0
+            && p.workgroup_sources
+                .iter()
+                .any(|&s| self.active[s as usize] != 0)
+        {
+            let a = inputs.indirect_args_address;
+            if a & 3 != 0 || (0..3).any(|k| mem.read_dword(a + 4 * k).is_none()) {
+                return Err(WalkError::Failed("indirect dispatch arguments unreadable"));
+            }
+            indirect_read = Some((a, 12));
+        }
         let walked = materialize::Walked {
+            capture: p.capture_reads
+                || (inputs.indirect_args_address != 0 && !p.workgroup_sources.is_empty()),
+            indirect_read,
             active: &self.active[..na],
             desc: &self.desc[..ns],
             desc_known: &self.desc_known[..ns],

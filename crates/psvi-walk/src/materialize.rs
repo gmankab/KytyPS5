@@ -139,6 +139,10 @@ pub struct Walked<'a> {
     /// coalesced loads in walk order (expanding them gives the load addresses in order)
     pub ranges: &'a [(u64, u32)],
     pub user_data: &'a [u32],
+    /// Specialization reads are reported.
+    pub capture: bool,
+    /// The indirect-argument table read, when one was made.
+    pub indirect_read: Option<(u64, u64)>,
 }
 
 const NO_INDIRECT: u32 = u32::MAX;
@@ -186,12 +190,13 @@ pub(crate) fn materialize(
     out: &mut Materialized,
 ) -> Result<(), WalkError> {
     out.spec_reads.clear();
-    if p.capture_reads {
+    if w.capture {
         out.spec_reads.extend_from_slice(&p.source_reads);
         for &(a, n) in w.ranges {
             out.spec_reads
                 .extend((0..u64::from(n / 4)).map(|k| (a + 4 * k, 4)));
         }
+        out.spec_reads.extend(w.indirect_read);
     }
     // Uniform fill (MaterializeResources :2052-2069).
     let fill = &p.uniform_fill;

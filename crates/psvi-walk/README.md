@@ -2,68 +2,64 @@
 
 A walk finds, per draw/dispatch and shader stage, what the stage binds: it follows pointer chains
 from user data through guest memory and emits buffer/image/sampler descriptors, flattened-SRT words,
-walked values and the specialization that selects the module. This crate holds (1) the **walk
-program** format and its validator, (2) the **executor**, (3) **front end A**, which builds programs
-from the C++ translator's resource plans. A Rust compiler targets the same format (front end B).
+walked values, call targets and the specialization that selects the module. This crate holds the
+**walk program** format and validator (`program`), the **executor** (`exec`) with the fixed
+**materialization rules** (`materialize`, `format`), the material/per-draw **partition**
+(`partition`) and **front end A** (`old`: programs from the C++ translator's resource plans).
 
-## Format (`program`)
-A program is flat data, validated once (`Program::validate`), no pointers into any compiler:
-- `operands`: `Unknown | Const(u64) | UserData(i) | ShaderBase | Node(i)`; values are u64.
-- `nodes` (lazy, memoized, at most one evaluation per walk; a node read while it runs reads as
-  unknown, which is how loop-carried cycles terminate): `Alu(op)` strict (unknown argument ->
-  unknown), `Select`, `ULt/ULe` (a zero bound decides without the other side), `And/Or` (a deciding
-  side decides; a third operand is the right side refined under the left as mask), `Phi` (the values
-  of reached predecessor blocks must agree), `Load{Address|ScalarBuffer|VectorBuffer, offset}` (one
-  dword; buffer loads check the V# bounds and read zero outside), `Alias(operand)`.
-- `blocks`: condition, <= 2 successors, flat reads, Phis to recheck. Reachability is a monotone pass
-  over the blocks; reaching a predecessor of an evaluated Phi restarts with fresh values.
-- `flat`: (value, word, branch_only); `sources`: up to 8 descriptor words, the blocks that list them
-  (activity) and the resource roots that gate them; `images` activity; `outputs` (walked values).
-- `resources`: buffer/image/sampler roots with the static facts the fixed materialization rules
-  need (formatted, scalar, written, class, dimension, mip mode, ...). Rules, not code, derive
-  descriptors and specialization fields; the rules are the module-variant contract of today's
-  translator and live in `materialize`.
-Bounds: <= 2^20 nodes/operands, block/source/word indices checked, recursion depth capped per walk.
+## Format (`program`, details in its module docs)
+Flat data, validated once, no pointers into any compiler. Operands `Unknown | Const(u64) |
+UserData(i) | ShaderBase | Node(i)`. Nodes are lazy and memoized (one evaluation per walk; a node
+read while it runs is unknown, which ends loop-carried cycles): strict `Alu` ops, `Select`,
+`ULt/ULe` (zero bound decides), `And/Or` (deciding side; right side refined under the left mask),
+`Phi` (values of reached predecessor blocks must agree), `Load{Address|ScalarBuffer|VectorBuffer,
+offset}` (V# bounds, zero outside), `Alias`. Blocks: condition, successors, flat reads, Phis to
+recheck (reaching a predecessor of an evaluated Phi restarts the pass). Flat reads
+(`branch_only`: unknown leaves 0). Descriptor sources (<= 8 words, gated by the roots that consume
+them, active when a listing block is reached). Outputs, call targets, workgroup-keyed sources.
+Resource roots carry the static facts the rules need. Bounds: 2^20 items, all indices checked.
 
-## Reference mapping (KytyPS5 translator, GPL-2.0; `recompiler/ir/passes/`)
+## Reference mapping (translator, GPL-2.0, `recompiler/ir/passes/`)
 | Construct | Reference |
 |---|---|
-| operand folding, contexts (EXEC masks), memo | SrtWalker.cpp:698-759 `Evaluate`, 761-845 `Analyze` |
-| loads: address, scalar buffer, uniform vector buffer | 847-874 `AnalyzeRead`, 1241-1351 `EmitRead` |
+| folding, EXEC-mask contexts, memo | SrtWalker.cpp:698-759 `Evaluate`, 761-845 `Analyze` |
+| loads | 847-874 `AnalyzeRead`, 1241-1351 `EmitRead` |
 | Phi/Select/ULt/And/Or, strict ALU | 1119-1238 `EmitNode`, 1353-1575 `EmitStrict` |
-| reachability with restart, flat words, activity, gated descriptors, outputs | 1577-1794 `Compile` |
-| branch-only reads (unknown -> word left 0, not a failure) | 922-984 `MarkBranchReads` |
-| descriptor gates | 655-696 `Consume` |
-| buffers/images/samplers, uniform fill | ResourceMaterialization.cpp:2021-2267 |
-| image/buffer specialization rules, fmask compaction | 1313-1582, 115-150, 218-226 |
+| reachability + restart, flat, activity, gated descriptors, outputs | 1577-1794 `Compile` |
+| branch-only reads, forwarded reads | 878-984 `MarkForwardedReads`/`MarkBranchReads` |
+| gates | 655-696 `Consume` |
+| buffers/images/samplers, uniform fill, indirect args | ResourceMaterialization.cpp:2021-2267 |
+| image specialization, fmask compaction | 1313-1499, 1580; `ValidImageDescriptor` 115-150 |
 | plan bytes | 2566-2630 `IoValues`/`IoPlan`, ir/Serialize.h |
 
-## Front end A (`old`): what the C interface gives
-`kyty_shader_plan_serialize` (and the store's plan records) return the whole `ResourcePlan` in the
-store format (version 3): value graph, memory info, descriptor sources, resource blocks, SRT reads,
-shader info, uniform fill. `old::decode` reads it field by field (bounds-checked, no panics) and
-`old::lower` repeats the reference's static analysis (folding, contexts, branch-only marks), so the
-emitted program walks like the JIT. Not lowered (program refused, the C walker stays in charge):
-indirect descriptor sources (selector tables, image heap, heap rows, workgroup-keyed tables). See
-the report for the share of stages this covers and for the header additions that would make the
-format contract explicit (`kyty_shader_plan_format_version`).
+## Front end A (`old`)
+`kyty_shader_plan_serialize` returns the whole `ResourcePlan` (store format 3). `old::decode`
+reads it field by field (bounds-checked); `old::lower` repeats the JIT compiler's static analysis,
+so programs walk exactly like the JIT code, load order included. Refused (C walker stays in
+charge): plans whose roots use indirect descriptors (selector tables, image heap, heap rows).
+`lower` recurses like the reference (deep value chains need a few MiB of stack).
 
 ## Executor (`exec`)
-`WalkContext` (one per thread, `Send`, grow-only buffers sized by the largest program seen) holds
-node state bytes, u64 slots, reach/activity bytes, flat words, descriptor words, outputs and the
-load log `(address, value)`. `walk(&Program, &Inputs, &dyn WalkMemory)` allocates nothing after
-warm-up and returns borrowed output. Memory is a trait (`read_dword`, optional `page` for a
-per-walk 4-entry page cache). Output is deterministic and equal to the C walker's, load order
-included.
+`WalkContext`: one per thread, grow-only buffers (node states, u64 slots, reach/activity, flat
+words, descriptor words, outputs, materialized resources, spec bytes); no allocation after
+warm-up, no global state. `walk(&Program, &Inputs, &dyn WalkMemory, want_pages)`. Loads are kept as
+coalesced ranges (always) and as (address, value, node) (`Config::record_values`). Memory: a trait
+with `read_dword` and optional whole-page access (4-entry page cache per walk).
 
-## Caching hook
-Every input of a walk is explicit: the user-data words the program can read
-(`Program::user_data_used`), the shader base, and the loads. A cache entry is keyed by
-(program id, those user-data values, shader base) and is valid while the versions of the pages in
-`WalkOutput::pages()` are unchanged; checking it costs k word compares and p version reads.
+## Caching hook and partition
+Inputs are explicit: user-data words (`Program::user_data_used`), shader base, indirect-args
+address, loads. A cache entry = (program, those values) valid while the versions of
+`WalkOutput::pages()` are unchanged. `partition` splits nodes into material-only (only T#/S#
+words depend on them) and per-draw; measured on the reference sets (see report): material-only
+nodes are ~8% of evaluations, and their keys never recur between frames because the T#/S# words are
+loaded through per-frame tables. The cacheable unit with old plans is the rule evaluation keyed by
+descriptor content (T#/S# words recur); a compiler that wants a cacheable material prefix must load
+texture/sampler descriptors from a stable table (descriptor pool index in user data / a fixed root),
+not through the per-draw constant chain.
 
-## Front end B (Rust compiler)
-See section "Front end B contract" at the end of `program.rs` docs; summary: emit one `Program` per
-stage with operands/nodes in the form above, `resources` with the static facts, and flat-word
-numbering equal to the module's SRT binding layout. `old::lower`'s output for three plan shapes is
-checked into the tests as hand-written programs (`tests/handwritten.rs`).
+## Front end B (Rust compiler) contract
+Emit one `Program` per stage: nodes in dependency form (loads with V#-word operands and constant
+offsets), blocks only for uniform branches that change resource use, flat words in the module's
+SRT layout, one source per bound descriptor, roots in binding order with their static facts,
+call targets as (lo, hi) operands. Checked by hand-written programs of three shapes
+(`tests/handwritten.rs`: pointer chain, uniform branch, loop Phi with restart).

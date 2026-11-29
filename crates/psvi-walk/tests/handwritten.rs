@@ -139,6 +139,7 @@ fn straight_chain() {
             &Inputs {
                 user_data: &[table as u32, (table >> 32) as u32],
                 shader_base: 0,
+                indirect_args_address: 0,
             },
             &Mem(m),
             true,
@@ -223,6 +224,7 @@ fn uniform_branch_selects_texture() {
                 &Inputs {
                     user_data: &[base as u32, 0],
                     shader_base: 0,
+                    indirect_args_address: 0,
                 },
                 &Mem(m),
                 false,
@@ -297,6 +299,7 @@ fn loop_phi_restarts() {
         &Inputs {
             user_data: &[5],
             shader_base: 0,
+            indirect_args_address: 0,
         },
         &Mem(HashMap::new()),
         false,
@@ -311,6 +314,7 @@ fn loop_phi_restarts() {
             &Inputs {
                 user_data: &[5],
                 shader_base: 0,
+                indirect_args_address: 0,
             },
             &Mem(HashMap::new()),
             false,

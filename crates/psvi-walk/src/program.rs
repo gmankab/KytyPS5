@@ -325,6 +325,11 @@ pub struct Program {
     /// program by the address (front end A cannot fill this yet: the C interface links call
     /// programs internally).
     pub call_targets: Vec<[Operand; 2]>,
+    /// Sources keyed by the dispatch's workgroup counts (indirect sources in the reference): with
+    /// an indirect dispatch, specialization reads are captured, and when one of them is active
+    /// the 12 argument bytes are read (and reported as a specialization read; unreadable or
+    /// unaligned arguments fail the walk). ResourceMaterialization.cpp:2028-2050.
+    pub workgroup_sources: Vec<u32>,
 }
 
 impl Program {
@@ -483,6 +488,13 @@ impl Program {
             {
                 return bad("output gate");
             }
+        }
+        if self
+            .workgroup_sources
+            .iter()
+            .any(|&s| s as usize >= self.sources.len())
+        {
+            return bad("workgroup source");
         }
         if !self.call_targets.iter().flatten().all(op_ok) {
             return bad("call target");

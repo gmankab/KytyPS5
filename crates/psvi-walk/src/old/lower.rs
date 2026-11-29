@@ -1009,7 +1009,14 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
     for (slot, r) in p.srt_reads.iter().enumerate() {
         let v = reads[slot];
         let branch_only = matches!(v, Operand::Node(j) if lw.nodes[j as usize].branch);
-        note_ud(v, &mut user_data_max);
+        // With blocks, only the slots some block lists are walked (Compile's `flat`).
+        if nb == 0
+            || p.control_flow
+                .iter()
+                .any(|b| b.srt_reads.contains(&(slot as u32)))
+        {
+            note_ud(v, &mut user_data_max);
+        }
         let value = remap(v);
         prog.flat.push(FlatRead {
             value,
@@ -1177,6 +1184,16 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         .collect();
     prog.sampled_pairs = p.sampled_pairs.iter().map(|q| (q[0], q[1])).collect();
     prog.capture_reads = p.capture_specialization_reads || !p.source_reads.is_empty();
+    prog.workgroup_sources = srcs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            d.indirect
+                .as_ref()
+                .is_some_and(|i| i.workgroup_axis != u32::MAX)
+        })
+        .map(|(k, _)| k as u32)
+        .collect();
     prog.source_reads = p.source_reads.clone();
     prog.min_user_data = user_data_max;
     if bad {
