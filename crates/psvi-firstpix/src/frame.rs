@@ -324,7 +324,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() && po.mesh.is_none() {
                     return Err(Error::Stage(format!("op {} slot {}: mesh-shader module but no mesh launch info in the resolved stage", po.ordinal, sb.slot)));
                 }
-                if m.info.mesh_task != 0 {
+                if m.info.info_flags & (1 << 7) != 0 {
+                return Err(Error::Stage(format!("op {} slot {}: image heap (bindless T# table, set 1) not wired", po.ordinal, sb.slot)));
+            }
+            if m.info.mesh_task != 0 {
                     return Err(Error::Stage(format!("op {} slot {}: module needs the task shader (refused: no task shaders)", po.ordinal, sb.slot)));
                 }
                 if sb.slot == 3 {
@@ -588,6 +591,19 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 preps.retain(|p| p.chain != ci0);
             }
             Err(e) => return Err(e),
+        }
+    }
+    // Depth textures later bound as storage were moved to their colour equivalent: sampled
+    // descriptors written before that use the colour layout.
+    for p in preps.iter_mut() {
+        for d in p.descs.iter_mut() {
+            if let DescKind::SampledImage { view, layout } = &mut d.kind
+                && *layout == ImageUseLayout::DepthReadOnly
+                && let Some(tv) = textures.views.get((*view - TEX_VIEW0) as usize)
+                && textures.images[tv.image].aspect == aspect::COLOR
+            {
+                *layout = ImageUseLayout::General;
+            }
         }
     }
     // Pages an earlier run saw faulting (device-address reads of unmapped pages).
@@ -894,7 +910,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let t = &textures.images[v.image];
             let vd = ViewDesc {
                 view_type: Some(v.view_type),
-                format: Some(v.format),
+                // A depth view of a texture moved to its colour equivalent takes the image format.
+                format: Some(if t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR { t.format } else { v.format }),
                 components: v.swizzle,
                 range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)), base_mip_level: v.base_level, level_count: v.level_count, base_array_layer: v.base_layer, layer_count: v.layer_count }),
                 usage: Some(if v.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED }),

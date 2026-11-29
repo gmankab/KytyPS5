@@ -215,6 +215,7 @@ impl Textures {
         if let Some((ti, t)) = targets.iter().enumerate().find(|(_, t)| {
             t.address == k.address && t.width == k.width && t.height == k.height && (frame_mode || t.users.iter().any(|&u| u <= ci))
         }) && (k.levels == 1 || (b.view.level_count == 1 && b.view.base_level == 0 && !usage.dynamic_mip))
+            && !(req.storage && t.aspect != psvi_plan::model::aspect::COLOR)
         {
             let same_pass = t.users.contains(&ci);
             if req.storage && same_pass {
