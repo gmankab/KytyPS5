@@ -214,6 +214,7 @@ fn main() -> ExitCode {
                     std::env::var("PSVI_WALK").as_deref(),
                     Ok("rust") | Ok("verify")
                 ),
+                psvi_resolve::prewarm::max_plans_from_env(),
             ))
         });
     let mut unstable = HashSet::new();

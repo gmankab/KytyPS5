@@ -46,7 +46,9 @@ pub struct Prewarm {
 impl Prewarm {
     /// Starts `threads` low-priority loaders over `programs`; `lower`: also build the Rust walk
     /// programs (PSVI_WALK=rust|verify).
-    pub fn start(programs: Arc<Programs>, threads: usize, lower: bool) -> Self {
+    /// `max_plans`: the pool stops after loading that many plans (each resident plan costs
+    /// ~1.7 MiB, a lowered walk program ~0.6 MiB more; psvi-gold-1b store, 200-program sample).
+    pub fn start(programs: Arc<Programs>, threads: usize, lower: bool, max_plans: u64) -> Self {
         let shared = Arc::new(Shared::default());
         let threads = (0..threads.max(1))
             .filter_map(|i| {
@@ -68,6 +70,10 @@ impl Prewarm {
                                     q = s.wake.wait(q).unwrap_or_else(|e| e.into_inner());
                                 }
                             };
+                            if s.prewarmed.load(Ordering::Relaxed) >= max_plans {
+                                s.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                continue;
+                            }
                             if p.plan_loaded(key) {
                                 s.skipped.fetch_add(1, Ordering::Relaxed);
                             } else if p.plan(key).is_some() {
@@ -145,6 +151,14 @@ impl Drop for Prewarm {
             let _ = t.join();
         }
     }
+}
+
+/// Plan budget of the pool: `PSVI_RESOLVE_PREWARM_MAX_PLANS` (default 600, ~1 GiB).
+pub fn max_plans_from_env() -> u64 {
+    std::env::var("PSVI_RESOLVE_PREWARM_MAX_PLANS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600)
 }
 
 /// Threads for the pool: `PSVI_RESOLVE_PREWARM_THREADS` (default 4; 0 = no pool).

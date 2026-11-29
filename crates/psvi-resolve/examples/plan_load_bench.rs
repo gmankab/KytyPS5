@@ -4,6 +4,17 @@ use psvi_resolve::programs::Programs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+fn rss_mib() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+        })
+        .map_or(0.0, |kib| kib / 1024.0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1354);
@@ -19,6 +30,7 @@ fn main() {
         let mut keys: Vec<u64> = p.keys().map(|k| k.packed_hash()).collect();
         keys.sort_unstable();
         keys.truncate(n);
+        let rss0 = rss_mib();
         let next = AtomicUsize::new(0);
         let start = Instant::now();
         std::thread::scope(|s| {
@@ -34,6 +46,19 @@ fn main() {
         });
         let wall = start.elapsed().as_secs_f64();
         let fs = p.first_sight();
+        let rss1 = rss_mib();
+        let mut lowered = 0usize;
+        if std::env::var_os("LOWER").is_some() {
+            for &k in &keys {
+                lowered += usize::from(p.plan_and_fast(k, true).is_some_and(|(_, f)| f.is_some()));
+            }
+        }
+        let rss2 = rss_mib();
+        println!(
+            "  RSS: before {rss0:.0} MiB, after plans {rss1:.0} MiB ({:.2} MiB/plan), after {lowered} lowerings {rss2:.0} MiB ({:.2} MiB/lowering)",
+            (rss1 - rss0) / keys.len().max(1) as f64,
+            (rss2 - rss1) / lowered.max(1) as f64
+        );
         println!(
             "{t} thread(s): {} plans in {wall:.2} s wall ({:.2} ms/plan wall); store loads {} cpu {:.1} s, recipe translations {} cpu {:.1} s",
             keys.len(),
