@@ -26,6 +26,8 @@ pub struct Gpu {
     pub(crate) dev: Arc<ash::Device>,
     pub(crate) timeline: Arc<Timeline>,
     pub(crate) features: DeviceFeatures,
+    /// Property flags of the device's memory types, by type index.
+    pub(crate) memory_types: Arc<[vk::MemoryPropertyFlags]>,
 }
 
 impl Gpu {
@@ -34,6 +36,7 @@ impl Gpu {
             dev: Arc::new(ctx.raw_device().clone()),
             timeline: Arc::clone(ctx.queue().timeline()),
             features,
+            memory_types: ctx.memory_type_flags().into(),
         }
     }
 
@@ -105,9 +108,7 @@ impl ImageObj {
             unsafe { dev.destroy_image(raw, None) };
             return Err(Error::Vulkan("image has no memory type".into()));
         }
-        // Without the instance the memory properties cannot be queried here; the lowest
-        // allowed type is device-local on common drivers and on lavapipe every type works.
-        let type_index = req.memory_type_bits.trailing_zeros();
+        let type_index = psvi_vk::device_local_type_index(req.memory_type_bits, &gpu.memory_types);
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(type_index);

@@ -20,6 +20,50 @@ pub enum MemoryClass {
     Upload,
     /// Host-visible, persistently mapped, read by the CPU (cached if available).
     Readback,
+    /// As [`Self::Upload`], but in system RAM: a host-visible type of a heap that is not
+    /// device-local, so the buffer takes no VRAM (staging written once by the CPU and read once
+    /// by a copy, or data the GPU may read over the bus). `Upload` prefers device-local
+    /// host-visible memory, which with Resizable BAR is the whole VRAM heap (NVIDIA type 4).
+    /// Without such a type (UMA) the same choice as `Upload`.
+    UploadSystem,
+}
+
+/// Memory types of `mp` that live in a heap that is not device-local (system RAM on a discrete
+/// card) and have every flag of `need`, as a type-bit mask.
+#[must_use]
+pub fn system_ram_types(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    need: vk::MemoryPropertyFlags,
+) -> u32 {
+    let heaps = mp.memory_heaps_as_slice();
+    mp.memory_types_as_slice()
+        .iter()
+        .enumerate()
+        .take(32)
+        .filter(|(_, t)| {
+            t.property_flags.contains(need)
+                && heaps
+                    .get(t.heap_index as usize)
+                    .is_some_and(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        })
+        .fold(0, |m, (i, _)| m | (1 << i))
+}
+
+/// Memory type for an optimal-tiling image allocated outside the allocator (raw
+/// `vkAllocateMemory`): the first type of `type_bits` that is device-local, the lowest allowed
+/// type when none is (software devices, where every type works). The lowest allowed bit alone
+/// is not device-local everywhere: NVIDIA lists its plain system-RAM type (heap 1, no property
+/// flags) as type 0 and allows optimal images in it. `types`: [`Context::memory_type_flags`].
+#[must_use]
+pub fn device_local_type_index(type_bits: u32, types: &[vk::MemoryPropertyFlags]) -> u32 {
+    types
+        .iter()
+        .enumerate()
+        .take(32)
+        .find(|(i, f)| {
+            type_bits & (1 << i) != 0 && f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .map_or(type_bits.trailing_zeros(), |(i, _)| i as u32)
 }
 
 /// How to create a buffer.
@@ -62,11 +106,27 @@ impl Buffer {
         // SAFETY: valid device; create info is a local.
         let raw = unsafe { shared.device.create_buffer(&ci, None) }.ctx("vkCreateBuffer")?;
         // SAFETY: raw was just created on this device.
-        let req = unsafe { shared.device.get_buffer_memory_requirements(raw) };
+        let mut req = unsafe { shared.device.get_buffer_memory_requirements(raw) };
         let location = match desc.class {
             MemoryClass::GpuOnly => MemoryLocation::GpuOnly,
             MemoryClass::Upload => MemoryLocation::CpuToGpu,
             MemoryClass::Readback => MemoryLocation::GpuToCpu,
+            MemoryClass::UploadSystem => {
+                // SAFETY: instance and physical device are valid for the device's lifetime.
+                let mp = unsafe {
+                    shared
+                        .instance
+                        .get_physical_device_memory_properties(shared.physical)
+                };
+                let sys = system_ram_types(
+                    &mp,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                );
+                if req.memory_type_bits & sys != 0 {
+                    req.memory_type_bits &= sys;
+                }
+                MemoryLocation::CpuToGpu
+            }
         };
         let alloc = shared.lock_allocator().allocate(&AllocationCreateDesc {
             name: desc.name,
@@ -403,5 +463,103 @@ impl MirrorBuffer {
     #[must_use]
     pub fn buffer(&self) -> &Buffer {
         &self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::MemoryPropertyFlags as F;
+
+    /// RTX 4070 Ti / 5060 Ti (Windows, Resizable BAR): 0 system RAM (no flags), 1 VRAM,
+    /// 2 and 3 host-visible system RAM, 4 host-visible VRAM.
+    const NVIDIA: [F; 5] = [
+        F::empty(),
+        F::DEVICE_LOCAL,
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw()),
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw() | F::HOST_CACHED.as_raw()),
+        F::from_raw(
+            F::DEVICE_LOCAL.as_raw() | F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw(),
+        ),
+    ];
+    /// RADV: 0 VRAM, 1 GTT, 2 host-visible VRAM, 3 cached GTT.
+    const RADV: [F; 4] = [
+        F::DEVICE_LOCAL,
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw()),
+        F::from_raw(
+            F::DEVICE_LOCAL.as_raw() | F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw(),
+        ),
+        F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw() | F::HOST_CACHED.as_raw()),
+    ];
+
+    fn props(
+        types: &[(F, u32)],
+        heaps: &[vk::MemoryHeapFlags],
+    ) -> vk::PhysicalDeviceMemoryProperties {
+        let mut mp = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: types.len() as u32,
+            memory_heap_count: heaps.len() as u32,
+            ..Default::default()
+        };
+        for (i, &(f, h)) in types.iter().enumerate() {
+            mp.memory_types[i] = vk::MemoryType {
+                property_flags: f,
+                heap_index: h,
+            };
+        }
+        for (i, &f) in heaps.iter().enumerate() {
+            mp.memory_heaps[i] = vk::MemoryHeap {
+                size: 1 << 30,
+                flags: f,
+            };
+        }
+        mp
+    }
+
+    #[test]
+    fn system_ram_types_nvidia_radv_uma() {
+        let hv = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let dl = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        let none = vk::MemoryHeapFlags::empty();
+        let nv = props(
+            &[
+                (NVIDIA[0], 1),
+                (NVIDIA[1], 0),
+                (NVIDIA[2], 1),
+                (NVIDIA[3], 1),
+                (NVIDIA[4], 0),
+            ],
+            &[dl, none],
+        );
+        // Host-visible system RAM: types 2 and 3, not the BAR-mapped VRAM type 4.
+        assert_eq!(system_ram_types(&nv, hv), 0b01100);
+        assert_eq!(system_ram_types(&nv, F::empty()), 0b01101);
+        let radv = props(
+            &[(RADV[0], 0), (RADV[1], 1), (RADV[2], 0), (RADV[3], 1)],
+            &[dl, none],
+        );
+        assert_eq!(system_ram_types(&radv, hv), 0b1010);
+        // UMA: every heap device-local, nothing qualifies (UploadSystem keeps Upload's choice).
+        let uma = props(&[(F::from_raw(0xf), 0)], &[dl]);
+        assert_eq!(system_ram_types(&uma, hv), 0);
+    }
+
+    #[test]
+    fn device_local_type_skips_nvidia_system_ram_type_0() {
+        assert_eq!(device_local_type_index(0b00011, &NVIDIA), 1);
+        assert_eq!(device_local_type_index(0b10011, &NVIDIA), 1);
+        // Only system RAM allowed: the lowest allowed type, as before.
+        assert_eq!(device_local_type_index(0b00001, &NVIDIA), 0);
+    }
+
+    #[test]
+    fn device_local_type_unchanged_where_the_lowest_type_is_device_local() {
+        assert_eq!(device_local_type_index(0b1111, &RADV), 0);
+        assert_eq!(device_local_type_index(0b1110, &RADV), 2);
+        // lavapipe: one type with every flag.
+        let lvp = [F::from_raw(0xf)];
+        assert_eq!(device_local_type_index(0b1, &lvp), 0);
+        // No property list: the lowest allowed bit.
+        assert_eq!(device_local_type_index(0b100, &[]), 2);
     }
 }

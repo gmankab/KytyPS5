@@ -42,6 +42,12 @@ pub fn host_device(ctx: &psvi_vk::Context) -> HostDevice {
 
 /// The translator's ballot-guard default (`SetBallotGuardsDefault`: on with NVIDIA's own
 /// driver; KYTY_BALLOT_GUARDS still overrides it inside the translator).
+///
+/// A driver test on purpose: it mirrors the reference's own decision at the pinned kyty commit
+/// (src/graphics/presentation/window/vulkanWindow.cpp, `SetBallotGuardsDefault(graphics.driver_id
+/// == vk::DriverId::eNvidiaProprietary)`). The guards change the translated modules, so PSVI
+/// must decide as the reference does or its live translations differ from the reference's on
+/// the same device. Change it only together with the reference.
 pub fn ballot_guards_default(ctx: &psvi_vk::Context) -> bool {
     ctx.caps().driver_id == DRIVER_ID_NVIDIA_PROPRIETARY
 }

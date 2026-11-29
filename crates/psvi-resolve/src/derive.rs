@@ -189,6 +189,12 @@ pub struct HostDevice {
 }
 
 /// PCI vendor id of AMD (`task_shader_usable` is false on it).
+///
+/// A vendor test on purpose: it mirrors the reference's own decision at the pinned kyty commit
+/// (src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp, `task_shader_usable =
+/// physical_device_properties.vendorID != 0x1002u`). The task-shader choice is part of the mesh
+/// program keys, so PSVI must decide as the reference does or its keys miss the shader store.
+/// Change it only together with the reference.
 pub const VENDOR_AMD: u32 = 0x1002;
 
 impl HostDevice {

@@ -263,10 +263,113 @@ pub fn rss_line(stage: &str) -> String {
     )
 }
 
+/// The default stop (the fixed limit of earlier runs).
+const VRAM_STOP_DEFAULT: u64 = 12 << 30;
+/// Headroom kept under the size of the device-local heaps by `PSVI_VRAM_STOP_MIB=auto`.
+const VRAM_STOP_MARGIN: u64 = 512 << 20;
+
+/// Device-local use (bytes, `VK_EXT_memory_budget` usage of this process) above which a GPU run
+/// stops. `stop_mib`: `PSVI_VRAM_STOP_MIB`.
+/// - unset (or not understood): 12 GiB, as before. On a card with 12 GiB or less it does not
+///   trip; such a run spills (RADV) or is demoted (WDDM) and still finishes.
+/// - `auto`: the size of the device-local heaps less 512 MiB (12 GiB when no device-local heap
+///   is reported), for runs that should stop before the card is full.
+/// - a number of MiB above 0: that limit.
+///
+/// Never the driver's budget: it is an estimate that moves with what the OS and other processes
+/// ask for, and WDDM reports it below the process's own use while most of the heap is free
+/// (RTX 5080: budget 5072 MiB at a use of 5738 MiB). Going over it costs performance (the OS
+/// demotes allocations), it does not make the device fail; the heap size is fixed.
+#[must_use]
+pub fn vram_stop_limit(device_local_size: u64, stop_mib: Option<&str>) -> u64 {
+    match stop_mib.map(str::trim) {
+        Some("auto") if device_local_size > 0 => {
+            device_local_size.saturating_sub(VRAM_STOP_MARGIN)
+        }
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|m| *m > 0)
+            .map_or(VRAM_STOP_DEFAULT, |m| m << 20),
+        None => VRAM_STOP_DEFAULT,
+    }
+}
+
+/// [`vram_stop_limit`] of the device's heaps with `PSVI_VRAM_STOP_MIB` from the environment.
+#[must_use]
+pub fn vram_stop(budget: &psvi_vk::MemoryBudget) -> u64 {
+    vram_stop_limit(
+        budget.device_local_size(),
+        std::env::var("PSVI_VRAM_STOP_MIB").ok().as_deref(),
+    )
+}
+
+/// Bytes this process uses in heaps that are not device-local (system RAM), from the budget.
+#[must_use]
+pub fn host_heap_usage(budget: &psvi_vk::MemoryBudget) -> u64 {
+    budget
+        .heaps
+        .iter()
+        .filter(|h| !h.device_local)
+        .map(|h| h.usage)
+        .sum()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_stop_default_auto_and_explicit() {
+        const G: u64 = 1 << 30;
+        const M: u64 = 1 << 20;
+        // Default: 12 GiB on every card, as before (8 and 12 GiB cards included).
+        for size in [8 * G, 12 * G, 16 * G, 24 * G, 0] {
+            assert_eq!(vram_stop_limit(size, None), 12 * G);
+        }
+        // auto: the heaps' size less 512 MiB.
+        assert_eq!(vram_stop_limit(12 * G, Some("auto")), 12 * G - 512 * M);
+        assert_eq!(vram_stop_limit(16 * G, Some(" auto ")), 16 * G - 512 * M);
+        assert_eq!(vram_stop_limit(256 * M, Some("auto")), 0);
+        assert_eq!(vram_stop_limit(0, Some("auto")), 12 * G);
+        // A number: that limit, also above the heap; junk and 0 keep the default.
+        assert_eq!(vram_stop_limit(16 * G, Some("9728")), 9728 * M);
+        assert_eq!(vram_stop_limit(8 * G, Some("20000")), 20000 * M);
+        assert_eq!(vram_stop_limit(16 * G, Some("x")), 12 * G);
+        assert_eq!(vram_stop_limit(16 * G, Some("0")), 12 * G);
+    }
+
+    #[test]
+    fn vram_stop_ignores_a_budget_below_the_use() {
+        const M: u64 = 1 << 20;
+        // RTX 5080 under WDDM: 16 GiB heap, budget 5072 MiB at a use of 5738 MiB. A stop from
+        // the budget (5072 - 512 MiB) would stop this run with most of the heap free; neither
+        // the default nor auto reads the budget.
+        let b = psvi_vk::MemoryBudget {
+            heaps: vec![
+                psvi_vk::HeapBudget {
+                    size: 16 << 30,
+                    budget: 5072 * M,
+                    usage: 5738 * M,
+                    device_local: true,
+                    host_visible: true,
+                },
+                psvi_vk::HeapBudget {
+                    size: 32 << 30,
+                    budget: 16 << 30,
+                    usage: 64 * M,
+                    device_local: false,
+                    host_visible: true,
+                },
+            ],
+            from_extension: true,
+        };
+        for mode in [None, Some("auto")] {
+            let stop = vram_stop_limit(b.device_local_size(), mode);
+            assert!(stop >= 12 << 30, "{mode:?}: {stop}");
+            assert!(b.device_local_usage() <= stop);
+        }
+    }
 
     #[test]
     fn caps_refuse_huge_counts() {

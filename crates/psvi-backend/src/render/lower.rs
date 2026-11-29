@@ -1597,7 +1597,9 @@ impl Lowering {
                         f,
                         true,
                     )?;
-                    tset.color[usize::from(c.slot.min(7))] = Some(i);
+                    if color_bound(seg, u32::from(c.slot), w.state.as_ref()) {
+                        tset.color[usize::from(c.slot.min(7))] = Some(i);
+                    }
                 }
                 if let Some(d) = rt.depth.as_ref().filter(|d| depth_bound(d, w.state.as_ref())) {
                     let f = vk::Format::from_raw(d.view_format);
@@ -3763,6 +3765,18 @@ fn depth_bound(d: &psvi_ir::resolved::DepthAttachment, st: Option<&psvi_ir::reso
         && st
             .and_then(|s| s.depth)
             .is_some_and(|k| k.view_format != 0 && (k.has_depth_aspect || k.has_stencil_aspect))
+}
+
+/// Whether a draw's colour target in `slot` is bound as a colour attachment of the render pass.
+/// The pipeline key carries a colour state only for the slots the reference resolves
+/// (`ResolveRenderColorTarget` over the pixel shader's MRT mask and `CB_TARGET_MASK`), while
+/// `RenderTargets::color` describes every target the CB registers enable: a slot the shader
+/// does not export (gold run-06 op 2331: targets 0, 3, 4, 5, shader mask 0xffff, key slots 0
+/// and 3) is not written and not attached, so pipeline and render pass agree on the colour
+/// attachment count and formats (VUID-vkCmdDrawMeshTasksEXT-colorAttachmentCount-06179).
+/// Without a draw state (nothing to compare against) every target stays bound.
+fn color_bound(seg: &psvi_ir::resolved::ResolvedSegment, slot: u32, st: Option<&psvi_ir::resolved::DrawState>) -> bool {
+    st.is_none_or(|s| s.colors.get(&seg.color_states).iter().any(|k| k.slot == slot && k.view_format != 0))
 }
 
 #[cfg(test)]

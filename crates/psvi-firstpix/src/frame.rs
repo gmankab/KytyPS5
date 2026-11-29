@@ -4625,12 +4625,13 @@ pub fn run(
                     vram.device_local_budget() as f64 / (1u64 << 30) as f64
                 ));
             }
-            if outcome.vram > VRAM_REFUSE {
+            let stop = safety::vram_stop(&vram);
+            if outcome.vram > stop {
                 return Err(Error::Stage(format!(
-                    "VRAM use {:.2} GiB after pass {} over the {:.0} GiB limit: stopping",
+                    "VRAM use {:.2} GiB after pass {} over the {:.2} GiB limit: stopping",
                     outcome.vram as f64 / (1u64 << 30) as f64,
                     cp.pass,
-                    VRAM_REFUSE as f64 / (1u64 << 30) as f64
+                    stop as f64 / (1u64 << 30) as f64
                 )));
             }
             if cfg.real_gpu && frame_mode {
@@ -4973,8 +4974,6 @@ pub fn run(
     Ok(rep)
 }
 
-/// Refuse to continue above this VRAM use (GiB, device-local heaps).
-const VRAM_REFUSE: u64 = 12 << 30;
 
 /// One chain pass of a run.
 #[derive(Default)]

@@ -9,8 +9,13 @@
 //! comparison and the descriptor / SRT guards stay on: an op that still mismatches is refused.
 //!
 //! FILE lines: `ordinal address value` (decimal, hex, hex), or `ordinal address -` for a word
-//! that could not be read back (no arena extent, or its writer was refused: tainted). Those
-//! count as covered (the op resolves as without the file), so every deferral makes progress.
+//! that could not be read back (no arena extent, or its writer was refused: tainted).
+//!
+//! Upstream missing: an op that loads a word FILE records unreadable, or a word whose newest
+//! writer does not run (refused up front, or in a pass a refusal keeps off the GPU, or itself
+//! upstream missing), is refused at once instead of becoming a deferral point: no later run
+//! could read anything but the same tainted words. So the deferral points are only ops whose
+//! words a run can actually produce, and the iterations converge.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -81,6 +86,12 @@ pub struct OpIo<'a> {
     pub ordinal: u64,
     pub loads: &'a [u64],
     pub writes: Vec<(u64, u64)>,
+    /// The op's pass (chain index): with atomic passes a refused op keeps its whole pass off
+    /// the GPU.
+    pub group: usize,
+    /// Refused up front: nothing it writes reaches the arena (its outputs are not supplied
+    /// from elsewhere).
+    pub refused: bool,
 }
 
 /// The newest writer (execution index) of every guest byte so far: disjoint ranges.
@@ -134,32 +145,96 @@ pub type Need = (usize, u64, Vec<(u64, usize)>);
 pub struct Deferral {
     pub at: Option<(usize, u64)>,
     pub needs: Vec<Need>,
+    /// Upstream missing: ops whose walks load a word no run can supply (its newest writer does
+    /// not run: refused, or in a pass a refusal keeps off the GPU; or FILE records it
+    /// unreadable). (ordinal, reason). They are refused, not deferred: running again would
+    /// read the same tainted words.
+    pub missing: Vec<(u64, String)>,
+    /// Ops of passes that do not run (atomic passes with a refused or upstream-missing op).
+    pub not_run: usize,
 }
 
 /// The ops whose walks load words an earlier op of the window writes and FILE does not cover.
+/// `atomic`: a refused op keeps its whole pass (`OpIo::group`) off the GPU (the replay's pass
+/// semantics), so everything the pass writes is missing for later readers.
 #[must_use]
-pub fn plan(ops: &[OpIo<'_>], have: &RunWords) -> Deferral {
+pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
     let mut newest = Newest::default();
     let mut d = Deferral::default();
-    for (i, op) in ops.iter().enumerate() {
-        let mut nd: Vec<(u64, usize)> = Vec::new();
-        for &a in op.loads {
-            let a = a & !3;
-            if have.covers(op.ordinal, a) || nd.iter().any(|x| x.0 == a) {
-                continue;
+    let mut off = vec![false; ops.len()];
+    // Passes refused up front (atomic): none of their ops runs.
+    let skipped: HashSet<usize> =
+        if atomic { ops.iter().filter(|o| o.refused).map(|o| o.group).collect() } else { HashSet::new() };
+    let mut i = 0;
+    while i < ops.len() {
+        let op = &ops[i];
+        if op.refused || skipped.contains(&op.group) {
+            off[i] = true;
+        } else {
+            // A load nothing can supply: an unreadable word of FILE, or a word whose newest
+            // writer does not run.
+            let why = op.loads.iter().find_map(|&a| {
+                let a = a & !3;
+                if have.unreadable.contains(&(op.ordinal, a)) {
+                    return Some(format!("word {a:#x} unreadable in the run's words"));
+                }
+                newest
+                    .of(a)
+                    .filter(|&j| off[j])
+                    .map(|j| format!("word {a:#x} written by op {}, which does not run", ops[j].ordinal))
+            });
+            if let Some(why) = why {
+                off[i] = true;
+                d.missing.push((op.ordinal, why));
+                if atomic {
+                    // The whole pass stays off the GPU: its earlier ops' needs go, its other
+                    // ops do not run either.
+                    let g = op.group;
+                    let mut s = i;
+                    while s > 0 && ops[s - 1].group == g {
+                        s -= 1;
+                    }
+                    for x in &mut off[s..i] {
+                        *x = true;
+                    }
+                    d.needs.retain(|n| n.0 < s);
+                    d.at = d.needs.first().map(|n| (n.0, n.1));
+                    for &(lo, hi) in &op.writes {
+                        newest.write(lo, hi, i);
+                    }
+                    i += 1;
+                    while i < ops.len() && ops[i].group == g {
+                        off[i] = true;
+                        for &(lo, hi) in &ops[i].writes {
+                            newest.write(lo, hi, i);
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            } else {
+                let mut nd: Vec<(u64, usize)> = Vec::new();
+                for &a in op.loads {
+                    let a = a & !3;
+                    if have.covers(op.ordinal, a) || nd.iter().any(|x| x.0 == a) {
+                        continue;
+                    }
+                    if let Some(j) = newest.of(a) {
+                        nd.push((a, j));
+                    }
+                }
+                if !nd.is_empty() {
+                    d.at.get_or_insert((i, op.ordinal));
+                    d.needs.push((i, op.ordinal, nd));
+                }
             }
-            if let Some(j) = newest.of(a) {
-                nd.push((a, j));
-            }
-        }
-        if !nd.is_empty() {
-            d.at.get_or_insert((i, op.ordinal));
-            d.needs.push((i, op.ordinal, nd));
         }
         for &(lo, hi) in &op.writes {
             newest.write(lo, hi, i);
         }
+        i += 1;
     }
+    d.not_run = off.iter().filter(|x| **x).count();
     d
 }
 
@@ -198,7 +273,7 @@ mod tests {
     use super::*;
 
     fn op(ordinal: u64, loads: &'static [u64], writes: &[(u64, u64)]) -> OpIo<'static> {
-        OpIo { ordinal, loads, writes: writes.to_vec() }
+        OpIo { ordinal, loads, writes: writes.to_vec(), group: 0, refused: false }
     }
 
     #[test]
@@ -220,14 +295,14 @@ mod tests {
             op(1870, &[0x108c, 0x1062], &[(0x1080, 0x1090)]),
             op(1871, &[0x1084], &[]),
         ];
-        let d = plan(&ops, &RunWords::default());
+        let d = plan(&ops, &RunWords::default(), true);
         assert_eq!(d.at, Some((3, 1870)));
         // 1870's words (1863 wrote them); 1871's word was last written by 1870 itself: not yet.
         assert_eq!(d.take(), vec![(1870, 0x108c), (1870, 0x1060)]);
         assert_eq!(d.rounds(), vec![1870, 1871]);
         // With 1870 covered the next stop is 1871 (its writer 1870 ran).
-        let rw = RunWords::parse(&(line(1870, 0x108c, Some(1)) + &line(1870, 0x1060, None)));
-        let d = plan(&ops, &rw);
+        let rw = RunWords::parse(&(line(1870, 0x108c, Some(1)) + &line(1870, 0x1060, Some(2))));
+        let d = plan(&ops, &rw, true);
         assert_eq!(d.at, Some((4, 1871)));
         assert_eq!(d.take(), vec![(1871, 0x1084)]);
     }
@@ -249,10 +324,59 @@ mod tests {
         assert_eq!(n.of(0x1804), Some(0));
     }
 
+    fn op_in(ordinal: u64, group: usize, refused: bool, loads: &'static [u64], writes: &[(u64, u64)]) -> OpIo<'static> {
+        OpIo { ordinal, loads, writes: writes.to_vec(), group, refused }
+    }
+
+    #[test]
+    fn words_of_a_refused_writer_are_upstream_missing_not_deferred() {
+        // Pass 0: op 10 refused (writes 0x1000..0x1100). Pass 1: op 20 loads its word, op 21
+        // loads a word op 20 writes, op 22 loads a word of op 11 (pass 0, kept off with it).
+        let ops = [
+            op_in(10, 0, true, &[], &[(0x1000, 0x1100)]),
+            op_in(11, 0, false, &[], &[(0x3000, 0x3100)]),
+            op_in(20, 1, false, &[0x1010], &[(0x2000, 0x2100)]),
+            op_in(21, 2, false, &[0x2010], &[]),
+            op_in(22, 3, false, &[0x3010], &[]),
+            op_in(23, 3, false, &[0x5000], &[(0x5000, 0x5004)]),
+            op_in(24, 4, false, &[0x5000], &[]),
+        ];
+        let d = plan(&ops, &RunWords::default(), true);
+        let m: Vec<u64> = d.missing.iter().map(|x| x.0).collect();
+        // Op 24 reads op 23's word; op 23's pass is off (op 22 in it is missing): op 24 is
+        // missing too. Nothing to defer: one run reaches the end of the window.
+        assert_eq!(m, vec![20, 21, 22, 24]);
+        assert!(d.missing[0].1.contains("op 10"), "{:?}", d.missing);
+        assert!(d.missing[3].1.contains("op 23"), "{:?}", d.missing);
+        assert_eq!(d.at, None);
+        assert_eq!(d.not_run, 7);
+    }
+
+    #[test]
+    fn unreadable_file_word_and_non_atomic_passes() {
+        // FILE records op 5's word unreadable: op 5 is missing; without atomic passes op 6 of
+        // the same pass still runs and its need on op 4 (running) is deferred.
+        let ops = [
+            op_in(4, 0, false, &[], &[(0x100, 0x200)]),
+            op_in(5, 1, false, &[0x900], &[(0x900, 0x904)]),
+            op_in(6, 1, false, &[0x104], &[]),
+            op_in(7, 2, false, &[0x900], &[]),
+        ];
+        let rw = RunWords::parse(&line(5, 0x900, None));
+        let d = plan(&ops, &rw, false);
+        assert_eq!(d.missing.iter().map(|x| x.0).collect::<Vec<_>>(), vec![5, 7]);
+        assert_eq!(d.at, Some((2, 6)));
+        assert_eq!(d.take(), vec![(6, 0x104)]);
+        // Atomic: op 5 keeps pass 1 off, op 6's need goes with it.
+        let d = plan(&ops, &rw, true);
+        assert_eq!(d.missing.iter().map(|x| x.0).collect::<Vec<_>>(), vec![5, 7]);
+        assert_eq!(d.at, None);
+    }
+
     #[test]
     fn nothing_written_in_the_window_defers_nothing() {
         let ops = [op(1, &[0x10, 0x20], &[]), op(2, &[0x30], &[(0x100, 0x200)])];
-        let d = plan(&ops, &RunWords::default());
+        let d = plan(&ops, &RunWords::default(), true);
         assert!(d.at.is_none());
         assert!(d.take().is_empty() && d.rounds().is_empty());
     }
