@@ -276,7 +276,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             | IrOp::ImageSample { .. }
             | IrOp::ImageGather4 { .. }
             | IrOp::ImageQuerySize { .. }
-            | IrOp::ImageQueryLod { .. } => Some("image operation (reference image kinds not emitted)"),
+            | IrOp::ImageQueryLod { .. } => Some("image operation (results not verified against the reference without a GPU)"),
             IrOp::BvhIntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
             IrOp::SubgroupBallot(_)
             | IrOp::SubgroupReadFirstLane(_)

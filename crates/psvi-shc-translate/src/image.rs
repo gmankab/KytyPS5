@@ -8,7 +8,7 @@
 // image's fragment index follows its coordinates).
 
 use crate::Translator;
-use psvi_shc_decode::{ImageDimension, Instruction, image_address_component_layout, image_sample_flag as f};
+use psvi_shc_decode::{ImageDimension, Instruction, Opcode, image_address_component_layout, image_sample_flag as f};
 use psvi_shc_ir::{IrOp, IrType, Uniformity, ValueId};
 
 /// The address operands of one MIMG instruction (32-bit values; 16-bit components converted).
@@ -45,6 +45,13 @@ pub(crate) const fn spatial_components(d: ImageDimension) -> u32 {
 }
 
 impl Translator<'_> {
+    /// Gaps every MIMG instruction can carry.
+    fn mimg_gaps(&mut self, inst: &Instruction) {
+        if inst.data_bits == 16 {
+            self.ir.gaps.insert("image D16 data not packed".into());
+        }
+    }
+
     /// The VGPR holding address dword `d` (NSA: the listed registers).
     fn mimg_address_vgpr(inst: &Instruction, d: u32) -> u32 {
         if inst.image_nsa_dwords > 0 && d > 0 {
@@ -77,6 +84,10 @@ impl Translator<'_> {
     /// Operands of a sample / gather / LOD query (Layout, spirvEmitterImage.cpp:68-85).
     pub(crate) fn mimg_sample_address(&mut self, inst: &Instruction) -> MimgAddress {
         let flags = inst.image_sample_flags;
+        self.mimg_gaps(inst);
+        if flags & (f::LOD_CLAMP | f::CD | f::ADJUST | f::GATHER_HORIZONTAL | f::UNNORMALIZED) != 0 {
+            self.ir.gaps.insert("image sample flag not lowered (LOD clamp / CD / adjust / horizontal gather / unnormalized)".into());
+        }
         let dim = inst.image_dimension;
         let mut a = MimgAddress::default();
         let mut c = 0u32;
@@ -120,6 +131,10 @@ impl Translator<'_> {
     /// image after them) and the mip of the *_MIP forms (CoordU32/LodU32, :181-203).
     pub(crate) fn mimg_texel_address(&mut self, inst: &Instruction, mip: bool) -> MimgAddress {
         let dim = inst.image_dimension;
+        self.mimg_gaps(inst);
+        if matches!(inst.opcode, Opcode::ImageAtomicFmin | Opcode::ImageAtomicFmax) {
+            self.ir.gaps.insert("float image atomic min/max (integer used)".into());
+        }
         let mut n = coordinate_components(dim);
         if matches!(dim, ImageDimension::Dim2DMsaa | ImageDimension::Dim2DMsaaArray) {
             n += 1;
