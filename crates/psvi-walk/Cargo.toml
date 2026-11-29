@@ -1,0 +1,19 @@
+[package]
+name = "psvi-walk"
+description = "Compiler-independent walk programs for per-draw shader resource walks: format, validator, executor (no global state, one context per thread), and a front end that builds programs from the C++ translator's serialized resource plans"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+psvi-capture.workspace = true
+psvi-scan.workspace = true
+psvi-ir.workspace = true
+psvi-resolve = { path = "../psvi-resolve" }
+psvi-shader = { path = "../psvi-shader" }
+psvi-guestmap = { path = "../psvi-guestmap" }
