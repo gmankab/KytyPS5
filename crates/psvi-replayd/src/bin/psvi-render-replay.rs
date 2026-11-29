@@ -53,7 +53,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--append-list ADDR:RECORD_BYTES]...";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -1415,6 +1415,30 @@ fn main() -> ExitCode {
     // its targets get the golden end images, so the next pass reads what the reference's did and
     // each pass gets its own verdict (nothing cascades).
     let isolate = flag("--isolate");
+    // `--append-list <address>:<record bytes>` (repeatable): a recorded buffer range holding that
+    // address is an atomic append list from there on; when it differs, it is compared as a
+    // multiset of fixed-size records ("same records, different order" is not a difference).
+    let mut append_lists: Vec<psvi_trace::gold::RecordRange> = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--append-list" {
+            match args.get(i + 1).map(|v| psvi_trace::gold::RecordRange::parse(v)) {
+                Some(Ok(r)) => append_lists.push(r),
+                Some(Err(e)) => return fail("--append-list", e),
+                None => return fail("--append-list", "needs <address>:<record bytes>".into()),
+            }
+        }
+    }
+    // Structural verdict of a differing range under `--append-list` (None: not an append list).
+    let record_verdict = |address: u64, got: &[u8], want: &[u8]| -> Option<psvi_trace::gold::RecordCompare> {
+        let (off, rec) = psvi_trace::gold::RecordRange::within(&append_lists, address, want.len())?;
+        if got.len() != want.len() || got[..off] != want[..off] {
+            return Some(psvi_trace::gold::compare_records(got, want, 0));
+        }
+        Some(psvi_trace::gold::compare_records(&got[off..], &want[off..], rec))
+    };
+    let record_bytes_at = |address: u64, len: usize| {
+        psvi_trace::gold::RecordRange::within(&append_lists, address, len).map_or(0, |x| x.1)
+    };
     if isolate {
         println!("isolation: after every pass its golden buffer ranges and end images replace the run's (inputs of the next pass from the reference)");
     }
@@ -2298,8 +2322,11 @@ fn main() -> ExitCode {
                                 let (Some(g), Some(w)) = (g, trace.golden_bytes(&x.data)) else { continue };
                                 if g.as_slice() != w {
                                     let d = g.iter().zip(w).filter(|(p, q)| p != q).count();
+                                    let rv = record_verdict(x.address, g, w).map_or(String::new(), |v| {
+                                        format!(" (append list: {})", v.describe(record_bytes_at(x.address, w.len())))
+                                    });
                                     println!(
-                                        "    buffer DIFF pass {}: {:#x}+{:#x} writers {:?}: {d} bytes differ",
+                                        "    buffer DIFF pass {}: {:#x}+{:#x} writers {:?}: {d} bytes differ{rv}",
                                         chain[ci].pass, x.address, x.size, x.writer_ops
                                     );
                                 }
@@ -2309,6 +2336,7 @@ fn main() -> ExitCode {
                     }
                     if isolate {
                         let (mut eq, mut ne, mut absent, mut supplied) = (0u32, 0u32, 0u32, 0u64);
+                        let mut reordered = 0u32;
                         let mut first: Option<String> = None;
                         let mut canon = Vec::new();
                         const G: u64 = 64 << 10;
@@ -2318,6 +2346,14 @@ fn main() -> ExitCode {
                             };
                             match g {
                                 Some(g) if g.as_slice() == w => eq += 1,
+                                Some(g)
+                                    if matches!(
+                                        record_verdict(x.address, g, w),
+                                        Some(psvi_trace::gold::RecordCompare::Reordered { .. })
+                                    ) =>
+                                {
+                                    reordered += 1
+                                }
                                 Some(g) => {
                                     ne += 1;
                                     if first.is_none() {
@@ -2373,17 +2409,18 @@ fn main() -> ExitCode {
                         // of a refused page-table writer is covered.
                         r.lower.host_provided_page_table();
                         iso_rows.push(format!(
-                            "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: ranges {:3} compared {:3} equal {:3} differ {:2} absent{}",
+                            "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: ranges {:3} compared {:3} equal {:3} differ {:2} absent{}{}",
                             chain[ci].pass,
                             chain[ci].first_op,
                             chain[ci].last_op,
                             meter[ci].ops,
                             meter[ci].refused,
                             if meter[ci].skipped.is_some() { " (SKIPPED)" } else { "" },
-                            eq + ne,
+                            eq + ne + reordered,
                             eq,
                             ne,
                             absent,
+                            if reordered > 0 { format!(" {reordered:3} reordered (append lists: same records, different order)") } else { String::new() },
                             first.as_ref().map_or(String::new(), |f| format!("; first differing {f}"))
                         ));
                         println!(

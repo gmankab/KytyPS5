@@ -1276,6 +1276,131 @@ pub fn compare_pass_buffers_batched<'a>(
     rep
 }
 
+/// Outcome of comparing a buffer range as a list of fixed-size records ([`compare_records`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordCompare {
+    /// Byte-identical.
+    Equal,
+    /// The same multiset of records in a different order (an atomic append list filled by
+    /// work items in another order): not a difference by itself.
+    Reordered { records: u64 },
+    /// Different records (or lengths, or a differing tail shorter than one record).
+    /// `only_ours` / `only_reference`: records of one side without a partner on the other.
+    Different {
+        records: u64,
+        only_ours: u64,
+        only_reference: u64,
+        tail_differs: bool,
+    },
+}
+
+impl RecordCompare {
+    /// One-line description for reports.
+    pub fn describe(&self, record_bytes: usize) -> String {
+        match self {
+            Self::Equal => "equal".into(),
+            Self::Reordered { records } => {
+                format!("same records, different order ({records} records of {record_bytes} bytes)")
+            }
+            Self::Different { records, only_ours, only_reference, tail_differs } => format!(
+                "different: {only_ours} of {records} records ({record_bytes} bytes) only in ours, {only_reference} only in the reference{}",
+                if *tail_differs { ", tail bytes differ" } else { "" }
+            ),
+        }
+    }
+}
+
+/// Compares `got` with `want` as multisets of `record_bytes`-byte records: for ranges that are
+/// atomic append lists, whose record order depends on the order work items ran in. A tail
+/// shorter than one record is compared byte by byte. `record_bytes == 0` or ranges of different
+/// lengths compare as [`RecordCompare::Different`] unless byte-identical.
+pub fn compare_records(got: &[u8], want: &[u8], record_bytes: usize) -> RecordCompare {
+    if got == want {
+        return RecordCompare::Equal;
+    }
+    if record_bytes == 0 || got.len() != want.len() {
+        let records = want.len().checked_div(record_bytes).unwrap_or(0) as u64;
+        return RecordCompare::Different {
+            records,
+            only_ours: records,
+            only_reference: records,
+            tail_differs: true,
+        };
+    }
+    let body = got.len() - got.len() % record_bytes;
+    let tail_differs = got[body..] != want[body..];
+    let mut a: Vec<&[u8]> = got[..body].chunks_exact(record_bytes).collect();
+    let mut b: Vec<&[u8]> = want[..body].chunks_exact(record_bytes).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    let records = a.len() as u64;
+    // Multiset difference of the two sorted lists.
+    let (mut i, mut j, mut only_ours, mut only_reference) = (0usize, 0usize, 0u64, 0u64);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(b[j]) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                only_ours += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                only_reference += 1;
+                j += 1;
+            }
+        }
+    }
+    only_ours += (a.len() - i) as u64;
+    only_reference += (b.len() - j) as u64;
+    if only_ours == 0 && only_reference == 0 && !tail_differs {
+        RecordCompare::Reordered { records }
+    } else {
+        RecordCompare::Different {
+            records,
+            only_ours,
+            only_reference,
+            tail_differs,
+        }
+    }
+}
+
+/// A range compared structurally: records of `record_bytes` from guest `address` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordRange {
+    pub address: u64,
+    pub record_bytes: usize,
+}
+
+impl RecordRange {
+    /// Parses `<address>:<record bytes>` (address hex with or without `0x`, record bytes
+    /// decimal or `0x` hex, at least 1).
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        let (a, n) = s
+            .split_once(':')
+            .ok_or_else(|| format!("{s}: expected <address>:<record bytes>"))?;
+        let address = u64::from_str_radix(a.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("{s}: address {a} is not hex"))?;
+        let record_bytes = match n.strip_prefix("0x") {
+            Some(h) => usize::from_str_radix(h, 16).ok(),
+            None => n.parse().ok(),
+        }
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("{s}: record bytes {n} is not a positive number"))?;
+        Ok(Self { address, record_bytes })
+    }
+
+    /// The part of a recorded range `[range_address, range_address + len)` this entry covers:
+    /// (byte offset into the range, record bytes), when the entry's address lies in the range.
+    pub fn within(specs: &[Self], range_address: u64, len: usize) -> Option<(usize, usize)> {
+        specs.iter().find_map(|s| {
+            let off = s.address.checked_sub(range_address)?;
+            (off < len as u64).then_some((off as usize, s.record_bytes))
+        })
+    }
+}
+
 /// Hash check of one blob.
 pub(crate) fn check_blob(data: Option<&[u8]>, d: &DataRef, what: &str) -> Result<()> {
     match data {

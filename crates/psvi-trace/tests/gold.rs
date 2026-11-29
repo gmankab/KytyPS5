@@ -507,3 +507,48 @@ fn golden_pass_buffers_round_trip() {
     assert_eq!(rep0.missing_in_arena, 1);
     assert!(rep0.first_diff.is_none());
 }
+
+#[test]
+fn compare_records_classifies_append_lists() {
+    use psvi_trace::gold::{RecordCompare, RecordRange, compare_records};
+    let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let want = words(&[0x36, 0x64, 0x37, 0x0d]);
+    assert_eq!(compare_records(&want, &want, 4), RecordCompare::Equal);
+    // A permutation of 4-byte records: same records, different order.
+    let got = words(&[0x64, 0x36, 0x37, 0x0d]);
+    assert_eq!(compare_records(&got, &want, 4), RecordCompare::Reordered { records: 4 });
+    // As 8-byte records the pairs differ: (0x64,0x36) vs (0x36,0x64).
+    assert_eq!(
+        compare_records(&got, &want, 8),
+        RecordCompare::Different { records: 2, only_ours: 1, only_reference: 1, tail_differs: false }
+    );
+    // A duplicated record is not a permutation (multiset, not set).
+    let dup = words(&[0x36, 0x36, 0x37, 0x0d]);
+    assert_eq!(
+        compare_records(&dup, &want, 4),
+        RecordCompare::Different { records: 4, only_ours: 1, only_reference: 1, tail_differs: false }
+    );
+    // A tail shorter than one record is compared byte by byte.
+    let mut g2 = got.clone();
+    g2.push(1);
+    let mut w2 = want.clone();
+    w2.push(1);
+    assert_eq!(compare_records(&g2, &w2, 4), RecordCompare::Reordered { records: 4 });
+    w2[16] = 2;
+    assert!(matches!(compare_records(&g2, &w2, 4), RecordCompare::Different { only_ours: 0, tail_differs: true, .. }));
+    // Different lengths and a zero record size never count as reordered.
+    assert!(matches!(compare_records(&got[..12], &want, 4), RecordCompare::Different { .. }));
+    assert!(matches!(compare_records(&got, &want, 0), RecordCompare::Different { .. }));
+    assert!(RecordCompare::Reordered { records: 4 }.describe(4).contains("same records, different order"));
+
+    let r = RecordRange::parse("0x10746e8880:16").unwrap();
+    assert_eq!(r, RecordRange { address: 0x10746e8880, record_bytes: 16 });
+    assert_eq!(RecordRange::parse("10746e8880:0x8").unwrap().record_bytes, 8);
+    assert!(RecordRange::parse("0x1000").is_err());
+    assert!(RecordRange::parse("0x1000:0").is_err());
+    assert!(RecordRange::parse("zz:4").is_err());
+    let specs = [RecordRange { address: 0x1010, record_bytes: 4 }];
+    assert_eq!(RecordRange::within(&specs, 0x1000, 0x20), Some((0x10, 4)));
+    assert_eq!(RecordRange::within(&specs, 0x1000, 0x10), None);
+    assert_eq!(RecordRange::within(&specs, 0x1020, 0x10), None);
+}
