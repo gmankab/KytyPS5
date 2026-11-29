@@ -8,6 +8,21 @@ worker. Other crates adopt these types; see the adoption list at the end.
 Each entry names the commit that introduced it (`git log --oneline` subject in brackets when
 the hash was not known at writing time).
 
+- **C9** [One completion executor] — `Op::CopyData` (COPY_DATA with its fields; the contract
+  converts it to `MemWrite`: reference clock -> `GpuClock` of 4/8 bytes, else DMA selectors);
+  `psvi_backend::chain::Chain` completes through `CompleteStage` in op order per batch value and
+  plans per released batch (`ChainConfig::plan_per_frame` restores per-frame planning);
+  `Chain::label_table` removed; `psvi_sync::LabelTable::schedule_label` (width-correct) replaces
+  `From<LabelTarget> for LabelWrite`; `psvi_host::GuestSync::write_label32` (was on
+  `CompleteHost`).
+- **C8** 18a86e4 — `Op::WriteData::control`, `Op::Drain::int_sel`, `DataSource::Gds { first,
+  count }` -> `MemWriteSource::Gds`, `MemWrite::control`: everything completion needs is in the
+  op (no packet re-reads).
+- **C7** cf4c186 — `ResolvedSegment::push_scan_op_id` + `SegmentOutput::op_ids()` cursor (linear;
+  `push_scan_op`/`op_id`/`frame_of` are O(index)); `DynamicState`, `ViewportState`,
+  `StencilFaceState`, `DrawState::dynamic`, segment table `viewports`. Producer: psvi-resolve
+  `draw_state` (1bf5c52): `ShaderWork::state` is filled for every draw;
+  `psvi_resolve::draw_state::key_inputs` builds `psvi_pipeline::GraphicsKeyInputs` from it.
 - **C6** [psvi-chainprobe] — tool crate (layer 5) that drives the current resolve stage over
   a capture, converts its output to `psvi_ir::resolved` and plans real frames (env-gated test).
 - **C5** b22086f — `psvi-backend`: `chain::Chain` (typed slots; `ResolveSlot`, `RecordSlot`,
