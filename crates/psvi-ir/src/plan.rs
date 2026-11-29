@@ -334,6 +334,11 @@ pub mod input {
         /// The resource was created, uploaded or recycled outside the plan and is now in `layout`
         /// (images) with valid (`init`) or undefined contents. The producer guarantees earlier
         /// GPU use of it is complete or ordered.
+        ///
+        /// A Define of a fresh id (never defined, or retired before the node holding the
+        /// Define began) takes effect at the START of its node: the node's pre-barriers may
+        /// already name the id, so the record stage creates / binds the resource before it
+        /// records the node's pre-barriers. A Define of a live id ends the open node.
         Define {
             res: ResourceId,
             layout: Layout,

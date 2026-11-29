@@ -3,7 +3,7 @@
 use psvi_plan::codec;
 use psvi_plan::reference::Reference;
 use psvi_plan::synth::{RandomOpts, random_stream};
-use psvi_plan::{Checker, Config, HintPolicy, Plan, Planner, WildcardOrdering};
+use psvi_plan::{Checker, Config, HintPolicy, KnownOrdering, Plan, Planner, WildcardOrdering};
 
 fn configs() -> Vec<Config> {
     let mut v = Vec::new();
@@ -23,6 +23,16 @@ fn configs() -> Vec<Config> {
         fold_clears: false,
         ..Config::default()
     });
+    for wildcard in [WildcardOrdering::TitleSyncPoints, WildcardOrdering::Strict] {
+        v.push(Config {
+            wildcard,
+            known: KnownOrdering::TitleSyncPoints,
+            cut_label_min_ops: 8,
+            cut_force_ops: 30,
+            max_batch_ops: 50,
+            ..Config::default()
+        });
+    }
     v
 }
 
@@ -43,7 +53,7 @@ fn planner_output_passes_checker() {
             };
             // Two consecutive streams through one planner/checker: state carries over.
             let mut planner = Planner::new(cfg);
-            let mut checker = Checker::new(cfg.wildcard);
+            let mut checker = Checker::with_known(cfg.wildcard, cfg.known);
             for part in 0..2 {
                 let input = random_stream(seed * 2 + part, opts);
                 let mut plan = Plan::default();

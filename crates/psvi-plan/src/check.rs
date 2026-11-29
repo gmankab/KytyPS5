@@ -30,7 +30,7 @@
 
 use crate::model::*;
 use crate::plan::*;
-use crate::planner::WildcardOrdering;
+use crate::planner::{KnownOrdering, WildcardOrdering};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +199,9 @@ const MIXED_OP: u64 = u64::MAX - 2;
 /// Checker context; keeps state across calls like the planner does.
 pub struct Checker {
     wildcard: WildcardOrdering,
+    /// `KnownOrdering::TitleSyncPoints`: memory dependencies between known accesses of one
+    /// title barrier epoch need no ordering (attachment and transition writes always do).
+    trust: bool,
     tracks: BTreeMap<(ResourceId, u8), Vec<CSeg>>,
     /// Tracks that may hold writes not visible everywhere or reads not ordered everywhere;
     /// global barriers and wildcard checks only visit these.
@@ -214,6 +217,8 @@ pub struct Checker {
     max_violations: usize,
     cur_node: u32,
     cur_op: u32,
+    /// Defines of fresh ids of the current node, applied at its start.
+    predefined: Vec<ResourceId>,
 }
 
 /// What a successful check saw.
@@ -226,8 +231,14 @@ pub struct CheckReport {
 
 impl Checker {
     pub fn new(wildcard: WildcardOrdering) -> Self {
+        Self::with_known(wildcard, KnownOrdering::Always)
+    }
+
+    /// A checker for plans made with `Config::known == known`.
+    pub fn with_known(wildcard: WildcardOrdering, known: KnownOrdering) -> Self {
         Checker {
             wildcard,
+            trust: known == KnownOrdering::TitleSyncPoints,
             tracks: BTreeMap::new(),
             pending: Default::default(),
             defaults: BTreeMap::new(),
@@ -241,6 +252,7 @@ impl Checker {
             max_violations: 32,
             cur_node: 0,
             cur_op: 0,
+            predefined: Vec::new(),
         }
     }
 
@@ -327,6 +339,28 @@ impl Checker {
                 }
                 first_gpu += 1;
             }
+            // Defines of fresh ids take effect at the start of their node.
+            let mut predefined: Vec<ResourceId> = Vec::new();
+            for oi in first_gpu..node.ops_end {
+                match input.ops[oi as usize].kind {
+                    OpKind::Define { res, layout, init }
+                        if !self.defaults.contains_key(&res)
+                            && self
+                                .tracks
+                                .range((res, 0)..=(res, u8::MAX))
+                                .next()
+                                .is_none()
+                            && !input.ops[first_gpu as usize..oi as usize].iter().any(
+                                |o| matches!(o.kind, OpKind::Retire { res: r } if r == res),
+                            ) =>
+                    {
+                        self.defaults.insert(res, (layout, init));
+                        predefined.push(res);
+                    }
+                    _ => {}
+                }
+            }
+            self.predefined = predefined;
             self.apply_set(plan, &node.pre, nid, &mut rep);
             let pass = if node.kind == NodeKind::Pass {
                 match plan.passes.get(node.pass as usize) {
@@ -339,6 +373,7 @@ impl Checker {
             } else {
                 None
             };
+            let pass_epoch = self.epoch;
             if let Some(p) = &pass {
                 self.pass_begin(input, node, p, nid, &mut rep);
             }
@@ -350,7 +385,12 @@ impl Checker {
                 }
             }
             if let Some(p) = &pass {
+                // The attachment writes of a pass are ordered at its begin: the stores are
+                // checked in the epoch the pass began in (title barriers inside a pass do not
+                // move them).
+                let e = std::mem::replace(&mut self.epoch, pass_epoch);
                 self.pass_end(p, nid, &mut rep);
+                self.epoch = e;
             }
             self.apply_set(plan, &node.post, nid, &mut rep);
             rep.nodes += 1;
@@ -847,6 +887,11 @@ impl Checker {
                 return;
             }
             OpKind::Define { res, layout, init } => {
+                if let Some(k) = self.predefined.iter().position(|&r| r == res) {
+                    // Already applied at the node start.
+                    self.predefined.swap_remove(k);
+                    return;
+                }
                 self.defaults.insert(res, (layout, init));
                 let keys: Vec<_> = self
                     .tracks
@@ -1348,6 +1393,7 @@ impl Checker {
         gop: u64,
     ) {
         let mut errs: Vec<(ViolationKind, String)> = Vec::new();
+        let (trust, epoch) = (self.trust, self.epoch);
         let v = self.segs(res, pl, image);
         let a = v.partition_point(|s| s.hi <= lo);
         for s in v[a..].iter().take_while(|s| s.lo < hi) {
@@ -1371,7 +1417,8 @@ impl Checker {
             }
             let fb_layout = matches!(s.layout, Layout::FeedbackLoop | Layout::General);
             if let Some(w) = &s.w {
-                let same_op = w.op == gop && gop != u64::MAX - 1;
+                let same_op = (w.op == gop && gop != u64::MAX - 1)
+                    || (trust && w.epoch == epoch && !w.attach && w.op != u64::MAX);
                 let raster = w.attach && acc.attach.is_some() && w.node == nid;
                 let feedback = w.node == nid
                     && fb_layout
@@ -1391,6 +1438,9 @@ impl Checker {
                 for (i, rd) in s.r.iter().enumerate() {
                     let last = i < stage::COUNT;
                     if !rd.present || (last && rd.op == gop && gop != u64::MAX - 1) {
+                        continue;
+                    }
+                    if trust && rd.epoch_min == epoch {
                         continue;
                     }
                     let raster = last && rd.attach && acc.attach.is_some() && rd.node_min == nid;
@@ -1427,15 +1477,39 @@ impl Checker {
         gop: u64,
     ) {
         let epoch = self.epoch;
+        let trust = self.trust;
         self.pending.insert((res, pl));
         let v = self.segs(res, pl, image);
         let (a, b) = Self::split(v, lo, hi);
         for s in &mut v[a..b] {
             if acc.write {
                 s.content = Content::Valid;
+                // A same-epoch earlier write not visible to this one stays pending with it.
+                let (mut stage_m, mut access_m) = (acc.stage, acc.access & access::WRITES);
+                if let Some(w) = &s.w
+                    && trust
+                    && w.epoch == epoch
+                    && !w.attach
+                    && w.op != u64::MAX
+                    && !covered(&w.vis, acc.stage, acc.access)
+                {
+                    stage_m |= w.stage;
+                    access_m |= w.access;
+                }
+                let kept = if trust {
+                    let mut r = s.r;
+                    for rd in r.iter_mut() {
+                        if rd.present && rd.ordered & acc.stage == acc.stage {
+                            *rd = CRead::default();
+                        }
+                    }
+                    r
+                } else {
+                    [CRead::default(); RN]
+                };
                 s.w = Some(CWrite {
-                    stage: acc.stage,
-                    access: acc.access & access::WRITES,
+                    stage: stage_m,
+                    access: access_m,
                     node: nid,
                     op: gop,
                     epoch,
@@ -1445,7 +1519,7 @@ impl Checker {
                     ordered: 0,
                     vis: [0; stage::COUNT],
                 });
-                s.r = [CRead::default(); RN];
+                s.r = kept;
             } else if acc.read {
                 add_reads(
                     &mut s.r,

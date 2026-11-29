@@ -30,6 +30,7 @@
 
 pub mod check;
 pub mod codec;
+pub mod explain;
 mod fxmap;
 pub mod model;
 pub mod plan;
@@ -40,7 +41,7 @@ pub mod synth;
 pub use check::{Checker, Violation};
 pub use model::PlanInput;
 pub use plan::Plan;
-pub use planner::{Config, HintPolicy, Planner, WildcardOrdering};
+pub use planner::{Config, HintPolicy, KnownOrdering, Planner, WildcardOrdering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {

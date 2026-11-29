@@ -14,6 +14,7 @@
 //! then resolved by one full barrier. `Strict` puts a sync point after every op.
 
 use crate::PlanError;
+use crate::explain::{BarrierPart, Boundary, Explain, Hazard, HazardKind, Split};
 use crate::fxmap::FxMap;
 use crate::model::*;
 use crate::plan::*;
@@ -31,6 +32,21 @@ pub enum WildcardOrdering {
     TitleSyncPoints,
     /// Every op boundary counts as a sync point.
     Strict,
+}
+
+/// How hazards between KNOWN accesses (buffer ranges, images) are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KnownOrdering {
+    /// Every hazard is ordered (an access set is taken as exact).
+    Always,
+    /// A memory dependency (RAW / WAW / WAR) whose earlier access lies in the same title
+    /// barrier epoch as the later one needs no barrier: the title runs such ops without a
+    /// barrier on the console, where consecutive draws and dispatches overlap, so they cannot
+    /// conflict. Access sets of the title are over-approximations (a whole bound buffer for a
+    /// shader that writes a slice of it), and this is what keeps them from serialising
+    /// independent work. Layout transitions, attachment writes and transition writes are
+    /// always ordered. With `WildcardOrdering::Strict` every op is its own epoch (= `Always`).
+    TitleSyncPoints,
 }
 
 /// How the title's barrier packets are used.
@@ -55,6 +71,8 @@ pub struct Config {
     pub max_batch_ops: u32,
     /// Fold clears directly preceding a pass into its load ops.
     pub fold_clears: bool,
+    /// Ordering of hazards between known accesses.
+    pub known: KnownOrdering,
 }
 
 impl Default for Config {
@@ -66,6 +84,7 @@ impl Default for Config {
             cut_force_ops: 2000,
             max_batch_ops: 4000,
             fold_clears: true,
+            known: KnownOrdering::Always,
         }
     }
 }
@@ -87,6 +106,9 @@ struct Seg {
     written: bool,
     w_attach: bool,
     w_pre: bool,
+    /// Title barrier epoch of the last write / of the earliest read not yet ordered.
+    w_epoch: u64,
+    r_epoch: u64,
 }
 
 impl Seg {
@@ -107,6 +129,8 @@ impl Seg {
             written,
             w_attach: false,
             w_pre: false,
+            w_epoch: 0,
+            r_epoch: 0,
         }
     }
     #[inline]
@@ -122,6 +146,8 @@ impl Seg {
             && self.written == o.written
             && self.w_attach == o.w_attach
             && self.w_pre == o.w_pre
+            && self.w_epoch == o.w_epoch
+            && self.r_epoch == o.r_epoch
             && self.vis == o.vis
             && self.r_ord == o.r_ord
     }
@@ -301,6 +327,29 @@ pub struct Planner {
     batch_wait: Option<u32>,
     batch_labels_start: u32,
     ops_since_cut: u32,
+    // diagnostics (`set_explain`)
+    explain: Option<Explain>,
+    node_parts: Vec<BarrierPart>,
+    cur_op: u32,
+    cur_kind: Option<OpKind>,
+    /// Ids retired while the open node is open (a Define of one of them closes the node).
+    retired_in_open: Vec<ResourceId>,
+    /// Title barrier epoch (counts title barrier packets; every op under `Strict`).
+    epoch: u64,
+    /// `known == TitleSyncPoints`.
+    trust: bool,
+}
+
+/// Whether a write in `seg` needs no ordering against the access (same epoch, `trust`).
+#[inline]
+fn same_epoch_write(trust: bool, epoch: u64, seg: &Seg) -> bool {
+    trust && seg.w_node != NO_NODE && !seg.w_pre && !seg.w_attach && seg.w_epoch == epoch
+}
+
+/// Whether the unordered reads in `seg` need no ordering against a write (same epoch).
+#[inline]
+fn same_epoch_reads(trust: bool, epoch: u64, seg: &Seg) -> bool {
+    trust && seg.r_epoch == epoch
 }
 
 impl Planner {
@@ -333,6 +382,50 @@ impl Planner {
             batch_wait: None,
             batch_labels_start: 0,
             ops_since_cut: 0,
+            explain: None,
+            node_parts: Vec::new(),
+            cur_op: 0,
+            cur_kind: None,
+            retired_in_open: Vec::new(),
+            epoch: 1,
+            trust: cfg.known == KnownOrdering::TitleSyncPoints,
+        }
+    }
+
+    /// Turns the diagnostics on or off. When on, every plan call records why nodes end and
+    /// what each barrier set orders; fetch them with [`Planner::take_explain`].
+    pub fn set_explain(&mut self, on: bool) {
+        self.explain = on.then(Explain::default);
+        self.node_parts.clear();
+    }
+
+    /// The diagnostics recorded since the last call (`None` when off).
+    pub fn take_explain(&mut self) -> Option<Explain> {
+        self.explain.as_mut().map(std::mem::take)
+    }
+
+    #[inline]
+    fn note_split(&mut self, b: Boundary, hazard: Option<Hazard>) {
+        if let Some(e) = self.explain.as_mut() {
+            e.splits.push(Split {
+                op: self.cur_op,
+                closed: self.open.as_ref().map_or(NodeKind::Empty, |n| n.kind),
+                next: self.cur_kind,
+                boundary: b,
+                hazard,
+            });
+        }
+    }
+
+    #[inline]
+    fn note_part(&mut self, transition: bool, full: bool, hazard: Hazard) {
+        if self.explain.is_some() {
+            self.node_parts.push(BarrierPart {
+                node: 0,
+                transition,
+                full,
+                hazard,
+            });
         }
     }
 
@@ -440,11 +533,17 @@ impl Planner {
         idx
     }
 
-    /// A lifetime event inside an open node closes it: barriers of later accesses to the
-    /// same id must not be hoisted above the event.
-    fn close_if_touched(&mut self, _res: ResourceId, i: u32, out: &mut Plan) {
-        if self.open.is_some() {
+    /// A Define of a live id (or of one retired inside the open node) closes the open node:
+    /// barriers of later accesses to the id must not be hoisted above it. A Define of a fresh
+    /// id (never seen, or retired before the node opened) does not: it takes effect at the
+    /// start of its node (contract: `OpKind::Define`), so its barriers may be hoisted. The same
+    /// rule applies to a Retire.
+    fn close_if_touched(&mut self, res: ResourceId, i: u32, out: &mut Plan) {
+        if self.open.is_some()
+            && (self.res_map.contains_key(&res) || self.retired_in_open.contains(&res))
+        {
             out.stats.split_change += 1;
+            self.note_split(Boundary::Lifetime, None);
             self.close(i, out);
         }
     }
@@ -491,6 +590,8 @@ impl Planner {
 
     fn step(&mut self, input: &PlanInput, i: u32, out: &mut Plan) {
         let op = input.ops[i as usize];
+        self.cur_op = i;
+        self.cur_kind = Some(op.kind);
         match op.kind {
             OpKind::Sync(k) => self.sync(i, k, out),
             OpKind::Define { res, layout, init } => {
@@ -498,7 +599,12 @@ impl Planner {
                 self.define(res, layout, init)
             }
             OpKind::Retire { res } => {
+                // Closes when the id is live (a later access without a Define would otherwise
+                // get its first barrier hoisted above the Retire).
                 self.close_if_touched(res, i, out);
+                if self.open.is_some() {
+                    self.retired_in_open.push(res);
+                }
                 self.retire(res)
             }
             _ => {
@@ -516,11 +622,13 @@ impl Planner {
         }
         if self.cfg.wildcard == WildcardOrdering::Strict {
             self.wild.settle();
+            self.epoch += 1;
         }
     }
 
     fn sync(&mut self, i: u32, k: SyncKind, out: &mut Plan) {
         if k.is_title_barrier() {
+            self.epoch += 1;
             if !self.hint_open {
                 out.stats.hints += 1;
             }
@@ -537,6 +645,7 @@ impl Planner {
                 && (!pass_open || self.ops_since_cut >= self.cfg.cut_force_ops)
             {
                 if self.open.is_some() {
+                    self.note_split(Boundary::Cut, None);
                     self.close(i + 1, out);
                 } else {
                     self.push_empty(i + 1, out);
@@ -547,6 +656,7 @@ impl Planner {
         }
         if let SyncKind::Wait { .. } = k {
             if self.open.is_some() {
+                self.note_split(Boundary::Wait, None);
                 self.close(i, out);
                 out.stats.split_cut += 1;
             } else if self.pending_start < i {
@@ -558,6 +668,13 @@ impl Planner {
     }
 
     fn gpu_op(&mut self, input: &PlanInput, i: u32, op: Op, out: &mut Plan) {
+        if !self.retired_in_open.is_empty() && self.uses_retired(input, &op) {
+            // An id retired inside the open node is used again (without a Define): its first
+            // barrier must not be hoisted above the Retire.
+            out.stats.split_change += 1;
+            self.note_split(Boundary::Lifetime, None);
+            self.close(i, out);
+        }
         let mut info = self.rebuild(input, &op);
         let mut safe = op.safe;
         if safe.is_none() && info.invalid {
@@ -582,6 +699,7 @@ impl Planner {
             OpKind::Present => {
                 if self.open.is_some() {
                     out.stats.split_change += 1;
+                    self.note_split(Boundary::Present, None);
                     self.close(i, out);
                 }
                 self.maybe_size_cut(out);
@@ -597,6 +715,24 @@ impl Planner {
 
     fn need_full(&self, info: &OpInfo) -> bool {
         self.force_full || self.wild.need_full(info)
+    }
+
+    fn uses_retired(&self, input: &PlanInput, op: &Op) -> bool {
+        let r = &self.retired_in_open;
+        if input.op_accesses(op).iter().any(|a| r.contains(&a.res)) {
+            return true;
+        }
+        if let OpKind::Draw { target, .. } = op.kind
+            && let Some(t) = input.targets.get(target as usize)
+        {
+            return t
+                .color
+                .iter()
+                .flatten()
+                .chain(t.depth.iter())
+                .any(|a| r.contains(&a.res) || a.resolve.is_some_and(|(x, _)| r.contains(&x)));
+        }
+        false
     }
 
     /// Whether a needed full barrier can be hoisted to the open node's start.
@@ -615,8 +751,10 @@ impl Planner {
             if n.kind == NodeKind::Group && n.safe.is_none() {
                 if need && !self.full_hoistable(out) {
                     out.stats.split_full += 1;
-                } else if self.probe(out) {
+                    self.note_split(Boundary::Full, None);
+                } else if let Some(h) = self.probe(out) {
                     out.stats.split_hazard += 1;
+                    self.note_split(Boundary::Hazard, Some(h));
                 } else {
                     self.apply(i, op, info, need, out);
                     return;
@@ -624,6 +762,12 @@ impl Planner {
                 self.close(i, out);
             } else {
                 out.stats.split_change += 1;
+                let b = if n.safe.is_some() {
+                    Boundary::SafeLane
+                } else {
+                    Boundary::KindChange
+                };
+                self.note_split(b, None);
                 self.close(i, out);
             }
         }
@@ -793,25 +937,39 @@ impl Planner {
         if let Some(ps) = joinable {
             let depth_ok =
                 !(depth == DepthUse::ReadWrite && ps.depth_layout == Some(Layout::DepthReadOnly));
-            if Self::same_target(input, ps.target, target)
-                && depth_ok
-                && Self::fit_subs_to_pass(&mut self.subs, &ps, feedback)
-            {
+            let same = Self::same_target(input, ps.target, target);
+            if same && depth_ok && Self::fit_subs_to_pass(&mut self.subs, &ps, feedback) {
                 if need && !self.full_hoistable(out) {
                     out.stats.split_full += 1;
-                } else if self.probe(out) {
+                    self.note_split(Boundary::Full, None);
+                } else if let Some(h) = self.probe(out) {
                     out.stats.split_hazard += 1;
+                    self.note_split(Boundary::Hazard, Some(h));
                 } else {
                     self.apply(i, &op, info, need, out);
                     return;
                 }
             } else {
                 out.stats.split_change += 1;
+                let b = if !same {
+                    Boundary::TargetChange
+                } else if !depth_ok {
+                    Boundary::DepthRoToRw
+                } else {
+                    Boundary::AttachmentFit
+                };
+                self.note_split(b, None);
             }
             self.rebuild(input, &op);
             self.close(i, out);
-        } else if self.open.is_some() {
+        } else if let Some(n) = &self.open {
             out.stats.split_change += 1;
+            let b = if n.safe.is_some() {
+                Boundary::SafeLane
+            } else {
+                Boundary::KindChange
+            };
+            self.note_split(b, None);
             self.close(i, out);
         }
         self.maybe_size_cut(out);
@@ -1150,6 +1308,7 @@ impl Planner {
                     ) {
                         if self.open.is_some() {
                             out.stats.split_change += 1;
+                            self.note_split(Boundary::FoldedClear, None);
                             self.close(i, out);
                         }
                         self.maybe_size_cut(out);
@@ -1243,6 +1402,7 @@ impl Planner {
         }
         if self.open.is_some() {
             out.stats.split_full += 1;
+            self.note_split(Boundary::SafeLane, None);
             self.close(i, out);
         }
         self.maybe_size_cut(out);
@@ -1385,11 +1545,24 @@ impl Planner {
     // ------------------------------------------------------------------ probe and apply
 
     /// True if some sub conflicts with an access inside the open node.
-    fn probe(&self, out: &Plan) -> bool {
+    /// The first hazard whose source lies inside the open node (the op cannot join it).
+    fn probe(&self, out: &Plan) -> Option<Hazard> {
         let cur = self.cur_id(out);
         for s in &self.subs {
             let segs = &self.tracks[s.track as usize].segs;
             let a = segs.partition_point(|g| g.hi <= s.lo);
+            let hz = |kind, g: &Seg, src_stage: u16, src_access: u16| Hazard {
+                kind,
+                res: s.res,
+                image: s.image,
+                lo: g.lo.max(s.lo),
+                hi: g.hi.min(s.hi),
+                src_stage,
+                src_access,
+                dst_stage: s.stage,
+                dst_access: s.access,
+                dst_usage: s.usage,
+            };
             for g in &segs[a..] {
                 if g.lo >= s.hi {
                     break;
@@ -1401,22 +1574,41 @@ impl Planner {
                 if need_trans {
                     let heap_in = self.heap_r_stage != 0 && self.heap_r_node == cur;
                     if w_in || r_in || heap_in || (g.w_pre && g.trans_node == cur) {
-                        return true;
+                        return Some(hz(HazardKind::Layout, g, g.w_stage | g.r_stage, g.w_access));
                     }
                     continue;
                 }
-                if w_in && !(s.feedback_ok && g.w_attach) {
-                    return true;
+                if w_in
+                    && !(s.feedback_ok && g.w_attach)
+                    && !same_epoch_write(self.trust && !s.heap, self.epoch, g)
+                {
+                    let k = if s.write {
+                        HazardKind::Waw
+                    } else {
+                        HazardKind::Raw
+                    };
+                    return Some(hz(k, g, g.w_stage, g.w_access));
                 }
-                if s.write && r_in {
-                    return true;
+                if s.write && r_in && !same_epoch_reads(self.trust && !s.heap, self.epoch, g) {
+                    return Some(hz(HazardKind::War, g, g.r_stage, 0));
                 }
             }
             if s.image && s.write && self.heap_r_stage != 0 && self.heap_r_node == cur {
-                return true;
+                return Some(Hazard {
+                    kind: HazardKind::HeapWar,
+                    res: s.res,
+                    image: true,
+                    lo: s.lo,
+                    hi: s.hi,
+                    src_stage: self.heap_r_stage,
+                    src_access: access::SAMPLED_READ,
+                    dst_stage: s.stage,
+                    dst_access: s.access,
+                    dst_usage: s.usage,
+                });
             }
         }
-        false
+        None
     }
 
     fn apply(&mut self, i: u32, op: &Op, info: OpInfo, need_full: bool, out: &mut Plan) {
@@ -1446,9 +1638,47 @@ impl Planner {
         }
         let full = self.full_node;
         let mut g = MemBarrier::default();
+        let explain = self.explain.is_some();
+        let (trust, epoch) = (self.trust, self.epoch);
+        if explain && need_full {
+            self.note_part(
+                false,
+                true,
+                Hazard {
+                    kind: HazardKind::Raw,
+                    res: 0,
+                    image: false,
+                    lo: 0,
+                    hi: 0,
+                    src_stage: stage::ALL,
+                    src_access: access::ALL,
+                    dst_stage: stage::ALL,
+                    dst_access: access::ALL,
+                    dst_usage: Usage::Storage,
+                },
+            );
+        }
+        let mut parts = std::mem::take(&mut self.node_parts);
         // Phase A.
         for si in 0..self.subs.len() {
             let s = self.subs[si];
+            let part = |kind, seg: &Seg, src_stage: u16, src_access: u16, transition| BarrierPart {
+                node: 0,
+                transition,
+                full: false,
+                hazard: Hazard {
+                    kind,
+                    res: s.res,
+                    image: s.image,
+                    lo: seg.lo,
+                    hi: seg.hi,
+                    src_stage,
+                    src_access,
+                    dst_stage: s.stage,
+                    dst_access: s.access,
+                    dst_usage: s.usage,
+                },
+            };
             let tr = &mut self.tracks[s.track as usize];
             let (res, pl) = (tr.res, tr.plane);
             // Fast path: nothing to do for this access (common for repeated reads).
@@ -1465,9 +1695,11 @@ impl Planner {
                     if (s.image && g.layout != s.layout)
                         || (w_exists
                             && !(w_in && s.feedback_ok && g.w_attach)
+                            && !same_epoch_write(trust && !s.heap, epoch, g)
                             && !covered(&g.vis, s.stage, s.access))
                         || (s.write
                             && g.r_stage != 0
+                            && !same_epoch_reads(trust && !s.heap, epoch, g)
                             && stage_indices(g.r_stage).any(|r| g.r_ord[r] & s.stage != s.stage))
                     {
                         need = true;
@@ -1492,9 +1724,7 @@ impl Planner {
                     };
                     let mut src_stage = (if w_exists { seg.w_stage } else { 0 }) | seg.r_stage;
                     // A transition is a write: it must also follow image-heap reads.
-                    if self.heap_r_stage != 0 {
-                        src_stage |= self.heap_r_stage;
-                    }
+                    src_stage |= self.heap_r_stage;
                     let src_access = if w_exists {
                         seg.w_access & access::WRITES
                     } else {
@@ -1514,6 +1744,9 @@ impl Planner {
                         dst_stage: s.stage,
                         dst_access: s.access,
                     });
+                    if explain {
+                        parts.push(part(HazardKind::Layout, seg, src_stage, src_access, true));
+                    }
                     seg.trans = (self.trans.len() - 1) as u32;
                     seg.trans_node = cur;
                     seg.layout = s.layout;
@@ -1538,6 +1771,7 @@ impl Planner {
                 let w_in = w_exists && seg.w_node == cur && !seg.w_pre;
                 if w_exists
                     && !(w_in && s.feedback_ok && seg.w_attach)
+                    && !same_epoch_write(trust && !s.heap, epoch, seg)
                     && !covered(&seg.vis, s.stage, s.access)
                 {
                     if seg.w_pre && seg.trans_node == cur {
@@ -1549,12 +1783,20 @@ impl Planner {
                         g.src_access |= seg.w_access & access::WRITES;
                         g.dst_stage |= s.stage;
                         g.dst_access |= s.access;
+                        if explain {
+                            let k = if s.write {
+                                HazardKind::Waw
+                            } else {
+                                HazardKind::Raw
+                            };
+                            parts.push(part(k, seg, seg.w_stage, seg.w_access, false));
+                        }
                     }
                     for st in stage_indices(s.stage) {
                         seg.vis[st] |= s.access;
                     }
                 }
-                if s.write && seg.r_stage != 0 {
+                if s.write && seg.r_stage != 0 && !same_epoch_reads(trust && !s.heap, epoch, seg) {
                     let mut un = 0;
                     for r in stage_indices(seg.r_stage) {
                         if seg.r_ord[r] & s.stage != s.stage {
@@ -1565,6 +1807,9 @@ impl Planner {
                     if un != 0 {
                         g.src_stage |= un;
                         g.dst_stage |= s.stage;
+                        if explain {
+                            parts.push(part(HazardKind::War, seg, un, 0, false));
+                        }
                     }
                 }
             }
@@ -1582,9 +1827,18 @@ impl Planner {
                 if un != 0 {
                     g.src_stage |= un;
                     g.dst_stage |= s.stage;
+                    if explain {
+                        let seg = Seg {
+                            lo: s.lo,
+                            hi: s.hi,
+                            ..Seg::fresh(Layout::Undefined, false)
+                        };
+                        parts.push(part(HazardKind::HeapWar, &seg, un, 0, false));
+                    }
                 }
             }
         }
+        self.node_parts = parts;
         if info.heap != 0 {
             // Heap-read tracks are clean now (sampleable, visible to every shader stage).
             let subs = &self.subs;
@@ -1628,18 +1882,44 @@ impl Planner {
                         continue;
                     }
                     if s.write {
+                        // A same-epoch earlier write was not ordered before this one: both
+                        // stay pending (later accesses order after both).
+                        let merge = same_epoch_write(trust && !s.heap, epoch, seg)
+                            && !covered(&seg.vis, s.stage, s.access);
+                        if merge {
+                            seg.w_stage |= s.stage;
+                            seg.w_access |= s.access & access::WRITES;
+                        } else {
+                            seg.w_stage = s.stage;
+                            seg.w_access = s.access & access::WRITES;
+                        }
                         seg.w_node = cur;
                         seg.w_pre = false;
                         seg.w_attach = s.attach;
-                        seg.w_stage = s.stage;
-                        seg.w_access = s.access & access::WRITES;
+                        seg.w_epoch = epoch;
                         seg.vis = [0; stage::COUNT];
-                        seg.r_stage = 0;
-                        seg.r_ord = [0; stage::COUNT];
+                        // Reads not ordered before this write (same epoch) stay pending.
+                        let mut keep = 0;
+                        if trust {
+                            for r in stage_indices(seg.r_stage) {
+                                if seg.r_ord[r] & s.stage != s.stage {
+                                    keep |= 1 << r;
+                                }
+                            }
+                        }
+                        seg.r_stage = keep;
+                        for r in 0..stage::COUNT {
+                            if keep & (1 << r) == 0 {
+                                seg.r_ord[r] = 0;
+                            }
+                        }
                         seg.written = true;
                         seg.trans_node = NO_NODE;
                         seg.trans = NO_IDX;
                     } else {
+                        if seg.r_stage == 0 {
+                            seg.r_epoch = epoch;
+                        }
                         seg.r_stage |= s.stage;
                         seg.r_node = cur;
                         for st in stage_indices(s.stage) {
@@ -1701,6 +1981,7 @@ impl Planner {
     fn open_node(&mut self, kind: NodeKind, safe: Option<SafeReason>, _out: &mut Plan) {
         debug_assert!(self.open.is_none());
         self.trans.clear();
+        self.retired_in_open.clear();
         if kind != NodeKind::Pass {
             self.pass = None;
         }
@@ -1832,6 +2113,13 @@ impl Planner {
         post: BarrierSet,
         out: &mut Plan,
     ) {
+        if let Some(e) = self.explain.as_mut() {
+            let node = out.nodes.len() as u32;
+            e.parts.extend(self.node_parts.drain(..).map(|mut p| {
+                p.node = node;
+                p
+            }));
+        }
         match n.kind {
             NodeKind::Pass => out.stats.passes += 1,
             NodeKind::Group => out.stats.groups += 1,
