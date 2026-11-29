@@ -279,13 +279,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             IrOp::DeviceAddrLoad { .. } | IrOp::DeviceAddrStore { .. } if profile.layout == LayoutVersion::V0 => {
                 Some("device-address access (no page-table lowering)")
             }
-            IrOp::ImageLoad { .. }
-            | IrOp::ImageStore { .. }
-            | IrOp::ImageAtomic { .. }
-            | IrOp::ImageSample { .. }
-            | IrOp::ImageGather4 { .. }
-            | IrOp::ImageQuerySize { .. }
-            | IrOp::ImageQueryLod { .. } => Some("image operation (results not verified against the reference without a GPU)"),
+            // SHC7: one gap per operation kind, so the GPU tests can pick modules by kind
+            IrOp::ImageLoad { .. } => Some("image operation: load (results not verified against the reference without a GPU)"),
+            IrOp::ImageStore { .. } => Some("image operation: store (results not verified against the reference without a GPU)"),
+            IrOp::ImageAtomic { .. } => Some("image operation: atomic (results not verified against the reference without a GPU)"),
+            IrOp::ImageSample { .. } => Some("image operation: sample (results not verified against the reference without a GPU)"),
+            IrOp::ImageGather4 { .. } => Some("image operation: gather4 (results not verified against the reference without a GPU)"),
+            IrOp::ImageQuerySize { .. } => Some("image operation: query size (results not verified against the reference without a GPU)"),
+            IrOp::ImageQueryLod { .. } => Some("image operation: query lod (results not verified against the reference without a GPU)"),
             IrOp::BvhIntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
             // SHC7: our read-first-lane carries no EXEC; with halves the lower half's first
             // active host invocation is taken (the reference: first lane of the combined EXEC
@@ -2410,20 +2411,50 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
                         let ptr = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax) {
+                            // SHC7: DS_MIN_F32 / DS_MAX_F32 as a compare-exchange loop over the
+                            // reference's float order (EmitSharedFloatAtomic spirvEmitterMemory.cpp
+                            // :2141-2149, EmitDsFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:890-927)
+                            begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                            let pre = cur_label;
+                            let init = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, init, ptr]);
+                            let (header, body, cont, merge) = (b.alloc_id(), b.alloc_id(), b.alloc_id(), b.alloc_id());
+                            let (old_v, res) = (b.alloc_id(), b.alloc_id());
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[header]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, old_v, init, pre, res, cont]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOOP_MERGE, &[merge, cont, 0]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                            let k = |b: &mut SpirvBuilder, c: &mut HashMap<u32, u32>, v: u32| get_const_u32(b, c, v);
+                            let new = ds_float_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, old_v, get(*value, &val_map), *atomic_op == AtomicOp::FMax);
+                            SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, res, ptr, c2, c0, c0, new, old_v]);
+                            let done = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, done, res, old_v]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[done, merge, cont]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[cont]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[merge]);
+                            cur_label = merge;
+                            let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
+                            SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
+                            res
+                        } else {
                         let spv_op = match atomic_op {
-                            AtomicOp::Add => op::ATOMIC_I_ADD,
-                            AtomicOp::Sub => op::ATOMIC_I_SUB,
-                            AtomicOp::Swap => op::ATOMIC_EXCHANGE,
-                            AtomicOp::SMin => op::ATOMIC_S_MIN,
-                            AtomicOp::UMin => op::ATOMIC_U_MIN,
-                            AtomicOp::SMax => op::ATOMIC_S_MAX,
-                            AtomicOp::UMax => op::ATOMIC_U_MAX,
-                            AtomicOp::And => op::ATOMIC_AND,
-                            AtomicOp::Or => op::ATOMIC_OR,
-                            AtomicOp::Xor => op::ATOMIC_XOR,
-                            AtomicOp::CmpSwap => op::ATOMIC_COMPARE_EXCHANGE,
-                            other => return Err(SafeReason::SpirvEmit(format!("LDS atomic {other:?} has no lowering"))),
-                        };
+                                AtomicOp::Add => op::ATOMIC_I_ADD,
+                                AtomicOp::Sub => op::ATOMIC_I_SUB,
+                                AtomicOp::Swap => op::ATOMIC_EXCHANGE,
+                                AtomicOp::SMin => op::ATOMIC_S_MIN,
+                                AtomicOp::UMin => op::ATOMIC_U_MIN,
+                                AtomicOp::SMax => op::ATOMIC_S_MAX,
+                                AtomicOp::UMax => op::ATOMIC_U_MAX,
+                                AtomicOp::And => op::ATOMIC_AND,
+                                AtomicOp::Or => op::ATOMIC_OR,
+                                AtomicOp::Xor => op::ATOMIC_XOR,
+                                AtomicOp::CmpSwap => op::ATOMIC_COMPARE_EXCHANGE,
+                                other => return Err(SafeReason::SpirvEmit(format!("LDS atomic {other:?} has no lowering"))),
+                            };
                         let id = b.alloc_id();
                         if spv_op == op::ATOMIC_COMPARE_EXCHANGE {
                             // SHCWAVE: DS_CMPST (was emitted as OpAtomicIAdd): Value = new data,
@@ -2442,6 +2473,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
                         SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
                         id
+                        }
                     } else {
                         c0
                     }
@@ -3236,6 +3268,62 @@ fn lds_lane_sync(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k: &Const
         let sem = k(b, consts, 0x108);
         SpirvBuilder::emit_into(&mut b.functions, op::CONTROL_BARRIER, &[c3, c2, sem]);
     }
+}
+
+/// SHC7: the value DS_MIN_F32 / DS_MAX_F32 stores over `old` (EmitDsFloatAtomicReplacement,
+/// spirvEmitterMemoryHelpers.cpp:890-927; FloatOrderKey :854-862): denorms order as zeros of their
+/// sign (positive ones above +0), NaNs keep the other operand, signaling NaNs are quieted.
+#[allow(clippy::too_many_arguments)]
+fn ds_float_replacement(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k: &ConstFn, ty_u32: u32, ty_bool: u32, old: u32, src: u32, max: bool) -> u32 {
+    let bin = |b: &mut SpirvBuilder, o: u16, ty: u32, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, o, &[ty, id, x, y]);
+        id
+    };
+    let sel = |b: &mut SpirvBuilder, c: u32, t: u32, f: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, c, t, f]);
+        id
+    };
+    let c_abs = k(b, consts, 0x7fff_ffff);
+    let c_inf = k(b, consts, 0x7f80_0000);
+    let c_quiet = k(b, consts, 0x0040_0000);
+    let c_small = k(b, consts, 0x0080_0000);
+    let c_sign = k(b, consts, 0x8000_0000);
+    let c0 = k(b, consts, 0);
+    let c1 = k(b, consts, 1);
+    let classify = |b: &mut SpirvBuilder, bits: u32| {
+        let abs = bin(b, op::BITWISE_AND, ty_u32, bits, c_abs);
+        let nan = bin(b, op::U_GREATER_THAN, ty_bool, abs, c_inf);
+        let q = bin(b, op::BITWISE_AND, ty_u32, bits, c_quiet);
+        let qz = bin(b, op::I_EQUAL, ty_bool, q, c0);
+        let snan = bin(b, op::LOGICAL_AND, ty_bool, nan, qz);
+        let small = bin(b, op::U_LESS_THAN, ty_bool, abs, c_small);
+        let sign = bin(b, op::BITWISE_AND, ty_u32, bits, c_sign);
+        let pos = bin(b, op::I_EQUAL, ty_bool, sign, c0);
+        let nz = bin(b, op::I_NOT_EQUAL, ty_bool, abs, c0);
+        let posden = bin(b, op::LOGICAL_AND, ty_bool, pos, nz);
+        let small_bits = sel(b, posden, c1, sign);
+        let key_bits = sel(b, small, small_bits, bits);
+        // FloatOrderKey: negative -> !bits, else bits ^ sign
+        let ks = bin(b, op::BITWISE_AND, ty_u32, key_bits, c_sign);
+        let neg = bin(b, op::I_NOT_EQUAL, ty_bool, ks, c0);
+        let nk = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::NOT, &[ty_u32, nk, key_bits]);
+        let pk = bin(b, op::BITWISE_XOR, ty_u32, key_bits, c_sign);
+        let key = sel(b, neg, nk, pk);
+        (nan, snan, key)
+    };
+    let (l_nan, l_snan, l_key) = classify(b, old);
+    let (r_nan, r_snan, r_key) = classify(b, src);
+    let choose = bin(b, if max { op::U_GREATER_THAN } else { op::U_LESS_THAN_EQUAL }, ty_bool, r_key, l_key);
+    let mut r = sel(b, choose, src, old);
+    r = sel(b, l_nan, src, r);
+    r = sel(b, r_nan, old, r);
+    let sq = bin(b, op::BITWISE_OR, ty_u32, src, c_quiet);
+    r = sel(b, r_snan, sq, r);
+    let oq = bin(b, op::BITWISE_OR, ty_u32, old, c_quiet);
+    sel(b, l_snan, oq, r)
 }
 
 /// Interns a u32 constant (the emitter's constant cache).

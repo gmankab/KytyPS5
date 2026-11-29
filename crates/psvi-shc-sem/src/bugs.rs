@@ -42,13 +42,9 @@ pub static TITLES: &[(u32, &str)] = &[
 
 /// Bugs 1-32 are fixed (2026-11-29, worker SHC4: the proposed patches reviewed against the
 /// reference and applied, patches 4, 15 and 21 replaced by the compiler's own fixes that follow
-/// the reference emitter; the executor models the current emitter). Open: bug 33.
-pub static EXPECTED: &[(&str, u32)] = &[
-    ("v_frexp_mant_f32", 33),
-    ("v_frexp_exp_i32_f32", 33),
-    ("v_perm_b32", 33),
-    ("v_mad_u64_u32", 33),
-];
+/// the reference emitter; the executor models the current emitter). Bug 33 fixed by SHC7
+/// (v_frexp_mant/exp, v_perm_b32, v_mad_u64_u32 translated). No open entries.
+pub static EXPECTED: &[(&str, u32)] = &[];
 
 /// Bug number for a case, if it is a known failure (longest matching prefix; 0 = not a failure,
 /// used to carve passing cases out of a broader prefix).

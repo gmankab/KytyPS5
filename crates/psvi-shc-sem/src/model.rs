@@ -32,6 +32,37 @@ pub fn fminmax(lhs: u32, rhs: u32, max: bool) -> u32 {
     if keep { lhs } else { rhs }
 }
 
+/// DS_MIN_F32 / DS_MAX_F32: the value stored over `old` (EmitDsFloatAtomicReplacement,
+/// spirvEmitterMemoryHelpers.cpp:890-927; FloatOrderKey :854-862).
+pub fn ds_fminmax(old: u32, src: u32, max: bool) -> u32 {
+    let class = |bits: u32| {
+        let abs = bits & 0x7fff_ffff;
+        let nan = abs > 0x7f80_0000;
+        let snan = nan && bits & 0x0040_0000 == 0;
+        let sign = bits & 0x8000_0000;
+        let key_bits = if abs < 0x0080_0000 { if sign == 0 && abs != 0 { 1 } else { sign } } else { bits };
+        let key = if key_bits & 0x8000_0000 != 0 { !key_bits } else { key_bits ^ 0x8000_0000 };
+        (nan, snan, key)
+    };
+    let (l_nan, l_snan, l_key) = class(old);
+    let (r_nan, r_snan, r_key) = class(src);
+    let choose = if max { r_key > l_key } else { r_key <= l_key };
+    let mut r = if choose { src } else { old };
+    if l_nan {
+        r = src;
+    }
+    if r_nan {
+        r = old;
+    }
+    if r_snan {
+        r = src | 0x0040_0000;
+    }
+    if l_snan {
+        r = old | 0x0040_0000;
+    }
+    r
+}
+
 /// V_MIN3/V_MAX3_F32: two cascaded min/max (spirvEmitterAlu.cpp:57-59).
 pub fn fminmax3(a: u32, b_: u32, c: u32, max: bool) -> u32 {
     fminmax(fminmax(a, b_, max), c, max)

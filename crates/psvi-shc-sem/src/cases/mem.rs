@@ -176,6 +176,19 @@ pub fn cases() -> Vec<Case> {
         let fin = vals.iter().fold(init, |a, &b| model(a, b));
         v.push(Case::new(format!("{n} same address"), Class::Lds, op, dsa).asm_s(vec![format!("{n} v2, v1")]).vin(1, vals).vin(2, lanes(&[128])).lds(128, init).want(Expect::Lds(128, fin)));
     }
+    // SHC7: DS_MIN_F32 / DS_MAX_F32 order floats (was an unsigned min/max: wrong for negatives)
+    for (n, op, init, max) in [("ds_min_f32", "DsMinF32", 0x4000_0000u32, false), ("ds_max_f32", "DsMaxF32", 0xc000_0000, true)] {
+        let vals: Vec<u32> = (0..LANES as u32).map(|l| (((l as f32) - 20.5) * 1.25).to_bits()).collect();
+        let fin = vals.iter().fold(init, |a, &b| crate::model::ds_fminmax(a, b, max));
+        v.push(
+            Case::new(format!("{n} same address"), Class::Lds, op, "frontend/translate/Memory.cpp:1181-1184")
+                .asm_s(vec![format!("{n} v2, v1")])
+                .vin(1, vals)
+                .vin(2, lanes(&[128]))
+                .lds(128, init)
+                .want(Expect::Lds(128, fin)),
+        );
+    }
     v.push(with_lds(
         Case::new("ds_wrxchg_rtn_b32", Class::Lds, "DsWrxchgRtnB32", dsa)
             .asm(&["ds_wrxchg_rtn_b32 v10, v2, v1"])

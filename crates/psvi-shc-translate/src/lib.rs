@@ -3409,6 +3409,12 @@ impl Translator<'_> {
             }
             Opcode::DsCmpstRtnB32 | Opcode::DsCmpstRtnB64 | Opcode::DsMinF32 | Opcode::DsMaxF32 => {
                 self.ir.resources.uses_shared_memory = true;
+                if inst.opcode == Opcode::DsCmpstRtnB64 {
+                    // SHC7: the reference compares and swaps 64 bits through its u64 LDS view
+                    // (SharedAtomicCmpSwap64, Memory.cpp:1101-1102; spirvEmitterMemory.cpp
+                    // :2096-2121); ours is the low dword only
+                    self.ir.gaps.insert("64-bit LDS compare-swap (low dword only)".into());
+                }
                 let addr = self.read_u32(&inst.src0);
                 let off = self.const_u32(inst.offset);
                 let byte_offset = self
@@ -3422,12 +3428,15 @@ impl Translator<'_> {
                     Uniformity::Varying,
                     IrOp::SharedAtomic {
                         byte_offset,
+                        // SHC7: float order (SharedAtomicFMin32/FMax32, Memory.cpp:1181-1184; was
+                        // UMin/UMax, wrong for negative values) with DATA0 as the value (DS_ATOMIC
+                        // passes src1, Memory.cpp:543-558)
                         op: match inst.opcode {
-                            Opcode::DsMinF32 => AtomicOp::UMin,
-                            Opcode::DsMaxF32 => AtomicOp::UMax,
+                            Opcode::DsMinF32 => AtomicOp::FMin,
+                            Opcode::DsMaxF32 => AtomicOp::FMax,
                             _ => AtomicOp::CmpSwap,
                         },
-                        value: v1,
+                        value: if matches!(inst.opcode, Opcode::DsMinF32 | Opcode::DsMaxF32) { v0 } else { v1 },
                         compare: if matches!(inst.opcode, Opcode::DsMinF32 | Opcode::DsMaxF32) {
                             None
                         } else {
@@ -6605,6 +6614,125 @@ impl Translator<'_> {
                 let rev = self.u32_op(IrOp::BitReverse(bits));
                 let r = self.u32_op(IrOp::FindILsb(rev));
                 self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+            // SHC7: the open bug-33 opcodes (reference Float.cpp:171-189, Convert.cpp:72-87,
+            // Integer.cpp:273-288, :545-575)
+            Opcode::VFrexpMantF32 => {
+                let bits = self.read_u32(&inst.src0);
+                let (c23, c8) = (self.const_u32(23), self.const_u32(8));
+                let exponent = self.u32_op(IrOp::BitFieldExtractU { base: bits, offset: c23, count: c8 });
+                let mm = self.const_u32(0x007f_ffff);
+                let mantissa = self.u32_op(IrOp::BitAnd(bits, mm));
+                let sm = self.const_u32(0x8000_0000);
+                let sign = self.u32_op(IrOp::BitAnd(bits, sm));
+                let half = self.const_u32(0x3f00_0000);
+                let base = self.u32_op(IrOp::BitOr(sign, half));
+                let normal = self.u32_op(IrOp::BitOr(base, mantissa));
+                let msb = self.u32_op(IrOp::FindUMsb(mantissa));
+                let shift = self.u32_op(IrOp::ISub(c23, msb));
+                let sh = self.u32_op(IrOp::Shl(mantissa, shift));
+                let fraction = self.u32_op(IrOp::BitAnd(sh, mm));
+                let subnormal = self.u32_op(IrOp::BitOr(base, fraction));
+                let zero = self.bool_u(IrOp::CmpEq(mantissa, self.zero_u32));
+                let sub_or_zero = self.u32_op(IrOp::Select { cond: zero, if_true: bits, if_false: subnormal });
+                let is_norm = self.bool_u(IrOp::CmpNe(exponent, self.zero_u32));
+                let finite = self.u32_op(IrOp::Select { cond: is_norm, if_true: normal, if_false: sub_or_zero });
+                let ff = self.const_u32(0xff);
+                let special = self.bool_u(IrOp::CmpEq(exponent, ff));
+                let r = self.u32_op(IrOp::Select { cond: special, if_true: bits, if_false: finite });
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::VFrexpExpI32F32 => {
+                let bits = self.read_u32(&inst.src0);
+                let (c23, c8) = (self.const_u32(23), self.const_u32(8));
+                let exponent = self.u32_op(IrOp::BitFieldExtractU { base: bits, offset: c23, count: c8 });
+                let mm = self.const_u32(0x007f_ffff);
+                let mantissa = self.u32_op(IrOp::BitAnd(bits, mm));
+                let c126 = self.const_u32(126);
+                let normal = self.u32_op(IrOp::ISub(exponent, c126));
+                let msb = self.u32_op(IrOp::FindUMsb(mantissa));
+                let c148 = self.const_u32(148);
+                let subnormal = self.u32_op(IrOp::ISub(msb, c148));
+                let nz = self.bool_u(IrOp::CmpNe(mantissa, self.zero_u32));
+                let denormal = self.u32_op(IrOp::Select { cond: nz, if_true: subnormal, if_false: self.zero_u32 });
+                let is_norm = self.bool_u(IrOp::CmpNe(exponent, self.zero_u32));
+                let fin = self.u32_op(IrOp::Select { cond: is_norm, if_true: normal, if_false: denormal });
+                let ff = self.const_u32(0xff);
+                let not_special = self.bool_u(IrOp::CmpNe(exponent, ff));
+                let r = self.u32_op(IrOp::Select { cond: not_special, if_true: fin, if_false: self.zero_u32 });
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::VMadU64U32 => {
+                let a = self.read_u32(&inst.src0);
+                let b = self.read_u32(&inst.src1);
+                let [c_lo, c_hi] = match inst.src2.kind {
+                    OperandKind::Vgpr => [self.read_vgpr(inst.src2.reg), self.read_vgpr(inst.src2.reg + 1)],
+                    _ => self.read_pair(&inst.src2),
+                };
+                let p_lo = self.u32_op(IrOp::IMul(a, b));
+                let p_hi = self.u32_op(IrOp::IMulHiU32(a, b));
+                // 64-bit add in words; the 32x32 product fits, so only the add carries
+                let lo = self.u32_op(IrOp::IAdd(p_lo, c_lo));
+                let c0 = self.bool_u(IrOp::CmpLtU(lo, p_lo));
+                let one = self.const_u32(1);
+                let c0u = self.u32_op(IrOp::Select { cond: c0, if_true: one, if_false: self.zero_u32 });
+                let hi0 = self.u32_op(IrOp::IAdd(p_hi, c_hi));
+                let hi = self.u32_op(IrOp::IAdd(hi0, c0u));
+                // carry = result < product (ULessThan64)
+                let hlt = self.bool_u(IrOp::CmpLtU(hi, p_hi));
+                let heq = self.bool_u(IrOp::CmpEq(hi, p_hi));
+                let llt = self.bool_u(IrOp::CmpLtU(lo, p_lo));
+                let eq_lt = self.bool_u(IrOp::BoolAnd(heq, llt));
+                let carry = self.bool_u(IrOp::BoolOr(hlt, eq_lt));
+                self.write_operand(&inst.dst, lo);
+                if inst.dst.kind == OperandKind::Vgpr {
+                    self.set_vgpr(inst.dst.reg + 1, hi);
+                }
+                if !matches!(inst.dst2.kind, OperandKind::Null | OperandKind::Unknown) {
+                    let dst2 = inst.dst2;
+                    self.write_vector_mask(&dst2, carry);
+                }
+                Ok(())
+            }
+            Opcode::VPermB32 => {
+                let high = self.read_u32(&inst.src0);
+                let low = self.read_u32(&inst.src1);
+                let selectors = self.read_u32(&inst.src2);
+                let mut result = self.zero_u32;
+                for i in 0..4u32 {
+                    let (ci, c8) = (self.const_u32(i * 8), self.const_u32(8));
+                    let sel = self.u32_op(IrOp::BitFieldExtractU { base: selectors, offset: ci, count: c8 });
+                    let (c4, c3, c10, c1, c15, sh4, c12) =
+                        (self.const_u32(4), self.const_u32(3), self.const_u32(10), self.const_u32(1), self.const_u32(15), self.const_u32(4), self.const_u32(12));
+                    let lt4 = self.bool_u(IrOp::CmpLtU(sel, c4));
+                    let src = self.u32_op(IrOp::Select { cond: lt4, if_true: low, if_false: high });
+                    let s3 = self.u32_op(IrOp::BitAnd(sel, c3));
+                    let off = self.u32_op(IrOp::Shl(s3, c3));
+                    let byte = self.u32_op(IrOp::BitFieldExtractU { base: src, offset: off, count: c8 });
+                    let lt10 = self.bool_u(IrOp::CmpLtU(sel, c10));
+                    let ssrc = self.u32_op(IrOp::Select { cond: lt10, if_true: low, if_false: high });
+                    let s1 = self.u32_op(IrOp::BitAnd(sel, c1));
+                    let s1s = self.u32_op(IrOp::Shl(s1, sh4));
+                    let soff = self.u32_op(IrOp::IAdd(s1s, c15));
+                    let sign = self.u32_op(IrOp::BitFieldExtractS { base: ssrc, offset: soff, count: c1 });
+                    let eq12 = self.bool_u(IrOp::CmpEq(sel, c12));
+                    let ffc = self.const_u32(0xff);
+                    let fill = self.u32_op(IrOp::Select { cond: eq12, if_true: self.zero_u32, if_false: ffc });
+                    let lt12 = self.bool_u(IrOp::CmpLtU(sel, c12));
+                    let rest = self.u32_op(IrOp::Select { cond: lt12, if_true: sign, if_false: fill });
+                    let c8b = self.const_u32(8);
+                    let lt8 = self.bool_u(IrOp::CmpLtU(sel, c8b));
+                    let b = self.u32_op(IrOp::Select { cond: lt8, if_true: byte, if_false: rest });
+                    result = if i == 0 {
+                        b
+                    } else {
+                        self.u32_op(IrOp::BitFieldInsert { base: result, insert: b, offset: ci, count: c8 })
+                    };
+                }
+                self.write_operand(&inst.dst, result);
                 Ok(())
             }
             Opcode::VSadU32 => {
