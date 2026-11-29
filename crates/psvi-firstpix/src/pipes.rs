@@ -42,6 +42,9 @@ pub fn store_keys(store: &Store) -> Result<HashMap<u64, GraphicsPipelineKey>, Er
 pub struct Pipes {
     compiler: StoreCompiler,
     built: HashMap<PipelineRequest, Arc<BuiltPipeline>>,
+    dev: Arc<PipelineDevice>,
+    /// Stage modules of the built pipelines by (stage, guest wave, required subgroup size).
+    subgroup: std::collections::BTreeMap<(String, u32, Option<u32>), u32>,
 }
 
 impl Pipes {
@@ -51,7 +54,7 @@ impl Pipes {
         spirv_override: Option<std::path::PathBuf>,
         translator: Option<Box<dyn psvi_compile::translate::ModuleTranslator>>,
     ) -> Result<Self, Error> {
-        let mut compiler = StoreCompiler::new(dev, store, DriverCacheConfig::default())
+        let mut compiler = StoreCompiler::new(Arc::clone(&dev), store, DriverCacheConfig::default())
             .map_err(|e| Error::Stage(format!("store compiler: {e}")))?;
         if let Some(d) = spirv_override {
             compiler = compiler.with_spirv_override(d);
@@ -62,6 +65,8 @@ impl Pipes {
         Ok(Self {
             compiler,
             built: HashMap::new(),
+            dev,
+            subgroup: std::collections::BTreeMap::new(),
         })
     }
 
@@ -80,8 +85,37 @@ impl Pipes {
                 .compile(&req, BuildMode::Optimized)
                 .map_err(|e| Error::Stage(format!("pipeline: {e:?}")))?,
         );
+        for m in &p.modules {
+            let f = &m.facts;
+            let need = psvi_pipeline::vk::required_subgroup_size(self.dev.info(), f.stage, f.wave_size);
+            *self
+                .subgroup
+                .entry((format!("{:?}", f.stage), f.wave_size, need))
+                .or_default() += 1;
+        }
         self.built.insert(req, Arc::clone(&p));
         Ok(p)
+    }
+
+    /// One line: stage modules of the built pipelines by stage, guest wave and the required
+    /// subgroup size their pipeline was created with (`none`: the driver chooses).
+    #[must_use]
+    pub fn subgroup_line(&self) -> String {
+        let parts: Vec<String> = self
+            .subgroup
+            .iter()
+            .map(|((st, w, n), c)| {
+                format!(
+                    "{st} wave{w} -> {}: {c}",
+                    n.map_or_else(|| "none".to_string(), |n| n.to_string())
+                )
+            })
+            .collect();
+        format!(
+            "SUBGROUP: stage modules of {} built pipelines: {}",
+            self.built.len(),
+            parts.join(", ")
+        )
     }
 }
 

@@ -80,6 +80,12 @@ pub struct PassOp {
     /// counts), read when the op executes (command-processor semantics); the op is resolved as
     /// the direct variant.
     pub cp_read_args: Option<u64>,
+    /// Capture call of the op's submission (its release-time memory).
+    pub call: u32,
+    /// Guest addresses (dword aligned) the op's final walks loaded (`--gpu-resolve` only).
+    pub loads: Vec<u64>,
+    /// The walk ran on words the run's own GPU produced (`--gpu-resolve`).
+    pub run_data: bool,
 }
 
 /// The image heap during the drive: the mirror answers every heap acquisition again (a re-walk
@@ -387,6 +393,7 @@ pub fn drive<'c>(
     resolve_prefix: bool,
     heap: Option<&HeapDrive<'_>>,
     late_memory: bool,
+    run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
 ) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
     // ---- scan ----
@@ -520,6 +527,10 @@ pub fn drive<'c>(
             .map(|f| f.end_call.saturating_sub(1))
             .unwrap_or(cap.num_calls().saturating_sub(1))
     });
+    if run_words.is_some() {
+        stage.verify = true; // walker load addresses: GPU-dependent resolve at execution time
+    }
+    let (mut run_ops, mut run_late) = (0u64, 0u64);
     if let Some(at) = late_at {
         stage.verify = true; // walker load addresses (`load_addrs`)
         notes.push(format!(
@@ -648,6 +659,25 @@ pub fn drive<'c>(
                 next_cp += 1;
             }
         }
+        // Words the run's own GPU produced for this op's walk (read back at a deferral point of
+        // an earlier process of the same run, `--gpu-resolve`): written over the release-time
+        // memory for this op only.
+        let mut pre_saved: Vec<(u64, [u8; 4])> = Vec::new();
+        let run_data = target
+            .and_then(|o| run_words.and_then(|r| r.get(&o)))
+            .is_some_and(|ws| {
+                for &(a, v) in ws {
+                    let mut x = [0u8; 4];
+                    if map.read(a, &mut x) {
+                        pre_saved.push((a, x));
+                        map.write(a, &v.to_le_bytes());
+                    }
+                }
+                true
+            });
+        if run_data {
+            run_ops += 1;
+        }
         let reader = MapReader(&map);
         let load = |a| map.guard_load(a);
         let inp = OpInput {
@@ -681,8 +711,12 @@ pub fn drive<'c>(
         let has_reference = target
             .and_then(|o| oracle_ops.get(o as usize))
             .is_some_and(|r| r.slots.iter().any(|s| s.present() && s.module_id != 0));
+        if gpu_dependent && run_data {
+            run_late += 1;
+        }
         if gpu_dependent
             && has_reference
+            && !run_data
             && let Some(at) = late_at
         {
             used_late = true;
@@ -1132,7 +1166,22 @@ pub fn drive<'c>(
                 Err(e) => notes.push(format!("indirect proof: op {ord}: walker guard: {e}")),
             }
         }
+        // Every address the final walks loaded (dword aligned), for the execution-time check.
+        let mut loads: Vec<u64> = if run_words.is_some() {
+            out.stages
+                .iter()
+                .filter_map(|st| st.walk.as_ref().and_then(|w| w.as_ref().ok()))
+                .flat_map(|w| w.load_addrs.iter().map(|a| a & !3))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        loads.sort_unstable();
+        loads.dedup();
         for &(a, x) in saved.iter().rev() {
+            map.write(a, &x);
+        }
+        for &(a, x) in pre_saved.iter().rev() {
             map.write(a, &x);
         }
         let Some(ordinal) = target else {
@@ -1177,6 +1226,9 @@ pub fn drive<'c>(
             late_oracle_pick,
             live,
             cp_read_args,
+            call: op.call,
+            loads,
+            run_data,
         });
     }
     if let (Some(h), Some(_)) = (heap, heap_batch)
@@ -1211,6 +1263,12 @@ pub fn drive<'c>(
     if late_at.is_some() {
         notes.push(format!(
             "late memory: {late_used} GPU-dependent ops resolved again, {late_changed} of them changed (modules or bindings), {late_picks} with the memory point chosen by the reference's module (oracle-assisted)"
+        ));
+    }
+    if let Some(r) = run_words {
+        notes.push(format!(
+            "gpu-resolve: {run_ops} ops resolved on words the run's own GPU produced ({} words; {run_late} of them GPU-dependent: late memory not used for them)",
+            r.values().map(Vec::len).sum::<usize>()
         ));
     }
     out_ops.sort_by_key(|o| o.ordinal);

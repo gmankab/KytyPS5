@@ -720,6 +720,7 @@ fn main() -> ExitCode {
             batch_of: &heap_batch_of,
         }),
         true,
+        None,
     ) {
         Ok(d) => d,
         Err(e) => return fail("drive", e.to_string()),

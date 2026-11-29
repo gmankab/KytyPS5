@@ -104,3 +104,29 @@ that and have NOT run on the GPU; neither has the contract path itself beyond pa
   last pass is not repeated.
 - `--frame F --pass N`: the frame's passes up to N only. `PSVI_FP_EXCLUDE_PASSES=a,b` (frame
   mode): passes kept off the GPU (one that hung the ring); their dependants are upstream-missing.
+
+## Your own capture: the minimal command sequence (2026-11-29, FRAME8)
+
+Build (the translator library comes from the emulator build; without it the harness exits with
+"built against the stub"):
+
+    export KYTY_SHADER_LIB_DIR=<emulator build dir> KYTY_SHADER_INCLUDE_DIR=<emulator src>/src/graphics/shader_capi
+    cargo build --release -p psvi-trace -p psvi-firstpix
+
+Inputs: a capture directory (with `oracle/`, written by the emulator's capture mode) and the
+shader store of the same run (`PSVI_SHADER_STORE=<..>/_PipelineCache`).
+
+1. Convert the capture to a trace (once):
+   `psvi-trace convert --capture $CAP --out $TRACE`
+2. List the golden passes: `psvi-firstpix --trace $TRACE --oracle $CAP/oracle --list`
+3. CPU only, no Vulkan device: how many passes of frame 0 PSVI can prepare, what is refused
+   and why (skip reasons, upstream-missing, blockers):
+   `psvi-firstpix --trace $TRACE --oracle $CAP/oracle --capture $CAP --frame 0 --no-gpu --out out-nogpu`
+   (the `PROGRESS` and meter lines at the end are the pass count).
+4. On the GPU: `PSVI_ALLOW_REAL_GPU=1 psvi-firstpix ... --frame 0 --out out-gpu`; add
+   `--pass N` to stop after pass N, `--split-ops 8` to make a hang name its ops
+   (`out-gpu/presubmit.log`). Pictures: `out-gpu/passNNN-*__left-reference_middle-PSVI_right-diff.png`.
+
+Validation is on by default. Without `VK_LAYER_KHRONOS_validation` installed (Arch:
+`vulkan-validation-layers`) the run prints a WARNING and continues without it;
+`--no-validation` turns it off explicitly (also for timing with `--repeat`).

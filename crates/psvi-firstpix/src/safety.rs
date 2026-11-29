@@ -23,8 +23,16 @@ pub const MAX_TOTAL_GROUPS: u64 = 1 << 22;
 
 /// Kernel-log lines that report a ring timeout, GPU reset or wedged GPU in the last 2 minutes.
 pub fn kernel_hits() -> Vec<String> {
+    kernel_hits_since(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+}
+
+/// Kernel-log GPU trouble lines since `since`.
+pub fn kernel_hits_since(since: std::time::SystemTime) -> Vec<String> {
+    let at = since
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let Ok(out) = Command::new("journalctl")
-        .args(["-k", "--since", "-2 min", "--no-pager"])
+        .args(["-k", "--since", &format!("@{at}"), "--no-pager"])
         .output()
     else {
         return vec!["journalctl could not run".into()];

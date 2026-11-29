@@ -308,6 +308,7 @@ pub fn run(
     cfg: &RunConfig,
 ) -> Result<RunReport, Error> {
     let mut rep = RunReport::default();
+    let run_start = std::time::SystemTime::now();
     let pass = gold::pass(trace, cfg.pass)
         .ok_or_else(|| Error::Input(format!("no golden pass {}", cfg.pass)))?
         .clone();
@@ -358,7 +359,9 @@ pub fn run(
         None
     } else {
         if cfg.real_gpu {
-            let h = safety::kernel_hits();
+            // A reset still settling (last 15 s) refuses the start; an older one (e.g. this
+            // worker's previous run) does not block iteration.
+            let h = safety::kernel_hits_since(run_start - std::time::Duration::from_secs(15));
             if !h.is_empty() {
                 return Err(Error::Stage(format!(
                     "kernel log reports GPU trouble before the run, not starting: {h:?}"
@@ -368,30 +371,45 @@ pub fn run(
         // Robust buffer/image access as the reference's device enables it (out-of-range reads
         // give zero, e.g. page-table entries past the table this harness sizes to the frame's
         // pages).
-        let ctx = Context::with_options(
-            &ContextConfig {
-                app_name: "psvi-firstpix".into(),
-                policy: if cfg.real_gpu {
-                    DevicePolicy::RealGpuIfAllowed
-                } else {
-                    DevicePolicy::CpuOnly
+        let open = |validation: bool| {
+            Context::with_options(
+                &ContextConfig {
+                    app_name: "psvi-firstpix".into(),
+                    policy: if cfg.real_gpu {
+                        DevicePolicy::RealGpuIfAllowed
+                    } else {
+                        DevicePolicy::CpuOnly
+                    },
+                    validation,
+                    print_validation: true,
+                    sync_validation: false,
                 },
-                validation: cfg.validation,
-                print_validation: true,
-                sync_validation: false,
-            },
-            &psvi_vk::DeviceOptions {
-                robust_buffer_access2: true,
-                robust_image_access2: true,
-                ..Default::default()
-            },
-        )
+                &psvi_vk::DeviceOptions {
+                    robust_buffer_access2: true,
+                    robust_image_access2: true,
+                    ..Default::default()
+                },
+            )
+        };
+        // Validation is on by default; without the Khronos layer installed the run continues
+        // without it (said loudly) instead of failing at once.
+        let mut validation = cfg.validation;
+        let ctx = match open(validation) {
+            Err(psvi_vk::VkError::MissingValidationLayer) => {
+                validation = false;
+                let w = "WARNING: VK_LAYER_KHRONOS_validation is not installed (package vulkan-validation-layers or the LunarG SDK); running WITHOUT validation (pass --no-validation to silence this)";
+                eprintln!("{w}");
+                rep.line(w.to_string());
+                open(false)
+            }
+            r => r,
+        }
         .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
         rep.line(format!(
             "device: {} ({}), validation {}, mesh shaders {}",
             ctx.caps().device_name,
             ctx.caps().driver_name,
-            cfg.validation,
+            validation,
             ctx.mesh_shader().is_some()
         ));
         if cfg.real_gpu && ctx.caps().is_cpu {
@@ -447,6 +465,26 @@ pub fn run(
             chain_ops.end
         ));
     }
+    // `PSVI_FP_GPU_RESOLVE=<file>`: GPU-dependent resolve from the run's own GPU data. The file
+    // holds words ("ordinal address value", hex) an earlier process of the same run read back
+    // from its arena at a deferral point; the drive walks those ops on them.
+    let gpu_resolve: Option<PathBuf> = std::env::var_os("PSVI_FP_GPU_RESOLVE").map(PathBuf::from);
+    let run_words: Option<std::collections::HashMap<u64, Vec<(u64, u32)>>> = gpu_resolve.as_ref().map(|f| {
+        let mut m: std::collections::HashMap<u64, Vec<(u64, u32)>> = std::collections::HashMap::new();
+        for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+            let v: Vec<&str> = l.split_whitespace().collect();
+            if let [o, a, w] = v[..]
+                && let (Ok(o), Ok(a), Ok(w)) = (o.parse::<u64>(), u64::from_str_radix(a, 16), u32::from_str_radix(w, 16))
+            {
+                let e = m.entry(o).or_default();
+                match e.iter_mut().find(|x| x.0 == a) {
+                    Some(x) => x.1 = w,
+                    None => e.push((a, w)),
+                }
+            }
+        }
+        m
+    });
     let driven = crate::drive::drive(
         cap,
         &oracle.ops,
@@ -458,6 +496,7 @@ pub fn run(
             batch_of: &heap_batch_of,
         }),
         cfg.late_memory,
+        run_words.as_ref(),
     )?;
     rep.line(format!(
         "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
@@ -831,9 +870,61 @@ pub fn run(
             .position(|c| c.ops().contains(&ord))
             .unwrap_or(chain.len().saturating_sub(1))
     };
+    // Flattened SRT words of every resolved stage against the reference's (oracle snapshots):
+    // a difference means resolve's walk read other memory than the reference's did (e.g. a
+    // descriptor table the GPU writes earlier in the frame, which the CPU walk cannot see).
+    let srt_diff: std::collections::HashMap<u64, String> = {
+        let mut flat: std::collections::HashMap<(u64, u32), Vec<u32>> = std::collections::HashMap::new();
+        if let Ok(b) = oracle.snapshot_bytes() {
+            let _ = psvi_oracle::for_each_snapshot(&b, |s| {
+                if let Ok(c) = s.decode_core() {
+                    flat.insert((s.op, s.slot), c.flat);
+                }
+            });
+        }
+        let mut out = std::collections::HashMap::new();
+        let (mut cmp, mut per_pass) = (0u32, std::collections::BTreeMap::<u32, u32>::new());
+        for po in &driven.ops {
+            let Some(r) = &po.resolved else { continue };
+            for sb in &r.stages {
+                let Some(f) = flat.get(&(po.ordinal, u32::from(sb.slot))) else { continue };
+                cmp += 1;
+                if f.as_slice() != sb.flat_srt.as_slice() {
+                    let i = f.iter().zip(&sb.flat_srt).position(|(a, b)| a != b).unwrap_or(f.len().min(sb.flat_srt.len()));
+                    *per_pass.entry(chain[chain_of(po.ordinal)].pass).or_default() += 1;
+                    out.entry(po.ordinal).or_insert_with(|| format!(
+                        "slot {} flat SRT differs from the reference's at word {i} of {}/{} (ours {:x?}, reference {:x?}){}",
+                        sb.slot,
+                        sb.flat_srt.len(),
+                        f.len(),
+                        &sb.flat_srt[i..sb.flat_srt.len().min(i + 6)],
+                        &f[i.min(f.len())..f.len().min(i + 6)],
+                        if po.late { ", GPU-dependent walk" } else { "" }
+                    ));
+                }
+            }
+        }
+        rep.line(format!(
+            "SRT vs REFERENCE: {cmp} resolved stages compared with the oracle's flattened SRT, {} ops differ; per pass {per_pass:?}",
+            out.len()
+        ));
+        let mut v: Vec<_> = out.iter().collect();
+        v.sort();
+        for (o, d) in v.iter().take(40) {
+            rep.line(format!("  SRT op {o}: {d}"));
+        }
+        out
+    };
+    let srt_strict = std::env::var_os("PSVI_FP_SRT_STRICT").is_some();
     for po in &driven.ops {
         let ci0 = chain_of(po.ordinal);
         if skipped[ci0].is_some() {
+            continue;
+        }
+        if srt_strict && let Some(d) = srt_diff.get(&po.ordinal) {
+            rep.line(format!("  pass {} skipped (assisted): op {}: {d}", chain[ci0].pass, po.ordinal));
+            skipped[ci0] = Some(format!("op {}: {d}", po.ordinal));
+            preps.retain(|p| p.chain != ci0);
             continue;
         }
         if cfg.omit_ops.iter().any(|&(a, b)| (a..=b).contains(&po.ordinal)) {
@@ -2064,6 +2155,91 @@ pub fn run(
             }
         }
     }
+    // `PSVI_FP_PASSES_FROM_CAPTURE=a,b,...` (frame mode, shortcut): passes kept off the GPU whose
+    // side effects come from the capture instead: the buffer ranges they write start, before the
+    // next pass, from the capture's memory at `PSVI_FP_GPU_MEMORY_CALL` (the emulator's
+    // write-back of GPU-owned memory), their render targets from golden end images. Their
+    // dependants run (assisted) when every output is covered; readers of an uncovered output
+    // (page-table writes, storage images that are no golden target, unreadable ranges) stay
+    // upstream-missing.
+    let from_capture: Vec<usize> = if cfg.frame.is_some()
+        && let Ok(v) = std::env::var("PSVI_FP_PASSES_FROM_CAPTURE")
+    {
+        let ps: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (0..chain.len()).filter(|ci| ps.contains(&chain[*ci].pass)).collect()
+    } else {
+        Vec::new()
+    };
+    let fc_call: Option<u32> = std::env::var("PSVI_FP_GPU_MEMORY_CALL")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    if !from_capture.is_empty() && fc_call.is_none() {
+        return Err(Error::Input(
+            "PSVI_FP_PASSES_FROM_CAPTURE needs PSVI_FP_GPU_MEMORY_CALL (the capture call whose memory holds the written-back outputs)".into(),
+        ));
+    }
+    // Per from-capture chain pass: covered buffer ranges, and the uncovered writes.
+    let mut fc_covered: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
+    let mut fc_uncovered: Vec<(usize, u64, crate::upstream::Touch)> = Vec::new();
+    if let Some(c) = fc_call
+        && !from_capture.is_empty()
+    {
+        let late = cap.memory_at(c);
+        let mut tmp = vec![0u8; 1 << 20];
+        for &ci in &from_capture {
+            refused.push((
+                ci,
+                format!("from capture (PSVI_FP_PASSES_FROM_CAPTURE: buffer outputs from the capture's memory at call {c}, targets from golden)"),
+            ));
+            let tgt: Vec<u64> = all_targets
+                .iter()
+                .filter(|(k, _)| *k == ci)
+                .map(|(_, t)| t.guest_address)
+                .collect();
+            let mut cov: Vec<(u64, u64)> = Vec::new();
+            for po in driven.ops.iter().filter(|po| chain_of(po.ordinal) == ci) {
+                let Some(seg) = po.contract.as_ref() else { continue };
+                for w in crate::upstream::touches(ci, po.ordinal, seg).writes {
+                    let ok = match w {
+                        crate::upstream::Touch::Range { address, image: true, .. } => tgt.contains(&address),
+                        crate::upstream::Touch::Range { address, bytes, image: false } => {
+                            let mut o = 0u64;
+                            let mut ok = true;
+                            while o < bytes && ok {
+                                let n = (bytes - o).min(tmp.len() as u64) as usize;
+                                ok = late.read(address + o, &mut tmp[..n]).is_ok();
+                                o += n as u64;
+                            }
+                            if ok && !cov.contains(&(address, bytes)) {
+                                cov.push((address, bytes));
+                            }
+                            ok
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        fc_uncovered.push((ci, po.ordinal, w));
+                    }
+                }
+            }
+            let l = format!(
+                "PASS {} FROM CAPTURE (shortcut): {} written buffer ranges ({} MiB) from the capture's memory at call {c}, targets from golden; {} outputs NOT covered{}",
+                chain[ci].pass,
+                cov.len(),
+                cov.iter().map(|r| r.1).sum::<u64>() >> 20,
+                fc_uncovered.iter().filter(|u| u.0 == ci).count(),
+                fc_uncovered
+                    .iter()
+                    .filter(|u| u.0 == ci)
+                    .take(8)
+                    .map(|(_, o, w)| format!(" [op {o}: {w:?}]"))
+                    .collect::<String>()
+            );
+            rep.line(l.clone());
+            rep.assist(l);
+            fc_covered.push((ci, cov));
+        }
+    }
     for (ci, e) in refused {
         if skipped[ci].is_none() {
             rep.line(format!("  pass {} skipped (assisted): {e}", chain[ci].pass));
@@ -2100,7 +2276,7 @@ pub fn run(
     // page-table range that a skipped pass (or an upstream-missing one) should have written are
     // not rendered ("upstream-missing"): they would run on inputs nobody produced.
     if cfg.frame.is_some() {
-        let touches: Vec<crate::upstream::OpTouches> = driven
+        let mut touches: Vec<crate::upstream::OpTouches> = driven
             .ops
             .iter()
             .filter_map(|po| {
@@ -2109,6 +2285,11 @@ pub fn run(
                     .map(|seg| crate::upstream::touches(chain_of(po.ordinal), po.ordinal, seg))
             })
             .collect();
+        // From-capture passes lose only their uncovered outputs.
+        for t in touches.iter_mut().filter(|t| from_capture.contains(&t.pass)) {
+            let (p, o) = (t.pass, t.op);
+            t.writes.retain(|w| fc_uncovered.iter().any(|u| u.0 == p && u.1 == o && u.2 == *w));
+        }
         let roots: Vec<bool> = skipped.iter().map(Option::is_some).collect();
         let missing = crate::upstream::upstream_missing(chain.len(), &touches, &roots);
         let mut n_missing = 0;
@@ -2220,6 +2401,9 @@ pub fn run(
             }
             if t {
                 img.extend(targets);
+                if let Some((_, cov)) = fc_covered.iter().find(|f| f.0 == ci) {
+                    bufs.extend(cov.iter().copied());
+                }
                 for p in &ops {
                     for (v, _) in &p.views {
                         if textures.views[*v].storage {
@@ -2325,6 +2509,116 @@ pub fn run(
             ));
         }
     }
+    // Diagnostic `PSVI_FP_INPUT_SOURCES=lo-hi` (oracle ordinals): where every buffer an op of
+    // the range reads gets its bytes from: an earlier op of this run (GPU-produced in the run),
+    // the GPU-owned overlay (a range some op of the run writes, no earlier writer), or the CPU
+    // memory at the op's release; for the last, whether the capture's bytes change between the
+    // op's call and the overlay call (`PSVI_FP_GPU_MEMORY_CALL`, else the capture end): such a
+    // range was produced by someone the run does not replay (STALE: the next hang candidate).
+    if let Some((lo, hi)) = std::env::var("PSVI_FP_INPUT_SOURCES").ok().and_then(|v| {
+        let (a, b) = v.split_once('-')?;
+        Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+    }) {
+        let overlay = std::env::var("PSVI_FP_GPU_MEMORY_CALL")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let later_call = overlay.unwrap_or(cap.num_calls().saturating_sub(1));
+        let calls: std::collections::HashMap<u64, (u32, Option<u64>)> = driven
+            .ops
+            .iter()
+            .map(|o| (o.ordinal, (o.call, o.cp_read_args)))
+            .collect();
+        let mut mems: std::collections::HashMap<u32, psvi_capture::GuestMemory<'_>> = std::collections::HashMap::new();
+        let late_mem = cap.memory_at(later_call);
+        let (mut n_run, mut n_overlay, mut n_stale, mut n_cpu, mut n_wild) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let diff = |a: &psvi_capture::GuestMemory<'_>, b: &psvi_capture::GuestMemory<'_>, g: u64, n: u64| -> Option<u64> {
+            let mut d = 0u64;
+            let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+            let mut o = 0u64;
+            while o < n {
+                let k = (n - o).min(1 << 20) as usize;
+                a.read(g + o, &mut x[..k]).ok()?;
+                b.read(g + o, &mut y[..k]).ok()?;
+                d += x[..k].iter().zip(&y[..k]).filter(|(p, q)| p != q).count() as u64;
+                o += k as u64;
+            }
+            Some(d)
+        };
+        rep.line(format!(
+            "INPUT SOURCES ops {lo}..={hi} (later memory: call {later_call}{})",
+            if overlay.is_some() { ", the GPU-owned overlay" } else { ", capture end; no overlay" }
+        ));
+        for (pi, p) in preps.iter().enumerate() {
+            if p.ordinal < lo || p.ordinal > hi {
+                continue;
+            }
+            let (call, cp_args) = calls.get(&p.ordinal).copied().unwrap_or((0, None));
+            let mem = mems.entry(call).or_insert_with(|| cap.memory_at(call));
+            let mut items: Vec<(u64, u64, &str)> = p
+                .buffers
+                .iter()
+                .filter(|b| b.read || !b.written)
+                .map(|b| (b.guest, b.bytes, if b.written { "rw" } else { "r" }))
+                .collect();
+            if let Some(a) = cp_args {
+                items.push((a, 12, "thread-dims"));
+            }
+            if let Some(g) = &p.guard {
+                items.push((g.source.0, g.source.1, "indirect"));
+            }
+            let mut parts = Vec::new();
+            for (g, n, kind) in items {
+                let earlier: Vec<u64> = preps[..pi]
+                    .iter()
+                    .filter(|q| q.writes(g, n))
+                    .map(|q| q.ordinal)
+                    .collect();
+                let src = if let Some(&w) = earlier.last() {
+                    n_run += 1;
+                    let wild = preps[..pi].iter().filter(|q| q.writes(g, n)).all(|q| q.writes_memory);
+                    if wild {
+                        n_wild += 1;
+                    }
+                    format!("run op {w}{} ({} writers)", if wild { " via page table only" } else { "" }, earlier.len())
+                } else if let Some(q) = preps.iter().find(|q| q.writes(g, n) && !q.writes_memory) {
+                    if overlay.is_some() {
+                        n_overlay += 1;
+                        format!("overlay (first in-run writer op {})", q.ordinal)
+                    } else {
+                        n_stale += 1;
+                        format!("STALE: GPU-owned (in-run writer op {} comes later), capture bytes", q.ordinal)
+                    }
+                } else {
+                    match diff(mem, &late_mem, g, n.min(256 << 20)) {
+                        Some(0) => {
+                            n_cpu += 1;
+                            "cpu (unchanged up to the later call)".to_string()
+                        }
+                        Some(d) => {
+                            n_stale += 1;
+                            format!("STALE?: cpu bytes, {d} bytes change by call {later_call} with no in-run writer")
+                        }
+                        None => {
+                            n_stale += 1;
+                            "UNREADABLE in the capture".to_string()
+                        }
+                    }
+                };
+                parts.push(format!("{kind} {g:#x}+{n:#x}: {src}"));
+            }
+            rep.line(format!(
+                "  op {} (call {call}, program {:016x}{}{}): {}",
+                p.ordinal,
+                p.program,
+                if p.page_table { ", page-table reads" } else { "" },
+                if p.writes_memory { ", page-table writes" } else { "" },
+                parts.join("; ")
+            ));
+        }
+        rep.line(format!(
+            "INPUT SOURCES summary: {n_run} from earlier ops of the run ({n_wild} only through page-table writers), {n_overlay} overlay, {n_cpu} cpu unchanged, {n_stale} STALE/unreadable"
+        ));
+    }
     if cfg.no_gpu {
         rep.line("--no-gpu: CPU preparation only (no device created)".to_string());
         for (ci, c) in chain.iter().enumerate() {
@@ -2399,6 +2693,7 @@ pub fn run(
                 slots.push(p.req.clone());
             }
         }
+        rep.line(pipes.subgroup_line());
 
         let mut res = ResourceTable::new();
         let mut keep_bufs: Vec<Buffer> = Vec::new();
@@ -3217,6 +3512,48 @@ pub fn run(
         // batch again, so they must outlive it (dropping them made the repeat copy into freed
         // memory: a GPU fault at address 0 in "repeat timing run 2").
         let mut last_bufs: Vec<Buffer> = Vec::new();
+        // GPU-dependent resolve (`PSVI_FP_GPU_RESOLVE`): the first op whose walk loaded words an
+        // earlier rendered op of this run writes, and which the run-words file does not hold
+        // yet, is a deferral point: the run stops before it, reads those words back from the
+        // arena and appends them (with every later op's such words whose writers all ran before
+        // it) to the file; the next process resolves on them. Never words of an op that did not
+        // render (only rendered ops are writers).
+        let mut deferral: Option<(usize, u64)> = None;
+        let mut needs: Vec<(usize, Vec<(u64, usize)>)> = Vec::new();
+        if let Some(rw) = &run_words {
+            let by_ord: std::collections::HashMap<u64, &crate::drive::PassOp> =
+                driven.ops.iter().map(|o| (o.ordinal, o)).collect();
+            // Written ranges in execution order: (prep index, start, end).
+            let mut wr: Vec<(usize, u64, u64)> = Vec::new();
+            for (i, p) in preps.iter().enumerate() {
+                let have = rw.get(&p.ordinal);
+                let mut nd: Vec<(u64, usize)> = Vec::new();
+                if let Some(po) = by_ord.get(&p.ordinal) {
+                    for &a in &po.loads {
+                        if have.is_some_and(|h| h.iter().any(|x| x.0 == a)) {
+                            continue;
+                        }
+                        // The last earlier writer of the word.
+                        if let Some(&(j, _, _)) = wr.iter().rev().find(|(_, s0, e0)| a >= *s0 && a + 4 <= *e0) {
+                            nd.push((a, j));
+                        }
+                    }
+                }
+                if !nd.is_empty() {
+                    if deferral.is_none() {
+                        deferral = Some((i, p.ordinal));
+                    }
+                    needs.push((i, nd));
+                }
+                wr.extend(p.buffers.iter().filter(|b| b.written).map(|b| (i, b.guest, b.guest + b.bytes)));
+            }
+            rep.line(format!(
+                "GPU-RESOLVE: {} ops resolved on run words; {} ops load words an earlier op of the run writes and are not covered yet{}",
+                preps.iter().filter(|p| by_ord.get(&p.ordinal).is_some_and(|o| o.run_data)).count(),
+                needs.len(),
+                deferral.map_or(String::new(), |(_, o)| format!("; deferral point before op {o}"))
+            ));
+        }
         for ci in 0..chain.len() {
             let cp = &chain[ci];
             if cfg.validation {
@@ -4022,6 +4359,42 @@ pub fn run(
                 );
                 readbacks.push(rb);
             }
+            // From-capture passes before this one: their written buffer ranges, where the arena
+            // holds a copy, take the capture's bytes at the overlay call (once, before the first
+            // later batch; earlier batches completed).
+            for (e, cov) in fc_covered.iter_mut() {
+                if *e >= ci || cov.is_empty() {
+                    continue;
+                }
+                let late = cap.memory_at(fc_call.unwrap_or(0));
+                let (mut nb, mut nr) = (0u64, 0u64);
+                for &(g, n) in cov.iter() {
+                    for &(a, len, off) in arena.guest_copies().to_vec().iter() {
+                        let (s0, e0) = (g.max(a), (g + n).min(a + len));
+                        if s0 >= e0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u8; (e0 - s0) as usize];
+                        if late.read(s0, &mut buf).is_err() {
+                            continue;
+                        }
+                        let o = off + (s0 - a);
+                        keep_bufs[arena_buf]
+                            .write(o, &buf)
+                            .map_err(|x| Error::Stage(format!("arena from-capture write: {x}")))?;
+                        arena.bytes[o as usize..o as usize + buf.len()].copy_from_slice(&buf);
+                        nb += buf.len() as u64;
+                        nr += 1;
+                    }
+                }
+                plog.note(&format!(
+                    "pass {} outputs from the capture (call {}): {nr} arena pieces, {nb} bytes, before pass {}",
+                    chain[*e].pass,
+                    fc_call.unwrap_or(0),
+                    cp.pass
+                ));
+                cov.clear();
+            }
             // Memory as of the pass's first op: CPU / CP changes since the version applied are
             // written into the arena copies (the previous batch completed: host writes are
             // safe); only the bytes that changed between the two versions, so GPU writes of
@@ -4146,9 +4519,49 @@ pub fn run(
                     cp_reads: &cp_reads,
                     ordinals: &op_ords,
                     timeout: range_timeout,
+                    stop_before: deferral.map(|d| d.1),
                 },
                 Some(&mut keep_bufs[arena_buf]),
             )?;
+            if bo.stopped && let Some((di, dord)) = deferral {
+                // Read back the words: the deferral op's, and every later op's whose last
+                // earlier writer ran before the deferral op.
+                let mut lines = String::new();
+                let (mut words, mut ops_n) = (0usize, 0usize);
+                for (i, nd) in &needs {
+                    let take: Vec<u64> = nd.iter().filter(|(_, j)| *j < di).map(|x| x.0).collect();
+                    if take.is_empty() {
+                        continue;
+                    }
+                    ops_n += 1;
+                    let ord = preps[*i].ordinal;
+                    for a in take {
+                        let Some(off) = arena.find_guest(a, 4) else { continue };
+                        let b = keep_bufs[arena_buf]
+                            .read(off, 4)
+                            .map_err(|e| Error::Stage(format!("gpu-resolve read: {e}")))?;
+                        let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        lines.push_str(&format!("{ord} {a:x} {w:x}\n"));
+                        words += 1;
+                    }
+                }
+                if let Some(f) = &gpu_resolve {
+                    use std::io::Write;
+                    let mut fh = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(f)
+                        .map_err(|e| Error::Stage(format!("gpu-resolve file: {e}")))?;
+                    fh.write_all(lines.as_bytes())
+                        .map_err(|e| Error::Stage(format!("gpu-resolve file: {e}")))?;
+                }
+                let l = format!(
+                    "GPU-RESOLVE DEFERRED before op {dord} (pass {}): {words} words of {ops_n} ops read back from the run's arena; run again to resolve on them",
+                    cp.pass
+                );
+                rep.line(l.clone());
+                return Err(Error::Stage(l));
+            }
             let fr = &bo.fr;
             plan_ns += bo.plan_ns;
             if let (Some(h), Ok(mut m)) = (gpu_heap.as_mut(), mirror.lock()) {
@@ -4213,7 +4626,7 @@ pub fn run(
                 )));
             }
             if cfg.real_gpu && frame_mode {
-                let h = safety::kernel_hits();
+                let h = safety::kernel_hits_since(run_start);
                 if !h.is_empty() {
                     return Err(Error::Stage(format!(
                         "kernel log reports GPU trouble after pass {} (in flight): {h:?}",
@@ -4519,7 +4932,7 @@ pub fn run(
     rep.line(format!("validation errors: {}", rep.validation_errors));
     drop(ctx);
     if cfg.real_gpu {
-        let h = safety::kernel_hits();
+        let h = safety::kernel_hits_since(run_start);
         if !h.is_empty() {
             return Err(Error::Stage(format!(
                 "kernel log reports GPU trouble after the run (pass {} in flight): {h:?}",
@@ -4720,11 +5133,15 @@ struct BatchOut {
     plan_ns: u64,
     /// Submits the batch was split into.
     chunks: usize,
+    /// Stopped before `Split::stop_before`.
+    stopped: bool,
 }
 
 /// How a batch is cut into submits: every `ops` plan ops (0: no cut) and before every op
 /// whose arguments are read at execution time; one wait per submit (`timeout`).
 struct Split<'a> {
+    /// Stop before the submit holding this oracle op (a GPU-resolve deferral point).
+    stop_before: Option<u64>,
     ops: usize,
     cp_reads: &'a [CpRead],
     /// (plan op, oracle ordinal) of the guest draws and dispatches, ascending.
@@ -4735,6 +5152,7 @@ struct Split<'a> {
 impl Split<'_> {
     fn none() -> Split<'static> {
         Split {
+            stop_before: None,
             ops: 0,
             cp_reads: &[],
             ordinals: &[],
@@ -4824,6 +5242,9 @@ fn submit_batch(
         cuts.extend((split.ops..n).step_by(split.ops));
     }
     cuts.extend(split.cp_reads.iter().map(|c| c.plan_op).filter(|&o| o < n));
+    if let Some(stop) = split.stop_before {
+        cuts.extend(split.ordinals.iter().filter(|x| x.1 == stop).map(|x| x.0));
+    }
     cuts.sort_unstable();
     cuts.dedup();
     let all_ops = std::mem::take(&mut pi.ops);
@@ -4834,13 +5255,16 @@ fn submit_batch(
         times: Vec::new(),
         plan_ns: 0,
         chunks: cuts.len(),
+        stopped: false,
     };
     let mut result = Ok(());
     // Diagnostic (`PSVI_FP_STOP_BEFORE_OP=N`): no submit of the batch from the one holding
     // oracle op N on (the rest of the run sees what the GPU left; dumps still run).
-    let stop_at: Option<u64> = std::env::var("PSVI_FP_STOP_BEFORE_OP")
-        .ok()
-        .and_then(|v| v.parse().ok());
+    let stop_at: Option<u64> = split.stop_before.or_else(|| {
+        std::env::var("PSVI_FP_STOP_BEFORE_OP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
     for (ci, &a) in cuts.iter().enumerate() {
         let b = cuts.get(ci + 1).copied().unwrap_or(n);
         if let Some(stop) = stop_at
@@ -4854,6 +5278,7 @@ fn submit_batch(
                 ci,
                 cuts.len()
             ));
+            out.stopped = true;
             break;
         }
         if let Some(c) = split.cp_reads.iter().find(|c| c.plan_op == a) {

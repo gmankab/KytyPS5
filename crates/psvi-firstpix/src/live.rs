@@ -149,8 +149,8 @@ pub fn indirect_variant(
     })
 }
 
-/// Emits the module of a call-program stage (`st.live_call`) with memory as resolve saw it.
-#[cfg(feature = "call-link-emit")]
+/// Emits the module of a call-program stage (`st.live_call`) with memory as resolve saw it
+/// (psvi-shader's `call_link_emit` is always present: Unsupported with a library below ABI 1.5).
 pub fn emit(
     st: &psvi_resolve::stage::StageResult,
     expected_id: u64,
@@ -231,18 +231,6 @@ pub fn emit(
         facts,
         request,
     })
-}
-
-/// Without the library entry point: always refused.
-#[cfg(not(feature = "call-link-emit"))]
-pub fn emit(
-    _st: &psvi_resolve::stage::StageResult,
-    _expected_id: u64,
-    _map: Option<&psvi_resolve::derive::ShaderMapping>,
-    _mem: &psvi_resolve::resolve::MapReader<'_, '_>,
-    _profile: psvi_shader::HostProfile,
-) -> Result<LiveModule, String> {
-    Err("call-program emission needs feature call-link-emit (library ABI >= 1.5)".into())
 }
 
 /// SPIR-V and pipeline facts of one live module.
