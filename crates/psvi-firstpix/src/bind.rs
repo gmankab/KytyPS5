@@ -337,7 +337,16 @@ pub fn stage_descs(
             ));
         }
         let (off, range, _) = arena.put_guest(bb.range.address, &data);
-        buf_desc[idx as usize] = Some((off, range));
+        // An unaligned guest base binds at the aligned offset below it; the shader adds the
+        // remainder from its memory-offset byte, and the size word covers it (the shared
+        // binding's rule, psvi_record::bind; descriptors.cpp NativeStorageBuffer / RebindBuffers).
+        let adj = off % psvi_record::bind::STORAGE_OFFSET_ALIGN;
+        buf_desc[idx as usize] = Some((off - adj, range + adj));
+        if adj != 0
+            && let Some(w) = shader_data.get_mut(mem_off + idx as usize / 4)
+        {
+            *w |= (adj as u32) << ((idx % 4) * 8);
+        }
         out.buffers.push(BoundBuffer {
             guest: bb.range.address,
             bytes: size,
@@ -346,7 +355,7 @@ pub fn stage_descs(
             read: b.flags & psvi_shader::BUFFER_READ != 0,
         });
         if let Some(w) = shader_data.get_mut(mem_size + idx as usize) {
-            *w = size as u32;
+            *w = (size + adj) as u32;
         }
         // Runtime strides (PackBufferRuntimeStrides).
         if b.packed_stride & RUNTIME_STRIDE != 0 {
