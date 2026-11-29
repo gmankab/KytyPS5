@@ -120,6 +120,6 @@ mod tests {
     #[test]
     fn categories_drop_numbers() {
         assert_eq!(reason_category("op 123: texture 0x80: sampled levels [3] not in the capture"), "texture # sampled levels # not in the capture");
-        assert_eq!(reason_category("slot 0: binding kind address_page_table not wired yet"), "slot #: binding kind address_page_table not wired yet");
+        assert_eq!(reason_category("slot 0: binding kind address_page_table not wired yet"), "slot # binding kind address_page_table not wired yet");
     }
 }
