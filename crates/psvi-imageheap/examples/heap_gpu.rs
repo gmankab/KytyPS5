@@ -27,7 +27,9 @@ use psvi_imageheap::check::{self, Sample};
 use psvi_imageheap::mirror::{
     ELEMENT_MASK, KIND_SHIFT, Mirror, TableSource, TextureInfo, TranslatorClassifier,
 };
-use psvi_imageheap::{ElementView, GpuHeap, HeapConfig, NewElement, Resolved, TextureSource};
+use psvi_imageheap::{
+    ElementView, GpuHeap, HeapConfig, NewElement, Resolved, TextureSource, Unresolved,
+};
 use psvi_shader::{HEAP_ROOT_VALID, ImageHeapRequest};
 use psvi_vk::{Context, ContextConfig, DevicePolicy, vk};
 
@@ -98,18 +100,19 @@ struct CacheSource<'a, 'c> {
 }
 
 impl TextureSource for CacheSource<'_, '_> {
-    fn resolve(&self, e: &NewElement) -> Result<Resolved, String> {
+    fn resolve(&self, e: &NewElement) -> Result<Resolved, Unresolved> {
+        let p = Unresolved::Permanent;
         if !self.wanted.contains(&e.key.dwords) {
-            return Err("not sampled by this check".into());
+            return Err(p("not sampled by this check".into()));
         }
-        let b = element_binding(e)?;
-        let desc = surface_of(&b.image).map_err(|x| x.to_string())?;
-        let layout = surface_layout(&desc).map_err(|x| x.to_string())?;
+        let b = element_binding(e).map_err(p)?;
+        let desc = surface_of(&b.image).map_err(|x| p(x.to_string()))?;
+        let layout = surface_layout(&desc).map_err(|x| p(x.to_string()))?;
         let mut local = self.local.lock().unwrap();
         let v = self
             .tc
             .view(&b, self.mem, 1, &mut local)
-            .map_err(|x| x.to_string())?;
+            .map_err(|x| Unresolved::Later(x.to_string()))?;
         Ok(Resolved {
             view: ElementView::Raw(v),
             layout: vk::ImageLayout::GENERAL,

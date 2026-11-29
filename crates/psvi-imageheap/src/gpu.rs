@@ -51,9 +51,23 @@ pub struct Resolved {
 /// -> 2D view of layer BASE_ARRAY; arrays and cubes -> 2D-array view from BASE_ARRAY), levels
 /// BASE_LEVEL..LAST_LEVEL, the T#'s component swizzle, the depth view format for depth-compare
 /// roots of depth formats, the sampled view format (sRGB decode) and no skip-degamma.
-/// `Err`: the element reads as the null image (counted).
+/// `Err`: the element reads as the null image (counted); [`Unresolved::Later`] elements are
+/// retried by [`GpuHeap::retry_unresolved`].
+///
+/// Before resolving, the source must honour `Packet::reread` (descriptor changes at the same
+/// address: re-read those textures' bytes) and the invalidations it was told through the
+/// mirror's events, so a key never maps to an image read before its bytes changed.
 pub trait TextureSource {
-    fn resolve(&self, e: &NewElement) -> Result<Resolved, String>;
+    fn resolve(&self, e: &NewElement) -> Result<Resolved, Unresolved>;
+}
+
+/// Why an element has no texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unresolved {
+    /// Cannot be represented (format, view): stays null until its descriptor changes.
+    Permanent(String),
+    /// Not available now (memory not mapped yet, another extent holds the address): retried.
+    Later(String),
 }
 
 /// Heap configuration.
@@ -116,6 +130,8 @@ pub struct GpuHeap {
     live: Vec<Option<Live>>,
     /// (batch, elements) released in that batch: nulled and dropped once it completed.
     retired: VecDeque<(u64, Vec<u32>)>,
+    /// Elements that resolved to null for now (`Unresolved::Later`).
+    later: Vec<u32>,
     pub counters: GpuCounters,
     uploads: std::sync::atomic::AtomicU64,
     upload_bytes: std::sync::atomic::AtomicU64,
@@ -196,6 +212,7 @@ impl GpuHeap {
             capacity,
             live: Vec::new(),
             retired: VecDeque::new(),
+            later: Vec::new(),
             counters: GpuCounters::default(),
             uploads: Default::default(),
             upload_bytes: Default::default(),
@@ -270,8 +287,11 @@ impl GpuHeap {
                         bytes,
                     });
                 }
-                Err(_) => {
+                Err(why) => {
                     self.counters.resolve_failures += 1;
+                    if matches!(why, Unresolved::Later(_)) {
+                        self.later.push(e.index);
+                    }
                     mirror.set_texture(e.index, None);
                     raw.push((
                         e.index,
@@ -414,6 +434,25 @@ impl GpuHeap {
         self.counters.null_writes += writes.len() as u64;
         vkx::write_elements(&self.device, self.set.raw(), &writes);
         mirror.gpu_completed(batch);
+    }
+
+    /// Frame boundary (resolve thread): elements that resolved to null for now get another
+    /// chance. Their descriptors are never rewritten in place (pending batches select them):
+    /// the mirror moves their slots to fresh elements, which the next packet resolves again
+    /// (the reference retries "held" elements, imageHeap.cpp:1111-1150). At most `limit`.
+    pub fn retry_unresolved(&mut self, mirror: &mut Mirror, limit: usize) -> usize {
+        let n = self.later.len().min(limit);
+        let retry: Vec<u32> = self.later.drain(..n).collect();
+        for &i in &retry {
+            if mirror
+                .elements()
+                .get(i as usize)
+                .is_some_and(|e| e.refs != 0)
+            {
+                mirror.element_changed(i);
+            }
+        }
+        retry.len()
     }
 
     /// (slot uploads, bytes) recorded so far.

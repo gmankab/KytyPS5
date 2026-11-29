@@ -12,7 +12,7 @@ pub mod source;
 #[allow(unsafe_code)]
 pub mod vkx;
 
-pub use gpu::{ElementView, GpuHeap, HeapConfig, Resolved, TextureSource};
+pub use gpu::{ElementView, GpuHeap, HeapConfig, Resolved, TextureSource, Unresolved};
 pub use mirror::{
     Answer, Classifier, ElementKey, Mirror, NewElement, Packet, RootKey, SlotStore, TableSource,
 };

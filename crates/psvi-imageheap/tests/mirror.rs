@@ -324,3 +324,30 @@ fn random_edits_keep_reference_semantics() {
     assert_eq!(h.counters.capacity_failures, 0);
     assert!(h.counters.elements_released > 0);
 }
+
+#[test]
+fn level_edits_at_the_same_address_ask_for_a_reread() {
+    let m = mem(0x10000, 8);
+    m.set_slot(0x10000, 2, desc(0x700, 0));
+    let mut h = mirror();
+    let r = req(0x10000, 8);
+    h.acquire(&r, &m).unwrap();
+    for n in &h.finish_batch().new_elements {
+        let a = n.key.address();
+        h.set_texture(n.index, Some(TextureInfo { range: a..a + 0x400, bytes: 0x400 }));
+    }
+    // K6 A1: BASE_LEVEL lowered in place, same base address.
+    let mut d = desc(0x700, 0);
+    d[3] = 1 << 12;
+    m.set_slot(0x10000, 2, d);
+    h.apply_written(0x10040..0x10060, &m);
+    h.begin_draw();
+    h.acquire(&r, &m).unwrap();
+    let p = h.finish_batch();
+    assert_eq!(p.reread, vec![0x70000..0x70400]);
+    // A different address is a new texture, not a reread.
+    m.set_slot(0x10000, 2, desc(0x800, 0));
+    h.apply_written(0x10040..0x10060, &m);
+    h.acquire(&r, &m).unwrap();
+    assert!(h.finish_batch().reread.is_empty());
+}

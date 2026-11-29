@@ -7,7 +7,7 @@ use std::cell::RefCell;
 
 use psvi_imageheap::check::{self, Sample};
 use psvi_imageheap::mirror::{Classifier, ELEMENT_MASK, KIND_SHIFT, Mirror, TableSource};
-use psvi_imageheap::{GpuHeap, HeapConfig, NewElement, Resolved, TextureSource};
+use psvi_imageheap::{GpuHeap, HeapConfig, NewElement, Resolved, TextureSource, Unresolved};
 use psvi_shader::{Descriptor, HEAP_ROOT_VALID, ImageHeapRequest};
 use psvi_vk::{Context, ContextConfig, DevicePolicy};
 
@@ -42,8 +42,8 @@ impl TableSource for Mem {
 /// Elements resolve to the null image (no textures needed for slot-word checks).
 struct NoTextures;
 impl TextureSource for NoTextures {
-    fn resolve(&self, _e: &NewElement) -> Result<Resolved, String> {
-        Err("no textures in this test".into())
+    fn resolve(&self, _e: &NewElement) -> Result<Resolved, Unresolved> {
+        Err(Unresolved::Permanent("no textures in this test".into()))
     }
 }
 

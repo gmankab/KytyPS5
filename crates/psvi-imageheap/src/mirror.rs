@@ -300,6 +300,9 @@ pub struct Packet {
     pub uploads: Vec<SlotUpload>,
     pub released: Vec<u32>,
     pub retired: Vec<SlotBuffer>,
+    /// Guest ranges of textures whose descriptor changed at the same address (mips newly in
+    /// range, K6 A1): the texture cache must read them again before the new elements resolve.
+    pub reread: Vec<Range<u64>>,
 }
 
 impl Packet {
@@ -308,6 +311,7 @@ impl Packet {
             && self.uploads.is_empty()
             && self.released.is_empty()
             && self.retired.is_empty()
+            && self.reread.is_empty()
     }
     pub fn upload_bytes(&self) -> u64 {
         self.uploads.iter().map(|u| u.words.len() as u64 * 4).sum()
@@ -377,6 +381,7 @@ pub struct Mirror {
     released: Vec<u32>,
     retired_buffers: Vec<SlotBuffer>,
     retired_slots: std::collections::VecDeque<(u64, SlotBuffer)>,
+    reread: Vec<Range<u64>>,
     marked: Vec<u32>,
     next_view_id: u64,
     view_index: FxHashMap<u64, (usize, usize)>,
@@ -408,6 +413,7 @@ impl Mirror {
             released: Vec::new(),
             retired_buffers: Vec::new(),
             retired_slots: Default::default(),
+            reread: Vec::new(),
             marked: Vec::new(),
             next_view_id: 1,
             view_index: FxHashMap::default(),
@@ -976,6 +982,17 @@ impl Mirror {
             let index = (entry & ELEMENT_MASK) as usize;
             if index != 0 {
                 self.add_user(index, id, slot as u32);
+                // K6 A1: a descriptor edited in place at the same base address (BASE_LEVEL,
+                // WIDTH/HEIGHT or level count) brings mips into range that were not resident
+                // when the texture was first read: its bytes must be read again.
+                let old = (previous & ELEMENT_MASK) as usize;
+                if old != 0
+                    && let Some(t) = &self.elements[old].texture
+                    && self.elements[old].key.address() == self.elements[index].key.address()
+                    && self.elements[old].key.dwords != self.elements[index].key.dwords
+                {
+                    self.reread.push(t.range.clone());
+                }
             }
         }
         self.release(previous);
@@ -1193,6 +1210,9 @@ impl Mirror {
                 p.released.push(i);
             }
         }
+        p.reread = std::mem::take(&mut self.reread);
+        p.reread.sort_unstable_by_key(|r| (r.start, r.end));
+        p.reread.dedup();
         p.retired = std::mem::take(&mut self.retired_buffers);
         for &b in &p.retired {
             self.retired_slots.push_back((self.batch, b));
