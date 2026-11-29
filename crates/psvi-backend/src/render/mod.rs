@@ -205,6 +205,34 @@ impl<'c> Renderer<'c> {
         self.meter.as_ref().map_or(0, |m| m())
     }
 
+    /// The GPU's current bytes of guest range `[address, address + bytes)` from the upload
+    /// arena (a targeted readback: waits for every submitted unit, then reads the arena copies):
+    /// the bytes of every live guest copy that contains the range, in copy order. `None` when a
+    /// copy overlaps the range only partly, when no copy contains it, or without a device /
+    /// arena. One entry (or equal entries): whichever binding a GPU write went through, these
+    /// are its bytes. The caller decides between differing copies and whether their writers
+    /// all rendered.
+    pub fn read_back_guest(&mut self, address: u64, bytes: u64) -> Option<Vec<Vec<u8>>> {
+        let end = address.checked_add(bytes)?;
+        let mut offs = Vec::new();
+        for &(a, n, o) in self.lower.arena.guest_copies() {
+            if a < end && address < a.saturating_add(n) {
+                if address < a || end > a.saturating_add(n) {
+                    return None;
+                }
+                offs.push(o + (address - a));
+            }
+        }
+        if offs.is_empty() {
+            return None;
+        }
+        let frame = u64::from(self.frame);
+        let mut acc = self.device.as_mut()?.arena_access(frame)?;
+        offs.into_iter()
+            .map(|o| lower::ArenaAccess::read(&mut acc, o, bytes))
+            .collect()
+    }
+
     /// Ops waiting in the open unit.
     pub fn pending(&self) -> usize {
         self.lower.pending()

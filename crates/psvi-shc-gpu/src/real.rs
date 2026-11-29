@@ -225,6 +225,14 @@ pub fn prepare(
     if groups_real.contains(&0) {
         return Err(format!("zero groups {groups_real:?}"));
     }
+    // Indirect arguments read from CPU memory may be stale (GPU-written in the frame): an
+    // implausible record (a 2026-11-29 14:44 ring timeout: z = 0xffffffff, clamped to 43776
+    // groups, the reference ran 2.9 s) is refused, not clamped.
+    if !matches!(d.kind, DispatchKind::Direct { .. })
+        && (groups_real.iter().any(|&g| g > 65535) || groups_real.iter().map(|&g| u64::from(g)).product::<u64>() > MAX_TOTAL_GROUPS)
+    {
+        return Err(format!("indirect arguments implausible {groups_real:?} (stale CPU memory)"));
+    }
     let groups = clamp_groups(groups_real);
     let mut arena = Arena::new(256);
     let sd = bind::stage_descs(sb, &m, &mut arena, &mem, thread_dims).map_err(|e| format!("descs: {e}"))?;

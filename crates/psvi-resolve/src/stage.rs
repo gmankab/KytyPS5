@@ -102,6 +102,9 @@ pub struct OpResult {
     pub details: Vec<StageDetail>,
     /// Failed self-checks (`work::check` bits).
     pub checks: u32,
+    /// GPU-dependent ops: the walk's loads that overlap the GPU-written set (what a consumer
+    /// that defers the op must bring back from the GPU before it resolves the op again).
+    pub gpu_loads: Vec<psvi_ir::resolved::GuestRange>,
 }
 
 /// Call programs linked live (serial).
@@ -832,6 +835,13 @@ impl<'p> ResolveStage<'p> {
             });
         if gpu_dependent {
             self.counters.gpu_dependent += 1;
+            for m in o.marks.get(&w.marks) {
+                for r in m.loads.get(&w.loads) {
+                    if self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r) {
+                        res.gpu_loads.push(*r);
+                    }
+                }
+            }
             if let Some(log) = &self.write_log {
                 for m in o.marks.get(&w.marks) {
                     for r in m.loads.get(&w.loads) {

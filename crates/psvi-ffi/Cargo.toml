@@ -30,7 +30,11 @@ render = [
     "dep:psvi-present",
     "dep:ash",
     "dep:png",
+    "dep:psvi-imageheap",
 ]
+# Call programs emitted live through the translator's call-link entry point (library ABI >= 1.5,
+# e.g. a PIC bundle of the translator branch that has it). Off: call programs are refused.
+call-link-emit = ["render", "psvi-shader/call-link-emit"]
 
 [dependencies]
 psvi-backend = { path = "../psvi-backend" }
@@ -42,6 +46,7 @@ psvi-record = { path = "../psvi-record", default-features = false, optional = tr
 psvi-vk = { workspace = true, optional = true }
 psvi-present = { path = "../psvi-present", optional = true }
 ash = { workspace = true, optional = true }
+psvi-imageheap = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 psvi-window = { path = "../psvi-window" }
 psvi-coherence = { path = "../psvi-coherence" }

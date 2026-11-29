@@ -170,6 +170,28 @@ impl GpuDirty {
         self.pieces(start, bytes, |a, n| self.raw_overlaps(a, n))
     }
 
+    /// The GPU-written parts of `[start, start + bytes)` as guest ranges `(start, end)`, appended
+    /// to `out`. Returns false (nothing appended) when the range lies in aliased memory, where
+    /// the set's canonical pieces are not guest addresses of this range.
+    pub fn intersect(&self, start: u64, bytes: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        if self.aliases.as_ref().is_some_and(|m| m.may_alias(start, bytes)) {
+            return false;
+        }
+        let end = start.saturating_add(bytes);
+        let first = self
+            .ranges
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&a, _)| a);
+        for (&a, &b) in self.ranges.range(first..end) {
+            let (s, e) = (a.max(start), b.min(end));
+            if s < e {
+                out.push((s, e));
+            }
+        }
+        true
+    }
+
     fn raw_overlaps(&self, start: u64, bytes: u64) -> bool {
         let end = start.saturating_add(bytes);
         self.ranges
@@ -241,5 +263,20 @@ mod tests {
         assert!(d.overlaps(125, 10));
         d.cpu_wrote_pages(&[0]);
         assert!(d.is_empty());
+    }
+
+    #[test]
+    fn intersect_clips_to_written_parts() {
+        let mut d = GpuDirty::default();
+        d.add(100, 50);
+        d.add(200, 10);
+        let mut v = Vec::new();
+        assert!(d.intersect(120, 100, &mut v));
+        assert_eq!(v, vec![(120, 150), (200, 210)]);
+        v.clear();
+        assert!(d.intersect(150, 50, &mut v));
+        assert!(v.is_empty());
+        assert!(d.intersect(90, 20, &mut v));
+        assert_eq!(v, vec![(100, 110)]);
     }
 }

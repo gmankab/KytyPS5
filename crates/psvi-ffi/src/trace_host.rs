@@ -92,10 +92,14 @@ impl TraceHost {
     pub unsafe fn memory(&self, view: bool) -> LiveMemory {
         // SAFETY: the caller keeps `self` (the vtable's ctx and the trace mapping its views
         // point into) alive and in place for the lifetime of the memory.
-        LiveMemory::new(
+        let m = LiveMemory::new(
             unsafe { psvi_backend::ffi::VtTimeline::new(self.vtable()) },
             view,
-        )
+        );
+        // The trace's memory is immutable: the renderer's write-backs (deferred resolve) are
+        // laid over it instead.
+        m.enable_overlay();
+        m
     }
 
     /// The trace's intake events in order, as the replay server feeds them.

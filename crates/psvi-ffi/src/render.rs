@@ -6,10 +6,25 @@
 //!
 //! Environment:
 //! - `PSVI_RENDER` = `0` / unset (off, default) or `1` (on).
-//! - `PSVI_RENDER_GPU_DEPENDENT` = `refuse` (only accepted value, also the default): ops whose
-//!   walk read GPU-written memory (`ShaderWork::gpu_dependent`) go to the safe lane and taint
-//!   what they write, so no shader variant chosen from stale memory can run. The offline-only
-//!   shortcuts (late-memory re-resolve, oracle module checks, trace seeds) do not exist here.
+//! - `PSVI_RENDER_GPU_DEPENDENT` = `refuse` (default) or `defer`. Ops whose walk read
+//!   GPU-written memory (`ShaderWork::gpu_dependent`): `refuse` sends them to the safe lane and
+//!   taints what they write, so no shader variant chosen from stale memory can run. `defer`
+//!   (interim policy, waits on the GPU) holds such an op until the units before it completed,
+//!   brings the loaded GPU-written ranges back from the renderer's arena (written back into
+//!   guest memory, as a GPU writes unified memory), resolves it again over those bytes and
+//!   renders it only when the new walk no longer depends on GPU-written memory; ranges whose
+//!   producers did not render this frame are refused. The offline-only shortcuts (late-memory
+//!   re-resolve, oracle module checks, trace seeds) do not exist here.
+//! - `PSVI_RENDER_HEAP=1`: the image heap through a live heap slot (set 1, slot arena, mirror
+//!   batches per resolve call, residency in the renderer); off: heap ops are refused.
+//!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures.
+//! - `PSVI_RENDER_CALL_PROGRAMS=1` (library built with feature `call-link-emit`): call programs
+//!   emitted live; off: refused. SUSPECT: the offline run that reset the GPU ring (LIVE3 d10)
+//!   had two call-program modules running for the first time in its last units.
+//! - `PSVI_RENDER_PIPELINE_WAIT=1`: lowering waits for an op's pipeline compile instead of
+//!   tainting the op's writes (offline evaluation of cold starts; live it stalls first sights).
+//! - `PSVI_RENDER_FRAME_WRITEBACK=1` (with `defer`): at each frame end the GPU-written ranges
+//!   of the frame's rendered ops are written back into guest memory too.
 //! - `PSVI_RENDER_UNIT_OPS` = largest planning unit in ops (default 4096).
 //! - `PSVI_RENDER_OUT` = directory for the pre-submit log (GPU rule 5) and PSVI's screenshots
 //!   (required).
@@ -35,6 +50,18 @@ pub struct RenderConfig {
     /// Seconds between screenshots (0: none). Stored in milliseconds for `Eq`.
     pub shot_seconds_ms: u64,
     pub urgent_flush: bool,
+    /// `PSVI_RENDER_GPU_DEPENDENT=defer` (else refuse).
+    pub defer: bool,
+    /// `PSVI_RENDER_FRAME_WRITEBACK=1`.
+    pub frame_writeback: bool,
+    /// `PSVI_RENDER_PIPELINE_WAIT=1`.
+    pub pipeline_wait: bool,
+    /// `PSVI_RENDER_HEAP=1`.
+    pub heap: bool,
+    /// `PSVI_RENDER_CALL_PROGRAMS=1`.
+    pub call_programs: bool,
+    /// `PSVI_RENDER_HEAP_MIB`: residency budget of heap textures (default 3072).
+    pub heap_mib: u64,
     /// When the switch was read (screenshot names carry seconds since then).
     pub started: std::time::Instant,
 }
@@ -85,15 +112,16 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         Some("1") => {}
         Some(v) => return Err(format!("PSVI_RENDER={v}: expected 0 or 1")),
     }
-    match get("PSVI_RENDER_GPU_DEPENDENT").as_deref() {
-        None | Some("") | Some("refuse") => {}
+    let defer = match get("PSVI_RENDER_GPU_DEPENDENT").as_deref() {
+        None | Some("") | Some("refuse") => false,
+        Some("defer") => true,
         Some(v) => {
             return Err(format!(
-                "PSVI_RENDER_GPU_DEPENDENT={v}: only `refuse` is allowed live (no late memory, \
-                 no oracle: a GPU-dependent walk could select a wrong shader variant)"
+                "PSVI_RENDER_GPU_DEPENDENT={v}: `refuse` or `defer` (no late memory, no oracle \
+                 live: a GPU-dependent walk could select a wrong shader variant)"
             ));
         }
-    }
+    };
     let unit_ops = num(&get, "PSVI_RENDER_UNIT_OPS", 4096usize, |n| *n > 0)?;
     let store = get("PSVI_SHADER_STORE")
         .map(std::path::PathBuf::from)
@@ -113,15 +141,28 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         arena_mib: num(&get, "PSVI_RENDER_ARENA_MIB", 1024u64, |n| (64..=4096).contains(n))?,
         shot_seconds_ms: (shot * 1000.0) as u64,
         urgent_flush: get("PSVI_RENDER_URGENT_FLUSH").as_deref() == Some("1"),
+        defer,
+        frame_writeback: get("PSVI_RENDER_FRAME_WRITEBACK").as_deref() == Some("1"),
+        pipeline_wait: get("PSVI_RENDER_PIPELINE_WAIT").as_deref() == Some("1"),
+        heap: get("PSVI_RENDER_HEAP").as_deref() == Some("1"),
+        call_programs: get("PSVI_RENDER_CALL_PROGRAMS").as_deref() == Some("1"),
+        heap_mib: num(&get, "PSVI_RENDER_HEAP_MIB", 3072u64, |n| (256..=8192).contains(n))?,
         started: std::time::Instant::now(),
     }))
 }
 
-/// Kernel-log lines that mean GPU trouble in the last two minutes (GPU rule 6). Empty when the
-/// log cannot be read (the run scripts check it too).
+/// Kernel-log lines that mean GPU trouble (GPU rule 6): in the last two minutes, or, when the
+/// run script took the GPU lock and exported `PSVI_GPU_LOCK_SINCE` (Unix seconds), only since
+/// then: a reset older than our own lock acquisition came from an earlier holder (the script
+/// records it) and must not block this run forever. Empty when the log cannot be read (the run
+/// scripts check it too).
 pub fn kernel_gpu_trouble() -> Vec<String> {
+    let since = std::env::var("PSVI_GPU_LOCK_SINCE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or_else(|| "-2 min".to_string(), |t| format!("@{t}"));
     let Ok(o) = std::process::Command::new("journalctl")
-        .args(["-k", "--since", "-2 min", "--no-pager"])
+        .args(["-k", "--since", since.as_str(), "--no-pager"])
         .output()
     else {
         return Vec::new();
@@ -195,7 +236,7 @@ mod tests {
                 ("PSVI_RENDER_GPU_DEPENDENT", "render")
             ]))
             .is_err(),
-            "GPU-dependent ops can only be refused live"
+            "GPU-dependent ops are refused or deferred live, never rendered as resolved"
         );
         assert!(
             parse(env(&[("PSVI_RENDER", "1"), ("PSVI_SHADER_STORE", "/x")])).is_err(),
@@ -210,6 +251,17 @@ mod tests {
         let RenderSwitch::On(c) = on else { panic!() };
         assert_eq!((c.unit_ops, c.store.to_str(), c.out.to_str()), (4096, Some("/x"), Some("/o")));
         assert_eq!((c.resolve_threads, c.shot_seconds(), c.validation), (4, 10.0, false));
+        assert!(!c.defer);
+        let RenderSwitch::On(d) = parse(env(&[
+            ("PSVI_RENDER", "1"),
+            ("PSVI_SHADER_STORE", "/x"),
+            ("PSVI_RENDER_OUT", "/o"),
+            ("PSVI_RENDER_GPU_DEPENDENT", "defer"),
+        ]))
+        .unwrap() else {
+            panic!()
+        };
+        assert!(d.defer);
         assert!(
             parse(env(&[
                 ("PSVI_RENDER", "1"),

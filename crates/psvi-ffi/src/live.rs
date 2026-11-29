@@ -18,8 +18,19 @@
 //! - completion at the unit's timeline value: [`crate::drive_run::DriveRun`] gates every
 //!   segment's host ops on the value [`LiveRender`] returns from `flush`.
 //!
-//! Safety policy (non-negotiable): `gpu_dependent` ops are refused (`GpuDependentPolicy::Refuse`);
-//! refusals taint their outputs (renderer rule); call programs are refused; indirect draws go
+//! - deferred resolve (`PSVI_RENDER_GPU_DEPENDENT=defer`, interim, waits on the GPU): a
+//!   GPU-dependent op is held, the open unit is submitted and waited for, the GPU-written parts
+//!   of the walk's loads (`OpResult::gpu_loads` ∩ the GPU-written set) are read back from the
+//!   renderer's arena copies (`Renderer::read_back_guest`) or the frame's command-processor
+//!   writes are replayed, the bytes are written back into guest memory (a replay: the memory's
+//!   overlay) and leave the GPU-written set, and the rest of the segment is resolved again; the
+//!   op renders only when its new walk no longer depends on GPU-written memory. Bytes whose
+//!   producers did not render this frame are never vouched for (the op is refused);
+//! - call programs (feature `call-link-emit` + `PSVI_RENDER_CALL_PROGRAMS=1`, `crate::callprog`)
+//!   and the image heap (`PSVI_RENDER_HEAP=1`, `crate::heap`).
+//!
+//! Safety policy (non-negotiable): `gpu_dependent` ops are refused (`GpuDependentPolicy::Refuse`)
+//! or deferred as above; refusals taint their outputs (renderer rule); indirect draws go
 //! through the renderer's guard pass; any device error stops the run (fatal, pre-submit log
 //! kept); VRAM above the limit stops rendering.
 
@@ -38,7 +49,8 @@ use psvi_compile::service::{
 };
 use psvi_compile::store::{BuiltPipeline, DriverCacheConfig, PipelineRequest, StoreCompiler};
 use psvi_host::MemoryTimeline;
-use psvi_ir::resolved::{FlipRequest, ResolvedKind, ResolvedSegment};
+use psvi_backend::complete::CompleteHost;
+use psvi_ir::resolved::{FlipRequest, GuestRange, ResolvedKind, ResolvedOp, ResolvedSegment, ShaderWork};
 use psvi_ir::{Op, SegmentOutput};
 use psvi_pipeline::bind_facts::{BindFacts, BufferFact, ImageFact, SamplerFact};
 use psvi_record::lower::DbRegs;
@@ -115,9 +127,11 @@ impl psvi_record::bind::GuestRead for LiveRead<'_> {
 struct StoreFacts<'s> {
     store: &'s psvi_shader::Store,
     cache: RefCell<HashMap<u64, Option<Arc<BindFacts>>>>,
+    /// Call-program modules emitted live (not in the store).
+    extra: RefCell<HashMap<u64, Arc<BindFacts>>>,
 }
 
-fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
+pub(crate) fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
     let i = m.info().ok()?;
     Some(BindFacts {
         module_id: id,
@@ -181,6 +195,9 @@ fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
 
 impl ModuleSource for StoreFacts<'_> {
     fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+        if let Some(f) = self.extra.borrow().get(&id) {
+            return Some(Arc::clone(f));
+        }
         if let Some(f) = self.cache.borrow().get(&id) {
             return f.clone();
         }
@@ -218,6 +235,11 @@ pub struct PipeStats {
 /// inputs); at record time a pipeline that is not ready is skipped, never waited for.
 struct LivePipes<'s> {
     service: &'s Service<StoreCompiler>,
+    /// Call-program modules emitted live: compute requests for them carry this request (the
+    /// store compiler's translator hook hands out the emitted SPIR-V).
+    call_requests: Arc<Mutex<HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>>>,
+    /// Wait for each compile at lowering (`PSVI_RENDER_PIPELINE_WAIT=1`).
+    wait: bool,
     state: Mutex<PipeState>,
     /// Set by `request` during one op's lowering when a pipeline was not ready.
     unready: AtomicBool,
@@ -234,7 +256,10 @@ struct PipeState {
     failed_seen: std::collections::HashSet<u64>,
 }
 
-fn request_of(d: &PipelineDesc) -> PipelineRequest {
+fn request_of(
+    d: &PipelineDesc,
+    calls: &Mutex<HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>>,
+) -> PipelineRequest {
     match d {
         PipelineDesc::Graphics { key, rect } => {
             let rect = if key.is_rect_list() {
@@ -256,15 +281,23 @@ fn request_of(d: &PipelineDesc) -> PipelineRequest {
         }
         PipelineDesc::Compute { module_id } => PipelineRequest::Compute {
             module_id: *module_id,
-            translate: None,
+            translate: calls
+                .lock()
+                .ok()
+                .and_then(|g| g.get(module_id).cloned()),
         },
     }
 }
 
 impl<'s> LivePipes<'s> {
-    fn new(service: &'s Service<StoreCompiler>) -> Self {
+    fn new(
+        service: &'s Service<StoreCompiler>,
+        call_requests: Arc<Mutex<HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>>>,
+    ) -> Self {
         Self {
             service,
+            call_requests,
+            wait: false,
             state: Mutex::new(PipeState::default()),
             unready: AtomicBool::new(false),
             ready: AtomicU64::new(0),
@@ -310,7 +343,7 @@ impl<'s> LivePipes<'s> {
 
 impl PipelineRequests for LivePipes<'_> {
     fn request(&self, d: &PipelineDesc) -> u64 {
-        let req = request_of(d);
+        let req = request_of(d, &self.call_requests);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = match st.keys.get(&req) {
             Some(&k) => k,
@@ -322,10 +355,17 @@ impl PipelineRequests for LivePipes<'_> {
                 k
             }
         };
-        let ready = st
-            .handles
-            .get(key as usize)
-            .is_some_and(|h| matches!(h.try_get(), Some(Outcome::Ready(_))));
+        let h = st.handles.get(key as usize).cloned();
+        let ready = match h {
+            Some(h) if self.wait => {
+                drop(st);
+                let r = matches!(h.wait_final(), Outcome::Ready(_));
+                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                r
+            }
+            Some(h) => matches!(h.try_get(), Some(Outcome::Ready(_))),
+            None => false,
+        };
         if !ready {
             self.unready.store(true, Relaxed);
             st.not_ready_at_lower += 1;
@@ -475,6 +515,40 @@ pub struct LiveStats {
     pub derive_examples: Vec<String>,
     /// Memory-identity maps installed.
     pub alias_maps: u64,
+    /// Deferred resolve (`PSVI_RENDER_GPU_DEPENDENT=defer`).
+    pub defer: DeferStats,
+}
+
+/// Counters of the deferred resolve (cumulative).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct DeferStats {
+    /// GPU-dependent ops held for their producers.
+    pub ops: u64,
+    /// Of those: rendered after the re-resolve / dropped as zero work / refused.
+    pub rendered: u64,
+    pub zero_work: u64,
+    pub refused: u64,
+    pub refused_by: BTreeMap<&'static str, u64>,
+    /// Rounds (bring back + resolve again) over all deferred ops.
+    pub rounds: u64,
+    /// GPU waits for the producers and their wall time.
+    pub waits: u64,
+    pub wait_ns: u64,
+    /// Ranges read back from the arena and their bytes; bytes that differed from guest memory
+    /// and were written back (guest memory, or the replay's overlay).
+    pub readback_ranges: u64,
+    pub readback_bytes: u64,
+    pub written_back_bytes: u64,
+    /// Ops resolved again and the time it took.
+    pub reresolved_ops: u64,
+    pub reresolve_ns: u64,
+    /// Frame-end write-back (`PSVI_RENDER_FRAME_WRITEBACK=1`): ranges / bytes read / written.
+    pub frame_wb_ranges: u64,
+    pub frame_wb_bytes: u64,
+    pub frame_wb_written: u64,
+    pub frame_wb_ns: u64,
+    /// First examples of refusals with the op and range.
+    pub examples: Vec<String>,
 }
 
 /// Stop-gap census (Linux): this process's mappings of the guest's direct memory
@@ -543,6 +617,123 @@ pub struct LiveRender<'s> {
     last: (LiveStats, BTreeMap<&'static str, u64>, psvi_backend::render::RenderStats, PipeStats),
     /// Seq of the event the walker guard reads memory for (live hosts ignore it).
     guard_seq: Arc<AtomicU64>,
+    /// This frame: canonical write ranges of ops that did not render (refused, not compiled,
+    /// upstream-missing), whether one of them wrote through the page table, write ranges of
+    /// rendered ops, command-processor writes.
+    unrendered: Vec<(u64, u64)>,
+    unrendered_all: bool,
+    rendered_writes: Vec<(u64, u64)>,
+    /// Stream position (write sequence number) of each `rendered_writes` entry.
+    rendered_seq: Vec<u64>,
+    write_seq: u64,
+    cp_frame: Vec<(u64, u64)>,
+    /// This frame's command-processor writes in stream order with what they store (`None`:
+    /// not known on the CPU: GPU clock, GDS).
+    cp_log: Vec<CpWrite>,
+    /// Call programs emitted live (feature `call-link-emit`).
+    calls: crate::callprog::CallPrograms,
+    /// Shader registrations by code address (call-program code).
+    shader_maps: HashMap<u64, ShaderMapping>,
+    profile: psvi_shader::HostProfile,
+    /// The live image-heap slot's shared state (`PSVI_RENDER_HEAP=1`) and the mirror batch.
+    heap: Option<std::rc::Rc<RefCell<crate::heap::HeapShared>>>,
+    heap_batch: u64,
+}
+
+/// A command-processor write of the frame (deferred resolve replays it).
+struct CpWrite {
+    seq: u64,
+    dst: u64,
+    end: u64,
+    data: Option<Vec<u8>>,
+    src: Option<u64>,
+}
+
+/// A segment's draws/dispatches resolved again from one op on (deferred resolve).
+struct Alt {
+    seg: ResolvedSegment,
+    /// Scan op index -> (op index in `seg`, its GPU-written loads). Ops at or after `from`
+    /// missing here were zero work in the new walk.
+    at: HashMap<u32, (usize, Vec<GuestRange>)>,
+    from: u32,
+}
+
+/// Rounds of bring-back + resolve-again per deferred op before it is refused.
+const DEFER_ROUNDS: u32 = 4;
+
+/// Canonical write ranges of an op (`[start, end)`) into `out`; true if it writes through the
+/// page table (anywhere).
+fn op_writes(seg: &ResolvedSegment, w: &ShaderWork, out: &mut Vec<(u64, u64)>) -> bool {
+    use psvi_ir::resolved::AccessUsage as U;
+    let first = w.accesses.start as usize;
+    let mut all = false;
+    for (i, a) in seg.op_accesses(w).iter().enumerate() {
+        if !a.write {
+            continue;
+        }
+        match a.usage {
+            U::PageTable => all = true,
+            U::ImageHeap => {}
+            _ => {
+                for r in seg.canonical_ranges(first + i) {
+                    out.push((r.address, r.address.saturating_add(r.bytes.max(1))));
+                }
+            }
+        }
+    }
+    all
+}
+
+fn hits(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    list.iter().any(|&(a, b)| a < hi && lo < b)
+}
+
+/// `[lo, hi)` lies inside the union of `list`.
+fn covered(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    let mut v: Vec<(u64, u64)> = list.iter().copied().filter(|&(a, b)| a < hi && lo < b).collect();
+    v.sort_unstable();
+    let mut at = lo;
+    for (a, b) in v {
+        if a > at {
+            return false;
+        }
+        at = at.max(b);
+        if at >= hi {
+            return true;
+        }
+    }
+    at >= hi
+}
+
+/// The GPU's bytes among the arena copies of one range: all equal -> those; else the one value
+/// that differs from guest memory (the copies that kept their copy-time bytes saw no GPU
+/// write); else unknown.
+fn pick_copy(copies: Vec<Vec<u8>>, guest: Option<&[u8]>) -> Option<Vec<u8>> {
+    let first = copies.first()?;
+    if copies.iter().all(|c| c == first) {
+        return copies.into_iter().next();
+    }
+    let guest = guest?;
+    let mut changed = copies.iter().filter(|c| c.as_slice() != guest);
+    let one = changed.next()?;
+    if changed.all(|c| c == one) {
+        Some(one.clone())
+    } else {
+        None
+    }
+}
+
+/// Sorted, merged copy of `[start, end)` ranges.
+fn merged(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 impl<'s> LiveRender<'s> {
@@ -557,12 +748,14 @@ impl<'s> LiveRender<'s> {
         mem: Arc<LiveMemory>,
         log: HostLog,
         guard_seq: Arc<AtomicU64>,
+        calls: crate::callprog::CallPrograms,
+        heap_cap: u32,
     ) -> Result<Self, String> {
         let mut resolve = ResolveStage::new(programs, psvi_resolve::derive::HostConfig::default())
             .map_err(|e| format!("resolve stage: {e}"))?;
         resolve.threads = cfg.resolve_threads.max(1);
         resolve.direct_reads = false;
-        let device = DeviceHalf::new(
+        let mut device = DeviceHalf::new(
             ctx,
             DeviceConfig {
                 arena_bytes: cfg.arena_mib << 20,
@@ -578,10 +771,23 @@ impl<'s> LiveRender<'s> {
             },
         )
         .map_err(|e| format!("device half: {e}"))?;
+        let heap = if cfg.heap {
+            let (gpu, mirror) = crate::heap::create(ctx, heap_cap)?;
+            resolve.set_heap(mirror);
+            let shared = std::rc::Rc::new(RefCell::new(crate::heap::HeapShared::default()));
+            device.set_heap_host(Box::new(crate::heap::LiveHeap::new(
+                gpu,
+                std::rc::Rc::clone(&shared),
+            )));
+            Some(shared)
+        } else {
+            None
+        };
         let renderer = Renderer::new(
             LowerConfig {
                 gpu_dependent: GpuDependentPolicy::Refuse,
-                heap: false,
+                heap: cfg.heap,
+                heap_budget: cfg.heap_mib << 20,
                 target_max_age: 8,
                 ..Default::default()
             },
@@ -598,6 +804,7 @@ impl<'s> LiveRender<'s> {
             facts: StoreFacts {
                 store: programs.store(),
                 cache: RefCell::new(HashMap::new()),
+                extra: RefCell::new(HashMap::new()),
             },
             pipes,
             resolved: ResolvedSegment::default(),
@@ -615,6 +822,18 @@ impl<'s> LiveRender<'s> {
             last: Default::default(),
             guard_seq,
             cfg,
+            unrendered: Vec::new(),
+            unrendered_all: false,
+            rendered_writes: Vec::new(),
+            rendered_seq: Vec::new(),
+            write_seq: 0,
+            cp_frame: Vec::new(),
+            cp_log: Vec::new(),
+            calls,
+            shader_maps: HashMap::new(),
+            profile: programs.profile,
+            heap,
+            heap_batch: 0,
         })
     }
 
@@ -810,7 +1029,20 @@ impl<'s> LiveRender<'s> {
             return;
         }
         let t = Instant::now();
+        // The heap slot applies the queued mirror packets inside the flush: lend it the mirror.
+        if let Some(h) = &self.heap {
+            let m = std::mem::replace(
+                self.resolve.heap.get_mut().unwrap_or_else(|e| e.into_inner()),
+                psvi_imageheap::Mirror::offline(),
+            );
+            h.borrow_mut().mirror = Some(m);
+        }
         let r = self.renderer.flush(&NoSeeds, self.pipes, label);
+        if let Some(h) = &self.heap
+            && let Some(m) = h.borrow_mut().mirror.take()
+        {
+            *self.resolve.heap.get_mut().unwrap_or_else(|e| e.into_inner()) = m;
+        }
         self.stats.flush_ns += t.elapsed().as_nanos() as u64;
         self.stats.units += 1;
         match r {
@@ -849,6 +1081,583 @@ impl<'s> LiveRender<'s> {
             );
         }
     }
+
+    /// Starts a mirror batch before a resolve call (live heap): completed units release their
+    /// elements first.
+    fn heap_begin(&mut self) {
+        let Some(h) = self.heap.clone() else {
+            return;
+        };
+        let done = RenderSide::completed(self);
+        let mut last = None;
+        {
+            let mut sh = h.borrow_mut();
+            while let Some(&(v, b)) = sh.inflight.front() {
+                if v > done {
+                    break;
+                }
+                last = Some(b);
+                sh.inflight.pop_front();
+            }
+            sh.stats.batches += 1;
+        }
+        self.heap_batch += 1;
+        let m = self.resolve.heap.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = last {
+            m.gpu_completed(b);
+        }
+        m.begin_batch(self.heap_batch);
+    }
+
+    /// Ends the mirror batch: its packet is queued for the next unit and its new elements go
+    /// to the renderer's residency before the batch's ops are pushed.
+    fn heap_end(&mut self, rd: &LiveRead<'_>) {
+        let Some(h) = self.heap.clone() else {
+            return;
+        };
+        let pk = self
+            .resolve
+            .heap
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_batch();
+        let keys: Vec<psvi_backend::render::HeapKey> = pk
+            .new_elements
+            .iter()
+            .map(|e| crate::heap::heap_key(&e.key))
+            .collect();
+        if !keys.is_empty() {
+            self.renderer.lower.heap_admit(&keys, rd, &NoSeeds);
+        }
+        if !pk.is_empty() {
+            h.borrow_mut().packets.push_back(pk);
+        }
+    }
+
+    /// Lowers one resolved draw/dispatch into the open unit (refusals taint its writes).
+    fn lower_op(
+        &mut self,
+        rd: &LiveRead<'_>,
+        scan: &SegmentOutput,
+        sop: &Op,
+        snapshot: psvi_ir::SnapshotId,
+        seg: &ResolvedSegment,
+        op: &ResolvedOp,
+    ) {
+        let Some(w) = op.kind.shader_work().copied() else {
+            return;
+        };
+        let regs = self
+            .resolve
+            .regs(snapshot)
+            .map(|f| RegFacts {
+                db: DbRegs::from_cx(|o| f.cx(o)),
+                index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
+                prim_type: f.uc(0x242) & 0x3f,
+                // Facts the renderer adds later (DCC of the colour targets) keep their
+                // defaults until this adapter fills them.
+                ..Default::default()
+            })
+            .unwrap_or_default();
+        self.tag += 1;
+        let inp = OpIn {
+            tag: self.tag,
+            seg,
+            op,
+            scan: sop,
+            regs,
+            fill: None,
+        };
+        // Call programs are linked and compiled live by the reference, never stored: emitted
+        // here (feature call-link-emit), the op waits (refused) until its module is ready.
+        if w
+            .stages
+            .get(&seg.stages)
+            .iter()
+            .any(|sb| sb.call_link != 0)
+        {
+            self.stats.ops_call_program += 1;
+            if let Err(why) = self.call_ready(rd, scan, sop, snapshot, seg, &w) {
+                let _ = self
+                    .renderer
+                    .lower
+                    .refuse_host(&inp, format!("call program: {why}"));
+                self.note_writes(seg, op, false);
+                return;
+            }
+        }
+        if matches!(op.kind, ResolvedKind::Draw(_)) {
+            self.renderer.lower.hint_depth_block(&regs.db);
+        }
+        self.pipes.begin_op();
+        let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
+        if pushed.is_ok() {
+            self.stats.ops_lowered += 1;
+            if self.pipes.op_unready() {
+                // Its draw is skipped at record time if still not ready: what it writes must
+                // count as missing for later readers.
+                self.stats.ops_pipeline_not_ready += 1;
+                let _ = self
+                    .renderer
+                    .lower
+                    .refuse_host(&inp, "pipeline not compiled yet (outputs tainted)".into());
+                self.note_writes(seg, op, false);
+            } else {
+                self.note_writes(seg, op, true);
+            }
+        } else {
+            self.note_writes(seg, op, false);
+        }
+    }
+
+    /// Whether every call-program module of the op is emitted; on first sight queues the
+    /// emissions (Err while pending or after a failure, with the reason).
+    #[allow(clippy::too_many_arguments)]
+    fn call_ready(
+        &mut self,
+        rd: &LiveRead<'_>,
+        scan: &SegmentOutput,
+        sop: &Op,
+        snapshot: psvi_ir::SnapshotId,
+        seg: &ResolvedSegment,
+        w: &ShaderWork,
+    ) -> Result<(), String> {
+        use crate::callprog::CallState;
+        for (id, f) in self.calls.poll() {
+            self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+        }
+        let mut need: Vec<(u8, u64)> = Vec::new();
+        for sb in w.stages.get(&seg.stages) {
+            if sb.call_link == 0 {
+                continue;
+            }
+            let id = sb.module.module_id.ok_or("no module id")?;
+            match self.calls.state.get(&id) {
+                Some(CallState::Ready) => {}
+                Some(CallState::Pending) => {
+                    self.calls.stats.ops_pending += 1;
+                    return Err("module being emitted".into());
+                }
+                Some(CallState::Failed(e)) => {
+                    self.calls.stats.ops_failed += 1;
+                    return Err(e.clone());
+                }
+                None => need.push((sb.slot, id)),
+            }
+        }
+        if need.is_empty() {
+            self.calls.stats.ops_ready += 1;
+            return Ok(());
+        }
+        if !cfg!(feature = "call-link-emit") || !self.cfg.call_programs {
+            return Err(
+                "linked live, not in the store (needs feature call-link-emit and \
+                 PSVI_RENDER_CALL_PROGRAMS=1)"
+                    .into(),
+            );
+        }
+        // First sight: the stage inputs through the per-op resolve over the same memory.
+        let t = Instant::now();
+        self.calls.stats.first_sights += 1;
+        let ud = match sop {
+            Op::Draw(d) => d.user_data,
+            Op::Dispatch(d) => d.user_data,
+            _ => return Err("not a draw/dispatch".into()),
+        };
+        let s = ud.start as usize;
+        let words = scan.user_data.get(s..s + ud.total() as usize).unwrap_or(&[]);
+        self.heap_begin();
+        let outcome = self.resolve.resolve_op(
+            rd,
+            &psvi_resolve::stage::OpInput {
+                index: 0,
+                queue: scan.segment.queue,
+                op: sop,
+                snapshot,
+                user_data: words,
+                counts: ud.counts,
+            },
+        );
+        self.heap_end(rd);
+        for (slot, id) in need {
+            let job = outcome
+                .stages
+                .iter()
+                .find(|st| st.desc.slot == slot && st.live_call)
+                .ok_or_else(|| "per-op resolve has no live call stage".to_string())
+                .and_then(|st| {
+                    crate::callprog::prepare(
+                        st,
+                        id,
+                        self.shader_maps.get(&st.desc.code_addr),
+                        rd,
+                        rd,
+                        self.profile,
+                    )
+                });
+            match job {
+                Ok(j) => self.calls.submit(j),
+                Err(e) => {
+                    if self.calls.stats.examples.len() < 12 {
+                        self.calls.stats.examples.push(format!("{id:016x}: {e}"));
+                    }
+                    self.calls.state.insert(id, CallState::Failed(e));
+                }
+            }
+        }
+        self.calls.stats.prepare_ns += t.elapsed().as_nanos() as u64;
+        if self.pipes.wait {
+            // Like the pipelines with PSVI_RENDER_PIPELINE_WAIT=1: wait for the emission.
+            let until = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < until {
+                for (id, f) in self.calls.poll() {
+                    self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+                }
+                let mut pending = false;
+                for sb in w.stages.get(&seg.stages) {
+                    if sb.call_link == 0 {
+                        continue;
+                    }
+                    match sb.module.module_id.and_then(|id| self.calls.state.get(&id)) {
+                        Some(CallState::Ready) => {}
+                        Some(CallState::Pending) => pending = true,
+                        Some(CallState::Failed(e)) => return Err(e.clone()),
+                        None => return Err("no module id".into()),
+                    }
+                }
+                if !pending {
+                    self.calls.stats.ops_ready += 1;
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Err("module being emitted (first sight)".into())
+    }
+
+    /// Records an op's writes of this frame (rendered or not) for the deferred resolve.
+    fn note_writes(&mut self, seg: &ResolvedSegment, op: &ResolvedOp, rendered: bool) {
+        if !self.cfg.defer {
+            return;
+        }
+        let Some(w) = op.kind.shader_work() else {
+            return;
+        };
+        if rendered {
+            op_writes(seg, w, &mut self.rendered_writes);
+            self.write_seq += 1;
+            let n = self.rendered_writes.len() - self.rendered_seq.len();
+            self.rendered_seq
+                .extend(std::iter::repeat_n(self.write_seq, n));
+        } else if op_writes(seg, w, &mut self.unrendered) {
+            self.unrendered_all = true;
+        }
+    }
+
+    /// Writes `data` at `addr` where it differs from `cur` (what guest memory holds), in runs
+    /// (gaps under 64 equal bytes are written along). Returns the bytes written.
+    fn write_back(&mut self, addr: u64, data: &[u8], cur: Option<&[u8]>) -> u64 {
+        let Some(cur) = cur.filter(|c| c.len() == data.len()) else {
+            self.write_guest(addr, data);
+            return data.len() as u64;
+        };
+        let n = data.len();
+        let (mut i, mut written) = (0usize, 0u64);
+        while i < n {
+            if data[i] == cur[i] {
+                i += 1;
+                continue;
+            }
+            let (s, mut last, mut j) = (i, i, i);
+            while j < n && j - last < 64 {
+                if data[j] != cur[j] {
+                    last = j;
+                }
+                j += 1;
+            }
+            let e = last + 1;
+            self.write_guest(addr + s as u64, &data[s..e]);
+            written += (e - s) as u64;
+            i = e;
+        }
+        written
+    }
+
+    /// GPU results into guest memory (live: the host's memory, as a GPU writes unified memory;
+    /// a replay: the memory's overlay).
+    fn write_guest(&mut self, addr: u64, data: &[u8]) {
+        if self.mem.overlay_enabled() {
+            self.mem.overlay_write(addr, data);
+        } else {
+            let _ = CompleteHost::write(&*self.host, addr, data);
+        }
+        self.renderer
+            .lower
+            .memory_changed(addr, addr.saturating_add(data.len() as u64));
+    }
+
+    /// Waits until every submitted unit completed.
+    fn wait_idle(&mut self) -> Result<(), &'static str> {
+        if self.stopped.is_some() {
+            return Err("rendering stopped");
+        }
+        let v = self.last_value;
+        if RenderSide::completed(self) >= v {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let r = self.ctx.queue().wait(v, Some(Duration::from_secs(10)));
+        self.stats.defer.waits += 1;
+        self.stats.defer.wait_ns += t.elapsed().as_nanos() as u64;
+        match r {
+            Ok(_) => Ok(()),
+            Err(psvi_vk::VkError::Timeout(_)) => Err("producer wait timed out (10 s)"),
+            Err(e) => {
+                self.stop(format!("timeline wait for producers: {e}"), true);
+                Err("device error")
+            }
+        }
+    }
+
+    /// Brings the GPU-written parts of `loads` back from the GPU into guest memory (deferred
+    /// resolve): only bytes of this frame's arena whose writers all rendered; then they are no
+    /// longer GPU-written for resolve.
+    fn bring_back(&mut self, rd: &LiveRead<'_>, loads: &[GuestRange]) -> Result<(), &'static str> {
+        let mut pieces = Vec::new();
+        for r in loads {
+            if !self.resolve.dirty.intersect(r.address, r.bytes, &mut pieces) {
+                return Err("load in aliased memory");
+            }
+        }
+        let pieces = merged(pieces);
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        for &(a, b) in &pieces {
+            if self.unrendered_all || hits(&self.unrendered, a, b) {
+                return Err("a producer did not render");
+            }
+            if hits(&self.cp_frame, a, b) {
+                if hits(&self.rendered_writes, a, b) {
+                    // Both: the arena holds the shader writes; the command-processor writes
+                    // after the last of them are replayed over it (bring-back below).
+                    if !covered(&self.rendered_writes, a, b) {
+                        return Err("command-processor and partial shader writes");
+                    }
+                    continue;
+                }
+                if !covered(&self.cp_frame, a, b) {
+                    return Err("partly command-processor written");
+                }
+                continue;
+            }
+            if !covered(&self.rendered_writes, a, b) {
+                return Err("not written by a rendered op of this frame");
+            }
+        }
+        if self.renderer.pending() > 0 {
+            self.submit("deferred resolve: producers");
+        }
+        self.wait_idle()?;
+        for &(a, b) in &pieces {
+            let n = b - a;
+            let shader = hits(&self.rendered_writes, a, b);
+            if hits(&self.cp_frame, a, b) && !shader {
+                self.replay_cp(rd, a, b, 0)?;
+                self.resolve.dirty.remove(a, n);
+                continue;
+            }
+            let mut cur = vec![0u8; n as usize];
+            let ok = rd.bytes(a, &mut cur);
+            let Some(bytes) = self
+                .renderer
+                .read_back_guest(a, n)
+                .and_then(|c| pick_copy(c, ok.then_some(&cur[..])))
+            else {
+                if self.stats.defer.examples.len() < 24 {
+                    let c: Vec<String> = self
+                        .renderer
+                        .lower
+                        .arena
+                        .guest_copies()
+                        .iter()
+                        .filter(|&&(x, m, _)| x < b && a < x + m)
+                        .take(4)
+                        .map(|&(x, m, _)| format!("{x:#x}+{m:#x}"))
+                        .collect();
+                    self.stats
+                        .defer
+                        .examples
+                        .push(format!("piece {a:#x}+{n:#x}: copies {c:?}"));
+                }
+                return Err("not in one arena copy of this frame");
+            };
+            self.stats.defer.readback_ranges += 1;
+            self.stats.defer.readback_bytes += n;
+            let w = self.write_back(a, &bytes, ok.then_some(&cur[..]));
+            self.stats.defer.written_back_bytes += w;
+            if hits(&self.cp_frame, a, b) {
+                let last = self
+                    .rendered_writes
+                    .iter()
+                    .zip(&self.rendered_seq)
+                    .filter(|((x, y), _)| *x < b && a < *y)
+                    .map(|(_, &q)| q)
+                    .max()
+                    .unwrap_or(0);
+                self.replay_cp(rd, a, b, last)?;
+            }
+            self.resolve.dirty.remove(a, n);
+        }
+        Ok(())
+    }
+
+    /// Performs this frame's command-processor writes over `[a, b)` again, in stream order,
+    /// once the GPU work before them completed (what the complete stage does later anyway):
+    /// payload data as stored, copies from guest memory (or from the GPU where the source is
+    /// GPU-written).
+    fn replay_cp(
+        &mut self,
+        rd: &LiveRead<'_>,
+        a: u64,
+        b: u64,
+        after_seq: u64,
+    ) -> Result<(), &'static str> {
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+        for c in self
+            .cp_log
+            .iter()
+            .filter(|c| c.dst < b && a < c.end && c.seq > after_seq)
+        {
+            let n = c.end - c.dst;
+            let bytes = match (&c.data, c.src) {
+                (Some(d), _) if d.len() as u64 == n => d.clone(),
+                (_, Some(src)) => {
+                    if self.resolve.dirty.overlaps(src, n) {
+                        return Err("command-processor copy from GPU-written memory");
+                    }
+                    let mut v = vec![0u8; n as usize];
+                    if !rd.bytes(src, &mut v) {
+                        return Err("command-processor copy source unreadable");
+                    }
+                    v
+                }
+                _ => return Err("command-processor write not known on the CPU"),
+            };
+            writes.push((c.dst, bytes));
+        }
+        for (dst, bytes) in writes {
+            let mut cur = vec![0u8; bytes.len()];
+            let ok = rd.bytes(dst, &mut cur);
+            let w = self.write_back(dst, &bytes, ok.then_some(&cur[..]));
+            self.stats.defer.readback_ranges += 1;
+            self.stats.defer.readback_bytes += bytes.len() as u64;
+            self.stats.defer.written_back_bytes += w;
+        }
+        Ok(())
+    }
+
+    /// Resolves the segment's draws/dispatches again from scan op `from` on (memory as of now).
+    fn reresolve(
+        &mut self,
+        rd: &LiveRead<'_>,
+        scan: &SegmentOutput,
+        first_index: u32,
+        from: u32,
+    ) -> Alt {
+        let t = Instant::now();
+        let items = self.resolve.items(scan, first_index);
+        let work: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i as u32 >= from)
+            .filter_map(|(_, it)| it)
+            .collect();
+        let mut seg = ResolvedSegment::default();
+        seg.begin(scan);
+        self.heap_begin();
+        let res = self.resolve.resolve_items(rd, &work, &mut seg);
+        self.heap_end(rd);
+        let mut at = HashMap::new();
+        for (it, r) in work.iter().zip(res) {
+            if let Some(k) = r.out {
+                at.insert(it.id.op, (k as usize, r.gpu_loads));
+            }
+        }
+        self.stats.defer.reresolved_ops += work.len() as u64;
+        self.stats.defer.reresolve_ns += t.elapsed().as_nanos() as u64;
+        Alt { seg, at, from }
+    }
+
+    /// Holds GPU-dependent op `s` until its producers completed, brings their bytes back and
+    /// resolves the rest of the segment again; repeats while the new walk still depends on
+    /// GPU-written memory. Ok(true): render the op from `alt`; Ok(false): zero work now.
+    fn defer_op(
+        &mut self,
+        rd: &LiveRead<'_>,
+        scan: &SegmentOutput,
+        first_index: u32,
+        s: u32,
+        mut loads: Vec<GuestRange>,
+        alt: &mut Option<Alt>,
+    ) -> Result<bool, &'static str> {
+        for _ in 0..DEFER_ROUNDS {
+            self.stats.defer.rounds += 1;
+            self.bring_back(rd, &loads)?;
+            let a = self.reresolve(rd, scan, first_index, s);
+            let next = a.at.get(&s).map(|(k, l)| {
+                (
+                    a.seg.ops[*k].kind.shader_work().is_some_and(|w| w.gpu_dependent),
+                    l.clone(),
+                )
+            });
+            *alt = Some(a);
+            match next {
+                None => return Ok(false),
+                Some((false, _)) => return Ok(true),
+                Some((true, l)) => loads = l,
+            }
+        }
+        Err("still GPU-dependent after the bring-back rounds")
+    }
+
+    /// Frame end (`PSVI_RENDER_FRAME_WRITEBACK=1`): the GPU-written ranges of the frame's
+    /// rendered ops into guest memory, so the next frame's walks and arena copies see them.
+    fn frame_write_back(&mut self, rd: &LiveRead<'_>) {
+        let t = Instant::now();
+        let ranges = merged(std::mem::take(&mut self.rendered_writes));
+        if ranges.is_empty() || self.wait_idle().is_err() {
+            return;
+        }
+        let mut pieces = Vec::new();
+        for (a, b) in ranges {
+            if self.unrendered_all || hits(&self.unrendered, a, b) || b - a > (64 << 20) {
+                continue;
+            }
+            pieces.clear();
+            if !self.resolve.dirty.intersect(a, b - a, &mut pieces) {
+                continue;
+            }
+            for &(pa, pb) in &pieces {
+                let n = pb - pa;
+                let mut cur = vec![0u8; n as usize];
+                let ok = rd.bytes(pa, &mut cur);
+                let Some(bytes) = self
+                    .renderer
+                    .read_back_guest(pa, n)
+                    .and_then(|c| pick_copy(c, ok.then_some(&cur[..])))
+                else {
+                    continue;
+                };
+                let w = self.write_back(pa, &bytes, ok.then_some(&cur[..]));
+                self.stats.defer.frame_wb_ranges += 1;
+                self.stats.defer.frame_wb_bytes += n;
+                self.stats.defer.frame_wb_written += w;
+                self.resolve.dirty.remove(pa, n);
+            }
+        }
+        self.stats.defer.frame_wb_ns += t.elapsed().as_nanos() as u64;
+    }
 }
 
 impl RenderSide for LiveRender<'_> {
@@ -857,7 +1666,7 @@ impl RenderSide for LiveRender<'_> {
         if rec.user_data == 0 && rec.input_semantics == 0 && rec.num_input_semantics == 0 {
             self.stats.shaders_without_record += 1;
         }
-        self.resolve.register_shader(ShaderMapping {
+        let m = ShaderMapping {
             address: rec.code_address,
             binary_type: rec.shader_type,
             user_data: rec.user_data,
@@ -865,7 +1674,9 @@ impl RenderSide for LiveRender<'_> {
             num_input_semantics: rec.num_input_semantics,
             code_size_bytes: rec.code_size_bytes,
             scratch_size_dwords: rec.scratch_size_dwords,
-        });
+        };
+        self.shader_maps.insert(m.address, m);
+        self.resolve.register_shader(m);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -879,9 +1690,14 @@ impl RenderSide for LiveRender<'_> {
         let mem = Arc::clone(&self.mem);
         let rd = LiveRead { mem: &mem, seq };
         let mut resolved = std::mem::take(&mut self.resolved);
+        let first_index = self.op_index;
+        // GPU-written loads of each emitted draw/dispatch, in output order (deferred resolve).
+        let mut dep: Vec<Vec<GuestRange>> = Vec::new();
         if !barrier_only {
             let t = Instant::now();
+            self.heap_begin();
             let res = self.resolve.run(&rd, scan, self.op_index, &mut resolved);
+            self.heap_end(&rd);
             self.op_index = self.op_index.wrapping_add(res.len() as u32);
             self.stats.resolve_ns += t.elapsed().as_nanos() as u64;
             for e in res.iter().filter_map(|r| r.derive_error.as_ref()) {
@@ -895,18 +1711,30 @@ impl RenderSide for LiveRender<'_> {
                     self.stats.derive_examples.push(format!("{e:?}"));
                 }
             }
+            if self.cfg.defer {
+                dep = res
+                    .into_iter()
+                    .filter(|r| r.out.is_some())
+                    .map(|r| r.gpu_loads)
+                    .collect();
+            }
         } else {
             resolved.begin(scan);
         }
         let t = Instant::now();
+        let mut wk = 0usize;
+        let mut alt: Option<Alt> = None;
+        let mut reserved = false;
         for op in &resolved.ops {
             match op.kind {
-                ResolvedKind::Draw(w) | ResolvedKind::Dispatch(w) => {
+                ResolvedKind::Draw(w0) | ResolvedKind::Dispatch(w0) => {
+                    let loads0 = dep.get_mut(wk).map(std::mem::take).unwrap_or_default();
+                    wk += 1;
                     if barrier_only {
                         continue;
                     }
                     self.stats.ops_released += 1;
-                    if w.gpu_dependent {
+                    if w0.gpu_dependent {
                         self.stats.ops_gpu_dependent += 1;
                     }
                     let Some(sop) = scan.ops.get(op.id.op as usize) else {
@@ -922,62 +1750,97 @@ impl RenderSide for LiveRender<'_> {
                             let label = format!("frame change to {}", op.id.frame);
                             self.submit(&label);
                         }
+                        if self.cfg.defer && self.cfg.frame_writeback && self.frame.is_some() {
+                            self.frame_write_back(&rd);
+                        }
                         self.renderer.begin_frame(op.id.frame);
                         self.frame = Some(op.id.frame);
+                        self.unrendered.clear();
+                        self.unrendered_all = false;
+                        self.rendered_writes.clear();
+                        self.rendered_seq.clear();
+                        self.cp_frame.clear();
+                        self.cp_log.clear();
                     }
-                    let regs = self
-                        .resolve
-                        .regs(snapshot)
-                        .map(|f| RegFacts {
-                            db: DbRegs::from_cx(|o| f.cx(o)),
-                            index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
-                            prim_type: f.uc(0x242) & 0x3f,
-                            // Facts the renderer adds later (DCC of the colour targets) keep
-                            // their defaults until this adapter fills them.
-                            ..Default::default()
-                        })
-                        .unwrap_or_default();
-                    self.tag += 1;
-                    let inp = OpIn {
-                        tag: self.tag,
-                        seg: &resolved,
-                        op,
-                        scan: sop,
-                        regs,
-                        fill: None,
-                    };
-                    // Call programs are linked and compiled live by the reference, never stored.
-                    if w
-                        .stages
-                        .get(&resolved.stages)
-                        .iter()
-                        .any(|sb| sb.call_link != 0)
-                    {
-                        self.stats.ops_call_program += 1;
-                        let _ = self.renderer.lower.refuse_host(
-                            &inp,
-                            "call program (linked live, not in the store)".into(),
-                        );
-                        continue;
-                    }
-                    if matches!(op.kind, ResolvedKind::Draw(_)) {
-                        self.renderer.lower.hint_depth_block(&regs.db);
-                    }
-                    self.pipes.begin_op();
-                    let pushed =
-                        self.renderer
-                            .push(&inp, &rd, &self.facts, self.pipes, &NoSeeds);
-                    if pushed.is_ok() {
-                        self.stats.ops_lowered += 1;
-                        if self.pipes.op_unready() {
-                            // Its draw is skipped at record time if still not ready: what it
-                            // writes must count as missing for later readers.
-                            self.stats.ops_pipeline_not_ready += 1;
-                            let _ = self.renderer.lower.refuse_host(
-                                &inp,
-                                "pipeline not compiled yet (outputs tainted)".into(),
-                            );
+                    if !reserved && self.cfg.defer {
+                        // One arena copy per overlapping group of the segment's buffer ranges:
+                        // GPU writes through one binding reach every reader of those bytes.
+                        reserved = true;
+                        let mut ranges = Vec::new();
+                        for o in &resolved.ops {
+                            if let Some(w) = o.kind.shader_work() {
+                                psvi_backend::render::Lowering::bound_ranges(&resolved, w, &mut ranges);
+                            }
                         }
+                        self.renderer.lower.reserve_ranges(&mut ranges, &rd);
+                    }
+                    // The newest walk of this op: the first pass, or a later re-resolve of the
+                    // segment's rest (deferred resolve).
+                    let s = op.id.op;
+                    let mut use_alt = alt.as_ref().is_some_and(|a| s >= a.from);
+                    if use_alt && !alt.as_ref().is_some_and(|a| a.at.contains_key(&s)) {
+                        continue; // zero work in the newer walk
+                    }
+                    let (w, loads) = match (&alt, use_alt) {
+                        (Some(a), true) => {
+                            let (k, l) = &a.at[&s];
+                            match a.seg.ops[*k].kind.shader_work() {
+                                Some(w) => (*w, l.clone()),
+                                None => continue,
+                            }
+                        }
+                        _ => (w0, loads0),
+                    };
+                    if self.cfg.defer && w.gpu_dependent {
+                        self.stats.defer.ops += 1;
+                        match self.defer_op(&rd, scan, first_index, s, loads, &mut alt) {
+                            Ok(true) => {
+                                self.stats.defer.rendered += 1;
+                                use_alt = true;
+                            }
+                            Ok(false) => {
+                                self.stats.defer.zero_work += 1;
+                                continue;
+                            }
+                            Err(why) => {
+                                self.stats.defer.refused += 1;
+                                *self.stats.defer.refused_by.entry(why).or_default() += 1;
+                                let (seg, o) = match &alt {
+                                    Some(a) if s >= a.from && a.at.contains_key(&s) => {
+                                        (&a.seg, &a.seg.ops[a.at[&s].0])
+                                    }
+                                    _ => (&resolved, op),
+                                };
+                                self.tag += 1;
+                                if self.stats.defer.examples.len() < 16 {
+                                    self.stats.defer.examples.push(format!(
+                                        "op {} (segment {} op {s}): {why}",
+                                        self.tag, scan.segment.seq
+                                    ));
+                                }
+                                let inp = OpIn {
+                                    tag: self.tag,
+                                    seg,
+                                    op: o,
+                                    scan: sop,
+                                    regs: RegFacts::default(),
+                                    fill: None,
+                                };
+                                let _ = self
+                                    .renderer
+                                    .lower
+                                    .refuse_host(&inp, format!("gpu-dependent, deferred: {why}"));
+                                self.note_writes(seg, o, false);
+                                continue;
+                            }
+                        }
+                    }
+                    match (&alt, use_alt) {
+                        (Some(a), true) => {
+                            let k = a.at[&s].0;
+                            self.lower_op(&rd, scan, sop, snapshot, &a.seg, &a.seg.ops[k]);
+                        }
+                        _ => self.lower_op(&rd, scan, sop, snapshot, &resolved, op),
                     }
                 }
                 ResolvedKind::Flip(f) => {
@@ -998,6 +1861,33 @@ impl RenderSide for LiveRender<'_> {
                     // Lands in guest memory only at completion: GPU-written for later walks.
                     self.stats.cp_writes += 1;
                     self.resolve.cp_wrote(m.dst, u64::from(m.bytes));
+                    let end = m.dst.saturating_add(u64::from(m.bytes));
+                    self.cp_frame.push((m.dst, end));
+                    if self.cfg.defer {
+                        use psvi_ir::resolved::MemWriteSource as S;
+                        let (data, src) = match m.source {
+                            S::Data(sp) => (
+                                Some(
+                                    sp.get(&resolved.words)
+                                        .iter()
+                                        .flat_map(|w| w.to_le_bytes())
+                                        .take(m.bytes as usize)
+                                        .collect::<Vec<u8>>(),
+                                ),
+                                None,
+                            ),
+                            S::Copy { src } => (None, Some(src)),
+                            _ => (None, None),
+                        };
+                        self.write_seq += 1;
+                        self.cp_log.push(CpWrite {
+                            seq: self.write_seq,
+                            dst: m.dst,
+                            end,
+                            data,
+                            src,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -1116,6 +2006,39 @@ impl RenderSide for LiveRender<'_> {
             self.ctx.memory_budget().device_local_usage() >> 20,
             self.stopped.as_deref().unwrap_or("no"),
         );
+        let line = if self.cfg.defer {
+            let (d, l) = (&s.defer, &ls.defer);
+            let mut by: Vec<String> = d
+                .refused_by
+                .iter()
+                .map(|(k, v)| (k, v - l.refused_by.get(k).copied().unwrap_or(0)))
+                .filter(|(_, v)| *v > 0)
+                .map(|(k, v)| format!("{}={v}", k.replace(' ', "_")))
+                .collect();
+            if by.is_empty() {
+                by.push("none".into());
+            }
+            format!(
+                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2}",
+                d.ops - l.ops,
+                d.rendered - l.rendered,
+                d.zero_work - l.zero_work,
+                d.refused - l.refused,
+                by.join(" "),
+                d.rounds - l.rounds,
+                (d.waits - l.waits) as f64 / flips,
+                (d.wait_ns - l.wait_ns) as f64 / 1e6 / flips,
+                (d.readback_ranges - l.readback_ranges) as f64 / flips,
+                (d.readback_bytes - l.readback_bytes) as f64 / 1024.0 / flips,
+                (d.written_back_bytes - l.written_back_bytes) as f64 / 1024.0 / flips,
+                (d.reresolved_ops - l.reresolved_ops) as f64 / flips,
+                (d.reresolve_ns - l.reresolve_ns) as f64 / 1e6 / flips,
+                (d.frame_wb_bytes - l.frame_wb_bytes) as f64 / 1024.0 / flips,
+                (d.frame_wb_ns - l.frame_wb_ns) as f64 / 1e6 / flips,
+            )
+        } else {
+            line
+        };
         self.last = (
             self.stats.clone(),
             refused.clone(),
@@ -1140,6 +2063,13 @@ impl RenderSide for LiveRender<'_> {
                 "plan_ns": rs.plan_ns, "record_ns": rs.record_ns,
             },
             "pipelines": self.pipes.stats(),
+            "call_programs": &self.calls.stats,
+            "heap_slot": self.heap.as_ref().map(|h| h.borrow().stats),
+            "heap": self.renderer.lower.heap.as_ref().map(|h| serde_json::json!({
+                "used_mib": h.used >> 20, "budget_mib": h.budget >> 20,
+                "elements": h.elements.len(),
+                "refused": &h.stats.refused,
+            })),
             "resolve": {
                 "phase_ns": self.resolve.phase_ns,
                 "threads": self.resolve.threads,
@@ -1211,8 +2141,11 @@ pub fn with_live<R>(
     let info = psvi_record::device::device_info(ctx, heap_cap);
     let (r, end) = psvi_record::device::with_pipeline_device(ctx, info, |pdev| {
         let store = psvi_shader::Store::open(&store_file).map_err(|e| format!("store: {e:?}"))?;
+        let translator = crate::callprog::CallTranslator::default();
         let compiler = StoreCompiler::new(Arc::clone(pdev), store, DriverCacheConfig::default())
-            .map_err(|e| format!("store compiler: {e}"))?;
+            .map_err(|e| format!("store compiler: {e}"))?
+            .with_translator(Box::new(translator.clone()));
+        let calls = crate::callprog::CallPrograms::new(2, translator);
         let service = Service::new(
             compiler,
             ServiceConfig {
@@ -1220,7 +2153,8 @@ pub fn with_live<R>(
                 policy: FirstSeenPolicy::Skip,
             },
         );
-        let pipes = LivePipes::new(&service);
+        let mut pipes = LivePipes::new(&service, Arc::clone(&calls.requests));
+        pipes.wait = rc.pipeline_wait;
         // Every walker load goes through the guard (counts all non-zero): guest pages are read
         // through the host callback, so a stale pointer in guest memory can never fault here.
         let counts: Arc<[AtomicU16]> = (0..psvi_shader::GUARD_SLOTS)
@@ -1246,6 +2180,8 @@ pub fn with_live<R>(
                 Arc::clone(&mem),
                 log,
                 guard_seq,
+                calls,
+                heap_cap,
             )?;
             Ok::<R, String>(f(Some(Box::new(live))))
         })

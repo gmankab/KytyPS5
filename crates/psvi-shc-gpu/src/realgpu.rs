@@ -204,6 +204,53 @@ impl Gpu {
     }
 }
 
+/// GPU-time budget of one dispatch: the groups are scaled down until a probe predicts at most this.
+pub const BUDGET_NS: f64 = 100e6;
+/// Groups of the probe dispatch (at most).
+pub const PROBE_GROUPS: u64 = 64;
+
+/// Groups reduced (z, then y, then x) to at most `max` in total.
+#[must_use]
+pub fn shrink(g: [u32; 3], max: u64) -> [u32; 3] {
+    let mut g = g.map(|v| v.max(1));
+    for k in [2, 1, 0] {
+        let total: u64 = g.iter().map(|&v| u64::from(v)).product();
+        if total <= max {
+            break;
+        }
+        let rest = total / u64::from(g[k]);
+        g[k] = (max / rest).max(1) as u32;
+    }
+    g
+}
+
+impl Gpu {
+    /// Runs `p` (the reference) on at most [`PROBE_GROUPS`] groups first, extrapolates its GPU
+    /// time to the full group count and shrinks the setup's groups to the [`BUDGET_NS`] budget
+    /// (a dispatch must never approach the kernel's ~2 s ring timeout). Returns the note.
+    pub fn probe_groups(&mut self, what: &str, p: &psvi_vk::ComputePipeline, s: &mut RealSetup) -> Result<std::result::Result<String, String>> {
+        let full = s.groups;
+        let total: u64 = full.iter().map(|&v| u64::from(v)).product();
+        let small = shrink(full, PROBE_GROUPS);
+        let ptotal: u64 = small.iter().map(|&v| u64::from(v)).product();
+        let ts = TimestampPool::new(&self.ctx, "shc-gpu.real.probe", 2)?;
+        s.groups = small;
+        let t = self.real_dispatch(&format!("{what} probe"), p, s, Some(&ts))?;
+        let ns = t.gpu_ns.unwrap_or(t.wall.as_nanos() as f64);
+        if ns > BUDGET_NS {
+            return Ok(Err(format!("probe of {ptotal} groups took {:.1} ms", ns / 1e6)));
+        }
+        let est = ns * total as f64 / ptotal as f64;
+        if est <= BUDGET_NS {
+            s.groups = full;
+            return Ok(Ok(String::new()));
+        }
+        let fit = ((BUDGET_NS / ns) * ptotal as f64).floor().max(ptotal as f64) as u64;
+        s.groups = shrink(full, fit);
+        Ok(Ok(format!("groups {full:?} -> {:?} (probe {ptotal} groups {:.2} ms, full estimate {:.0} ms)", s.groups, ns / 1e6, est / 1e6)))
+    }
+}
+
 /// The slow-dispatch threshold (the reference must finish within it before the Rust module runs).
 #[must_use]
 pub fn slow(t: &Timed) -> bool {

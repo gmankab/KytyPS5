@@ -230,7 +230,7 @@ fn run(a: &Args) -> Result<()> {
                 continue;
             }
             let Some((layout, push, rp, op, rs, os)) = pair.dev.as_ref() else { continue };
-            let s = match gpu.real_setup(layout, *push, &pair.rr, &pair.facts, &p) {
+            let mut s = match gpu.real_setup(layout, *push, &pair.rr, &pair.facts, &p) {
                 Ok(s) => s,
                 Err(e @ Error::Hang(_)) => return Err(e),
                 Err(e) => {
@@ -238,7 +238,24 @@ fn run(a: &Args) -> Result<()> {
                     continue;
                 }
             };
+            let probe = match gpu.probe_groups(&format!("{:016x}@{} reference", c.module, c.ordinal), rp, &mut s) {
+                Ok(Ok(n)) => n,
+                Ok(Err(why)) => {
+                    row(&mut tsv, &c, &groups, "ref-slow", &why)?;
+                    continue;
+                }
+                Err(e @ Error::Hang(_)) => {
+                    row(&mut tsv, &c, &groups, "HANG", &e.to_string())?;
+                    return Err(e);
+                }
+                Err(e) => {
+                    row(&mut tsv, &c, &groups, "error", &e.to_string())?;
+                    continue;
+                }
+            };
+            let groups = format!("{:?}\t{:?}", p.groups_real, s.groups);
             let res = if a.mode == "diff" { diff(gpu, &c, rp, op, &s, &p) } else { time(gpu, &c, rp, op, &s, a, rs, os) };
+            let res = res.map(|l| if probe.is_empty() { l } else { format!("{l}; {probe}") });
             match res {
                 Ok(line) => {
                     writeln!(tsv, "{:016x}\t{}\t{}\t{groups}\t{line}", c.module, c.ordinal, c.frame)?;

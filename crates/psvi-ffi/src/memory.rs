@@ -48,6 +48,12 @@ pub struct LiveMemory {
     recorder: Mutex<Option<Recorder>>,
     faults: Mutex<BTreeMap<u64, u64>>,
     pub counts: MemCounts,
+    /// Bytes written back by the renderer where the host's memory is immutable (the offline
+    /// replay's trace): disjoint `address -> bytes`, laid over every read. Live hosts take the
+    /// writes themselves (their memory is the guest's) and never enable it.
+    overlay: Mutex<BTreeMap<u64, Vec<u8>>>,
+    overlay_on: AtomicBool,
+    overlay_any: AtomicBool,
 }
 
 impl LiveMemory {
@@ -59,7 +65,78 @@ impl LiveMemory {
             recorder: Mutex::new(None),
             faults: Mutex::new(BTreeMap::new()),
             counts: MemCounts::default(),
+            overlay: Mutex::new(BTreeMap::new()),
+            overlay_on: AtomicBool::new(false),
+            overlay_any: AtomicBool::new(false),
         }
+    }
+
+    /// Write-backs go to the overlay (hosts whose memory cannot be written: trace replays).
+    pub fn enable_overlay(&self) {
+        self.overlay_on.store(true, Relaxed);
+    }
+
+    pub fn overlay_enabled(&self) -> bool {
+        self.overlay_on.load(Relaxed)
+    }
+
+    /// Lays `data` over `[addr, addr + len)` for every later read (replaces older overlay bytes).
+    pub fn overlay_write(&self, addr: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let Ok(mut ov) = self.overlay.lock() else { return };
+        let end = addr.saturating_add(data.len() as u64);
+        let hit: Vec<u64> = ov
+            .range(..end)
+            .rev()
+            .take_while(|(s, v)| **s + v.len() as u64 > addr)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in hit {
+            let Some(v) = ov.remove(&s) else { continue };
+            let e = s + v.len() as u64;
+            if s < addr {
+                ov.insert(s, v[..(addr - s) as usize].to_vec());
+            }
+            if e > end {
+                ov.insert(end, v[(end - s) as usize..].to_vec());
+            }
+        }
+        ov.insert(addr, data.to_vec());
+        self.overlay_any.store(true, Relaxed);
+    }
+
+    /// Copies the overlay bytes inside `[addr, addr + out.len())` into `out`; true if any.
+    fn apply_overlay(&self, addr: u64, out: &mut [u8]) -> bool {
+        if !self.overlay_any.load(Relaxed) {
+            return false;
+        }
+        let Ok(ov) = self.overlay.lock() else { return false };
+        let end = addr.saturating_add(out.len() as u64);
+        let mut any = false;
+        for (&s, v) in ov
+            .range(..end)
+            .rev()
+            .take_while(|(s, v)| **s + v.len() as u64 > addr)
+        {
+            let (lo, hi) = (s.max(addr), (s + v.len() as u64).min(end));
+            out[(lo - addr) as usize..(hi - addr) as usize]
+                .copy_from_slice(&v[(lo - s) as usize..(hi - s) as usize]);
+            any = true;
+        }
+        any
+    }
+
+    fn overlay_hits(&self, addr: u64, len: usize) -> bool {
+        if !self.overlay_any.load(Relaxed) {
+            return false;
+        }
+        let Ok(ov) = self.overlay.lock() else { return false };
+        let end = addr.saturating_add(len as u64);
+        ov.range(..end)
+            .next_back()
+            .is_some_and(|(s, v)| *s + v.len() as u64 > addr)
     }
 
     fn note_fault(&self, e: &MemError, addr: u64) {
@@ -133,6 +210,8 @@ impl MemoryTimeline for LiveMemory {
         };
         if let Err(e) = &r {
             self.note_fault(e, addr);
+        } else {
+            self.apply_overlay(addr, out);
         }
         r
     }
@@ -140,7 +219,8 @@ impl MemoryTimeline for LiveMemory {
     fn view_at(&self, seq: u64, addr: u64, len: usize) -> Result<Cow<'_, [u8]>, MemError> {
         self.counts.views.add(1);
         self.counts.view_bytes.add(len as u64);
-        if self.view_on.load(Relaxed) && !self.recording.load(Relaxed) {
+        if self.view_on.load(Relaxed) && !self.recording.load(Relaxed) && !self.overlay_hits(addr, len)
+        {
             let r = self.inner.view_at(seq, addr, len);
             if let Err(e) = &r {
                 self.note_fault(e, addr);

@@ -384,6 +384,9 @@ impl<'c> DeviceHalf<'c> {
                     | vk::BufferUsageFlags::INDEX_BUFFER
                     | vk::BufferUsageFlags::INDIRECT_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC
+                    // Queue-ordered copies into the arena (retired copies taken over, staged
+                    // re-reads) need it.
+                    | vk::BufferUsageFlags::TRANSFER_DST
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                 MemoryClass::Upload,
             )?;

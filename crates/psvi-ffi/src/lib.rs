@@ -41,6 +41,10 @@ pub mod drive_run;
 pub mod render;
 #[cfg(feature = "render")]
 pub mod live;
+#[cfg(feature = "render")]
+pub mod callprog;
+#[cfg(feature = "render")]
+pub mod heap;
 pub mod engine;
 mod ffi;
 pub mod hist;
