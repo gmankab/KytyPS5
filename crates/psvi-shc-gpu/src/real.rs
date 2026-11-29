@@ -28,7 +28,7 @@ pub const MAX_ARENA: u64 = 384 << 20;
 pub const MAX_TOTAL_GROUPS: u64 = 1 << 16;
 
 /// One (module, op) case.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Case {
     pub ordinal: u64,
     pub module: u64,

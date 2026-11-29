@@ -1,6 +1,6 @@
 //! `shc-gpu-real <list|diff|time> --oracle <dir> --capture <dir> --ovr <dir> --modules <file>
 //!   --out <tsv> --log <presubmit.log> [--per-module N] [--cases <file>] [--repeat N] [--warmup N]
-//!   [--no-validation] [--driver-wave]`
+//!   [--no-validation] [--driver-wave] [--cpu-inputs]`
 //!
 //! Differential execution and timing with REAL op inputs: for every module of `--modules` that
 //! has an override `<ovr>/<id>.spv`, up to `--per-module` (default 3) executed dispatches of the
@@ -16,6 +16,10 @@
 //! Pipelines get the module's guest wave as REQUIRED subgroup size (as the reference renderer
 //! creates compute pipelines); `--driver-wave` leaves the driver's choice (RADV: wave32), as
 //! psvi-vk pipelines (and the harness) get it.
+//!
+//! `--cpu-inputs`: cases whose op reads guest memory an earlier op of the same frame wrote
+//! (resolve's contract accesses, as the harness's upstream analysis) are skipped
+//! (`skipped-gpu-input`): the capture holds stale bytes there.
 //!
 //! Run every device invocation under the GPU lock (`flock <gpu lock> shc-gpu-real ...`); exit 3:
 //! a submit timed out or the device was lost (stop this class).
@@ -46,6 +50,7 @@ struct Args {
     warmup: usize,
     validation: bool,
     driver_wave: bool,
+    cpu_inputs: bool,
 }
 
 fn main() {
@@ -71,6 +76,7 @@ fn main() {
         warmup: arg("--warmup").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(0, 100),
         validation: !a.iter().any(|x| x == "--no-validation"),
         driver_wave: a.iter().any(|x| x == "--driver-wave"),
+        cpu_inputs: a.iter().any(|x| x == "--cpu-inputs"),
     };
     match run(&args) {
         Ok(()) => {}
@@ -134,7 +140,7 @@ fn run(a: &Args) -> Result<()> {
         v.dedup();
         v
     } else {
-        let sel = real::select(&oracle, &want, a.per_module);
+        let sel = real::select(&oracle, &want, if a.cpu_inputs { (a.per_module * 8).min(64) } else { a.per_module });
         let mut sk = std::fs::File::create(a.out.with_extension("modules.tsv"))?;
         writeln!(sk, "module_id\texecuted_dispatches\tstatus")?;
         let mut all: BTreeMap<u64, String> = BTreeMap::new();
@@ -156,6 +162,41 @@ fn run(a: &Args) -> Result<()> {
         );
         sel.cases
     };
+    // Cases whose inputs an earlier GPU op of the same frame wrote (stale capture bytes).
+    // Wildcard writers (page-table writes = all memory) only mark a case; an explicit range
+    // written earlier drops it. Classification of every case: <out>.inputs.tsv.
+    let all_inputs: HashMap<Case, (bool, String)> = if a.cpu_inputs { gpu_produced(&cap, &oracle, &programs, &cases)? } else { HashMap::new() };
+    if a.cpu_inputs {
+        let mut f = std::fs::File::create(a.out.with_extension("inputs.tsv"))?;
+        writeln!(f, "module_id\tordinal\tframe\tinputs\twriter")?;
+        for c in &cases {
+            let (k, w) = match all_inputs.get(c) {
+                Some((true, w)) => ("gpu-written-range", w.as_str()),
+                Some((false, w)) => ("wildcard-writer-only", w.as_str()),
+                None => ("cpu", ""),
+            };
+            writeln!(f, "{:016x}\t{}\t{}\t{k}\t{w}", c.module, c.ordinal, c.frame)?;
+        }
+    }
+    let gpu_input: HashMap<Case, String> = all_inputs.into_iter().filter(|(_, (x, _))| *x).map(|(c, (_, w))| (c, w)).collect();
+    let mut cases: Vec<Case> = cases.into_iter().filter(|c| !gpu_input.contains_key(c)).collect();
+    if a.cpu_inputs && a.cases.is_none() {
+        // selected wider (8x) for the filter: keep per_module spread over the remaining ones
+        let mut by: BTreeMap<u64, Vec<Case>> = BTreeMap::new();
+        for c in &cases {
+            by.entry(c.module).or_default().push(*c);
+        }
+        cases = by
+            .values()
+            .flat_map(|v| {
+                let k = a.per_module.min(v.len());
+                let mut ix: Vec<usize> = (0..k).map(|i| if k == 1 { 0 } else { i * (v.len() - 1) / (k - 1) }).collect();
+                ix.dedup();
+                ix.into_iter().map(|i| v[i]).collect::<Vec<_>>()
+            })
+            .collect();
+        cases.sort();
+    }
     let mut gpu = if a.mode == "list" { None } else { Some(Gpu::new(a.validation, &a.log)?) };
     let header_needed = std::fs::metadata(&a.out).map(|m| m.len() == 0).unwrap_or(true);
     let mut tsv = std::fs::OpenOptions::new().create(true).append(true).open(&a.out)?;
@@ -165,6 +206,11 @@ fn run(a: &Args) -> Result<()> {
             _ => "module_id\tordinal\tframe\tgroups_real\tgroups\tresult\tvalidation_errors\tref_us\trust_us\tarena_bytes\tchanged_bytes\tdetail",
         };
         writeln!(tsv, "{h}")?;
+    }
+    let mut gi: Vec<(&Case, &String)> = gpu_input.iter().collect();
+    gi.sort();
+    for (c, why) in gi {
+        row(&mut tsv, c, "", "skipped-gpu-input", why)?;
     }
     let mut pairs: HashMap<u64, Pair> = HashMap::new();
     let mut modules = psvi_firstpix::modules::Modules::default();
@@ -308,6 +354,59 @@ fn run(a: &Args) -> Result<()> {
         g.note("end")?;
     }
     Ok(())
+}
+
+/// Per case: the earlier op of the same frame whose side-effect write (resolve's contract
+/// accesses, as the harness's upstream analysis takes them) overlaps a read of the case's op.
+/// The capture holds GPU-written bytes only when the emulator wrote them back, so such inputs
+/// are stale; `--cpu-inputs` drops these cases. Frames are driven from their first op in
+/// chunks of 2000 ordinals (CPU only).
+fn gpu_produced(
+    cap: &psvi_capture::Capture,
+    oracle: &psvi_oracle::OracleDump,
+    programs: &psvi_resolve::programs::Programs,
+    cases: &[Case],
+) -> Result<HashMap<Case, (bool, String)>> {
+    use psvi_firstpix::upstream::{Touch, touches};
+    let mut out = HashMap::new();
+    let mut frames: BTreeMap<u32, u64> = BTreeMap::new();
+    for c in cases {
+        let e = frames.entry(c.frame).or_insert(0);
+        *e = (*e).max(c.ordinal);
+    }
+    for (&frame, &last) in &frames {
+        let Some(start) = oracle.ops.iter().find(|o| o.frame == frame).map(|o| o.ordinal) else { continue };
+        let mut writes: Vec<(u64, Touch)> = Vec::new();
+        let mut reads: HashMap<u64, Vec<Touch>> = HashMap::new();
+        let want: HashSet<u64> = cases.iter().filter(|c| c.frame == frame).map(|c| c.ordinal).collect();
+        let mut s = start;
+        while s <= last {
+            let e = (s + 2000).min(last + 1);
+            let d = real::drive_range(cap, oracle, programs, s..e, false)?;
+            for po in &d.ops {
+                let Some(seg) = &po.contract else { continue };
+                let t = touches(0, po.ordinal, seg);
+                if want.contains(&po.ordinal) {
+                    reads.insert(po.ordinal, t.reads.clone());
+                }
+                writes.extend(t.writes.into_iter().map(|w| (po.ordinal, w)));
+            }
+            eprintln!("frame {frame}: producers driven {s}..{e} ({} writes so far)", writes.len());
+            s = e;
+        }
+        for c in cases.iter().filter(|c| c.frame == frame) {
+            let r = reads.get(&c.ordinal).map(Vec::as_slice).unwrap_or(&[]);
+            let hit = |explicit: bool| {
+                writes.iter().find(|(o, t)| *o < c.ordinal && (*t != Touch::AllMemory) == explicit && r.iter().any(|x| x.overlaps(t)))
+            };
+            if let Some((w, t)) = hit(true) {
+                out.insert(*c, (true, format!("input written by GPU op {w} earlier in frame {frame} ({t:?})")));
+            } else if let Some((w, _)) = hit(false) {
+                out.insert(*c, (false, format!("only a page-table (all-memory) writer earlier: op {w}")));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A psvi-vk pipeline and the raw required-subgroup-size pipeline bound over it.
