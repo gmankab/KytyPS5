@@ -163,6 +163,10 @@ fn host_guest_sync_receives_labels_and_wakes() {
             self.0.lock().unwrap().push(('w', addr, value));
             Ok(())
         }
+        fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError> {
+            self.0.lock().unwrap().push(('4', addr, u64::from(value)));
+            Ok(())
+        }
         fn wake(&self, addr: u64) {
             self.0.lock().unwrap().push(('k', addr, 0));
         }
@@ -174,9 +178,49 @@ fn host_guest_sync_receives_labels_and_wakes() {
         width: psvi_ir::resolved::Width::U32,
         urgent: false,
     };
-    t.schedule(1, LabelWrite::from(l)).unwrap();
+    t.schedule_label(1, l).unwrap();
     let h = Host::default();
     assert_eq!(t.apply_through_host(1, &h), 1);
-    assert_eq!(*h.0.lock().unwrap(), vec![('w', 0x40, 7), ('k', 0x40, 0)]);
+    assert_eq!(*h.0.lock().unwrap(), vec![('4', 0x40, 7), ('k', 0x40, 0)]);
     assert_eq!(t.current_label(0x40), Some(7));
+}
+
+/// A 32-bit label is a 32-bit store: the guest dword after it (a canary) is untouched, and a
+/// 64-bit label next to it is a full 64-bit store.
+#[test]
+fn label_32_leaves_the_next_dword_alone() {
+    use psvi_host::{GuestSync, MemError};
+    struct Mem(std::sync::Mutex<[u8; 32]>);
+    impl GuestSync for Mem {
+        fn write_label(&self, addr: u64, value: u64) -> Result<(), MemError> {
+            let a = addr as usize;
+            self.0.lock().unwrap()[a..a + 8].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError> {
+            let a = addr as usize;
+            self.0.lock().unwrap()[a..a + 4].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        fn wake(&self, _: u64) {}
+    }
+    let m = Mem(std::sync::Mutex::new([0xcc; 32]));
+    let t = LabelTable::new(LabelTableConfig::default());
+    let target = |address, value, width| psvi_ir::resolved::LabelTarget {
+        address,
+        value,
+        width,
+        urgent: false,
+    };
+    use psvi_ir::resolved::Width;
+    t.schedule_label(1, target(0, 0xffff_ffff_0000_0005, Width::U32))
+        .unwrap();
+    t.schedule_label(1, target(16, 0x0102_0304_0506_0708, Width::U64))
+        .unwrap();
+    assert_eq!(t.apply_through_host(1, &m), 2);
+    let b = *m.0.lock().unwrap();
+    assert_eq!(&b[0..4], &5u32.to_le_bytes());
+    assert_eq!(&b[4..8], &[0xcc; 4], "canary after the 32-bit label");
+    assert_eq!(&b[16..24], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(&b[24..32], &[0xcc; 8]);
 }

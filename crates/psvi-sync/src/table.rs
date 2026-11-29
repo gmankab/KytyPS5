@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::SyncError;
+pub use psvi_ir::resolved::Width;
 use crate::label::label_reached;
 use crate::prims::{Condvar, Mutex, lock, wait};
 
@@ -35,6 +36,9 @@ pub trait CompletionSource: Send + Sync {
 pub trait GuestSyncSink {
     /// Writes a 64-bit label value to guest memory (full 64 bits, id byte included).
     fn write_label(&mut self, address: u64, value: u64);
+    /// Writes a 32-bit label value. Default: nothing is written (sinks that schedule only
+    /// 64-bit labels); a 64-bit store would clobber the next guest dword.
+    fn write_label32(&mut self, _address: u64, _value: u32) {}
     /// All host work up to `value` is complete (and all its label writes were issued).
     fn completion_reached(&mut self, _value: u64) {}
 }
@@ -61,22 +65,14 @@ impl GuestSyncSink for HostSync<'_> {
             Err(_) => self.failed += 1,
         }
     }
-}
-
-impl From<psvi_ir::resolved::LabelTarget> for LabelWrite {
-    /// The contract's label (address, value, width) as a table write. 32-bit labels are
-    /// zero-extended (the table always writes the full value it is given).
-    fn from(l: psvi_ir::resolved::LabelTarget) -> Self {
-        let value = match l.width {
-            psvi_ir::resolved::Width::U32 => l.value & 0xffff_ffff,
-            psvi_ir::resolved::Width::U64 => l.value,
-        };
-        LabelWrite {
-            address: l.address,
-            value,
+    fn write_label32(&mut self, address: u64, value: u32) {
+        match self.host.write_label32(address, value) {
+            Ok(()) => self.host.wake(address),
+            Err(_) => self.failed += 1,
         }
     }
 }
+
 
 /// One scheduled guest label write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +107,7 @@ pub struct LabelStats {
 }
 
 struct Sched {
-    pending: VecDeque<(u64, LabelWrite)>,
+    pending: VecDeque<(u64, LabelWrite, Width)>,
     last_completion: u64,
     last_value: HashMap<u64, u64>,
     shutdown: bool,
@@ -170,6 +166,33 @@ impl LabelTable {
     /// non-decreasing across calls, and per address the label value must not move backwards
     /// (wrap-aware 56-bit `>=`).
     pub fn schedule(&self, completion: u64, write: LabelWrite) -> Result<(), SyncError> {
+        self.schedule_width(completion, write, Width::U64)
+    }
+
+    /// Schedules the contract's label (address, value, width): a 32-bit label is written with
+    /// a 32-bit store of the low half (a 64-bit store would clobber the next guest dword).
+    pub fn schedule_label(
+        &self,
+        completion: u64,
+        label: psvi_ir::resolved::LabelTarget,
+    ) -> Result<(), SyncError> {
+        let value = match label.width {
+            Width::U32 => label.value & 0xffff_ffff,
+            Width::U64 => label.value,
+        };
+        let write = LabelWrite {
+            address: label.address,
+            value,
+        };
+        self.schedule_width(completion, write, label.width)
+    }
+
+    fn schedule_width(
+        &self,
+        completion: u64,
+        write: LabelWrite,
+        width: Width,
+    ) -> Result<(), SyncError> {
         let mut g = lock(&self.sched);
         if g.shutdown {
             return Err(SyncError::Closed);
@@ -180,7 +203,9 @@ impl LabelTable {
                 previous: g.last_completion,
             });
         }
-        if let Some(&previous) = g.last_value.get(&write.address) {
+        if let Some(&previous) = g.last_value.get(&write.address)
+            && width == Width::U64
+        {
             if !label_reached(write.value, previous) {
                 return Err(SyncError::LabelNotMonotonic {
                     address: write.address,
@@ -193,7 +218,7 @@ impl LabelTable {
         g.last_value.insert(write.address, write.value);
         g.stats.scheduled += 1;
         let was_empty = g.pending.is_empty();
-        g.pending.push_back((completion, write));
+        g.pending.push_back((completion, write, width));
         drop(g);
         if was_empty {
             self.sched_cv.notify_one();
@@ -219,7 +244,7 @@ impl LabelTable {
     pub fn next_target(&self) -> Option<u64> {
         let mut g = lock(&self.sched);
         loop {
-            if let Some(&(c, _)) = g.pending.front() {
+            if let Some(&(c, _, _)) = g.pending.front() {
                 return Some(c);
             }
             if g.shutdown {
@@ -232,15 +257,15 @@ impl LabelTable {
     /// Applies all writes scheduled with completion `<= reached`, in order, then wakes waiters.
     /// Returns the number of label writes issued to the sink.
     pub fn apply_through<K: GuestSyncSink + ?Sized>(&self, reached: u64, sink: &mut K) -> usize {
-        let mut batch: Vec<LabelWrite> = Vec::new();
+        let mut batch: Vec<(LabelWrite, Width)> = Vec::new();
         {
             let mut g = lock(&self.sched);
-            while let Some(&(c, w)) = g.pending.front() {
+            while let Some(&(c, w, width)) = g.pending.front() {
                 if c > reached {
                     break;
                 }
                 g.pending.pop_front();
-                batch.push(w);
+                batch.push((w, width));
             }
             let n = batch.len();
             if self.config.coalesce && n > 1 {
@@ -249,7 +274,7 @@ impl LabelTable {
                     HashMap::with_capacity_and_hasher(n, Default::default());
                 let mut keep = vec![false; n];
                 for i in (0..n).rev() {
-                    if seen.insert(batch[i].address, ()).is_none() {
+                    if seen.insert(batch[i].0.address, ()).is_none() {
                         keep[i] = true;
                     }
                 }
@@ -265,15 +290,18 @@ impl LabelTable {
             g.stats.batches += 1;
         }
         // Guest writes happen with no lock held.
-        for w in &batch {
-            sink.write_label(w.address, w.value);
+        for (w, width) in &batch {
+            match width {
+                Width::U64 => sink.write_label(w.address, w.value),
+                Width::U32 => sink.write_label32(w.address, w.value as u32),
+            }
         }
         sink.completion_reached(reached);
         let mut g = lock(&self.waits);
         if reached > g.completed {
             g.completed = reached;
         }
-        for w in &batch {
+        for (w, _) in &batch {
             g.values.insert(w.address, w.value);
             if let Some(p) = g.parked.get(&w.address) {
                 p.cv.notify_all();

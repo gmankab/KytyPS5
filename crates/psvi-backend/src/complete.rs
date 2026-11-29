@@ -34,9 +34,6 @@ pub const GDS_DWORDS: usize = 0x10000 / 4;
 /// What the complete stage needs from the host beyond label writes. Every call happens on the
 /// thread that runs the stage, with no lock of this crate held.
 pub trait CompleteHost: GuestSync {
-    /// Writes a 32-bit label (the per-context drain counters are 32-bit, K4 §6.1). A 64-bit
-    /// store there would clobber the next word.
-    fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError>;
     /// Reads guest memory (fault-free).
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), MemError>;
     /// Writes guest memory (a GPU write as the CPU must see it).
@@ -933,17 +930,17 @@ mod tests {
             self.note(format!("label64 {addr:#x}={value:#x}"));
             Ok(())
         }
+        fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError> {
+            self.put(addr, &value.to_le_bytes());
+            self.note(format!("label32 {addr:#x}={value:#x}"));
+            Ok(())
+        }
         fn wake(&self, addr: u64) {
             self.note(format!("wake {addr:#x}"));
         }
     }
 
     impl CompleteHost for Mock {
-        fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError> {
-            self.put(addr, &value.to_le_bytes());
-            self.note(format!("label32 {addr:#x}={value:#x}"));
-            Ok(())
-        }
         fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), MemError> {
             if addr < 0x1000 {
                 return Err(MemError::Unmapped { addr });

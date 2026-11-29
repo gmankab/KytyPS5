@@ -23,4 +23,4 @@ pub use label::label_reached;
 pub use reorder::ReorderBuffer;
 #[allow(deprecated)]
 pub use table::GuestSyncSink;
-pub use table::{CompletionSource, HostSync, LabelStats, LabelTable, LabelTableConfig, LabelWrite};
+pub use table::{CompletionSource, HostSync, LabelStats, LabelTable, LabelTableConfig, LabelWrite, Width};

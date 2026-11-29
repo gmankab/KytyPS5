@@ -8,13 +8,13 @@
 
 use psvi_ir::plan::input::{HostAction, PlanInput};
 use psvi_ir::plan::output::{Batch, Plan};
-use psvi_ir::resolved::MemWrite;
-use psvi_sync::{LabelTable, LabelWrite, SyncError};
+use psvi_ir::resolved::{LabelTarget, MemWrite};
+use psvi_sync::{LabelTable, SyncError};
 
 /// Host actions of one batch, in op order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchActions {
-    pub labels: Vec<LabelWrite>,
+    pub labels: Vec<LabelTarget>,
     pub mem_writes: Vec<MemWrite>,
     /// Label ops of the batch without an address (metadata missing): counted, not written.
     pub unaddressed: u32,
@@ -30,7 +30,7 @@ pub fn batch_actions(input: &PlanInput, plan: &Plan, batch: &Batch) -> BatchActi
         .unwrap_or(&[]);
     for &op in ops {
         match input.meta(op as usize).map(|m| m.host) {
-            Some(HostAction::Label(l)) => a.labels.push(l.into()),
+            Some(HostAction::Label(l)) => a.labels.push(l),
             Some(HostAction::MemWrite(m)) => a.mem_writes.push(m),
             _ => a.unaddressed += 1,
         }
@@ -39,7 +39,7 @@ pub fn batch_actions(input: &PlanInput, plan: &Plan, batch: &Batch) -> BatchActi
 }
 
 /// Label writes per batch (batch index, writes), for every batch of the plan.
-pub fn batch_label_writes(input: &PlanInput, plan: &Plan) -> Vec<(usize, Vec<LabelWrite>)> {
+pub fn batch_label_writes(input: &PlanInput, plan: &Plan) -> Vec<(usize, Vec<LabelTarget>)> {
     plan.batches
         .iter()
         .enumerate()
@@ -58,7 +58,7 @@ pub fn schedule_batch(
 ) -> Result<BatchActions, SyncError> {
     let a = batch_actions(input, plan, batch);
     for w in &a.labels {
-        table.schedule(completion, *w)?;
+        table.schedule_label(completion, *w)?;
     }
     Ok(a)
 }

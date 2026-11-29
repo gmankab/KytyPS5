@@ -496,6 +496,10 @@ mod tests {
             self.0.lock().unwrap().push((a, v));
             Ok(())
         }
+        fn write_label32(&self, a: u64, v: u32) -> Result<(), psvi_host::MemError> {
+            self.0.lock().unwrap().push((a, u64::from(v)));
+            Ok(())
+        }
         fn wake(&self, _: u64) {}
     }
 
@@ -538,12 +542,12 @@ mod tests {
         fn write_label(&self, a: u64, v: u64) -> Result<(), psvi_host::MemError> {
             crate::complete::CompleteHost::write(self, a, &v.to_le_bytes())
         }
+        fn write_label32(&self, a: u64, v: u32) -> Result<(), psvi_host::MemError> {
+            crate::complete::CompleteHost::write(self, a, &v.to_le_bytes())
+        }
         fn wake(&self, _: u64) {}
     }
     impl crate::complete::CompleteHost for Mem {
-        fn write_label32(&self, a: u64, v: u32) -> Result<(), psvi_host::MemError> {
-            self.write(a, &v.to_le_bytes())
-        }
         fn read(&self, a: u64, out: &mut [u8]) -> Result<(), psvi_host::MemError> {
             let m = self.0.lock().unwrap();
             for (i, b) in out.iter_mut().enumerate() {

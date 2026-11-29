@@ -298,8 +298,11 @@ pub trait IntakeSource {
 
 /// Where the core reports GPU progress to the guest.
 pub trait GuestSync: Send + Sync {
-    /// Writes a label value (end-of-pipe write) to guest memory.
+    /// Writes a 64-bit label value (end-of-pipe write) to guest memory.
     fn write_label(&self, addr: u64, value: u64) -> Result<(), MemError>;
+    /// Writes a 32-bit label value (the per-context drain counters are 32-bit, K4 §6.1): a
+    /// 64-bit store there would clobber the next guest dword.
+    fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError>;
     /// Wakes guest threads waiting on `addr`.
     fn wake(&self, addr: u64);
 }
@@ -361,6 +364,9 @@ pub struct NullHost;
 
 impl GuestSync for NullHost {
     fn write_label(&self, _addr: u64, _value: u64) -> Result<(), MemError> {
+        Ok(())
+    }
+    fn write_label32(&self, _addr: u64, _value: u32) -> Result<(), MemError> {
         Ok(())
     }
     fn wake(&self, _addr: u64) {}
