@@ -27,6 +27,7 @@ pub fn kernel_hits() -> Vec<String> {
 }
 
 /// Kernel-log GPU trouble lines since `since`.
+#[cfg(not(windows))]
 pub fn kernel_hits_since(since: std::time::SystemTime) -> Vec<String> {
     let at = since
         .duration_since(std::time::UNIX_EPOCH)
@@ -47,6 +48,62 @@ pub fn kernel_hits_since(since: std::time::SystemTime) -> Vec<String> {
         })
         .map(str::to_string)
         .collect()
+}
+
+/// Windows: GPU trouble events of the System log since `since`: display-driver errors
+/// (`nvlddmkm`, `amdkmdag`, `amdwddmg`, `igfx`: level critical / error, e.g. nvlddmkm 153 /
+/// 13 / 14) and TDR recoveries (`Display` 4101), one line per event (time, source, id, text).
+#[cfg(windows)]
+pub fn kernel_hits_since(since: std::time::SystemTime) -> Vec<String> {
+    let ms = std::time::SystemTime::now()
+        .duration_since(since)
+        .map_or(0, |d| d.as_millis())
+        .max(1);
+    let query = format!(
+        "*[System[((Provider[@Name='nvlddmkm' or @Name='amdkmdag' or @Name='amdwddmg' or @Name='igfx'] \
+         and (Level=1 or Level=2)) or (Provider[@Name='Display'] and EventID=4101)) \
+         and TimeCreated[timediff(@SystemTime) <= {ms}]]]"
+    );
+    let Ok(out) = Command::new("wevtutil")
+        .args(["qe", "System", &format!("/q:{query}"), "/f:text", "/c:50"])
+        .output()
+    else {
+        return vec!["wevtutil could not run".into()];
+    };
+    if !out.status.success() {
+        return vec![format!(
+            "wevtutil failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )];
+    }
+    // `/f:text`: one "Event[i]:" block per event, "  Key: value" lines, the description last.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut hits = Vec::new();
+    for block in text.split("Event[").skip(1) {
+        let mut date = "";
+        let mut source = "";
+        let mut id = "";
+        let mut desc = Vec::new();
+        let mut in_desc = false;
+        for l in block.lines().skip(1) {
+            let t = l.trim();
+            if in_desc {
+                if !t.is_empty() {
+                    desc.push(t);
+                }
+            } else if let Some(v) = t.strip_prefix("Date:") {
+                date = v.trim();
+            } else if let Some(v) = t.strip_prefix("Source:") {
+                source = v.trim();
+            } else if let Some(v) = t.strip_prefix("Event ID:") {
+                id = v.trim();
+            } else if t.starts_with("Description:") {
+                in_desc = true;
+            }
+        }
+        hits.push(format!("{date} {source} {id}: {}", desc.join(" ")));
+    }
+    hits
 }
 
 pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
@@ -206,6 +263,7 @@ pub fn rss_line(stage: &str) -> String {
     )
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +298,13 @@ mod tests {
         assert!(check_dispatch(1, &[552_960, 1, 1]).is_ok());
         assert!(check_dispatch(1, &[1, 65536, 1]).is_err());
         assert!(check_dispatch(1, &[4096, 4096, 1]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_kernel_watch_runs() {
+        let since = std::time::SystemTime::now() - Duration::from_secs(1);
+        let h = kernel_hits_since(since);
+        assert!(!h.iter().any(|l| l.starts_with("wevtutil")), "{h:?}");
     }
 }
