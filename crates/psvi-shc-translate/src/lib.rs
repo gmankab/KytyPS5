@@ -187,8 +187,8 @@ fn include_vector_registers(inst: &Instruction, limit: &mut u32) {
         inc(&inst.src1, w);
         inc(&inst.src2, w);
     }
-    for i in 0..(inst.image_address_components.saturating_sub(1) as usize).min(inst.image_nsa_addr.len()) {
-        *limit = (*limit).max(inst.image_nsa_addr[i].saturating_add(1)).min(256);
+    for &nsa in inst.image_nsa_addr.iter().take((inst.image_address_components.saturating_sub(1) as usize).min(inst.image_nsa_addr.len())) {
+        *limit = (*limit).max(nsa.saturating_add(1)).min(256);
     }
 }
 
