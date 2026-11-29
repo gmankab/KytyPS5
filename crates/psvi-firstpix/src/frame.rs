@@ -2346,6 +2346,17 @@ pub fn run(
     let ctx = dev.ok_or_else(|| Error::Stage("no device".into()))?;
     let store2 = store2.ok_or_else(|| Error::Stage("no store".into()))?;
     let info = device_info(&ctx, heap_cap);
+    rep.line(format!(
+        "subgroup sizes: default {} min {} max {}, required-size stages {:#x}: compute {}, fragment {} (wave64 compute program -> required {:?}, wave32 -> {:?})",
+        info.subgroup_size,
+        info.min_subgroup_size,
+        info.max_subgroup_size,
+        info.required_subgroup_size_stages,
+        info.compute_subgroup_size_control,
+        info.fragment_subgroup_size_control,
+        psvi_pipeline::vk::required_subgroup_size(&info, psvi_pipeline::layout::Stage::Compute, 64),
+        psvi_pipeline::vk::required_subgroup_size(&info, psvi_pipeline::layout::Stage::Compute, 32),
+    ));
 
     let frame_mode = cfg.frame.is_some();
     let (res, end) = with_pipeline_device(&ctx, info, |pdev| -> Result<(), Error> {

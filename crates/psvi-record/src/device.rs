@@ -21,6 +21,7 @@ pub fn device_info(ctx: &Context, heap_capacity: u32) -> DeviceInfo {
     let mut limits = LayoutLimits::unlimited(c.limits.max_push_descriptors);
     limits.image_heap_capacity = heap_capacity;
     let e = &c.enabled;
+    let ssc = subgroup_size_control(ctx);
     DeviceInfo {
         device_name: c.device_name.clone(),
         driver_name: c.driver_name.clone(),
@@ -33,10 +34,9 @@ pub fn device_info(ctx: &Context, heap_capacity: u32) -> DeviceInfo {
         subgroup_size: c.limits.subgroup_size,
         min_subgroup_size: c.limits.min_subgroup_size,
         max_subgroup_size: c.limits.max_subgroup_size,
-        // psvi-vk does not enable subgroupSizeControl.
-        required_subgroup_size_stages: 0,
-        compute_subgroup_size_control: false,
-        fragment_subgroup_size_control: false,
+        required_subgroup_size_stages: ssc.stages,
+        compute_subgroup_size_control: ssc.compute,
+        fragment_subgroup_size_control: ssc.fragment,
         provoking_vertex_last: e.provoking_vertex_last,
         // The record stage does not set the feedback-loop dynamic state (no feedback layouts yet).
         attachment_feedback_loop: false,
@@ -48,6 +48,48 @@ pub fn device_info(ctx: &Context, heap_capacity: u32) -> DeviceInfo {
         gpl_fast_linking: e.graphics_pipeline_library && c.limits.gpl_fast_linking,
         maintenance5: e.maintenance5,
         max_compute_shared_memory: 65536,
+    }
+}
+
+/// Required-subgroup-size support as the reference derives it (vulkanWindow.cpp: stages from
+/// `requiredSubgroupSizeStages` when `subgroupSizeControl` is supported; compute when its stage
+/// bit is set and 64 lies in [min, max]; fragment additionally when its bit is set). psvi-vk
+/// enables every supported Vulkan 1.3 feature, `subgroupSizeControl` included. Without it the
+/// driver picked the subgroup size of guest wave64 compute programs (32 on RADV): their
+/// cross-lane code computed garbage and some loops never ended.
+struct SubgroupSizeControl {
+    stages: u32,
+    compute: bool,
+    fragment: bool,
+}
+
+fn subgroup_size_control(ctx: &Context) -> SubgroupSizeControl {
+    let mut f13 = ash::vk::PhysicalDeviceVulkan13Features::default();
+    let mut p13 = ash::vk::PhysicalDeviceVulkan13Properties::default();
+    {
+        let mut f2 = ash::vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+        let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+        // SAFETY: the context's own instance and physical device; the chained structs are
+        // locals that outlive the calls.
+        unsafe {
+            ctx.raw_instance()
+                .get_physical_device_features2(ctx.physical_device(), &mut f2);
+            ctx.raw_instance()
+                .get_physical_device_properties2(ctx.physical_device(), &mut p2);
+        }
+    }
+    let stages = if f13.subgroup_size_control == ash::vk::TRUE {
+        p13.required_subgroup_size_stages.as_raw()
+    } else {
+        0
+    };
+    let compute = stages & ash::vk::ShaderStageFlags::COMPUTE.as_raw() != 0
+        && p13.min_subgroup_size <= 64
+        && p13.max_subgroup_size >= 64;
+    SubgroupSizeControl {
+        stages,
+        compute,
+        fragment: compute && stages & ash::vk::ShaderStageFlags::FRAGMENT.as_raw() != 0,
     }
 }
 
