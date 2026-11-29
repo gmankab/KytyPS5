@@ -12,8 +12,8 @@ use std::io::{BufRead, Write};
 
 struct Rd<'a>(&'a [u8]);
 
-impl Rd<'_> {
-    fn take(&mut self, n: usize) -> &[u8] {
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
         let (h, t) = self.0.split_at(n);
         self.0 = t;
         h
@@ -38,7 +38,7 @@ struct Case {
     heap: Vec<(u32, Vec<Descriptor>)>,
 }
 
-struct Pages(HashMap<u64, Box<[u32; 1024]>>);
+struct Pages(rustc_hash::FxHashMap<u64, Box<[u32; 1024]>>);
 
 impl WalkMemory for Pages {
     fn read_dword(&self, a: u64) -> Option<u32> {
@@ -48,6 +48,31 @@ impl WalkMemory for Pages {
     }
     fn page(&self, page: u64) -> Option<&[u32; 1024]> {
         self.0.get(&page).map(|b| &**b)
+    }
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        if address & 3 != 0 {
+            return out.iter_mut().enumerate().all(|(k, o)| {
+                let a = address + 4 * k as u64;
+                let (Some(lo), Some(hi)) = (self.read_dword(a & !3), self.read_dword((a & !3) + 4))
+                else {
+                    return false;
+                };
+                *o = ((u64::from(lo) | (u64::from(hi) << 32)) >> ((a & 3) * 8)) as u32;
+                true
+            });
+        }
+        let mut done = 0;
+        while done < out.len() {
+            let a = address + 4 * done as u64;
+            let Some(p) = self.0.get(&(a & !0xfff)) else {
+                return false;
+            };
+            let w = ((a & 0xfff) >> 2) as usize;
+            let n = (1024 - w).min(out.len() - done);
+            out[done..done + n].copy_from_slice(&p[w..w + n]);
+            done += n;
+        }
+        true
     }
 }
 
@@ -110,6 +135,7 @@ fn main() {
     let mut repeats = 10usize;
     let mut check = false;
     let mut direct_only = false;
+    let mut limit: Option<usize> = None;
     let mut it = argv[1..].iter();
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -117,6 +143,7 @@ fn main() {
             "--repeats" => repeats = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "--check" => check = true,
             "--direct-only" => direct_only = true,
+            "--limit" => limit = it.next().and_then(|v| v.parse().ok()),
             o => {
                 eprintln!("unknown argument {o}");
                 std::process::exit(2);
@@ -127,18 +154,14 @@ fn main() {
     let mut r = Rd(&bytes);
     assert_eq!(r.take(5), b"WLKB1");
     let n = r.u32() as usize;
-    let mut progs: Vec<Option<(Program, Fast)>> = Vec::with_capacity(n);
+    let mut plan_bytes: Vec<Option<&[u8]>> = Vec::with_capacity(n);
     for _ in 0..n {
         if r.u8() == 0 {
-            progs.push(None);
+            plan_bytes.push(None);
             continue;
         }
         let len = r.u32() as usize;
-        let b = r.take(len);
-        let p = psvi_walk::old::decode::decode(b)
-            .ok()
-            .and_then(|d| psvi_walk::old::lower(&d).ok());
-        progs.push(p.map(|p| (p.clone(), Fast::new(p))));
+        plan_bytes.push(Some(r.take(len)));
     }
     let nc = r.u32() as usize;
     let mut cases = Vec::with_capacity(nc);
@@ -177,8 +200,27 @@ fn main() {
             heap,
         });
     }
+    // Only the programs the selected walks use are lowered (`--limit N`: the first N walks).
+    if let Some(l) = limit {
+        cases.truncate(l);
+    }
+    let mut used = vec![false; n];
+    for c in &cases {
+        used[c.entry] = true;
+    }
+    let progs: Vec<Option<(Program, Fast)>> = plan_bytes
+        .iter()
+        .zip(&used)
+        .map(|(b, &u)| {
+            let p = b
+                .filter(|_| u)
+                .and_then(|b| psvi_walk::old::decode::decode(b).ok())
+                .and_then(|d| psvi_walk::old::lower(&d).ok());
+            p.map(|p| (p.clone(), Fast::new(p)))
+        })
+        .collect();
     let np = r.u32() as usize;
-    let mut pages = Pages(HashMap::with_capacity(np));
+    let mut pages = Pages(rustc_hash::FxHashMap::default());
     for _ in 0..np {
         let a = r.u64();
         let mut b = Box::new([0u32; 1024]);

@@ -1276,17 +1276,17 @@ impl Cx<'_, '_> {
     }
 }
 
-/// XXH3 of dwords (the scan cache's content hash), streamed without a byte copy of the table.
+/// XXH3 of dwords as little-endian bytes (the scan cache's content hash).
 fn words_hash(w: &[u32], seed: u64) -> u64 {
-    let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed);
-    let mut buf = [0u8; 4096];
-    for chunk in w.chunks(1024) {
-        for (k, x) in chunk.iter().enumerate() {
-            buf[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
-        }
-        h.update(&buf[..4 * chunk.len()]);
+    #[cfg(target_endian = "little")]
+    {
+        xxhash_rust::xxh3::xxh3_64_with_seed(bytemuck::cast_slice(w), seed)
     }
-    h.digest()
+    #[cfg(not(target_endian = "little"))]
+    {
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        xxhash_rust::xxh3::xxh3_64_with_seed(&b, seed)
+    }
 }
 
 /// ResolveSelectorKeys (:391-637).

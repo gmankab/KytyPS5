@@ -52,7 +52,8 @@ struct Lw<'a> {
     p: &'a Plan,
     masks: Vec<Val>,
     nodes: Vec<ANode>,
-    memo: HashMap<(u32, u32), u32>,
+    /// (context, instruction) -> analysis node + 1 (0: none), one dense row per context
+    memo: Vec<Vec<u32>>,
     /// control Phis (instructions with predecessor blocks)
     malformed: bool,
 }
@@ -367,7 +368,14 @@ impl<'a> Lw<'a> {
             _ => {}
         }
         let next = self.nodes.len() as u32;
-        if let Some(&idx) = self.memo.get(&(i, ctx)) {
+        let c = ctx as usize;
+        if self.memo.len() <= c {
+            self.memo.resize_with(c + 1, Vec::new);
+        }
+        if self.memo[c].is_empty() {
+            self.memo[c] = vec![0; self.p.insts.len()];
+        }
+        if let Some(idx) = self.memo[c][i as usize].checked_sub(1) {
             let n = &mut self.nodes[idx as usize];
             if !n.pending {
                 return (n.result, n.masked);
@@ -375,7 +383,7 @@ impl<'a> Lw<'a> {
             n.referenced = true;
             return (Operand::Node(idx), ctx != 0);
         }
-        self.memo.insert((i, ctx), next);
+        self.memo[c][i as usize] = next + 1;
         self.nodes.push(ANode {
             inst: i,
             ctx,
@@ -678,16 +686,16 @@ impl<'a> Lw<'a> {
                 cond_only[k] = false;
             }
         }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for k in 0..n {
-                if !cond_only[k] {
-                    continue;
-                }
-                if users[k].iter().any(|&u| !cond_only[u as usize]) {
-                    cond_only[k] = false;
-                    changed = true;
+        // Fixpoint "a node is condition-only while all its users are" by a worklist over the
+        // users relation reversed (each node's operands): same result as repeated passes.
+        let mut work: Vec<u32> = (0..n as u32).filter(|&k| !cond_only[k as usize]).collect();
+        while let Some(u) = work.pop() {
+            let nd = &self.nodes[u as usize];
+            let res = node_of(&nd.result).filter(|&v| v != u as usize);
+            for v in nd.args.iter().filter_map(node_of).chain(res) {
+                if cond_only[v] {
+                    cond_only[v] = false;
+                    work.push(v as u32);
                 }
             }
         }
@@ -784,7 +792,7 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         p,
         masks: vec![Val::Void],
         nodes: Vec::new(),
-        memo: HashMap::default(),
+        memo: Vec::new(),
         malformed: false,
     };
     // Consume (SrtWalker.cpp:655-696): descriptor gates and walked outputs, in the reference's
@@ -1036,15 +1044,28 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         }
     }
     let invalid_flat = p.srt_reads.len() as u32;
+    // Inverted block lists (blocks in index order): flat slots, sources and images.
+    let inverse = |n: usize, of: &dyn Fn(&super::decode::ResourceBlock) -> &Vec<u32>| {
+        let mut inv: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (b, blk) in p.control_flow.iter().enumerate() {
+            for &x in of(blk) {
+                if let Some(v) = inv.get_mut(x as usize)
+                    && v.last() != Some(&(b as u32))
+                {
+                    v.push(b as u32);
+                }
+            }
+        }
+        inv
+    };
+    let slot_blocks = inverse(p.srt_reads.len(), &|b| &b.srt_reads);
+    let source_blocks = inverse(srcs.len(), &|b| &b.sources);
+    let image_blocks = inverse(p.images.len(), &|b| &b.images);
     for (slot, r) in p.srt_reads.iter().enumerate() {
         let v = reads[slot];
         let branch_only = matches!(v, Operand::Node(j) if lw.nodes[j as usize].branch);
         // With blocks, only the slots some block lists are walked (Compile's `flat`).
-        if nb == 0
-            || p.control_flow
-                .iter()
-                .any(|b| b.srt_reads.contains(&(slot as u32)))
-        {
+        if nb == 0 || !slot_blocks[slot].is_empty() {
             note_ud(v, &mut user_data_max);
         }
         let value = remap(v);
@@ -1127,10 +1148,7 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         }
         let g = gates[s].clone();
         let gr = list(&mut prog, &g);
-        let listed: Vec<u32> = (0..nb as u32)
-            .filter(|&b| p.control_flow[b as usize].sources.contains(&(s as u32)))
-            .collect();
-        let br = list(&mut prog, &listed);
+        let br = list(&mut prog, &source_blocks[s]);
         let indirect = match &d.indirect {
             Some(ind) => {
                 prog.indirect.push(Indirect {
@@ -1188,10 +1206,7 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         });
     }
     for im in 0..p.images.len() as u32 {
-        let listed: Vec<u32> = (0..nb as u32)
-            .filter(|&b| p.control_flow[b as usize].images.contains(&im))
-            .collect();
-        let r = list(&mut prog, &listed);
+        let r = list(&mut prog, &image_blocks[im as usize]);
         prog.image_blocks.push(r);
     }
     for (k, o) in outputs.iter().enumerate() {

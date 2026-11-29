@@ -11,6 +11,7 @@ publish.workspace = true
 thiserror.workspace = true
 xxhash-rust.workspace = true
 rustc-hash.workspace = true
+bytemuck.workspace = true
 
 [dev-dependencies]
 psvi-capture.workspace = true
