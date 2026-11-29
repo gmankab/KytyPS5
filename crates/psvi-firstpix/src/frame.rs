@@ -4527,6 +4527,7 @@ pub fn run(
                     ordinals: &op_ords,
                     timeout: range_timeout,
                     stop_before: deferral.map(|d| d.1),
+                    guard: guard_pipe.is_some().then_some((&gbuf, n_slots)),
                 },
                 Some(&mut keep_bufs[arena_buf]),
             )?;
@@ -5177,6 +5178,9 @@ struct Split<'a> {
     /// (plan op, oracle ordinal) of the guest draws and dispatches, ascending.
     ordinals: &'a [(usize, u64)],
     timeout: Duration,
+    /// The indirect guard buffer and its slots: summarised into the pre-submit log after each
+    /// waited submit (psvi_record::guard::summarize; slots of later submits count as not run).
+    guard: Option<(&'a Buffer, u32)>,
 }
 
 impl Split<'_> {
@@ -5187,6 +5191,7 @@ impl Split<'_> {
             cp_reads: &[],
             ordinals: &[],
             timeout: Duration::from_secs(20),
+            guard: None,
         }
     }
 }
@@ -5349,6 +5354,15 @@ fn submit_batch(
         };
         match submit_one(ctx, planner, stage, pi, ri, res, src, plan, timing, &sub, host, log, split.timeout) {
             Ok((fr, times, pns)) => {
+                if let Some((b, n)) = split.guard
+                    && let Ok(bytes) = b.read(0, u64::from(n) * SLOT_BYTES)
+                {
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    log.note(&format!("guard after {sub}: {:?}", psvi_record::guard::summarize(&words, n)));
+                }
                 out.fr.ops.add(&fr.ops);
                 out.fr.worker_ns += fr.worker_ns;
                 out.fr.wall_ns += fr.wall_ns;

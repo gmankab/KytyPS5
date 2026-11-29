@@ -528,6 +528,8 @@ pub struct LiveStats {
     pub guard_out_of_range: u64,
     pub guard_max_launch: u64,
     pub guard_mesh_groups: u64,
+    /// Retirements of resolve's command-processor overlay.
+    pub cp_overlay_retires: u64,
     /// Incomplete / stale display buffers shown after no complete frame for a while.
     pub flips_incomplete_shown: u64,
     /// Resolve derivation failures by kind, with the first examples.
@@ -707,6 +709,12 @@ pub struct LiveRender<'s> {
     dcc_facts: bool,
     /// When the last complete display buffer was queued for presentation.
     last_complete: Instant,
+    /// Resolve's command-processor overlay (PSVI_RESOLVE_CP_OVERLAY=1): (unit value, last
+    /// segment seq of the unit) of flushed units; the segment seen complete at the previous
+    /// segment call (retired one call later: the drive loop has applied its host writes by then).
+    cp_retire: std::collections::VecDeque<(u64, u32)>,
+    cp_retire_next: Option<u32>,
+    last_seg: u32,
     /// PSVI_RENDER_TOGGLE_FILE: switches re-read at frame changes (one run, several arms):
     /// lines `dcc=0|1`, `precise=0|1`; (path, last contents).
     toggles: Option<(std::path::PathBuf, String)>,
@@ -1044,6 +1052,9 @@ impl<'s> LiveRender<'s> {
             unit_guard_base: (0, 0),
             dcc_facts: std::env::var("PSVI_RENDER_DCC_FACTS").as_deref() != Ok("0"),
             last_complete: Instant::now(),
+            cp_retire: std::collections::VecDeque::new(),
+            cp_retire_next: None,
+            last_seg: 0,
             toggles: std::env::var_os("PSVI_RENDER_TOGGLE_FILE").map(|p| (p.into(), String::new())),
             assist_frame: Vec::new(),
             writer_log: Vec::new(),
@@ -2404,6 +2415,21 @@ impl RenderSide for LiveRender<'_> {
     fn segment(&mut self, scan: &SegmentOutput) -> SegRender {
         let mut out = SegRender::default();
         self.stats.segments += 1;
+        if self.resolve.cp_overlay {
+            if let Some(s) = self.cp_retire_next.take() {
+                self.resolve.retire_cp_overlay(s);
+                self.stats.cp_overlay_retires += 1;
+            }
+            let done = RenderSide::completed(self);
+            while let Some(&(v, s)) = self.cp_retire.front() {
+                if v > done {
+                    break;
+                }
+                self.cp_retire_next = Some(s);
+                self.cp_retire.pop_front();
+            }
+        }
+        self.last_seg = scan.segment.seq;
         // Barriers still apply after a stop: the drive loop keeps the stream order.
         let barrier_only = self.stopped.is_some();
         let seq = self.seq();
@@ -2719,6 +2745,9 @@ impl RenderSide for LiveRender<'_> {
             self.renderer.pending()
         );
         self.submit(&label);
+        if self.resolve.cp_overlay {
+            self.cp_retire.push_back((self.last_value, self.last_seg));
+        }
         self.last_value
     }
 
