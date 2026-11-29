@@ -469,7 +469,16 @@ impl Module {
                 }
                 _ => {}
             }
-            out.extend(pre);
+            // a conversion for a branch condition goes before the merge instruction, which must
+            // stay second-to-last in its block
+            let last_is_merge = out.last().is_some_and(|l| matches!((l[0] & 0xffff) as u16, 246 | 247));
+            if op == 250 && !pre.is_empty() && last_is_merge {
+                let merge = out.pop();
+                out.extend(pre);
+                out.extend(merge);
+            } else {
+                out.extend(pre);
+            }
             out.push(w);
         }
         // Insert phi conversions before each predecessor's merge/terminator.

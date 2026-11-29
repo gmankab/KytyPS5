@@ -401,6 +401,15 @@ pub enum IrOp {
     ExportColor { target: u32, values: [ValueId; 4] },
     ExportDepth(ValueId),
     Discard,
+
+    /// The next instruction (a memory store or atomic) runs only in lanes where the condition
+    /// holds (reference: memory ops take EXEC as an operand, Memory.cpp:409-954); the emitter
+    /// wraps it in a structured selection. Always followed by exactly one instruction and
+    /// [`IrOp::PredEnd`].
+    PredBegin(ValueId),
+    /// Closes a [`IrOp::PredBegin`]; the predicated instruction's result (if any) is zero in
+    /// lanes where the condition was false.
+    PredEnd,
 }
 
 impl IrOp {
@@ -422,6 +431,8 @@ impl IrOp {
                 | Self::ExportColor { .. }
                 | Self::ExportDepth(_)
                 | Self::Discard
+                | Self::PredBegin(_)
+                | Self::PredEnd
         )
     }
 
@@ -442,7 +453,9 @@ impl IrOp {
             | Self::GetFragCoord(_)
             | Self::LoadInputAttr { .. }
             | Self::Barrier { .. }
+            | Self::PredEnd
             | Self::Discard => {}
+            Self::PredBegin(a) => f(*a),
             Self::BitNot(a)
             | Self::BitReverse(a)
             | Self::BitCount(a)

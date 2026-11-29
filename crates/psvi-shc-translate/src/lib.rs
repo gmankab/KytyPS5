@@ -10,7 +10,7 @@
 use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program, image_sample_flag};
 use psvi_shc_ir::{
     AccessFlags, AtomicOp, BlockId, BranchCondition, ComputeMeta, DeviceAddressAccess, FailureKind,
-    IrOp, IrProgram, IrTerminator, IrType, ResourceSource, SafeReason, Stage, TerminatorKind,
+    IrInst, IrOp, IrProgram, IrTerminator, IrType, ResourceSource, SafeReason, Stage, TerminatorKind,
     Uniformity, ValueId, build_graph, optimize, ExprOp, Graph, structurize,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -61,10 +61,36 @@ struct RegState {
     exec: ValueId,
     m0: ValueId,
     goto_vars: HashMap<u32, ValueId>,
+    masks: HashMap<MaskKey, ValueId>,
+}
+
+/// Wave-mask state beside the per-lane Booleans (reference: EXEC/VCC words, per-SGPR thread
+/// bit and mask tag; Translate.cpp:581-730).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum MaskKey {
+    ExecLo,
+    ExecHi,
+    VccLo,
+    VccHi,
+    /// per-lane Boolean of a lane mask held in an SGPR pair (`ThreadBitScalarReg`)
+    Tb(u32),
+    /// the SGPR pair holds a lane mask whose per-lane Boolean is `Tb` (`ScalarMaskTag`)
+    Tag(u32),
+}
+
+impl MaskKey {
+    const fn ty(self) -> (IrType, Uniformity) {
+        match self {
+            Self::ExecLo | Self::ExecHi | Self::VccLo | Self::VccHi => (IrType::U32, Uniformity::Uniform),
+            Self::Tb(_) => (IrType::Bool, Uniformity::Varying),
+            Self::Tag(_) => (IrType::Bool, Uniformity::Uniform),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum PhiTarget {
+    Mask(MaskKey),
     Goto(u32),
     Sgpr(u32),
     Vgpr(u32),
@@ -94,6 +120,10 @@ struct Translator<'a> {
     m0: ValueId,
     zero_u32: ValueId,
     true_val: ValueId,
+    false_val: ValueId,
+    masks: HashMap<MaskKey, ValueId>,
+    /// registers (sgpr, vgpr) written by each IR block's guest instructions
+    written: Vec<(BTreeSet<u32>, BTreeSet<u32>)>,
     /// Route variables and captured branch conditions of the structured graph (Bool).
     goto_vars: HashMap<u32, ValueId>,
 }
@@ -161,6 +191,26 @@ pub fn translate_program_with_state(
     let entry = bb_ids[0];
     let zero_u32 = ir.emit(entry, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
     let true_val = ir.emit(entry, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
+    let false_val = ir.emit(entry, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false));
+    let written: Vec<(BTreeSet<u32>, BTreeSet<u32>)> = graph
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut sg = BTreeSet::new();
+            let mut vg = BTreeSet::new();
+            for inst in program.instructions.get(b.inst_begin..b.inst_end).unwrap_or(&[]) {
+                let n = inst_dst_regs(inst);
+                for d in [&inst.dst, &inst.dst2] {
+                    match d.kind {
+                        OperandKind::Sgpr => sg.extend(d.reg..d.reg + n.max(2)),
+                        OperandKind::Vgpr => vg.extend(d.reg..d.reg + n),
+                        _ => {}
+                    }
+                }
+            }
+            (sg, vg)
+        })
+        .collect();
 
     let mut t = Translator {
         cfg: config,
@@ -170,15 +220,26 @@ pub fn translate_program_with_state(
         vgpr: HashMap::new(),
         srt_origin: HashMap::new(),
         scc: true_val,
-        vcc: true_val,
+        vcc: false_val,
         exec: true_val,
         m0: zero_u32,
         zero_u32,
         true_val,
+        false_val,
+        masks: HashMap::new(),
+        written,
         goto_vars: HashMap::new(),
     };
 
     t.init_stage_inputs();
+    // EXEC words start as the ballot of the initial EXEC (reference Translate.cpp:1167-1177).
+    {
+        let [lo, hi] = t.ballot_words(true_val);
+        t.masks.insert(MaskKey::ExecLo, lo);
+        t.masks.insert(MaskKey::ExecHi, hi);
+        t.masks.insert(MaskKey::VccLo, zero_u32);
+        t.masks.insert(MaskKey::VccHi, zero_u32);
+    }
     // Every route variable starts false (ShaderCFG.cpp:1131, "SSA initializes route variables to
     // false"); defining all of them at the entry gives loop headers a phi for each.
     {
@@ -238,6 +299,23 @@ pub fn translate_program_with_state(
                 t.srt_origin = merged_srt;
 
                 let is_loop_or_incomplete = !missing_preds.is_empty();
+                // A loop header also merges every register the loop body writes: a register
+                // first written in the body is read here on the next iteration.
+                let mut mask_keys = BTreeSet::new();
+                for &p in &ready_preds {
+                    mask_keys.extend(exit_states[p as usize].as_ref().unwrap().masks.keys().copied());
+                }
+                if is_loop_or_incomplete {
+                    let last = missing_preds.iter().copied().max().unwrap_or(bi as u32) as usize;
+                    for blk in t.written.get(bi..=last.min(t.written.len().saturating_sub(1))).unwrap_or(&[]) {
+                        sgpr_keys.extend(blk.0.iter().copied());
+                        vgpr_keys.extend(blk.1.iter().copied());
+                        for &r in &blk.0 {
+                            mask_keys.insert(MaskKey::Tb(r));
+                            mask_keys.insert(MaskKey::Tag(r));
+                        }
+                    }
+                }
 
                 // Merge SGPRs
                 for k in sgpr_keys {
@@ -297,6 +375,35 @@ pub fn translate_program_with_state(
                                 block_idx: bi,
                                 inst_idx,
                                 target: PhiTarget::Vgpr(k),
+                                missing_preds: missing_preds.clone(),
+                            });
+                        }
+                    }
+                }
+
+                // Merge wave-mask words and SGPR mask provenance
+                t.masks.clear();
+                for k in mask_keys {
+                    let incoming: Vec<(BlockId, ValueId)> = ready_preds
+                        .iter()
+                        .map(|&p| {
+                            let st = exit_states[p as usize].as_ref().unwrap();
+                            (BlockId(p), st.masks.get(&k).copied().unwrap_or_else(|| t.mask_default(k)))
+                        })
+                        .collect();
+                    let all_same = incoming.windows(2).all(|w| w[0].1 == w[1].1);
+                    if !is_loop_or_incomplete && all_same {
+                        t.masks.insert(k, incoming[0].1);
+                    } else {
+                        let inst_idx = t.ir.blocks[bi].insts.len();
+                        let (ty, unif) = k.ty();
+                        let phi = t.ir.emit(bb_ids[bi], ty, unif, IrOp::Phi { incoming });
+                        t.masks.insert(k, phi);
+                        if is_loop_or_incomplete {
+                            pending_phis.push(PendingPhi {
+                                block_idx: bi,
+                                inst_idx,
+                                target: PhiTarget::Mask(k),
                                 missing_preds: missing_preds.clone(),
                             });
                         }
@@ -403,7 +510,12 @@ pub fn translate_program_with_state(
         }
 
         for inst in program.instructions.get(cfg_bb.inst_begin..cfg_bb.inst_end).unwrap_or(&[]) {
+            let exec_before = t.exec;
+            let first = t.ir.blocks[bi].insts.len();
             t.translate_inst(inst)?;
+            if exec_before != t.true_val {
+                t.predicate_memory_writes(bi, first, exec_before);
+            }
         }
         // Route assignments after the block's instructions (reference Translate.cpp:778-780).
         for a in &cfg_bb.assignments {
@@ -454,6 +566,10 @@ pub fn translate_program_with_state(
                         PhiTarget::Exec => st.exec,
                         PhiTarget::M0 => st.m0,
                         PhiTarget::Goto(k) => st.goto_vars.get(&k).copied().unwrap_or(t.true_val),
+                        PhiTarget::Mask(k) => st.masks.get(&k).copied().unwrap_or(match k {
+                            MaskKey::Tb(_) | MaskKey::Tag(_) => t.false_val,
+                            _ => t.zero_u32,
+                        }),
                     };
                     incoming.push((BlockId(pred), val));
                 }
@@ -490,6 +606,7 @@ impl Translator<'_> {
             exec: self.exec,
             m0: self.m0,
             goto_vars: self.goto_vars.clone(),
+            masks: self.masks.clone(),
         }
     }
 
@@ -534,6 +651,7 @@ impl Translator<'_> {
         self.exec = st.exec;
         self.m0 = st.m0;
         self.goto_vars = st.goto_vars.clone();
+        self.masks = st.masks.clone();
     }
 
     fn init_stage_inputs(&mut self) {
@@ -608,20 +726,18 @@ impl Translator<'_> {
                 Uniformity::Uniform,
                 IrOp::BoolNot(self.scc),
             ),
-            BranchCondition::VccNonZero => self.vcc,
-            BranchCondition::VccZero => self.ir.emit(
-                self.cur_bb,
-                IrType::Bool,
-                Uniformity::Uniform,
-                IrOp::BoolNot(self.vcc),
-            ),
-            BranchCondition::ExecNonZero | BranchCondition::SubvectorLoopBegin => self.exec,
-            BranchCondition::ExecZero | BranchCondition::SubvectorLoopEnd => self.ir.emit(
-                self.cur_bb,
-                IrType::Bool,
-                Uniformity::Uniform,
-                IrOp::BoolNot(self.exec),
-            ),
+            // wave votes (reference AddBranchCondition / ConditionRef, Translate.cpp:742-763):
+            // nonzero = any lane, zero = not any lane
+            BranchCondition::VccNonZero => self.wave_any(self.vcc),
+            BranchCondition::VccZero => {
+                let a = self.wave_any(self.vcc);
+                self.bool_u(IrOp::BoolNot(a))
+            }
+            BranchCondition::ExecNonZero | BranchCondition::SubvectorLoopBegin => self.wave_any(self.exec),
+            BranchCondition::ExecZero | BranchCondition::SubvectorLoopEnd => {
+                let a = self.wave_any(self.exec);
+                self.bool_u(IrOp::BoolNot(a))
+            }
         }
     }
 
@@ -651,39 +767,272 @@ impl Translator<'_> {
         self.emit_bool(IrOp::CmpNe(bit, self.zero_u32))
     }
 
-    /// A mask operand as this lane's Boolean (reference `ReadMask`, Translate.cpp:625-653): a
-    /// register holding a per-lane Boolean (a compare result) is used as is; a register pair or
-    /// constant holding mask words is tested at this lane's bit.
+    fn mask_default(&self, k: MaskKey) -> ValueId {
+        match k {
+            MaskKey::Tb(_) | MaskKey::Tag(_) => self.false_val,
+            _ => self.zero_u32,
+        }
+    }
+
+    fn mget(&self, k: MaskKey) -> ValueId {
+        self.masks.get(&k).copied().unwrap_or_else(|| self.mask_default(k))
+    }
+
+    fn mset(&mut self, k: MaskKey, v: ValueId) {
+        self.masks.insert(k, v);
+    }
+
+    fn exec_operand() -> Operand {
+        Operand { kind: OperandKind::ExecLo, ..Operand::default() }
+    }
+
+    /// Ballot of a per-lane Boolean as the two mask words (reference `BallotMask`,
+    /// Translate.cpp:117-121; the high word is zero in wave32).
+    fn ballot_words(&mut self, b: ValueId) -> [ValueId; 2] {
+        self.ir.resources.uses_subgroup_ops = true;
+        let bal = self.ir.emit(self.cur_bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::SubgroupBallot(b));
+        let lo = self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Uniform, IrOp::ExtractElement { composite: bal, index: 0 });
+        let hi = if self.cfg.wave_size == 64 {
+            self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Uniform, IrOp::ExtractElement { composite: bal, index: 1 })
+        } else {
+            self.zero_u32
+        };
+        [lo, hi]
+    }
+
+    /// Mask words of a VALU mask result (reference `VectorMask`, Translate.cpp:127-134: pixel
+    /// words exclude helper lanes by AND with the EXEC words).
+    fn vector_mask(&mut self, b: ValueId) -> [ValueId; 2] {
+        let mut m = self.ballot_words(b);
+        if self.cfg.stage == Stage::Pixel {
+            let (el, eh) = (self.mget(MaskKey::ExecLo), self.mget(MaskKey::ExecHi));
+            m = [self.u32_op(IrOp::BitAnd(m[0], el)), self.u32_op(IrOp::BitAnd(m[1], eh))];
+        }
+        m
+    }
+
+    fn u32_op(&mut self, op: IrOp) -> ValueId {
+        self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Uniform, op)
+    }
+
+    fn bool_u(&mut self, op: IrOp) -> ValueId {
+        self.ir.emit(self.cur_bb, IrType::Bool, Uniformity::Uniform, op)
+    }
+
+    /// Wave vote: true when the Boolean holds in any active invocation (reference
+    /// `ConditionRef`, spirvEmitterFlow.cpp:886-925: Ballot(p) != 0 over all words).
+    fn wave_any(&mut self, b: ValueId) -> ValueId {
+        if b == self.true_val || b == self.false_val {
+            return b;
+        }
+        self.ir.resources.uses_subgroup_ops = true;
+        let bal = self.ir.emit(self.cur_bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::SubgroupBallot(b));
+        let mut acc = None;
+        for i in 0..4u8 {
+            let w = self.u32_op(IrOp::ExtractElement { composite: bal, index: i });
+            acc = Some(match acc {
+                None => w,
+                Some(a) => self.u32_op(IrOp::BitOr(a, w)),
+            });
+        }
+        let acc = acc.unwrap_or(self.zero_u32);
+        self.bool_u(IrOp::CmpNe(acc, self.zero_u32))
+    }
+
+    /// A 64-bit scalar operand as two words (reference `ReadU32Pair`, Translate.cpp:468-500).
+    fn read_pair(&mut self, op: &Operand) -> [ValueId; 2] {
+        match op.kind {
+            OperandKind::Sgpr => [self.read_sgpr(op.reg), self.read_sgpr(op.reg + 1)],
+            OperandKind::ExecLo => [self.mget(MaskKey::ExecLo), self.mget(MaskKey::ExecHi)],
+            OperandKind::VccLo => [self.mget(MaskKey::VccLo), self.mget(MaskKey::VccHi)],
+            OperandKind::IntegerInlineConstant => {
+                let hi = if (op.value as i32) < 0 { u32::MAX } else { 0 };
+                [self.const_u32(op.value), self.const_u32(hi)]
+            }
+            OperandKind::LiteralConstant | OperandKind::FloatInlineConstant => {
+                [self.const_u32(op.value), self.zero_u32]
+            }
+            _ => [self.read_u32(op), self.zero_u32],
+        }
+    }
+
+    /// This lane's Boolean of a mask operand (reference `ReadMask`, Translate.cpp:625-653): an
+    /// SGPR pair tagged as a lane mask yields its thread bit, otherwise its words are tested at
+    /// the lane's bit.
     fn read_mask(&mut self, op: &Operand) -> ValueId {
         match op.kind {
             OperandKind::ExecLo | OperandKind::ExecHi => self.exec,
-            OperandKind::VccLo | OperandKind::VccHi => self.vcc,
+            OperandKind::VccLo => self.vcc,
+            OperandKind::VccHi => {
+                if self.cfg.wave_size == 32 {
+                    let w = self.mget(MaskKey::VccHi);
+                    self.thread_bit(w, self.zero_u32)
+                } else {
+                    self.vcc
+                }
+            }
             OperandKind::Scc => self.scc,
+            OperandKind::VccZ => self.emit_bool(IrOp::BoolNot(self.vcc)),
+            OperandKind::ExecZ => self.emit_bool(IrOp::BoolNot(self.exec)),
             OperandKind::Sgpr => {
                 let lo = self.read_sgpr(op.reg);
-                if self.ir.value_type(lo) == Some(IrType::Bool) {
-                    return lo;
-                }
                 let hi = if self.cfg.wave_size == 64 { self.read_sgpr(op.reg + 1) } else { self.zero_u32 };
-                let hi = if self.ir.value_type(hi) == Some(IrType::Bool) {
-                    let ones = self.const_u32(u32::MAX);
-                    self.emit_u32(IrOp::Select { cond: hi, if_true: ones, if_false: self.zero_u32 })
+                let words_bit = self.thread_bit(lo, hi);
+                let tag = self.mget(MaskKey::Tag(op.reg));
+                if tag == self.false_val {
+                    words_bit
                 } else {
-                    hi
-                };
-                self.thread_bit(lo, hi)
+                    let tb = self.mget(MaskKey::Tb(op.reg));
+                    if tag == self.true_val {
+                        tb
+                    } else {
+                        self.emit_bool(IrOp::Select { cond: tag, if_true: tb, if_false: words_bit })
+                    }
+                }
             }
             OperandKind::LiteralConstant | OperandKind::IntegerInlineConstant | OperandKind::FloatInlineConstant => {
-                let lo = self.const_u32(op.value);
-                // 64-bit reads sign-extend negative inline integers
-                let hi_v = if op.kind == OperandKind::IntegerInlineConstant && (op.value as i32) < 0 { u32::MAX } else { 0 };
-                let hi = self.const_u32(hi_v);
+                let [lo, hi] = self.read_pair(op);
                 self.thread_bit(lo, hi)
             }
             _ => {
                 let v = self.read_u32(op);
                 self.emit_bool(IrOp::CmpNe(v, self.zero_u32))
             }
+        }
+    }
+
+    /// Whether a mask operand's per-lane Boolean is exact (reference `ReadMaskValid`,
+    /// Translate.cpp:655-679).
+    fn read_mask_valid(&mut self, op: &Operand) -> ValueId {
+        match op.kind {
+            OperandKind::LiteralConstant | OperandKind::IntegerInlineConstant | OperandKind::FloatInlineConstant => {
+                let ones = op.value == u32::MAX && op.kind == OperandKind::IntegerInlineConstant;
+                if op.value == 0 || ones { self.true_val } else { self.false_val }
+            }
+            OperandKind::Null => self.true_val,
+            OperandKind::Sgpr => self.mget(MaskKey::Tag(op.reg)),
+            OperandKind::ExecLo
+            | OperandKind::ExecHi
+            | OperandKind::VccLo
+            | OperandKind::VccHi
+            | OperandKind::VccZ
+            | OperandKind::ExecZ
+            | OperandKind::Scc => self.true_val,
+            _ => self.false_val,
+        }
+    }
+
+    /// Writes a lane mask: the per-lane Boolean and the words (reference `WriteMask`,
+    /// Translate.cpp:681-730).
+    fn write_mask(&mut self, dst: &Operand, value: ValueId, words: [ValueId; 2], write_64: bool) {
+        match dst.kind {
+            OperandKind::Sgpr => {
+                let r = dst.reg;
+                self.sgpr.insert(r, words[0]);
+                self.srt_origin.remove(&r);
+                self.mset(MaskKey::Tb(r), value);
+                self.mset(MaskKey::Tag(r), self.true_val);
+                if r > 0 {
+                    self.mset(MaskKey::Tag(r - 1), self.false_val);
+                }
+                if write_64 || self.cfg.wave_size == 64 {
+                    self.sgpr.insert(r + 1, words[1]);
+                    self.srt_origin.remove(&(r + 1));
+                    self.mset(MaskKey::Tb(r + 1), self.false_val);
+                    self.mset(MaskKey::Tag(r + 1), self.false_val);
+                }
+            }
+            OperandKind::ExecLo | OperandKind::ExecHi => {
+                self.exec = value;
+                self.mset(MaskKey::ExecLo, words[0]);
+                self.mset(MaskKey::ExecHi, words[1]);
+            }
+            OperandKind::VccLo | OperandKind::VccHi => {
+                if dst.kind == OperandKind::VccHi && !write_64 && self.cfg.wave_size == 32 {
+                    self.write_raw_u32(dst, words[0]);
+                    return;
+                }
+                self.vcc = value;
+                self.mset(MaskKey::VccLo, words[0]);
+                if write_64 || self.cfg.wave_size == 64 {
+                    self.mset(MaskKey::VccHi, words[1]);
+                }
+            }
+            OperandKind::Scc => self.scc = value,
+            _ => {
+                self.write_raw_u32(dst, words[0]);
+                let hi = Operand { reg: dst.reg + 1, ..*dst };
+                self.write_raw_u32(&hi, words[1]);
+            }
+        }
+    }
+
+    /// Writes a 64-bit scalar value (reference `WriteU32Pair`, Translate.cpp:587-609): EXEC and
+    /// VCC also get the per-lane Boolean of the words.
+    fn write_pair(&mut self, dst: &Operand, w: [ValueId; 2]) {
+        match dst.kind {
+            OperandKind::Null => {}
+            OperandKind::ExecLo => {
+                self.exec = self.thread_bit(w[0], w[1]);
+                self.mset(MaskKey::ExecLo, w[0]);
+                self.mset(MaskKey::ExecHi, w[1]);
+            }
+            OperandKind::VccLo => {
+                self.vcc = self.thread_bit(w[0], w[1]);
+                self.mset(MaskKey::VccLo, w[0]);
+                self.mset(MaskKey::VccHi, w[1]);
+            }
+            _ => {
+                self.write_raw_u32(dst, w[0]);
+                let hi = Operand { reg: dst.reg + 1, ..*dst };
+                self.write_raw_u32(&hi, w[1]);
+            }
+        }
+    }
+
+    /// A 32-bit scalar write (reference `WriteRawU32`, Translate.cpp:312-360): an SGPR loses
+    /// its mask provenance; a half of EXEC/VCC updates the per-lane Boolean from the words.
+    fn write_raw_u32(&mut self, dst: &Operand, val: ValueId) {
+        match dst.kind {
+            OperandKind::Sgpr => {
+                self.sgpr.insert(dst.reg, val);
+                self.srt_origin.remove(&dst.reg);
+                if self.masks.contains_key(&MaskKey::Tag(dst.reg)) {
+                    self.mset(MaskKey::Tag(dst.reg), self.false_val);
+                }
+                if dst.reg > 0 && self.masks.contains_key(&MaskKey::Tag(dst.reg - 1)) {
+                    self.mset(MaskKey::Tag(dst.reg - 1), self.false_val);
+                }
+            }
+            OperandKind::VccLo => {
+                self.mset(MaskKey::VccLo, val);
+                let hi = self.mget(MaskKey::VccHi);
+                self.vcc = self.thread_bit(val, hi);
+            }
+            OperandKind::VccHi => {
+                self.mset(MaskKey::VccHi, val);
+                let lo = self.mget(MaskKey::VccLo);
+                self.vcc = self.thread_bit(lo, val);
+            }
+            OperandKind::ExecLo => {
+                self.mset(MaskKey::ExecLo, val);
+                let hi = self.mget(MaskKey::ExecHi);
+                self.exec = self.thread_bit(val, hi);
+            }
+            OperandKind::ExecHi => {
+                self.mset(MaskKey::ExecHi, val);
+                let lo = self.mget(MaskKey::ExecLo);
+                self.exec = self.thread_bit(lo, val);
+            }
+            OperandKind::Scc => {
+                self.scc = if self.ir.value_type(val) == Some(IrType::Bool) {
+                    val
+                } else {
+                    self.bool_u(IrOp::CmpNe(val, self.zero_u32))
+                };
+            }
+            OperandKind::M0 => self.m0 = val,
+            _ => {}
         }
     }
 
@@ -698,12 +1047,263 @@ impl Translator<'_> {
     /// `WriteVectorMask`, Translate.cpp:732-738); for V_CMPX this makes EXEC = EXEC & result.
     fn write_vector_mask(&mut self, dst: &Operand, value: ValueId) {
         let active = self.emit_bool(IrOp::BoolAnd(self.exec, value));
-        self.write_operand(dst, active);
+        let words = self.vector_mask(active);
+        self.write_mask(dst, active, words, false);
     }
 
-    /// V_CMPX: EXEC &= result.
+    /// V_CMPX: EXEC &= result, per lane and in the words.
     fn write_cmpx(&mut self, value: ValueId) {
-        self.exec = self.emit_bool(IrOp::BoolAnd(self.exec, value));
+        self.write_vector_mask(&Self::exec_operand(), value);
+    }
+
+    /// 64-bit scalar mask instructions with the reference's word + per-lane model; returns
+    /// false for any other opcode.
+    fn translate_mask_inst(&mut self, inst: &Instruction) -> bool {
+        use Opcode as O;
+        #[derive(Clone, Copy)]
+        enum L {
+            And,
+            Or,
+            Xor,
+        }
+        let is_exec_or_vcc =
+            |o: &Operand| matches!(o.kind, OperandKind::ExecLo | OperandKind::ExecHi | OperandKind::VccLo | OperandKind::VccHi);
+        // (logical op, negate rhs, negate result, unary not)
+        let u64_mask = match inst.opcode {
+            O::SAndB64 => Some((L::And, false, false, false)),
+            O::SAndn2B64 => Some((L::And, true, false, false)),
+            O::SOrB64 => Some((L::Or, false, false, false)),
+            O::SOrn2B64 => Some((L::Or, true, false, false)),
+            O::SXorB64 => Some((L::Xor, false, false, false)),
+            O::SNandB64 => Some((L::And, false, true, false)),
+            O::SNorB64 => Some((L::Or, false, true, false)),
+            O::SXnorB64 => Some((L::Xor, false, true, false)),
+            O::SNotB64 => Some((L::And, false, false, true)),
+            _ => None,
+        };
+        let lane_op = |t: &mut Self, l: L, a: ValueId, b: ValueId| -> ValueId {
+            t.emit_bool(match l {
+                L::And => IrOp::BoolAnd(a, b),
+                L::Or => IrOp::BoolOr(a, b),
+                L::Xor => IrOp::BoolXor(a, b),
+            })
+        };
+        let word_op = |t: &mut Self, l: L, a: ValueId, b: ValueId| -> ValueId {
+            t.u32_op(match l {
+                L::And => IrOp::BitAnd(a, b),
+                L::Or => IrOp::BitOr(a, b),
+                L::Xor => IrOp::BitXor(a, b),
+            })
+        };
+        if let Some((l, neg_rhs, neg_res, unary)) = u64_mask {
+            // reference S_U64_MASK, Integer.cpp:73-129
+            let lane = if unary {
+                let m = self.read_mask(&inst.src0);
+                self.emit_bool(IrOp::BoolNot(m))
+            } else {
+                let a = self.read_mask(&inst.src0);
+                let mut b = self.read_mask(&inst.src1);
+                if neg_rhs {
+                    b = self.emit_bool(IrOp::BoolNot(b));
+                }
+                let r = lane_op(self, l, a, b);
+                if neg_res { self.emit_bool(IrOp::BoolNot(r)) } else { r }
+            };
+            let lhs = self.read_pair(&inst.src0);
+            let res = if unary {
+                [self.u32_op(IrOp::BitNot(lhs[0])), self.u32_op(IrOp::BitNot(lhs[1]))]
+            } else {
+                let rhs = self.read_pair(&inst.src1);
+                let mut out = [self.zero_u32; 2];
+                for c in 0..2 {
+                    let r = if neg_rhs { self.u32_op(IrOp::BitNot(rhs[c])) } else { rhs[c] };
+                    let v = word_op(self, l, lhs[c], r);
+                    out[c] = if neg_res { self.u32_op(IrOp::BitNot(v)) } else { v };
+                }
+                out
+            };
+            if is_exec_or_vcc(&inst.dst) || is_exec_or_vcc(&inst.src0) || (!unary && is_exec_or_vcc(&inst.src1)) {
+                self.write_mask(&inst.dst, lane, res, true);
+            } else {
+                let mut valid = self.read_mask_valid(&inst.src0);
+                if !unary {
+                    let v1 = self.read_mask_valid(&inst.src1);
+                    valid = if valid == self.false_val || v1 == self.false_val {
+                        self.false_val
+                    } else {
+                        self.bool_u(IrOp::BoolAnd(valid, v1))
+                    };
+                }
+                self.write_pair(&inst.dst, res);
+                if inst.dst.kind == OperandKind::Sgpr {
+                    self.mset(MaskKey::Tb(inst.dst.reg), lane);
+                    self.mset(MaskKey::Tag(inst.dst.reg), valid);
+                }
+            }
+            let or = self.u32_op(IrOp::BitOr(res[0], res[1]));
+            self.scc = self.bool_u(IrOp::CmpNe(or, self.zero_u32));
+            return true;
+        }
+        // S_*_SAVEEXEC (reference S_SAVEEXEC, Control.cpp:35-88):
+        // (logical op, negate source, negate exec, 64-bit, negate result)
+        let save = match inst.opcode {
+            O::SAndSaveexecB32 => Some((L::And, false, false, false, false)),
+            O::SOrSaveexecB32 => Some((L::Or, false, false, false, false)),
+            O::SXorSaveexecB32 => Some((L::Xor, false, false, false, false)),
+            O::SAndn2SaveexecB32 => Some((L::And, true, false, false, false)),
+            O::SOrn2SaveexecB32 => Some((L::Or, true, false, false, false)),
+            O::SNandSaveexecB32 => Some((L::And, false, false, false, true)),
+            O::SNorSaveexecB32 => Some((L::Or, false, false, false, true)),
+            O::SXnorSaveexecB32 => Some((L::Xor, false, false, false, true)),
+            O::SAndn1SaveexecB32 => Some((L::And, false, true, false, false)),
+            O::SOrn1SaveexecB32 => Some((L::Or, false, true, false, false)),
+            O::SAndSaveexecB64 => Some((L::And, false, false, true, false)),
+            O::SOrSaveexecB64 => Some((L::Or, false, false, true, false)),
+            O::SXorSaveexecB64 => Some((L::Xor, false, false, true, false)),
+            O::SAndn2SaveexecB64 => Some((L::And, true, false, true, false)),
+            O::SOrn2SaveexecB64 => Some((L::Or, true, false, true, false)),
+            O::SNandSaveexecB64 => Some((L::And, false, false, true, true)),
+            O::SNorSaveexecB64 => Some((L::Or, false, false, true, true)),
+            O::SXnorSaveexecB64 => Some((L::Xor, false, false, true, true)),
+            O::SAndn1SaveexecB64 => Some((L::And, false, true, true, false)),
+            O::SOrn1SaveexecB64 => Some((L::Or, false, true, true, false)),
+            _ => None,
+        };
+        if let Some((l, neg_src, neg_exec, wide, neg_res)) = save {
+            let combine = |t: &mut Self, ex: ValueId, src: ValueId| -> ValueId {
+                let a = if neg_exec { t.u32_op(IrOp::BitNot(ex)) } else { ex };
+                let b = if neg_src { t.u32_op(IrOp::BitNot(src)) } else { src };
+                let r = word_op(t, l, a, b);
+                if neg_res { t.u32_op(IrOp::BitNot(r)) } else { r }
+            };
+            if !wide {
+                let old = self.mget(MaskKey::ExecLo);
+                let src = self.read_u32(&inst.src0);
+                let res = combine(self, old, src);
+                self.write_raw_u32(&inst.dst, old);
+                self.write_raw_u32(&Self::exec_operand(), res);
+                self.scc = self.bool_u(IrOp::CmpNe(res, self.zero_u32));
+                return true;
+            }
+            let old = self.exec;
+            let src = self.read_mask(&inst.src0);
+            let lhs = if neg_exec { self.emit_bool(IrOp::BoolNot(old)) } else { old };
+            let rhs = if neg_src { self.emit_bool(IrOp::BoolNot(src)) } else { src };
+            let src_w = self.read_pair(&inst.src0);
+            let old_w = [self.mget(MaskKey::ExecLo), self.mget(MaskKey::ExecHi)];
+            let w = [combine(self, old_w[0], src_w[0]), combine(self, old_w[1], src_w[1])];
+            self.write_mask(&inst.dst, old, old_w, true);
+            let mut pred = lane_op(self, l, lhs, rhs);
+            if neg_res {
+                pred = self.emit_bool(IrOp::BoolNot(pred));
+            }
+            self.write_mask(&Self::exec_operand(), pred, w, false);
+            let or = self.u32_op(IrOp::BitOr(w[0], w[1]));
+            self.scc = self.bool_u(IrOp::CmpNe(or, self.zero_u32));
+            return true;
+        }
+        match inst.opcode {
+            O::SMovB64 => {
+                // reference S_MOV_B64, Control.cpp:286-312
+                let mask_source = matches!(inst.src0.kind, OperandKind::Sgpr | OperandKind::ExecLo | OperandKind::VccLo);
+                let src_mask = if mask_source {
+                    let m = if inst.src0.kind == OperandKind::VccLo { self.vcc } else { self.read_mask(&inst.src0) };
+                    Some((m, self.read_mask_valid(&inst.src0)))
+                } else {
+                    None
+                };
+                let w = self.read_pair(&inst.src0);
+                self.write_pair(&inst.dst, w);
+                if let Some((m, valid)) = src_mask {
+                    match inst.dst.kind {
+                        OperandKind::ExecLo => self.exec = m,
+                        OperandKind::VccLo => self.vcc = m,
+                        OperandKind::Sgpr => {
+                            self.mset(MaskKey::Tb(inst.dst.reg), m);
+                            self.mset(MaskKey::Tag(inst.dst.reg), valid);
+                        }
+                        _ => {}
+                    }
+                }
+                // keep SRT pointer provenance of a plain pair copy
+                if inst.src0.kind == OperandKind::Sgpr && inst.dst.kind == OperandKind::Sgpr {
+                    for i in 0..2 {
+                        if let Some(o) = self.srt_origin.get(&(inst.src0.reg + i)).cloned() {
+                            self.srt_origin.insert(inst.dst.reg + i, o);
+                        }
+                    }
+                }
+                true
+            }
+            O::SCselectB64 => {
+                // reference ScalarSelect64, Control.cpp:255-282
+                let c = self.scc;
+                let lhs = self.read_pair(&inst.src0);
+                let rhs = self.read_pair(&inst.src1);
+                let ma = self.read_mask(&inst.src0);
+                let mb = self.read_mask(&inst.src1);
+                let sel_mask = self.emit_bool(IrOp::Select { cond: c, if_true: ma, if_false: mb });
+                let va = self.read_mask_valid(&inst.src0);
+                let vb = self.read_mask_valid(&inst.src1);
+                let sel_valid = self.bool_u(IrOp::Select { cond: c, if_true: va, if_false: vb });
+                let w = [
+                    self.u32_op(IrOp::Select { cond: c, if_true: lhs[0], if_false: rhs[0] }),
+                    self.u32_op(IrOp::Select { cond: c, if_true: lhs[1], if_false: rhs[1] }),
+                ];
+                self.write_pair(&inst.dst, w);
+                match inst.dst.kind {
+                    OperandKind::ExecLo => self.exec = sel_mask,
+                    OperandKind::VccLo => self.vcc = sel_mask,
+                    OperandKind::Sgpr => {
+                        self.mset(MaskKey::Tb(inst.dst.reg), sel_mask);
+                        self.mset(MaskKey::Tag(inst.dst.reg), sel_valid);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            O::SBcnt1I32B64 | O::SBcnt0I32B64 => {
+                // reference Scalar.cpp:240-252
+                let mut v = self.read_pair(&inst.src0);
+                if inst.opcode == O::SBcnt0I32B64 {
+                    v = [self.u32_op(IrOp::BitNot(v[0])), self.u32_op(IrOp::BitNot(v[1]))];
+                }
+                let lo = self.u32_op(IrOp::BitCount(v[0]));
+                let hi = self.u32_op(IrOp::BitCount(v[1]));
+                let r = self.u32_op(IrOp::IAdd(lo, hi));
+                self.write_raw_u32(&inst.dst, r);
+                self.scc = self.bool_u(IrOp::CmpNe(r, self.zero_u32));
+                true
+            }
+            O::SFf1I32B64 | O::SFf0I32B64 => {
+                // first set (clear) bit of the 64-bit value, -1 if none
+                let mut v = self.read_pair(&inst.src0);
+                if inst.opcode == O::SFf0I32B64 {
+                    v = [self.u32_op(IrOp::BitNot(v[0])), self.u32_op(IrOp::BitNot(v[1]))];
+                }
+                let lo_l = self.u32_op(IrOp::FindILsb(v[0]));
+                let hi_l = self.u32_op(IrOp::FindILsb(v[1]));
+                let c32 = self.const_u32(32);
+                let hi_p = self.u32_op(IrOp::IAdd(hi_l, c32));
+                let hi_nz = self.bool_u(IrOp::CmpNe(v[1], self.zero_u32));
+                let none = self.const_u32(u32::MAX);
+                let hi_r = self.u32_op(IrOp::Select { cond: hi_nz, if_true: hi_p, if_false: none });
+                let lo_nz = self.bool_u(IrOp::CmpNe(v[0], self.zero_u32));
+                let r = self.u32_op(IrOp::Select { cond: lo_nz, if_true: lo_l, if_false: hi_r });
+                self.write_raw_u32(&inst.dst, r);
+                true
+            }
+            O::SCmpEqU64 | O::SCmpLgU64 => {
+                let a = self.read_pair(&inst.src0);
+                let b = self.read_pair(&inst.src1);
+                let e0 = self.bool_u(IrOp::CmpEq(a[0], b[0]));
+                let e1 = self.bool_u(IrOp::CmpEq(a[1], b[1]));
+                let eq = self.bool_u(IrOp::BoolAnd(e0, e1));
+                self.scc = if inst.opcode == O::SCmpEqU64 { eq } else { self.bool_u(IrOp::BoolNot(eq)) };
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Floating-point class test of `bits` against the class mask (reference
@@ -777,6 +1377,57 @@ impl Translator<'_> {
         *self.sgpr.entry(reg).or_insert(self.zero_u32)
     }
 
+    /// Memory stores and atomics emitted for one guest instruction run only in the lanes EXEC
+    /// enables (the reference passes EXEC to every memory op, Memory.cpp:409-954): each is
+    /// bracketed by `PredBegin(exec)` / `PredEnd`.
+    fn predicate_memory_writes(&mut self, bi: usize, first: usize, exec: ValueId) {
+        let needs = |op: &IrOp| {
+            matches!(
+                op,
+                IrOp::BufferStore { .. }
+                    | IrOp::BufferAtomic { .. }
+                    | IrOp::DeviceAddrStore { .. }
+                    | IrOp::SharedStore { .. }
+                    | IrOp::SharedAtomic { .. }
+                    | IrOp::ImageStore { .. }
+                    | IrOp::ImageAtomic { .. }
+                    | IrOp::DsBvhStackPushPop { .. }
+            )
+        };
+        let blk = &self.ir.blocks[bi];
+        if !blk.insts[first..].iter().any(|i| needs(&i.op) && matches!(i.ty, IrType::Void | IrType::U32 | IrType::I32 | IrType::F32)) {
+            return;
+        }
+        let tail: Vec<IrInst> = self.ir.blocks[bi].insts.drain(first..).collect();
+        let bb = self.cur_bb;
+        for inst in tail {
+            let wrap = needs(&inst.op) && matches!(inst.ty, IrType::Void | IrType::U32 | IrType::I32 | IrType::F32);
+            if wrap {
+                self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::PredBegin(exec));
+            }
+            self.ir.blocks[bi].insts.push(inst);
+            if wrap {
+                self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::PredEnd);
+            }
+        }
+    }
+
+    /// A VALU register write: only lanes enabled by EXEC take the new value (reference
+    /// `WriteRawU32`, Translate.cpp:325-338, `Select(exec, value, old)`).
+    fn set_vgpr(&mut self, reg: u32, val: ValueId) {
+        let v = if self.exec == self.true_val {
+            val
+        } else {
+            let old = self.read_vgpr(reg);
+            if old == val {
+                val
+            } else {
+                self.emit_u32(IrOp::Select { cond: self.exec, if_true: val, if_false: old })
+            }
+        };
+        self.vgpr.insert(reg, v);
+    }
+
     fn read_vgpr(&mut self, reg: u32) -> ValueId {
         *self.vgpr.entry(reg).or_insert(self.zero_u32)
     }
@@ -848,20 +1499,20 @@ impl Translator<'_> {
             val
         };
 
+        let is_mask_dst = matches!(
+            dst.kind,
+            OperandKind::Sgpr | OperandKind::VccLo | OperandKind::VccHi | OperandKind::ExecLo | OperandKind::ExecHi
+        );
+        if is_mask_dst && self.ir.value_type(final_val) == Some(IrType::Bool) {
+            // a per-lane Boolean written to a scalar destination is a lane mask
+            let words = self.ballot_words(final_val);
+            self.write_mask(dst, final_val, words, false);
+            return;
+        }
         match dst.kind {
-            OperandKind::Sgpr => {
-                self.sgpr.insert(dst.reg, final_val);
-                self.srt_origin.remove(&dst.reg);
-            }
-            OperandKind::Vgpr => {
-                self.vgpr.insert(dst.reg, final_val);
-            }
-            OperandKind::M0 => self.m0 = final_val,
-            OperandKind::VccLo | OperandKind::VccHi => self.vcc = final_val,
-            OperandKind::ExecLo | OperandKind::ExecHi => self.exec = final_val,
-            OperandKind::Scc => self.scc = final_val,
+            OperandKind::Vgpr => self.set_vgpr(dst.reg, final_val),
             OperandKind::Null | OperandKind::Unknown => {}
-            _ => {}
+            _ => self.write_raw_u32(dst, final_val),
         }
     }
 
@@ -891,31 +1542,21 @@ impl Translator<'_> {
                     },
                 )
             }
-            OperandKind::VccLo | OperandKind::VccHi => {
-                let all_ones = self.const_u32(u32::MAX);
-                self.ir.emit(
-                    bb,
-                    IrType::U32,
-                    Uniformity::Uniform,
-                    IrOp::Select {
-                        cond: self.vcc,
-                        if_true: all_ones,
-                        if_false: self.zero_u32,
-                    },
-                )
-            }
-            OperandKind::ExecLo | OperandKind::ExecHi => {
-                let all_ones = self.const_u32(u32::MAX);
-                self.ir.emit(
-                    bb,
-                    IrType::U32,
-                    Uniformity::Uniform,
-                    IrOp::Select {
-                        cond: self.exec,
-                        if_true: all_ones,
-                        if_false: self.zero_u32,
-                    },
-                )
+            // EXEC/VCC halves read their mask words (reference ReadRawU32, Translate.cpp:150-153)
+            OperandKind::VccLo => self.mget(MaskKey::VccLo),
+            OperandKind::VccHi => self.mget(MaskKey::VccHi),
+            OperandKind::ExecLo => self.mget(MaskKey::ExecLo),
+            OperandKind::ExecHi => self.mget(MaskKey::ExecHi),
+            OperandKind::VccZ | OperandKind::ExecZ => {
+                let (lo, hi) = if op.kind == OperandKind::VccZ {
+                    (self.mget(MaskKey::VccLo), self.mget(MaskKey::VccHi))
+                } else {
+                    (self.mget(MaskKey::ExecLo), self.mget(MaskKey::ExecHi))
+                };
+                let m = self.u32_op(IrOp::BitOr(lo, hi));
+                let z = self.bool_u(IrOp::CmpEq(m, self.zero_u32));
+                let one = self.const_u32(1);
+                self.u32_op(IrOp::Select { cond: z, if_true: one, if_false: self.zero_u32 })
             }
             _ => self.zero_u32,
         };
@@ -1187,6 +1828,9 @@ impl Translator<'_> {
     }
 
     fn translate_inst(&mut self, inst: &Instruction) -> Result<(), SafeReason> {
+        if self.translate_mask_inst(inst) {
+            return Ok(());
+        }
         let bb = self.cur_bb;
         match inst.opcode {
             // No-ops, waits, control-flow handled at CFG terminator
@@ -1476,7 +2120,7 @@ impl Translator<'_> {
                                 if_false: old,
                             },
                         );
-                        self.vgpr.insert(base_reg + offset, updated);
+                        self.set_vgpr(base_reg + offset, updated);
                     }
                 }
                 Ok(())
@@ -1792,7 +2436,7 @@ impl Translator<'_> {
                 let res_hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(hi, sh));
                 self.write_operand(&inst.dst, res_lo);
                 if inst.dst.kind == OperandKind::Vgpr {
-                    self.vgpr.insert(inst.dst.reg + 1, res_hi);
+                    self.set_vgpr(inst.dst.reg + 1, res_hi);
                 }
                 Ok(())
             }
@@ -1884,7 +2528,7 @@ impl Translator<'_> {
                     },
                 );
                 if inst.glc {
-                    self.vgpr.insert(inst.dst.reg, old);
+                    self.set_vgpr(inst.dst.reg, old);
                 }
                 Ok(())
             }
@@ -1943,7 +2587,7 @@ impl Translator<'_> {
                             unchecked_bounds: false,
                         },
                     );
-                    self.vgpr.insert(inst.dst.reg + i, v);
+                    self.set_vgpr(inst.dst.reg + i, v);
                 }
                 Ok(())
             }
@@ -2078,7 +2722,7 @@ impl Translator<'_> {
                     },
                 );
                 if inst.glc {
-                    self.vgpr.insert(inst.dst.reg, old);
+                    self.set_vgpr(inst.dst.reg, old);
                 }
                 Ok(())
             }
@@ -2184,7 +2828,7 @@ impl Translator<'_> {
                     },
                 );
                 if inst.glc {
-                    self.vgpr.insert(inst.dst.reg, old);
+                    self.set_vgpr(inst.dst.reg, old);
                 }
                 Ok(())
             }
@@ -2265,7 +2909,7 @@ impl Translator<'_> {
                         }
                     },
                 );
-                self.vgpr.insert(inst.dst.reg, val);
+                self.set_vgpr(inst.dst.reg, val);
                 Ok(())
             }
             // S_NAND_B64, S_NOR_B64 (S_ORN2_* already handled below)
@@ -2405,7 +3049,10 @@ impl Translator<'_> {
             Opcode::VWritelaneB32 => {
                 self.ir.resources.uses_subgroup_ops = true;
                 let val = self.read_u32(&inst.src0);
-                let target_lane = self.read_u32(&inst.src1);
+                // the lane index wraps at the wave size (reference Control.cpp:482-490)
+                let lane_raw = self.read_u32(&inst.src1);
+                let lane_mask = self.const_u32(if self.cfg.wave_size == 32 { 31 } else { 63 });
+                let target_lane = self.emit_u32(IrOp::BitAnd(lane_raw, lane_mask));
                 let cur_lane = self.ir.emit(
                     bb,
                     IrType::U32,
@@ -2429,7 +3076,11 @@ impl Translator<'_> {
                         if_false: old,
                     },
                 );
-                self.write_operand(&inst.dst, r);
+                // V_WRITELANE writes its lane whatever EXEC says (reference Control.cpp:489,
+                // SetVectorReg without the EXEC select)
+                if inst.dst.kind == OperandKind::Vgpr {
+                    self.vgpr.insert(inst.dst.reg, r);
+                }
                 Ok(())
             }
             Opcode::VReadlaneB32 => {
@@ -4297,7 +4948,7 @@ impl Translator<'_> {
                             unchecked_bounds: false,
                         },
                     );
-                    self.vgpr.insert(inst.dst.reg + i, v);
+                    self.set_vgpr(inst.dst.reg + i, v);
                 }
                 Ok(())
             }
@@ -4381,7 +5032,7 @@ impl Translator<'_> {
                     },
                 );
                 if inst.glc {
-                    self.vgpr.insert(inst.dst.reg, old);
+                    self.set_vgpr(inst.dst.reg, old);
                 }
                 Ok(())
             }
@@ -4410,7 +5061,7 @@ impl Translator<'_> {
                             count: 1,
                         },
                     );
-                    self.vgpr.insert(inst.dst.reg + i, v);
+                    self.set_vgpr(inst.dst.reg + i, v);
                 }
                 Ok(())
             }
@@ -4521,7 +5172,7 @@ impl Translator<'_> {
                         Uniformity::Varying,
                         IrOp::SharedLoad { byte_offset },
                     );
-                    self.vgpr.insert(inst.dst.reg + i, v);
+                    self.set_vgpr(inst.dst.reg + i, v);
                 }
                 Ok(())
             }
@@ -4805,7 +5456,7 @@ impl Translator<'_> {
                                 index: ch,
                             },
                         );
-                        self.vgpr.insert(inst.dst.reg + reg_off, elem);
+                        self.set_vgpr(inst.dst.reg + reg_off, elem);
                         reg_off += 1;
                     }
                 }
@@ -4855,7 +5506,7 @@ impl Translator<'_> {
                             Uniformity::Varying,
                             IrOp::BitcastF32ToU32(elem),
                         );
-                        self.vgpr.insert(inst.dst.reg + reg_off, bits);
+                        self.set_vgpr(inst.dst.reg + reg_off, bits);
                         reg_off += 1;
                     }
                 }
@@ -4910,7 +5561,7 @@ impl Translator<'_> {
                             index: ch,
                         },
                     );
-                    self.vgpr.insert(inst.dst.reg + u32::from(ch), elem);
+                    self.set_vgpr(inst.dst.reg + u32::from(ch), elem);
                 }
                 Ok(())
             }
@@ -5060,9 +5711,16 @@ impl Translator<'_> {
                     Uniformity::Varying,
                     IrOp::BitcastF32ToU32(elem),
                 );
-                self.vgpr.insert(dst_base + reg_off, bits);
+                self.set_vgpr(dst_base + reg_off, bits);
                 reg_off += 1;
             }
         }
     }
+}
+
+
+/// Registers an instruction may write at its destination (an over-approximation used to find
+/// the registers a loop body writes).
+fn inst_dst_regs(inst: &Instruction) -> u32 {
+    inst.data_dwords.clamp(2, 16)
 }

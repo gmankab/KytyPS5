@@ -13,7 +13,7 @@ pub mod legalize;
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
 use psvi_shc_ir::{
-    AtomicOp, DeviceAddressAccess, HostProfile, IrOp, IrProgram, IrTerminator, LayoutVersion,
+    AtomicOp, BlockId, DeviceAddressAccess, HostProfile, IrOp, IrProgram, IrTerminator, LayoutVersion,
     SafeReason, Stage, ValueId,
 };
 use serde::{Deserialize, Serialize};
@@ -616,7 +616,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
     let mut val_map: HashMap<ValueId, u32> = HashMap::new();
     let mut f32_consts: HashMap<u32, u32> = HashMap::new();
-    let mut pending_phi_patches: Vec<(usize, Vec<ValueId>, u32)> = Vec::new();
+    type PhiPatch = (usize, Vec<(BlockId, ValueId)>, u32);
+    let mut pending_phi_patches: Vec<PhiPatch> = Vec::new();
+    // Label that ends each IR block (a predicated memory op splits a block, see IrOp::PredBegin).
+    let mut exit_labels: Vec<u32> = block_labels.clone();
     let mut spv_insts = 0usize;
 
     let get_f32_const = |b: &mut SpirvBuilder, cache: &mut HashMap<u32, u32>, bits: u32| -> u32 {
@@ -641,8 +644,83 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
+        let mut cur_label = block_labels[bi];
+        // (label before the selection, then-label, merge label) of an open PredBegin
+        let mut pred_open: Option<(u32, u32, u32)> = None;
+        let mut pred_inner: Option<(ValueId, psvi_shc_ir::IrType)> = None;
+        let mut loop_merge_done = false;
 
         for inst in &block.insts {
+            match &inst.op {
+                IrOp::PredBegin(cond) => {
+                    // A loop header keeps its OpLoopMerge in the header block: end the header
+                    // here and continue in a new block inside the loop.
+                    if block.is_loop_header && !loop_merge_done {
+                        if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::LOOP_MERGE,
+                                &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                            );
+                            let body = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                            cur_label = body;
+                        }
+                        loop_merge_done = true;
+                    }
+                    let then_l = b.alloc_id();
+                    let merge_l = b.alloc_id();
+                    let mut c = *val_map.get(cond).unwrap_or(&const_true);
+                    // the condition must be a Boolean defined before the merge instruction
+                    // (the legalizer would insert its conversion between merge and branch)
+                    if !matches!(value_types.get(cond), Some(psvi_shc_ir::IrType::Bool) | None) {
+                        let bc = if matches!(value_types.get(cond), Some(psvi_shc_ir::IrType::U32)) {
+                            c
+                        } else {
+                            let bc = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, bc, c]);
+                            bc
+                        };
+                        let nz = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, nz, bc, c0]);
+                        c = nz;
+                    }
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECTION_MERGE, &[merge_l, 0]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[c, then_l, merge_l]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[then_l]);
+                    pred_open = Some((cur_label, then_l, merge_l));
+                    pred_inner = None;
+                    cur_label = then_l;
+                    continue;
+                }
+                IrOp::PredEnd => {
+                    if let Some((pre_l, then_l, merge_l)) = pred_open.take() {
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[merge_l]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[merge_l]);
+                        cur_label = merge_l;
+                        if let Some((v, ty)) = pred_inner.take() {
+                            let spv_ty = match ty {
+                                psvi_shc_ir::IrType::U32 => Some((ty_u32, c0)),
+                                psvi_shc_ir::IrType::I32 => Some((ty_u32, c0)),
+                                psvi_shc_ir::IrType::F32 => Some((ty_f32, c_f0)),
+                                _ => None,
+                            };
+                            if let (Some((t, zero)), Some(&r)) = (spv_ty, val_map.get(&v)) {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[t, id, r, then_l, zero, pre_l]);
+                                val_map.insert(v, id);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    if pred_open.is_some() {
+                        pred_inner = Some((inst.id, inst.ty));
+                    }
+                }
+            }
             spv_insts += 1;
             let get = |v: ValueId, map: &HashMap<ValueId, u32>| -> u32 {
                 *map.get(&v).unwrap_or(&c0)
@@ -1934,7 +2012,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     for &(blk, val) in incoming {
                         operands.push(val_map.get(&val).copied().unwrap_or(default_val));
                         operands.push(block_labels[blk.0 as usize]);
-                        incoming_vals.push(val);
+                        incoming_vals.push((blk, val));
                     }
                     SpirvBuilder::emit_into(&mut b.functions, op::PHI, &operands);
                     pending_phi_patches.push((start_word, incoming_vals, default_val));
@@ -1952,8 +2030,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             }
         }
 
+        exit_labels[bi] = cur_label;
         // Structured merge hints & terminator
-        if block.is_loop_header {
+        if block.is_loop_header && !loop_merge_done {
             if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
                 SpirvBuilder::emit_into(
                     &mut b.functions,
@@ -2000,8 +2079,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     // Back-patch OpPhi incoming SSA value IDs (needed for loop-header back-edges).
     for (start_word, incoming_vals, default_val) in pending_phi_patches {
-        for (i, val) in incoming_vals.into_iter().enumerate() {
+        for (i, (blk, val)) in incoming_vals.into_iter().enumerate() {
             b.functions[start_word + 3 + 2 * i] = val_map.get(&val).copied().unwrap_or(default_val);
+            if let Some(&l) = exit_labels.get(blk.0 as usize) {
+                b.functions[start_word + 4 + 2 * i] = l;
+            }
         }
     }
 

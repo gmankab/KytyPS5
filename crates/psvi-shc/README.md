@@ -78,6 +78,7 @@ cargo test -p psvi-xtask --test deps
 | L2: opcode fixes (ImageTexelPointer, ImageQueryLod), storage-image read/size, group-op typing, Flat, DepthReplacing | 5352 / 5306 / 0 | 3868 / 2822 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | L2: non-compute LDS as a per-invocation array, R32ui images for atomics | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 | L3 (partial): cmpx/compare masks with EXEC, named cndmask mask, carries, signed-overflow SCC, class mask | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
+| A: EXEC-masked writes/stores, mask words + SGPR mask tags, wave-vote branches, loop-carried registers | 5352 / 5352 / 0 | 3868 / 3868 / 0 | 327 / 327 / 0 | 0 / 0 / 0 |
 
 Level 3 (execution model) status. Proven by CPU instruction-level tests (`psvi-shc-translate/tests/semantics.rs`:
 assembler encodings, the IR evaluated per lane by a test-only interpreter, expectations from the
@@ -87,23 +88,29 @@ compare result or mask words tested at the lane's bit (Integer.cpp:576, Translat
 S_ADD_U32/S_ADDC_U32 and S_SUB_U32/S_SUBB_U32 carry/borrow through SCC, S_ADD_I32/S_SUB_I32 set SCC on
 signed overflow (Control.cpp:89-139, Scalar.cpp); V_ADD_CO/V_ADD_CO_CI and V_SUB(REV)_CO(_CI) carry out
 to the named mask and in from it; V_CMP_CLASS tests every mask bit (spirvEmitterAluHelpers.cpp:32-86).
-Open in level 3: VALU register writes and memory stores/exports are not predicated by EXEC (reference
-`Select(exec, new, old)`, Translate.cpp:336); masks are per-lane Booleans, not also wave mask words
-(S_*_B64 on EXEC/VCC/SGPR pairs, SAVEEXEC writing both words, S_BCNT/S_FF on masks); branches on
-EXEC/VCC use the lane value, not the wave vote; V_MAD_U64_U32 (2 modules not compiled); the reference's
-own unit-test expectations (ShaderRecompiler*.cpp, shaderCfgTests.cpp) are not ported yet.
+Added (level A): VALU register writes are `Select(exec, new, old)` (Translate.cpp:325-338; V_WRITELANE
+excepted, Control.cpp:482-490); memory stores and atomics run only in EXEC lanes (IR `PredBegin`/`PredEnd`,
+emitted as a structured selection); EXEC and VCC are kept as mask words beside the per-lane Booleans, and
+SGPR pairs carry the reference's thread bit and mask tag (Translate.cpp:581-730): VALU mask results write
+ballot words, S_*_B64 logic / S_NOT_B64 / S_MOV_B64 / S_CSELECT_B64 / every S_*_SAVEEXEC / S_BCNT*_B64 /
+S_FF*_B64 / S_CMP_*_U64 follow the reference (Integer.cpp:73-129, Control.cpp:35-88, :255-312,
+Scalar.cpp:240-252); branches on EXEC/VCC are wave votes (`Ballot(p) != 0`, spirvEmitterFlow.cpp:886-925);
+loop headers merge every register the loop body writes. CPU tests (`semantics.rs`, a test-only wave
+interpreter that also rejects any divergent branch): masked writes, masked LDS store, saveexec save/restore
+of both words, EXEC word counts/first-bit, execz/vccz votes, SGPR mask logic, loop-carried SGPR/VGPR.
+Open in level A: V_MAD_U64_U32 (2 modules not compiled); exports are not predicated by EXEC; loads run in
+every lane (only their register write is masked); the reference's own unit-test expectations
+(ShaderRecompiler*.cpp, shaderCfgTests.cpp) are not ported yet.
 
 ## Known semantic gaps (open)
 
 Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet the reference's semantics):
 - Type legalization converts at uses: 32-bit int<->float and signedness by bitcast (exact for
-  registers), Boolean->integer as `select(b, 0xFFFFFFFF, 0)` and integer->Boolean as `x != 0`. Where the
-  IR uses a per-lane Boolean for a wave lane mask (VCC/EXEC/SGPR pairs) this is the wrong model.
+  registers), Boolean->integer as `select(b, 0xFFFFFFFF, 0)` and integer->Boolean as `x != 0`. Lane
+  masks written by the translator no longer go through this path (words + per-lane Booleans, level A);
+  other implicit Boolean->integer conversions by the legalizer are not audited against the reference.
 - A storage image that is also sampled/gathered (one binding, one type) returns zero from the sample.
 - Non-compute LDS is a per-invocation array of 1024 dwords (the reference sizes it from the input info).
-- Branch conditions on EXEC/VCC use the per-lane value, not the reference's wave vote (`ConditionRef`).
-- Loop headers merge only the registers live in from before the loop (a register first written in a
-  loop body and read in the header on the next iteration reads zero; route variables are complete).
 
 From the review:
 
