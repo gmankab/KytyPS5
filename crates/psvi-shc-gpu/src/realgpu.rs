@@ -243,6 +243,11 @@ impl Gpu {
         s.groups = small;
         let t = self.real_dispatch(&format!("{what} probe"), p, wave, s, Some(&ts))?;
         let ns = t.gpu_ns.unwrap_or(t.wall.as_nanos() as f64);
+        if slow(&t) {
+            // near the kernel's ~2 s ring timeout: the device may already be reset (2026-11-29
+            // 16:33: a 2038 ms probe, the next submit went to a lost device)
+            return Err(Error::Hang(format!("{what} probe of {ptotal} groups took {} ms", t.wall.as_millis())));
+        }
         if ns > BUDGET_NS {
             return Ok(Err(format!("probe of {ptotal} groups took {:.1} ms", ns / 1e6)));
         }
