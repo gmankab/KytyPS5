@@ -95,6 +95,40 @@ pub fn check_dispatch(op: u64, g: &[u32; 3]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Pre-submit log (GPU rule 5): before every submit the pass and op range about to run are
+/// written to stderr and to `<out>/presubmit.log`, flushed and synced, so a hang is
+/// attributable even when the process dies with the device.
+pub struct PresubmitLog(Option<std::sync::Mutex<std::fs::File>>);
+
+impl PresubmitLog {
+    pub fn open(dir: Option<&std::path::Path>) -> Self {
+        let f = dir.and_then(|d| {
+            let _ = std::fs::create_dir_all(d);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(d.join("presubmit.log"))
+                .ok()
+        });
+        Self(f.map(std::sync::Mutex::new))
+    }
+
+    pub fn note(&self, line: &str) {
+        use std::io::Write;
+        eprintln!("[psvi-firstpix] submit: {line}");
+        if let Some(f) = &self.0
+            && let Ok(mut f) = f.lock()
+        {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let _ = writeln!(f, "{t} {line}");
+            let _ = f.flush();
+            let _ = f.sync_data();
+        }
+    }
+}
+
 /// The current shader clock of the first DRM card that reports one (sysfs `pp_dpm_sclk`, the
 /// line marked `*`).
 pub fn gpu_sclk() -> Option<String> {

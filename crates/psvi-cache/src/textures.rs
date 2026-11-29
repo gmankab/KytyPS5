@@ -47,6 +47,9 @@ pub struct CachedImage {
     pub element_bytes: u32,
     pub width: u32,
     pub height: u32,
+    /// Lowest level whose guest bytes were read (levels below it read zero: not resident when
+    /// the image was created). A later view with a lower floor re-reads the image.
+    pub resident_from: u32,
 }
 
 /// A cached view and the image it shows (touched together on hits).
@@ -254,7 +257,8 @@ impl<'c> TextureCache<'c> {
             }
             return Ok(v);
         }
-        let image = self.image(&b.image, mem, frame)?;
+        let floor = b.view.base_level + b.view.min_lod / 256;
+        let image = self.image(&b.image, mem, frame, floor)?;
         let view = self
             .make_view(&image, &b.image, &b.view)
             .map_err(|e| self.fail(e))?;
@@ -342,17 +346,22 @@ impl<'c> TextureCache<'c> {
             return;
         }
         if !v.range.is_empty() && self.coherence.changed(v.range.clone(), v.epoch) {
-            if let Some(old) = self.images.remove(key) {
-                self.drop_raw_for(&std::iter::once(*key).collect());
-                for (k, _) in self.views.entries() {
-                    if k.0 == *key {
-                        if let Some(view) = self.views.remove(&k) {
-                            self.gpu.retire(view);
-                        }
+            self.drop_image(key);
+        }
+    }
+
+    /// Drops an image and every view of it (they are rebuilt on the next lookup).
+    fn drop_image(&self, key: &ImageKey) {
+        if let Some(old) = self.images.remove(key) {
+            self.drop_raw_for(&std::iter::once(*key).collect());
+            for (k, _) in self.views.entries() {
+                if k.0 == *key {
+                    if let Some(view) = self.views.remove(&k) {
+                        self.gpu.retire(view);
                     }
                 }
-                self.gpu.retire(old);
             }
+            self.gpu.retire(old);
         }
     }
 
@@ -361,10 +370,18 @@ impl<'c> TextureCache<'c> {
         key: &ImageKey,
         mem: &dyn GuestMemory,
         frame: u64,
+        floor: u32,
     ) -> Result<Arc<Entry<CachedImage>>, Error> {
         if let Some(e) = self.images.get(key) {
-            e.touch(frame);
-            return Ok(e);
+            if e.value.resident_from <= floor {
+                e.touch(frame);
+                return Ok(e);
+            }
+            // A descriptor with a lower floor: levels that were not resident when the image was
+            // read may be resident now; drop the image and its views and read it again.
+            drop(e);
+            self.drop_image(key);
+            self.counters.reread();
         }
         if let Some(t) = self.by_addr.get(&key.address) {
             let info = key.format.info();
@@ -382,7 +399,7 @@ impl<'c> TextureCache<'c> {
                 .fetch_add(1, Ordering::Relaxed);
         }
         let img = self
-            .create_texture(key, mem, frame)
+            .create_texture(key, mem, frame, floor)
             .map_err(|e| self.fail(e))?;
         Ok(img)
     }
@@ -392,6 +409,7 @@ impl<'c> TextureCache<'c> {
         key: &ImageKey,
         mem: &dyn GuestMemory,
         frame: u64,
+        floor: u32,
     ) -> Result<Arc<Entry<CachedImage>>, Error> {
         let host = texture_host_format(key.format);
         if host.conversion == Conversion::Unsupported {
@@ -409,9 +427,12 @@ impl<'c> TextureCache<'c> {
             ));
         }
         // Guest read and detiling happen with no lock held.
-        let mut guest = vec![0u8; layout.total_size as usize];
-        mem.read(key.address, &mut guest)
-            .map_err(|e| Error::Memory(format!("guest read: {e}")))?;
+        // Only levels from the floor up must be resident (streamed textures).
+        let floor = floor.min(key.levels.saturating_sub(1));
+        let (guest, _missing) = read_resident(&layout, key.address, floor, |a, out| {
+            mem.read(a, out).is_ok()
+        })
+        .map_err(|e| Error::Memory(format!("guest read {:#x}: {e}", key.address)))?;
         let lin = layout.linear();
         let mut linear = vec![0u8; lin.size as usize];
         match layout.block {
@@ -470,6 +491,7 @@ impl<'c> TextureCache<'c> {
             element_bytes: desc.element_bytes,
             width: key.width,
             height: key.height,
+            resident_from: floor,
         };
         let (e, fresh) = self.images.insert(*key, cached, bytes, frame);
         if fresh {
@@ -572,6 +594,7 @@ impl<'c> TextureCache<'c> {
             element_bytes: eb,
             width: t.width,
             height: t.height,
+            resident_from: 0,
         };
         let (e, fresh) = self.targets.insert(key, cached, bytes, frame);
         if fresh {
@@ -642,6 +665,7 @@ impl<'c> TextureCache<'c> {
             element_bytes: eb,
             width: d.width,
             height: d.height,
+            resident_from: 0,
         };
         let (e, fresh) = self.depths.insert(key, cached, bytes, frame);
         if fresh {
@@ -805,6 +829,65 @@ impl<'c> TextureCache<'c> {
     }
 }
 
+/// Guest bytes of a surface with only the levels a descriptor may sample read (the title's
+/// streamer keeps levels from BASE_LEVEL up resident; the smaller mips come first in the
+/// allocation, level 0 last, and the memory of dropped top levels is unmapped).
+///
+/// Every 4 KiB page is read on its own; an unreadable page reads zero. That is accepted only
+/// when no level `>= floor` (in any slice) touches it: `Err` names those levels and the number
+/// of missing pages. `Ok((bytes, missing pages))`. `floor` = BASE_LEVEL + floor(MIN_LOD).
+pub fn read_resident(
+    layout: &SurfaceLayout,
+    address: u64,
+    floor: u32,
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<(Vec<u8>, u64), String> {
+    let total = layout.total_size;
+    let mut guest = vec![0u8; total as usize];
+    if read(address, &mut guest) {
+        return Ok((guest, 0));
+    }
+    let mut holes: Vec<(u64, u64)> = Vec::new();
+    let mut o = 0u64;
+    while o < total {
+        let next = ((address + o) & !0xfff) + 0x1000 - address;
+        let end = next.min(total);
+        if !read(address + o, &mut guest[o as usize..end as usize]) {
+            guest[o as usize..end as usize].fill(0);
+            match holes.last_mut() {
+                Some(h) if h.1 == o => h.1 = end,
+                _ => holes.push((o, end)),
+            }
+        }
+        o = end;
+    }
+    let stride = layout.slice_stride.max(1);
+    let slices = total.div_ceil(stride).max(1);
+    let bad: Vec<u32> = layout
+        .mips
+        .iter()
+        .enumerate()
+        .filter(|(l, m)| {
+            *l as u32 >= floor
+                && (0..slices).any(|s| {
+                    let a = s * stride + m.offset;
+                    let b = a + m.size;
+                    holes.iter().any(|&(x, y)| x < b && a < y)
+                })
+        })
+        .map(|(l, _)| l as u32)
+        .collect();
+    let pages: u64 = holes.iter().map(|&(a, b)| (b - a).div_ceil(4096)).sum();
+    if bad.is_empty() {
+        Ok((guest, pages))
+    } else {
+        Err(format!(
+            "sampled levels {bad:?} (floor {floor}) not resident ({pages} of {} pages missing)",
+            total.div_ceil(4096)
+        ))
+    }
+}
+
 /// Buffer-to-image copies for the packed linear layout.
 pub fn copy_regions(
     layout: &SurfaceLayout,
@@ -836,4 +919,33 @@ pub fn copy_regions(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Streamed texture: the top level's pages unmapped, the view's base level resident.
+    #[test]
+    fn read_resident_accepts_holes_below_the_floor_only() {
+        let layout = surface_layout(&SurfaceDesc::new_2d(4, 1, Mode::Linear, 256, 256, 3, 1))
+            .expect("layout");
+        let top = layout.mips[0];
+        let addr = 0x10_0000u64;
+        let mapped = |a: u64, out: &mut [u8]| {
+            let (s, e) = (a - addr, a - addr + out.len() as u64);
+            if s < top.offset + top.size && top.offset < e {
+                return false;
+            }
+            out.fill(7);
+            true
+        };
+        let (bytes, missing) = read_resident(&layout, addr, 1, mapped).expect("level 1 up");
+        assert_eq!(missing, top.size.div_ceil(4096));
+        assert_eq!(bytes[top.offset as usize], 0);
+        let l1 = layout.mips[1];
+        assert_eq!(bytes[l1.offset as usize], 7);
+        let e = read_resident(&layout, addr, 0, mapped).expect_err("level 0 sampled");
+        assert!(e.contains("[0]"), "{e}");
+    }
 }

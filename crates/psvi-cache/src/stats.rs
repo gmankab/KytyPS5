@@ -21,9 +21,14 @@ pub struct Counters {
     uploads: AtomicU64,
     evictions: AtomicU64,
     evicted_bytes: AtomicU64,
+    rereads: AtomicU64,
 }
 
 impl Counters {
+    /// An image read again because a descriptor allowed lower levels than were resident.
+    pub fn reread(&self) {
+        self.rereads.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn merge(&self, l: &mut LocalCounters) {
         if l.lookups != 0 {
             self.lookups.fetch_add(l.lookups, Ordering::Relaxed);
@@ -56,6 +61,7 @@ impl Counters {
             upload_bytes: g(&self.upload_bytes),
             evictions: g(&self.evictions),
             evicted_bytes: g(&self.evicted_bytes),
+            rereads: g(&self.rereads),
             resident_bytes,
             entries,
             budget,
@@ -74,6 +80,8 @@ pub struct Snapshot {
     pub upload_bytes: u64,
     pub evictions: u64,
     pub evicted_bytes: u64,
+    /// Images read again for newly allowed lower levels.
+    pub rereads: u64,
     pub resident_bytes: u64,
     pub entries: usize,
     pub budget: u64,

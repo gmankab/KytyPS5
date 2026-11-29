@@ -1510,7 +1510,7 @@ pub fn run(
                 (base - blocked(&rs), c, direct)
             })
             .collect();
-        gains.sort_by(|a, b| b.0.cmp(&a.0));
+        gains.sort_by_key(|g| std::cmp::Reverse(g.0));
         rep.line(format!(
             "blockers: {} passes skipped, {} upstream-missing ({} not renderable)",
             roots.iter().filter(|r| **r).count(),
@@ -2296,6 +2296,7 @@ pub fn run(
         let period = f64::from(ctx.caps().limits.timestamp_period_ns);
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
+        let plog = safety::PresubmitLog::open(cfg.out.as_deref());
         let (_, _, mut plan_ns) = submit_batch(
             &ctx,
             &mut planner,
@@ -2306,8 +2307,9 @@ pub fn run(
             &src,
             &mut plan,
             false,
-            "setup",
+            "setup (defines, start contents, texture uploads)",
             &ArenaHost(&arena.bytes),
+            &plog,
         )?;
         let mut worker_ns = 0u64;
         let mut wall_ns = 0u64;
@@ -2928,8 +2930,19 @@ pub fn run(
                 &src,
                 &mut plan,
                 frame_mode,
-                &format!("pass {}", cp.pass),
+                &format!(
+                    "pass {} (chain {ci}) oracle ops {}..={} {}",
+                    cp.pass,
+                    cp.first_op,
+                    cp.last_op,
+                    if skipped[ci].is_some() {
+                        "golden copies only"
+                    } else {
+                        "rendered"
+                    }
+                ),
                 &ArenaHost(&arena.bytes),
+                &plog,
             )?;
             plan_ns += pns;
             worker_ns += fr.worker_ns;
@@ -3421,6 +3434,7 @@ fn submit_batch(
     timing: bool,
     label: &str,
     host: &dyn psvi_record::check::HostBuffers,
+    log: &safety::PresubmitLog,
 ) -> Result<
     (
         psvi_record::stage::FrameReport,
@@ -3471,6 +3485,18 @@ fn submit_batch(
     } else {
         None
     };
+    log.note(&format!(
+        "{label}: {} plan ops ({} draws, {} dispatches)",
+        pi.ops.len(),
+        ri.ops
+            .iter()
+            .filter(|o| matches!(o, RecOp::Draw(_)))
+            .count(),
+        ri.ops
+            .iter()
+            .filter(|o| matches!(o, RecOp::Dispatch(_)))
+            .count()
+    ));
     let fr = stage
         .run(
             &FrameIn {
@@ -3526,7 +3552,12 @@ fn repeat_timing(
     let period = f64::from(ctx.caps().limits.timestamp_period_ns);
     let mut per_node: Vec<Vec<f64>> = vec![Vec::new(); nodes.len()];
     let mut freq = None;
+    let plog = safety::PresubmitLog::open(cfg.out.as_deref());
     for run in 0..=cfg.repeat {
+        plog.note(&format!(
+            "repeat timing run {run}: last batch again ({} plan ops)",
+            pi.ops.len()
+        ));
         let pool = tstage
             .timing_pool(plan)
             .map_err(|e| Error::Stage(format!("timing pool: {e}")))?;
@@ -3752,8 +3783,6 @@ fn index_elem(index_type: u32) -> u32 {
         _ => 2,
     }
 }
-
-/// The depth/stencil attachment of chain pass `ci`.
 
 fn programs_dir() -> Result<PathBuf, Error> {
     std::env::var_os("PSVI_SHADER_STORE")

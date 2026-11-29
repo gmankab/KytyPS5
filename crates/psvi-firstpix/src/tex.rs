@@ -502,7 +502,7 @@ impl Textures {
         // 3. CPU-written: detile guest memory.
         let ti = match found {
             Some(t) => t,
-            None => match self.guest_texture(&k, b.view.base_level, arena, mem) {
+            None => match self.guest_texture(&k, b.view.base_level + b.view.min_lod / 256, arena, mem) {
                 Ok(t) => t,
                 Err(e) => {
                     let near: Vec<String> = gold
@@ -659,44 +659,21 @@ impl Textures {
                 k.address, layout.total_size
             )));
         }
-        let mut guest = vec![0u8; layout.total_size as usize];
-        if !mem.read(k.address, &mut guest) {
-            // Page by page: streamed textures often have only the levels the view samples
-            // resident (the T#'s base level skips the others). Unreadable pages read zero; that is
-            // accepted only when no sampled level touches one.
-            let mut holes: Vec<(u64, u64)> = Vec::new();
-            let mut o = 0u64;
-            while o < layout.total_size {
-                let next = ((k.address + o) & !0xfff) + 0x1000 - k.address;
-                let end = next.min(layout.total_size);
-                if !mem.read(k.address + o, &mut guest[o as usize..end as usize]) {
-                    guest[o as usize..end as usize].fill(0);
-                    holes.push((o, end));
-                }
-                o = end;
-            }
-            let bad: Vec<u32> = layout
-                .mips
-                .iter()
-                .enumerate()
-                .filter(|(l, m)| {
-                    *l as u32 >= base_level
-                        && holes
-                            .iter()
-                            .any(|&(a, b)| a < m.offset + m.size && m.offset < b)
-                })
-                .map(|(l, _)| l as u32)
-                .collect();
-            if !bad.is_empty() {
-                return Err(Error::Input(format!(
-                    "texture {:#x}+{:#x}: sampled levels {bad:?} (view base level {base_level}) not in the capture ({} of {} pages missing)",
-                    k.address,
-                    layout.total_size,
-                    holes.len(),
-                    layout.total_size.div_ceil(4096)
-                )));
-            }
-            self.notes.push(format!("texture {:#x}: {} pages of levels below the view's base level {base_level} not in the capture (zero)", k.address, holes.len()));
+        // Only levels from BASE_LEVEL + floor(MIN_LOD) up must be resident: the streamer keeps
+        // the others unmapped (psvi-cache `read_resident`, per slice).
+        let floor = base_level.min(k.levels.saturating_sub(1));
+        let (guest, missing) =
+            psvi_cache::textures::read_resident(&layout, k.address, floor, |a, out| {
+                mem.read(a, out)
+            })
+            .map_err(|e| {
+                Error::Input(format!(
+                    "texture {:#x}+{:#x}: {e}",
+                    k.address, layout.total_size
+                ))
+            })?;
+        if missing > 0 {
+            self.notes.push(format!("texture {:#x}: {missing} pages of levels below the sampled floor {floor} not in the capture (zero)", k.address));
         }
         let lin = layout.linear();
         let mut linear = vec![0u8; lin.size as usize];

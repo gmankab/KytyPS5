@@ -115,14 +115,14 @@ pub fn upstream_missing(
     let mut out: Vec<Option<Missing>> = vec![None; passes];
     // (writer pass, writer op, touch) of every write not performed so far.
     let mut lost: Vec<(usize, u64, Touch)> = Vec::new();
-    for p in 0..passes {
+    for (p, slot) in out.iter_mut().enumerate() {
         let mine: Vec<&OpTouches> = ops.iter().filter(|o| o.pass == p).collect();
         let is_skipped = skipped.get(p).copied().unwrap_or(false);
         if !is_skipped {
             'find: for o in &mine {
                 for r in &o.reads {
                     if let Some((wp, wo, _)) = lost.iter().find(|(_, _, w)| w.overlaps(r)) {
-                        out[p] = Some(Missing {
+                        *slot = Some(Missing {
                             from_pass: *wp,
                             reader_op: o.op,
                             writer_op: *wo,
@@ -132,7 +132,7 @@ pub fn upstream_missing(
                 }
             }
         }
-        if is_skipped || out[p].is_some() {
+        if is_skipped || slot.is_some() {
             for o in &mine {
                 for w in &o.writes {
                     lost.push((p, o.op, *w));
