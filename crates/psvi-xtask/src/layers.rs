@@ -74,6 +74,7 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-shc-sem", 5),
     ("psvi-gpudep", 5),
     ("psvi-shc-review", 5),
+    ("psvi-shc-gpu", 5),
 ];
 
 /// Layers each layer may depend on.

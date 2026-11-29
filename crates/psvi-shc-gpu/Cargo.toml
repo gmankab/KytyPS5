@@ -1,0 +1,15 @@
+[package]
+name = "psvi-shc-gpu"
+description = "Real-GPU test driver for modules of the experimental Rust shader compiler: pipeline creation, differential execution against the stored reference module, timing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+psvi-vk = { path = "../psvi-vk" }
+psvi-shader = { path = "../psvi-shader" }
+psvi-shc = { path = "../psvi-shc" }
+psvi-shc-review = { path = "../psvi-shc-review" }
+psvi-oracle = { path = "../psvi-oracle" }
