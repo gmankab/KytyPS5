@@ -291,6 +291,14 @@ fn main() {
     }
     let detail = a.iter().any(|x| x == "--resources-detail");
     let only_module = arg("--module").and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok());
+    // --modules <file>: hex module ids, one per line (a fixed sample; SHCBIND)
+    let module_list: Option<HashSet<u64>> = arg("--modules").map(|f| {
+        fs::read_to_string(&f)
+            .expect("read --modules")
+            .lines()
+            .filter_map(|l| u64::from_str_radix(l.split_whitespace().last().unwrap_or("").trim_start_matches("0x"), 16).ok())
+            .collect()
+    });
     if let Some(k) = &keep {
         fs::create_dir_all(k).expect("create --keep-spv dir");
     }
@@ -312,7 +320,7 @@ fn main() {
             continue;
         }
         let o = OwnedRecipe::from_recipe(&r);
-        if only_module.is_some_and(|m| m != o.module_id) {
+        if only_module.is_some_and(|m| m != o.module_id) || module_list.as_ref().is_some_and(|l| !l.contains(&o.module_id)) {
             continue;
         }
         if only_stage.as_deref().is_some_and(|s| s != o.stage_class()) {
