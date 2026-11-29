@@ -595,7 +595,10 @@ pub fn drive_with<'c>(
         ));
     }
     let mut late_pages: HashMap<u64, Option<Box<[u8; 4096]>>> = HashMap::new();
-    let late_shader_only = std::env::var("PSVI_FP_LATE").as_deref() != Ok("all");
+    // Late memory for every walk resolve flags GPU-dependent (resolve's rule, with CP data
+    // writes not GPU-written); `PSVI_FP_LATE=shader`: additionally only where the newest
+    // writer of a loaded word is a shader (the drive's own tracking, diagnostics).
+    let late_shader_only = std::env::var("PSVI_FP_LATE").as_deref() == Ok("shader");
     let mut shader_written: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     let mut late_cp_only = 0u64;
     let (mut srt_to_release, mut srt_to_late) = (0u64, 0u64);
@@ -615,6 +618,7 @@ pub fn drive_with<'c>(
     let rows = psvi_resolve::heap::HeapRows::default();
     let (mut heap_stages, mut heap_row_diffs) = (0u64, 0u64);
     let (mut live_emitted, mut live_ns, mut live_variants) = (0u64, 0u64, 0u64);
+    let mut live_translated = 0u64;
     let mut versions: MemVersions = HashMap::new();
     let mut versions_bytes = 0u64;
     let indirect_proof = std::env::var_os("PSVI_FP_INDIRECT_PROOF").is_some();
@@ -724,7 +728,13 @@ pub fn drive_with<'c>(
                     } else {
                         iv_remove(&mut shader_written, a, a.saturating_add(n));
                     }
-                    stage.cp_wrote(a, n);
+                    // Resolve's rule (ONE rule): data/fill in the packet and copies from
+                    // CPU-known memory are not GPU-written.
+                    let data = match &chain.cp_writes[next_cp].write {
+                        CpWrite::Copy { src, .. } => psvi_resolve::stage::CpData::Copy { src: *src },
+                        _ => psvi_resolve::stage::CpData::Known,
+                    };
+                    stage.cp_wrote_applied(a, n, data);
                     if let Some(h) = heap
                         && let Ok(mut m) = h.mirror.lock()
                     {
@@ -816,12 +826,13 @@ pub fn drive_with<'c>(
             }
             any.then_some(bad)
         };
-        let release_bad = if gpu_dependent { srt_bad(&out, &map) } else { None };
+        // Every op with a reference SRT is judged (also walks resolve did not flag GPU-dependent:
+        // their words may come from memory the capture records late).
+        let release_bad = srt_bad(&out, &map);
         if gpu_dependent && has_reference && !run_data && late_at.is_some() && !shader_loaded {
             late_cp_only += 1;
         }
-        if gpu_dependent
-            && (shader_loaded || release_bad == Some(true))
+        if ((gpu_dependent && shader_loaded) || release_bad == Some(true))
             && has_reference
             && !run_data
             && let Some(at) = late_at
@@ -930,7 +941,10 @@ pub fn drive_with<'c>(
                         .map_err(|e| Error::Stage(format!("walker guard: {e}")))?,
                     );
                 }
-                let ok = cur.as_ref().map_or(release_ok, modules_ok);
+                // With the reference's SRT: a candidate must also give its pointer words (the
+                // capture end may where the frame end does not).
+                let ok = cur.as_ref().map_or(release_ok, modules_ok)
+                    && cur.as_ref().map_or(release_bad, |c| srt_bad(c, &map)) != Some(true);
                 if ok {
                     chosen = Some((cur, sv, ci));
                     break;
@@ -1273,6 +1287,33 @@ pub fn drive_with<'c>(
                 }
             }
         }
+        // Programs missing from the store (or known ones under a new specialization): resolve
+        // translated and emitted them; served by module id like call programs.
+        if target.is_some()
+            && let Some(rop) = out.op.as_ref()
+        {
+            for sb in &rop.stages {
+                let Some(id) = sb.module_id else { continue };
+                if live.iter().any(|m: &crate::live::LiveModule| m.id == id)
+                    || programs.store().find_module(id).is_ok()
+                {
+                    continue;
+                }
+                if let Some(lm) = programs.live_module(id) {
+                    match crate::live::from_resolve(sb.slot, &lm) {
+                        Ok(m) => {
+                            live_translated += 1;
+                            live.push(m);
+                        }
+                        Err(e) => notes.push(format!(
+                            "live translation: op {} slot {} module {id:016x}: {e}",
+                            target.unwrap_or(0),
+                            sb.slot
+                        )),
+                    }
+                }
+            }
+        }
         // Diagnostic (`PSVI_FP_INDIRECT_PROOF=1`): an indirect thread-dimension dispatch resolved
         // again as the reference did it (arguments read on the CPU, direct dispatch) and the two
         // results compared stage by stage. Resolving twice touches the stage's GPU-written set
@@ -1403,6 +1444,11 @@ pub fn drive_with<'c>(
             "thread-dimension dispatches: {live_variants} indirect ones resolved as the reference's direct variant (arguments read by the harness at execution time)"
         ));
     }
+    if live_translated > 0 {
+        notes.push(format!(
+            "live translation: {live_translated} stages use modules resolve translated live (programs missing from the store or new specializations)"
+        ));
+    }
     if live_emitted > 0 {
         notes.push(format!(
             "live call programs: {live_emitted} modules emitted from resolve's call link ({:.1} ms)",
@@ -1412,7 +1458,7 @@ pub fn drive_with<'c>(
     if late_at.is_some() {
         notes.push(format!(
             "late memory: {late_used} GPU-dependent ops resolved again, {late_changed} of them changed (modules or bindings), {late_picks} with the memory point chosen by the reference's module (oracle-assisted); {late_cp_only} GPU-dependent ops kept their release-time walk (no load from shader-written memory: command-processor data only{})",
-            if late_shader_only { "" } else { "; PSVI_FP_LATE=all: not applied" }
+            if late_shader_only { "; PSVI_FP_LATE=shader" } else { "; rule off: resolve's flag decides" }
         ));
         notes.push(format!(
             "late memory judged by the reference's flattened SRT (pointer-like words): {srt_to_release} ops back to the release walk, {srt_to_late} ops to late memory (release walk differed); {} GPU-dependent ops differ from the reference with both walks: {:?}",

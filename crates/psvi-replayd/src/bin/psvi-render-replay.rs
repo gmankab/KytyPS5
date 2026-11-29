@@ -148,6 +148,63 @@ struct StoreFacts<'s> {
     cache: RefCell<HashMap<u64, Option<Arc<BindFacts>>>>,
 }
 
+/// Binding facts of a module emitted live in the drive (call programs; the store lacks them).
+fn facts_of_live(f: &psvi_firstpix::modules::ModFacts) -> BindFacts {
+    let i = &f.info;
+    BindFacts {
+        module_id: f.id,
+        shader_hash: i.shader_hash,
+        stage: i.stage,
+        user_data_base: i.user_data_base,
+        info_flags: i.info_flags,
+        has_address_writes: i.has_address_writes != 0,
+        mesh_task: i.mesh_task != 0,
+        vertex_offset_sgpr: i.vertex_offset_sgpr,
+        instance_offset_sgpr: i.instance_offset_sgpr,
+        descriptor_counts: i.descriptor_counts.to_vec(),
+        descriptor_mask: i.descriptor_mask,
+        push_data_start_dword: i.push_data_start_dword,
+        memory_offset_dword: i.memory_offset_dword,
+        shader_data_dwords: i.shader_data_dwords,
+        dispatch_thread_dword: Some(i.dispatch_thread_dword),
+        buffers: f
+            .buffers
+            .iter()
+            .map(|b| BufferFact {
+                descriptor_index: b.descriptor_index,
+                flags: b.flags,
+                max_byte_extent: b.max_byte_extent,
+                packed_stride: b.packed_stride,
+                indirect_root: b.indirect_root,
+            })
+            .collect(),
+        images: f
+            .images
+            .iter()
+            .map(|x| ImageFact {
+                descriptor_index: x.descriptor_index,
+                binding_kind: x.binding_kind,
+                resource_class: x.resource_class,
+                numeric_class: x.numeric_class,
+                dimension: x.dimension,
+                mip_mode: x.mip_mode,
+                mip_count: x.mip_count,
+                flags: x.flags,
+            })
+            .collect(),
+        samplers: f
+            .samplers
+            .iter()
+            .map(|s| SamplerFact {
+                snapshot_index: s.snapshot_index,
+                flags: s.flags,
+            })
+            .collect(),
+        user_data_registers: f.user_data_registers.clone(),
+        rect: f.rect.clone(),
+    }
+}
+
 fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
     let i = m.info().ok()?;
     Some(BindFacts {
@@ -213,6 +270,7 @@ impl ModuleSource for StoreFacts<'_> {
         if let Some(f) = self.cache.borrow().get(&id) {
             return f.clone();
         }
+        // (live modules are inserted into the cache up front)
         let f = self
             .store
             .find_module(id)
@@ -228,6 +286,8 @@ impl ModuleSource for StoreFacts<'_> {
 /// Pipelines: descriptions interned to keys; built through psvi-compile's store compiler on
 /// first resolve (policy Wait: identical output).
 struct Pipes {
+    /// Translate requests of the modules emitted live (call programs), by module id.
+    live: HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>,
     reqs: Mutex<Vec<PipelineRequest>>,
     compiler: Option<Mutex<StoreCompiler>>,
     built: Mutex<HashMap<u64, Arc<BuiltPipeline>>>,
@@ -238,13 +298,14 @@ impl PipelineRequests for Pipes {
     fn request(&self, d: &PipelineDesc) -> u64 {
         let r = match d {
             PipelineDesc::Graphics { key, rect } => {
-                psvi_firstpix::pipes::graphics_request(**key, rect)
+                let mut r = psvi_firstpix::pipes::graphics_request(**key, rect);
+                if let PipelineRequest::Graphics { translate, .. } = &mut r {
+                    translate.extend(key.stage_ids.iter().filter_map(|id| self.live.get(id).cloned()));
+                }
+                r
             }
             PipelineDesc::Compute { module_id } => {
-                PipelineRequest::Compute {
-                module_id: *module_id,
-                translate: None,
-            }
+                psvi_firstpix::pipes::compute_request(*module_id, self.live.get(module_id))
             }
         };
         let mut v = self.reqs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1001,8 +1062,19 @@ fn main() -> ExitCode {
     };
     let facts = StoreFacts {
         store: programs.store(),
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(
+            driven
+                .ops
+                .iter()
+                .flat_map(|po| po.live.iter())
+                .map(|m| (m.id, Some(Arc::new(facts_of_live(&m.facts)))))
+                .collect(),
+        ),
     };
+    println!(
+        "live modules (call programs emitted in the drive): {} (facts and SPIR-V served by module id)",
+        facts.cache.borrow().len()
+    );
     let mut targets = Vec::new();
     for c in &chain {
         for t in psvi_firstpix::gold::targets(c) {
@@ -1026,14 +1098,25 @@ fn main() -> ExitCode {
                     &psvi_shader::files::store_file(&store_dir).ok_or("no .shaders file")?,
                 )
                 .map_err(|e| format!("store: {e}"))?;
+                let lt = psvi_firstpix::live::LiveTranslator::default();
+                for m in driven.ops.iter().flat_map(|po| po.live.iter()) {
+                    lt.add(m);
+                }
                 Some(Mutex::new(
                     StoreCompiler::new(Arc::clone(d), store, DriverCacheConfig::default())
-                        .map_err(|e| format!("store compiler: {e}"))?,
+                        .map_err(|e| format!("store compiler: {e}"))?
+                        .with_translator(Box::new(lt)),
                 ))
             }
             None => None,
         };
         let pipes = Pipes {
+            live: driven
+                .ops
+                .iter()
+                .flat_map(|po| po.live.iter())
+                .map(|m| (m.id, Arc::clone(&m.request)))
+                .collect(),
             reqs: Mutex::new(Vec::new()),
             compiler,
             built: Mutex::new(HashMap::new()),
