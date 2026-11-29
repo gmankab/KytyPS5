@@ -108,6 +108,32 @@ pub struct CallPrograms {
     /// Module id -> the request the pipeline source attaches to compute requests.
     pub requests: Arc<Mutex<HashMap<u64, Arc<TranslateRequest>>>>,
     pub stats: CallStats,
+    /// Emitted modules are written here as `<id>.spv` and must pass `spirv-val` before any
+    /// op may use them (GPU rule: a module kind that never ran is checked first).
+    pub dump: Option<std::path::PathBuf>,
+}
+
+/// `spirv-val --target-env vulkan1.3` over `words` (written to `dir/<id>.spv`): Err with its
+/// message when it fails or cannot run.
+fn validate_spirv(dir: &std::path::Path, id: u64, words: &[u32]) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join(format!("{id:016x}.spv"));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let o = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&path)
+        .output()
+        .map_err(|e| format!("spirv-val did not run: {e}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&o.stderr);
+        Err(format!(
+            "spirv-val failed: {}",
+            msg.lines().next().unwrap_or("").chars().take(200).collect::<String>()
+        ))
+    }
 }
 
 impl CallPrograms {
@@ -168,6 +194,7 @@ impl CallPrograms {
             translator,
             requests: Arc::new(Mutex::new(HashMap::new())),
             stats: CallStats::default(),
+            dump: None,
         }
     }
 
@@ -188,7 +215,14 @@ impl CallPrograms {
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             self.stats.emit_ns += e.ns;
-            match e.result {
+            let result = match (e.result, &self.dump) {
+                (Ok((facts, spirv)), Some(dir)) => match validate_spirv(dir, e.id, &spirv.0) {
+                    Ok(()) => Ok((facts, spirv)),
+                    Err(why) => Err(why),
+                },
+                (r, _) => r,
+            };
+            match result {
                 Ok((facts, spirv)) => {
                     self.stats.emitted += 1;
                     if let Ok(mut g) = self.translator.modules.lock() {

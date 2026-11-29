@@ -119,6 +119,22 @@ impl psvi_record::bind::GuestRead for LiveRead<'_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
         self.bytes(addr, out)
     }
+    /// Probes one byte per 64 KiB (the default probes per 4 KiB: 262,144 host reads for a
+    /// 1 GiB binding); a smaller hole is zero-filled by the arena's granule fallback.
+    fn readable_len(&self, addr: u64, size: u64) -> u64 {
+        const G: u64 = 64 << 10;
+        let mut ok = 0u64;
+        let mut probe = [0u8; 1];
+        while ok < size {
+            if !self.bytes(addr.wrapping_add(ok), &mut probe) {
+                break;
+            }
+            ok = (addr.wrapping_add(ok) & !(G - 1))
+                .wrapping_add(G)
+                .wrapping_sub(addr);
+        }
+        size.min(ok)
+    }
 }
 
 // ---------------------------------------------------------------- module facts from the store
@@ -515,6 +531,14 @@ pub struct LiveStats {
     pub derive_examples: Vec<String>,
     /// Memory-identity maps installed.
     pub alias_maps: u64,
+    /// Units submitted early because a segment's ranges merged or grew an arena extent.
+    pub arena_merge_flushes: u64,
+    /// Time waiting for each unit (PSVI_RENDER_SUBMIT_WAIT=1).
+    pub submit_wait_ns: u64,
+    /// CPU writes applied (arena refresh, cached textures, resolve's GPU-written set, heap
+    /// tables): ranges and bytes.
+    pub cpu_write_ranges: u64,
+    pub cpu_write_bytes: u64,
     /// Deferred resolve (`PSVI_RENDER_GPU_DEPENDENT=defer`).
     pub defer: DeferStats,
 }
@@ -542,6 +566,10 @@ pub struct DeferStats {
     /// Ops resolved again and the time it took.
     pub reresolved_ops: u64,
     pub reresolve_ns: u64,
+    /// Bring-back batches (one submit + wait + readback each) and the deferred ops they
+    /// resolved again.
+    pub batches: u64,
+    pub batched_ops: u64,
     /// Frame-end write-back (`PSVI_RENDER_FRAME_WRITEBACK=1`): ranges / bytes read / written.
     pub frame_wb_ranges: u64,
     pub frame_wb_bytes: u64,
@@ -622,6 +650,12 @@ pub struct LiveRender<'s> {
     /// rendered ops, command-processor writes.
     unrendered: Vec<(u64, u64)>,
     unrendered_all: bool,
+    /// write_back is writing bytes read back from the arena (no arena refresh).
+    from_gpu: bool,
+    /// PSVI_RENDER_SUBMIT_WAIT=1: wait for every unit after its submit.
+    submit_wait: bool,
+    /// CPU writes are applied up to this intake event.
+    writes_seq: u64,
     rendered_writes: Vec<(u64, u64)>,
     /// Stream position (write sequence number) of each `rendered_writes` entry.
     rendered_seq: Vec<u64>,
@@ -652,11 +686,14 @@ struct CpWrite {
 /// A segment's draws/dispatches resolved again from one op on (deferred resolve).
 struct Alt {
     seg: ResolvedSegment,
-    /// Scan op index -> (op index in `seg`, its GPU-written loads). Ops at or after `from`
-    /// missing here were zero work in the new walk.
+    /// Scan op index -> (op index in `seg`, its GPU-written loads). Re-resolved ops missing
+    /// here were zero work in the new walk.
     at: HashMap<u32, (usize, Vec<GuestRange>)>,
-    from: u32,
 }
+
+/// The newest walk of a deferred op: (alt index, op index in its segment, GPU-written loads),
+/// or None when the newest walk had no work for it.
+type Newest = HashMap<u32, Option<(usize, usize, Vec<GuestRange>)>>;
 
 /// Rounds of bring-back + resolve-again per deferred op before it is refused.
 const DEFER_ROUNDS: u32 = 4;
@@ -760,6 +797,7 @@ impl<'s> LiveRender<'s> {
             DeviceConfig {
                 arena_bytes: cfg.arena_mib << 20,
                 presubmit_log: Some(cfg.out.join("presubmit.log")),
+                presubmit_ops: std::env::var("PSVI_RENDER_PRESUBMIT_OPS").as_deref() == Ok("1"),
                 record: psvi_record::RecordConfig {
                     threads: cfg.record_threads.max(1),
                     split_draws: 256,
@@ -783,7 +821,7 @@ impl<'s> LiveRender<'s> {
         } else {
             None
         };
-        let renderer = Renderer::new(
+        let mut renderer = Renderer::new(
             LowerConfig {
                 gpu_dependent: GpuDependentPolicy::Refuse,
                 heap: cfg.heap,
@@ -793,6 +831,13 @@ impl<'s> LiveRender<'s> {
             },
             Some(device),
         );
+        // Guest memory on the GPU at one place, kept across frames (GPU-written bytes stay;
+        // CPU writes arrive through memory_changed).
+        if cfg.arena_persist_mib > 0 {
+            renderer
+                .lower
+                .configure_arena(cfg.arena_persist_mib << 20, cfg.arena_frame_mib << 20);
+        }
         Ok(Self {
             ctx,
             host,
@@ -824,6 +869,9 @@ impl<'s> LiveRender<'s> {
             cfg,
             unrendered: Vec::new(),
             unrendered_all: false,
+            from_gpu: false,
+            submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() == Ok("1"),
+            writes_seq: 0,
             rendered_writes: Vec::new(),
             rendered_seq: Vec::new(),
             write_seq: 0,
@@ -916,7 +964,10 @@ impl<'s> LiveRender<'s> {
             maps.len()
         ));
         self.stats.alias_maps += 1;
-        self.resolve.set_aliases(Some(Arc::new(map)));
+        let map = Arc::new(map);
+        self.resolve.set_aliases(Some(Arc::clone(&map)));
+        // The arena keys guest bytes by the same identity (one GPU place per physical byte).
+        self.renderer.lower.set_aliases(Some(map));
     }
 
     /// Stops rendering for good (the title continues; host ops complete without GPU work).
@@ -1049,6 +1100,17 @@ impl<'s> LiveRender<'s> {
             Ok(Some(rep)) => {
                 if let Some(v) = rep.last_value() {
                     self.last_value = self.last_value.max(v);
+                    // PSVI_RENDER_SUBMIT_WAIT=1: every unit completes before the next one is
+                    // built (a hang names its unit in the pre-submit log).
+                    if self.submit_wait {
+                        let tw = Instant::now();
+                        let r = self.ctx.queue().wait(v, Some(Duration::from_secs(10)));
+                        self.stats.submit_wait_ns += tw.elapsed().as_nanos() as u64;
+                        if let Err(e) = r {
+                            self.stop(format!("unit wait after {label}: {e}"), true);
+                            return;
+                        }
+                    }
                 }
                 if let Some(pf) = self.pending_flip.take() {
                     if let Some((_, _, b)) = rep
@@ -1132,6 +1194,37 @@ impl<'s> LiveRender<'s> {
         if !pk.is_empty() {
             h.borrow_mut().packets.push_back(pk);
         }
+    }
+
+    /// The CPU's writes since the last segment (the memory's write source): the arena reads
+    /// them again before the next op, cached textures over them are invalidated, overlay bytes
+    /// (GPU write-backs of a replay) under them are dropped, and resolve no longer treats them
+    /// as GPU-written (heap tables over them are re-read).
+    fn apply_cpu_writes(&mut self, seq: u64) {
+        if seq <= self.writes_seq {
+            return;
+        }
+        let mut w = Vec::new();
+        let had = self.mem.cpu_writes(self.writes_seq, seq, &mut w);
+        self.writes_seq = seq;
+        if !had || w.is_empty() {
+            return;
+        }
+        let mut pages = Vec::new();
+        for &(a, b) in &w {
+            self.renderer.lower.memory_changed(a, b);
+            self.mem.overlay_clear(a, b);
+            self.stats.cpu_write_ranges += 1;
+            self.stats.cpu_write_bytes += b - a;
+            let mut p = a & !0xfff;
+            while p < b {
+                pages.push(p);
+                p += 0x1000;
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        self.resolve.cpu_wrote(&pages);
     }
 
     /// Lowers one resolved draw/dispatch into the open unit (refusals taint its writes).
@@ -1358,7 +1451,7 @@ impl<'s> LiveRender<'s> {
     /// (gaps under 64 equal bytes are written along). Returns the bytes written.
     fn write_back(&mut self, addr: u64, data: &[u8], cur: Option<&[u8]>) -> u64 {
         let Some(cur) = cur.filter(|c| c.len() == data.len()) else {
-            self.write_guest(addr, data);
+            self.write_guest_as(addr, data, self.from_gpu);
             return data.len() as u64;
         };
         let n = data.len();
@@ -1376,24 +1469,36 @@ impl<'s> LiveRender<'s> {
                 j += 1;
             }
             let e = last + 1;
-            self.write_guest(addr + s as u64, &data[s..e]);
+            self.write_guest_as(addr + s as u64, &data[s..e], self.from_gpu);
             written += (e - s) as u64;
             i = e;
         }
         written
     }
 
-    /// GPU results into guest memory (live: the host's memory, as a GPU writes unified memory;
-    /// a replay: the memory's overlay).
-    fn write_guest(&mut self, addr: u64, data: &[u8]) {
+    /// Bytes into guest memory (live: the host's memory, as a GPU writes unified memory; a
+    /// replay: the memory's overlay). `from_gpu`: the bytes came from the arena (only cached
+    /// textures over them are invalidated); else the arena re-reads them too.
+    fn write_guest_as(&mut self, addr: u64, data: &[u8], from_gpu: bool) {
         if self.mem.overlay_enabled() {
             self.mem.overlay_write(addr, data);
         } else {
             let _ = CompleteHost::write(&*self.host, addr, data);
         }
-        self.renderer
-            .lower
-            .memory_changed(addr, addr.saturating_add(data.len() as u64));
+        let end = addr.saturating_add(data.len() as u64);
+        if from_gpu {
+            self.renderer.lower.gpu_bytes_in_guest(addr, end);
+        } else {
+            self.renderer.lower.memory_changed(addr, end);
+        }
+    }
+
+    /// [`Self::write_back`] of bytes read back from the arena.
+    fn write_back_from_gpu(&mut self, addr: u64, data: &[u8], cur: Option<&[u8]>) -> u64 {
+        self.from_gpu = true;
+        let w = self.write_back(addr, data, cur);
+        self.from_gpu = false;
+        w
     }
 
     /// Waits until every submitted unit completed.
@@ -1419,10 +1524,10 @@ impl<'s> LiveRender<'s> {
         }
     }
 
-    /// Brings the GPU-written parts of `loads` back from the GPU into guest memory (deferred
-    /// resolve): only bytes of this frame's arena whose writers all rendered; then they are no
-    /// longer GPU-written for resolve.
-    fn bring_back(&mut self, rd: &LiveRead<'_>, loads: &[GuestRange]) -> Result<(), &'static str> {
+    /// The GPU-written pieces of `loads` that a bring-back would fetch, if it can: every
+    /// piece's writers rendered in this frame (or are command-processor writes known on the
+    /// CPU). No side effects.
+    fn check_loads(&self, loads: &[GuestRange]) -> Result<Vec<(u64, u64)>, &'static str> {
         let mut pieces = Vec::new();
         for r in loads {
             if !self.resolve.dirty.intersect(r.address, r.bytes, &mut pieces) {
@@ -1430,9 +1535,6 @@ impl<'s> LiveRender<'s> {
             }
         }
         let pieces = merged(pieces);
-        if pieces.is_empty() {
-            return Ok(());
-        }
         for &(a, b) in &pieces {
             if self.unrendered_all || hits(&self.unrendered, a, b) {
                 return Err("a producer did not render");
@@ -1440,7 +1542,7 @@ impl<'s> LiveRender<'s> {
             if hits(&self.cp_frame, a, b) {
                 if hits(&self.rendered_writes, a, b) {
                     // Both: the arena holds the shader writes; the command-processor writes
-                    // after the last of them are replayed over it (bring-back below).
+                    // after the last of them are replayed over it (fetch below).
                     if !covered(&self.rendered_writes, a, b) {
                         return Err("command-processor and partial shader writes");
                     }
@@ -1455,11 +1557,21 @@ impl<'s> LiveRender<'s> {
                 return Err("not written by a rendered op of this frame");
             }
         }
+        Ok(pieces)
+    }
+
+    /// Brings checked pieces back from the GPU into guest memory: one submit of the open unit,
+    /// one wait, then each piece read from its one arena place; afterwards they are no longer
+    /// GPU-written for resolve.
+    fn fetch(&mut self, rd: &LiveRead<'_>, pieces: &[(u64, u64)]) -> Result<(), &'static str> {
+        if pieces.is_empty() {
+            return Ok(());
+        }
         if self.renderer.pending() > 0 {
             self.submit("deferred resolve: producers");
         }
         self.wait_idle()?;
-        for &(a, b) in &pieces {
+        for &(a, b) in pieces {
             let n = b - a;
             let shader = hits(&self.rendered_writes, a, b);
             if hits(&self.cp_frame, a, b) && !shader {
@@ -1475,26 +1587,17 @@ impl<'s> LiveRender<'s> {
                 .and_then(|c| pick_copy(c, ok.then_some(&cur[..])))
             else {
                 if self.stats.defer.examples.len() < 24 {
-                    let c: Vec<String> = self
-                        .renderer
-                        .lower
-                        .arena
-                        .guest_copies()
-                        .iter()
-                        .filter(|&&(x, m, _)| x < b && a < x + m)
-                        .take(4)
-                        .map(|&(x, m, _)| format!("{x:#x}+{m:#x}"))
-                        .collect();
                     self.stats
                         .defer
                         .examples
-                        .push(format!("piece {a:#x}+{n:#x}: copies {c:?}"));
+                        .push(format!("piece {a:#x}+{n:#x}: not in the arena"));
                 }
-                return Err("not in one arena copy of this frame");
+                return Err("not in the arena");
             };
             self.stats.defer.readback_ranges += 1;
             self.stats.defer.readback_bytes += n;
-            let w = self.write_back(a, &bytes, ok.then_some(&cur[..]));
+            // The arena already holds these bytes: guest memory only.
+            let w = self.write_back_from_gpu(a, &bytes, ok.then_some(&cur[..]));
             self.stats.defer.written_back_bytes += w;
             if hits(&self.cp_frame, a, b) {
                 let last = self
@@ -1557,20 +1660,22 @@ impl<'s> LiveRender<'s> {
         Ok(())
     }
 
-    /// Resolves the segment's draws/dispatches again from scan op `from` on (memory as of now).
-    fn reresolve(
+    /// Resolves the listed draws/dispatches of the segment again (memory as of now). Only
+    /// deferred ops: the walks of the others read no GPU-written memory, so the bring-back
+    /// cannot change them.
+    fn reresolve_ops(
         &mut self,
         rd: &LiveRead<'_>,
         scan: &SegmentOutput,
         first_index: u32,
-        from: u32,
+        ids: &[u32],
     ) -> Alt {
         let t = Instant::now();
         let items = self.resolve.items(scan, first_index);
         let work: Vec<_> = items
             .into_iter()
             .enumerate()
-            .filter(|(i, _)| *i as u32 >= from)
+            .filter(|(i, _)| ids.contains(&(*i as u32)))
             .filter_map(|(_, it)| it)
             .collect();
         let mut seg = ResolvedSegment::default();
@@ -1586,32 +1691,67 @@ impl<'s> LiveRender<'s> {
         }
         self.stats.defer.reresolved_ops += work.len() as u64;
         self.stats.defer.reresolve_ns += t.elapsed().as_nanos() as u64;
-        Alt { seg, at, from }
+        Alt { seg, at }
     }
 
-    /// Holds GPU-dependent op `s` until its producers completed, brings their bytes back and
-    /// resolves the rest of the segment again; repeats while the new walk still depends on
-    /// GPU-written memory. Ok(true): render the op from `alt`; Ok(false): zero work now.
-    fn defer_op(
+    /// Holds GPU-dependent op `s` until its producers completed: one batch brings back the
+    /// GPU-written loads of `s` and of every later GPU-dependent op of the segment whose
+    /// producers already rendered (one submit, one wait, one readback), then resolves exactly
+    /// those ops again; repeats while the new walk of `s` still depends on GPU-written memory.
+    /// Ok(true): render `s` from its newest walk; Ok(false): zero work now.
+    #[allow(clippy::too_many_arguments)]
+    fn defer_batch(
         &mut self,
         rd: &LiveRead<'_>,
         scan: &SegmentOutput,
         first_index: u32,
         s: u32,
         mut loads: Vec<GuestRange>,
-        alt: &mut Option<Alt>,
+        later: &[(u32, bool, Vec<GuestRange>)],
+        alts: &mut Vec<Alt>,
+        newest: &mut Newest,
     ) -> Result<bool, &'static str> {
         for _ in 0..DEFER_ROUNDS {
             self.stats.defer.rounds += 1;
-            self.bring_back(rd, &loads)?;
-            let a = self.reresolve(rd, scan, first_index, s);
+            let mut pieces = self.check_loads(&loads)?;
+            let mut ids = vec![s];
+            for (t, dep0, l0) in later.iter().filter(|x| x.0 > s) {
+                // The newest walk of a later op decides whether it is still deferred.
+                let (dep, l) = match newest.get(t) {
+                    Some(Some((ai, k, l))) => (
+                        alts[*ai].seg.ops[*k]
+                            .kind
+                            .shader_work()
+                            .is_some_and(|w| w.gpu_dependent),
+                        l,
+                    ),
+                    Some(None) => continue,
+                    None => (*dep0, l0),
+                };
+                if !dep {
+                    continue;
+                }
+                if let Ok(p) = self.check_loads(l) {
+                    pieces.extend(p);
+                    ids.push(*t);
+                }
+            }
+            let pieces = merged(pieces);
+            self.stats.defer.batches += 1;
+            self.stats.defer.batched_ops += ids.len() as u64;
+            self.fetch(rd, &pieces)?;
+            let a = self.reresolve_ops(rd, scan, first_index, &ids);
+            let ai = alts.len();
+            for &t in &ids {
+                newest.insert(t, a.at.get(&t).map(|(k, l)| (ai, *k, l.clone())));
+            }
             let next = a.at.get(&s).map(|(k, l)| {
                 (
                     a.seg.ops[*k].kind.shader_work().is_some_and(|w| w.gpu_dependent),
                     l.clone(),
                 )
             });
-            *alt = Some(a);
+            alts.push(a);
             match next {
                 None => return Ok(false),
                 Some((false, _)) => return Ok(true),
@@ -1689,6 +1829,9 @@ impl RenderSide for LiveRender<'_> {
         self.guard_seq.store(seq, Relaxed);
         let mem = Arc::clone(&self.mem);
         let rd = LiveRead { mem: &mem, seq };
+        if !barrier_only {
+            self.apply_cpu_writes(seq);
+        }
         let mut resolved = std::mem::take(&mut self.resolved);
         let first_index = self.op_index;
         // GPU-written loads of each emitted draw/dispatch, in output order (deferred resolve).
@@ -1723,7 +1866,21 @@ impl RenderSide for LiveRender<'_> {
         }
         let t = Instant::now();
         let mut wk = 0usize;
-        let mut alt: Option<Alt> = None;
+        let mut alts: Vec<Alt> = Vec::new();
+        let mut newest: Newest = HashMap::new();
+        // Every draw/dispatch of the segment: (scan op, GPU-dependent in the first walk, its
+        // GPU-written loads) for batching the deferrals.
+        let later: Vec<(u32, bool, Vec<GuestRange>)> = if self.cfg.defer {
+            resolved
+                .ops
+                .iter()
+                .filter_map(|o| o.kind.shader_work().map(|w| (o.id.op, w.gpu_dependent)))
+                .zip(dep.iter())
+                .map(|((op, d), l)| (op, d, l.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut reserved = false;
         for op in &resolved.ops {
             match op.kind {
@@ -1762,9 +1919,11 @@ impl RenderSide for LiveRender<'_> {
                         self.cp_frame.clear();
                         self.cp_log.clear();
                     }
-                    if !reserved && self.cfg.defer {
-                        // One arena copy per overlapping group of the segment's buffer ranges:
-                        // GPU writes through one binding reach every reader of those bytes.
+                    if !reserved {
+                        // The segment's buffer ranges mapped into the arena's extents before
+                        // its first op (one GPU place per guest byte). Where that merges or
+                        // grows an extent, the open unit is submitted first: its page-table
+                        // readers must not see the merged extent before the bytes moved over.
                         reserved = true;
                         let mut ranges = Vec::new();
                         for o in &resolved.ops {
@@ -1772,31 +1931,37 @@ impl RenderSide for LiveRender<'_> {
                                 psvi_backend::render::Lowering::bound_ranges(&resolved, w, &mut ranges);
                             }
                         }
+                        if self.renderer.lower.reserve_would_retire(&ranges) {
+                            self.stats.arena_merge_flushes += 1;
+                            self.submit("arena extent merge");
+                        }
                         self.renderer.lower.reserve_ranges(&mut ranges, &rd);
                     }
-                    // The newest walk of this op: the first pass, or a later re-resolve of the
-                    // segment's rest (deferred resolve).
+                    // The newest walk of this op: the first pass, or a re-resolve of a
+                    // deferral batch.
                     let s = op.id.op;
-                    let mut use_alt = alt.as_ref().is_some_and(|a| s >= a.from);
-                    if use_alt && !alt.as_ref().is_some_and(|a| a.at.contains_key(&s)) {
-                        continue; // zero work in the newer walk
-                    }
-                    let (w, loads) = match (&alt, use_alt) {
-                        (Some(a), true) => {
-                            let (k, l) = &a.at[&s];
-                            match a.seg.ops[*k].kind.shader_work() {
-                                Some(w) => (*w, l.clone()),
-                                None => continue,
-                            }
-                        }
-                        _ => (w0, loads0),
+                    let (w, loads) = match newest.get(&s) {
+                        Some(None) => continue, // zero work in the newer walk
+                        Some(Some((ai, k, l))) => match alts[*ai].seg.ops[*k].kind.shader_work() {
+                            Some(w) => (*w, l.clone()),
+                            None => continue,
+                        },
+                        None => (w0, loads0),
                     };
                     if self.cfg.defer && w.gpu_dependent {
                         self.stats.defer.ops += 1;
-                        match self.defer_op(&rd, scan, first_index, s, loads, &mut alt) {
+                        match self.defer_batch(
+                            &rd,
+                            scan,
+                            first_index,
+                            s,
+                            loads,
+                            &later,
+                            &mut alts,
+                            &mut newest,
+                        ) {
                             Ok(true) => {
                                 self.stats.defer.rendered += 1;
-                                use_alt = true;
                             }
                             Ok(false) => {
                                 self.stats.defer.zero_work += 1;
@@ -1805,10 +1970,8 @@ impl RenderSide for LiveRender<'_> {
                             Err(why) => {
                                 self.stats.defer.refused += 1;
                                 *self.stats.defer.refused_by.entry(why).or_default() += 1;
-                                let (seg, o) = match &alt {
-                                    Some(a) if s >= a.from && a.at.contains_key(&s) => {
-                                        (&a.seg, &a.seg.ops[a.at[&s].0])
-                                    }
+                                let (seg, o) = match newest.get(&s) {
+                                    Some(Some((ai, k, _))) => (&alts[*ai].seg, &alts[*ai].seg.ops[*k]),
                                     _ => (&resolved, op),
                                 };
                                 self.tag += 1;
@@ -1835,9 +1998,10 @@ impl RenderSide for LiveRender<'_> {
                             }
                         }
                     }
-                    match (&alt, use_alt) {
-                        (Some(a), true) => {
-                            let k = a.at[&s].0;
+                    match newest.get(&s) {
+                        Some(Some((ai, k, _))) => {
+                            let (ai, k) = (*ai, *k);
+                            let a = &alts[ai];
                             self.lower_op(&rd, scan, sop, snapshot, &a.seg, &a.seg.ops[k]);
                         }
                         _ => self.lower_op(&rd, scan, sop, snapshot, &resolved, op),
@@ -2006,6 +2170,31 @@ impl RenderSide for LiveRender<'_> {
             self.ctx.memory_budget().device_local_usage() >> 20,
             self.stopped.as_deref().unwrap_or("no"),
         );
+        let line = {
+            let a = &self.renderer.lower.arena;
+            let f = &self.renderer.lower.arena_last;
+            let m = |b: u64| b as f64 / 1048576.0;
+            format!(
+                "{line} | arena extents={} ext_mib={:.0} hw_mib={:.0} last_frame: new={} read_mib={:.1} zero_mib={:.1} migr_mib={:.1} retired={} refresh_mib={:.1} frame_mib={:.1} split={} midunit={} overflow_mib={:.0} resets={} merge_flushes={} cpu_writes={} cpu_write_kib={}",
+                a.guest_copies().len(),
+                m(a.extent_bytes()),
+                m(a.extent_high_water()),
+                f.guest_new,
+                m(f.guest_new_bytes),
+                m(f.zero_bytes),
+                m(f.migrated_bytes),
+                f.retired,
+                m(f.refresh_bytes),
+                m(f.frame_bytes),
+                f.alias_split,
+                f.mid_unit_retires,
+                m(f.overflow_bytes),
+                f.resets,
+                s.arena_merge_flushes,
+                s.cpu_write_ranges,
+                s.cpu_write_bytes >> 10,
+            )
+        };
         let line = if self.cfg.defer {
             let (d, l) = (&s.defer, &ls.defer);
             let mut by: Vec<String> = d
@@ -2019,13 +2208,15 @@ impl RenderSide for LiveRender<'_> {
                 by.push("none".into());
             }
             format!(
-                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2}",
+                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} batches={} batched_ops={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2}",
                 d.ops - l.ops,
                 d.rendered - l.rendered,
                 d.zero_work - l.zero_work,
                 d.refused - l.refused,
                 by.join(" "),
                 d.rounds - l.rounds,
+                d.batches - l.batches,
+                d.batched_ops - l.batched_ops,
                 (d.waits - l.waits) as f64 / flips,
                 (d.wait_ns - l.wait_ns) as f64 / 1e6 / flips,
                 (d.readback_ranges - l.readback_ranges) as f64 / flips,
@@ -2145,7 +2336,8 @@ pub fn with_live<R>(
         let compiler = StoreCompiler::new(Arc::clone(pdev), store, DriverCacheConfig::default())
             .map_err(|e| format!("store compiler: {e}"))?
             .with_translator(Box::new(translator.clone()));
-        let calls = crate::callprog::CallPrograms::new(2, translator);
+        let mut calls = crate::callprog::CallPrograms::new(2, translator);
+        calls.dump = Some(rc.out.join("callprog"));
         let service = Service::new(
             compiler,
             ServiceConfig {

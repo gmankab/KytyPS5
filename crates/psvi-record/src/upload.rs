@@ -1,46 +1,65 @@
-//! The upload arena: one host-visible storage buffer that holds every byte the CPU hands to the
-//! GPU for the ops (guest buffer copies, flattened SRTs, shader data, indices, indirect records,
-//! texel data). Ops reference it by offset (absolute in the device buffer).
+//! The upload arena: one storage buffer that holds every byte the CPU hands to the GPU for the
+//! ops (guest memory, flattened SRTs, shader data, indices, indirect records, texel data). Ops
+//! reference it by offset (absolute in the device buffer).
 //!
-//! Two modes:
+//! # Guest memory: one copy, address-indexed (ARCHITECTURE section 7)
 //!
-//! - **Per frame** ([`Arena::new`]): everything lives in the frame's bytes and is dropped at the
-//!   next frame (the device half creates one buffer per frame). The offline harness's model.
-//! - **Persistent guest copies** ([`Arena::with_regions`], ARCHITECTURE section 7, class B): the
-//!   buffer is `[persistent region | frame region 0 | frame region 1]`. Guest copies are
-//!   allocated once in the persistent region and kept across frames; a copy is read from guest
-//!   memory again only where [`Arena::memory_changed`] reported CPU writes (re-staged through
-//!   the frame region and copied in queue order, [`Arena::refresh`]), so GPU-written bytes are
-//!   never overwritten from the CPU unless the CPU wrote them later. Per-frame data (SRTs,
-//!   shader data, staging; guest ranges declared class A with [`Arena::set_transient_ranges`])
-//!   goes to the frame region of the frame's parity (the device waits for the frame two back
-//!   before rewriting it). When the persistent region runs full, the overflow goes to the frame
-//!   region and the persistent region is emptied at the next frame ([`Arena::persist_epoch`]:
-//!   the device waits for all submitted work first).
+//! Guest memory lives on the GPU at exactly one place: the arena keeps **extents**, disjoint
+//! ranges of canonical guest addresses ([`psvi_ir::alias::AliasMap`]: aliased physical pages
+//! have one identity), each contiguous in the arena and aligned to [`GRANULE`] on both sides.
+//! A binding of guest range `[a, a + n)` becomes an offset into the extent that contains it; a
+//! binding no extent contains creates an extent over its granules, and extents it overlaps are
+//! merged into the new one: their bytes (GPU writes included) move over by a queue-ordered GPU
+//! copy ([`Arena::take_gpu_copies`]) and they retire. So a GPU write through any binding is seen
+//! through every other binding of the same bytes, and the page table maps every guest page to
+//! its single place.
 //!
-//! Guest ranges are copied once: a later op binding a range inside an earlier copy gets the same
-//! bytes, so a GPU write of one op reaches later readers of the same guest range (class C data
-//! stays on the GPU). A new copy that overlaps copies of EARLIER frames retires them and takes
-//! their bytes over by a queue-ordered copy ([`Arena::take_gpu_copies`]); copies of the same
-//! frame keep the harness's rule (the earliest copy that contains a range serves it).
+//! Only granules not taken over from an older extent are read from guest memory (unreadable
+//! granules are zero). Later CPU writes reach the GPU only where [`Arena::memory_changed`]
+//! reports them (re-staged through the frame region and copied in queue order,
+//! [`Arena::refresh`]): GPU-written bytes are never overwritten from the CPU unless the CPU
+//! wrote them later.
+//!
+//! # Layout
+//!
+//! - **Persistent** ([`Arena::with_regions`]): `[extent region | frame region 0 | frame region
+//!   1]`. Extents are kept across frames; their space is allocated first-fit from a free list and
+//!   a retired extent's space is reused two frames later (the device waits for the frame two back
+//!   before it reuses that frame's region, so nothing in flight still reads it). Per-frame data
+//!   (SRTs, shader data, staging) goes to the frame region of the frame's parity.
+//! - **Per frame** ([`Arena::new`]): extents live in the frame's bytes and everything is dropped
+//!   at [`Arena::reset`] (the harness's model).
+//!
+//! When the extent region is full, the new extent goes to the frame region (counted as
+//! overflow) and every extent is dropped at the next frame ([`Arena::persist_epoch`]: the device
+//! waits for all submitted work first).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-/// One guest copy.
+use psvi_ir::alias::AliasMap;
+
+/// Extent granule in guest and arena space (the alias map's page; a multiple of the page
+/// table's 16 KiB pages, so every page-table page maps contiguous arena bytes).
+pub const GRANULE: u64 = 64 << 10;
+/// Requests of at least this size are rounded to [`BIG_ROUND`] (bindings that shift by a few
+/// bytes from batch to batch keep landing in the same extent instead of growing it each time).
+const BIG: u64 = 64 << 20;
+const BIG_ROUND: u64 = 16 << 20;
+
+/// One extent: canonical guest range `[lo, hi)` at arena offset `off`.
 #[derive(Clone, Copy, Debug)]
-struct GuestCopy {
-    address: u64,
-    len: u64,
-    offset: u64,
-    /// Frame (arena generation of resets) the copy was made in.
-    frame: u64,
+struct Extent {
+    lo: u64,
+    hi: u64,
+    off: u64,
     live: bool,
     /// In the frame region (dropped at the next frame).
     transient: bool,
 }
 
 /// A queue-ordered copy inside the arena buffer (refresh from the frame region's staging bytes,
-/// or a retired copy's bytes moved into the copy that replaces it).
+/// or a retired extent's bytes moved into the extent that replaces it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaCopy {
     pub src: u64,
@@ -51,29 +70,37 @@ pub struct ArenaCopy {
 /// Upload counters of one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArenaStats {
-    /// Bytes of the frame region written (SRTs, shader data, staging, transient guest copies).
+    /// Bytes of the frame region written (SRTs, shader data, staging, transient extents).
     pub frame_bytes: u64,
-    /// New guest copies in the persistent region: count, bytes.
+    /// New extents: count, bytes read from guest memory for them (granules not taken over).
     pub guest_new: u64,
     pub guest_new_bytes: u64,
+    /// Granules of new extents that were unreadable (zero-filled), bytes.
+    pub zero_bytes: u64,
     /// Guest bytes read again after `memory_changed` (staged in the frame region).
     pub refreshes: u64,
     pub refresh_bytes: u64,
-    /// Bytes moved on the GPU from retired copies into the copies replacing them.
+    /// Bytes moved on the GPU from retired extents into the extents replacing them.
     pub migrated_bytes: u64,
     pub retired: u64,
-    /// Guest copies that went to the frame region because the persistent region was full.
+    /// Extents that went to the frame region because the extent region was full.
     pub overflow_bytes: u64,
-    /// Persistent-region resets (all copies dropped).
+    /// Extent-region resets (all extents dropped).
     pub resets: u64,
-    /// Guest bindings served by an existing copy.
+    /// Guest bindings served by an existing extent.
     pub shared: u64,
+    /// Bindings whose canonical ranges are not contiguous (aliased memory showing pages of
+    /// several homes): kept at their guest addresses, not coherent with the homes.
+    pub alias_split: u64,
+    /// Extents retired while ops of the open unit were prepared (hazard for page-table readers
+    /// earlier in the unit; hosts reserve ahead or flush first).
+    pub mid_unit_retires: u64,
 }
 
 impl ArenaStats {
     /// Bytes the CPU writes into the device buffer for the frame.
     pub fn upload_bytes(&self) -> u64 {
-        self.frame_bytes + self.guest_new_bytes
+        self.frame_bytes + self.guest_new_bytes + self.zero_bytes
     }
 }
 
@@ -88,28 +115,43 @@ pub struct Arena {
     persist_cap: u64,
     frame_cap: u64,
     half: u64,
-    pnext: u64,
     frame: u64,
-    copies: Vec<GuestCopy>,
-    /// Copy start address -> indices into `copies` (live copies only, copy order).
-    by_start: BTreeMap<u64, Vec<u32>>,
-    /// Longest guest copy (bounds the interval search).
-    max_len: u64,
-    /// Live copies: (guest address, bytes, arena offset), in copy order.
+    extents: Vec<Extent>,
+    /// Live extents by `lo` (disjoint).
+    by_lo: BTreeMap<u64, u32>,
+    /// Live extents: (guest address, bytes, arena offset), in creation order.
     live: Vec<(u64, u64, u64)>,
-    /// New persistent copies not yet in the device buffer: (offset, bytes).
+    /// Extent region: free space (offset -> bytes), the high-water mark, and space of retired
+    /// extents waiting until the device passed their frame: (frame, offset, bytes).
+    free: BTreeMap<u64, u64>,
+    pnext: u64,
+    retiring: Vec<(u64, u64, u64)>,
+    /// New extent bytes not yet in the device buffer: (offset, bytes). Extent space is never
+    /// reused while it may be in flight, so they are written directly.
     pending: Vec<(u64, Vec<u8>)>,
     gpu_copies: Vec<ArenaCopy>,
-    /// Guest ranges reported changed, not yet re-read.
+    /// Canonical guest ranges reported changed, not yet re-read.
     dirty: Vec<(u64, u64)>,
-    /// Class A guest ranges (copies go to the frame region), sorted.
+    /// Guest ranges re-read at the first use of every frame (class A), sorted.
     transient_ranges: Vec<(u64, u64)>,
-    /// Bumps whenever a live copy is dropped or retired (the page table is rebuilt).
+    aliases: Option<Arc<AliasMap>>,
+    /// Ops of the open unit are prepared (set by the host; see [`ArenaStats::mid_unit_retires`]).
+    pub unit_open: bool,
+    /// Bumps whenever a live extent is dropped or retired (the page table is rebuilt).
     pub generation: u64,
-    /// Bumps when the persistent region is emptied.
+    /// Bumps when the extent region is emptied.
     pub persist_epoch: u64,
     full: bool,
     pub stats: ArenaStats,
+    scratch: Vec<(u64, u64)>,
+}
+
+fn round_down(x: u64, g: u64) -> u64 {
+    x & !(g - 1)
+}
+
+fn round_up(x: u64, g: u64) -> u64 {
+    x.checked_add(g - 1).map_or(!(g - 1), |v| v & !(g - 1))
 }
 
 impl Arena {
@@ -121,10 +163,10 @@ impl Arena {
         }
     }
 
-    /// Persistent guest copies in `[0, persist_cap)`, two frame regions of `frame_cap` bytes
-    /// after it (both rounded up to 64 KiB). `persist_cap == 0`: per-frame arena.
+    /// Persistent extents in `[0, persist_cap)`, two frame regions of `frame_cap` bytes after
+    /// it (both rounded up to 64 KiB). `persist_cap == 0`: per-frame arena.
     pub fn with_regions(align: u64, persist_cap: u64, frame_cap: u64) -> Self {
-        let r = |x: u64| x.next_multiple_of(64 << 10);
+        let r = |x: u64| x.next_multiple_of(GRANULE);
         let mut a = Self::new(align);
         if persist_cap > 0 {
             a.persist_cap = r(persist_cap);
@@ -133,7 +175,25 @@ impl Arena {
         a
     }
 
-    /// Guest copies persist across frames.
+    /// The memory identity used for keys (aliased pages under their home address).
+    pub fn set_aliases(&mut self, aliases: Option<Arc<AliasMap>>) {
+        let changed = match (&self.aliases, &aliases) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.generation() != b.generation() || !Arc::ptr_eq(a, b),
+            _ => true,
+        };
+        self.aliases = aliases;
+        if changed && !self.live.is_empty() {
+            // Keys taken under another identity: start over at the next frame.
+            self.full = true;
+        }
+    }
+
+    pub fn aliases(&self) -> Option<&Arc<AliasMap>> {
+        self.aliases.as_ref()
+    }
+
+    /// Extents persist across frames.
     pub fn persistent(&self) -> bool {
         self.persist_cap > 0
     }
@@ -183,24 +243,26 @@ impl Arena {
         }
     }
 
-    /// Class A guest ranges (address, bytes): copies starting inside them are per frame.
+    /// Bytes of the extent region in use (live extents, retiring space included).
+    pub fn extent_bytes(&self) -> u64 {
+        self.live.iter().map(|e| e.1).sum()
+    }
+
+    /// High-water mark of the extent region.
+    pub fn extent_high_water(&self) -> u64 {
+        self.pnext
+    }
+
+    /// Class A guest ranges (address, bytes): re-read at the first use of every frame.
     pub fn set_transient_ranges(&mut self, mut ranges: Vec<(u64, u64)>) {
         ranges.retain(|r| r.1 > 0);
         ranges.sort_unstable();
         self.transient_ranges = ranges;
     }
 
-    fn is_transient(&self, address: u64) -> bool {
-        let i = self.transient_ranges.partition_point(|r| r.0 <= address);
-        i > 0 && {
-            let (a, n) = self.transient_ranges[i - 1];
-            address < a.saturating_add(n)
-        }
-    }
-
     /// Starts a new frame (capacity kept). Per-frame mode: everything is dropped. Persistent
-    /// mode: the other frame region is used, transient copies are dropped, and a persistent
-    /// region that ran full is emptied.
+    /// mode: the other frame region is used, transient extents are dropped, space retired two
+    /// frames ago is reused, class A ranges are re-read, and a region that ran full is emptied.
     pub fn reset(&mut self) {
         self.bytes.clear();
         self.flushed = 0;
@@ -214,24 +276,53 @@ impl Arena {
                 self.persist_epoch += 1;
                 self.stats.resets += 1;
             }
-            self.copies.clear();
-            self.by_start.clear();
+            self.extents.clear();
+            self.by_lo.clear();
             self.live.clear();
             self.pending.clear();
             self.dirty.clear();
-            self.max_len = 0;
+            self.free.clear();
+            self.retiring.clear();
             self.pnext = 0;
             self.full = false;
-        } else if self.copies.iter().any(|c| c.live && c.transient) {
-            for i in 0..self.copies.len() {
-                if self.copies[i].live && self.copies[i].transient {
-                    self.retire(i as u32);
+        } else {
+            if self.extents.iter().any(|e| e.live && e.transient) {
+                for i in 0..self.extents.len() {
+                    if self.extents[i].live && self.extents[i].transient {
+                        self.retire(i as u32, false);
+                    }
+                }
+                self.rebuild_live();
+            }
+            let f = self.frame;
+            let mut k = 0;
+            while k < self.retiring.len() {
+                if self.retiring[k].0 + 2 <= f {
+                    let (_, off, len) = self.retiring.swap_remove(k);
+                    self.free_space(off, len);
+                } else {
+                    k += 1;
                 }
             }
-            self.rebuild_live();
+            let tr = self.transient_ranges.clone();
+            for (a, n) in tr {
+                self.memory_changed(a, a.saturating_add(n));
+            }
         }
         if self.persistent() {
             self.half ^= 1;
+        }
+        // Extents are recreated from the extent list: drop retired entries.
+        if self.extents.len() > 4 * self.live.len().max(64) {
+            let live: Vec<Extent> = self.extents.iter().filter(|e| e.live).copied().collect();
+            self.extents = live;
+            self.by_lo = self
+                .extents
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.lo, i as u32))
+                .collect();
+            self.rebuild_live();
         }
     }
 
@@ -242,8 +333,8 @@ impl Arena {
         s
     }
 
-    fn alloc_frame(&mut self, n: usize) -> u64 {
-        let local = (self.bytes.len() as u64).next_multiple_of(self.align);
+    fn alloc_frame(&mut self, n: usize, align: u64) -> u64 {
+        let local = (self.bytes.len() as u64).next_multiple_of(align);
         let range = (n as u64).max(16);
         self.bytes.resize((local + range) as usize, 0);
         local
@@ -251,170 +342,361 @@ impl Arena {
 
     /// Appends `data` at an aligned offset (at least 16 bytes reserved); returns (offset, range).
     pub fn put(&mut self, data: &[u8]) -> (u64, u64) {
-        let local = self.alloc_frame(data.len());
+        let local = self.alloc_frame(data.len(), self.align);
         self.bytes[local as usize..local as usize + data.len()].copy_from_slice(data);
         (self.frame_base() + local, (data.len() as u64).max(16))
     }
 
     /// Appends `n` zero bytes at an aligned offset and returns (offset, writable slice).
     pub fn put_zeroed(&mut self, n: usize) -> (u64, &mut [u8]) {
-        let local = self.alloc_frame(n);
+        let local = self.alloc_frame(n, self.align);
         let base = self.frame_base();
         (base + local, &mut self.bytes[local as usize..local as usize + n])
     }
 
-    /// Live copies overlapping `[lo, hi)` (indices into `copies`).
+    pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {
+        let (off, dst) = self.put_zeroed(w.len() * 4);
+        for (d, x) in dst.chunks_exact_mut(4).zip(w) {
+            d.copy_from_slice(&x.to_le_bytes());
+        }
+        (off, (w.len() as u64 * 4).max(16))
+    }
+
+    // ---- extent region space ----
+
+    fn free_space(&mut self, off: u64, len: u64) {
+        let (mut o, mut n) = (off, len);
+        if let Some((&po, &pn)) = self.free.range(..o).next_back()
+            && po + pn == o
+        {
+            self.free.remove(&po);
+            o = po;
+            n += pn;
+        }
+        if let Some(&nn) = self.free.get(&(o + n)) {
+            self.free.remove(&(o + n));
+            n += nn;
+        }
+        if o + n == self.pnext {
+            self.pnext = o;
+        } else {
+            self.free.insert(o, n);
+        }
+    }
+
+    fn alloc_extent_space(&mut self, len: u64) -> Option<u64> {
+        if let Some((&o, &n)) = self.free.iter().find(|(_, n)| **n >= len) {
+            self.free.remove(&o);
+            if n > len {
+                self.free.insert(o + len, n - len);
+            }
+            return Some(o);
+        }
+        let o = self.pnext;
+        (o + len <= self.persist_cap).then(|| {
+            self.pnext = o + len;
+            o
+        })
+    }
+
+    // ---- lookups ----
+
+    /// The live extent containing canonical `[c, c + n)`.
+    fn containing(&self, c: u64, n: u64) -> Option<u32> {
+        let end = c.checked_add(n.max(1))?;
+        let (_, &i) = self.by_lo.range(..=c).next_back()?;
+        let e = &self.extents[i as usize];
+        (e.lo <= c && end <= e.hi).then_some(i)
+    }
+
+    /// Live extents overlapping canonical `[lo, hi)`.
     fn overlapping(&self, lo: u64, hi: u64, out: &mut Vec<u32>) {
         out.clear();
-        let from = lo.saturating_sub(self.max_len);
-        for (_, idx) in self.by_start.range(from..hi) {
-            for &i in idx {
-                let c = &self.copies[i as usize];
-                if c.address < hi && lo < c.address.saturating_add(c.len) {
-                    out.push(i);
-                }
-            }
+        if let Some((_, &i)) = self.by_lo.range(..lo).next_back()
+            && self.extents[i as usize].hi > lo
+        {
+            out.push(i);
+        }
+        for (_, &i) in self.by_lo.range(lo..hi) {
+            out.push(i);
         }
     }
 
-    /// The earliest live copy containing `[address, address + n)`.
-    fn containing_idx(&self, address: u64, n: u64) -> Option<u32> {
-        let end = address.checked_add(n)?;
-        let lo = address.saturating_sub(self.max_len);
-        let mut best: Option<u32> = None;
-        for (_, idx) in self.by_start.range(lo..=address) {
-            for &i in idx {
-                let c = &self.copies[i as usize];
-                if address >= c.address
-                    && end <= c.address.saturating_add(c.len)
-                    && best.is_none_or(|b| i < b)
-                {
-                    best = Some(i);
-                }
+    /// Canonical key of guest `[address, address + n)`: Some(address') when the range is one
+    /// canonical range, None when it splits over several homes.
+    fn canonical(&mut self, address: u64, n: u64) -> Option<u64> {
+        match &self.aliases {
+            Some(m) if m.may_alias(address, n) => {
+                self.scratch.clear();
+                m.canonical(address, n.max(1), &mut self.scratch);
+                (self.scratch.len() == 1).then(|| self.scratch[0].0)
             }
+            _ => Some(address),
         }
-        best
     }
 
-    fn retire(&mut self, i: u32) {
-        let c = &mut self.copies[i as usize];
-        if !c.live {
+    fn retire(&mut self, i: u32, reuse: bool) {
+        let e = &mut self.extents[i as usize];
+        if !e.live {
             return;
         }
-        c.live = false;
-        let a = c.address;
-        if let Some(v) = self.by_start.get_mut(&a) {
-            v.retain(|&x| x != i);
-            if v.is_empty() {
-                self.by_start.remove(&a);
-            }
+        e.live = false;
+        let (lo, off, len, transient) = (e.lo, e.off, e.hi - e.lo, e.transient);
+        if self.by_lo.get(&lo) == Some(&i) {
+            self.by_lo.remove(&lo);
+        }
+        if reuse && !transient && self.persistent() {
+            self.retiring.push((self.frame, off, len));
         }
         self.generation += 1;
         self.stats.retired += 1;
+        if self.unit_open {
+            self.stats.mid_unit_retires += 1;
+        }
     }
 
     fn rebuild_live(&mut self) {
         self.live = self
-            .copies
+            .extents
             .iter()
-            .filter(|c| c.live)
-            .map(|c| (c.address, c.len, c.offset))
+            .filter(|e| e.live)
+            .map(|e| (e.lo, e.hi - e.lo, e.off))
             .collect();
     }
 
-    /// Copies guest bytes once: a range inside an earlier copied range shares its bytes.
-    /// Returns (offset, bytes, shared).
-    pub fn put_guest(&mut self, address: u64, data: &[u8]) -> (u64, u64, bool) {
-        let n = data.len() as u64;
-        if let Some(i) = self.containing_idx(address, n) {
-            let c = self.copies[i as usize];
-            let off = c.offset + (address - c.address);
+    /// The arena range of guest bytes `[address, address + n)`: an offset into the extent that
+    /// holds them, creating or growing the extent (granules not yet on the GPU are read with
+    /// `read`, unreadable ones are zero). Returns (offset, range, shared).
+    pub fn guest(
+        &mut self,
+        address: u64,
+        n: u64,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    ) -> (u64, u64, bool) {
+        let n = n.max(16);
+        let key = match self.canonical(address, n) {
+            Some(c) => c,
+            None => {
+                self.stats.alias_split += 1;
+                address
+            }
+        };
+        if let Some(i) = self.containing(key, n) {
+            let e = self.extents[i as usize];
             self.stats.shared += 1;
-            return (off, n.max(16).min(self.end().max(off) - off), true);
+            return (e.off + (key - e.lo), n, true);
         }
-        let range = n.max(16);
-        let mut transient = !self.persistent() || self.is_transient(address);
+        let e = self.create(key, n, read);
+        (e.off + (key - e.lo), n, false)
+    }
+
+    /// Creates the extent over `[c, c + n)` merged with every extent it overlaps.
+    fn create(&mut self, c: u64, n: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Extent {
+        let end = c.saturating_add(n);
+        let (mut lo, mut hi) = if n >= BIG {
+            (round_down(c, BIG_ROUND), round_up(end, BIG_ROUND))
+        } else {
+            (round_down(c, GRANULE), round_up(end, GRANULE))
+        };
+        let mut ov = Vec::new();
+        // Grow until no live extent overlaps the borders (merging may reach further ones).
+        loop {
+            self.overlapping(lo, hi, &mut ov);
+            let (l2, h2) = ov.iter().fold((lo, hi), |(l, h), &i| {
+                let e = &self.extents[i as usize];
+                (l.min(e.lo), h.max(e.hi))
+            });
+            if (l2, h2) == (lo, hi) {
+                break;
+            }
+            (lo, hi) = (l2, h2);
+        }
+        let len = hi - lo;
+        let mut transient = !self.persistent();
         let mut off = 0;
         if !transient {
-            off = self.pnext.next_multiple_of(self.align);
-            if off + range > self.persist_cap {
-                self.full = true;
-                self.stats.overflow_bytes += n;
-                transient = true;
+            match self.alloc_extent_space(len) {
+                Some(o) => off = o,
+                None => {
+                    self.full = true;
+                    self.stats.overflow_bytes += len;
+                    transient = true;
+                }
             }
         }
         if transient {
-            off = self.put(data).0;
-        } else {
-            self.pnext = off + range;
-            self.pending.push((off, data.to_vec()));
-            self.stats.guest_new += 1;
-            self.stats.guest_new_bytes += n;
+            // Frame region: aligned to the granule so page-table pages map contiguous bytes.
+            let local = self.alloc_frame(len as usize, GRANULE);
+            off = self.frame_base() + local;
         }
-        // Copies of earlier frames overlapping the new one: their bytes move over (GPU writes
-        // included), then they retire (latest first, so the earliest copy's bytes win where
-        // earlier copies overlap each other: the rule that served them).
-        if self.persistent() {
-            let mut ov = Vec::new();
-            self.overlapping(address, address.saturating_add(n), &mut ov);
-            ov.retain(|&i| self.copies[i as usize].frame != self.frame);
-            ov.sort_unstable();
-            for &i in ov.iter().rev() {
-                let c = self.copies[i as usize];
-                let lo = c.address.max(address);
-                let hi = c.address.saturating_add(c.len).min(address + n);
-                if hi > lo {
-                    self.gpu_copies.push(ArenaCopy {
-                        src: c.offset + (lo - c.address),
-                        dst: off + (lo - address),
-                        len: hi - lo,
-                    });
-                    self.stats.migrated_bytes += hi - lo;
-                }
-                self.retire(i);
-            }
-            if !ov.is_empty() {
-                self.rebuild_live();
-            }
+        // Older extents: bytes move over on the GPU, then they retire.
+        ov.sort_by_key(|&i| self.extents[i as usize].lo);
+        let mut covered: Vec<(u64, u64)> = Vec::with_capacity(ov.len());
+        for &i in &ov {
+            let e = self.extents[i as usize];
+            self.gpu_copies.push(ArenaCopy {
+                src: e.off,
+                dst: off + (e.lo - lo),
+                len: e.hi - e.lo,
+            });
+            self.stats.migrated_bytes += e.hi - e.lo;
+            covered.push((e.lo, e.hi));
+            self.retire(i, true);
         }
-        let idx = self.copies.len() as u32;
-        self.copies.push(GuestCopy {
-            address,
-            len: n,
-            offset: off,
-            frame: self.frame,
+        // The rest from guest memory, in runs between the taken-over extents.
+        let mut at = lo;
+        let mut gaps = Vec::new();
+        for &(a, b) in &covered {
+            if a > at {
+                gaps.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < hi {
+            gaps.push((at, hi));
+        }
+        for (a, b) in gaps {
+            self.upload_run(a, b, off + (a - lo), transient, read);
+        }
+        let e = Extent {
+            lo,
+            hi,
+            off,
             live: true,
             transient,
-        });
-        self.by_start.entry(address).or_default().push(idx);
-        self.live.push((address, n, off));
-        self.max_len = self.max_len.max(n);
-        (off, range, false)
+        };
+        let idx = self.extents.len() as u32;
+        self.extents.push(e);
+        self.by_lo.insert(lo, idx);
+        if ov.is_empty() {
+            self.live.push((lo, len, off));
+        } else {
+            self.rebuild_live();
+        }
+        self.stats.guest_new += 1;
+        e
     }
 
-    /// The live guest copies: (guest address, bytes, arena offset), in copy order.
+    /// Reads guest `[a, b)` (granule aligned) into arena offset `dst`: whole runs where
+    /// readable, granule by granule otherwise (unreadable granules zero).
+    fn upload_run(
+        &mut self,
+        a: u64,
+        b: u64,
+        dst: u64,
+        transient: bool,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    ) {
+        const CHUNK: u64 = 16 << 20;
+        let mut x = a;
+        while x < b {
+            let y = (x + CHUNK).min(b);
+            let mut data = vec![0u8; (y - x) as usize];
+            let mut read_bytes = y - x;
+            if !read(x, &mut data) {
+                read_bytes = 0;
+                let mut g = x;
+                while g < y {
+                    let s = (g - x) as usize;
+                    let piece = &mut data[s..s + GRANULE as usize];
+                    if read(g, piece) {
+                        read_bytes += GRANULE;
+                    } else {
+                        piece.fill(0);
+                    }
+                    g += GRANULE;
+                }
+            }
+            self.stats.guest_new_bytes += read_bytes;
+            self.stats.zero_bytes += (y - x) - read_bytes;
+            let o = dst + (x - a);
+            if transient {
+                let base = self.frame_base();
+                let l = (o - base) as usize;
+                self.bytes[l..l + data.len()].copy_from_slice(&data);
+            } else {
+                self.pending.push((o, data));
+            }
+            x = y;
+        }
+    }
+
+    /// Copies guest bytes once (data already read; bytes of the extent's other granules come
+    /// from `read`). Compatibility form of [`Self::guest`]. Returns (offset, range, shared).
+    pub fn put_guest(&mut self, address: u64, data: &[u8]) -> (u64, u64, bool) {
+        let n = data.len() as u64;
+        self.guest(address, n, &mut |a, out| {
+            // Serve what `data` covers, zero elsewhere (callers without memory access).
+            let end = a + out.len() as u64;
+            out.fill(0);
+            let lo = a.max(address);
+            let hi = end.min(address + n);
+            if lo < hi {
+                out[(lo - a) as usize..(hi - a) as usize]
+                    .copy_from_slice(&data[(lo - address) as usize..(hi - address) as usize]);
+            }
+            true
+        })
+    }
+
+    /// The live extents: (canonical guest address, bytes, arena offset), in creation order.
     pub fn guest_copies(&self) -> &[(u64, u64, u64)] {
         &self.live
     }
 
-    /// Arena offset of a guest range that is already in the arena.
+    /// Arena offset of a guest range that is already in the arena (one extent).
     pub fn find_guest(&self, address: u64, len: u64) -> Option<u64> {
-        self.containing_idx(address, len).map(|i| {
-            let c = &self.copies[i as usize];
-            c.offset + (address - c.address)
+        let key = match &self.aliases {
+            Some(m) if m.may_alias(address, len) => {
+                let mut v = Vec::new();
+                m.canonical(address, len.max(1), &mut v);
+                if v.len() != 1 {
+                    return None;
+                }
+                v[0].0
+            }
+            _ => address,
+        };
+        self.containing(key, len).map(|i| {
+            let e = &self.extents[i as usize];
+            e.off + (key - e.lo)
         })
     }
 
-    /// Guest memory `[lo, hi)` was written by the CPU: copies over it are read again at the
-    /// next [`Self::refresh`]. Ranges no copy overlaps are ignored.
+    /// The arena pieces of guest `[address, address + len)` in guest order: (offset, bytes).
+    /// `None` when some byte is in no extent.
+    pub fn locate(&self, address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+        let mut pieces = Vec::new();
+        match &self.aliases {
+            Some(m) if m.may_alias(address, len) => m.canonical(address, len, &mut pieces),
+            _ => pieces.push((address, len)),
+        }
+        let mut out = Vec::with_capacity(pieces.len());
+        for (c, n) in pieces {
+            let i = self.containing(c, n)?;
+            let e = &self.extents[i as usize];
+            out.push((e.off + (c - e.lo), n));
+        }
+        Some(out)
+    }
+
+    /// Guest memory `[lo, hi)` was written by the CPU: extents over it are read again at the
+    /// next [`Self::refresh`]. Ranges no extent overlaps are ignored.
     pub fn memory_changed(&mut self, lo: u64, hi: u64) {
         if hi <= lo || self.live.is_empty() {
             return;
         }
+        let mut pieces = Vec::new();
+        match &self.aliases {
+            Some(m) if m.may_alias(lo, hi - lo) => m.canonical(lo, hi - lo, &mut pieces),
+            _ => pieces.push((lo, hi - lo)),
+        }
         let mut ov = Vec::new();
-        self.overlapping(lo, hi, &mut ov);
-        if !ov.is_empty() {
-            self.dirty.push((lo, hi));
+        for (c, n) in pieces {
+            self.overlapping(c, c + n, &mut ov);
+            if !ov.is_empty() {
+                self.dirty.push((c, c + n));
+            }
         }
     }
 
@@ -423,8 +705,8 @@ impl Arena {
         !self.dirty.is_empty()
     }
 
-    /// Reads the changed parts of every live copy again (staged in the frame region, copied
-    /// into the copy in queue order: [`Self::take_gpu_copies`]). Returns the bytes re-read.
+    /// Reads the changed parts of every live extent again (staged in the frame region, copied
+    /// into the extent in queue order: [`Self::take_gpu_copies`]). Returns the bytes re-read.
     pub fn refresh(&mut self, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> u64 {
         if self.dirty.is_empty() {
             return 0;
@@ -444,9 +726,9 @@ impl Arena {
         for (lo, hi) in merged {
             self.overlapping(lo, hi, &mut ov);
             for &i in &ov {
-                let c = self.copies[i as usize];
-                let a = c.address.max(lo);
-                let b = c.address.saturating_add(c.len).min(hi);
+                let e = self.extents[i as usize];
+                let a = e.lo.max(lo);
+                let b = e.hi.min(hi);
                 if b <= a {
                     continue;
                 }
@@ -458,7 +740,7 @@ impl Arena {
                 let (src, _) = self.put(&data);
                 self.gpu_copies.push(ArenaCopy {
                     src,
-                    dst: c.offset + (a - c.address),
+                    dst: e.off + (a - e.lo),
                     len: b - a,
                 });
                 self.stats.refreshes += 1;
@@ -475,8 +757,7 @@ impl Arena {
         std::mem::take(&mut self.gpu_copies)
     }
 
-    /// New persistent copies to write into the device buffer: (offset, bytes). Persistent
-    /// space is never reused while it may be in flight, so they are written directly.
+    /// New extent bytes to write into the device buffer: (offset, bytes).
     pub fn take_pending(&mut self) -> Vec<(u64, Vec<u8>)> {
         std::mem::take(&mut self.pending)
     }
@@ -487,16 +768,38 @@ impl Arena {
         self.pending.clear();
     }
 
-    /// Copies the union of guest `ranges` (address, bytes; merged where they overlap or touch,
+    /// Would mapping these guest ranges retire a live extent (merge or grow)? Hosts flush the
+    /// open unit first when it would (page-table readers earlier in the unit).
+    pub fn would_retire(&mut self, ranges: &[(u64, u64)]) -> bool {
+        let mut ov = Vec::new();
+        for &(a, n) in ranges {
+            if a == 0 || n == 0 {
+                continue;
+            }
+            let key = self.canonical(a, n.max(16)).unwrap_or(a);
+            if self.containing(key, n.max(16)).is_some() {
+                continue;
+            }
+            let end = key.saturating_add(n.max(16));
+            let (lo, hi) = if n >= BIG {
+                (round_down(key, BIG_ROUND), round_up(end, BIG_ROUND))
+            } else {
+                (round_down(key, GRANULE), round_up(end, GRANULE))
+            };
+            self.overlapping(lo, hi, &mut ov);
+            if !ov.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Maps the union of guest `ranges` (address, bytes; merged where they overlap or touch,
     /// each clamped to readable memory by `readable`) before any op of a planning unit binds
-    /// them, so every later binding inside one of them shares one copy: GPU writes through one
-    /// binding reach every reader of the same bytes, and the page table maps each page to that
-    /// copy. Ranges already inside a copy are skipped; groups over `cap` are left to the
-    /// per-binding path. Returns (new copies, bytes).
+    /// them. Returns (new extents, bytes they cover).
     pub fn reserve_union(
         &mut self,
         ranges: &mut [(u64, u64)],
-        cap: u64,
         mut readable: impl FnMut(u64, u64) -> u64,
         mut read: impl FnMut(u64, &mut [u8]) -> bool,
     ) -> (usize, u64) {
@@ -515,29 +818,15 @@ impl Arena {
                 _ => merged.push((a, n)),
             }
         }
-        let (mut copies, mut bytes) = (0, 0);
-        let mut data = Vec::new();
+        let (mut made, mut bytes) = (0, 0);
         for &(a, n) in &merged {
-            if n > cap || self.containing_idx(a, n).is_some() {
-                continue;
-            }
-            data.clear();
-            data.resize(n as usize, 0);
-            if read(a, &mut data) {
-                self.put_guest(a, &data);
-                copies += 1;
+            let (_, _, shared) = self.guest(a, n, &mut read);
+            if !shared {
+                made += 1;
                 bytes += n;
             }
         }
-        (copies, bytes)
-    }
-
-    pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {
-        let (off, dst) = self.put_zeroed(w.len() * 4);
-        for (d, x) in dst.chunks_exact_mut(4).zip(w) {
-            d.copy_from_slice(&x.to_le_bytes());
-        }
-        (off, (w.len() as u64 * 4).max(16))
+        (made, bytes)
     }
 
     /// Frame-region bytes not yet written to the device buffer: (absolute offset, bytes);
@@ -552,6 +841,16 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use psvi_ir::alias::PhysMapping;
+
+    const G: u64 = GRANULE;
+
+    fn mem(a: u64, out: &mut [u8]) -> bool {
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = ((a + i as u64) >> 4) as u8;
+        }
+        true
+    }
 
     #[test]
     fn aligns_and_pads() {
@@ -559,26 +858,6 @@ mod tests {
         assert_eq!(a.put(&[1, 2, 3]), (0, 16));
         assert_eq!(a.put_words(&[7; 8]), (256, 32));
         assert_eq!(&a.bytes[256..260], &7u32.to_le_bytes());
-    }
-
-    #[test]
-    fn guest_copies_are_shared_by_the_earliest_container() {
-        let mut a = Arena::new(16);
-        let (o1, _, s1) = a.put_guest(0x1000, &[1u8; 64]);
-        assert!(!s1);
-        let (o2, n2, s2) = a.put_guest(0x1010, &[0u8; 16]);
-        assert!(s2);
-        assert_eq!(o2, o1 + 0x10);
-        assert_eq!(n2, 16);
-        // A larger range overlapping the first is a new copy; a range inside both resolves to
-        // the earlier one.
-        let (o3, _, s3) = a.put_guest(0x0ff0, &[2u8; 128]);
-        assert!(!s3);
-        assert_eq!(a.find_guest(0x1020, 8), Some(o1 + 0x20));
-        assert_eq!(a.find_guest(0x0ff0, 8), Some(o3));
-        assert_eq!(a.find_guest(0x2000, 8), None);
-        a.reset();
-        assert_eq!(a.find_guest(0x1020, 8), None);
     }
 
     #[test]
@@ -593,103 +872,118 @@ mod tests {
         assert_eq!((o, b.len()), (20, 28));
     }
 
-    const P: u64 = 1 << 20;
+    const P: u64 = 64 << 20;
 
     #[test]
-    fn persistent_copies_survive_frames_and_frame_bytes_alternate() {
-        let mut a = Arena::with_regions(256, P, P);
-        let (g, _, _) = a.put_guest(0x1000, &[1u8; 64]);
-        assert!(g < P);
-        let (t, _) = a.put(&[9; 8]);
-        assert_eq!(t, P);
-        assert_eq!(a.take_pending().len(), 1);
+    fn one_place_per_guest_byte_and_merges_move_bytes_on_the_gpu() {
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        let (o1, _, s1) = a.guest(0x10_1000, 0x100, &mut mem);
+        assert!(!s1);
+        // Extent over the granule: offset of the byte inside it.
+        assert_eq!(o1 % G, 0x1000);
+        let (o2, _, s2) = a.guest(0x10_2000, 0x40, &mut mem);
+        assert!(s2);
+        assert_eq!(o2, o1 + 0x1000);
+        // A range crossing into the next granule merges: one extent, old bytes moved.
+        let (o3, _, s3) = a.guest(0x10_f000, 0x2000, &mut mem);
+        assert!(!s3);
+        let c = a.take_gpu_copies();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].len, G);
+        assert_eq!(a.guest_copies().len(), 1);
+        let (lo, len, off) = a.guest_copies()[0];
+        assert_eq!((lo, len), (0x10_0000, 2 * G));
+        assert_eq!(o3, off + 0xf000);
+        assert_eq!(c[0].dst, off);
+        assert_eq!(a.find_guest(0x10_1000, 4), Some(off + 0x1000));
+        // Only the new granule was read from guest memory.
         let s = a.take_stats();
-        assert_eq!((s.guest_new_bytes, s.frame_bytes), (64, 16));
+        assert_eq!(s.guest_new_bytes, 2 * G);
+        assert_eq!(s.migrated_bytes, G);
+        assert_eq!(s.retired, 1);
+    }
+
+    #[test]
+    fn extents_survive_frames_and_retired_space_is_reused_two_frames_later() {
+        let mut a = Arena::with_regions(256, 4 * G, 1 << 20);
+        let (g, _, _) = a.guest(0x1000, 64, &mut mem);
+        assert!(g < 4 * G);
+        let (t, _) = a.put(&[9; 8]);
+        assert_eq!(t, 4 * G);
+        assert_eq!(a.take_pending().len(), 1);
         a.reset();
-        // Same guest range next frame: no upload, same offset; frame bytes in the other half.
-        let (g2, _, shared) = a.put_guest(0x1000, &[1u8; 64]);
+        let (g2, _, shared) = a.guest(0x1000, 64, &mut mem);
         assert!(shared);
         assert_eq!(g2, g);
-        assert_eq!(a.put(&[9; 8]).0, 2 * P);
-        assert!(a.take_pending().is_empty());
-        assert_eq!(a.take_stats().guest_new_bytes, 0);
+        // Grow: the old granule's space retires; reused only two frames later.
+        a.guest(0x0, 3 * G, &mut mem);
+        assert_eq!(a.extent_high_water(), 4 * G);
         a.reset();
-        assert_eq!(a.put(&[9; 8]).0, P);
+        a.reset();
+        let (o, _, _) = a.guest(0x100_0000, 16, &mut mem);
+        assert_eq!(o, 0, "the retired granule is free again");
     }
 
     #[test]
     fn changed_memory_is_staged_and_copied_in_queue_order() {
-        let mut a = Arena::with_regions(256, P, P);
-        let (g, _, _) = a.put_guest(0x1000, &[1u8; 0x2000]);
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        let (g, _, _) = a.guest(0x1_0000, 0x2000, &mut mem);
         a.reset();
-        // Outside every copy: ignored.
-        a.memory_changed(0x8000, 0x9000);
+        a.memory_changed(0x80_0000, 0x80_1000);
         assert!(!a.has_dirty());
-        a.memory_changed(0x1800, 0x1900);
-        a.memory_changed(0x0, 0x1010);
+        a.memory_changed(0x1_0800, 0x1_0900);
         let n = a.refresh(|_, out| {
             out.fill(7);
             true
         });
-        assert_eq!(n, 0x100 + 0x10);
+        assert_eq!(n, 0x100);
         let c = a.take_gpu_copies();
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0].dst, g);
-        assert_eq!(c[0].len, 0x10);
-        assert_eq!(c[1].dst, g + 0x800);
-        assert!(c.iter().all(|x| x.src >= 2 * P));
-        assert_eq!(a.bytes[(c[1].src - 2 * P) as usize], 7);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].dst, g + 0x800);
+        assert!(c[0].src >= P);
     }
 
     #[test]
-    fn a_larger_copy_takes_over_copies_of_earlier_frames_only() {
-        let mut a = Arena::with_regions(256, P, P);
-        let (o1, _, _) = a.put_guest(0x1000, &[1u8; 64]);
-        // Same frame: the harness's rule (two copies, no migration).
-        let (o2, _, _) = a.put_guest(0x0ff0, &[2u8; 128]);
-        assert!(a.take_gpu_copies().is_empty());
-        assert_eq!(a.guest_copies().len(), 2);
-        a.reset();
-        let g0 = a.generation;
-        let (o3, _, s) = a.put_guest(0x0f00, &[3u8; 0x400]);
-        assert!(!s);
-        let c = a.take_gpu_copies();
-        // Latest first, earliest last (its bytes win where both overlap).
-        assert_eq!(
-            c,
-            vec![
-                ArenaCopy {
-                    src: o2,
-                    dst: o3 + 0xf0,
-                    len: 128
-                },
-                ArenaCopy {
-                    src: o1,
-                    dst: o3 + 0x100,
-                    len: 64
-                },
-            ]
-        );
-        assert!(a.generation > g0);
-        assert_eq!(a.guest_copies(), &[(0x0f00, 0x400, o3)]);
-        assert_eq!(a.find_guest(0x1010, 4), Some(o3 + 0x110));
+    fn aliased_pages_share_one_extent() {
+        // Physical 0x100000.. shown at 0x1000_0000 (home, lower) and 0x2000_0000.
+        let m = AliasMap::from_mappings([
+            PhysMapping {
+                va: 0x1000_0000,
+                len: 4 * G,
+                phys: 0x10_0000,
+            },
+            PhysMapping {
+                va: 0x2000_0000,
+                len: 4 * G,
+                phys: 0x10_0000,
+            },
+        ]);
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        a.set_aliases(Some(Arc::new(m)));
+        let (o1, _, _) = a.guest(0x2000_0100, 0x100, &mut mem);
+        let (o2, _, s) = a.guest(0x1000_0100, 0x100, &mut mem);
+        assert!(s);
+        assert_eq!(o1, o2);
+        assert_eq!(a.locate(0x2000_0100, 0x10), Some(vec![(o1, 0x10)]));
     }
 
     #[test]
-    fn transient_ranges_and_overflow_use_the_frame_region() {
-        let mut a = Arena::with_regions(256, 64 << 10, P);
-        a.set_transient_ranges(vec![(0x10_0000, 0x1000)]);
-        let (t, _, _) = a.put_guest(0x10_0010, &[1u8; 32]);
-        assert!(t >= 64 << 10);
-        let (p, _, _) = a.put_guest(0x2000, &[1u8; 32]);
-        assert!(p < 64 << 10);
-        // Larger than the persistent region: overflow, then the region is emptied next frame.
-        let (o, _, _) = a.put_guest(0x9_0000, &vec![0u8; 128 << 10]);
-        assert!(o >= 64 << 10);
-        assert_eq!(a.take_stats().overflow_bytes, 128 << 10);
+    fn overflow_goes_to_the_frame_region_and_empties_the_region_next_frame() {
+        let mut a = Arena::with_regions(256, G, 4 << 20);
+        let (o, _, _) = a.guest(0x9_0000, 2 * G, &mut mem);
+        assert!(o >= G);
+        assert_eq!(a.take_stats().overflow_bytes, 2 * G);
         let e = a.persist_epoch;
         a.reset();
         assert_eq!(a.persist_epoch, e + 1);
         assert!(a.guest_copies().is_empty());
+    }
+
+    #[test]
+    fn would_retire_sees_merges() {
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        a.guest(0x1_0000, 16, &mut mem);
+        assert!(!a.would_retire(&[(0x1_0010, 16), (0x5_0000, 16)]));
+        assert!(a.would_retire(&[(0x1_fff0, 0x20)]));
     }
 }

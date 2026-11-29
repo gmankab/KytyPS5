@@ -54,7 +54,14 @@ pub struct LiveMemory {
     overlay: Mutex<BTreeMap<u64, Vec<u8>>>,
     overlay_on: AtomicBool,
     overlay_any: AtomicBool,
+    /// Where CPU writes come from (live: the host's write detection; a trace replay: the
+    /// trace's page versions): `(after, upto, out)` appends the guest byte ranges `[lo, hi)`
+    /// the CPU wrote at events `after < seq <= upto`.
+    write_source: Mutex<Option<Box<WriteSource>>>,
 }
+
+/// See [`LiveMemory::set_write_source`].
+pub type WriteSource = dyn Fn(u64, u64, &mut Vec<(u64, u64)>) + Send + Sync;
 
 impl LiveMemory {
     pub fn new(inner: VtTimeline, view_on: bool) -> Self {
@@ -68,6 +75,56 @@ impl LiveMemory {
             overlay: Mutex::new(BTreeMap::new()),
             overlay_on: AtomicBool::new(false),
             overlay_any: AtomicBool::new(false),
+            write_source: Mutex::new(None),
+        }
+    }
+
+    /// Installs the source of CPU-write ranges ([`Self::cpu_writes`]).
+    pub fn set_write_source(&self, f: Box<WriteSource>) {
+        if let Ok(mut g) = self.write_source.lock() {
+            *g = Some(f);
+        }
+    }
+
+    pub fn has_write_source(&self) -> bool {
+        self.write_source.lock().is_ok_and(|g| g.is_some())
+    }
+
+    /// Guest ranges the CPU wrote at events `after < seq <= upto`; false without a source.
+    pub fn cpu_writes(&self, after: u64, upto: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        match self.write_source.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(f) => {
+                    f(after, upto, out);
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Drops overlay bytes inside `[lo, hi)` (the CPU wrote them later than the GPU).
+    pub fn overlay_clear(&self, lo: u64, hi: u64) {
+        if hi <= lo || !self.overlay_any.load(Relaxed) {
+            return;
+        }
+        let Ok(mut ov) = self.overlay.lock() else { return };
+        let hit: Vec<u64> = ov
+            .range(..hi)
+            .rev()
+            .take_while(|(s, v)| **s + v.len() as u64 > lo)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in hit {
+            let Some(v) = ov.remove(&s) else { continue };
+            let e = s + v.len() as u64;
+            if s < lo {
+                ov.insert(s, v[..(lo - s) as usize].to_vec());
+            }
+            if e > hi {
+                ov.insert(hi, v[(hi - s) as usize..].to_vec());
+            }
         }
     }
 

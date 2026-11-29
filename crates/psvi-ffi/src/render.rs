@@ -31,7 +31,9 @@
 //! - `PSVI_RENDER_VALIDATION=1`: Vulkan validation layer on the rendering device.
 //! - `PSVI_RENDER_SHOT_SECONDS` = seconds between saved PNGs of PSVI's own output (default 10;
 //!   0 = none). `PSVI_RENDER_RESOLVE_THREADS` (4), `PSVI_RENDER_COMPILE_THREADS` (4),
-//!   `PSVI_RENDER_RECORD_THREADS` (4), `PSVI_RENDER_ARENA_MIB` (1024),
+//!   `PSVI_RENDER_RECORD_THREADS` (4), `PSVI_RENDER_ARENA_MIB` (1024, per-frame arena only),
+//!   `PSVI_RENDER_ARENA_PERSIST_MIB` (2304; extent region kept across frames, 0 = per-frame
+//!   arena), `PSVI_RENDER_ARENA_FRAME_MIB` (512, each of the two frame regions),
 //!   `PSVI_RENDER_URGENT_FLUSH=1` (flush at every urgent label; default: flush when the intake
 //!   queue runs empty).
 //! - `PSVI_ALLOW_REAL_GPU=1` and `PSVI_SHADER_STORE` (the translator's store) are required.
@@ -47,6 +49,11 @@ pub struct RenderConfig {
     pub compile_threads: usize,
     pub record_threads: usize,
     pub arena_mib: u64,
+    /// `PSVI_RENDER_ARENA_PERSIST_MIB` (2304; 0 = per-frame arena of `arena_mib`): the arena's
+    /// extent region (guest memory kept on the GPU across frames, one place per guest byte);
+    /// the two frame regions take `PSVI_RENDER_ARENA_FRAME_MIB` (512) each.
+    pub arena_persist_mib: u64,
+    pub arena_frame_mib: u64,
     /// Seconds between screenshots (0: none). Stored in milliseconds for `Eq`.
     pub shot_seconds_ms: u64,
     pub urgent_flush: bool,
@@ -139,6 +146,8 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         compile_threads: num(&get, "PSVI_RENDER_COMPILE_THREADS", 4usize, |n| (1..=16).contains(n))?,
         record_threads: num(&get, "PSVI_RENDER_RECORD_THREADS", 4usize, |n| (1..=16).contains(n))?,
         arena_mib: num(&get, "PSVI_RENDER_ARENA_MIB", 1024u64, |n| (64..=4096).contains(n))?,
+        arena_persist_mib: num(&get, "PSVI_RENDER_ARENA_PERSIST_MIB", 2304u64, |n| *n <= 3072)?,
+        arena_frame_mib: num(&get, "PSVI_RENDER_ARENA_FRAME_MIB", 512u64, |n| (16..=1024).contains(n))?,
         shot_seconds_ms: (shot * 1000.0) as u64,
         urgent_flush: get("PSVI_RENDER_URGENT_FLUSH").as_deref() == Some("1"),
         defer,

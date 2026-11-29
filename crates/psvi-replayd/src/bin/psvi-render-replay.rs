@@ -506,11 +506,12 @@ fn perf_ctl(cmd: &str) {
 fn print_arena(s: &psvi_record::upload::ArenaStats, frame: u32) {
     let m = |b: u64| b as f64 / (1u64 << 20) as f64;
     println!(
-        "uploads frame {frame}: {:.1} MiB written by the CPU (frame region {:.1} MiB, {} new persistent copies {:.1} MiB, {} refreshed ranges {:.1} MiB staged, {:.1} MiB moved on the GPU from {} retired copies, {:.1} MiB overflow, {} resets, {} shared bindings)",
+        "uploads frame {frame}: {:.1} MiB written by the CPU (frame region {:.1} MiB, {} new extents: {:.1} MiB read from guest memory + {:.1} MiB zero, {} refreshed ranges {:.1} MiB staged, {:.1} MiB moved on the GPU from {} retired extents, {:.1} MiB overflow, {} resets, {} shared bindings)",
         m(s.upload_bytes()),
         m(s.frame_bytes),
         s.guest_new,
         m(s.guest_new_bytes),
+        m(s.zero_bytes),
         s.refreshes,
         m(s.refresh_bytes),
         m(s.migrated_bytes),
@@ -817,6 +818,7 @@ fn main() -> ExitCode {
                             .unwrap_or(2048)
                             << 20,
                         presubmit_log: out.as_ref().map(|o| o.join("presubmit.log")),
+                        presubmit_ops: flag("--presubmit-ops"),
                         record: psvi_record::RecordConfig {
                             threads: 4,
                             split_draws: 256,
@@ -858,10 +860,16 @@ fn main() -> ExitCode {
             if flag("--per-frame-arena") {
                 0
             } else {
-                mib("PSVI_RENDER_PERSIST_MIB", 3072)
+                mib("PSVI_RENDER_PERSIST_MIB", 3264)
             },
-            mib("PSVI_RENDER_FRAME_MIB", 768),
+            mib("PSVI_RENDER_FRAME_MIB", 384),
         );
+        // One arena place per physical guest byte (aliased pages under their home address);
+        // --no-alias-arena keys the arena by guest address.
+        if !flag("--no-alias-arena") {
+            r.lower
+                .set_aliases(Some(Arc::new(psvi_guestmap::alias_map(&cap))));
+        }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
         println!(
@@ -1331,10 +1339,14 @@ fn main() -> ExitCode {
         let last = r.lower.arena.take_stats();
         print_arena(&last, repeat);
         println!(
-            "arena: {} KiB in use ({} live guest copies, mode {})",
-            r.lower.arena.end() / 1024,
+            "arena: frame region {} KiB in use; {} live extents, {:.1} MiB, extent region high water {:.1} MiB (mode {}); {} alias-split bindings, {} extents retired mid-unit",
+            r.lower.arena.end().saturating_sub(r.lower.arena.frame_base()) / 1024,
             r.lower.arena.guest_copies().len(),
-            if r.lower.arena.persistent() { "persistent" } else { "per frame" }
+            r.lower.arena.extent_bytes() as f64 / 1048576.0,
+            r.lower.arena.extent_high_water() as f64 / 1048576.0,
+            if r.lower.arena.persistent() { "persistent" } else { "per frame" },
+            last.alias_split,
+            last.mid_unit_retires
         );
         println!("skipped passes (harness rule): {skipped_passes}");
         if let Some(st) = &heap_stats {

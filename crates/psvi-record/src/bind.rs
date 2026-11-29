@@ -263,7 +263,6 @@ pub fn stage_descs_with(
             m.buffers.len()
         ));
     }
-    let mut data = Vec::new();
     for (i, b) in m.buffers.iter().enumerate() {
         let idx = b.descriptor_index;
         if idx == u32::MAX {
@@ -288,22 +287,10 @@ pub fn stage_descs_with(
             // Null binding: reads zero, drops writes (size word 0).
             continue;
         }
-        // A range inside an earlier copy shares its bytes: no guest read.
-        let (off, range) = match arena.find_guest(bb.range.address, size) {
-            Some(off) => (off, size.max(16).min(arena.end().saturating_sub(off))),
-            None => {
-                data.clear();
-                data.resize(size as usize, 0);
-                if !mem.read(bb.range.address, &mut data) {
-                    out.notes.push(format!(
-                        "slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable",
-                        sb.slot, bb.range.address
-                    ));
-                }
-                let (off, range, _) = arena.put_guest(bb.range.address, &data);
-                (off, range)
-            }
-        };
+        // One place per guest byte: an offset into the arena extent holding the range
+        // (granules not yet on the GPU are read from guest memory, unreadable ones are zero).
+        // `size` is clamped to readable memory already (binding_size).
+        let (off, range, _) = arena.guest(bb.range.address, size, &mut |a, o| mem.read(a, o));
         buf_desc[idx as usize] = Some((off, range));
         out.buffers.push(BoundBuffer {
             guest: bb.range.address,
@@ -524,7 +511,6 @@ pub fn vertex_buffers(
         });
     }
     let mut out = Vec::with_capacity(nb);
-    let mut data = Vec::new();
     for b in 0..nb {
         let mut base: Option<u64> = None;
         let mut size = 0u64;
@@ -547,21 +533,15 @@ pub fn vertex_buffers(
         }
         let size = size.min(MAX_BUFFER);
         let (off, bytes, guest) = match base {
-            Some(g) if g != 0 && size != 0 && arena.find_guest(g, size).is_some() => {
-                let o = arena.find_guest(g, size).unwrap_or(0);
-                (o, size.max(16).min(arena.end().saturating_sub(o)), g)
-            }
             Some(g) if g != 0 && size != 0 => {
-                data.clear();
-                data.resize(size as usize, 0);
-                if !mem.read(g, &mut data) {
+                if mem.readable_len(g, size) < size {
                     return Err(BindError::VertexUnreadable {
                         binding: b,
                         address: g,
                         bytes: size,
                     });
                 }
-                let (o, n, _) = arena.put_guest(g, &data);
+                let (o, n, _) = arena.guest(g, size, &mut |a, o| mem.read(a, o));
                 (o, n, g)
             }
             _ => {

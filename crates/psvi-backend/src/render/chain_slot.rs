@@ -121,12 +121,18 @@ impl RenderSlot for ChainRender<'_, '_> {
                     let Some(sop) = scan.ops.get(op.id.op as usize) else {
                         continue;
                     };
-                    // One arena copy per overlapping group of the segment's buffer ranges.
+                    // The segment's buffer ranges mapped into the arena's extents first (one
+                    // GPU place per guest byte); a merge of extents flushes the open unit.
                     if !reserved {
                         reserved = true;
                         let mut ranges = Vec::new();
                         for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
                             super::Lowering::bound_ranges(seg, w, &mut ranges);
+                        }
+                        if self.renderer.lower.reserve_would_retire(&ranges)
+                            && let Some(v) = self.flush()?
+                        {
+                            self.pending_value = Some(v);
                         }
                         self.renderer
                             .lower

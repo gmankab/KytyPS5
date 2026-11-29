@@ -54,6 +54,8 @@ pub struct DeviceConfig {
     pub page_table_max: u64,
     /// Pre-submit log file (GPU rule 5), synced before every submit.
     pub presubmit_log: Option<std::path::PathBuf>,
+    /// The pre-submit log names every op of a unit (tag, kind, module ids, group counts).
+    pub presubmit_ops: bool,
 }
 
 impl Default for DeviceConfig {
@@ -63,6 +65,7 @@ impl Default for DeviceConfig {
             arena_bytes: 512 << 20,
             page_table_max: 768 << 20,
             presubmit_log: None,
+            presubmit_ops: false,
         }
     }
 }
@@ -135,6 +138,8 @@ pub struct DeviceHalf<'c> {
     /// Persistent arena: last submitted value of the frame that used each frame region.
     half_value: [u64; 2],
     persist_epoch: u64,
+    /// The arena buffer is the persistent one (extents kept across frames).
+    arena_persistent: bool,
     /// Arena generation the page table was built for.
     pt_generation: u64,
     page_table: Option<PageTable>,
@@ -186,6 +191,7 @@ impl<'c> DeviceHalf<'c> {
             arena_frame: u64::MAX,
             half_value: [0; 2],
             persist_epoch: 0,
+            arena_persistent: false,
             pt_generation: 0,
             page_table: None,
             targets: Vec::new(),
@@ -333,6 +339,7 @@ impl<'c> DeviceHalf<'c> {
         // after the frame two back completed, an emptied persistent region only after
         // everything submitted completed.
         let persistent = low.arena.capacity();
+        self.arena_persistent = persistent.is_some();
         if self.arena_frame != frame {
             match persistent {
                 None => {
@@ -787,6 +794,12 @@ impl<'c> DeviceHalf<'c> {
             unit.needs.tags.first(),
             unit.needs.tags.last()
         ));
+        if self.cfg.presubmit_ops {
+            for chunk in unit.needs.op_info.chunks(12) {
+                let l: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+                self.note(&format!("  ops {}", l.join(" ")));
+            }
+        }
         let tr = Instant::now();
         let fr = self.stage.run(
             &FrameIn {
@@ -838,19 +851,41 @@ impl<'c> DeviceHalf<'c> {
             .map(|p| p.entries.clone())
             .unwrap_or_default();
         let mut fresh = Vec::new();
+        // Extents are granule aligned (whole page-table pages). Every guest address showing a
+        // page (aliases of a canonical page) maps to its one place; a canonical page's entry
+        // wins over an alias-split extent's.
+        let aliases = low.arena.aliases().cloned();
+        let mut al: Vec<u64> = Vec::new();
         for &(a, n, o) in &copies[seen.min(copies.len())..] {
-            let (Some(p0), Some(p1)) = (PT.page_index(a), PT.page_index(a + n.max(1) - 1)) else {
-                continue;
-            };
-            for p in p0..=p1 {
-                let start = PT.guest_address(p);
-                let Some(rel) = (o + start).checked_sub(a) else {
+            let mut x = a & !(page - 1);
+            while x < a.saturating_add(n) {
+                let Some(rel) = (o + x).checked_sub(a) else {
+                    x += page;
                     continue;
                 };
-                if rel + page <= arena_size && !entries.contains_key(&p) {
-                    entries.insert(p, arena_address + rel);
-                    fresh.push(p);
+                if rel + page <= arena_size {
+                    let canonical = match &aliases {
+                        Some(m) if m.may_alias(x, page) => {
+                            m.aliases(x, &mut al);
+                            m.canonical_addr(x) == x
+                        }
+                        _ => {
+                            al.clear();
+                            al.push(x);
+                            true
+                        }
+                    };
+                    for &v in &al {
+                        let Some(p) = PT.page_index(v) else {
+                            continue;
+                        };
+                        if canonical || !entries.contains_key(&p) {
+                            entries.insert(p, arena_address + rel);
+                            fresh.push(p);
+                        }
+                    }
                 }
+                x += page;
             }
         }
         let cap_pages = self.cfg.page_table_max / 8;
@@ -910,7 +945,8 @@ impl<'c> DeviceHalf<'c> {
 
     /// The open frame's device arena (`None`: no arena of `frame` yet).
     pub fn arena_access(&mut self, frame: u64) -> Option<DeviceArena<'_, 'c>> {
-        if self.arena_frame != frame {
+        // The persistent arena outlives frames (reads wait for all submitted work first).
+        if self.arena_frame != frame && !self.arena_persistent {
             return None;
         }
         let ctx = self.ctx;

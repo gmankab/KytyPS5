@@ -99,7 +99,56 @@ impl TraceHost {
         // The trace's memory is immutable: the renderer's write-backs (deferred resolve) are
         // laid over it instead.
         m.enable_overlay();
+        // CPU writes are the trace's page versions: the bytes each delta changed.
+        let sched = std::sync::Arc::new(self.write_schedule());
+        m.set_write_source(Box::new(move |after, upto, out| {
+            let i = sched.partition_point(|w| w.0 <= after);
+            for &(seq, a, n) in &sched[i..] {
+                if seq > upto {
+                    break;
+                }
+                let b = a + u64::from(n);
+                match out.last_mut() {
+                    Some(l) if l.1 >= a && l.0 <= a => l.1 = l.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+        }));
         m
+    }
+
+    /// Every page version of the trace as the byte runs it changed: (seq, address, bytes),
+    /// sorted by seq (runs closer than 64 bytes merged).
+    pub fn write_schedule(&self) -> Vec<(u64, u64, u32)> {
+        let t = &self.trace;
+        let mut out = Vec::new();
+        for i in 0..t.num_deltas() {
+            let Some(d) = t.delta_entry(i) else { continue };
+            let (Ok(prev), Ok(cur)) = (
+                t.memory_at(d.seq.saturating_sub(1)).page(d.page),
+                t.memory_at(d.seq).page(d.page),
+            ) else {
+                continue;
+            };
+            let mut j = 0usize;
+            while j < cur.len() {
+                if prev.get(j) == Some(&cur[j]) {
+                    j += 1;
+                    continue;
+                }
+                let (s0, mut last) = (j, j);
+                while j < cur.len() && j - last < 64 {
+                    if prev.get(j) != Some(&cur[j]) {
+                        last = j;
+                    }
+                    j += 1;
+                }
+                out.push((d.seq, d.page + s0 as u64, (last + 1 - s0) as u32));
+                j = last + 1;
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The trace's intake events in order, as the replay server feeds them.

@@ -285,6 +285,17 @@ impl Runtime {
             .is_some()
             .then(|| coh_audit::CohAudit::start(cfg.coherence, drive.clone()).map(Arc::new))
             .flatten();
+        // Live CPU-write detection (coherence modes 2-4) feeds the renderer's arena, texture
+        // cache and resolve's GPU-written set, unless the host brought its own source (a trace
+        // replay's page versions).
+        #[cfg(target_os = "linux")]
+        if let Some(c) = &coh
+            && cfg.coherence >= 2
+            && !mem.has_write_source()
+        {
+            let sh = Arc::clone(&c.shared);
+            mem.set_write_source(Box::new(move |_, _, out| out.extend(sh.take_written())));
+        }
         let cfg_drive = cfg.mode == Mode::Drive;
         let w = Worker {
             cfg,

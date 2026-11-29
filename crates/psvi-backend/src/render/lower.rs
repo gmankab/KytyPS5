@@ -267,6 +267,8 @@ struct Prep {
     heap: bool,
     /// Colour targets with DCC: (slot, metadata address, clear words).
     dcc: Vec<(u8, u64, u64)>,
+    /// Module ids per stage slot (pre-submit log).
+    modules: [u64; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -311,6 +313,35 @@ pub struct UnitNeeds {
     pub readbacks: Vec<(u32, u32, u8, u64)>,
     /// Caller tags of the rendered ops, in order (pre-submit log, reports).
     pub tags: Vec<u64>,
+    /// Per rendered op (pre-submit log): tag, module ids per stage slot, compute, indirect
+    /// (through the guard), direct group counts / draw count.
+    pub op_info: Vec<OpInfo>,
+}
+
+/// One rendered op of a unit, as the pre-submit log names it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpInfo {
+    pub tag: u64,
+    pub modules: [u64; 4],
+    pub compute: bool,
+    pub indirect: bool,
+    pub dims: [u32; 3],
+}
+
+impl std::fmt::Display for OpInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.tag, if self.compute { "cs" } else { "gfx" })?;
+        for m in self.modules.iter().filter(|m| **m != 0) {
+            write!(f, ":{m:016x}")?;
+        }
+        if self.indirect {
+            write!(f, ":ind")
+        } else if self.compute {
+            write!(f, ":{}x{}x{}", self.dims[0], self.dims[1], self.dims[2])
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Push dwords 0..5 that need a device address.
@@ -546,6 +577,15 @@ impl Lowering {
     /// [`ARENA_PERSIST_BYTES`] / [`ARENA_FRAME_BYTES`] are the intended sizes).
     pub fn configure_arena(&mut self, persist_bytes: u64, frame_bytes: u64) {
         debug_assert!(self.arena.end() == 0 && self.arena.guest_copies().is_empty());
+        // One device buffer: it must stay under the device's 4 GiB buffer limit (RADV
+        // maxBufferSize 0xfffffffc); the extent region gives way.
+        const MAX: u64 = (4 << 30) - (64 << 20);
+        let frame_bytes = frame_bytes.min(MAX / 4);
+        let persist_bytes = if persist_bytes == 0 {
+            0
+        } else {
+            persist_bytes.min(MAX - 2 * frame_bytes)
+        };
         self.arena = Arena::with_regions(256, persist_bytes, frame_bytes);
     }
 
@@ -600,15 +640,26 @@ impl Lowering {
     /// (offline: of the whole window). Returns (copies, bytes).
     pub fn reserve_ranges(&mut self, ranges: &mut [(u64, u64)], mem: &dyn GuestRead) -> (usize, u64) {
         self.refresh_arena(mem);
-        // Groups over the per-binding cap are left to the bindings (the harness's rule).
+        self.arena.unit_open = !self.preps.is_empty();
         let r = self.arena.reserve_union(
             ranges,
-            psvi_record::bind::MAX_UNION,
             |a, n| mem.readable_len(a, n.min(psvi_record::bind::MAX_BUFFER)),
             |a, out| mem.read(a, out),
         );
         self.queue_arena_copies();
         r
+    }
+
+    /// Would mapping these guest ranges merge or grow an arena extent? A host flushes the open
+    /// unit first when it would and ops are prepared (page-table readers earlier in the unit
+    /// must not see the merged extent before its bytes moved over).
+    pub fn reserve_would_retire(&mut self, ranges: &[(u64, u64)]) -> bool {
+        !self.preps.is_empty() && self.arena.would_retire(ranges)
+    }
+
+    /// The memory identity of guest addresses (aliased pages share one arena place).
+    pub fn set_aliases(&mut self, aliases: Option<std::sync::Arc<psvi_ir::alias::AliasMap>>) {
+        self.arena.set_aliases(aliases);
     }
 
     /// Re-reads guest bytes reported changed under live arena copies (before the next op).
@@ -667,6 +718,12 @@ impl Lowering {
     pub fn memory_changed(&mut self, lo: u64, hi: u64) {
         self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
         self.arena.memory_changed(lo, hi);
+    }
+
+    /// Guest memory `[lo, hi)` now holds bytes read back from the arena (deferred resolve):
+    /// cached textures over it are read again; the arena already holds the bytes.
+    pub fn gpu_bytes_in_guest(&mut self, lo: u64, hi: u64) {
+        self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
     }
 
     /// Texture addresses some op binds directly (heap rank 1).
@@ -924,6 +981,7 @@ impl Lowering {
         }
         // Lowering works on copies; on refusal the arena/texture growth is rolled back.
         self.refresh_arena(mem);
+        self.arena.unit_open = !self.preps.is_empty();
         let mark = (self.arena.bytes.len(), self.guard_slots);
         let r = self.prepare(op, &w, mem, modules, pipelines, seeds);
         // Copies the op's bindings caused (retired copies moved over) go before it either way.
@@ -1210,6 +1268,7 @@ impl Lowering {
             planes,
             targets: tset,
             heap: uses_heap,
+            modules: stage_ids,
             dcc: if compute {
                 Vec::new()
             } else {
@@ -2838,6 +2897,13 @@ impl Lowering {
                 );
             }
             out.ops += 1;
+            needs.op_info.push(OpInfo {
+                tag: p.tag,
+                modules: p.modules,
+                compute: p.compute,
+                indirect: p.guard.is_some(),
+                dims: p.dispatch.unwrap_or([0; 3]),
+            });
             needs.tags.push(p.tag);
             self.rendered_tags.push(p.tag);
         }

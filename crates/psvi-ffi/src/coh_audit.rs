@@ -203,6 +203,31 @@ pub struct CohShared {
     fault_ns_max: AtomicU64,
     /// Alias address of the page currently marked class E (0 = none).
     e_alias: Arc<AtomicU64>,
+    /// Guest ranges the CPU wrote (dirty runs of each frame, declared writes), drained by the
+    /// live renderer ([`Self::take_written`]); bounded (overflow collapses to one range).
+    written: Mutex<Vec<(u64, u64)>>,
+}
+
+impl CohShared {
+    /// The CPU-written ranges collected since the last call.
+    pub fn take_written(&self) -> Vec<(u64, u64)> {
+        self.written
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default()
+    }
+
+    fn add_written(&self, r: impl IntoIterator<Item = Range<u64>>) {
+        if let Ok(mut w) = self.written.lock() {
+            w.extend(r.into_iter().map(|r| (r.start, r.end)));
+            if w.len() > 1 << 20 {
+                let lo = w.iter().map(|x| x.0).min().unwrap_or(0);
+                let hi = w.iter().map(|x| x.1).max().unwrap_or(0);
+                w.clear();
+                w.push((lo, hi));
+            }
+        }
+    }
 }
 
 impl CohShared {
@@ -624,6 +649,11 @@ impl State {
         t.tracked_bytes = d.tracked_bytes().0;
         let a0 = Instant::now();
         let runs = d.last_runs().to_vec();
+        // For the live renderer: what the CPU wrote this frame.
+        self.shared.add_written(runs.iter().cloned());
+        if self.mode >= 3 {
+            self.shared.add_written(locks.iter().map(|l| l.range.clone()));
+        }
         match self.mode {
             1 | 2 => self.split_runs(&runs, t),
             _ => self.audit(&runs, &locks, t),

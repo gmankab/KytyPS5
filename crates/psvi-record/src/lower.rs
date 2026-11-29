@@ -279,14 +279,13 @@ pub fn mesh_indices(
         .and_then(|x| x.checked_add(3))
         .ok_or_else(|| LowerError::Memory(format!("mesh index range {address:#x} overflows")))?
         & !3;
-    let mut raw = vec![0u8; (end - begin).max(4) as usize];
-    if !mem.read(begin, &mut raw) {
+    let n = (end - begin).max(4);
+    if mem.readable_len(begin, n) < n {
         return Err(LowerError::Memory(format!(
-            "mesh index buffer {address:#x}+{:#x} unreadable",
-            raw.len()
+            "mesh index buffer {address:#x}+{n:#x} unreadable"
         )));
     }
-    let (off, _, _) = arena.put_guest(begin, &raw);
+    let (off, _, _) = arena.guest(begin, n, &mut |a, o| mem.read(a, o));
     Ok(off + (address & 3))
 }
 
@@ -411,14 +410,13 @@ pub fn indirect_source(
             "indirect record at {address:#x} is not dword aligned"
         )));
     }
-    let mut raw = [0u8; 20];
-    let len = len.min(raw.len());
-    if !mem.read(address, &mut raw[..len]) {
+    let len = len.min(20) as u64;
+    if mem.readable_len(address, len) < len {
         return Err(LowerError::Memory(format!(
             "indirect record at {address:#x} unreadable"
         )));
     }
-    let (off, _, _) = arena.put_guest(address, &raw[..len]);
+    let (off, _, _) = arena.guest(address, len, &mut |a, o| mem.read(a, o));
     if off % 4 != 0 {
         return Err(LowerError::Memory(format!(
             "indirect record at {address:#x}: arena copy not dword aligned"
