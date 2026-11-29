@@ -306,6 +306,16 @@ pub enum Op {
         packet: u64,
         op: u32,
     },
+    /// COPY_DATA with every field the command processor needs (no packet re-read later).
+    CopyData {
+        packet: u64,
+        src_sel: u8,
+        dst_sel: u8,
+        src: u64,
+        dst: u64,
+        /// The control dword (COUNT_SEL bit 16: 64-bit copy, ...).
+        control: u32,
+    },
     /// The fast path does not handle this: the raw packet range `[packet, packet + 4*dwords)`
     /// goes to the safe lane.
     Unsupported {
@@ -327,6 +337,7 @@ impl Op {
             | Op::PfpSyncMe { packet }
             | Op::WriteData { packet, .. }
             | Op::DmaData { packet, .. }
+            | Op::CopyData { packet, .. }
             | Op::Flip { packet, .. }
             | Op::WaitFlipDone { packet, .. }
             | Op::QueueReset { packet, .. }
@@ -352,6 +363,7 @@ impl Op {
             Op::PfpSyncMe { .. } => "pfp-sync-me",
             Op::WriteData { .. } => "write-data",
             Op::DmaData { .. } => "dma-data",
+            Op::CopyData { .. } => "copy-data",
             Op::Flip { .. } => "flip",
             Op::WaitFlipDone { .. } => "wait-flip-done",
             Op::QueueReset { .. } => "queue-reset",

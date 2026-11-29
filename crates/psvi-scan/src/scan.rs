@@ -1702,7 +1702,22 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
             Packet::MemSemaphore { .. } => {
                 self.unsupported(addr, size, UnsupportedReason::MemSemaphore)
             }
-            Packet::CopyData { .. } => self.unsupported(addr, size, UnsupportedReason::CopyData),
+            Packet::CopyData {
+                src_sel,
+                dst_sel,
+                src,
+                dst,
+                control,
+            } => {
+                self.out.ops.push(Op::CopyData {
+                    packet: addr,
+                    src_sel: src_sel as u8,
+                    dst_sel: dst_sel as u8,
+                    src,
+                    dst,
+                    control,
+                });
+            }
             Packet::GetLodStats { .. } => {
                 self.unsupported(addr, size, UnsupportedReason::GetLodStats)
             }

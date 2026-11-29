@@ -821,6 +821,14 @@ impl ResolvedSegment {
                 }),
                 None,
             ),
+            Op::CopyData {
+                src_sel,
+                dst_sel,
+                src,
+                dst,
+                control,
+                ..
+            } => copy_data(src_sel, dst_sel, src, dst, control),
             Op::Flip {
                 handle,
                 buffer_index,
@@ -939,6 +947,72 @@ impl ResolvedSegment {
 /// Keeps the scan reason type reachable for producers that still use it.
 pub fn scan_reason(r: UnsupportedReason) -> SafeReason {
     r.into()
+}
+
+/// COPY_DATA as the reference command processor executes it (`pm4Handlers.cpp:647-681`): a
+/// reference-clock source writes the GPU clock (4 or 8 bytes), other sources map onto DMA_DATA
+/// selectors (memory 3, GDS 1, immediate 2); anything else is unsupported.
+fn copy_data(
+    src_sel: u8,
+    dst_sel: u8,
+    src: u64,
+    dst: u64,
+    control: u32,
+) -> (ResolvedKind, Option<SafeReason>) {
+    let bytes = if (control >> 16) & 1 != 0 { 8u32 } else { 4 };
+    let unsupported = (
+        ResolvedKind::Unsupported {
+            dwords: 6,
+            reason: SafeReason::CopyData,
+        },
+        Some(SafeReason::CopyData),
+    );
+    let clock_dst = match src_sel {
+        9 => Some(2),
+        18 => Some(4),
+        _ => None,
+    };
+    if let Some(want) = clock_dst {
+        if dst_sel != want || dst == 0 || dst & u64::from(bytes - 1) != 0 {
+            return unsupported;
+        }
+        return (
+            ResolvedKind::MemWrite(MemWrite {
+                dst,
+                bytes,
+                source: MemWriteSource::GpuClock,
+                dst_sel,
+                src_sel,
+                control,
+            }),
+            None,
+        );
+    }
+    let dma_src = match src_sel {
+        2 | 4 | 5 => 3,
+        3 | 6 | 7 => 1,
+        10 | 11 => 2,
+        _ => return unsupported,
+    };
+    let dma_dst = match dst_sel {
+        2 | 4 => 3,
+        6 => 1,
+        _ => return unsupported,
+    };
+    if dma_src == 2 && bytes == 8 {
+        return unsupported;
+    }
+    (
+        ResolvedKind::MemWrite(MemWrite {
+            dst,
+            bytes,
+            source: MemWriteSource::Copy { src },
+            dst_sel: dma_dst,
+            src_sel: dma_src,
+            control,
+        }),
+        None,
+    )
 }
 
 #[cfg(test)]

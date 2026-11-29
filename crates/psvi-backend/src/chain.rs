@@ -4,13 +4,17 @@
 //! Scan and plan are this crate's own stages. Resolve, record and submit are trait objects
 //! ([`ResolveSlot`], [`RecordSlot`], [`SubmitSlot`]) supplied by the host or by a feature, so
 //! the backend does not depend on their implementations (the translator in particular lives in
-//! the host process, B3). Complete is the label table of `psvi-sync` driven by the host's
-//! [`GuestSync`], plus [`RetireHook`]s for deferred GPU-object destruction (the compile
-//! service's `seal_retired` / `retire_before`).
+//! the host process, B3). Complete is [`crate::complete::CompleteStage`], the one completion
+//! executor: every non-draw op (labels of both widths, drains, command-stream memory writes,
+//! events, flips) runs in op order once the GPU reached the completion value of the batch that
+//! holds it (memory writes therefore land before later labels), from data captured at scan
+//! time (no released packet is read again). [`RetireHook`]s defer GPU-object destruction (the
+//! compile service's `seal_retired` / `retire_before`).
 //!
-//! Frames: ops are planned per frame, the frame of an op being its [`psvi_ir::OpId::frame`]
-//! (the flip packet ends a frame). A frame is planned when the first op of the next frame
-//! arrives, or on [`Chain::finish`].
+//! Planning units: ops are planned, recorded and submitted per released batch (one intake
+//! event's segments, [`ChainConfig::plan_per_frame`] off), and always at a frame boundary (the
+//! frame of an op is its [`psvi_ir::OpId::frame`]; the flip packet ends a frame), so labels do
+//! not wait a frame for the next frame to start. [`Chain::finish`] plans what is left.
 
 use crate::Error;
 use crate::labels::{self, BatchActions};
@@ -18,13 +22,15 @@ use crate::lane::{LaneOp, SafeLane, safe_lane};
 use crate::plan_adapter::{AdapterStats, PlanAdapter};
 use crate::stage::{Stage, StageCx};
 use crate::stages::{IntakeStage, ScanStage, ScanStageConfig};
-use psvi_host::{GuestSync, IntakeEvent};
+use crate::complete::{CompleteHost, CompleteStage};
+use psvi_host::IntakeEvent;
 use psvi_ir::plan::input::{HostAction, PlanInput};
 use psvi_ir::plan::output::{Plan, PlanStats};
 use psvi_ir::resolved::{ResolvedKind, ResolvedSegment, ShaderWork};
-use psvi_ir::{SafeReason, SegmentOutput, Span32};
-use psvi_sync::{LabelTable, LabelTableConfig};
+use psvi_ir::{Op, OpId, SafeReason, SegmentOutput, Span32};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// The resolve stage as the backend sees it: scan segment in, resolved segment out (every op).
@@ -161,6 +167,22 @@ pub struct ChainConfig {
     pub check: bool,
     /// Keep each frame's plan input and plan (tests, `--stage` dumps).
     pub keep_frames: bool,
+    /// Plan only at frame boundaries (the old behaviour; labels lag a frame): off = plan per
+    /// released batch.
+    pub plan_per_frame: bool,
+}
+
+/// A non-draw op waiting for its batch's completion: everything the complete stage needs,
+/// captured at scan/resolve time.
+#[derive(Clone, Debug)]
+struct HostOp {
+    queue: u32,
+    packet: u64,
+    kind: ResolvedKind,
+    /// The scan op (interrupt selectors).
+    op: Option<Op>,
+    /// Payload words the kind's spans index.
+    words: Vec<u32>,
 }
 
 /// Planner switches that are plain data (mirrors `psvi_plan::Config` defaults).
@@ -180,7 +202,6 @@ pub struct Chain<'h> {
     checker: Option<psvi_plan::Checker>,
     record: Option<Box<dyn RecordSlot + 'h>>,
     submit: Option<Box<dyn SubmitSlot + 'h>>,
-    labels: Arc<LabelTable>,
     retire: Vec<Arc<dyn RetireHook + 'h>>,
     cfg: ChainConfig,
     frame: Option<u32>,
@@ -189,10 +210,12 @@ pub struct Chain<'h> {
     resolved: ResolvedSegment,
     /// Kept frames (with `keep_frames`).
     pub kept: Vec<(PlanInput, Plan)>,
-    /// Memory writes waiting for completion: completion value, write, `Data` payload.
-    pending_writes: Vec<(u64, psvi_ir::resolved::MemWrite, Vec<u32>)>,
-    /// Executes due memory writes for hosts with guest memory access ([`Chain::complete_with`]).
-    complete: crate::complete::CompleteStage,
+    /// Non-draw ops of the planning unit not yet scheduled, by op id.
+    host_ops: FxHashMap<OpId, HostOp>,
+    /// Scheduled non-draw ops in op order with the completion value of their batch.
+    due: VecDeque<(u64, HostOp)>,
+    /// The one completion executor.
+    complete: CompleteStage,
     report: ChainReport,
 }
 
@@ -215,7 +238,6 @@ impl<'h> Chain<'h> {
             checker: cfg.check.then(|| psvi_plan::Checker::new(wildcard)),
             record: None,
             submit: None,
-            labels: Arc::new(LabelTable::new(LabelTableConfig::default())),
             retire: Vec::new(),
             cfg,
             frame: None,
@@ -223,8 +245,9 @@ impl<'h> Chain<'h> {
             plan: Plan::default(),
             resolved: ResolvedSegment::default(),
             kept: Vec::new(),
-            pending_writes: Vec::new(),
-            complete: crate::complete::CompleteStage::default(),
+            host_ops: FxHashMap::default(),
+            due: VecDeque::new(),
+            complete: CompleteStage::default(),
             report: ChainReport::default(),
         }
     }
@@ -244,11 +267,6 @@ impl<'h> Chain<'h> {
         self
     }
 
-    /// The label table the complete stage drives.
-    pub fn label_table(&self) -> &Arc<LabelTable> {
-        &self.labels
-    }
-
     pub fn report(&self) -> &ChainReport {
         &self.report
     }
@@ -265,6 +283,10 @@ impl<'h> Chain<'h> {
             for s in &segs {
                 self.segment(cx, s)?;
             }
+            // A released batch is a planning unit (labels flow per release, D2).
+            if !self.cfg.plan_per_frame && !segs.is_empty() {
+                self.finish_frame()?;
+            }
         }
         Ok(())
     }
@@ -279,6 +301,19 @@ impl<'h> Chain<'h> {
         let mut start = 0;
         for i in 0..out.ops.len() {
             let op = out.ops[i];
+            if !op.kind.is_shader_work() {
+                let (kind, words) = own_words(&out, op.kind);
+                self.host_ops.insert(
+                    op.id,
+                    HostOp {
+                        queue: out.queue,
+                        packet: op.packet,
+                        kind,
+                        op: seg.ops.get(op.id.op as usize).copied(),
+                        words,
+                    },
+                );
+            }
             if let Some(reason) = op.safe {
                 let host = match op.kind {
                     ResolvedKind::Unsupported { dwords, .. } => HostAction::RawRange { dwords },
@@ -341,32 +376,35 @@ impl<'h> Chain<'h> {
             })?,
             None => Vec::new(),
         };
+        // (first plan-input op index of a batch's labels, completion value) in batch order.
+        let mut label_values: Vec<(u32, u64)> = Vec::new();
+        let mut last_value = 0u64;
         for (bi, b) in self.plan.batches.iter().enumerate() {
             let rb = recorded.iter().find(|r| r.batch as usize == bi);
-            let actions: BatchActions = match (self.submit.as_mut(), rb) {
+            let v = match (self.submit.as_mut(), rb) {
                 (Some(s), Some(rb)) => {
-                    let v = s.submit(rb)?;
-                    for h in &self.retire {
-                        h.seal_retired(v);
-                    }
                     fr.submitted_batches += 1;
-                    let a = labels::schedule_batch(&self.labels, v, &self.input, &self.plan, b)
-                        .map_err(|e| stage_err("submit", e.to_string()))?;
-                    let words = &self.input.words;
-                    self.pending_writes.extend(a.mem_writes.iter().map(|m| {
-                        let payload = match m.source {
-                            psvi_ir::resolved::MemWriteSource::Data(s) => s.get(words).to_vec(),
-                            _ => Vec::new(),
-                        };
-                        (v, *m, payload)
-                    }));
-                    a
+                    s.submit(rb)?
                 }
-                _ => labels::batch_actions(&self.input, &self.plan, b),
+                // Nothing submitted (no GPU): complete at once.
+                _ => last_value,
             };
+            last_value = last_value.max(v);
+            let s0 = b.labels_start as usize;
+            for &op in self.plan.labels.get(s0..s0 + b.labels_len as usize).unwrap_or(&[]) {
+                label_values.push((op, last_value));
+            }
+            let actions: BatchActions = labels::batch_actions(&self.input, &self.plan, b);
             fr.label_writes += actions.labels.len() as u32;
             fr.mem_writes += actions.mem_writes.len() as u32;
         }
+        // Objects dropped while recording the unit may be used by any of its batches.
+        if fr.submitted_batches > 0 {
+            for h in &self.retire {
+                h.seal_retired(last_value);
+            }
+        }
+        self.schedule_host_ops(&label_values, last_value);
         self.report.frames.push(fr);
         self.report.adapter = self.adapter.stats.clone();
         if self.cfg.keep_frames {
@@ -378,20 +416,46 @@ impl<'h> Chain<'h> {
         Ok(())
     }
 
-    /// Plans the last (partial) frame.
+    /// Plans the last (partial) unit.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.finish_frame()
     }
 
-    /// The complete stage for a host with guest memory access: GPU work up to `reached` is
-    /// done. Writes due labels through the host, performs due memory writes through
-    /// [`crate::complete::CompleteStage`] (WRITE_DATA / DMA / COPY_DATA / timestamps / GDS as
-    /// the reference CP) and runs the retire hooks. Returns the label writes issued.
-    pub fn complete_with(&mut self, reached: u64, host: &dyn crate::complete::CompleteHost) -> usize {
-        let n = self.labels.apply_through_host(reached, host);
-        let due = self.pending_writes.partition_point(|(v, _, _)| *v <= reached);
-        for (_, m, words) in self.pending_writes.drain(..due) {
-            self.complete.mem_write_now(host, 0, m, &words);
+    /// Schedules the unit's non-draw ops in op order: each completes with the first batch whose
+    /// labels include an op at or after it (a conservative, non-decreasing value), the rest
+    /// with the unit's last batch.
+    fn schedule_host_ops(&mut self, label_values: &[(u32, u64)], last_value: u64) {
+        let mut p = 0usize;
+        for (k, m) in self.input.meta.iter().enumerate() {
+            let Some(h) = self.host_ops.remove(&m.id) else {
+                continue;
+            };
+            while p < label_values.len() && (label_values[p].0 as usize) < k {
+                p += 1;
+            }
+            let v = label_values.get(p).map_or(last_value, |l| l.1);
+            self.due.push_back((v, h));
+        }
+        let mut rest: Vec<(OpId, HostOp)> = self.host_ops.drain().collect();
+        rest.sort_by_key(|(id, _)| (id.segment, id.op));
+        for (_, h) in rest {
+            self.due.push_back((last_value, h));
+        }
+    }
+
+    /// The complete stage: GPU work up to `reached` is done. Executes every due non-draw op in
+    /// op order through [`CompleteStage`] (labels of both widths with wake, drains, memory
+    /// writes, events, flips) and runs the retire hooks. Returns the ops executed.
+    pub fn complete(&mut self, reached: u64, host: &dyn CompleteHost) -> usize {
+        let mut n = 0;
+        while self.due.front().is_some_and(|(v, _)| *v <= reached) {
+            let Some((_, h)) = self.due.pop_front() else { break };
+            if matches!(h.kind, ResolvedKind::Wait(_) | ResolvedKind::WaitFlipDone { .. }) {
+                // GPU-side in a planned batch (the plan orders them); nothing to do here.
+                continue;
+            }
+            let _ = self.complete.execute(host, h.queue, &h.words, h.packet, h.kind, h.op.as_ref());
+            n += 1;
         }
         for h in &self.retire {
             h.retire_before(reached);
@@ -399,31 +463,24 @@ impl<'h> Chain<'h> {
         n
     }
 
-    /// The complete stage's counters ([`Chain::complete_with`]).
+    /// The complete stage's counters.
     pub fn complete_stats(&self) -> &crate::complete::CompleteStats {
         &self.complete.stats
     }
+}
 
-    /// The complete stage for a host that can only write labels: as [`Chain::complete_with`],
-    /// but due memory writes cannot be performed and go to the safe lane (counted).
-    pub fn complete(&mut self, reached: u64, host: &dyn GuestSync) -> usize {
-        let n = self.labels.apply_through_host(reached, host);
-        let due = self.pending_writes.partition_point(|(v, _, _)| *v <= reached);
-        for (_, m, _) in self.pending_writes.drain(..due) {
-            safe_lane(
-                &mut self.report.lane,
-                &LaneOp {
-                    id: psvi_ir::OpId::default(),
-                    packet: 0,
-                    reason: SafeReason::MemWriteUnsupported,
-                    host: HostAction::MemWrite(m),
-                },
-            );
+/// A resolved kind with the payload words its spans index, re-based to its own vector.
+fn own_words(seg: &ResolvedSegment, kind: ResolvedKind) -> (ResolvedKind, Vec<u32>) {
+    match kind {
+        ResolvedKind::MemWrite(mut m) => {
+            if let psvi_ir::resolved::MemWriteSource::Data(sp) = m.source {
+                let w = sp.get(&seg.words).to_vec();
+                m.source = psvi_ir::resolved::MemWriteSource::Data(Span32::new(0, w.len() as u32));
+                return (ResolvedKind::MemWrite(m), w);
+            }
+            (ResolvedKind::MemWrite(m), Vec::new())
         }
-        for h in &self.retire {
-            h.retire_before(reached);
-        }
-        n
+        k => (k, Vec::new()),
     }
 }
 
@@ -489,20 +546,6 @@ mod tests {
             0
         }
     }
-    #[derive(Default)]
-    struct Guest(Mutex<Vec<(u64, u64)>>);
-    impl GuestSync for Guest {
-        fn write_label(&self, a: u64, v: u64) -> Result<(), psvi_host::MemError> {
-            self.0.lock().unwrap().push((a, v));
-            Ok(())
-        }
-        fn write_label32(&self, a: u64, v: u32) -> Result<(), psvi_host::MemError> {
-            self.0.lock().unwrap().push((a, u64::from(v)));
-            Ok(())
-        }
-        fn wake(&self, _: u64) {}
-    }
-
     #[test]
     fn frames_flow_to_submit_and_labels_complete_through_the_host() {
         let hook = Arc::new(Hook::default());
@@ -529,16 +572,21 @@ mod tests {
         assert!(r.frames[0].submitted_batches >= 1);
         assert_eq!(r.adapter.presents, 2);
         assert!(hook.0.load(Ordering::Relaxed) >= 2);
-        let g = Guest::default();
-        let n = c.complete(u64::MAX >> 1, &g);
-        assert_eq!(n, 1, "coalesced to the newest value per address");
-        assert_eq!(*g.0.lock().unwrap(), vec![(0xE000, 2)]);
+        let g = Mem::default();
+        // Nothing before the GPU reached the batches.
+        assert_eq!(c.complete(0, &g), 0);
+        c.complete(u64::MAX >> 1, &g);
+        let mut b = [0u8; 8];
+        crate::complete::CompleteHost::read(&g, 0xE000, &mut b).unwrap();
+        assert_eq!(u64::from_le_bytes(b), 2, "labels in op order, the newest last");
+        assert_eq!(c.complete_stats().labels64, 2);
+        assert_eq!(c.complete_stats().flips, 2);
         assert_eq!(hook.1.load(Ordering::Relaxed), u64::MAX >> 1);
     }
 
     #[derive(Default)]
     struct Mem(Mutex<std::collections::BTreeMap<u64, u8>>);
-    impl GuestSync for Mem {
+    impl psvi_host::GuestSync for Mem {
         fn write_label(&self, a: u64, v: u64) -> Result<(), psvi_host::MemError> {
             crate::complete::CompleteHost::write(self, a, &v.to_le_bytes())
         }
@@ -595,7 +643,7 @@ mod tests {
         c.finish().unwrap();
         assert_eq!(c.report().frames[0].mem_writes, 1);
         let host = Mem::default();
-        c.complete_with(u64::MAX >> 1, &host);
+        c.complete(u64::MAX >> 1, &host);
         let mut b = [0u8; 8];
         crate::complete::CompleteHost::read(&host, 0x7000, &mut b).unwrap();
         assert_eq!(b, [0x11, 0, 0, 0, 0x22, 0, 0, 0]);

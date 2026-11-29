@@ -148,6 +148,9 @@ pub struct CompleteStage {
     /// (segment, op) of the op that returned `Blocked` last: a later run starting there is a
     /// retry.
     blocked_at: Option<(u32, usize)>,
+    /// `run_scan`'s conversion of the segment it runs (by segment sequence number).
+    converted: ResolvedSegment,
+    converted_seq: Option<u32>,
     pub stats: CompleteStats,
 }
 
@@ -166,6 +169,8 @@ impl CompleteStage {
             last64: Default::default(),
             scratch: Vec::new(),
             blocked_at: None,
+            converted: ResolvedSegment::default(),
+            converted_seq: None,
             stats: CompleteStats::default(),
         }
     }
@@ -194,9 +199,6 @@ impl CompleteStage {
         Step::Done
     }
 
-    /// Null rendering without a resolve stage: executes ops `from..` of the scan output
-    /// directly (the same conversion as `ResolvedSegment::push_scan_op`, without op ids, so it
-    /// stays linear in the segment length).
     /// Performs one memory write of a completed batch (the chain's complete slot): `words` is
     /// the payload of a `Data` source (its span is ignored). No scan op: interrupt selector 0.
     pub fn mem_write_now(&mut self, host: &dyn CompleteHost, queue: u32, m: MemWrite, words: &[u32]) {
@@ -208,28 +210,51 @@ impl CompleteStage {
         self.stats.ops += 1;
     }
 
+    /// Null rendering without a resolve stage: executes ops `from..` of the scan output, through
+    /// the contract's conversion (`ResolvedSegment::push_scan_op_id`; one conversion per segment).
     pub fn run_scan(&mut self, host: &dyn CompleteHost, scan: &SegmentOutput, from: usize) -> Step {
-        let queue = scan.segment.queue;
-        let seg = scan.segment.seq;
-        for (i, op) in scan.ops.iter().enumerate().skip(from) {
-            let Some((kind, words)) = scan_kind(scan, op) else {
-                continue;
-            };
-            let words: &[u32] = words.unwrap_or(&[]);
-            let kind = match kind {
-                ResolvedKind::MemWrite(mut m) => {
-                    if let MemWriteSource::Data(_) = m.source {
-                        m.source = MemWriteSource::Data(psvi_ir::Span32::new(0, words.len() as u32));
-                    }
-                    ResolvedKind::MemWrite(m)
+        // One conversion per segment (resumes after a block reuse it); draws and dispatches
+        // become empty work so resolved index == scan index.
+        if self.converted_seq != Some(scan.segment.seq) || self.converted.ops.len() != scan.ops.len()
+        {
+            let mut c = std::mem::take(&mut self.converted);
+            c.begin(scan);
+            for (i, (op, id)) in scan.ops.iter().zip(scan.op_ids()).enumerate() {
+                if !c.push_scan_op_id(scan, i, id) {
+                    let w = psvi_ir::resolved::ShaderWork {
+                        snapshot: Default::default(),
+                        stages: psvi_ir::Span32::EMPTY,
+                        accesses: psvi_ir::Span32::EMPTY,
+                        uploads: psvi_ir::Span32::EMPTY,
+                        indirect: None,
+                        targets: None,
+                        state: None,
+                    };
+                    c.push_op(id, op.packet(), ResolvedKind::Draw(w), &[]);
                 }
-                k => k,
-            };
-            if let Some(step) = self.exec(host, queue, seg, words, i, from, op.packet(), kind, Some(op)) {
-                return step;
             }
+            self.converted = c;
+            self.converted_seq = Some(scan.segment.seq);
         }
-        Step::Done
+        let res = std::mem::take(&mut self.converted);
+        let step = self.run(host, scan, &res, from);
+        self.converted = res;
+        step
+    }
+
+    /// Executes one resolved op of a completed batch (the chain's complete slot): `words` holds
+    /// its payload (the op's spans index it), `sop` is its scan op (interrupt selectors). Waits
+    /// are not expected here (they are GPU-side in a planned batch); a blocking one is reported.
+    pub fn execute(
+        &mut self,
+        host: &dyn CompleteHost,
+        queue: u32,
+        words: &[u32],
+        packet: u64,
+        kind: ResolvedKind,
+        sop: Option<&Op>,
+    ) -> Option<Step> {
+        self.exec(host, queue, u32::MAX, words, 0, 1, packet, kind, sop)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -298,7 +323,7 @@ impl CompleteStage {
                         });
                     }
                 }
-                ResolvedKind::Unsupported { .. } => self.unsupported(host, packet),
+                ResolvedKind::Unsupported { .. } => self.unsupported(),
                 ResolvedKind::CacheAction { .. }
                 | ResolvedKind::PfpSync
                 | ResolvedKind::StateReset(_) => {}
@@ -465,6 +490,9 @@ impl CompleteStage {
         m: MemWrite,
         sop: Option<&Op>,
     ) {
+        if matches!(sop, Some(Op::CopyData { .. })) {
+            self.stats.copy_data += 1;
+        }
         match m.source {
             MemWriteSource::GpuClock => {
                 // RELEASE_MEM data_sel 3 (`graphicsRun.cpp:1541-1545`), unless the interrupt
@@ -476,7 +504,9 @@ impl CompleteStage {
                 if !(m.dst == 0 || int_sel == 4 || (int_sel == 1 && queue == 0)) {
                     self.stats.timestamps += 1;
                     let v = host.gpu_clock().to_le_bytes();
-                    let r = host.write(m.dst, &v);
+                    // 8 bytes (RELEASE_MEM), or 4 for a 32-bit COPY_DATA of the clock.
+                    let n = if m.bytes == 4 { 4 } else { 8 };
+                    let r = host.write(m.dst, &v[..n]);
                     self.err(r);
                 }
                 self.interrupt(host, queue, int_sel, sop);
@@ -644,239 +674,11 @@ impl CompleteStage {
         }
     }
 
-    /// Packets the scan hands to the safe lane: COPY_DATA is executed (`pm4Handlers.cpp:647-681`:
-    /// reference-clock sources, else mapped onto DMA_DATA); everything else is counted.
-    fn unsupported(&mut self, host: &dyn CompleteHost, packet: u64) {
-        let mut b = [0u8; 24];
-        let r = host.read(packet, &mut b);
-        let Some(()) = self.err(r) else { return };
-        let dw: Vec<u32> = b
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let Ok(d) = psvi_pm4::decode(&dw, psvi_pm4::DecodeOptions::default()) else {
-            self.stats.unsupported += 1;
-            return;
-        };
-        let psvi_pm4::Packet::CopyData {
-            src_sel,
-            dst_sel,
-            src,
-            dst,
-            control,
-        } = d.packet
-        else {
-            self.stats.unsupported += 1;
-            return;
-        };
-        self.stats.copy_data += 1;
-        let bytes = if (control >> 16) & 1 != 0 { 8u32 } else { 4 };
-        let clock_dst = match src_sel {
-            9 => Some(2),
-            18 => Some(4),
-            _ => None,
-        };
-        if let Some(want) = clock_dst {
-            if dst_sel != want || dst == 0 || dst & u64::from(bytes - 1) != 0 {
-                self.stats.unsupported += 1;
-                return;
-            }
-            let v = host.gpu_clock().to_le_bytes();
-            let r = host.write(dst, &v[..bytes as usize]);
-            self.err(r);
-            return;
-        }
-        let dma_src = match src_sel {
-            2 | 4 | 5 => 3,
-            3 | 6 | 7 => 1,
-            10 | 11 => 2,
-            _ => {
-                self.stats.unsupported += 1;
-                return;
-            }
-        };
-        let dma_dst = match dst_sel {
-            2 | 4 => 3,
-            6 => 1,
-            _ => {
-                self.stats.unsupported += 1;
-                return;
-            }
-        };
-        if dma_src == 2 && bytes == 8 {
-            self.stats.unsupported += 1;
-            return;
-        }
-        self.dma(host, dma_dst, dst, dma_src, src, bytes);
+    /// Packets the scan hands to the safe lane (COPY_DATA arrives as a memory write from the
+    /// scan; nothing here reads the released command stream again): counted.
+    fn unsupported(&mut self) {
+        self.stats.unsupported += 1;
     }
-}
-
-/// The resolved kind of a non-draw scan op (and the WRITE_DATA payload), as
-/// `ResolvedSegment::push_scan_op` converts it. `None` for draws and dispatches.
-fn scan_kind<'a>(scan: &'a SegmentOutput, op: &Op) -> Option<(ResolvedKind, Option<&'a [u32]>)> {
-    let w = |is64: bool| if is64 { Width::U64 } else { Width::U32 };
-    let lt = |address, value, width| LabelTarget {
-        address,
-        value,
-        width,
-        urgent: false,
-    };
-    Some(match *op {
-        Op::Draw(_) | Op::Dispatch(_) => return None,
-        Op::LabelWrite {
-            address,
-            data,
-            event_type,
-            ..
-        } => (
-            match data {
-                DataSource::Imm32(v) => ResolvedKind::Label(lt(address, u64::from(v), Width::U32)),
-                DataSource::Imm64(v) => ResolvedKind::Label(lt(address, v, Width::U64)),
-                DataSource::GpuClock => ResolvedKind::MemWrite(MemWrite {
-                    dst: address,
-                    bytes: 8,
-                    source: MemWriteSource::GpuClock,
-                    dst_sel: 0,
-                    src_sel: 3,
-                    control: 0,
-                }),
-                DataSource::Gds { first, count } => ResolvedKind::MemWrite(MemWrite {
-                    dst: address,
-                    bytes: u32::from(count) * 4,
-                    source: MemWriteSource::Gds { first, count },
-                    dst_sel: 0,
-                    src_sel: 5,
-                    control: 0,
-                }),
-                DataSource::None | DataSource::Other(_) => ResolvedKind::EventOnly { event_type },
-            },
-            None,
-        ),
-        Op::Drain {
-            address,
-            value,
-            is64,
-            ..
-        } => (ResolvedKind::Drain(lt(address, value, w(is64))), None),
-        Op::WaitRegMem {
-            address,
-            reference,
-            mask,
-            function,
-            is64,
-            memory,
-            ..
-        } => (
-            if memory {
-                ResolvedKind::Wait(WaitCond {
-                    address,
-                    reference,
-                    mask,
-                    function,
-                    width: w(is64),
-                    memory,
-                })
-            } else {
-                ResolvedKind::Unsupported {
-                    dwords: 0,
-                    reason: psvi_ir::SafeReason::WaitUnsupported,
-                }
-            },
-            None,
-        ),
-        Op::EventWrite {
-            event_type,
-            event_index,
-            address,
-            ..
-        } => (
-            ResolvedKind::Event {
-                event_type,
-                event_index,
-                address,
-            },
-            None,
-        ),
-        Op::WriteData {
-            dst_sel,
-            control,
-            address,
-            payload_start,
-            len,
-            ..
-        } => {
-            let s = payload_start as usize;
-            let words = scan.payload.get(s..s.saturating_add(len as usize)).unwrap_or(&[]);
-            (
-                ResolvedKind::MemWrite(MemWrite {
-                    dst: address,
-                    bytes: len.saturating_mul(4),
-                    source: MemWriteSource::Data(psvi_ir::Span32::EMPTY),
-                    dst_sel,
-                    src_sel: 0,
-                    control,
-                }),
-                Some(words),
-            )
-        }
-        Op::DmaData {
-            src_sel,
-            dst_sel,
-            src,
-            dst,
-            bytes,
-            ..
-        } => (
-            ResolvedKind::MemWrite(MemWrite {
-                dst,
-                bytes,
-                source: MemWriteSource::Copy { src },
-                dst_sel,
-                src_sel,
-                control: 0,
-            }),
-            None,
-        ),
-        Op::Flip {
-            handle,
-            buffer_index,
-            flip_mode,
-            flip_arg,
-            label,
-            ..
-        } => (
-            ResolvedKind::Flip(FlipRequest {
-                handle,
-                buffer_index,
-                flip_mode,
-                flip_arg,
-                label,
-            }),
-            None,
-        ),
-        Op::WaitFlipDone {
-            buffer_index,
-            label,
-            ..
-        } => (
-            ResolvedKind::WaitFlipDone {
-                buffer_index,
-                label,
-            },
-            None,
-        ),
-        Op::Unsupported { dwords, reason, .. } => (
-            ResolvedKind::Unsupported {
-                dwords,
-                reason: psvi_ir::SafeReason::from(reason),
-            },
-            None,
-        ),
-        Op::AcquireMem { .. }
-        | Op::PfpSyncMe { .. }
-        | Op::QueueReset { .. }
-        | Op::ContextState { .. } => (ResolvedKind::PfpSync, None),
-    })
 }
 
 #[cfg(test)]
@@ -1238,28 +1040,25 @@ mod tests {
     }
 
     #[test]
-    fn copy_data_from_the_safe_lane() {
+    fn copy_data_from_the_scan_op_without_packet_reads() {
         let h = Mock::default();
         let mut st = CompleteStage::default();
-        // COPY_DATA: header, control, src lo/hi, dst lo/hi. src_sel 9 (ref clock) -> dst_sel 2.
-        let hdr = (3u32 << 30) | (4 << 16) | (0x40 << 8);
-        // src_sel (bits 0-3 << 1 | bit 30) = 9, dst_sel (bits 8-11 << 1) = 2, 8 bytes (bit 16).
-        let ctl = 4u32 | (1 << 8) | (1 << 16) | (1 << 30);
-        let pk: Vec<u8> = [hdr, ctl, 0, 0, 0x8000, 0]
-            .iter()
-            .flat_map(|d| d.to_le_bytes())
-            .collect();
-        h.put(0x9000, &pk);
+        // Reference clock (src_sel 9) to memory (dst_sel 2), 8 bytes (COUNT_SEL bit 16). The
+        // packet is not in memory: nothing reads it.
         let s = seg(
-            vec![Op::Unsupported {
+            vec![Op::CopyData {
                 packet: 0x9000,
-                dwords: 6,
-                reason: psvi_ir::UnsupportedReason::CopyData,
+                src_sel: 9,
+                dst_sel: 2,
+                src: 0,
+                dst: 0x8000,
+                control: 1 << 16,
             }],
             vec![],
         );
         run_all(&mut st, &h, &s);
         assert_eq!(st.stats.copy_data, 1, "{:?}", st.stats);
+        assert_eq!(st.stats.host_errors, 0);
         assert_eq!(h.u64_at(0x8000), 1000);
     }
 
