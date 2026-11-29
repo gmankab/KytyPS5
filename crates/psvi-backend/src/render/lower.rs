@@ -2132,22 +2132,7 @@ impl Lowering {
             }
         }
         let max_age = self.cfg.target_max_age;
-        // A target the frame's texture table samples is in use (only rendering refreshes
-        // `last_frame`): retiring it here would leave this unit's views of it without an image
-        // (a target sampled long after its last draw, e.g. a loading screen's backdrop).
-        let sampled: Vec<u32> = self
-            .textures
-            .images
-            .iter()
-            .filter_map(|im| match im.source {
-                TexSource::Target(ti) | TexSource::TargetCopy(ti) => Some(ti),
-                _ => None,
-            })
-            .collect();
-        for (ti, t) in self.targets.iter_mut().enumerate() {
-            if sampled.contains(&(ti as u32)) {
-                t.last_frame = frame;
-            }
+        for t in self.targets.iter_mut() {
             if t.alive && t.defined && frame.saturating_sub(t.last_frame) > max_age {
                 push_op(pi, ri, OpKind::Retire { res: t.id }, &[], RecOp::None);
                 self.free_target_ids.push(t.id);
