@@ -207,9 +207,6 @@ pub(crate) fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
             .iter()
             .map(|r| (r.input_location, r.output_location, r.flat != 0))
             .collect(),
-        // Facts added to BindFacts later (e.g. the dispatch thread-extent dword) keep their
-        // defaults until this adapter fills them.
-        ..Default::default()
     })
 }
 
