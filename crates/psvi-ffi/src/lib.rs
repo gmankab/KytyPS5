@@ -38,6 +38,7 @@ pub mod coh_audit;
 mod cputime;
 pub mod drive;
 pub mod drive_run;
+pub mod render;
 pub mod engine;
 mod ffi;
 pub mod hist;
@@ -218,6 +219,21 @@ impl Runtime {
         if cfg.mode == Mode::Drive {
             if drive.is_none() {
                 return Err(Error::Config("drive mode needs the drive table".into()));
+            }
+            // Live rendering (PSVI_RENDER=1, off by default): fail loud unless every
+            // precondition holds.
+            match render::from_env().map_err(Error::Config)? {
+                render::RenderSwitch::Off => {}
+                render::RenderSwitch::On(rc) => {
+                    if let Err(missing) = render::preflight(&rc) {
+                        let msg = format!(
+                            "PSVI_RENDER=1: live rendering cannot start; missing: {}",
+                            missing.join(" | ")
+                        );
+                        log.line(&msg);
+                        return Err(Error::Config(msg));
+                    }
+                }
             }
             // Drive mode must see every event from the first submit on.
             cfg.start_enabled = true;
