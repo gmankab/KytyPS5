@@ -326,6 +326,12 @@ fn diff(gpu: &mut Gpu, c: &Case, rp: &psvi_vk::ComputePipeline, op: &psvi_vk::Co
     let _t2 = gpu.real_dispatch(&format!("{id} reference #2"), rp, s, None)?;
     let r2 = gpu.real_readback(&id, s)?;
     let ndr = compare(&r1, &r2);
+    let sorted = |v: &[u8]| {
+        let mut w: Vec<u32> = v.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        w.sort_unstable();
+        w
+    };
+    let refs_multiset_equal = ndr.is_some() && sorted(&r1) == sorted(&r2);
     drop(r2);
     let o1t = gpu.real_dispatch(&format!("{id} rust #1"), op, s, None)?;
     let o1 = gpu.real_readback(&id, s)?;
@@ -337,8 +343,16 @@ fn diff(gpu: &mut Gpu, c: &Case, rp: &psvi_vk::ComputePipeline, op: &psvi_vk::Co
     let mut det = String::new();
     let res = match (ndr, d, ndo) {
         (Some((off, ..)), d, _) => {
-            det = format!("reference runs differ at {off:#x} ({}); vs rust: {}", real::locate(p, off), d.map_or("equal to ref #1".into(), |x| format!("first diff {:#x}", x.0)));
-            "nondeterministic-ref"
+            // order-dependent results (atomics): compare the dword multisets of the runs
+            let same = refs_multiset_equal && sorted(&r1) == sorted(&o1);
+            det = format!(
+                "reference runs differ at {off:#x} ({}); vs rust: {}; dword multisets: reference #1 {} #2, rust {} reference #1",
+                real::locate(p, off),
+                d.map_or("equal to ref #1".into(), |x| format!("first diff {:#x}", x.0)),
+                if refs_multiset_equal { "==" } else { "!=" },
+                if same { "==" } else { "!=" }
+            );
+            if same { "nondeterministic-ref-multiset-equal" } else { "nondeterministic-ref" }
         }
         (None, _, Some((off, ..))) => {
             det = format!("rust runs differ at {off:#x} ({})", real::locate(p, off));
