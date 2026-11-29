@@ -423,6 +423,8 @@ pub enum MemWriteSource {
     Copy { src: u64 },
     /// The 64-bit GPU clock (timestamp query).
     GpuClock,
+    /// `count` dwords of the GDS from dword `first` (RELEASE_MEM data_sel 5).
+    Gds { first: u16, count: u16 },
 }
 
 /// A CPU-visible memory write performed by the command stream (WRITE_DATA, DMA_DATA,
@@ -443,6 +445,10 @@ pub struct MemWrite {
     /// Raw destination selector of the packet (memory, register, ...).
     pub dst_sel: u8,
     pub src_sel: u8,
+    /// WRITE_DATA: the packet's control dword (bit 30 and WR_ONE_ADDR bit 16 select GDS and
+    /// single-address writes); 0 for other sources.
+    #[serde(default)]
+    pub control: u32,
 }
 
 /// GPU wait predicate: `(*address & mask) <function> reference`.
@@ -687,10 +693,22 @@ impl ResolvedSegment {
                         source: MemWriteSource::GpuClock,
                         dst_sel: 0,
                         src_sel: 3,
+                        control: 0,
                     }),
                     None,
                 ),
                 DataSource::None => (ResolvedKind::EventOnly { event_type }, None),
+                DataSource::Gds { first, count } => (
+                    ResolvedKind::MemWrite(MemWrite {
+                        dst: address,
+                        bytes: u32::from(count) * 4,
+                        source: MemWriteSource::Gds { first, count },
+                        dst_sel: 0,
+                        src_sel: 5,
+                        control: 0,
+                    }),
+                    None,
+                ),
                 DataSource::Other(_) => (
                     ResolvedKind::EventOnly { event_type },
                     Some(SafeReason::MemWriteUnsupported),
@@ -760,6 +778,7 @@ impl ResolvedSegment {
             Op::PfpSyncMe { .. } => (ResolvedKind::PfpSync, None),
             Op::WriteData {
                 dst_sel,
+                control,
                 address,
                 payload_start,
                 len,
@@ -779,6 +798,7 @@ impl ResolvedSegment {
                         source: MemWriteSource::Data(Span32::since(&self.words, before)),
                         dst_sel,
                         src_sel: 0,
+                        control,
                     }),
                     None,
                 )
@@ -797,6 +817,7 @@ impl ResolvedSegment {
                     source: MemWriteSource::Copy { src },
                     dst_sel,
                     src_sel,
+                    control: 0,
                 }),
                 None,
             ),
@@ -949,6 +970,7 @@ mod tests {
             Op::WriteData {
                 packet: 0x110,
                 dst_sel: 5,
+                control: 5 << 8,
                 address: 0xF000,
                 payload_start: 1,
                 len: 2,

@@ -875,6 +875,7 @@ struct PendingRelease {
     is64: bool,
     event_type: u8,
     gcr_cntl: u16,
+    int_sel: u8,
 }
 
 /// The visitor for one segment walk.
@@ -1469,6 +1470,10 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
                     1 => DataSource::Imm32(data as u32),
                     2 => DataSource::Imm64(data),
                     3 => DataSource::GpuClock,
+                    5 => DataSource::Gds {
+                        first: data as u16,
+                        count: (data >> 16) as u16,
+                    },
                     o => DataSource::Other(o as u8),
                 };
                 self.out.ops.push(Op::LabelWrite {
@@ -1494,6 +1499,7 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
                     is64,
                     event_type: event_type as u8,
                     gcr_cntl: gcr_cntl as u16,
+                    int_sel: int_sel as u8,
                 });
                 self.tail = imm.map(|(value, is64)| {
                     (
@@ -1535,6 +1541,7 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
                         is64: r.is64,
                         event_type: r.event_type,
                         gcr_cntl: r.gcr_cntl,
+                        int_sel: r.int_sel,
                     };
                     self.counters.inc(C::Drains);
                     self.counters.dec(C::LabelWrites); // the label write became a drain
@@ -1587,16 +1594,17 @@ impl<M: CommandMemory> Visitor for Pass<'_, M> {
                 self.counters.inc(C::PfpSyncMes);
             }
             Packet::WriteData {
+                control,
                 dst_sel,
                 address,
                 data,
-                ..
             } => {
                 let payload_start = self.out.payload.len() as u32;
                 self.out.payload.extend_from_slice(data);
                 self.out.ops.push(Op::WriteData {
                     packet: addr,
                     dst_sel: dst_sel as u8,
+                    control,
                     address,
                     payload_start,
                     len: data.len() as u32,

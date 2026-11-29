@@ -111,7 +111,7 @@ fn intersect(a: &[Range<u64>], b: &Range<u64>) -> Vec<Range<u64>> {
         .filter_map(|r| {
             let s = r.start.max(b.start);
             let e = r.end.min(b.end);
-            (s < e).then(|| s..e)
+            (s < e).then_some(s..e)
         })
         .collect()
 }
@@ -223,14 +223,14 @@ impl State {
             }
         }
         let mut top: Vec<(u64, u64)> = other.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.sort_by_key(|x| std::cmp::Reverse(x.1));
         for (blk, n) in top.into_iter().take(4) {
             match t.top_other.iter_mut().find(|(k, _)| *k == format!("{blk:#x}")) {
                 Some(e) => e.1 += n,
                 None => t.top_other.push((format!("{blk:#x}"), n)),
             }
         }
-        t.top_other.sort_by(|a, b| b.1.cmp(&a.1));
+        t.top_other.sort_by_key(|x| std::cmp::Reverse(x.1));
         t.top_other.truncate(8);
         self.streamed.clear();
     }

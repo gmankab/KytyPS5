@@ -139,6 +139,9 @@ pub enum DataSource {
     Imm64(u64),
     /// The 64-bit GPU clock (data_sel 3). // K4 §7 (timestamp pools)
     GpuClock,
+    /// GDS read (data_sel 5): `count` dwords from dword `first` of the GDS (data lo bits 0-15
+    /// and 16-31).
+    Gds { first: u16, count: u16 },
     /// Another data_sel value.
     Other(u8),
 }
@@ -228,6 +231,10 @@ pub enum Op {
         is64: bool,
         event_type: u8,
         gcr_cntl: u16,
+        /// The release's interrupt selector (INT_SEL: 4 suppresses the write, 1 on a graphics
+        /// queue too; 1, 2 and 4 raise the interrupt).
+        #[serde(default)]
+        int_sel: u8,
     },
     /// Any other WAIT_REG_MEM: `(*address & mask) <function> reference`.
     WaitRegMem {
@@ -259,6 +266,9 @@ pub enum Op {
     WriteData {
         packet: u64,
         dst_sel: u8,
+        /// The packet's control dword (DST_SEL bits 8-11, WR_ONE_ADDR bit 16, bit 30, ...).
+        #[serde(default)]
+        control: u32,
         address: u64,
         payload_start: u32,
         len: u32,

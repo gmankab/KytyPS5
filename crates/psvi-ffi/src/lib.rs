@@ -242,7 +242,7 @@ impl Runtime {
             rx,
             intake: intake.clone(),
             mem,
-            log: log.clone(),
+            log,
             published: published.clone(),
             drive: drive.clone(),
             #[cfg(target_os = "linux")]

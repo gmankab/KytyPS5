@@ -200,6 +200,17 @@ impl CompleteStage {
     /// Null rendering without a resolve stage: executes ops `from..` of the scan output
     /// directly (the same conversion as `ResolvedSegment::push_scan_op`, without op ids, so it
     /// stays linear in the segment length).
+    /// Performs one memory write of a completed batch (the chain's complete slot): `words` is
+    /// the payload of a `Data` source (its span is ignored). No scan op: interrupt selector 0.
+    pub fn mem_write_now(&mut self, host: &dyn CompleteHost, queue: u32, m: MemWrite, words: &[u32]) {
+        let mut m = m;
+        if let MemWriteSource::Data(_) = m.source {
+            m.source = MemWriteSource::Data(psvi_ir::Span32::new(0, words.len() as u32));
+        }
+        self.mem_write(host, queue, words, 0, m, None);
+        self.stats.ops += 1;
+    }
+
     pub fn run_scan(&mut self, host: &dyn CompleteHost, scan: &SegmentOutput, from: usize) -> Step {
         let queue = scan.segment.queue;
         let seg = scan.segment.seq;
@@ -245,7 +256,15 @@ impl CompleteStage {
                 ResolvedKind::Label(l) => self.release_mem_label(host, queue, l, sop),
                 ResolvedKind::Drain(l) => {
                     self.stats.drains += 1;
-                    self.label(host, l);
+                    // The release's interrupt selector (scan op): as a RELEASE_MEM with data.
+                    let int_sel = match sop {
+                        Some(Op::Drain { int_sel, .. }) => *int_sel,
+                        _ => 0,
+                    };
+                    if !(l.address == 0 || int_sel == 4 || (int_sel == 1 && queue == 0)) {
+                        self.label(host, l);
+                    }
+                    self.interrupt(host, queue, int_sel, sop);
                 }
                 ResolvedKind::Wait(c) => {
                     if let Some(w) = self.wait(host, c, retry) {
@@ -258,7 +277,7 @@ impl CompleteStage {
                     address,
                     ..
                 } => self.event(host, event_type, address),
-                ResolvedKind::EventOnly { .. } => self.release_mem_other(host, queue, packet, sop),
+                ResolvedKind::EventOnly { .. } => self.release_mem_other(host, queue, sop),
                 ResolvedKind::MemWrite(m) => self.mem_write(host, queue, words, packet, m, sop),
                 ResolvedKind::Flip(f) => {
                     self.stats.flips += 1;
@@ -360,41 +379,14 @@ impl CompleteStage {
         }
     }
 
-    /// RELEASE_MEM without immediate data: no data (event only), or data_sel 5 (GDS read,
-    /// `graphicsRun.cpp:1548-1554`), decoded again from the packet.
-    fn release_mem_other(
-        &mut self,
-        host: &dyn CompleteHost,
-        queue: u32,
-        packet: u64,
-        sop: Option<&Op>,
-    ) {
-        let Some(Op::LabelWrite {
-            data, int_sel, address, ..
-        }) = sop
-        else {
+    /// RELEASE_MEM without immediate data and not a GDS read or timestamp: an event only (or an
+    /// unsupported data selector).
+    fn release_mem_other(&mut self, host: &dyn CompleteHost, queue: u32, sop: Option<&Op>) {
+        let Some(Op::LabelWrite { data, int_sel, .. }) = sop else {
             self.stats.events += 1;
             return;
         };
         match data {
-            DataSource::Other(5) if !(*int_sel == 4 || (*int_sel == 1 && queue == 0)) => {
-                // dwords: header, ctl, ctl2, addr lo, addr hi, data lo, data hi.
-                let mut b = [0u8; 28];
-                let r = host.read(packet, &mut b);
-                if self.err(r).is_none() {
-                    return;
-                }
-                let gds = u32::from_le_bytes([b[20], b[21], b[22], b[23]]);
-                let first = (gds & 0xffff) as usize;
-                let count = ((gds >> 16) as usize).min(GDS_DWORDS.saturating_sub(first));
-                let mut out = Vec::with_capacity(count * 4);
-                for d in &self.gds[first.min(GDS_DWORDS)..first.min(GDS_DWORDS) + count] {
-                    out.extend_from_slice(&d.to_le_bytes());
-                }
-                self.stats.gds_ops += 1;
-                let r = host.write(*address, &out);
-                self.err(r);
-            }
             DataSource::Other(_) => self.stats.unsupported += 1,
             _ => self.stats.events += 1,
         }
@@ -494,14 +486,28 @@ impl CompleteStage {
             }
             MemWriteSource::Data(span) => {
                 self.stats.write_data += 1;
-                // The scan keeps dst_sel (control bits 8-11) but not bit 30 or WR_ONE_ADDR
-                // (bit 16): read the control dword back from the released packet.
-                let mut c = [0u8; 4];
-                let r = host.read(packet + 4, &mut c);
-                let Some(()) = self.err(r) else { return };
-                let control = u32::from_le_bytes(c);
+                let _ = packet;
                 let words = span.get(words);
-                self.write_data(host, control, m.dst, words);
+                self.write_data(host, m.control, m.dst, words);
+            }
+            MemWriteSource::Gds { first, count } => {
+                // RELEASE_MEM data_sel 5 (`graphicsRun.cpp:1548-1554`).
+                let int_sel = match sop {
+                    Some(Op::LabelWrite { int_sel, .. }) => *int_sel,
+                    _ => 0,
+                };
+                if !(int_sel == 4 || (int_sel == 1 && queue == 0)) {
+                    let first = usize::from(first).min(GDS_DWORDS);
+                    let count = usize::from(count).min(GDS_DWORDS - first);
+                    let mut out = Vec::with_capacity(count * 4);
+                    for d in &self.gds[first..first + count] {
+                        out.extend_from_slice(&d.to_le_bytes());
+                    }
+                    self.stats.gds_ops += 1;
+                    let r = host.write(m.dst, &out);
+                    self.err(r);
+                }
+                self.interrupt(host, queue, int_sel, sop);
             }
             MemWriteSource::Copy { src } => {
                 self.stats.dma += 1;
@@ -735,6 +741,15 @@ fn scan_kind<'a>(scan: &'a SegmentOutput, op: &Op) -> Option<(ResolvedKind, Opti
                     source: MemWriteSource::GpuClock,
                     dst_sel: 0,
                     src_sel: 3,
+                    control: 0,
+                }),
+                DataSource::Gds { first, count } => ResolvedKind::MemWrite(MemWrite {
+                    dst: address,
+                    bytes: u32::from(count) * 4,
+                    source: MemWriteSource::Gds { first, count },
+                    dst_sel: 0,
+                    src_sel: 5,
+                    control: 0,
                 }),
                 DataSource::None | DataSource::Other(_) => ResolvedKind::EventOnly { event_type },
             },
@@ -787,6 +802,7 @@ fn scan_kind<'a>(scan: &'a SegmentOutput, op: &Op) -> Option<(ResolvedKind, Opti
         ),
         Op::WriteData {
             dst_sel,
+            control,
             address,
             payload_start,
             len,
@@ -801,6 +817,7 @@ fn scan_kind<'a>(scan: &'a SegmentOutput, op: &Op) -> Option<(ResolvedKind, Opti
                     source: MemWriteSource::Data(psvi_ir::Span32::EMPTY),
                     dst_sel,
                     src_sel: 0,
+                    control,
                 }),
                 Some(words),
             )
@@ -819,6 +836,7 @@ fn scan_kind<'a>(scan: &'a SegmentOutput, op: &Op) -> Option<(ResolvedKind, Opti
                 source: MemWriteSource::Copy { src },
                 dst_sel,
                 src_sel,
+                control: 0,
             }),
             None,
         ),
@@ -957,10 +975,11 @@ mod tests {
     }
 
     fn seg(ops: Vec<Op>, payload: Vec<u32>) -> SegmentOutput {
-        let mut o = SegmentOutput::default();
-        o.ops = ops;
-        o.payload = payload;
-        o
+        SegmentOutput {
+            ops,
+            payload,
+            ..Default::default()
+        }
     }
 
     fn resolve(s: &SegmentOutput) -> ResolvedSegment {
@@ -1004,6 +1023,7 @@ mod tests {
                     is64: false,
                     event_type: 0x14,
                     gcr_cntl: 0,
+                    int_sel: 0,
                 },
                 label(0x9060, 0x3004, DataSource::Imm32(9), 0),
                 label(0x9080, 0x2000, DataSource::Imm64(6), 0),
@@ -1099,18 +1119,14 @@ mod tests {
     fn write_data_memory_one_address_and_gds() {
         let h = Mock::default();
         let mut st = CompleteStage::default();
-        // Packet control dwords in memory (header at packet, control at packet + 4).
-        // Memory: control dst_sel bits 8-11 = 2 -> reference dst_sel 4 (memory).
-        h.put(0x9004, &(2u32 << 8).to_le_bytes());
-        // One address: bit 16.
-        h.put(0x9104, &((2u32 << 8) | (1 << 16)).to_le_bytes());
-        // GDS: bits 8-11 = 3 -> reference dst_sel 6.
-        h.put(0x9204, &(3u32 << 8).to_le_bytes());
+        // Control dwords from the scan op (no packet re-read): memory = dst_sel bits 8-11 = 2
+        // (reference dst_sel 4), one address = bit 16, GDS = bits 8-11 = 3 (reference 6).
         let s = seg(
             vec![
                 Op::WriteData {
                     packet: 0x9000,
                     dst_sel: 2,
+                    control: 2 << 8,
                     address: 0x6000,
                     payload_start: 0,
                     len: 3,
@@ -1118,6 +1134,7 @@ mod tests {
                 Op::WriteData {
                     packet: 0x9100,
                     dst_sel: 2,
+                    control: (2 << 8) | (1 << 16),
                     address: 0x6100,
                     payload_start: 3,
                     len: 2,
@@ -1125,6 +1142,7 @@ mod tests {
                 Op::WriteData {
                     packet: 0x9200,
                     dst_sel: 3,
+                    control: 3 << 8,
                     address: 4,
                     payload_start: 5,
                     len: 2,
@@ -1141,6 +1159,45 @@ mod tests {
         assert_eq!(h.u32_at(0x6104), 0);
         assert_eq!(&st.gds()[4..6], &[0x77, 0x88]);
         assert_eq!(st.stats.write_data, 3);
+    }
+
+    #[test]
+    fn gds_release_and_drain_interrupt_selector_from_the_scan_op() {
+        let h = Mock::default();
+        let mut st = CompleteStage::default();
+        let drain = |packet: u64, address: u64, int_sel: u8| Op::Drain {
+            release_packet: packet,
+            wait_packet: packet + 0x20,
+            address,
+            value: 7,
+            is64: false,
+            event_type: 0x14,
+            gcr_cntl: 0,
+            int_sel,
+        };
+        let s = seg(
+            vec![
+                Op::WriteData {
+                    packet: 0x9000,
+                    dst_sel: 3,
+                    control: 3 << 8,
+                    address: 2,
+                    payload_start: 0,
+                    len: 2,
+                },
+                // GDS dwords 2..4 to 0x7000 (no packet re-read: nothing is in memory at 0x9100).
+                label(0x9100, 0x7000, DataSource::Gds { first: 2, count: 2 }, 0),
+                // INT_SEL 4: no write, interrupt raised.
+                drain(0x9200, 0x3000, 4),
+                drain(0x9300, 0x3004, 0),
+            ],
+            vec![0xaa, 0xbb],
+        );
+        assert_eq!(run_all(&mut st, &h, &s), Step::Done);
+        assert_eq!((h.u32_at(0x7000), h.u32_at(0x7004)), (0xaa, 0xbb));
+        assert_eq!((h.u32_at(0x3000), h.u32_at(0x3004)), (0, 7));
+        assert_eq!(st.stats.interrupts, 1);
+        assert_eq!(st.stats.gds_ops, 2);
     }
 
     #[test]
@@ -1422,6 +1479,7 @@ mod tests {
                 is64: false,
                 event_type: 0x14,
                 gcr_cntl: 0,
+                int_sel: 0,
             },
             Op::EventWrite {
                 packet: 0x9080,
@@ -1432,6 +1490,7 @@ mod tests {
             Op::WriteData {
                 packet: 0x9100,
                 dst_sel: 2,
+                control: 2 << 8,
                 address: 0x6000,
                 payload_start: 0,
                 len: 2,

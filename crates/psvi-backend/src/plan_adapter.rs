@@ -33,9 +33,10 @@ use psvi_ir::plan::input::{
     OpMeta, PlanInput, Range, ResourceId, SyncKind, TargetSet, Usage,
 };
 use psvi_ir::resolved::{
-    AccessUsage, ImageKey, ImageWindow, ResolvedKind, ResolvedOp, ResolvedSegment, ShaderWork,
+    AccessUsage, ImageKey, ImageWindow, MemWriteSource, ResolvedKind, ResolvedOp, ResolvedSegment,
+    ShaderWork,
 };
-use psvi_ir::{OpId, SafeReason};
+use psvi_ir::{OpId, SafeReason, Span32};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -334,8 +335,14 @@ impl PlanAdapter {
                     self.stats.syncs += 1;
                     OpKind::Sync(SyncKind::PfpSync)
                 }
-                ResolvedKind::MemWrite(m) => {
+                ResolvedKind::MemWrite(mut m) => {
                     self.stats.mem_writes += 1;
+                    // The payload moves with the action into the plan input's words.
+                    if let MemWriteSource::Data(s) = m.source {
+                        let before = out.words.len();
+                        out.words.extend_from_slice(s.get(&seg.words));
+                        m.source = MemWriteSource::Data(Span32::since(&out.words, before));
+                    }
                     host = HostAction::MemWrite(m);
                     OpKind::Sync(SyncKind::Label {
                         value: 0,
@@ -559,6 +566,7 @@ mod tests {
                 source: MemWriteSource::Data(Span32::new(0, 2)),
                 dst_sel: 5,
                 src_sel: 0,
+                control: 5 << 8,
             }),
             &[],
         );

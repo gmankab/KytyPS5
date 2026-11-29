@@ -189,8 +189,10 @@ pub struct Chain<'h> {
     resolved: ResolvedSegment,
     /// Kept frames (with `keep_frames`).
     pub kept: Vec<(PlanInput, Plan)>,
-    /// Memory writes waiting for completion, with their completion value.
-    pending_writes: Vec<(u64, psvi_ir::resolved::MemWrite)>,
+    /// Memory writes waiting for completion: completion value, write, `Data` payload.
+    pending_writes: Vec<(u64, psvi_ir::resolved::MemWrite, Vec<u32>)>,
+    /// Executes due memory writes for hosts with guest memory access ([`Chain::complete_with`]).
+    complete: crate::complete::CompleteStage,
     report: ChainReport,
 }
 
@@ -222,6 +224,7 @@ impl<'h> Chain<'h> {
             resolved: ResolvedSegment::default(),
             kept: Vec::new(),
             pending_writes: Vec::new(),
+            complete: crate::complete::CompleteStage::default(),
             report: ChainReport::default(),
         }
     }
@@ -349,8 +352,14 @@ impl<'h> Chain<'h> {
                     fr.submitted_batches += 1;
                     let a = labels::schedule_batch(&self.labels, v, &self.input, &self.plan, b)
                         .map_err(|e| stage_err("submit", e.to_string()))?;
-                    self.pending_writes
-                        .extend(a.mem_writes.iter().map(|m| (v, *m)));
+                    let words = &self.input.words;
+                    self.pending_writes.extend(a.mem_writes.iter().map(|m| {
+                        let payload = match m.source {
+                            psvi_ir::resolved::MemWriteSource::Data(s) => s.get(words).to_vec(),
+                            _ => Vec::new(),
+                        };
+                        (v, *m, payload)
+                    }));
                     a
                 }
                 _ => labels::batch_actions(&self.input, &self.plan, b),
@@ -374,13 +383,33 @@ impl<'h> Chain<'h> {
         self.finish_frame()
     }
 
-    /// The complete stage: GPU work up to `reached` is done. Writes due labels through the
-    /// host, performs due memory writes (counted; the executor is the safe lane's for now) and
-    /// runs the retire hooks. Returns the label writes issued.
+    /// The complete stage for a host with guest memory access: GPU work up to `reached` is
+    /// done. Writes due labels through the host, performs due memory writes through
+    /// [`crate::complete::CompleteStage`] (WRITE_DATA / DMA / COPY_DATA / timestamps / GDS as
+    /// the reference CP) and runs the retire hooks. Returns the label writes issued.
+    pub fn complete_with(&mut self, reached: u64, host: &dyn crate::complete::CompleteHost) -> usize {
+        let n = self.labels.apply_through_host(reached, host);
+        let due = self.pending_writes.partition_point(|(v, _, _)| *v <= reached);
+        for (_, m, words) in self.pending_writes.drain(..due) {
+            self.complete.mem_write_now(host, 0, m, &words);
+        }
+        for h in &self.retire {
+            h.retire_before(reached);
+        }
+        n
+    }
+
+    /// The complete stage's counters ([`Chain::complete_with`]).
+    pub fn complete_stats(&self) -> &crate::complete::CompleteStats {
+        &self.complete.stats
+    }
+
+    /// The complete stage for a host that can only write labels: as [`Chain::complete_with`],
+    /// but due memory writes cannot be performed and go to the safe lane (counted).
     pub fn complete(&mut self, reached: u64, host: &dyn GuestSync) -> usize {
         let n = self.labels.apply_through_host(reached, host);
-        let due = self.pending_writes.partition_point(|(v, _)| *v <= reached);
-        for (_, m) in self.pending_writes.drain(..due) {
+        let due = self.pending_writes.partition_point(|(v, _, _)| *v <= reached);
+        for (_, m, _) in self.pending_writes.drain(..due) {
             safe_lane(
                 &mut self.report.lane,
                 &LaneOp {
@@ -501,5 +530,72 @@ mod tests {
         assert_eq!(n, 1, "coalesced to the newest value per address");
         assert_eq!(*g.0.lock().unwrap(), vec![(0xE000, 2)]);
         assert_eq!(hook.1.load(Ordering::Relaxed), u64::MAX >> 1);
+    }
+
+    #[derive(Default)]
+    struct Mem(Mutex<std::collections::BTreeMap<u64, u8>>);
+    impl GuestSync for Mem {
+        fn write_label(&self, a: u64, v: u64) -> Result<(), psvi_host::MemError> {
+            crate::complete::CompleteHost::write(self, a, &v.to_le_bytes())
+        }
+        fn wake(&self, _: u64) {}
+    }
+    impl crate::complete::CompleteHost for Mem {
+        fn write_label32(&self, a: u64, v: u32) -> Result<(), psvi_host::MemError> {
+            self.write(a, &v.to_le_bytes())
+        }
+        fn read(&self, a: u64, out: &mut [u8]) -> Result<(), psvi_host::MemError> {
+            let m = self.0.lock().unwrap();
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = m.get(&(a + i as u64)).copied().unwrap_or(0);
+            }
+            Ok(())
+        }
+        fn write(&self, a: u64, d: &[u8]) -> Result<(), psvi_host::MemError> {
+            let mut m = self.0.lock().unwrap();
+            for (i, b) in d.iter().enumerate() {
+                m.insert(a + i as u64, *b);
+            }
+            Ok(())
+        }
+        fn gpu_clock(&self) -> u64 {
+            0
+        }
+        fn interrupt(&self, _: u32, _: u32) {}
+        fn flip(&self, _: u32, _: &psvi_ir::resolved::FlipRequest) {}
+        fn wait_flip_done(&self, _: i32, _: Option<u64>) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn memory_writes_execute_at_completion() {
+        let mut c = Chain::new(ChainConfig::default(), Box::new(NonDrawResolve))
+            .with_record(Box::new(Rec))
+            .with_submit(Box::new(Sub(0)));
+        let mut s = seg(0, 0);
+        s.payload = vec![0x11, 0x22];
+        s.ops.insert(
+            1,
+            psvi_ir::Op::WriteData {
+                packet: 0x108,
+                dst_sel: 2,
+                control: 2 << 8,
+                address: 0x7000,
+                payload_start: 0,
+                len: 2,
+            },
+        );
+        let mem = psvi_host::FlatGuestMemory::default();
+        c.segment(&StageCx { memory: &mem }, &s).unwrap();
+        c.finish().unwrap();
+        assert_eq!(c.report().frames[0].mem_writes, 1);
+        let host = Mem::default();
+        c.complete_with(u64::MAX >> 1, &host);
+        let mut b = [0u8; 8];
+        crate::complete::CompleteHost::read(&host, 0x7000, &mut b).unwrap();
+        assert_eq!(b, [0x11, 0, 0, 0, 0x22, 0, 0, 0]);
+        assert_eq!(c.complete_stats().write_data, 1);
+        assert_eq!(c.report().lane.executed + c.report().lane.skipped, 0);
     }
 }
