@@ -130,6 +130,25 @@ fn split_cache(total: usize) -> (usize, usize) {
     (total / 5 * 2, total / 5 * 3)
 }
 
+/// The memory-record (blob) cache sized from `calls.bin`: twice the file, at least `floor`,
+/// at most a quarter of `mem_available` and [`LEAN_CACHE_MAX`]. The snapshot FILE is compressed
+/// and says little about the working set (a 2.19 GB file held an 11.6 GiB snapshot); what
+/// thrashed there was this cache: 192 MiB against a 369 MB `calls.bin`, fine at 768 MiB. The
+/// reference captures (`calls.bin` ~110 MB) get ~220 MiB.
+pub fn lean_blob_cache_bytes(
+    calls_file_bytes: u64,
+    floor: usize,
+    mem_available: Option<u64>,
+) -> usize {
+    let want = usize::try_from(calls_file_bytes.saturating_mul(2)).unwrap_or(usize::MAX);
+    let ceiling = mem_available
+        .map_or(LEAN_CACHE_MAX, |m| {
+            LEAN_CACHE_MAX.min(usize::try_from(m / 4).unwrap_or(usize::MAX))
+        })
+        .max(floor);
+    want.clamp(floor, ceiling)
+}
+
 /// `MemAvailable` from /proc/meminfo (Linux), in bytes.
 fn mem_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -312,7 +331,14 @@ impl Capture {
             .collect();
         let (frames, boundary) = compute_frames(&kinds);
         let (chunk_budget, blob_budget) = {
-            let auto = || split_cache(lean_cache_bytes(snapshot.len() as u64, mem_available()));
+            let auto = || {
+                let avail = mem_available();
+                let (chunk, blob) = split_cache(lean_cache_bytes(snapshot.len() as u64, avail));
+                (
+                    chunk,
+                    lean_blob_cache_bytes(calls_map.len() as u64, blob, avail),
+                )
+            };
             match (options.chunk_cache_bytes, options.blob_cache_bytes) {
                 (OpenOptions::AUTO, OpenOptions::AUTO) => auto(),
                 (OpenOptions::AUTO, b) => (auto().0, b),
@@ -585,6 +611,14 @@ mod tests {
         assert_eq!(lean_cache_bytes(100 * GIB, None), LEAN_CACHE_MAX);
         let (c, b) = split_cache(320 * MIB);
         assert_eq!((c, b), (128 * MIB, 192 * MIB));
+        // The memory-record cache follows calls.bin: the tester's 369 MB file gets ~704 MiB
+        // (ran in ~30 s at 768), the reference captures' ~110 MB about 210 MiB.
+        let blob = lean_blob_cache_bytes(369_000_000, b, Some(16 * GIB));
+        assert!((690 * MIB..780 * MIB).contains(&blob), "{blob}");
+        let ours = lean_blob_cache_bytes(110_780_754, b, Some(16 * GIB));
+        assert!((200 * MIB..230 * MIB).contains(&ours), "{ours}");
+        assert_eq!(lean_blob_cache_bytes(1_000_000, b, Some(16 * GIB)), b);
+        assert_eq!(lean_blob_cache_bytes(u64::MAX, b, Some(GIB)), 256 * MIB);
     }
 
     #[test]
