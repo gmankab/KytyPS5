@@ -1123,7 +1123,9 @@ fn main() -> ExitCode {
                 policy: psvi_vk::DevicePolicy::RealGpuIfAllowed,
                 validation: !flag("--no-validation"),
                 print_validation: true,
-                sync_validation: false,
+                // Diagnostic `PSVI_RR_SYNC_VALIDATION=1`: the layer's synchronization
+                // validation (missing barriers between ops are reported as hazards).
+                sync_validation: env_on("PSVI_RR_SYNC_VALIDATION"),
             },
             &psvi_vk::DeviceOptions {
                 robust_buffer_access2: true,
@@ -1412,6 +1414,18 @@ fn main() -> ExitCode {
                     f.cx(0x8f),
                     f.cx(0x202)
                 );
+                if w.targets.is_none() {
+                    // Compute: COMPUTE_NUM_THREAD_X/Y/Z, COMPUTE_USER_DATA_0..15.
+                    let ud: Vec<String> = (0..16).map(|k| format!("{:08x}", f.sh(0x240 + k))).collect();
+                    println!(
+                        "  op-info {ord}: num_thread {:#x} {:#x} {:#x}; user data {}; op {}",
+                        f.sh(0x207),
+                        f.sh(0x208),
+                        f.sh(0x209),
+                        ud.join(" "),
+                        format!("{:?}", po.op).chars().take(300).collect::<String>()
+                    );
+                }
             }
             for (i, a) in seg.op_accesses(w).iter().enumerate() {
                 println!(
