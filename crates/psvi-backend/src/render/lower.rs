@@ -1488,6 +1488,23 @@ impl Lowering {
                         .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
                     self.cache_stats.created += (self.cache.images.len() - n) as u64;
                     let depth = self.cache.images[self.cache.views[v].image].aspect != aspect::COLOR;
+                    if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
+                        let tv = &self.cache.views[v];
+                        eprintln!(
+                            "[desc] op {} slot {} binding {} element {} kind {} numeric {} flags {:#x} cached T# {:08x?} -> view {:?} image {} {:?}",
+                            op.tag,
+                            sb.slot,
+                            sd.descs[ir.desc].binding,
+                            sd.descs[ir.desc].element,
+                            ir.resource.binding_kind,
+                            ir.resource.numeric_class,
+                            ir.resource.flags,
+                            ir.tsharp,
+                            tv.format,
+                            tv.image,
+                            self.cache.images[tv.image].format
+                        );
+                    }
                     sd.descs[ir.desc].kind = DescKind::SampledImage {
                         view: CACHE_VIEW0 + v as u32,
                         layout: if depth {
@@ -1504,6 +1521,29 @@ impl Lowering {
                     .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
                 let depth =
                     self.textures.images[self.textures.views[v].image].aspect != aspect::COLOR;
+                // Diagnostic `PSVI_RENDER_DESC_LOG=1`: each direct image binding (op, binding,
+                // the module's resource facts, the T#, the view and image it resolved to).
+                if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
+                    let tv = &self.textures.views[v];
+                    let ti = &self.textures.images[tv.image];
+                    eprintln!(
+                        "[desc] op {} slot {} binding {} element {} kind {} numeric {} flags {:#x} storage {} T# {:08x?} -> view {:?} image {} {:?} aspect {} source {:?}",
+                        op.tag,
+                        sb.slot,
+                        sd.descs[ir.desc].binding,
+                        sd.descs[ir.desc].element,
+                        ir.resource.binding_kind,
+                        ir.resource.numeric_class,
+                        ir.resource.flags,
+                        ir.storage,
+                        ir.tsharp,
+                        tv.format,
+                        tv.image,
+                        ti.format,
+                        ti.aspect,
+                        ti.source
+                    );
+                }
                 sd.descs[ir.desc].kind = if ir.storage {
                     DescKind::StorageImage { view: v as u32 }
                 } else {
