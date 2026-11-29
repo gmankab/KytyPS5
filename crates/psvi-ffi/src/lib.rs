@@ -56,6 +56,8 @@ pub mod host;
 pub mod intake;
 pub mod memory;
 pub mod perf;
+#[cfg(feature = "render")]
+pub mod present_gpu;
 pub mod present_trace;
 pub mod record;
 pub mod trace_host;
