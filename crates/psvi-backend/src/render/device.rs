@@ -1099,7 +1099,8 @@ impl<'c> DeviceHalf<'c> {
         // What a hang report names of this unit (breadcrumb nodes -> ops, guard slots -> tags).
         self.last_unit = Some(LastUnit {
             label: label.to_string(),
-            value: rep.last_value().unwrap_or(0),
+            // The unit's own last timeline value (`rep.batch_values` is filled only below).
+            value: fr.batch_values.last().copied().unwrap_or(0),
             crumbs: (crumb0, self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued)),
             nodes: self.plan.nodes.iter().map(|n| (n.ops_start, n.ops_end)).collect(),
             ops: unit.needs.op_info.clone(),
