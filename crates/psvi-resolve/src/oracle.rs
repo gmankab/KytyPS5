@@ -54,6 +54,11 @@ pub struct OpRecord {
     pub raw_pgm: [u64; 8],
     pub slots: [Slot; 4],
     pub pipeline_key_hash: u64,
+    /// Viewport 0 (x, y, width, height, min depth, max depth) as `f32` bits, scissor 0
+    /// (x, y, width, height) and the viewport count the reference set.
+    pub viewport: [u32; 6],
+    pub scissor: [u32; 4],
+    pub viewport_count: u32,
     pub params: [u32; 4],
     pub indirect_args_addr: u64,
 }
@@ -91,6 +96,9 @@ impl OpRecord {
             raw_pgm,
             slots,
             pipeline_key_hash: u64_at(b, 0x1E0),
+            viewport: std::array::from_fn(|i| u32_at(b, 0x318 + 4 * i)),
+            scissor: std::array::from_fn(|i| u32_at(b, 0x330 + 4 * i)),
+            viewport_count: u32_at(b, 0x340),
             params: [
                 u32_at(b, 0x350),
                 u32_at(b, 0x354),

@@ -251,6 +251,10 @@ pub struct KeyParity {
     pub unknown_reference: usize,
     /// Differing fields (draw state with the oracle's module ids) -> draws.
     pub fields: BTreeMap<String, usize>,
+    /// Dynamic state vs the oracle's record: viewport 0, scissor 0, viewport count.
+    pub viewport_mismatch: usize,
+    pub scissor_mismatch: usize,
+    pub viewport_count_mismatch: usize,
     pub examples: Vec<String>,
 }
 
@@ -1274,6 +1278,32 @@ fn key_check(
         }
         return;
     };
+    let vps = st.dynamic.viewports.get(&seg.viewports);
+    if let Some(v) = vps.first() {
+        // -0.0 and 0.0 compare equal (the reference stores computed floats).
+        let same = |a: u32, b: u32| a == b || f32::from_bits(a) == f32::from_bits(b);
+        if !(0..6).all(|i| same(v.viewport[i], r.viewport[i])) {
+            kp.viewport_mismatch += 1;
+        }
+        let sc = [
+            v.scissor_offset[0] as u32,
+            v.scissor_offset[1] as u32,
+            v.scissor_extent[0],
+            v.scissor_extent[1],
+        ];
+        if sc != r.scissor {
+            kp.scissor_mismatch += 1;
+            if kp.examples.len() < ex * 4 {
+                kp.examples.push(format!(
+                    "op {}: scissor ours {sc:?} reference {:?}",
+                    r.ordinal, r.scissor
+                ));
+            }
+        }
+    }
+    if vps.len() as u32 != r.viewport_count {
+        kp.viewport_count_mismatch += 1;
+    }
     let mut ours = [0u64; 4];
     for s in &out.stages {
         if let Some(Ok(w)) = &s.walk {

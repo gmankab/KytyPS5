@@ -53,6 +53,10 @@ fn print_frame(f: u32, s: &FrameStats) {
             k.no_state,
             k.unknown_reference
         );
+        println!(
+            "      dynamic state vs the oracle record: viewport 0 differs {}, scissor 0 differs {}, viewport count differs {}",
+            k.viewport_mismatch, k.scissor_mismatch, k.viewport_count_mismatch
+        );
         for (field, n) in &k.fields {
             println!("      key field {field}: {n}");
         }
