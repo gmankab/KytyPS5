@@ -1121,6 +1121,10 @@ fn main() -> ExitCode {
                         oracle_key: false,
                         no_gpu: false,
                         late_memory: true,
+                        accept_modules: Vec::new(),
+                        omit_ops: Vec::new(),
+                        // Buffers here hold the window-end memory (the drive's map).
+                        late_cpu_memory: true,
                     };
                     if let Ok(cr) =
                         psvi_firstpix::report::compare_target(&pcfg, &t, got, &want, None, false)

@@ -900,9 +900,7 @@ impl Lowering {
                     )?;
                     tset.color[usize::from(c.slot.min(7))] = Some(i);
                 }
-                if let Some(d) = &rt.depth
-                    && (d.has_depth || d.has_stencil)
-                {
+                if let Some(d) = rt.depth.as_ref().filter(|d| depth_bound(d, w.state.as_ref())) {
                     let f = vk::Format::from_raw(d.view_format);
                     tset.depth = Some(self.target(
                         d.image.address,
@@ -2727,6 +2725,19 @@ pub const GUARD_KEY: u64 = u64::MAX;
 /// view tables are separate in the resource table; views of frames do not collide).
 pub const VIEW_FRAME_BASE: u32 = 0;
 
+/// Whether a draw's depth target is bound as the render pass's depth/stencil attachment. The
+/// pipeline key carries a depth format only when the reference binds the depth target
+/// (`ResolveRenderDepthTarget`: depth tested or written, stencil on, a clear or copy; not for an
+/// HTile expand-only draw), while `RenderTargets::depth` describes every enabled DB target. The
+/// attachment follows the key, so pipeline and render pass always agree on the depth and
+/// stencil formats (VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914 / -08917).
+fn depth_bound(d: &psvi_ir::resolved::DepthAttachment, st: Option<&psvi_ir::resolved::DrawState>) -> bool {
+    (d.has_depth || d.has_stencil)
+        && st
+            .and_then(|s| s.depth)
+            .is_some_and(|k| k.view_format != 0 && (k.has_depth_aspect || k.has_stencil_aspect))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2857,6 +2868,69 @@ mod tests {
             regs: RegFacts::default(),
             fill: None,
         }
+    }
+
+    /// Regression (live intro run, 40 validation errors): a DB target that is enabled but neither
+    /// tested nor stencilled was bound as the depth attachment while the pipeline was built
+    /// without a depth format. The attachment must exist exactly when the key has a depth or
+    /// stencil format.
+    #[test]
+    fn depth_attachment_follows_the_pipeline_key() {
+        use psvi_ir::resolved::{DepthAttachment, DepthKeyState, DrawState};
+        let att = |has_depth, has_stencil| DepthAttachment {
+            image: Default::default(),
+            window: Default::default(),
+            stencil_address: 0,
+            view_format: 130,
+            has_depth,
+            has_stencil,
+            depth_read_only: true,
+            stencil_read_only: true,
+        };
+        let key = |view_format, d, s| DepthKeyState {
+            view_format,
+            has_depth_aspect: d,
+            has_stencil_aspect: s,
+            samples: 1,
+        };
+        let states = [
+            None,
+            Some(DrawState::default()),
+            Some(DrawState {
+                depth: Some(key(130, true, true)),
+                ..Default::default()
+            }),
+            Some(DrawState {
+                depth: Some(key(126, true, false)),
+                ..Default::default()
+            }),
+            Some(DrawState {
+                depth: Some(key(0, false, false)),
+                ..Default::default()
+            }),
+        ];
+        for (hd, hs) in [(true, true), (true, false), (false, true), (false, false)] {
+            for st in &states {
+                let bound = depth_bound(&att(hd, hs), st.as_ref());
+                let key_has = st.and_then(|s| s.depth).is_some_and(|k| {
+                    let inputs = psvi_pipeline::key::GraphicsKeyInputs {
+                        depth: Some(psvi_pipeline::key::DepthTargetInput {
+                            view_format: k.view_format,
+                            has_depth_aspect: k.has_depth_aspect,
+                            has_stencil_aspect: k.has_stencil_aspect,
+                            samples: 1,
+                        }),
+                        msaa_samples: 1,
+                        ..Default::default()
+                    };
+                    let r = inputs.build().unwrap().rendering;
+                    r.depth_format != 0 || r.stencil_format != 0
+                });
+                assert_eq!(bound, key_has && (hd || hs), "{hd} {hs} {st:?}");
+            }
+        }
+        // The intro case: enabled D32S8 target, depth test and stencil off -> no key depth.
+        assert!(!depth_bound(&att(true, true), Some(&DrawState::default())));
     }
 
     #[test]
