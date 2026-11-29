@@ -9,7 +9,8 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-env-changed=GLSLC");
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
-    for n in ["heap_sample"] {
+    {
+        let n = "heap_sample";
         let dst = out.join(format!("{n}.spv"));
         let ok = Command::new(&glslc)
             .args(["--target-env=vulkan1.3", "-O"])

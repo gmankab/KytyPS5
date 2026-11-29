@@ -68,7 +68,14 @@ fn ctx() -> Option<Context> {
 #[test]
 fn slot_words_reach_the_shader_in_batch_order() {
     let Some(ctx) = ctx() else { return };
-    let (mut heap, arena) = GpuHeap::new(&ctx, HeapConfig { capacity: 4096, arena_bytes: 1 << 20 }).unwrap();
+    let (mut heap, arena) = GpuHeap::new(
+        &ctx,
+        HeapConfig {
+            capacity: 4096,
+            arena_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
     let mut m = Mirror::new(Box::new(Fake), Box::new(arena), heap.capacity());
     let slots = 64usize;
     let mem = Mem(RefCell::new(vec![0; slots * 8]));
@@ -92,7 +99,11 @@ fn slot_words_reach_the_shader_in_batch_order() {
         root_key: HEAP_ROOT_VALID | 3,
     };
     let samples: Vec<Sample> = (0..slots as u32 + 4)
-        .map(|s| Sample { key: s * 32, cls: 5, ..Default::default() })
+        .map(|s| Sample {
+            key: s * 32,
+            cls: 5,
+            ..Default::default()
+        })
         .collect();
     let mut ids = Vec::new();
     for batch in 1..=3u64 {
@@ -127,7 +138,11 @@ fn slot_words_reach_the_shader_in_batch_order() {
         }
         heap.gpu_completed(batch, &mut m);
     }
-    assert_eq!(heap.upload_counters().0, 2, "a full first upload, then one changed range");
+    assert_eq!(
+        heap.upload_counters().0,
+        2,
+        "a full first upload, then one changed range"
+    );
     let v = ctx.validation();
     assert_eq!(v.error_count(), 0, "validation: {:#?}", v.messages());
 }

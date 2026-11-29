@@ -116,7 +116,9 @@ fn changes_move_slots_and_recycle_after_completion() {
     // The title edits slot 3 in place (K6 A1: T# rebuilt at completion).
     h.begin_batch(2);
     m.set_slot(0x10000, 3, desc(0x400, 0));
-    let changed = h.apply_written(0x10000 + 3 * 32..0x10000 + 4 * 32, &m).unwrap();
+    let changed = h
+        .apply_written(0x10000 + 3 * 32..0x10000 + 4 * 32, &m)
+        .unwrap();
     assert_eq!(changed, 1);
     h.begin_draw();
     h.acquire(&r, &m).unwrap();
@@ -156,17 +158,35 @@ fn replaced_memory_gives_a_new_element_and_unmapped_reads_null() {
     let p = h.finish_batch();
     for n in &p.new_elements {
         let a = n.key.address();
-        h.set_texture(n.index, Some(TextureInfo { range: a..a + 0x100, bytes: 0x100 }));
+        h.set_texture(
+            n.index,
+            Some(TextureInfo {
+                range: a..a + 0x100,
+                bytes: 0x100,
+            }),
+        );
     }
     let e0 = h.view_slots(&r).unwrap().0[0];
     // Same 32 bytes, new texels (K6 exception 3/4): explicit event.
     assert_eq!(h.memory_replaced(0x10000..0x10010), 1);
     let e0b = h.view_slots(&r).unwrap().0[0];
     assert_ne!(e0, e0b);
-    assert_eq!(h.elements()[(e0b & ELEMENT_MASK) as usize].state, State::Live);
+    assert_eq!(
+        h.elements()[(e0b & ELEMENT_MASK) as usize].state,
+        State::Live
+    );
     let p = h.finish_batch();
-    assert_eq!(p.new_elements.iter().map(|n| n.index).collect::<Vec<_>>(), vec![e0b & ELEMENT_MASK]);
-    h.set_texture(e0b & ELEMENT_MASK, Some(TextureInfo { range: 0x10000..0x10100, bytes: 0x100 }));
+    assert_eq!(
+        p.new_elements.iter().map(|n| n.index).collect::<Vec<_>>(),
+        vec![e0b & ELEMENT_MASK]
+    );
+    h.set_texture(
+        e0b & ELEMENT_MASK,
+        Some(TextureInfo {
+            range: 0x10000..0x10100,
+            bytes: 0x100,
+        }),
+    );
     // Unmapped: buried, reads null until the descriptor changes.
     h.unmapped(0x20000..0x20100);
     assert_eq!(h.table_count(), 1);
@@ -247,14 +267,26 @@ fn random_edits_keep_reference_semantics() {
     let mut h = Mirror::new(Box::new(Fake), Box::new(FakeSlots::default()), 512);
     let reqs = [
         req(0x10000, slots as u64),
-        ImageHeapRequest { first: 32, count: 7, ..req(0x10000, slots as u64) },
-        ImageHeapRequest { step: 64, root_key: ROOT | (1 << 10), ..req(0x10000, slots as u64) },
+        ImageHeapRequest {
+            first: 32,
+            count: 7,
+            ..req(0x10000, slots as u64)
+        },
+        ImageHeapRequest {
+            step: 64,
+            root_key: ROOT | (1 << 10),
+            ..req(0x10000, slots as u64)
+        },
     ];
     for batch in 1..400u64 {
         h.begin_batch(batch);
         for _ in 0..rnd(6) {
             let s = rnd(slots as u64) as usize;
-            let d = if rnd(5) == 0 { [0; 8] } else { desc(0x100 * (1 + rnd(40) as u32), rnd(4) as u32) };
+            let d = if rnd(5) == 0 {
+                [0; 8]
+            } else {
+                desc(0x100 * (1 + rnd(40) as u32), rnd(4) as u32)
+            };
             m.set_slot(0x10000, s, d);
             let a = 0x10000 + s as u64 * 32;
             h.apply_written(a..a + 32, &m).unwrap();
@@ -267,13 +299,20 @@ fn random_edits_keep_reference_semantics() {
         for r in &reqs {
             if rnd(3) != 0 {
                 h.acquire(r, &m).unwrap();
-                h.check_view(r).unwrap_or_else(|e| panic!("batch {batch}: {e}"));
+                h.check_view(r)
+                    .unwrap_or_else(|e| panic!("batch {batch}: {e}"));
             }
         }
         let p = h.finish_batch();
         for n in &p.new_elements {
             let a = n.key.address();
-            h.set_texture(n.index, Some(TextureInfo { range: a..a + 256, bytes: 256 }));
+            h.set_texture(
+                n.index,
+                Some(TextureInfo {
+                    range: a..a + 256,
+                    bytes: 256,
+                }),
+            );
         }
         if batch > 2 {
             h.gpu_completed(batch - 2);

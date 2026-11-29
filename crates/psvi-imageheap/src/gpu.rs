@@ -136,7 +136,11 @@ impl GpuHeap {
             ));
         }
         let max = device_capacity(ctx);
-        let capacity = if cfg.capacity == 0 { max } else { cfg.capacity.min(max) };
+        let capacity = if cfg.capacity == 0 {
+            max
+        } else {
+            cfg.capacity.min(max)
+        };
         if capacity == 0 {
             return Err(Error::Unsupported("no update-after-bind sampled images"));
         }
@@ -146,8 +150,12 @@ impl GpuHeap {
                 ctx,
                 "imageheap.set1",
                 SetLayoutKind::UpdateAfterBind,
-                &[BindingDesc::new(0, vk::DescriptorType::SAMPLED_IMAGE, vk::ShaderStageFlags::ALL)
-                    .bindless(capacity)],
+                &[BindingDesc::new(
+                    0,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::ALL,
+                )
+                .bindless(capacity)],
             )
             .map_err(vkerr)?,
         );
@@ -196,7 +204,11 @@ impl GpuHeap {
         vkx::write_elements(
             &heap.device,
             heap.set.raw(),
-            &[(0, vk::ImageView::null(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)],
+            &[(
+                0,
+                vk::ImageView::null(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )],
         );
         Ok((heap, slots))
     }
@@ -261,7 +273,11 @@ impl GpuHeap {
                 Err(_) => {
                     self.counters.resolve_failures += 1;
                     mirror.set_texture(e.index, None);
-                    raw.push((e.index, vk::ImageView::null(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
+                    raw.push((
+                        e.index,
+                        vk::ImageView::null(),
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    ));
                     self.live[i] = None;
                 }
             }
@@ -278,7 +294,8 @@ impl GpuHeap {
             }
         }
         if !packet.released.is_empty() {
-            self.retired.push_back((packet.batch, packet.released.clone()));
+            self.retired
+                .push_back((packet.batch, packet.released.clone()));
         }
         self.counters.resolve_ns += t.elapsed().as_nanos() as u64;
     }
@@ -286,7 +303,12 @@ impl GpuHeap {
     /// Record side, at the head of batch `packet.batch` (outside rendering): copies the slot
     /// words into the arena, ordered after every earlier read of the arena and before every
     /// later shader read. Returns the bytes uploaded.
-    pub fn record(&self, ctx: &Context, packet: &Packet, rec: &mut Recorder<'_>) -> Result<u64, Error> {
+    pub fn record(
+        &self,
+        ctx: &Context,
+        packet: &Packet,
+        rec: &mut Recorder<'_>,
+    ) -> Result<u64, Error> {
         let bytes = packet.upload_bytes();
         if bytes == 0 {
             return Ok(0);
@@ -327,7 +349,8 @@ impl GpuHeap {
             dst_access: vk::AccessFlags2::TRANSFER_WRITE,
         });
         for (s, d, n) in copies {
-            rec.copy_buffer(&staging, s, &self.arena, d, n).map_err(vkerr)?;
+            rec.copy_buffer(&staging, s, &self.arena, d, n)
+                .map_err(vkerr)?;
         }
         rec.memory_barrier(MemoryDependency {
             src_stage: vk::PipelineStageFlags2::COPY,
@@ -336,16 +359,30 @@ impl GpuHeap {
             dst_access: vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_READ,
         });
         rec.pin(Arc::new(staging));
-        self.uploads
-            .fetch_add(packet.uploads.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.uploads.fetch_add(
+            packet.uploads.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.upload_bytes
             .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(bytes)
     }
 
     /// Binds set 1 into a pipeline layout created elsewhere (once per pass and bind point).
-    pub fn bind(&self, rec: &mut Recorder<'_>, bind_point: vk::PipelineBindPoint, layout: vk::PipelineLayout) {
-        vkx::bind_set(&self.device, rec.raw(), bind_point, layout, crate::SET_INDEX, self.set.raw());
+    pub fn bind(
+        &self,
+        rec: &mut Recorder<'_>,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+    ) {
+        vkx::bind_set(
+            &self.device,
+            rec.raw(),
+            bind_point,
+            layout,
+            crate::SET_INDEX,
+            self.set.raw(),
+        );
     }
 
     /// The GPU completed every batch up to `batch`: elements and slot ranges those batches
@@ -367,7 +404,11 @@ impl GpuHeap {
                     drop(old.keep);
                     drop(old.wrapped);
                 }
-                writes.push((i, vk::ImageView::null(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
+                writes.push((
+                    i,
+                    vk::ImageView::null(),
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ));
             }
         }
         self.counters.null_writes += writes.len() as u64;

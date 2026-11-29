@@ -42,6 +42,7 @@ psvi-oracle = { path = "crates/psvi-oracle" }
 psvi-cache = { path = "crates/psvi-cache" }
 psvi-coherence = { path = "crates/psvi-coherence" }
 rustc-hash = "2"
+psvi-imageheap = { path = "crates/psvi-imageheap" }
 
 [profile.release]
 debug = 1

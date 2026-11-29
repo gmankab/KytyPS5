@@ -47,7 +47,9 @@ fn apply_cp(map: &psvi_guestmap::GuestMap<'_>, w: &CpWrite) -> Option<(u64, u64)
             Some((*address, bytes.len() as u64))
         }
         CpWrite::Fill { dst, value, bytes } => {
-            let b: Vec<u8> = (0..*bytes as usize).map(|i| value.to_le_bytes()[i % 4]).collect();
+            let b: Vec<u8> = (0..*bytes as usize)
+                .map(|i| value.to_le_bytes()[i % 4])
+                .collect();
             map.write(*dst, &b);
             Some((*dst, u64::from(*bytes)))
         }
@@ -83,7 +85,11 @@ struct Tally {
 
 fn main() {
     let get = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let (Some(c), Some(o), Some(s)) = (get("PSVI_CAPTURE"), get("PSVI_ORACLE"), get("PSVI_SHADER_STORE")) else {
+    let (Some(c), Some(o), Some(s)) = (
+        get("PSVI_CAPTURE"),
+        get("PSVI_ORACLE"),
+        get("PSVI_SHADER_STORE"),
+    ) else {
         eprintln!("SKIP: PSVI_CAPTURE / PSVI_ORACLE / PSVI_SHADER_STORE unset");
         return;
     };
@@ -92,7 +98,12 @@ fn main() {
         return;
     }
     let args: Vec<String> = std::env::args().collect();
-    let arg = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    let arg = |n: &str| {
+        args.iter()
+            .position(|a| a == n)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let frames: u32 = arg("--frames").and_then(|v| v.parse().ok()).unwrap_or(1);
     let census = arg("--census").map(PathBuf::from);
     let _ = psvi_shader::init(false, true);
@@ -133,7 +144,9 @@ fn main() {
             keep.payload.clear();
             segs.push((ops.len(), keep));
         }
-        let call = events.get(out.segment.event_seq as usize).map_or(0, |e| e.origin);
+        let call = events
+            .get(out.segment.event_seq as usize)
+            .map_or(0, |e| e.origin);
         for op in &out.ops {
             let (snapshot, r) = match op {
                 Op::Draw(d) => (d.snapshot, d.user_data),
@@ -207,7 +220,11 @@ fn main() {
             next_seg += 1;
         }
         if op.frame != cur_frame {
-            let steps = op.frame.unwrap_or(0).saturating_sub(cur_frame.unwrap_or(0)).max(1);
+            let steps = op
+                .frame
+                .unwrap_or(0)
+                .saturating_sub(cur_frame.unwrap_or(0))
+                .max(1);
             for _ in 0..steps {
                 stage.suspend_point();
                 heap.lock().unwrap().suspend_point();
@@ -219,8 +236,17 @@ fn main() {
         let site = site_of[i].map(|s| &chain.sites[s]);
         let want = match site {
             Some(s) if cfg.late_memory => {
-                let qn = if s.queue == 0 { 0 } else { s.queue.saturating_sub(0x20) + 1 };
-                late_ordinal(&cap, waits.get(&qn).unwrap_or(&no_waits), s.call, s.packets_before + cfg.late_slack)
+                let qn = if s.queue == 0 {
+                    0
+                } else {
+                    s.queue.saturating_sub(0x20) + 1
+                };
+                late_ordinal(
+                    &cap,
+                    waits.get(&qn).unwrap_or(&no_waits),
+                    s.call,
+                    s.packets_before + cfg.late_slack,
+                )
             }
             Some(s) => s.call,
             None => op.call,
@@ -267,7 +293,10 @@ fn main() {
             user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
             counts: op.ud.counts,
         };
-        let out = WalkerGuard::scoped(map.guard_counts(), &load, || stage.resolve_op(&reader, &inp)).expect("resolve");
+        let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
+            stage.resolve_op(&reader, &inp)
+        })
+        .expect("resolve");
         if out.op.is_none() {
             continue; // zero work: the reference acquires nothing (no BeginDraw either).
         }
@@ -296,7 +325,9 @@ fn main() {
             };
             let t0 = Instant::now();
             let walked = WalkerGuard::scoped(map.guard_counts(), &load, || {
-                scratch.walk(plan, &input).map(|w| psvi_resolve::resolve::stage_from_output(&w, plan, true))
+                scratch
+                    .walk(plan, &input)
+                    .map(|w| psvi_resolve::resolve::stage_from_output(&w, plan, true))
             });
             acquire_ns += t0.elapsed().as_nanos() as u64;
             let mut acq = Vec::new();
@@ -313,9 +344,12 @@ fn main() {
             // vs the parity model: same answers (slot count + kinds) in the same order.
             let same = acq.len() == st.heap.len()
                 && acq.iter().zip(&st.heap).all(|(a, (n, k))| {
-                    a.answer.as_ref().is_some_and(|x| x.slot_count == *n && x.kinds[..] == k[..])
+                    a.answer
+                        .as_ref()
+                        .is_some_and(|x| x.slot_count == *n && x.kinds[..] == k[..])
                 });
-            if same && mine.images == theirs.images && mine.specialization == theirs.specialization {
+            if same && mine.images == theirs.images && mine.specialization == theirs.specialization
+            {
                 t.vs_model_equal += 1;
             } else {
                 t.vs_model_diff += 1;
@@ -324,8 +358,13 @@ fn main() {
                     format!(
                         "op {i} slot {}: ours {:?} model {:?}",
                         st.desc.slot,
-                        acq.iter().map(|a| a.answer.as_ref().map(|x| (x.slot_count, x.kinds.len()))).collect::<Vec<_>>(),
-                        st.heap.iter().map(|(n, k)| (*n, k.len())).collect::<Vec<_>>()
+                        acq.iter()
+                            .map(|a| a.answer.as_ref().map(|x| (x.slot_count, x.kinds.len())))
+                            .collect::<Vec<_>>(),
+                        st.heap
+                            .iter()
+                            .map(|(n, k)| (*n, k.len()))
+                            .collect::<Vec<_>>()
                     ),
                 );
             }
@@ -348,7 +387,16 @@ fn main() {
                 if ours == core.images {
                     t.oracle_images_equal += 1;
                 } else {
-                    note("oracle_images", format!("op {i} ord {} slot {}: {} vs {} images", r.ordinal, st.desc.slot, ours.len(), core.images.len()));
+                    note(
+                        "oracle_images",
+                        format!(
+                            "op {i} ord {} slot {}: {} vs {} images",
+                            r.ordinal,
+                            st.desc.slot,
+                            ours.len(),
+                            core.images.len()
+                        ),
+                    );
                 }
                 if let Ok(sp) = psvi_shader::Specialization::decode(&mine.specialization) {
                     let mut ok = true;
@@ -434,7 +482,10 @@ fn main() {
         }
         let mut rq = String::new();
         for r in &all_requests {
-            rq.push_str(&format!("{:x} {} {} {} {} {:x}\n", r.base, r.size, r.step, r.first, r.count, r.root_key));
+            rq.push_str(&format!(
+                "{:x} {} {} {} {} {:x}\n",
+                r.base, r.size, r.step, r.first, r.count, r.root_key
+            ));
         }
         std::fs::write(&path, s).expect("census");
         std::fs::write(path.with_extension("requests"), rq).expect("requests");

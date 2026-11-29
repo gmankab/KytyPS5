@@ -39,7 +39,9 @@ pub fn run(
 ) -> Result<Vec<[u32; 4]>, Error> {
     let spv = crate::HEAP_SAMPLE_SPV;
     if spv.is_empty() {
-        return Err(Error::Unsupported("test shader not compiled (glslc missing)"));
+        return Err(Error::Unsupported(
+            "test shader not compiled (glslc missing)",
+        ));
     }
     let vkerr = |e: psvi_vk::VkError| Error::Vulkan(e.to_string());
     let n = samples.len().max(1) as u64;
@@ -49,8 +51,16 @@ pub fn run(
             "heapcheck.set0",
             SetLayoutKind::Normal,
             &[
-                BindingDesc::new(0, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::COMPUTE),
-                BindingDesc::new(1, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::COMPUTE),
+                BindingDesc::new(
+                    0,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+                BindingDesc::new(
+                    1,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
             ],
         )
         .map_err(vkerr)?,
@@ -81,7 +91,9 @@ pub fn run(
     .map_err(vkerr)?;
     let mut b = Vec::with_capacity(samples.len() * 32);
     for s in samples {
-        for w in [s.key, s.cls, s.x as u32, s.y as u32, s.z as u32, s.lod, 0, 0] {
+        for w in [
+            s.key, s.cls, s.x as u32, s.y as u32, s.z as u32, s.lod, 0, 0,
+        ] {
             b.extend_from_slice(&w.to_le_bytes());
         }
     }
@@ -119,14 +131,21 @@ pub fn run(
     let mut r = cp.begin_primary().map_err(vkerr)?;
     pre(&mut r)?;
     r.bind_compute(&pipe);
-    r.bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, &layout, 0, &[&set, heap.set()], &[])
-        .map_err(vkerr)?;
+    r.bind_descriptor_sets(
+        vk::PipelineBindPoint::COMPUTE,
+        &layout,
+        0,
+        &[&set, heap.set()],
+        &[],
+    )
+    .map_err(vkerr)?;
     let mut pc = [0u8; 16];
     pc[..8].copy_from_slice(&slots.to_le_bytes());
     pc[8..12].copy_from_slice(&(samples.len() as u32).to_le_bytes());
     pc[12..].copy_from_slice(&slot_count.to_le_bytes());
     r.push_constants(&layout, 0, &pc).map_err(vkerr)?;
-    r.dispatch((samples.len() as u32).div_ceil(64).max(1), 1, 1).map_err(vkerr)?;
+    r.dispatch((samples.len() as u32).div_ceil(64).max(1), 1, 1)
+        .map_err(vkerr)?;
     r.memory_barrier(MemoryDependency {
         src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
         src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,

@@ -561,7 +561,11 @@ impl Mirror {
         let mut ok = true;
         for m in &mut self.memories {
             let a = range.start.max(m.base) & !3;
-            let b = range.end.min(m.base + m.size).next_multiple_of(4).min(m.base + m.size);
+            let b = range
+                .end
+                .min(m.base + m.size)
+                .next_multiple_of(4)
+                .min(m.base + m.size);
             if a >= b {
                 continue;
             }
@@ -710,10 +714,9 @@ impl Mirror {
                 // The guest republishes tables at new bases; a copy that idled a frame moves
                 // there, unless it buried words, which a new table resolves.
                 let sd = self.suspend_draw;
-                mi = self
-                    .memories
-                    .iter()
-                    .position(|m| m.size == size && m.idle != 0 && m.draw <= sd && m.dead.is_empty());
+                mi = self.memories.iter().position(|m| {
+                    m.size == size && m.idle != 0 && m.draw <= sd && m.dead.is_empty()
+                });
                 if mi.is_some() {
                     self.counters.memories_moved += 1;
                 }
@@ -756,11 +759,9 @@ impl Mirror {
         };
         let root = RootKey(request.root_key);
         let frame = self.frame;
-        let vi = match self.memories[i]
-            .views
-            .iter()
-            .position(|v| v.step == request.step && v.first == first && v.limit == limit && v.root == root)
-        {
+        let vi = match self.memories[i].views.iter().position(|v| {
+            v.step == request.step && v.first == first && v.limit == limit && v.root == root
+        }) {
             Some(vi) => {
                 let (b, e) = std::mem::take(&mut self.memories[i].views[vi].changed);
                 if b != e {
@@ -923,7 +924,8 @@ impl Mirror {
             return false;
         }
         let n = v.root.descriptor_dwords().min(m.words.len() - offset);
-        m.words[offset..offset + n] == e.key.dwords[..n] && e.key.dwords[n..].iter().all(|&w| w == 0)
+        m.words[offset..offset + n] == e.key.dwords[..n]
+            && e.key.dwords[n..].iter().all(|&w| w == 0)
     }
 
     /// `UpdateProbe` (`ih:562-584`).
@@ -999,7 +1001,14 @@ impl Mirror {
     }
 
     /// `Intern` (`ih:618-635`). Returns the slot word (0 when the array is full).
-    fn intern(&mut self, mi: usize, vi: usize, kind: u32, key: &ElementKey, rep: &Descriptor) -> u32 {
+    fn intern(
+        &mut self,
+        mi: usize,
+        vi: usize,
+        kind: u32,
+        key: &ElementKey,
+        rep: &Descriptor,
+    ) -> u32 {
         let index = match self.index.get(key) {
             Some(&i) => i,
             None => {
@@ -1082,7 +1091,9 @@ impl Mirror {
                 };
                 let v = &self.memories[mi].views[vi];
                 let s = u64::from(slot) * 4;
-                if v.slots.get(slot as usize).is_none_or(|w| w & ELEMENT_MASK != index)
+                if v.slots
+                    .get(slot as usize)
+                    .is_none_or(|w| w & ELEMENT_MASK != index)
                     || s < v.first
                     || (s - v.first) % v.step != 0
                     || (s - v.first) / v.step >= v.count
@@ -1216,7 +1227,10 @@ impl Mirror {
 
     /// Table words of the memory at `base`.
     pub fn table_words(&self, base: u64) -> Option<&[u32]> {
-        self.memories.iter().find(|m| m.base == base).map(|m| &m.words[..])
+        self.memories
+            .iter()
+            .find(|m| m.base == base)
+            .map(|m| &m.words[..])
     }
 
     fn find_view(&self, request: &ImageHeapRequest) -> Option<(usize, usize)> {
@@ -1265,7 +1279,10 @@ impl Mirror {
             };
             let n = v.root.descriptor_dwords().min(m.words.len() - offset);
             d.dwords[..n].copy_from_slice(&m.words[offset..offset + n]);
-            let dead = m.dead.get(&(offset as u32)).is_some_and(|&h| h == hash_words(&d.dwords));
+            let dead = m
+                .dead
+                .get(&(offset as u32))
+                .is_some_and(|&h| h == hash_words(&d.dwords));
             let mut probe_d = d;
             let kind = self.classifier.kind(v.root.0, &mut probe_d);
             if kind == 0 || dead {
@@ -1279,7 +1296,9 @@ impl Mirror {
             let index = (w & ELEMENT_MASK) as usize;
             if index == 0 {
                 if self.counters.capacity_failures == 0 {
-                    return Err(format!("slot {offset}: kind {kind} entry selects the null image"));
+                    return Err(format!(
+                        "slot {offset}: kind {kind} entry selects the null image"
+                    ));
                 }
                 c.null += 1;
                 continue;
@@ -1305,7 +1324,9 @@ impl Mirror {
                 ));
             }
             if self.index.get(&key) != Some(&(index as u32)) {
-                return Err(format!("slot {offset}: element {index} is not the key's element"));
+                return Err(format!(
+                    "slot {offset}: element {index} is not the key's element"
+                ));
             }
             c.selected += 1;
         }
