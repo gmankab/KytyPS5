@@ -13,6 +13,16 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # GPU assembly glue: psvi-sync's label table driven by psvi-vk's queue timeline.
 gpu = ["dep:psvi-vk"]
+# The shared rendering path (render::Renderer): resolved ops -> plan -> record -> submit.
+render = [
+    "gpu",
+    "dep:ash",
+    "dep:psvi-record",
+    "dep:psvi-pipeline",
+    "dep:psvi-desc",
+    "dep:psvi-detile",
+    "dep:psvi-cache",
+]
 
 [dependencies]
 psvi-host = { workspace = true, default-features = false }
@@ -23,6 +33,12 @@ psvi-sync.workspace = true
 psvi-plan = { path = "../psvi-plan" }
 rustc-hash.workspace = true
 psvi-vk = { workspace = true, optional = true }
+ash = { workspace = true, optional = true }
+psvi-record = { path = "../psvi-record", default-features = false, optional = true }
+psvi-pipeline = { path = "../psvi-pipeline", optional = true }
+psvi-desc = { workspace = true, optional = true }
+psvi-detile = { workspace = true, optional = true }
+psvi-cache = { path = "../psvi-cache", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 xxhash-rust.workspace = true

@@ -1,0 +1,72 @@
+# psvi-backend: the assembled pipeline and the shared rendering path
+
+INTAKE -> SCAN -> RESOLVE -> RENDER (lower, plan per unit, RECORD, SUBMIT) -> COMPLETE.
+`chain::Chain` drives the stages; `render::Renderer` (feature `render`) is the one rendering
+path. The offline replay (`psvi-replayd` bin `psvi-render-replay`) and the live entry
+(`psvi-ffi`, `PSVI_RENDER=1`) run the same `Renderer`; the offline harness (psvi-firstpix)
+keeps its own copy until it switches over (mapping in the PIPE report).
+
+## Ownership and lifetimes
+
+| Object | Owner | Lifetime |
+|---|---|---|
+| Vulkan device, queue, timeline | host (`psvi_vk::Context`) | process |
+| Pipelines, shader modules | host's compile service (`PipelineRequests` interns a description and starts the compile; `psvi_record::pipelines::PipelineSource` resolves the key per unit) | service; the record stage pins the pipelines a unit uses until its last batch completed |
+| Module binding facts | host (`render::ModuleSource`, from its shader store) | `Arc`, shared |
+| Render targets | `render::Lowering::targets` (CPU slot: address, extent, format) + `DeviceHalf` image and attachment view | persistent across units and frames; retired after `target_max_age` frames unused (id freed, image dropped) |
+| Textures, views | per planning frame (CPU table + device images) | dropped at the next frame (psvi-vk defers destruction until the queue passed the last submitted value) |
+| Samplers | renderer | persistent, deduplicated by S# words |
+| Upload arena | CPU bytes in `Lowering` (`psvi_record::upload::Arena`), one device buffer per frame in `DeviceHalf` | per frame; new bytes are written before each unit is submitted; guest copies are shared within the frame, so GPU writes of one op reach later readers (class C stays on the GPU within a frame) |
+| Page table, fault bitmap | `DeviceHalf` | per frame, grown and updated per unit over the arena's guest copies |
+| Guard slots and jobs, staging, readback buffers | `DeviceHalf` | per unit, dropped after submission (deferred by psvi-vk) |
+| Command pools | `psvi_record::RecordStage`: one per record worker + one for the submit thread | renderer |
+| Plan state | one `psvi_plan::Planner` in the renderer | stream; ids retired/reused through Define/Retire |
+| Labels, memory writes, flips | `complete::CompleteStage` via `Chain::complete` | executed in op order once the timeline reached the value of the unit that covers them |
+
+No object is created per op on the heap path: per op the renderer appends to the arena and the
+unit's flat tables (plan input, record input); device objects are per unit or longer.
+
+## Record slots, ordered submit, completion
+
+A unit's plan is cut into nodes (passes, groups); a node with more than `split_draws` ops is
+split into chunks. Each node/chunk is a *record slot*: one worker with its own command pool
+records it into one command buffer (many draws per buffer: the driver's per-buffer cost is paid
+per node, not per draw). The submit thread takes slots strictly in plan order from the reorder
+buffer (`psvi_record::reorder`), submits each plan batch with a timeline value, and the unit's
+last value is returned. The chain holds the non-draw ops (labels, WRITE_DATA, flips) of the
+released batches the unit covers and schedules them at that value: a label is written only
+after the GPU work before it completed.
+
+## Planning unit
+
+Released batches accumulate until a flush point: flip, a GPU-side wait, an urgent label, a frame
+end, or `max_unit_ops` (4096) prepared ops. Planning each ~45-op released batch alone costs
+38-60% more passes and ~18% more barrier commands than a whole frame; accumulating bounds that
+while never holding a label longer than the next flush point. The offline replay flushes per
+golden pass (like the harness) or per frame (`--unit frame`) for the pass/barrier comparison.
+
+## Safe lane and refusals
+
+`render::Refusal` is the lane boundary of the renderer: an op that cannot be lowered (no module,
+no facts, image heap without a host heap slot, unsupported draw kind, cap exceeded, refused by the
+host's checks) is not recorded, counted per category, and taints what it writes; later ops that
+read tainted memory or images are refused as upstream-missing (transitive, per frame). Ops with
+`ShaderWork::gpu_dependent` are refused under `GpuDependentPolicy::Refuse` (live default):
+their module was selected from memory the GPU may still change, so they can never run a variant
+chosen from stale data. The offline replay renders them only after its late-memory re-resolve and
+the module-equality check against the reference.
+
+## Asynchronous compilation
+
+`PipelineRequests::request` is called while an op is lowered, so compiles start before the unit
+is planned. At record time the host's `PipelineSource` applies the first-seen policy of
+ARCHITECTURE section 8: `Wait` (default, output identical) blocks only the record worker of that
+slot; other slots keep recording and the submit thread waits for that slot only; `Skip` (opt-in)
+drops the draw and counts it.
+
+## Contract requests (open)
+
+- `DrawState` should carry GE_INDX_OFFSET, VGT_PRIMITIVE_TYPE and the depth-block registers the
+  renderer reads (`render::RegFacts`, today from a host `RegSource`).
+- `ShaderWork` should carry the translator's uniform-fill proof of a dispatch.
+- Heap ops need a host heap slot (set 1, slot uploads per unit); until then they are refused.

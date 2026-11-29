@@ -106,7 +106,8 @@ impl Arena {
 
     /// Arena offset of a guest range that is already in the arena.
     pub fn find_guest(&self, address: u64, len: u64) -> Option<u64> {
-        self.containing(address, len).map(|(a, o)| o + (address - a))
+        self.containing(address, len)
+            .map(|(a, o)| o + (address - a))
     }
 
     pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {

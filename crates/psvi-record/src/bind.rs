@@ -48,7 +48,11 @@ pub enum BindError {
     #[error("unknown stage type {0}")]
     Stage(u32),
     #[error("buffer {buffer} descriptor index {index} >= {count}")]
-    BufferIndex { buffer: usize, index: u32, count: u32 },
+    BufferIndex {
+        buffer: usize,
+        index: u32,
+        count: u32,
+    },
     #[error("slot {slot}: image {image} missing in resolve output")]
     ImageMissing { slot: u8, image: usize },
     #[error("slot {slot}: binding kind {kind} not wired")]
@@ -56,7 +60,11 @@ pub enum BindError {
     #[error("vertex input has {attributes} attributes, resolve gave {resources} fetch resources")]
     VertexAttributes { attributes: u32, resources: usize },
     #[error("vertex binding {binding}: guest range {address:#x}+{bytes:#x} unreadable")]
-    VertexUnreadable { binding: usize, address: u64, bytes: u64 },
+    VertexUnreadable {
+        binding: usize,
+        address: u64,
+        bytes: u64,
+    },
 }
 
 /// One stage of a resolved op, as binding reads it (slices into the contract segment).
@@ -133,7 +141,13 @@ pub struct StageDescs {
 }
 
 /// `BufferBindingSize` + the clamps of `FindBuffers` (unbounded V#s, unreadable memory).
-fn binding_size(b: &BufferFact, v: &[u32; 4], raw_size: u64, mem: &dyn GuestRead, addr: u64) -> u64 {
+fn binding_size(
+    b: &BufferFact,
+    v: &[u32; 4],
+    raw_size: u64,
+    mem: &dyn GuestRead,
+    addr: u64,
+) -> u64 {
     let stride = (v[1] >> 16) & 0x3fff;
     let oob = (v[3] >> 28) & 3;
     let scalar = b.flags & buffer_flags::SCALAR != 0;
@@ -571,7 +585,9 @@ mod tests {
             stage: Stage::Compute.raw(),
             user_data_base: 0,
             descriptor_counts: counts,
-            descriptor_mask: (1 << KIND_BUFFERS) | (1 << KIND_SHADER_DATA) | (1 << KIND_FLATTENED_SRT),
+            descriptor_mask: (1 << KIND_BUFFERS)
+                | (1 << KIND_SHADER_DATA)
+                | (1 << KIND_FLATTENED_SRT),
             push_data_start_dword: PUSH_NO_START,
             memory_offset_dword: 2,
             shader_data_dwords: 8,

@@ -13,9 +13,11 @@
 use ash::vk;
 use psvi_ir::plan::input::PlanInput;
 use psvi_ir::plan::input::{Layout, Usage, aspect};
+use psvi_ir::plan::output::{
+    AttachmentPlan, BarrierSet, LoadOp, NodeKind, PassInfo, Plan, StoreOp,
+};
 #[cfg(feature = "gputime")]
 use psvi_ir::plan::{input::OpKind, output::Node};
-use psvi_ir::plan::output::{AttachmentPlan, BarrierSet, LoadOp, NodeKind, PassInfo, Plan, StoreOp};
 use psvi_vk::indirect::IndirectLimits;
 use psvi_vk::{
     Breadcrumbs, CommandList, CommandPool, RenderingInheritance, TimestampPool, VkError,
@@ -1028,10 +1030,7 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
             return vk::ImageLayout::GENERAL;
         }
         let aspects = self.f.res.image(res).map_or(aspect::COLOR, |i| i.aspects);
-        vkmap::layout(
-            crate::vkmap::preferred_layout(usage, aspects),
-            self.f.caps,
-        )
+        vkmap::layout(crate::vkmap::preferred_layout(usage, aspects), self.f.caps)
     }
 
     fn copy(&mut self, op: u32, c: &crate::input::Copy) {

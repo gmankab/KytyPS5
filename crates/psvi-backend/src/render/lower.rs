@@ -1,0 +1,2442 @@
+//! CPU half of the shared renderer: resolved draws/dispatches (the resolve contract) become plan
+//! ops with access sets and record ops, per planning unit, with no device involved. The device
+//! half ([`super::device`]) creates what a unit asks for ([`UnitNeeds`]), plans, records and
+//! submits.
+//!
+//! The logic is the offline harness's (psvi-firstpix frame.rs `run`, CPU preparation and the
+//! per-pass plan/record input construction), restated over the contract and split into
+//! "prepare one op" ([`Lowering::push`]) and "build one unit" ([`Lowering::build_unit`]).
+
+use ash::vk;
+use psvi_ir::plan::input::{
+    Access, AccessKind, Attachment, DepthUse, ImageRange, Layout, OpKind, PlanInput, Range,
+    TargetSet, Usage, access_flags, shader,
+};
+use psvi_ir::resolved::{ResolvedKind, ResolvedOp, ResolvedSegment, ShaderWork};
+use psvi_ir::{DispatchKind, DrawKind, Op};
+use psvi_pipeline::bind_facts::BindFacts;
+use psvi_pipeline::key::GraphicsPipelineKey;
+use psvi_record::aspect;
+use psvi_record::bind::{
+    self, ARENA, BoundBuffer, FAULT_BUFFER, GuestRead, PAGE_TABLE, StageView, WHOLE,
+};
+use psvi_record::dynamic::{Dynamic, dynamic};
+use psvi_record::guard::SLOT_BYTES;
+use psvi_record::input::{
+    Clear, ClearValue, Copy, CopyRegion, DescKind, Dispatch, DispatchArgs, Draw, DrawArgs,
+    ImageUseLayout, IndexBuffer, RecOp, RecordInput, Span, VertexBuffer,
+};
+use psvi_record::lower::{
+    self as rl, DbRegs, GuardUse, LowerError, MeshParams, MeshPush, PUSH_CLIP_PLANES,
+    PUSH_OBJECT_ID, index_elem, mesh,
+};
+use psvi_record::upload::Arena;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use super::tex::{Seeds, TargetRef, TexSource, Textures, format_aspects};
+
+/// The indirect guard's slot buffer (clamped records) and job buffer.
+pub const GUARD: u32 = 53;
+pub const GUARD_JOBS: u32 = 54;
+/// First render-target resource id.
+pub const TARGET_ID0: u32 = 100;
+/// Most render targets alive at once.
+pub const MAX_TARGETS: u32 = 900;
+/// Unit-local staging buffers (target start contents) and readback buffers.
+pub const STAGING_ID0: u32 = 1000;
+pub const READBACK_ID0: u32 = 2000;
+/// First texture image resource id (frame-local).
+pub const TEX_IMG0: u32 = 3000;
+
+/// Module facts by module id (the host loads them from its shader store).
+pub trait ModuleSource {
+    fn facts(&self, module_id: u64) -> Option<Arc<BindFacts>>;
+}
+
+/// What a pipeline is built from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PipelineDesc {
+    Graphics {
+        key: Box<GraphicsPipelineKey>,
+        /// Rect-list parameters of the pixel module (only for rect-list keys).
+        rect: Vec<psvi_pipeline::bind_facts::RectParam>,
+    },
+    Compute {
+        module_id: u64,
+    },
+}
+
+/// Turns pipeline descriptions into keys of the host's pipeline source (interned; a new
+/// description starts its compile at once, off the frame path).
+pub trait PipelineRequests {
+    fn request(&self, desc: &PipelineDesc) -> u64;
+}
+
+/// Registers of the draw's state snapshot the renderer reads besides the contract (until the
+/// contract carries them: contract request in the backend README).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RegFacts {
+    pub db: DbRegs,
+    /// GE_INDX_OFFSET.
+    pub index_offset: u32,
+    /// VGT_PRIMITIVE_TYPE & 0x3f.
+    pub prim_type: u32,
+}
+
+/// One resolved draw/dispatch handed to the renderer.
+#[derive(Clone, Copy)]
+pub struct OpIn<'a> {
+    /// Caller's identity of the op (diagnostics; the replay uses the oracle ordinal).
+    pub tag: u64,
+    pub seg: &'a ResolvedSegment,
+    pub op: &'a ResolvedOp,
+    /// The scan op (draw kind, instances, index state, dispatch kind).
+    pub scan: &'a Op,
+    pub regs: RegFacts,
+    /// Dispatches the translator proved to be a uniform buffer fill (base, bytes, value).
+    pub fill: Option<(u64, u64, u32)>,
+}
+
+/// Why an op was not rendered (each counted; ops after it that read what it writes are
+/// refused as upstream-missing).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("not a draw or dispatch")]
+    NotShaderWork,
+    #[error("safe-lane reason {0:?} from resolve")]
+    Resolve(psvi_ir::SafeReason),
+    #[error("walk depends on GPU-written memory (gpu_dependent): refused by policy")]
+    GpuDependent,
+    #[error("slot {0}: no compiled module (needs a live translation)")]
+    NoModule(u8),
+    #[error("module {0:016x}: no binding facts")]
+    NoFacts(u64),
+    #[error("needs the image heap (no host heap slot)")]
+    ImageHeap,
+    #[error("needs a task shader")]
+    TaskShader,
+    #[error("mesh module without mesh launch info")]
+    NoMeshLaunch,
+    #[error("no draw state in the contract")]
+    NoDrawState,
+    #[error("pipeline key: {0}")]
+    Key(String),
+    #[error("bind: {0}")]
+    Bind(String),
+    #[error("lower: {0}")]
+    Lower(String),
+    #[error("texture: {0}")]
+    Texture(String),
+    #[error("{0}")]
+    NotWired(String),
+    #[error("upstream-missing: reads what refused op {0} should have written")]
+    Upstream(u64),
+    #[error("refused by the host: {0}")]
+    Host(String),
+    #[error("render targets: {0}")]
+    Targets(String),
+}
+
+impl Refusal {
+    /// A short category (counters).
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::NotShaderWork => "not-shader-work",
+            Self::Resolve(_) => "resolve-safe-lane",
+            Self::GpuDependent => "gpu-dependent",
+            Self::NoModule(_) => "no-module",
+            Self::NoFacts(_) => "no-facts",
+            Self::ImageHeap => "image-heap",
+            Self::TaskShader => "task-shader",
+            Self::NoMeshLaunch => "no-mesh-launch",
+            Self::NoDrawState => "no-draw-state",
+            Self::Key(_) => "pipeline-key",
+            Self::Bind(_) => "bind",
+            Self::Lower(_) => "lower",
+            Self::Texture(_) => "texture",
+            Self::NotWired(_) => "not-wired",
+            Self::Upstream(_) => "upstream-missing",
+            Self::Host(_) => "host",
+            Self::Targets(_) => "targets",
+        }
+    }
+}
+
+impl From<LowerError> for Refusal {
+    fn from(e: LowerError) -> Self {
+        Refusal::Lower(e.to_string())
+    }
+}
+
+/// Policy for ops whose walk read GPU-written memory (`ShaderWork::gpu_dependent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuDependentPolicy {
+    /// Refuse (safe lane) and taint what they write: can never run a variant chosen from
+    /// stale memory. The live default until the GPU-side walk exists.
+    Refuse,
+    /// Render as resolved (only when the host vouches for the module, e.g. the offline replay's
+    /// late-memory resolve plus the module-equality check).
+    Render,
+}
+
+/// A render target of the renderer (persistent across units and frames).
+#[derive(Clone, Debug)]
+pub struct TargetSlot {
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    /// The attachment view format (colour) / depth-stencil format.
+    pub format: vk::Format,
+    pub aspects: u8,
+    pub id: u32,
+    /// Defined in the plan (and created on the device) already.
+    pub defined: bool,
+    /// Some op binds it as a storage image.
+    pub storage: bool,
+    /// Frame of the last use (ageing).
+    pub last_frame: u32,
+    /// False once retired (the slot may be reused).
+    pub alive: bool,
+}
+
+/// One prepared op.
+#[derive(Clone, Debug)]
+struct Prep {
+    tag: u64,
+    pipeline: u64,
+    descs: Vec<psvi_record::input::Desc>,
+    push: Vec<u32>,
+    draw_args: Option<DrawArgs>,
+    dispatch: Option<[u32; 3]>,
+    state: Option<Dynamic>,
+    buffers: Vec<BoundBuffer>,
+    vertex: Vec<u64>,
+    index: Option<IndexBuffer>,
+    views: Vec<(usize, u8)>,
+    compute: bool,
+    program: u64,
+    page_table: bool,
+    mesh: Option<MeshPush>,
+    mesh_params: Option<u64>,
+    guard: Option<GuardUse>,
+    writes_memory: bool,
+    db_clear: Option<(u8, f32, u32)>,
+    db_values: (f32, u32),
+    htile: Option<(u64, bool)>,
+    xor: bool,
+    fill: Option<(u64, u64, u32)>,
+    planes: (u64, u64),
+    /// Target set of a draw (indices into the target table: colour slots, depth).
+    targets: TargetSetRef,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TargetSetRef {
+    color: [Option<u32>; 8],
+    depth: Option<u32>,
+}
+
+impl Prep {
+    fn writes(&self, address: u64, len: u64) -> bool {
+        self.writes_memory
+            || self
+                .buffers
+                .iter()
+                .any(|b| b.written && address < b.guest + b.bytes && b.guest < address + len)
+    }
+}
+
+/// What a unit needs created on the device before it runs.
+#[derive(Default, Debug)]
+pub struct UnitNeeds {
+    /// Targets to create (indices into the target table).
+    pub new_targets: Vec<u32>,
+    /// Target start contents: (staging id, target index, aspect, bytes).
+    pub target_starts: Vec<(u32, u32, u8, Vec<u8>)>,
+    /// Texture images `[first, len)` of the frame table to create (views likewise).
+    pub new_images: std::ops::Range<usize>,
+    pub new_views: std::ops::Range<usize>,
+    pub new_samplers: std::ops::Range<usize>,
+    /// Texture ids of the previous frame retired at the start of this unit.
+    pub retired_images: Vec<u32>,
+    /// Guard slots used by the unit and their jobs (device addresses filled at device time).
+    pub guard: Vec<GuardUse>,
+    /// Ops reading through the page table: the device half keeps the table current.
+    pub page_table: bool,
+    /// (op index in the unit's plan input, arena offset of the 6-dword block, index offset)
+    /// of indirect-buffer mesh parameter blocks whose index address is patched at device time.
+    pub mesh_blocks: Vec<(u64, Option<u64>)>,
+    /// Push-word patches at device time: (push table start, patch).
+    pub push_patches: Vec<(u32, PushPatch)>,
+    /// Readbacks: (readback id, target index, aspect, bytes).
+    pub readbacks: Vec<(u32, u32, u8, u64)>,
+    /// Caller tags of the rendered ops, in order (pre-submit log, reports).
+    pub tags: Vec<u64>,
+}
+
+/// Push dwords 0..5 that need a device address.
+#[derive(Clone, Copy, Debug)]
+pub enum PushPatch {
+    /// Mesh push data with the index at an arena offset.
+    Mesh(MeshPush),
+    /// The arena address of a parameter block.
+    ArenaBlock(u64),
+    /// The mesh parameters of a guard slot.
+    GuardSlot(u32),
+}
+
+/// One built unit.
+#[derive(Default)]
+pub struct Unit {
+    pub pi: PlanInput,
+    pub ri: RecordInput,
+    pub needs: UnitNeeds,
+    /// Ops rendered (draws + dispatches) and HTile dispatches turned into clears.
+    pub ops: u32,
+    pub htile_clears: u32,
+    pub fills_applied: u32,
+}
+
+/// Counters.
+#[derive(Clone, Debug, Default)]
+pub struct LowerStats {
+    pub pushed: u64,
+    pub prepared: u64,
+    /// Refusals per category.
+    pub refused: std::collections::BTreeMap<&'static str, u64>,
+    pub examples: Vec<String>,
+    pub units: u64,
+    pub frames: u64,
+    pub targets_created: u64,
+    pub targets_retired: u64,
+    pub textures: u64,
+    pub arena_bytes_max: u64,
+}
+
+/// Settings of the CPU half.
+#[derive(Clone, Debug)]
+pub struct LowerConfig {
+    pub gpu_dependent: GpuDependentPolicy,
+    /// The host binds the image heap (set 1) for heap modules.
+    pub heap: bool,
+    /// Frames a render target may go unused before it is retired.
+    pub target_max_age: u32,
+}
+
+impl Default for LowerConfig {
+    fn default() -> Self {
+        Self {
+            gpu_dependent: GpuDependentPolicy::Refuse,
+            heap: false,
+            target_max_age: 8,
+        }
+    }
+}
+
+/// Taint of refused ops (upstream-missing, transitive; reset per frame).
+#[derive(Default)]
+struct Taint {
+    /// Guest ranges (lo -> (hi, op)).
+    ranges: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// Image addresses written by refused ops.
+    images: HashMap<u64, u64>,
+    /// Any refused op wrote through the page table (all guest memory).
+    all: Option<u64>,
+}
+
+impl Taint {
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.images.clear();
+        self.all = None;
+    }
+    fn hit_range(&self, lo: u64, hi: u64) -> Option<u64> {
+        if let Some(op) = self.all {
+            return Some(op);
+        }
+        // Ranges are not merged: scan those starting before `hi` (few per frame).
+        self.ranges
+            .range(..hi)
+            .find(|(l, (h, _))| **l < hi && *h > lo)
+            .map(|(_, (_, op))| *op)
+    }
+}
+
+/// The CPU half.
+pub struct Lowering {
+    pub cfg: LowerConfig,
+    pub arena: Arena,
+    pub textures: Textures,
+    pub targets: Vec<TargetSlot>,
+    free_target_ids: Vec<u32>,
+    next_target_id: u32,
+    preps: Vec<Prep>,
+    guard_slots: u32,
+    frame: Option<u32>,
+    /// Texture images / views / samplers already created (frame table indices).
+    images_made: usize,
+    views_made: usize,
+    samplers_made: usize,
+    /// Texture ids live from the previous frame (retired at the next unit).
+    stale_images: Vec<u32>,
+    taint: Taint,
+    /// HTile addresses and depth/stencil planes seen at draws (persistent).
+    metas: HashSet<u64>,
+    planes: BTreeSet<(u64, u8)>,
+    meta_pending: HashSet<u64>,
+    fill_pending: HashMap<(u64, u8), u32>,
+    readbacks: Vec<(u32, u8)>,
+    pub stats: LowerStats,
+}
+
+/// `GuestRead` over the host's memory for one op.
+impl Lowering {
+    pub fn new(cfg: LowerConfig) -> Self {
+        Self {
+            cfg,
+            arena: Arena::new(256),
+            textures: Textures::default(),
+            targets: Vec::new(),
+            free_target_ids: Vec::new(),
+            next_target_id: TARGET_ID0,
+            preps: Vec::new(),
+            guard_slots: 0,
+            frame: None,
+            images_made: 0,
+            views_made: 0,
+            samplers_made: 0,
+            stale_images: Vec::new(),
+            taint: Taint::default(),
+            metas: HashSet::new(),
+            planes: BTreeSet::new(),
+            meta_pending: HashSet::new(),
+            fill_pending: HashMap::new(),
+            readbacks: Vec::new(),
+            stats: LowerStats::default(),
+        }
+    }
+
+    /// Ops prepared for the open unit.
+    pub fn pending(&self) -> usize {
+        self.preps.len()
+    }
+
+    /// Starts frame `frame` when it differs from the current one: the arena and the texture
+    /// table are per frame (the device half must keep the previous frame's arena alive until
+    /// its work completed), unused targets age out. Returns true on a new frame.
+    pub fn begin_frame(&mut self, frame: u32) -> bool {
+        if self.frame == Some(frame) {
+            return false;
+        }
+        debug_assert!(self.preps.is_empty(), "flush the unit before a new frame");
+        self.frame = Some(frame);
+        self.stats.frames += 1;
+        self.stats.arena_bytes_max = self
+            .stats
+            .arena_bytes_max
+            .max(self.arena.bytes.len() as u64);
+        self.arena.reset();
+        self.stale_images = (0..self.images_made as u32)
+            .filter(|&i| {
+                !matches!(
+                    self.textures.images[i as usize].source,
+                    TexSource::Target(_)
+                )
+            })
+            .map(|i| TEX_IMG0 + i)
+            .collect();
+        self.textures.reset_frame();
+        self.images_made = 0;
+        self.views_made = 0;
+        self.taint.clear();
+        true
+    }
+
+    fn refuse(&mut self, op: &OpIn<'_>, w: Option<&ShaderWork>, r: Refusal) -> Refusal {
+        *self.stats.refused.entry(r.category()).or_default() += 1;
+        if self.stats.examples.len() < 40 {
+            self.stats.examples.push(format!("op {}: {r}", op.tag));
+        }
+        // Taint what the op writes.
+        if let Some(w) = w {
+            for a in op.seg.op_accesses(w) {
+                if !a.write {
+                    continue;
+                }
+                match a.usage {
+                    psvi_ir::resolved::AccessUsage::PageTable => self.taint.all = Some(op.tag),
+                    _ => {
+                        if let Some((k, _)) = a.image {
+                            self.taint.images.insert(k.address, op.tag);
+                        }
+                        self.taint.ranges.insert(
+                            a.range.address,
+                            (a.range.address.saturating_add(a.range.bytes.max(1)), op.tag),
+                        );
+                    }
+                }
+            }
+            if let Some(t) = &w.targets {
+                for c in t.color.iter().flatten() {
+                    self.taint.images.insert(c.image.address, op.tag);
+                }
+                if let Some(d) = &t.depth {
+                    self.taint.images.insert(d.image.address, op.tag);
+                }
+            }
+        }
+        r
+    }
+
+    /// Refuses an op the host rejects (e.g. a module-equality check) and taints its writes.
+    pub fn refuse_host(&mut self, op: &OpIn<'_>, why: String) -> Refusal {
+        let w = op.op.kind.shader_work().copied();
+        self.refuse(op, w.as_ref(), Refusal::Host(why))
+    }
+
+    fn upstream(&self, seg: &ResolvedSegment, w: &ShaderWork) -> Option<u64> {
+        if self.taint.ranges.is_empty() && self.taint.images.is_empty() && self.taint.all.is_none()
+        {
+            return None;
+        }
+        for a in seg.op_accesses(w) {
+            if !a.read {
+                continue;
+            }
+            if a.usage == psvi_ir::resolved::AccessUsage::PageTable {
+                if let Some((_, (_, op))) = self.taint.ranges.iter().next() {
+                    return Some(*op);
+                }
+            }
+            if let Some((k, _)) = a.image
+                && let Some(op) = self.taint.images.get(&k.address)
+            {
+                return Some(*op);
+            }
+            if let Some(op) = self.taint.hit_range(
+                a.range.address,
+                a.range.address.saturating_add(a.range.bytes.max(1)),
+            ) {
+                return Some(op);
+            }
+        }
+        None
+    }
+
+    /// The target-table index of a guest target, created on first sight.
+    fn target(
+        &mut self,
+        address: u64,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        color: bool,
+    ) -> Result<u32, Refusal> {
+        let frame = self.frame.unwrap_or(0);
+        let found = self.targets.iter().position(|t| {
+            t.alive
+                && t.address == address
+                && t.width == width
+                && t.height == height
+                && (if color {
+                    t.aspects == aspect::COLOR && t.format == format
+                } else {
+                    t.aspects != aspect::COLOR
+                })
+        });
+        if let Some(i) = found {
+            self.targets[i].last_frame = frame;
+            return Ok(i as u32);
+        }
+        let id = match self.free_target_ids.pop() {
+            Some(id) => id,
+            None => {
+                if self.next_target_id >= TARGET_ID0 + MAX_TARGETS {
+                    return Err(Refusal::Targets("too many render targets".into()));
+                }
+                self.next_target_id += 1;
+                self.next_target_id - 1
+            }
+        };
+        let aspects = if color {
+            aspect::COLOR
+        } else {
+            format_aspects(format)
+        };
+        let slot = TargetSlot {
+            address,
+            width,
+            height,
+            format,
+            aspects,
+            id,
+            defined: false,
+            storage: false,
+            last_frame: frame,
+            alive: true,
+        };
+        self.stats.targets_created += 1;
+        if let Some(i) = self.targets.iter().position(|t| !t.alive) {
+            self.targets[i] = slot;
+            return Ok(i as u32);
+        }
+        self.targets.push(slot);
+        Ok(self.targets.len() as u32 - 1)
+    }
+
+    fn target_refs(&self) -> Vec<TargetRef> {
+        self.targets
+            .iter()
+            .map(|t| TargetRef {
+                address: if t.alive { t.address } else { u64::MAX },
+                width: t.width,
+                height: t.height,
+                format: t.format,
+                aspect: if t.aspects == aspect::COLOR {
+                    aspect::COLOR
+                } else if t.aspects & aspect::DEPTH != 0 {
+                    aspect::DEPTH
+                } else {
+                    aspect::STENCIL
+                },
+            })
+            .collect()
+    }
+
+    /// Prepares one op for the open unit. On refusal nothing of the op is recorded.
+    pub fn push(
+        &mut self,
+        op: &OpIn<'_>,
+        mem: &dyn GuestRead,
+        modules: &dyn ModuleSource,
+        pipelines: &dyn PipelineRequests,
+        seeds: &dyn Seeds,
+    ) -> Result<(), Refusal> {
+        self.stats.pushed += 1;
+        let Some(w) = op.op.kind.shader_work().copied() else {
+            return Err(Refusal::NotShaderWork);
+        };
+        if let Some(r) = op.op.safe {
+            return Err(self.refuse(op, Some(&w), Refusal::Resolve(r)));
+        }
+        if w.gpu_dependent && self.cfg.gpu_dependent == GpuDependentPolicy::Refuse {
+            return Err(self.refuse(op, Some(&w), Refusal::GpuDependent));
+        }
+        if let Some(o) = self.upstream(op.seg, &w) {
+            return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
+        }
+        // Lowering works on copies; on refusal the arena/texture growth is rolled back.
+        let mark = (self.arena.bytes.len(), self.guard_slots);
+        match self.prepare(op, &w, mem, modules, pipelines, seeds) {
+            Ok(p) => {
+                self.preps.push(p);
+                self.stats.prepared += 1;
+                Ok(())
+            }
+            Err(r) => {
+                // The arena keeps the bytes (guest copies may be shared); slots are released.
+                let _ = mark.0;
+                self.guard_slots = mark.1;
+                Err(self.refuse(op, Some(&w), r))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare(
+        &mut self,
+        op: &OpIn<'_>,
+        w: &ShaderWork,
+        mem: &dyn GuestRead,
+        modules: &dyn ModuleSource,
+        pipelines: &dyn PipelineRequests,
+        seeds: &dyn Seeds,
+    ) -> Result<Prep, Refusal> {
+        let seg = op.seg;
+        let compute = matches!(op.op.kind, ResolvedKind::Dispatch(_));
+        // Render targets first (textures may sample them).
+        let mut tset = TargetSetRef::default();
+        if !compute {
+            if let Some(rt) = &w.targets {
+                for c in rt.color.iter().flatten() {
+                    let f = vk::Format::from_raw(c.view_format);
+                    let i = self.target(c.image.address, c.image.width, c.image.height, f, true)?;
+                    tset.color[usize::from(c.slot.min(7))] = Some(i);
+                }
+                if let Some(d) = &rt.depth
+                    && (d.has_depth || d.has_stencil)
+                {
+                    let f = vk::Format::from_raw(d.view_format);
+                    tset.depth = Some(self.target(
+                        d.image.address,
+                        d.image.width,
+                        d.image.height,
+                        f,
+                        false,
+                    )?);
+                }
+            }
+        }
+        let trefs = self.target_refs();
+        let rendering: Vec<u32> = tset
+            .color
+            .iter()
+            .flatten()
+            .copied()
+            .chain(tset.depth)
+            .collect();
+
+        let mut descs = Vec::new();
+        let mut push = vec![0u32; 32];
+        let mut any_push = false;
+        let mut page_table = false;
+        let mut any_xor = false;
+        let mut addr_writes = false;
+        let mut buffers = Vec::new();
+        let mut stage_ids = [0u64; 4];
+        let mut rect = Vec::new();
+        let mut views = Vec::new();
+        let mut program = 0u64;
+        let mut vs_facts: Option<Arc<BindFacts>> = None;
+        let mut vs_user: &[u32] = &[];
+        let mut vs_vertex: &[[u32; 4]] = &[];
+        for sb in w.stages.get(&seg.stages) {
+            let Some(mid) = sb.module.module_id else {
+                return Err(Refusal::NoModule(sb.slot));
+            };
+            stage_ids[usize::from(sb.slot.min(3))] = mid;
+            let m = modules.facts(mid).ok_or(Refusal::NoFacts(mid))?;
+            let view = StageView::of(seg, sb);
+            if m.is_mesh() && w.state.and_then(|s| s.mesh_launch).is_none() {
+                return Err(Refusal::NoMeshLaunch);
+            }
+            if m.uses_image_heap() && !self.cfg.heap {
+                return Err(Refusal::ImageHeap);
+            }
+            any_xor |= m.has_xor();
+            if m.mesh_task {
+                return Err(Refusal::TaskShader);
+            }
+            if sb.slot == 3 {
+                rect = m.rect.clone();
+            }
+            if sb.slot == 3 || program == 0 {
+                program = m.shader_hash;
+            }
+            if sb.slot == 0 {
+                vs_facts = Some(Arc::clone(&m));
+                vs_user = view.user_data;
+                vs_vertex = view.vertex_resources;
+            }
+            let mut sd = bind::stage_descs(&view, &m, &mut self.arena, mem)
+                .map_err(|e| Refusal::Bind(e.to_string()))?;
+            let smask = if compute {
+                shader::COMPUTE
+            } else if sb.slot == 3 {
+                shader::FRAGMENT
+            } else {
+                shader::PRE_RASTER
+            };
+            for ir in &sd.images {
+                let v = self
+                    .textures
+                    .image(ir, &mut self.arena, mem, &trefs, &rendering, seeds)
+                    .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
+                let depth =
+                    self.textures.images[self.textures.views[v].image].aspect != aspect::COLOR;
+                sd.descs[ir.desc].kind = if ir.storage {
+                    DescKind::StorageImage { view: v as u32 }
+                } else {
+                    DescKind::SampledImage {
+                        view: v as u32,
+                        layout: if depth {
+                            ImageUseLayout::DepthReadOnly
+                        } else {
+                            ImageUseLayout::ShaderReadOnly
+                        },
+                    }
+                };
+                views.push((v, smask));
+            }
+            for sr in &sd.samplers {
+                let i = self.textures.sampler(sr, 15.99);
+                sd.descs[sr.desc].kind = DescKind::Sampler { sampler: i as u32 };
+            }
+            if let Some((off, words)) = &sd.push {
+                let off = *off as usize;
+                if off + words.len() > 32 {
+                    return Err(Refusal::Bind(format!(
+                        "slot {}: push data {}+{} > 32 dwords",
+                        sb.slot,
+                        off,
+                        words.len()
+                    )));
+                }
+                push[off..off + words.len()].copy_from_slice(words);
+                any_push = true;
+            }
+            page_table |= sd.page_table;
+            addr_writes |= sd.page_table && m.has_address_writes;
+            descs.extend(sd.descs);
+            buffers.extend(sd.buffers);
+        }
+        for t in &self.textures.target_storage {
+            if let Some(s) = self.targets.get_mut(*t as usize) {
+                s.storage = true;
+            }
+        }
+        let (db_clear, planes, db_values, htile) = match op.scan {
+            Op::Draw(_) => (
+                op.regs.db.clear(),
+                op.regs.db.planes(),
+                op.regs.db.values(),
+                op.regs.db.htile(),
+            ),
+            _ => (None, (0, 0), op.regs.db.values(), None),
+        };
+        let mut cdyn = match (op.scan, w.state.as_ref()) {
+            (Op::Draw(_), Some(ds)) => Some(dynamic(seg, &ds.dynamic)),
+            (Op::Draw(_), None) => return Err(Refusal::NoDrawState),
+            _ => None,
+        };
+        if let Some(d) = &cdyn {
+            if let Some(v) = d.object_id {
+                push[PUSH_OBJECT_ID] = v;
+                any_push = true;
+            }
+            let n = d.clip_planes.len().min(32 - PUSH_CLIP_PLANES);
+            if n > 0 {
+                push[PUSH_CLIP_PLANES..PUSH_CLIP_PLANES + n].copy_from_slice(&d.clip_planes[..n]);
+                any_push = true;
+            }
+        }
+        let mesh_launch = w.state.and_then(|s| s.mesh_launch);
+        if mesh_launch.is_some() {
+            any_push = true;
+        }
+        if !any_push {
+            push.clear();
+        }
+        // An image bound as storage and sampled by the same op stays in GENERAL.
+        let storage_images: Vec<usize> = views
+            .iter()
+            .filter(|(v, _)| self.textures.views[*v].storage)
+            .map(|(v, _)| self.textures.views[*v].image)
+            .collect();
+        for d in descs.iter_mut() {
+            if let DescKind::SampledImage { view, layout } = &mut d.kind
+                && let Some(tv) = self.textures.views.get(*view as usize)
+                && storage_images.contains(&tv.image)
+            {
+                *layout = ImageUseLayout::General;
+            }
+        }
+        let mut p = Prep {
+            tag: op.tag,
+            pipeline: 0,
+            descs,
+            push,
+            draw_args: None,
+            dispatch: None,
+            state: None,
+            buffers,
+            vertex: Vec::new(),
+            index: None,
+            views,
+            compute,
+            program,
+            page_table,
+            mesh: None,
+            mesh_params: None,
+            guard: None,
+            writes_memory: addr_writes,
+            db_clear,
+            db_values,
+            htile,
+            xor: any_xor,
+            fill: op.fill,
+            planes,
+            targets: tset,
+        };
+        match op.scan {
+            Op::Draw(d) => {
+                let ds = w.state.as_ref().ok_or(Refusal::NoDrawState)?;
+                let key = psvi_pipeline::contract::key(seg, ds, stage_ids)
+                    .map_err(|e| Refusal::Key(e.to_string()))?;
+                let instances = d.instances.max(1);
+                let dec = cdyn.take().unwrap_or_default();
+                if let Some(ml) = mesh_launch {
+                    self.mesh_draw(&mut p, d, &ml, op.regs.index_offset, instances, mem)?;
+                } else {
+                    if op.regs.prim_type == 19 {
+                        return Err(Refusal::NotWired("legacy quad list (fan per quad)".into()));
+                    }
+                    let mut vertex_caps = Vec::new();
+                    for vb in
+                        bind::vertex_buffers(vs_vertex, &key.vertex_input, &mut self.arena, mem)
+                            .map_err(|e| Refusal::Bind(e.to_string()))?
+                    {
+                        p.vertex.push(vb.arena_offset);
+                        vertex_caps.push(vb.buffer.bytes);
+                        p.buffers.push(vb.buffer);
+                    }
+                    let (vertex_offset, instance_offset) = rl::draw_offsets(
+                        op.regs.index_offset,
+                        !vs_vertex.is_empty(),
+                        vs_facts.as_deref(),
+                        vs_user,
+                    );
+                    p.draw_args = Some(self.direct_or_guarded(
+                        &mut p,
+                        d,
+                        &key,
+                        &vertex_caps,
+                        instances,
+                        vertex_offset,
+                        instance_offset,
+                        mem,
+                    )?);
+                }
+                p.state = Some(dec);
+                p.pipeline = pipelines.request(&PipelineDesc::Graphics {
+                    rect: if key.is_rect_list() { rect } else { Vec::new() },
+                    key: Box::new(key),
+                });
+                if p.guard.is_none()
+                    && let Some(a) = &p.draw_args
+                {
+                    rl::check_draw(a)?;
+                }
+            }
+            Op::Dispatch(d) => {
+                p.dispatch = Some(match d.kind {
+                    DispatchKind::Direct { x, y, z } => {
+                        rl::check_dispatch(&[x, y, z])?;
+                        [x, y, z]
+                    }
+                    DispatchKind::Indirect { base, offset } => {
+                        let a = base.wrapping_add(u64::from(offset));
+                        p.guard = Some(rl::dispatch_guard(
+                            &mut self.arena,
+                            mem,
+                            a,
+                            &mut self.guard_slots,
+                        )?);
+                        [0, 0, 0]
+                    }
+                    DispatchKind::IndirectAddress { address } => {
+                        p.guard = Some(rl::dispatch_guard(
+                            &mut self.arena,
+                            mem,
+                            address,
+                            &mut self.guard_slots,
+                        )?);
+                        [0, 0, 0]
+                    }
+                });
+                p.pipeline = pipelines.request(&PipelineDesc::Compute {
+                    module_id: stage_ids[0],
+                });
+            }
+            _ => return Err(Refusal::NotShaderWork),
+        }
+        Ok(p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn direct_or_guarded(
+        &mut self,
+        p: &mut Prep,
+        d: &psvi_ir::DrawRecord,
+        key: &GraphicsPipelineKey,
+        vertex_caps: &[u64],
+        instances: u32,
+        vertex_offset: i32,
+        instance_offset: u32,
+        mem: &dyn GuestRead,
+    ) -> Result<DrawArgs, Refusal> {
+        Ok(match d.kind {
+            DrawKind::IndexAuto { vertex_count } => DrawArgs::Direct {
+                vertex_count,
+                instance_count: instances,
+                first_vertex: vertex_offset as u32,
+                first_instance: instance_offset,
+            },
+            DrawKind::Index {
+                index_address,
+                index_count,
+                ..
+            } => {
+                let (off, size) = rl::indices(
+                    &mut self.arena,
+                    mem,
+                    index_address,
+                    index_count,
+                    d.index_type,
+                    &key.vertex_input,
+                    vertex_caps,
+                )?;
+                p.index = Some(IndexBuffer {
+                    res: ARENA,
+                    offset: off,
+                    index_size: size,
+                });
+                DrawArgs::Indexed {
+                    index_count,
+                    instance_count: instances,
+                    first_index: 0,
+                    vertex_offset,
+                    first_instance: instance_offset,
+                }
+            }
+            DrawKind::IndexOffset {
+                index_offset,
+                index_count,
+                ..
+            } => {
+                let addr = d
+                    .index_base
+                    .wrapping_add(u64::from(index_offset) * u64::from(index_elem(d.index_type)));
+                let (off, size) = rl::indices(
+                    &mut self.arena,
+                    mem,
+                    addr,
+                    index_count,
+                    d.index_type,
+                    &key.vertex_input,
+                    vertex_caps,
+                )?;
+                p.index = Some(IndexBuffer {
+                    res: ARENA,
+                    offset: off,
+                    index_size: size,
+                });
+                DrawArgs::Indexed {
+                    index_count,
+                    instance_count: instances,
+                    first_index: 0,
+                    vertex_offset,
+                    first_instance: instance_offset,
+                }
+            }
+            DrawKind::Indirect {
+                base,
+                data_offset,
+                vertex_offset_reg: 0x280,
+                instance_offset_reg: 0x280,
+            } => {
+                let a = base.wrapping_add(u64::from(data_offset));
+                let (capacity, instance_capacity) =
+                    rl::vertex_capacities(&key.vertex_input, vertex_caps);
+                let g = rl::draw_guard(
+                    &mut self.arena,
+                    mem,
+                    a,
+                    false,
+                    capacity,
+                    instance_capacity,
+                    &mut self.guard_slots,
+                )?;
+                let slot = g.slot;
+                p.guard = Some(g);
+                DrawArgs::Indirect {
+                    res: GUARD,
+                    offset: u64::from(slot) * SLOT_BYTES,
+                    count: 1,
+                    stride: 16,
+                    indexed: false,
+                }
+            }
+            DrawKind::IndexIndirect {
+                base,
+                data_offset,
+                vertex_offset_reg: 0x280,
+                instance_offset_reg: 0x280,
+                index_offset_reg: None,
+            } => {
+                let a = base.wrapping_add(u64::from(data_offset));
+                let count = d.index_buffer_size;
+                let (ioff, isize) = rl::indices(
+                    &mut self.arena,
+                    mem,
+                    d.index_base,
+                    count,
+                    d.index_type,
+                    &key.vertex_input,
+                    vertex_caps,
+                )?;
+                p.index = Some(IndexBuffer {
+                    res: ARENA,
+                    offset: ioff,
+                    index_size: isize,
+                });
+                let (_, instance_capacity) = rl::vertex_capacities(&key.vertex_input, vertex_caps);
+                let g = rl::draw_guard(
+                    &mut self.arena,
+                    mem,
+                    a,
+                    true,
+                    count,
+                    instance_capacity,
+                    &mut self.guard_slots,
+                )?;
+                let slot = g.slot;
+                p.guard = Some(g);
+                DrawArgs::Indirect {
+                    res: GUARD,
+                    offset: u64::from(slot) * SLOT_BYTES,
+                    count: 1,
+                    stride: 20,
+                    indexed: true,
+                }
+            }
+            k => return Err(Refusal::NotWired(format!("draw kind {k:?}"))),
+        })
+    }
+
+    fn mesh_draw(
+        &mut self,
+        p: &mut Prep,
+        d: &psvi_ir::DrawRecord,
+        ml: &psvi_ir::resolved::MeshLaunch,
+        index_offset: u32,
+        instances: u32,
+        mem: &dyn GuestRead,
+    ) -> Result<(), Refusal> {
+        let (count, index_addr, elem) = match d.kind {
+            DrawKind::IndexAuto { vertex_count } => (vertex_count, None, 0u32),
+            DrawKind::Index {
+                index_address,
+                index_count,
+                ..
+            } => (index_count, Some(index_address), index_elem(d.index_type)),
+            DrawKind::IndexOffset {
+                index_offset: io,
+                index_count,
+                ..
+            } => {
+                let e = index_elem(d.index_type);
+                (
+                    index_count,
+                    Some(d.index_base.wrapping_add(u64::from(io) * u64::from(e))),
+                    e,
+                )
+            }
+            DrawKind::Indirect {
+                base,
+                data_offset,
+                vertex_offset_reg: 0x280,
+                instance_offset_reg: 0x280,
+            } if ml.indirect_buffer => {
+                let a = base.wrapping_add(u64::from(data_offset));
+                let g = rl::mesh_guard(&mut self.arena, mem, ml, a, None, &mut self.guard_slots)?;
+                p.draw_args = Some(DrawArgs::MeshIndirect {
+                    res: GUARD,
+                    offset: u64::from(g.slot) * SLOT_BYTES,
+                });
+                p.guard = Some(g);
+                return Ok(());
+            }
+            DrawKind::IndexIndirect {
+                base,
+                data_offset,
+                vertex_offset_reg: 0x280,
+                instance_offset_reg: 0x280,
+                index_offset_reg: None,
+            } if ml.indirect_buffer => {
+                let a = base.wrapping_add(u64::from(data_offset));
+                let e = index_elem(d.index_type);
+                let g = rl::mesh_guard(
+                    &mut self.arena,
+                    mem,
+                    ml,
+                    a,
+                    Some((d.index_base, d.index_buffer_size, e)),
+                    &mut self.guard_slots,
+                )?;
+                p.draw_args = Some(DrawArgs::MeshIndirect {
+                    res: GUARD,
+                    offset: u64::from(g.slot) * SLOT_BYTES,
+                });
+                p.guard = Some(g);
+                return Ok(());
+            }
+            DrawKind::Indirect {
+                base,
+                data_offset,
+                vertex_offset_reg: 0x280,
+                instance_offset_reg: 0x280,
+            } => {
+                let a = base.wrapping_add(u64::from(data_offset));
+                let written = self.preps.iter().any(|q| q.writes(a, 16));
+                let rec = rl::mesh_indirect_record(mem, a, false, written)?;
+                let params = MeshParams::from_record(ml, &rec, false, 0);
+                self.mesh_from_params(p, ml, &params, None, 0);
+                return Ok(());
+            }
+            DrawKind::IndexIndirect {
+                base,
+                data_offset,
+                vertex_offset_reg: 0x280,
+                instance_offset_reg: 0x280,
+                index_offset_reg: None,
+            } => {
+                let a = base.wrapping_add(u64::from(data_offset));
+                let e = index_elem(d.index_type);
+                let written = self.preps.iter().any(|q| q.writes(a, 20));
+                let rec = rl::mesh_indirect_record(mem, a, true, written)?;
+                let limit = d.index_buffer_size;
+                let params = MeshParams::from_record(ml, &rec, true, limit);
+                let first = u64::from(rec[2].min(limit));
+                let ia = d.index_base.wrapping_add(first * u64::from(e));
+                let off = rl::mesh_indices(&mut self.arena, mem, ia, params.vertices, e)?;
+                self.mesh_from_params(p, ml, &params, Some(off), e);
+                return Ok(());
+            }
+            k => return Err(Refusal::NotWired(format!("mesh draw kind {k:?}"))),
+        };
+        if ml.fast_launch && index_addr.is_some() {
+            return Err(Refusal::NotWired(
+                "fast-launch mesh draw with indices (reference: not implemented)".into(),
+            ));
+        }
+        if count > rl::MAX_VERTICES {
+            return Err(Refusal::Lower(format!(
+                "{count} mesh input vertices over the cap"
+            )));
+        }
+        let groups = mesh::groups(ml, count);
+        let mut mp = MeshPush {
+            count,
+            vertex_offset: index_offset,
+            elem,
+            index: None,
+        };
+        if let Some(a) = index_addr {
+            mp.index = Some(rl::mesh_indices(&mut self.arena, mem, a, count, elem)?);
+        }
+        p.mesh = Some(mp);
+        p.draw_args = Some(DrawArgs::Mesh {
+            x: groups,
+            y: instances,
+            z: 1,
+        });
+        Ok(())
+    }
+
+    fn mesh_from_params(
+        &mut self,
+        p: &mut Prep,
+        ml: &psvi_ir::resolved::MeshLaunch,
+        params: &MeshParams,
+        index: Option<u64>,
+        elem: u32,
+    ) {
+        let (groups, inst) = params.launch;
+        p.mesh = Some(MeshPush {
+            count: params.vertices,
+            vertex_offset: params.base,
+            elem,
+            index,
+        });
+        if ml.indirect_buffer {
+            let (off, _) = self.arena.put_words(&params.block(elem));
+            p.mesh_params = Some(off);
+        }
+        p.draw_args = Some(DrawArgs::Mesh {
+            x: groups,
+            y: inst,
+            z: 1,
+        });
+    }
+
+    /// Queues a readback of target `target`'s `aspect` at the end of the open unit; the device
+    /// half returns the bytes after the unit completed.
+    pub fn readback(&mut self, target: u32, aspect: u8) {
+        self.readbacks.push((target, aspect));
+    }
+
+    /// The target-table index of a guest target, if the renderer has one.
+    pub fn find_target(
+        &self,
+        address: u64,
+        width: u32,
+        height: u32,
+        color_format: Option<vk::Format>,
+    ) -> Option<u32> {
+        self.targets
+            .iter()
+            .position(|t| {
+                t.alive
+                    && t.address == address
+                    && t.width == width
+                    && t.height == height
+                    && match color_format {
+                        Some(f) => t.aspects == aspect::COLOR && t.format == f,
+                        None => t.aspects != aspect::COLOR,
+                    }
+            })
+            .map(|i| i as u32)
+    }
+
+    /// Builds the open unit's plan input and record input (and what the device must create),
+    /// and clears it.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_unit(&mut self, seeds: &dyn Seeds, out: &mut Unit) {
+        out.pi = PlanInput::default();
+        out.ri = RecordInput::default();
+        out.needs = UnitNeeds::default();
+        out.ops = 0;
+        out.htile_clears = 0;
+        out.fills_applied = 0;
+        self.stats.units += 1;
+        let (pi, ri, needs) = (&mut out.pi, &mut out.ri, &mut out.needs);
+        let push_op =
+            |pi: &mut PlanInput, ri: &mut RecordInput, k: OpKind, a: &[Access], r: RecOp| {
+                pi.push(k, 0, None, a);
+                ri.ops.push(r);
+            };
+        // Previous frame's textures.
+        for id in std::mem::take(&mut self.stale_images) {
+            push_op(pi, ri, OpKind::Retire { res: id }, &[], RecOp::None);
+            needs.retired_images.push(id);
+        }
+        // Targets unused for too long (slots stay; their ids are freed for later targets).
+        let frame = self.frame.unwrap_or(0);
+        let max_age = self.cfg.target_max_age;
+        for t in self.targets.iter_mut() {
+            if t.alive && t.defined && frame.saturating_sub(t.last_frame) > max_age {
+                push_op(pi, ri, OpKind::Retire { res: t.id }, &[], RecOp::None);
+                self.free_target_ids.push(t.id);
+                t.alive = false;
+                t.defined = false;
+                self.stats.targets_retired += 1;
+            }
+        }
+
+        // Arena: depth textures moved to their colour equivalent (sampled descs written before).
+        for p in self.preps.iter_mut() {
+            for d in p.descs.iter_mut() {
+                if let DescKind::SampledImage { view, layout } = &mut d.kind
+                    && *layout == ImageUseLayout::DepthReadOnly
+                    && let Some(tv) = self.textures.views.get(*view as usize)
+                    && self.textures.images[tv.image].aspect == aspect::COLOR
+                {
+                    let also_storage = p.views.iter().any(|(w, _)| {
+                        self.textures.views[*w].storage && self.textures.views[*w].image == tv.image
+                    });
+                    *layout = if also_storage {
+                        ImageUseLayout::General
+                    } else {
+                        ImageUseLayout::ShaderReadOnly
+                    };
+                }
+            }
+        }
+
+        // New targets: define + start contents (seed) or a zero clear.
+        let mut staging = 0u32;
+        for (ti, t) in self.targets.iter_mut().enumerate() {
+            if t.defined || !t.alive {
+                continue;
+            }
+            t.defined = true;
+            needs.new_targets.push(ti as u32);
+            push_op(
+                pi,
+                ri,
+                OpKind::Define {
+                    res: t.id,
+                    layout: Layout::Undefined,
+                    init: false,
+                },
+                &[],
+                RecOp::None,
+            );
+            let aspects: Vec<u8> = [aspect::COLOR, aspect::DEPTH, aspect::STENCIL]
+                .into_iter()
+                .filter(|a| t.aspects & a != 0)
+                .collect();
+            for a in aspects {
+                let range = ImageRange {
+                    aspects: a,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                };
+                match seeds.target_start(t.address, t.width, t.height, a) {
+                    Some(bytes) => {
+                        let sid = STAGING_ID0 + staging;
+                        staging += 1;
+                        let size = bytes.len() as u64;
+                        needs.target_starts.push((sid, ti as u32, a, bytes));
+                        push_op(
+                            pi,
+                            ri,
+                            OpKind::Copy,
+                            &[
+                                Access {
+                                    res: sid,
+                                    range: Range::Buffer {
+                                        offset: 0,
+                                        len: size,
+                                    },
+                                    kind: AccessKind::Read,
+                                    usage: Usage::TransferSrc,
+                                    shader: 0,
+                                    flags: access_flags::CPU_ONLY,
+                                },
+                                Access {
+                                    res: t.id,
+                                    range: Range::Image(range),
+                                    kind: AccessKind::Write,
+                                    usage: Usage::TransferDst,
+                                    shader: 0,
+                                    flags: 0,
+                                },
+                            ],
+                            RecOp::Copy(Copy {
+                                src: sid,
+                                dst: t.id,
+                                region: CopyRegion::BufferToImage {
+                                    buffer_offset: 0,
+                                    row_length: 0,
+                                    aspect: a,
+                                    mip: 0,
+                                    layer: 0,
+                                    layers: 1,
+                                    offset: [0; 3],
+                                    extent: [t.width, t.height, 1],
+                                },
+                            }),
+                        );
+                    }
+                    None => {
+                        let value = if a == aspect::COLOR {
+                            ClearValue::ColorU32([0; 4])
+                        } else {
+                            ClearValue::DepthStencil {
+                                depth: 0.0,
+                                stencil: 0,
+                            }
+                        };
+                        push_op(
+                            pi,
+                            ri,
+                            OpKind::Clear { value: 0 },
+                            &[Access {
+                                res: t.id,
+                                range: Range::Image(range),
+                                kind: AccessKind::Write,
+                                usage: Usage::TransferDst,
+                                shader: 0,
+                                flags: 0,
+                            }],
+                            RecOp::Clear(Clear {
+                                res: t.id,
+                                value,
+                                aspects: a,
+                                mip_base: 0,
+                                mip_count: 1,
+                                layer_base: 0,
+                                layer_count: 1,
+                                offset: 0,
+                                size: 0,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        let target_id = |targets: &[TargetSlot], i: u32| targets.get(i as usize).map(|t| t.id);
+        let arena_size = (self.arena.bytes.len() as u64).max(256);
+
+        // New textures of this unit: define, clear (null) or upload from the arena.
+        needs.new_images = self.images_made..self.textures.images.len();
+        needs.new_views = self.views_made..self.textures.views.len();
+        needs.new_samplers = self.samplers_made..self.textures.samplers.len();
+        for i in needs.new_images.clone() {
+            let t = &self.textures.images[i];
+            if matches!(t.source, TexSource::Target(_)) {
+                continue;
+            }
+            let id = TEX_IMG0 + i as u32;
+            push_op(
+                pi,
+                ri,
+                OpKind::Define {
+                    res: id,
+                    layout: Layout::Undefined,
+                    init: false,
+                },
+                &[],
+                RecOp::None,
+            );
+            if t.source == TexSource::Null {
+                let range = ImageRange {
+                    aspects: t.aspect,
+                    mip_base: 0,
+                    mip_count: 1,
+                    layer_base: 0,
+                    layer_count: 1,
+                };
+                let value = if t.aspect == aspect::COLOR {
+                    ClearValue::ColorU32([0; 4])
+                } else {
+                    ClearValue::DepthStencil {
+                        depth: 0.0,
+                        stencil: 0,
+                    }
+                };
+                push_op(
+                    pi,
+                    ri,
+                    OpKind::Clear { value: 0 },
+                    &[Access {
+                        res: id,
+                        range: Range::Image(range),
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    }],
+                    RecOp::Clear(Clear {
+                        res: id,
+                        value,
+                        aspects: t.aspect,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                        offset: 0,
+                        size: 0,
+                    }),
+                );
+            }
+            for r in &t.regions {
+                let range = ImageRange {
+                    aspects: t.aspect,
+                    mip_base: r.mip as u8,
+                    mip_count: 1,
+                    layer_base: r.layer as u16,
+                    layer_count: r.layers as u16,
+                };
+                push_op(
+                    pi,
+                    ri,
+                    OpKind::Copy,
+                    &[
+                        Access {
+                            res: ARENA,
+                            range: Range::Buffer {
+                                offset: 0,
+                                len: arena_size,
+                            },
+                            kind: AccessKind::Read,
+                            usage: Usage::TransferSrc,
+                            shader: 0,
+                            flags: access_flags::CPU_ONLY,
+                        },
+                        Access {
+                            res: id,
+                            range: Range::Image(range),
+                            kind: AccessKind::Write,
+                            usage: Usage::TransferDst,
+                            shader: 0,
+                            flags: 0,
+                        },
+                    ],
+                    RecOp::Copy(Copy {
+                        src: ARENA,
+                        dst: id,
+                        region: CopyRegion::BufferToImage {
+                            buffer_offset: r.arena_offset,
+                            row_length: 0,
+                            aspect: t.aspect,
+                            mip: r.mip as u8,
+                            layer: r.layer as u16,
+                            layers: r.layers as u16,
+                            offset: [0; 3],
+                            extent: r.extent,
+                        },
+                    }),
+                );
+            }
+        }
+        self.images_made = self.textures.images.len();
+        self.views_made = self.textures.views.len();
+        self.samplers_made = self.textures.samplers.len();
+        self.stats.textures += needs.new_images.len() as u64;
+        let tex_res = |targets: &[TargetSlot], textures: &Textures, img: usize| match textures
+            .images[img]
+            .source
+        {
+            TexSource::Target(ti) => target_id(targets, ti).unwrap_or(0),
+            _ => TEX_IMG0 + img as u32,
+        };
+
+        // Target sets of the unit.
+        let mut sets: Vec<TargetSetRef> = Vec::new();
+        for p in &self.preps {
+            if !p.compute && !sets.contains(&p.targets) {
+                sets.push(p.targets);
+            }
+        }
+        for s in &sets {
+            let mut t = TargetSet::default();
+            for (slot, c) in s.color.iter().enumerate() {
+                if let Some(i) = c
+                    && let Some(id) = target_id(&self.targets, *i)
+                {
+                    t.color[slot] = Some(Attachment {
+                        res: id,
+                        range: ImageRange {
+                            aspects: aspect::COLOR,
+                            mip_base: 0,
+                            mip_count: 1,
+                            layer_base: 0,
+                            layer_count: 1,
+                        },
+                        resolve: None,
+                    });
+                }
+            }
+            if let Some(i) = s.depth
+                && let Some(ts) = self.targets.get(i as usize)
+            {
+                t.depth = Some(Attachment {
+                    res: ts.id,
+                    range: ImageRange {
+                        aspects: ts.aspects,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                    },
+                    resolve: None,
+                });
+            }
+            pi.targets.push(t);
+        }
+
+        // HTile / plane facts of the unit's draws (and earlier ones).
+        for p in self.preps.iter().filter(|p| !p.compute) {
+            if let Some((h, _)) = p.htile {
+                self.metas.insert(h);
+            }
+            for x in [(p.planes.0, aspect::DEPTH), (p.planes.1, aspect::STENCIL)] {
+                if x.0 != 0 {
+                    self.planes.insert(x);
+                }
+            }
+        }
+
+        // Indirect guard: hoisted in front of the unit when no op of the unit writes a source.
+        let guarded: Vec<u32> = self
+            .preps
+            .iter()
+            .filter_map(|p| p.guard.map(|g| g.slot))
+            .collect();
+        let hoist = !guarded.is_empty()
+            && !self.preps.iter().any(|w| {
+                self.preps
+                    .iter()
+                    .filter_map(|p| p.guard.as_ref())
+                    .any(|g| w.writes(g.source.0, g.source.1))
+            });
+        let n_slots = self.guard_slots.max(1);
+        let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
+        let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
+        needs.guard = self.preps.iter().filter_map(|p| p.guard).collect();
+        let guard_op = |pi: &mut PlanInput, ri: &mut RecordInput, first: u32, count: u32| {
+            let dstart = ri.descs.len() as u32;
+            for (binding, res_id, range) in [
+                (psvi_record::guard::BINDING_SOURCE, ARENA, arena_size),
+                (psvi_record::guard::BINDING_JOBS, GUARD_JOBS, jobs_bytes),
+                (psvi_record::guard::BINDING_SLOTS, GUARD, guard_bytes),
+            ] {
+                ri.descs.push(psvi_record::input::Desc {
+                    binding,
+                    element: 0,
+                    kind: DescKind::Buffer {
+                        res: res_id,
+                        offset: 0,
+                        range,
+                    },
+                });
+            }
+            let pstart = ri.push.len() as u32;
+            ri.push.extend_from_slice(&[first, count]);
+            let acc = [
+                Access {
+                    res: ARENA,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: arena_size,
+                    },
+                    kind: AccessKind::Read,
+                    usage: Usage::Storage,
+                    shader: shader::COMPUTE,
+                    flags: 0,
+                },
+                Access {
+                    res: GUARD_JOBS,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: jobs_bytes,
+                    },
+                    kind: AccessKind::Read,
+                    usage: Usage::Storage,
+                    shader: shader::COMPUTE,
+                    flags: access_flags::CPU_ONLY,
+                },
+                Access {
+                    res: GUARD,
+                    range: Range::Buffer {
+                        offset: u64::from(first) * SLOT_BYTES,
+                        len: u64::from(count) * SLOT_BYTES,
+                    },
+                    kind: AccessKind::ReadWrite,
+                    usage: Usage::Storage,
+                    shader: shader::COMPUTE,
+                    flags: 0,
+                },
+            ];
+            pi.push(OpKind::Dispatch { indirect: false }, 0, None, &acc);
+            ri.ops.push(RecOp::Dispatch(Dispatch {
+                pipeline: GUARD_PIPELINE_SLOT,
+                descs: Span {
+                    start: dstart,
+                    len: 3,
+                },
+                push: Span {
+                    start: pstart,
+                    len: 2,
+                },
+                push_offset: 0,
+                args: DispatchArgs::Direct {
+                    x: psvi_record::guard::IndirectGuard::groups(count),
+                    y: 1,
+                    z: 1,
+                },
+                program: 0,
+            }));
+        };
+        if hoist {
+            let lo = guarded.iter().copied().min().unwrap_or(0);
+            let hi = guarded.iter().copied().max().unwrap_or(0);
+            guard_op(pi, ri, lo, hi - lo + 1);
+        }
+
+        // Pipeline slots of the unit: slot 0 is the guard; the host keys follow.
+        let mut slots: Vec<u64> = vec![GUARD_KEY];
+        let pt_any = self.preps.iter().any(|p| p.page_table);
+        needs.page_table = pt_any;
+        let preps = std::mem::take(&mut self.preps);
+        for p in &preps {
+            if let Some(g) = &p.guard
+                && !hoist
+            {
+                guard_op(pi, ri, g.slot, 1);
+            }
+            if let Some((base, bytes, value)) = p.fill {
+                for &(pl, a) in &self.planes {
+                    if base <= pl && pl < base + bytes {
+                        self.fill_pending.insert((pl, a), value);
+                    }
+                }
+            }
+            if p.compute
+                && !p.xor
+                && !p
+                    .buffers
+                    .iter()
+                    .any(|b| (!b.written || b.read) && self.metas.contains(&b.guest))
+                && let Some(b) = p
+                    .buffers
+                    .iter()
+                    .find(|b| b.written && self.metas.contains(&b.guest))
+            {
+                self.meta_pending.insert(b.guest);
+                out.htile_clears += 1;
+                continue;
+            }
+            let slot = match slots.iter().position(|s| *s == p.pipeline) {
+                Some(s) => s as u32,
+                None => {
+                    slots.push(p.pipeline);
+                    slots.len() as u32 - 1
+                }
+            };
+            let dstart = ri.descs.len() as u32;
+            ri.descs.extend(p.descs.iter().map(|d| {
+                let mut d = *d;
+                match &mut d.kind {
+                    DescKind::Buffer {
+                        res: PAGE_TABLE | FAULT_BUFFER,
+                        range,
+                        ..
+                    } if *range == WHOLE => {
+                        // Patched by the device half with the real sizes.
+                        *range = WHOLE;
+                    }
+                    DescKind::SampledImage { view, .. } | DescKind::StorageImage { view } => {
+                        *view += VIEW_FRAME_BASE;
+                    }
+                    _ => {}
+                }
+                d
+            }));
+            let descs = Span {
+                start: dstart,
+                len: p.descs.len() as u32,
+            };
+            let pstart = ri.push.len() as u32;
+            ri.push.extend_from_slice(&p.push);
+            if let Some(g) = p.guard.as_ref().filter(|g| g.mesh_params) {
+                needs
+                    .push_patches
+                    .push((pstart, PushPatch::GuardSlot(g.slot)));
+            } else if let Some(po) = p.mesh_params {
+                needs.push_patches.push((pstart, PushPatch::ArenaBlock(po)));
+                needs.mesh_blocks.push((po, p.mesh.and_then(|m| m.index)));
+            } else if let Some(m) = p.mesh {
+                needs.push_patches.push((pstart, PushPatch::Mesh(m)));
+            }
+            let push = Span {
+                start: pstart,
+                len: p.push.len() as u32,
+            };
+            let sh = if p.compute {
+                shader::COMPUTE
+            } else {
+                shader::PRE_RASTER | shader::FRAGMENT
+            };
+            let mut acc: Vec<Access> = Vec::new();
+            if p.page_table {
+                acc.push(Access {
+                    res: PAGE_TABLE,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: u64::MAX >> 1,
+                    },
+                    kind: AccessKind::Read,
+                    usage: Usage::Storage,
+                    shader: sh,
+                    flags: access_flags::CPU_ONLY,
+                });
+                acc.push(Access {
+                    res: FAULT_BUFFER,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: u64::MAX >> 1,
+                    },
+                    kind: AccessKind::ReadWrite,
+                    usage: Usage::Storage,
+                    shader: sh,
+                    flags: 0,
+                });
+                acc.push(Access {
+                    res: ARENA,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: arena_size,
+                    },
+                    kind: AccessKind::ReadWrite,
+                    usage: Usage::Storage,
+                    shader: sh,
+                    flags: 0,
+                });
+            }
+            acc.push(Access {
+                res: ARENA,
+                range: Range::Buffer {
+                    offset: 0,
+                    len: arena_size,
+                },
+                kind: AccessKind::Read,
+                usage: Usage::Storage,
+                shader: sh,
+                flags: access_flags::CPU_ONLY,
+            });
+            let arena_read = acc.len() - 1;
+            for b in p.buffers.iter().filter(|b| b.written) {
+                acc.push(Access {
+                    res: ARENA,
+                    range: Range::Buffer {
+                        offset: b.arena_offset,
+                        len: b.bytes,
+                    },
+                    kind: AccessKind::ReadWrite,
+                    usage: Usage::Storage,
+                    shader: sh,
+                    flags: 0,
+                });
+            }
+            if acc.len() > 1 {
+                acc[0].flags = 0;
+                acc[arena_read].flags = 0;
+            }
+            if let Some(g) = &p.guard {
+                let range = Range::Buffer {
+                    offset: u64::from(g.slot) * SLOT_BYTES,
+                    len: SLOT_BYTES,
+                };
+                acc.push(Access {
+                    res: GUARD,
+                    range,
+                    kind: AccessKind::Read,
+                    usage: Usage::Indirect,
+                    shader: 0,
+                    flags: 0,
+                });
+                if g.mesh_params {
+                    acc.push(Access {
+                        res: GUARD,
+                        range,
+                        kind: AccessKind::Read,
+                        usage: Usage::Storage,
+                        shader: shader::PRE_RASTER,
+                        flags: 0,
+                    });
+                }
+            }
+            // Target copies for ops sampling what they render into.
+            for &(v, _) in &p.views {
+                let tv = self.textures.views[v];
+                let t = &self.textures.images[tv.image];
+                if let TexSource::TargetCopy(ti) = t.source
+                    && let Some(src) = target_id(&self.targets, ti)
+                {
+                    let range = ImageRange {
+                        aspects: t.aspect,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                    };
+                    let dst = TEX_IMG0 + tv.image as u32;
+                    push_op(
+                        pi,
+                        ri,
+                        OpKind::Copy,
+                        &[
+                            Access {
+                                res: src,
+                                range: Range::Image(range),
+                                kind: AccessKind::Read,
+                                usage: Usage::TransferSrc,
+                                shader: 0,
+                                flags: 0,
+                            },
+                            Access {
+                                res: dst,
+                                range: Range::Image(range),
+                                kind: AccessKind::Write,
+                                usage: Usage::TransferDst,
+                                shader: 0,
+                                flags: 0,
+                            },
+                        ],
+                        RecOp::Copy(Copy {
+                            src,
+                            dst,
+                            region: CopyRegion::Image {
+                                aspect: t.aspect,
+                                src_mip: 0,
+                                dst_mip: 0,
+                                src_layer: 0,
+                                dst_layer: 0,
+                                layers: 1,
+                                src_offset: [0; 3],
+                                dst_offset: [0; 3],
+                                extent: t.extent,
+                            },
+                        }),
+                    );
+                }
+            }
+            for &(v, smask) in &p.views {
+                let tv = &self.textures.views[v];
+                let t = &self.textures.images[tv.image];
+                let range = ImageRange {
+                    aspects: t.aspect,
+                    mip_base: tv.base_level as u8,
+                    mip_count: tv.level_count as u8,
+                    layer_base: tv.base_layer as u16,
+                    layer_count: tv.layer_count as u16,
+                };
+                let general = p.views.iter().any(|(w, _)| {
+                    self.textures.views[*w].storage && self.textures.views[*w].image == tv.image
+                });
+                let (kind, usage) = if tv.storage || general {
+                    (AccessKind::ReadWrite, Usage::Storage)
+                } else {
+                    (AccessKind::Read, Usage::Sampled)
+                };
+                acc.push(Access {
+                    res: tex_res(&self.targets, &self.textures, tv.image),
+                    range: Range::Image(range),
+                    kind,
+                    usage,
+                    shader: smask,
+                    flags: 0,
+                });
+            }
+            let depth_att = p
+                .targets
+                .depth
+                .and_then(|i| self.targets.get(i as usize))
+                .map(|t| (t.id, t.aspects));
+            let mut clear = p.db_clear;
+            if let Some((h, stencil_compressed)) = p.htile
+                && self.meta_pending.remove(&h)
+            {
+                let a = aspect::DEPTH
+                    | if stencil_compressed {
+                        aspect::STENCIL
+                    } else {
+                        0
+                    };
+                let (d, st) = p.db_values;
+                clear = Some((clear.map_or(0, |c| c.0) | a, d, st));
+            }
+            if !p.compute {
+                if let Some(v) = self.fill_pending.remove(&(p.planes.0, aspect::DEPTH)) {
+                    let c = clear.unwrap_or((0, f32::from_bits(v), 0));
+                    clear = Some((c.0 | aspect::DEPTH, f32::from_bits(v), c.2));
+                    out.fills_applied += 1;
+                }
+                if let Some(v) = self.fill_pending.remove(&(p.planes.1, aspect::STENCIL)) {
+                    let c = clear.unwrap_or((0, 0.0, 0));
+                    clear = Some((c.0 | aspect::STENCIL, c.1, v & 0xff));
+                    out.fills_applied += 1;
+                }
+            }
+            if let (Some((a, depth, stencil)), Some((res, aspects))) = (clear, depth_att) {
+                let a = a & aspects;
+                if a != 0 {
+                    let range = ImageRange {
+                        aspects: a,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                    };
+                    push_op(
+                        pi,
+                        ri,
+                        OpKind::Clear { value: 0 },
+                        &[Access {
+                            res,
+                            range: Range::Image(range),
+                            kind: AccessKind::Write,
+                            usage: Usage::TransferDst,
+                            shader: 0,
+                            flags: 0,
+                        }],
+                        RecOp::Clear(Clear {
+                            res,
+                            value: ClearValue::DepthStencil { depth, stencil },
+                            aspects: a,
+                            mip_base: 0,
+                            mip_count: 1,
+                            layer_base: 0,
+                            layer_count: 1,
+                            offset: 0,
+                            size: 0,
+                        }),
+                    );
+                }
+            }
+            if p.compute {
+                let [x, y, z] = p.dispatch.unwrap_or([0; 3]);
+                push_op(
+                    pi,
+                    ri,
+                    OpKind::Dispatch {
+                        indirect: p.guard.is_some(),
+                    },
+                    &acc,
+                    RecOp::Dispatch(Dispatch {
+                        pipeline: slot,
+                        descs,
+                        push,
+                        push_offset: 0,
+                        args: match &p.guard {
+                            Some(g) => DispatchArgs::Indirect {
+                                res: GUARD,
+                                offset: u64::from(g.slot) * SLOT_BYTES,
+                            },
+                            None => DispatchArgs::Direct { x, y, z },
+                        },
+                        program: p.program,
+                    }),
+                );
+            } else {
+                let dec = p.state.clone().unwrap_or_default();
+                let vstart = ri.viewports.len() as u32;
+                ri.viewports.extend_from_slice(&dec.viewports);
+                ri.scissors.extend_from_slice(&dec.scissors);
+                let mut s = dec.state;
+                s.viewports = Span {
+                    start: vstart,
+                    len: dec.viewports.len() as u32,
+                };
+                let sidx = ri.states.len() as u32;
+                ri.states.push(s);
+                let vstart = ri.vertex_buffers.len() as u32;
+                ri.vertex_buffers.extend(
+                    p.vertex
+                        .iter()
+                        .map(|&offset| VertexBuffer { res: ARENA, offset }),
+                );
+                let vertex = Span {
+                    start: vstart,
+                    len: p.vertex.len() as u32,
+                };
+                if !p.vertex.is_empty() {
+                    acc.push(Access {
+                        res: ARENA,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: arena_size,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::Vertex,
+                        shader: 0,
+                        flags: acc[0].flags,
+                    });
+                }
+                let target = sets.iter().position(|s| *s == p.targets).unwrap_or(0) as u32;
+                let depth = if p.targets.depth.is_some() {
+                    DepthUse::ReadWrite
+                } else {
+                    DepthUse::None
+                };
+                push_op(
+                    pi,
+                    ri,
+                    OpKind::Draw { target, depth },
+                    &acc,
+                    RecOp::Draw(Draw {
+                        pipeline: slot,
+                        state: sidx,
+                        descs,
+                        push,
+                        push_offset: 0,
+                        vertex,
+                        index: p.index,
+                        args: p.draw_args.unwrap_or(DrawArgs::Direct {
+                            vertex_count: 0,
+                            instance_count: 0,
+                            first_vertex: 0,
+                            first_instance: 0,
+                        }),
+                        program: p.program,
+                    }),
+                );
+            }
+            out.ops += 1;
+            needs.tags.push(p.tag);
+        }
+        // Readbacks.
+        for (k, (ti, a)) in std::mem::take(&mut self.readbacks).into_iter().enumerate() {
+            let Some(t) = self.targets.get(ti as usize) else {
+                continue;
+            };
+            let tb = super::tex::texel_bytes(match a {
+                x if x == aspect::STENCIL => vk::Format::S8_UINT,
+                x if x == aspect::DEPTH => match t.format {
+                    vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => vk::Format::D16_UNORM,
+                    _ => vk::Format::D32_SFLOAT,
+                },
+                _ => t.format,
+            })
+            .unwrap_or(4);
+            let size = u64::from(t.width) * u64::from(t.height) * u64::from(tb);
+            let rid = READBACK_ID0 + k as u32;
+            needs.readbacks.push((rid, ti, a, size));
+            let range = ImageRange {
+                aspects: t.aspects,
+                mip_base: 0,
+                mip_count: 1,
+                layer_base: 0,
+                layer_count: 1,
+            };
+            push_op(
+                pi,
+                ri,
+                OpKind::Copy,
+                &[
+                    Access {
+                        res: t.id,
+                        range: Range::Image(range),
+                        kind: AccessKind::Read,
+                        usage: Usage::TransferSrc,
+                        shader: 0,
+                        flags: 0,
+                    },
+                    Access {
+                        res: rid,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: size,
+                        },
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    },
+                ],
+                RecOp::Copy(Copy {
+                    src: t.id,
+                    dst: rid,
+                    region: CopyRegion::ImageToBuffer {
+                        buffer_offset: 0,
+                        row_length: 0,
+                        aspect: a,
+                        mip: 0,
+                        layer: 0,
+                        layers: 1,
+                        offset: [0; 3],
+                        extent: [t.width, t.height, 1],
+                    },
+                }),
+            );
+        }
+        ri.pipelines = slots;
+        self.guard_slots = 0;
+    }
+}
+
+/// Pipeline slot 0 of every unit: the indirect guard.
+pub const GUARD_PIPELINE_SLOT: u32 = 0;
+/// The guard's key in the unit's pipeline list (never a host key: hosts hand out small keys).
+pub const GUARD_KEY: u64 = u64::MAX;
+/// Texture view ids in record descriptors: the frame's view index plus this base (sampler and
+/// view tables are separate in the resource table; views of frames do not collide).
+pub const VIEW_FRAME_BASE: u32 = 0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_ir::resolved::{
+        BufferBinding, GuestAccess, GuestRange, ModuleRef, PageTableUse, StageBinding,
+    };
+    use psvi_ir::{DispatchRecord, OpId, SnapshotId, Span32};
+    use psvi_pipeline::bind_facts::{BufferFact, buffer_flags};
+    use psvi_pipeline::layout::{self as pl, KIND_BUFFERS, KIND_SHADER_DATA, Stage};
+    use std::sync::Mutex;
+
+    struct Mem;
+    impl GuestRead for Mem {
+        fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+            out.fill(1);
+            addr >= 0x1000
+        }
+    }
+    struct Facts;
+    impl ModuleSource for Facts {
+        fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+            let mut counts = vec![0u32; pl::BINDING_KIND_COUNT];
+            counts[KIND_BUFFERS as usize] = 1;
+            counts[KIND_SHADER_DATA as usize] = 1;
+            Some(Arc::new(BindFacts {
+                module_id: id,
+                stage: Stage::Compute.raw(),
+                descriptor_counts: counts,
+                descriptor_mask: (1 << KIND_BUFFERS) | (1 << KIND_SHADER_DATA),
+                push_data_start_dword: pl::PUSH_NO_START,
+                shader_data_dwords: 4,
+                buffers: vec![BufferFact {
+                    descriptor_index: 0,
+                    flags: buffer_flags::READ | buffer_flags::WRITTEN,
+                    indirect_root: u32::MAX,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+        }
+    }
+    #[derive(Default)]
+    struct Reqs(Mutex<Vec<PipelineDesc>>);
+    impl PipelineRequests for Reqs {
+        fn request(&self, d: &PipelineDesc) -> u64 {
+            let mut v = self.0.lock().unwrap();
+            if let Some(i) = v.iter().position(|x| x == d) {
+                return i as u64;
+            }
+            v.push(d.clone());
+            v.len() as u64 - 1
+        }
+    }
+
+    fn dispatch_segment(gpu_dependent: bool, indirect: bool) -> (ResolvedSegment, Op) {
+        let mut s = ResolvedSegment::default();
+        s.buffers.push(BufferBinding {
+            vsharp: [0x2000, 0, 256, 0],
+            range: GuestRange {
+                address: 0x2000,
+                bytes: 256,
+            },
+            access: Default::default(),
+        });
+        s.stages.push(StageBinding {
+            slot: 0,
+            stage: Stage::Compute.raw(),
+            code_addr: 0,
+            module: ModuleRef {
+                module_id: Some(9),
+                ..Default::default()
+            },
+            user_data: Span32::EMPTY,
+            push_window: (0, 0),
+            buffers: Span32::new(0, 1),
+            images: Span32::EMPTY,
+            samplers: Span32::EMPTY,
+            flat_srt: Span32::EMPTY,
+            heap: Span32::EMPTY,
+            vertex_resources: Span32::EMPTY,
+            page_table: PageTableUse::None,
+            call_link: 0,
+        });
+        s.accesses.push(GuestAccess {
+            range: GuestRange {
+                address: 0x2000,
+                bytes: 256,
+            },
+            read: true,
+            write: true,
+            usage: psvi_ir::resolved::AccessUsage::StorageBuffer,
+            stages: shader::COMPUTE,
+            host_only: false,
+            image: None,
+        });
+        let w = ShaderWork {
+            snapshot: SnapshotId(1),
+            stages: Span32::new(0, 1),
+            accesses: Span32::new(0, 1),
+            uploads: Span32::EMPTY,
+            indirect: None,
+            targets: None,
+            state: None,
+            gpu_dependent,
+        };
+        s.push_op(OpId::new(0, 0, 0, 0), 0x10, ResolvedKind::Dispatch(w), &[]);
+        let kind = if indirect {
+            DispatchKind::IndirectAddress { address: 0x3000 }
+        } else {
+            DispatchKind::Direct { x: 4, y: 1, z: 1 }
+        };
+        let op = Op::Dispatch(DispatchRecord {
+            packet: 0x10,
+            kind,
+            initiator: 0,
+            snapshot: SnapshotId(1),
+            user_data: Default::default(),
+        });
+        (s, op)
+    }
+
+    fn op_in<'a>(s: &'a ResolvedSegment, op: &'a Op) -> OpIn<'a> {
+        OpIn {
+            tag: 1,
+            seg: s,
+            op: &s.ops[0],
+            scan: op,
+            regs: RegFacts::default(),
+            fill: None,
+        }
+    }
+
+    #[test]
+    fn dispatch_lowers_to_a_planned_unit() {
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let reqs = Reqs::default();
+        let (s, op) = dispatch_segment(false, false);
+        l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds)
+            .unwrap();
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        assert_eq!(u.ops, 1);
+        assert_eq!(u.pi.ops.len(), u.ri.ops.len());
+        assert!(matches!(u.ri.ops.last(), Some(RecOp::Dispatch(_))));
+        u.ri.validate(u.pi.ops.len()).unwrap();
+        let mut plan = psvi_ir::plan::output::Plan::default();
+        psvi_plan::Planner::new(psvi_plan::Config::default())
+            .plan(&u.pi, &mut plan)
+            .unwrap();
+        assert!(!plan.nodes.is_empty());
+        assert_eq!(reqs.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn gpu_dependent_ops_are_refused_and_taint_their_readers() {
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let reqs = Reqs::default();
+        let (s, op) = dispatch_segment(true, false);
+        assert_eq!(
+            l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds),
+            Err(Refusal::GpuDependent)
+        );
+        // The same (non-dependent) op reads the range the refused one wrote: upstream-missing.
+        let (s2, op2) = dispatch_segment(false, false);
+        assert!(matches!(
+            l.push(
+                &op_in(&s2, &op2),
+                &Mem,
+                &Facts,
+                &reqs,
+                &super::super::NoSeeds
+            ),
+            Err(Refusal::Upstream(1))
+        ));
+        assert_eq!(l.pending(), 0);
+        // A new frame clears the taint.
+        l.begin_frame(1);
+        assert!(
+            l.push(
+                &op_in(&s2, &op2),
+                &Mem,
+                &Facts,
+                &reqs,
+                &super::super::NoSeeds
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn indirect_dispatch_goes_through_the_guard() {
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let reqs = Reqs::default();
+        let (s, op) = dispatch_segment(false, true);
+        l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds)
+            .unwrap();
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        assert_eq!(u.needs.guard.len(), 1);
+        // Guard dispatch (slot 0 pipeline) before the guarded dispatch.
+        let d: Vec<_> =
+            u.ri.ops
+                .iter()
+                .filter_map(|o| match o {
+                    RecOp::Dispatch(d) => Some(d),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].pipeline, GUARD_PIPELINE_SLOT);
+        assert!(matches!(
+            d[1].args,
+            DispatchArgs::Indirect { res: GUARD, .. }
+        ));
+        assert_eq!(u.ri.pipelines[0], GUARD_KEY);
+    }
+}

@@ -1,0 +1,831 @@
+//! Device half of the shared renderer: creates what a unit needs (frame upload arena, page
+//! table, indirect guard buffers, render targets, textures, views, samplers, staging and
+//! readback buffers), plans the unit, records it through psvi-record's RECORD stage (parallel
+//! workers, ordered submit) and returns the timeline values its batches signal.
+//!
+//! Lifetimes: every Vulkan object is a psvi-vk wrapper; dropping one defers its destruction until
+//! the queue passed the last submitted value (psvi-vk `lifetime`), so a unit's buffers are
+//! dropped right after its submission, the frame arena and page table at the next frame, render
+//! targets when the CPU half retires them.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use psvi_ir::plan::output::Plan;
+use psvi_record::aspect;
+use psvi_record::bind::{ARENA, FAULT_BUFFER, PAGE_TABLE, WHOLE};
+use psvi_record::guard::{IndirectGuard, MESH_PARAMS_OFFSET, SLOT_BYTES};
+use psvi_record::input::DescKind;
+use psvi_record::lower::{MESH_BLOCK_INDEX_ADDRESS, address_words};
+use psvi_record::pipelines::{BoundPipeline, PipelineSource, Slot};
+use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView, ViewEntry};
+use psvi_record::{FrameIn, RecordConfig, RecordStage};
+use psvi_vk::{
+    Buffer, BufferDesc, Context, DeviceContext, Image, ImageDesc, ImageView, MemoryClass, ViewDesc,
+};
+
+use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
+use super::tex::{TexSource, format_aspects};
+
+/// Errors of the device half.
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    #[error("vulkan: {0}")]
+    Vk(#[from] psvi_vk::VkError),
+    #[error("record: {0}")]
+    Record(#[from] psvi_record::RecordError),
+    #[error("plan: {0}")]
+    Plan(String),
+    #[error("upload arena of the frame needs {need} bytes, capacity {cap} (PSVI_RENDER_ARENA_MIB)")]
+    ArenaOverflow { need: u64, cap: u64 },
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Settings of the device half.
+#[derive(Clone, Debug)]
+pub struct DeviceConfig {
+    pub record: RecordConfig,
+    /// Capacity of one frame's upload arena (bytes).
+    pub arena_bytes: u64,
+    /// Largest page table (bytes).
+    pub page_table_max: u64,
+    /// Pre-submit log file (GPU rule 5), synced before every submit.
+    pub presubmit_log: Option<std::path::PathBuf>,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            record: RecordConfig::default(),
+            arena_bytes: 512 << 20,
+            page_table_max: 768 << 20,
+            presubmit_log: None,
+        }
+    }
+}
+
+/// What one unit did on the device.
+#[derive(Clone, Debug, Default)]
+pub struct UnitReport {
+    pub batch_values: Vec<u64>,
+    pub passes: u32,
+    pub nodes: u32,
+    pub barrier_commands: u32,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub rejected: u32,
+    /// Command buffers recorded (one per plan node or pass chunk).
+    pub cmd_buffers: u32,
+    pub plan_ns: u64,
+    pub record_ns: u64,
+    pub setup_ns: u64,
+    /// Readback bytes: (target index, aspect, bytes).
+    pub readbacks: Vec<(u32, u8, Vec<u8>)>,
+}
+
+impl UnitReport {
+    pub fn last_value(&self) -> Option<u64> {
+        self.batch_values.last().copied()
+    }
+}
+
+struct FrameArena {
+    buf: Buffer,
+    address: u64,
+    cap: u64,
+}
+
+const PT: psvi_cache::buffers::PageTableLayout = psvi_cache::buffers::PageTableLayout::REFERENCE;
+
+struct PageTable {
+    table: Buffer,
+    faults: Buffer,
+    table_bytes: u64,
+    fault_bytes: u64,
+    entries: std::collections::BTreeMap<u64, u64>,
+    copies_seen: usize,
+}
+
+struct TargetImage {
+    image: Arc<Image>,
+    _view: ImageView,
+}
+
+/// The device half.
+pub struct DeviceHalf<'c> {
+    ctx: &'c Context,
+    pub cfg: DeviceConfig,
+    stage: RecordStage<'c>,
+    planner: psvi_plan::Planner,
+    plan: Plan,
+    res: ResourceTable,
+    guard: Option<IndirectGuard>,
+    arena: Option<FrameArena>,
+    arena_frame: u64,
+    page_table: Option<PageTable>,
+    targets: Vec<Option<TargetImage>>,
+    tex_images: Vec<Option<Arc<Image>>>,
+    tex_views: Vec<ImageView>,
+    samplers: Vec<psvi_vk::Sampler>,
+    log: Option<std::sync::Mutex<std::fs::File>>,
+}
+
+fn srgb_twin(f: vk::Format) -> vk::Format {
+    match f {
+        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+        f => f,
+    }
+}
+
+impl<'c> DeviceHalf<'c> {
+    pub fn new(ctx: &'c Context, cfg: DeviceConfig) -> Result<Self, DeviceError> {
+        let stage = RecordStage::new(ctx, cfg.record)?;
+        let log = match &cfg.presubmit_log {
+            Some(p) => Some(std::sync::Mutex::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .map_err(|e| {
+                        DeviceError::Other(format!("presubmit log {}: {e}", p.display()))
+                    })?,
+            )),
+            None => None,
+        };
+        Ok(Self {
+            ctx,
+            cfg,
+            stage,
+            planner: psvi_plan::Planner::new(psvi_plan::Config::default()),
+            plan: Plan::default(),
+            res: ResourceTable::new(),
+            guard: None,
+            arena: None,
+            arena_frame: u64::MAX,
+            page_table: None,
+            targets: Vec::new(),
+            tex_images: Vec::new(),
+            tex_views: Vec::new(),
+            samplers: Vec::new(),
+            log,
+        })
+    }
+
+    pub fn context(&self) -> &'c Context {
+        self.ctx
+    }
+
+    /// Writes a pre-submit line (stderr and the log file, synced).
+    pub fn note(&self, line: &str) {
+        eprintln!("[psvi-render] {line}");
+        if let Some(f) = &self.log
+            && let Ok(mut f) = f.lock()
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+            let _ = f.sync_data();
+        }
+    }
+
+    fn buffer(
+        &self,
+        name: &str,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        class: MemoryClass,
+    ) -> Result<Buffer, DeviceError> {
+        Ok(Buffer::new(
+            self.ctx,
+            &BufferDesc {
+                name,
+                size: size.max(16),
+                usage,
+                class,
+            },
+        )?)
+    }
+
+    fn make_target(&mut self, t: &TargetSlot) -> Result<TargetImage, DeviceError> {
+        let color = t.aspects == aspect::COLOR;
+        let img_fmt = srgb_twin(t.format);
+        let sup = self.ctx.format_support(img_fmt);
+        let storage = color && sup.storage();
+        let usage = vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED
+            | if storage {
+                vk::ImageUsageFlags::STORAGE
+            } else {
+                vk::ImageUsageFlags::empty()
+            }
+            | if color {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            };
+        let mut d = ImageDesc::new_2d("render-target", img_fmt, t.width, t.height, usage);
+        if color {
+            d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+        }
+        let image = Arc::new(Image::new(self.ctx, &d)?);
+        let view = ImageView::new(
+            self.ctx,
+            &image,
+            &ViewDesc {
+                format: Some(t.format),
+                range: Some(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspects)),
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+                usage: Some(usage & !vk::ImageUsageFlags::STORAGE),
+                ..Default::default()
+            },
+        )?;
+        self.res.set_image(
+            t.id,
+            ImageEntry {
+                raw: image.raw(),
+                format: t.format,
+                extent: vk::Extent3D {
+                    width: t.width,
+                    height: t.height,
+                    depth: 1,
+                },
+                mips: 1,
+                layers: 1,
+                samples: vk::SampleCountFlags::TYPE_1,
+                aspects: t.aspects,
+                views: vec![SubView {
+                    mip: 0,
+                    layer_base: 0,
+                    layer_count: 1,
+                    view: view.raw(),
+                }],
+            },
+        );
+        Ok(TargetImage { image, _view: view })
+    }
+
+    /// Runs one built unit: device objects, plan, record, submit. `frame`: the planning frame
+    /// (a new frame retires the previous frame's arena, page table and textures).
+    #[allow(clippy::too_many_lines)]
+    pub fn run_unit(
+        &mut self,
+        frame: u64,
+        low: &mut Lowering,
+        unit: &mut Unit,
+        pipelines: &dyn PipelineSource,
+        label: &str,
+    ) -> Result<UnitReport, DeviceError> {
+        let t0 = Instant::now();
+        let mut rep = UnitReport::default();
+        let mut keep: Vec<Buffer> = Vec::new();
+        // ---- frame resources ----
+        if self.arena_frame != frame {
+            self.arena = None;
+            self.page_table = None;
+            self.arena_frame = frame;
+        }
+        let need = low.arena.bytes.len() as u64;
+        if self.arena.is_none() {
+            let cap = self.cfg.arena_bytes.max(need.next_multiple_of(1 << 20));
+            let buf = self.buffer(
+                "upload-arena",
+                cap,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                MemoryClass::Upload,
+            )?;
+            let address = buf
+                .device_address()
+                .ok_or_else(|| DeviceError::Other("arena has no device address".into()))?;
+            self.arena = Some(FrameArena { buf, address, cap });
+        }
+        let arena = self.arena.as_mut().expect("arena");
+        if need > arena.cap {
+            return Err(DeviceError::ArenaOverflow {
+                need,
+                cap: arena.cap,
+            });
+        }
+        // New arena bytes of the frame (the CPU half marks what was flushed).
+        let flushed = low.arena.flushed.min(need);
+        if need > flushed {
+            arena
+                .buf
+                .write(flushed, &low.arena.bytes[flushed as usize..need as usize])?;
+        }
+        low.arena.flushed = need;
+        let arena_address = arena.address;
+        for &(po, idx) in &unit.needs.mesh_blocks {
+            let a = idx.map_or(0, |o| arena_address + o);
+            arena
+                .buf
+                .write(po + MESH_BLOCK_INDEX_ADDRESS as u64, &a.to_le_bytes())?;
+        }
+        self.res.set_buffer(
+            ARENA,
+            BufferEntry {
+                raw: arena.buf.raw(),
+                size: arena.cap,
+                host_readable: false,
+                guarded: false,
+            },
+        );
+        // ---- page table over the frame's arena copies ----
+        if unit.needs.page_table {
+            self.update_page_table(low, arena_address)?;
+            if let Some(pt) = &self.page_table {
+                self.res.set_buffer(
+                    PAGE_TABLE,
+                    BufferEntry {
+                        raw: pt.table.raw(),
+                        size: pt.table_bytes,
+                        host_readable: false,
+                        guarded: false,
+                    },
+                );
+                self.res.set_buffer(
+                    FAULT_BUFFER,
+                    BufferEntry {
+                        raw: pt.faults.raw(),
+                        size: pt.fault_bytes,
+                        host_readable: false,
+                        guarded: false,
+                    },
+                );
+                for d in unit.ri.descs.iter_mut() {
+                    if let DescKind::Buffer {
+                        res: r @ (PAGE_TABLE | FAULT_BUFFER),
+                        range,
+                        ..
+                    } = &mut d.kind
+                        && *range == WHOLE
+                    {
+                        *range = if *r == PAGE_TABLE {
+                            pt.table_bytes
+                        } else {
+                            pt.fault_bytes
+                        };
+                    }
+                }
+            }
+        }
+        // ---- indirect guard ----
+        let mut guard_address = 0u64;
+        let n_slots = unit
+            .needs
+            .guard
+            .iter()
+            .map(|g| g.slot + 1)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        if !unit.needs.guard.is_empty() {
+            if self.guard.is_none() {
+                self.guard = Some(IndirectGuard::new(self.ctx)?.ok_or_else(|| {
+                    DeviceError::Other("indirect guard shader missing (glslc at build time)".into())
+                })?);
+            }
+            let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
+            let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
+            let mut gbuf = self.buffer(
+                "indirect-guard",
+                guard_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryClass::Readback,
+            )?;
+            let init: Vec<u8> = psvi_record::guard::initial_slots(n_slots)
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            gbuf.write(0, &init)?;
+            guard_address = gbuf
+                .device_address()
+                .ok_or_else(|| DeviceError::Other("guard buffer has no device address".into()))?;
+            let mut jbuf = self.buffer(
+                "indirect-guard-jobs",
+                jobs_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                MemoryClass::Upload,
+            )?;
+            let mut words = vec![0u32; n_slots as usize * psvi_record::guard::JOB_WORDS];
+            for g in &unit.needs.guard {
+                let w = g.job_at(arena_address).encode(g.slot);
+                let b = g.slot as usize * psvi_record::guard::JOB_WORDS;
+                words[b..b + w.len()].copy_from_slice(&w);
+            }
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            jbuf.write(0, &bytes)?;
+            self.res.set_buffer(
+                GUARD,
+                BufferEntry {
+                    raw: gbuf.raw(),
+                    size: guard_bytes,
+                    host_readable: false,
+                    guarded: true,
+                },
+            );
+            self.res.set_buffer(
+                GUARD_JOBS,
+                BufferEntry {
+                    raw: jbuf.raw(),
+                    size: jobs_bytes,
+                    host_readable: true,
+                    guarded: false,
+                },
+            );
+            keep.push(gbuf);
+            keep.push(jbuf);
+        }
+        // ---- push words with device addresses ----
+        for &(pstart, patch) in &unit.needs.push_patches {
+            let w = match patch {
+                PushPatch::Mesh(m) => m.words(arena_address),
+                PushPatch::ArenaBlock(o) => address_words(arena_address + o),
+                PushPatch::GuardSlot(s) => {
+                    address_words(guard_address + u64::from(s) * SLOT_BYTES + MESH_PARAMS_OFFSET)
+                }
+            };
+            let s = pstart as usize;
+            if let Some(dst) = unit.ri.push.get_mut(s..s + 5) {
+                dst.copy_from_slice(&w);
+            }
+        }
+        // ---- render targets ----
+        for (i, t) in low.targets.iter().enumerate() {
+            if !t.alive
+                && let Some(Some(_)) = self.targets.get(i)
+            {
+                self.targets[i] = None;
+                self.res.remove(t.id);
+            }
+        }
+        for &ti in &unit.needs.new_targets {
+            let t = low.targets[ti as usize].clone();
+            let img = self.make_target(&t)?;
+            if self.targets.len() <= ti as usize {
+                self.targets.resize_with(ti as usize + 1, || None);
+            }
+            self.targets[ti as usize] = Some(img);
+        }
+        for (sid, _, _, bytes) in &unit.needs.target_starts {
+            let mut st = self.buffer(
+                "target-start",
+                bytes.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryClass::Upload,
+            )?;
+            st.write(0, bytes)?;
+            self.res.set_buffer(
+                *sid,
+                BufferEntry {
+                    raw: st.raw(),
+                    size: bytes.len() as u64,
+                    host_readable: true,
+                    guarded: false,
+                },
+            );
+            keep.push(st);
+        }
+        // ---- textures ----
+        for &id in &unit.needs.retired_images {
+            self.res.remove(id);
+        }
+        if unit.needs.new_images.start == 0 {
+            // A new frame's table: the previous frame's images and views go (deferred).
+            self.tex_images.clear();
+            self.tex_views.clear();
+        }
+        let storage_imgs: Vec<bool> = (0..low.textures.images.len())
+            .map(|i| low.textures.views.iter().any(|v| v.image == i && v.storage))
+            .collect();
+        for i in unit.needs.new_images.clone() {
+            let t = &low.textures.images[i];
+            if let TexSource::Target(ti) = t.source {
+                let img = self
+                    .targets
+                    .get(ti as usize)
+                    .and_then(|x| x.as_ref())
+                    .map(|x| Arc::clone(&x.image));
+                self.tex_images.push(img);
+                continue;
+            }
+            let usage = vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | if storage_imgs[i] {
+                    vk::ImageUsageFlags::STORAGE
+                } else {
+                    vk::ImageUsageFlags::empty()
+                }
+                | if t.aspect != aspect::COLOR {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::empty()
+                };
+            let img_fmt = if storage_imgs[i] {
+                srgb_twin(t.format)
+            } else {
+                t.format
+            };
+            let mut d = ImageDesc::new_2d("texture", img_fmt, t.extent[0], t.extent[1], usage)
+                .mips(t.levels)
+                .layers(t.layers)
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+            if t.volume {
+                d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
+            } else if t.cube {
+                d = d.flags(
+                    vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                );
+            }
+            let im = Arc::new(Image::new(self.ctx, &d)?);
+            self.res.set_image(
+                TEX_IMG0 + i as u32,
+                ImageEntry {
+                    raw: im.raw(),
+                    format: t.format,
+                    extent: vk::Extent3D {
+                        width: t.extent[0],
+                        height: t.extent[1],
+                        depth: t.extent[2],
+                    },
+                    mips: t.levels as u8,
+                    layers: t.layers as u16,
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    aspects: t.aspect,
+                    views: Vec::new(),
+                },
+            );
+            self.tex_images.push(Some(im));
+        }
+        for vi in unit.needs.new_views.clone() {
+            let v = &low.textures.views[vi];
+            let t = &low.textures.images[v.image];
+            let Some(Some(img)) = self.tex_images.get(v.image) else {
+                return Err(DeviceError::Other(format!(
+                    "view {vi}: image {} missing",
+                    v.image
+                )));
+            };
+            let fmt = match (
+                t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR,
+                v.format,
+                v.storage,
+            ) {
+                (true, _, _) => t.format,
+                (_, f, true) => srgb_twin(f),
+                (_, f, _) => f,
+            };
+            let view = ImageView::new(
+                self.ctx,
+                img,
+                &ViewDesc {
+                    view_type: Some(v.view_type),
+                    format: Some(fmt),
+                    components: v.swizzle,
+                    range: Some(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+                        base_mip_level: v.base_level,
+                        level_count: v.level_count,
+                        base_array_layer: v.base_layer,
+                        layer_count: v.layer_count,
+                    }),
+                    usage: Some(if v.storage {
+                        vk::ImageUsageFlags::STORAGE
+                    } else {
+                        vk::ImageUsageFlags::SAMPLED
+                    }),
+                },
+            )?;
+            let res_id = match t.source {
+                TexSource::Target(ti) => low.targets.get(ti as usize).map_or(0, |x| x.id),
+                _ => TEX_IMG0 + v.image as u32,
+            };
+            self.res.set_view(
+                vi as u32,
+                ViewEntry {
+                    raw: view.raw(),
+                    image: res_id,
+                },
+            );
+            self.tex_views.push(view);
+        }
+        for si in unit.needs.new_samplers.clone() {
+            let ci = &low.textures.samplers[si];
+            let d = psvi_vk::SamplerDesc {
+                mag_filter: ci.mag_filter,
+                min_filter: ci.min_filter,
+                mipmap_mode: ci.mipmap_mode,
+                address_u: ci.address_mode_u,
+                address_v: ci.address_mode_v,
+                address_w: ci.address_mode_w,
+                mip_lod_bias: ci.mip_lod_bias,
+                max_anisotropy: (ci.anisotropy_enable != 0).then_some(ci.max_anisotropy),
+                compare: (ci.compare_enable != 0).then_some(ci.compare_op),
+                min_lod: ci.min_lod,
+                max_lod: ci.max_lod,
+                border_color: ci.border_color,
+                unnormalized_coordinates: ci.unnormalized_coordinates != 0,
+                reduction: None,
+            };
+            let (d, _) = d.adapt(&self.ctx.caps().enabled, &self.ctx.caps().limits);
+            let s = psvi_vk::Sampler::new(self.ctx, "sampler", &d)?;
+            self.res.set_sampler(si as u32, s.raw());
+            self.samplers.push(s);
+        }
+        // ---- readbacks ----
+        let mut readbacks: Vec<(u32, u8, Buffer)> = Vec::new();
+        for &(rid, ti, a, size) in &unit.needs.readbacks {
+            let rb = self.buffer(
+                "readback",
+                size,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryClass::Readback,
+            )?;
+            self.res.set_buffer(
+                rid,
+                BufferEntry {
+                    raw: rb.raw(),
+                    size,
+                    host_readable: false,
+                    guarded: false,
+                },
+            );
+            readbacks.push((ti, a, rb));
+        }
+        rep.setup_ns = t0.elapsed().as_nanos() as u64;
+        // ---- plan, record, submit ----
+        unit.ri
+            .validate(unit.pi.ops.len())
+            .map_err(DeviceError::Record)?;
+        let tp = Instant::now();
+        self.planner
+            .plan(&unit.pi, &mut self.plan)
+            .map_err(|e| DeviceError::Plan(e.to_string()))?;
+        rep.plan_ns = tp.elapsed().as_nanos() as u64;
+        rep.passes = self.plan.stats.passes;
+        rep.nodes = self.plan.nodes.len() as u32;
+        rep.barrier_commands = self.plan.stats.barrier_cmds;
+        let src = UnitSource {
+            host: pipelines,
+            guard: self.guard.as_ref().map(IndirectGuard::bound),
+        };
+        self.note(&format!(
+            "{label}: {} plan ops, {} rendered ops (tags {:?}..{:?})",
+            unit.pi.ops.len(),
+            unit.ops,
+            unit.needs.tags.first(),
+            unit.needs.tags.last()
+        ));
+        let tr = Instant::now();
+        let fr = self.stage.run(
+            &FrameIn {
+                plan_input: &unit.pi,
+                plan: &self.plan,
+                input: &unit.ri,
+                resources: &self.res,
+                source: &src,
+                host: None,
+                labels: None,
+            },
+            None,
+        )?;
+        rep.record_ns = tr.elapsed().as_nanos() as u64;
+        rep.batch_values = fr.batch_values.clone();
+        rep.draws = u64::from(fr.ops.draws);
+        rep.dispatches = u64::from(fr.ops.dispatches);
+        rep.cmd_buffers = fr.jobs;
+        rep.rejected = fr.ops.rejected_total();
+        drop(keep);
+        if !readbacks.is_empty()
+            && let Some(v) = rep.last_value()
+        {
+            self.ctx.queue().wait(v, Some(Duration::from_secs(20)))?;
+            for (ti, a, rb) in readbacks {
+                let n = rb.size();
+                rep.readbacks.push((ti, a, rb.read(0, n)?));
+            }
+        }
+        Ok(rep)
+    }
+
+    fn update_page_table(&mut self, low: &Lowering, arena_address: u64) -> Result<(), DeviceError> {
+        let page = 1u64 << PT.page_bits;
+        let arena_size = self.arena.as_ref().map_or(0, |a| a.cap);
+        let copies = low.arena.guest_copies();
+        let seen = self.page_table.as_ref().map_or(0, |p| p.copies_seen);
+        let mut entries = self
+            .page_table
+            .as_ref()
+            .map(|p| p.entries.clone())
+            .unwrap_or_default();
+        let mut fresh = Vec::new();
+        for &(a, n, o) in &copies[seen.min(copies.len())..] {
+            let (Some(p0), Some(p1)) = (PT.page_index(a), PT.page_index(a + n.max(1) - 1)) else {
+                continue;
+            };
+            for p in p0..=p1 {
+                let start = PT.guest_address(p);
+                let Some(rel) = (o + start).checked_sub(a) else {
+                    continue;
+                };
+                if rel + page <= arena_size && !entries.contains_key(&p) {
+                    entries.insert(p, arena_address + rel);
+                    fresh.push(p);
+                }
+            }
+        }
+        let cap_pages = self.cfg.page_table_max / 8;
+        let max = entries
+            .range(..cap_pages)
+            .next_back()
+            .map_or(0, |(p, _)| *p);
+        let want_bytes = ((max + 1) * 8).next_multiple_of(64 << 10);
+        let grow = self
+            .page_table
+            .as_ref()
+            .is_none_or(|p| p.table_bytes < want_bytes);
+        if grow {
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let mut table = self.buffer("page-table", want_bytes, usage, MemoryClass::Upload)?;
+            let zero = vec![0u8; 1 << 20];
+            let mut off = 0;
+            while off < want_bytes {
+                let n = (want_bytes - off).min(zero.len() as u64);
+                table.write(off, &zero[..n as usize])?;
+                off += n;
+            }
+            for (&p, &addr) in entries.range(..cap_pages) {
+                table.write(p * 8, &addr.to_le_bytes())?;
+            }
+            let (faults, fault_bytes) = match self.page_table.take() {
+                Some(old) => (old.faults, old.fault_bytes),
+                None => {
+                    let fb = PT.fault_bitmap_bytes();
+                    let mut f = self.buffer("page-faults", fb, usage, MemoryClass::Readback)?;
+                    let mut off = 0;
+                    while off < fb {
+                        let n = (fb - off).min(zero.len() as u64);
+                        f.write(off, &zero[..n as usize])?;
+                        off += n;
+                    }
+                    (f, fb)
+                }
+            };
+            self.page_table = Some(PageTable {
+                table,
+                faults,
+                table_bytes: want_bytes,
+                fault_bytes,
+                entries,
+                copies_seen: copies.len(),
+            });
+        } else if let Some(pt) = self.page_table.as_mut() {
+            for p in fresh.into_iter().filter(|p| *p < cap_pages) {
+                pt.table.write(p * 8, &entries[&p].to_le_bytes())?;
+            }
+            pt.entries = entries;
+            pt.copies_seen = copies.len();
+        }
+        Ok(())
+    }
+
+    /// Waits until the GPU reached `value`.
+    pub fn wait(&self, value: u64, timeout: Duration) -> Result<u64, DeviceError> {
+        Ok(self.ctx.queue().wait(value, Some(timeout))?)
+    }
+}
+
+/// The unit's pipeline slots: the guard (owned here) and the host's pipelines.
+struct UnitSource<'a> {
+    host: &'a dyn PipelineSource,
+    guard: Option<BoundPipeline>,
+}
+
+impl PipelineSource for UnitSource<'_> {
+    fn resolve(&self, key: u64) -> (Slot, Option<Arc<dyn std::any::Any + Send + Sync>>) {
+        if key == GUARD_KEY {
+            return match self.guard {
+                Some(b) => (Slot::Ready(b), None),
+                None => (Slot::SafeLane, None),
+            };
+        }
+        self.host.resolve(key)
+    }
+}

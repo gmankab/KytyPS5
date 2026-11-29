@@ -120,6 +120,22 @@ pub trait SubmitSlot {
     fn submit(&mut self, batch: &RecordedBatch) -> Result<u64, Error>;
 }
 
+/// The shared renderer as a slot (psvi-backend `render::chain_slot` implements it with the
+/// renderer; tests use stubs). The chain hands over every resolved segment; at the end of each
+/// released batch the slot says whether everything handed over so far is submitted and with
+/// which completion value (host ops of those batches then complete at that value), or that it
+/// holds the work for a larger planning unit (`None`: the host ops wait for a later value).
+pub trait RenderSlot {
+    fn render(
+        &mut self,
+        cx: &StageCx<'_>,
+        scan: &SegmentOutput,
+        resolved: &ResolvedSegment,
+    ) -> Result<(), Error>;
+    /// End of a released batch (`force`: end of the stream / frame boundary flush).
+    fn end_batch(&mut self, force: bool) -> Result<Option<u64>, Error>;
+}
+
 /// Deferred destruction keyed by completion values (e.g. `psvi_compile::PipelineStore`).
 pub trait RetireHook: Send + Sync {
     /// Objects dropped so far are sealed with `timeline_value` (call after each submission).
@@ -197,6 +213,7 @@ pub struct Chain<'h> {
     planner: psvi_plan::Planner,
     checker: Option<psvi_plan::Checker>,
     record: Option<Box<dyn RecordSlot + 'h>>,
+    render: Option<Box<dyn RenderSlot + 'h>>,
     submit: Option<Box<dyn SubmitSlot + 'h>>,
     retire: Vec<Arc<dyn RetireHook + 'h>>,
     cfg: ChainConfig,
@@ -236,6 +253,7 @@ impl<'h> Chain<'h> {
                 psvi_plan::Checker::with_known(wildcard, psvi_plan::KnownOrdering::TitleSyncPoints)
             }),
             record: None,
+            render: None,
             submit: None,
             retire: Vec::new(),
             cfg,
@@ -253,6 +271,13 @@ impl<'h> Chain<'h> {
 
     pub fn with_record(mut self, r: Box<dyn RecordSlot + 'h>) -> Self {
         self.record = Some(r);
+        self
+    }
+
+    /// Renders through the shared renderer instead of the record/submit slots (the plan
+    /// adapter and planner of the chain are then not run: the renderer plans its own units).
+    pub fn with_render(mut self, r: Box<dyn RenderSlot + 'h>) -> Self {
+        self.render = Some(r);
         self
     }
 
@@ -297,6 +322,9 @@ impl<'h> Chain<'h> {
         out.begin(seg);
         self.resolve.resolve(cx, seg, &mut out)?;
         self.report.resolved_ops += out.ops.len() as u64;
+        if let Some(r) = self.render.as_mut() {
+            r.render(cx, seg, &out)?;
+        }
         let mut start = 0;
         for i in 0..out.ops.len() {
             let op = out.ops[i];
@@ -330,15 +358,19 @@ impl<'h> Chain<'h> {
                 );
             }
             if self.frame.is_some_and(|f| op.id.frame != f) {
-                self.adapter
-                    .append_ops(&out, &out.ops[start..i], &mut self.input);
+                if self.render.is_none() {
+                    self.adapter
+                        .append_ops(&out, &out.ops[start..i], &mut self.input);
+                }
                 start = i;
                 self.finish_frame()?;
             }
             self.frame = Some(op.id.frame);
         }
-        self.adapter
-            .append_ops(&out, &out.ops[start..], &mut self.input);
+        if self.render.is_none() {
+            self.adapter
+                .append_ops(&out, &out.ops[start..], &mut self.input);
+        }
         self.resolved = out;
         Ok(())
     }
@@ -348,6 +380,9 @@ impl<'h> Chain<'h> {
         let Some(frame) = self.frame else {
             return Ok(());
         };
+        if self.render.is_some() {
+            return self.finish_render(frame, false);
+        }
         let stage_err = |stage: &'static str, msg: String| Error::Stage { stage, msg };
         self.adapter.mark_host_only(&mut self.input);
         self.planner
@@ -423,7 +458,43 @@ impl<'h> Chain<'h> {
 
     /// Plans the last (partial) unit.
     pub fn finish(&mut self) -> Result<(), Error> {
+        if self.render.is_some() {
+            let f = self.frame.unwrap_or(0);
+            return self.finish_render(f, true);
+        }
         self.finish_frame()
+    }
+
+    /// Render mode: ends a released batch; when the slot reports everything submitted, the held
+    /// non-draw ops are scheduled in op order at its completion value.
+    fn finish_render(&mut self, frame: u32, force: bool) -> Result<(), Error> {
+        let Some(r) = self.render.as_mut() else {
+            return Ok(());
+        };
+        let v = r.end_batch(force)?;
+        let mut fr = FrameReport {
+            frame,
+            ..Default::default()
+        };
+        if let Some(v) = v {
+            let mut held: Vec<(OpId, HostOp)> = self.host_ops.drain().collect();
+            held.sort_by_key(|(id, _)| (id.segment, id.op));
+            for (_, h) in held {
+                match h.kind {
+                    ResolvedKind::Label(_) | ResolvedKind::Drain(_) => fr.label_writes += 1,
+                    ResolvedKind::MemWrite(_) => fr.mem_writes += 1,
+                    _ => {}
+                }
+                self.due.push_back((v, h));
+            }
+            fr.submitted_batches = 1;
+            for h in &self.retire {
+                h.seal_retired(v);
+            }
+        }
+        self.report.frames.push(fr);
+        self.frame = None;
+        Ok(())
     }
 
     /// Schedules the unit's non-draw ops in op order: each completes with the first batch whose
@@ -665,5 +736,46 @@ mod tests {
         assert_eq!(b, [0x11, 0, 0, 0, 0x22, 0, 0, 0]);
         assert_eq!(c.complete_stats().write_data, 1);
         assert_eq!(c.report().lane.executed + c.report().lane.skipped, 0);
+    }
+
+    /// A render slot that holds work until forced, then reports value 7.
+    struct HoldRender {
+        seen: usize,
+    }
+    impl RenderSlot for HoldRender {
+        fn render(
+            &mut self,
+            _: &StageCx<'_>,
+            _: &SegmentOutput,
+            r: &ResolvedSegment,
+        ) -> Result<(), Error> {
+            self.seen += r.ops.len();
+            Ok(())
+        }
+        fn end_batch(&mut self, force: bool) -> Result<Option<u64>, Error> {
+            Ok(force.then_some(7))
+        }
+    }
+
+    #[test]
+    fn render_mode_completes_labels_only_at_the_render_value() {
+        let mut c = Chain::new(ChainConfig::default(), Box::new(NonDrawResolve))
+            .with_render(Box::new(HoldRender { seen: 0 }));
+        let mem = psvi_host::FlatGuestMemory::default();
+        let cx = StageCx { memory: &mem };
+        c.segment(&cx, &seg(0, 0)).unwrap();
+        c.finish_frame().unwrap();
+        let g = Mem::default();
+        // Held by the renderer: nothing is due yet.
+        assert_eq!(c.complete(u64::MAX >> 1, &g), 0);
+        c.finish().unwrap();
+        assert_eq!(c.complete(6, &g), 0, "not before the render value");
+        assert!(c.complete(7, &g) >= 1);
+        assert_eq!(c.complete_stats().labels64, 1);
+        assert_eq!(
+            c.report().adapter.ops_in,
+            0,
+            "the adapter does not run in render mode"
+        );
     }
 }

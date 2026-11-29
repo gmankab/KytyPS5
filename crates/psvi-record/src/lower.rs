@@ -63,7 +63,9 @@ pub fn check_draw(a: &DrawArgs) -> Result<(), LowerError> {
             ..
         } => {
             if v > MAX_VERTICES || i > MAX_INSTANCES {
-                return Err(cap(format!("vertex count {v} / instances {i} over the cap")));
+                return Err(cap(format!(
+                    "vertex count {v} / instances {i} over the cap"
+                )));
             }
         }
         DrawArgs::Indexed {
@@ -358,7 +360,10 @@ pub fn indices(
         ),
         _ => (
             0xff,
-            raw.iter().map(|&b| u32::from(b)).filter(|&v| v != 0xff).max(),
+            raw.iter()
+                .map(|&b| u32::from(b))
+                .filter(|&v| v != 0xff)
+                .max(),
         ),
     };
     let _ = restart;
@@ -680,7 +685,14 @@ mod tests {
         );
         assert!(check_dispatch(&[1, 1, 1]).is_ok());
         assert!(check_dispatch(&[MAX_GROUPS_X, 2, 1]).is_err());
-        assert!(check_draw(&DrawArgs::Mesh { x: 1 << 12, y: 1 << 11, z: 1 }).is_err());
+        assert!(
+            check_draw(&DrawArgs::Mesh {
+                x: 1 << 12,
+                y: 1 << 11,
+                z: 1
+            })
+            .is_err()
+        );
     }
 
     #[test]

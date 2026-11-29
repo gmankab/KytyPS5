@@ -32,6 +32,8 @@ pub mod labels;
 pub mod lane;
 mod pipeline;
 pub mod plan_adapter;
+#[cfg(feature = "render")]
+pub mod render;
 pub mod stage;
 pub mod stages;
 

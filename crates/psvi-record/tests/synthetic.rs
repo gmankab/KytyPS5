@@ -1256,7 +1256,13 @@ struct TableSink<'a>(&'a LabelTable);
 impl psvi_record::LabelSink for TableSink<'_> {
     fn schedule(&self, value: u64, address: u64, label: u64) -> Result<(), String> {
         self.0
-            .schedule(value, psvi_sync::LabelWrite { address, value: label })
+            .schedule(
+                value,
+                psvi_sync::LabelWrite {
+                    address,
+                    value: label,
+                },
+            )
             .map_err(|e| e.to_string())
     }
 }

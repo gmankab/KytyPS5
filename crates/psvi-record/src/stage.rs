@@ -448,8 +448,7 @@ fn submit_loop(
                 for &op in plan.labels.get(s..s + b.labels_len as usize).unwrap_or(&[]) {
                     if let Some(RecOp::Label { address, value }) = refs.input.ops.get(op as usize) {
                         if let Some(t) = labels {
-                            t.schedule(v, *address, *value)
-                                .map_err(RecordError::Sync)?;
+                            t.schedule(v, *address, *value).map_err(RecordError::Sync)?;
                         }
                         report.labels += 1;
                     }
