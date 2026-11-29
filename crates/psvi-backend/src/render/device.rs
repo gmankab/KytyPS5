@@ -68,6 +68,12 @@ pub struct DeviceConfig {
     pub presubmit_log: Option<std::path::PathBuf>,
     /// The pre-submit log names every op of a unit (tag, kind, module ids, group counts).
     pub presubmit_ops: bool,
+    /// One-shot upload buffers (seed and target-start staging, heap and texture-cache
+    /// staging) in system RAM ([`MemoryClass::UploadSystem`]) instead of host-visible VRAM.
+    pub staging_system_ram: bool,
+    /// The upload arena and the page table in system RAM: no VRAM for them, the GPU reads
+    /// (and writes) the guest copies over the bus.
+    pub arena_system_ram: bool,
 }
 
 impl Default for DeviceConfig {
@@ -78,6 +84,8 @@ impl Default for DeviceConfig {
             page_table_max: 768 << 20,
             presubmit_log: None,
             presubmit_ops: false,
+            staging_system_ram: false,
+            arena_system_ram: false,
         }
     }
 }
@@ -205,6 +213,7 @@ impl<'c> DeviceHalf<'c> {
             )),
             None => None,
         };
+        let staging_system_ram = cfg.staging_system_ram;
         Ok(Self {
             ctx,
             cfg,
@@ -227,8 +236,14 @@ impl<'c> DeviceHalf<'c> {
             log,
             heap_host: None,
             last_guard: None,
-            heap: HeapDevice::default(),
-            cache: HeapDevice::default(),
+            heap: HeapDevice {
+                staging_system_ram,
+                ..HeapDevice::default()
+            },
+            cache: HeapDevice {
+                staging_system_ram,
+                ..HeapDevice::default()
+            },
             tex_vram_budget: 0,
             tex_vram_bytes: 0,
             tex_host_bytes: 0,
@@ -268,6 +283,24 @@ impl<'c> DeviceHalf<'c> {
 
     pub fn note(&self, line: &str) {
         note_to(&self.log, line);
+    }
+
+    /// Memory class of one-shot staging buffers ([`DeviceConfig::staging_system_ram`]).
+    fn staging_class(&self) -> MemoryClass {
+        if self.cfg.staging_system_ram {
+            MemoryClass::UploadSystem
+        } else {
+            MemoryClass::Upload
+        }
+    }
+
+    /// Memory class of the arena and the page table ([`DeviceConfig::arena_system_ram`]).
+    fn arena_class(&self) -> MemoryClass {
+        if self.cfg.arena_system_ram {
+            MemoryClass::UploadSystem
+        } else {
+            MemoryClass::Upload
+        }
     }
 
     fn buffer(
@@ -448,7 +481,7 @@ impl<'c> DeviceHalf<'c> {
                     // re-reads) need it.
                     | vk::BufferUsageFlags::TRANSFER_DST
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                MemoryClass::Upload,
+                self.arena_class(),
             )?;
             let address = buf
                 .device_address()
@@ -652,7 +685,7 @@ impl<'c> DeviceHalf<'c> {
                 "target-start",
                 bytes.len() as u64,
                 vk::BufferUsageFlags::TRANSFER_SRC,
-                MemoryClass::Upload,
+                self.staging_class(),
             )?;
             st.write(0, bytes)?;
             self.res.set_buffer(
@@ -995,7 +1028,7 @@ impl<'c> DeviceHalf<'c> {
             .is_none_or(|p| p.table_bytes < want_bytes);
         if grow {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let mut table = self.buffer("page-table", want_bytes, usage, MemoryClass::Upload)?;
+            let mut table = self.buffer("page-table", want_bytes, usage, self.arena_class())?;
             let zero = vec![0u8; 1 << 20];
             let mut off = 0;
             while off < want_bytes {

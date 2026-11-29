@@ -63,6 +63,11 @@ use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, R
 const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
+/// Whether the environment variable `k` is `1`.
+fn env_on(k: &str) -> bool {
+    std::env::var(k).is_ok_and(|v| v == "1")
+}
+
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
 impl GuestRead for Mem<'_, '_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
@@ -1566,6 +1571,10 @@ fn main() -> ExitCode {
                             << 20,
                         presubmit_log: out.as_ref().map(|o| o.join("presubmit.log")),
                         presubmit_ops: flag("--presubmit-ops"),
+                        // NVIDIA with Resizable BAR: `Upload` buffers land in VRAM (memory
+                        // type 4 spans the whole VRAM heap); these move them to system RAM.
+                        staging_system_ram: env_on("PSVI_STAGING_SYSTEM_RAM"),
+                        arena_system_ram: env_on("PSVI_ARENA_SYSTEM_RAM"),
                         record: psvi_record::RecordConfig {
                             threads: 4,
                             split_draws: 256,
@@ -1646,8 +1655,10 @@ fn main() -> ExitCode {
         // guarded indirect mesh record (the record as guest memory holds it, its groups).
         r.lower.mesh_dump = std::env::var("PSVI_RENDER_MESH_DRY").as_deref() == Ok("1");
         println!(
-            "renderer paths: arena {}, heap reads {}, arena reads {}",
+            "renderer paths: arena {}{}, staging in {}, heap reads {}, arena reads {}",
             if r.lower.arena.persistent() { "persistent" } else { "per frame" },
+            if env_on("PSVI_ARENA_SYSTEM_RAM") { " (system RAM)" } else { "" },
+            if env_on("PSVI_STAGING_SYSTEM_RAM") { "system RAM" } else { "upload memory" },
             if r.lower.heap_wildcard { "wildcard" } else { "per target" },
             if r.lower.precise_arena_reads { "per buffer" } else { "whole arena (harness rule)" }
         );
