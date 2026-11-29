@@ -229,6 +229,19 @@ fn depth_compare_format(f: vk::Format) -> Option<vk::Format> {
     }
 }
 
+/// Bytes of a depth format's depth plane as its colour equivalent holds it (`view_for`'s
+/// storage form: D32 -> R32_SFLOAT, D24 -> R32_UINT, D16 -> R16_UNORM).
+fn depth_plane_bytes(f: vk::Format) -> Option<u32> {
+    match f {
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some(2),
+        vk::Format::X8_D24_UNORM_PACK32
+        | vk::Format::D24_UNORM_S8_UINT
+        | vk::Format::D32_SFLOAT
+        | vk::Format::D32_SFLOAT_S8_UINT => Some(4),
+        _ => None,
+    }
+}
+
 fn aspect_of(f: vk::Format) -> u8 {
     match f {
         vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => {
@@ -689,10 +702,18 @@ impl Textures {
         // depth format (the reference's texture key carries the sampled pixel format, which
         // SampledDepthCompareFormat makes a depth format: descriptors.cpp:527).
         let ikey = (k.address, if compare { 2 } else { 0 }, k.width, k.height, k.levels, k.layers);
+        let want = texel_bytes(vk::Format::from_raw(b.view.format));
         if let Some(&i) = self.image_by_key.get(&ikey)
             && !(storage
                 && matches!(self.images[i].source, TexSource::Target(_))
                 && self.images[i].aspect != aspect::COLOR)
+            // A depth texture of its own bound as storage through a T# of another texel size is
+            // recreated in the T#'s format (see the seed rule below); the new image replaces it.
+            && !(storage
+                && matches!(self.images[i].source, TexSource::Seed | TexSource::Guest)
+                && self.images[i].aspect != aspect::COLOR
+                && want.is_some()
+                && depth_plane_bytes(self.images[i].format) != want)
         {
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
@@ -829,8 +850,49 @@ impl Textures {
         self.image_log.push((ikey2, i));
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
-        // 1. A seed image (GPU-written texture not rendered by this run).
-        let ti = if let Some(s) = seeds.texture(k.address, k.width, k.height) {
+        // 1. A seed image (GPU-written texture not rendered by this run). A colour seed whose
+        // texel size differs from the T#'s is another surface over the same memory, not this
+        // texture: the reference reuses a cached image only with the same bytes per element
+        // (textureCache.cpp:172-206 SameBacking); the texture is read from guest memory then.
+        // A depth seed bound as storage is held in a colour format of its depth plane's bytes
+        // (`view_for`); the reference recreates a depth image bound as storage in the T#'s
+        // format (textureCache.cpp:915 `Storage: recreate |= IsDepth()`, :939 `info =
+        // requested`), so a T# of another texel size (a 16_UNORM T# over a Z16 surface held as
+        // D24S8) is not that seed either.
+        let seed = seeds.texture(k.address, k.width, k.height).filter(|s| {
+            let have = if aspect_of(s.format) == aspect::COLOR {
+                texel_bytes(s.format)
+            } else if storage {
+                depth_plane_bytes(s.format)
+            } else {
+                want
+            };
+            let ok = want.is_none() || have == want;
+            if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
+                eprintln!(
+                    "[seed] texture {:#x} {}x{}: seed {:?} for T# view {:?} (format key {:?}): {}",
+                    k.address,
+                    k.width,
+                    k.height,
+                    s.format,
+                    vk::Format::from_raw(b.view.format),
+                    k.format,
+                    if ok { "taken" } else { "refused (texel size)" }
+                );
+            }
+            if !ok {
+                self.notes.push(format!(
+                    "texture {:#x} {}x{}: seed {:?} has another texel size than the T# view {:?}: read from guest memory",
+                    k.address,
+                    k.width,
+                    k.height,
+                    s.format,
+                    vk::Format::from_raw(b.view.format)
+                ));
+            }
+            ok
+        });
+        let ti = if let Some(s) = seed {
             let keep = defer || self.stage_seeds;
             let mut regions = Vec::new();
             let mut blobs = Vec::new();
