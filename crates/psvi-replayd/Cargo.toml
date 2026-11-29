@@ -27,7 +27,7 @@ name = "psvi-first-pixels"
 path = "src/bin/psvi-first-pixels.rs"
 
 [dependencies]
-psvi-host.workspace = true
+psvi-host = { workspace = true, default-features = true }
 psvi-trace = { workspace = true, default-features = false }
 libloading.workspace = true
 libc.workspace = true
@@ -51,6 +51,6 @@ psvi-ir.workspace = true
 ash.workspace = true
 
 [dev-dependencies]
-psvi-trace.workspace = true
+psvi-trace = { workspace = true, default-features = true }
 psvi-capture.workspace = true
 psvi-pm4.workspace = true

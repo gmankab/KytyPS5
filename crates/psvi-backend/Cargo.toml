@@ -44,6 +44,6 @@ xxhash-rust.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-psvi-host.workspace = true
-psvi-trace.workspace = true
+psvi-host = { workspace = true, default-features = true }
+psvi-trace = { workspace = true, default-features = true }
 psvi-capture.workspace = true

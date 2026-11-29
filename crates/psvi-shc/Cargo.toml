@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 postcard.workspace = true
-psvi-host.workspace = true
+psvi-host = { workspace = true, default-features = true }
 psvi-ir.workspace = true
 psvi-shader = { path = "../psvi-shader" }
 psvi-shc-decode = { path = "../psvi-shc-decode" }

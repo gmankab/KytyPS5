@@ -16,8 +16,8 @@ memmap2 = "0.9"
 zstd = { version = "0.13", default-features = false }
 serde_json = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-psvi-host = { path = "crates/psvi-host" }
-psvi-trace = { path = "crates/psvi-trace" }
+psvi-host = { path = "crates/psvi-host", default-features = false }
+psvi-trace = { path = "crates/psvi-trace", default-features = false }
 libloading = "0.8"
 libc = "0.2"
 psvi-sync = { path = "crates/psvi-sync" }

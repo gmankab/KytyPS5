@@ -16,11 +16,11 @@ png.workspace = true
 xxhash-rust.workspace = true
 psvi-scan.workspace = true
 psvi-pm4.workspace = true
-psvi-host.workspace = true
+psvi-host = { workspace = true, default-features = true }
 psvi-desc.workspace = true
 psvi-oracle.workspace = true
 psvi-ir.workspace = true
 
 [dev-dependencies]
-psvi-trace.workspace = true
+psvi-trace = { workspace = true, default-features = true }
 psvi-ffi = { path = "../psvi-ffi" }

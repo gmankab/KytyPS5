@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 ash.workspace = true
 psvi-capture.workspace = true
-psvi-trace.workspace = true
+psvi-trace = { workspace = true, default-features = true }
 psvi-oracle.workspace = true
 psvi-scan.workspace = true
 psvi-ir.workspace = true
