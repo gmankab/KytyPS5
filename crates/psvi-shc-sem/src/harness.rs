@@ -273,7 +273,10 @@ impl Outcome {
 pub struct Report {
     pub emitter: Outcome,
     pub intent: Outcome,
-    pub optimized: Outcome,
+    /// the optimized IR, checked only on memory-observable expectations (LDS / guest memory):
+    /// final register values are not side effects, so DCE may remove them (None = no such
+    /// expectation)
+    pub optimized: Option<Outcome>,
 }
 
 pub fn config() -> TranslateConfig {
@@ -445,9 +448,16 @@ pub fn run(case: &Case) -> Report {
         Ok((ir, st)) => (check(case, &ir, &st, Lowering::Emitter), check(case, &ir, &st, Lowering::Intent)),
         Err(o) => (o.clone(), o),
     };
-    let optimized = match translate(case, true) {
-        Ok((ir, st)) => check(case, &ir, &st, Lowering::Emitter),
-        Err(o) => o,
+    let mem: Vec<Expect> = case.expect.iter().filter(|e| matches!(e, Expect::Lds(..) | Expect::Mem(..))).cloned().collect();
+    let optimized = if mem.is_empty() {
+        None
+    } else {
+        let mut c = case.clone();
+        c.expect = mem;
+        Some(match translate(&c, true) {
+            Ok((ir, st)) => check(&c, &ir, &st, Lowering::Emitter),
+            Err(o) => o,
+        })
     };
     Report { emitter, intent, optimized }
 }

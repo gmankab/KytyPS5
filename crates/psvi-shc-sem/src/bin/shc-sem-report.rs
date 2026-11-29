@@ -45,7 +45,7 @@ fn main() {
             c.name,
             r.emitter.short().replace('\t', " "),
             r.intent.short().replace('\t', " "),
-            r.optimized.short().replace('\t', " "),
+            r.optimized.as_ref().map_or("n/a".to_string(), |o| o.short().replace('\t', " ")),
             bugs::expected(&c.name).map_or(String::new(), |n| n.to_string())
         );
         if details && !r.emitter.is_pass() {
@@ -53,7 +53,7 @@ fn main() {
             println!("    program: {}", c.lines.join(" ; "));
             println!("    emitter lowering: {}", r.emitter.short());
             println!("    intent lowering:  {}", r.intent.short());
-            println!("    optimized IR:     {}", r.optimized.short());
+            println!("    optimized IR:     {}", r.optimized.as_ref().map_or("n/a (no memory-observable expectation)".to_string(), Outcome::short));
             if let Outcome::Fail(m) = &r.emitter {
                 for x in m.iter().take(6) {
                     println!("      {x}");
