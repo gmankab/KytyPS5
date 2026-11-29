@@ -42,6 +42,9 @@ struct Row {
     /// bindable by the existing backend (see `psvi_shc_review::bindable`)
     bindable: bool,
     bind_reason: String,
+    /// not bindable only because of resource counts (array lengths) while the resource lists
+    /// differ from the reference's: a discovery matter (SHCBIND)
+    discovery_only: bool,
     /// gap classes of the module (places it does not compute what the reference does), `;`-joined
     gaps: String,
     /// shader-data layout equal to the stored module's (empty) or the first difference
@@ -170,6 +173,7 @@ fn measure(
                 None => row.bindable = true,
                 Some(d) => row.bind_reason = reason_class(&d),
             }
+            row.discovery_only = !row.bindable && !row.res_equal && psvi_shc_review::bindable_modulo_counts(&ia, &ib).is_none();
             match diff(&ia, &ib) {
                 None => row.iface_equal = true,
                 Some(d) => row.iface_reason = reason_class(&d),
@@ -290,7 +294,7 @@ fn main() {
     let rows: Vec<Row> = rows.into_inner().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
 
     let mut tsv = String::from(
-        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tgaps\tlayout\tsrt\tready\tmesh_structure\n",
+        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tdiscovery_only\tgaps\tlayout\tsrt\tready\tmesh_structure\n",
     );
     // mesh stage (SHCMESH): [compared, structure equal] and difference classes
     let mut mesh_table = [0usize; 2];
@@ -302,6 +306,8 @@ fn main() {
     let mut iface_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut res_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut bind_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    // stage -> modules not bindable only because of resource counts (SHCBIND)
+    let mut discovery_only: BTreeMap<&str, usize> = BTreeMap::new();
     // stage -> [compared, equal]
     let mut res_table: BTreeMap<&str, [usize; 2]> = BTreeMap::new();
     // stage -> [no gaps, layout equal, flattened SRT equal, ready]
@@ -313,7 +319,7 @@ fn main() {
         let s = r.stage_class();
         let _ = writeln!(
             tsv,
-            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.hash,
             r.module_id,
             u8::from(row.compiled),
@@ -327,6 +333,7 @@ fn main() {
             row.res_reason,
             u8::from(row.bindable),
             row.bind_reason,
+            u8::from(row.discovery_only),
             row.gaps,
             row.layout,
             row.srt,
@@ -367,6 +374,7 @@ fn main() {
         e[7] += usize::from(row.val_clean && row.bindable);
         if row.compiled && !row.bindable {
             *bind_reasons.entry((s, row.bind_reason.clone())).or_default() += 1;
+            *discovery_only.entry(s).or_default() += usize::from(row.discovery_only);
         }
         if !row.reason.is_empty() {
             *reasons.entry((s, row.reason.clone())).or_default() += 1;
@@ -414,6 +422,10 @@ fn main() {
     }
     top(&res_reasons, "resource-list difference classes (top 25):");
     top(&bind_reasons, "not-bindable classes among compiled modules (top 25):");
+    println!("\nnot bindable ONLY because of resource counts (array lengths; resource lists differ: discovery):");
+    for (s, n) in &discovery_only {
+        println!("{s:<8} {n:>6}");
+    }
     println!("\nsemantic readiness among compiled modules (no gaps / same shader-data layout / same flattened SRT / READY):");
     for (s, e) in &ready_table {
         println!("{:<8} {:>6} {:>6} {:>6} {:>6}", s, e[0], e[1], e[2], e[3]);

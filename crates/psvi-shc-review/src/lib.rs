@@ -447,6 +447,17 @@ fn split_array(v: &str) -> (&str, Option<u32>) {
 /// the reference with the same type (built-in inputs may be omitted or added; built-in outputs
 /// must exist in the reference). Returns the first reason it is not, as a class.
 pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
+    bindable_with(pr, rf, false)
+}
+
+/// [`bindable`] without the array-length comparison (SHCBIND): a module that is bindable this
+/// way but not by [`bindable`] differs from the reference only in how many resources of a kind
+/// it found (a resource-discovery matter).
+pub fn bindable_modulo_counts(pr: &Interface, rf: &Interface) -> Option<String> {
+    bindable_with(pr, rf, true)
+}
+
+fn bindable_with(pr: &Interface, rf: &Interface, ignore_lengths: bool) -> Option<String> {
     // the backend dispatches the reference's workgroups: the local size must be the reference's
     // (it differs where the reference runs a wave64 program as 32-lane halves)
     if let (Some(a), Some(b)) = (pr.local_size, rf.local_size) {
@@ -471,7 +482,9 @@ pub fn bindable(pr: &Interface, rf: &Interface) -> Option<String> {
                 });
             };
             match (n, rn) {
-                (Some(a), Some(b)) if a > b => return Some(format!("array longer than the reference's (kind {})", k.1 % 58)),
+                (Some(a), Some(b)) if a > b && !ignore_lengths => {
+                    return Some(format!("array longer than the reference's (kind {})", k.1 % 58));
+                }
                 (Some(_), None) | (None, Some(_)) => return Some(format!("array vs single descriptor (kind {})", k.1 % 58)),
                 _ => {}
             }

@@ -380,10 +380,10 @@ impl ImageDecls {
     /// reference does).
     pub fn gaps(&self, ir: &IrProgram) -> Vec<&'static str> {
         let mut g = Vec::new();
-        if self.slots.iter().any(|s| *s == Err(NoSlot::Heap)) {
+        if self.slots.contains(&Err(NoSlot::Heap)) {
             g.push("image heap (set 1) not lowered");
         }
-        if self.slots.iter().any(|s| *s == Err(NoSlot::Refused)) {
+        if self.slots.contains(&Err(NoSlot::Refused)) {
             g.push("image kind the reference refuses");
         }
         if self.slots.iter().filter_map(|s| s.as_ref().ok()).any(|s| s.mip_dynamic && s.mip_count > 1) {
