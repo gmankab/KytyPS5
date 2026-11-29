@@ -806,6 +806,12 @@ impl Lowering {
         self.taint.remove_range(lo, hi);
     }
 
+    /// [`Self::host_provided`] for a range whose bytes the host supplied before (unchanged
+    /// since): only the taint of a later refused writer is dropped, nothing is read again.
+    pub fn host_provided_again(&mut self, lo: u64, hi: u64) {
+        self.taint.remove_range(lo, hi);
+    }
+
     /// [`Self::host_provided`] for the page-table writes of refused ops: the host vouches that
     /// every range later ops read holds what those writes left (it supplied the ranges with
     /// [`Self::host_provided`]); the "all memory" taint is dropped.

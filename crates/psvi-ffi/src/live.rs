@@ -528,6 +528,15 @@ pub struct LiveStats {
     /// and arena) instead of being counted as GPU-written.
     pub cp_applied: u64,
     pub cp_applied_bytes: u64,
+    /// Capture assist (offline): ops that did not render, ranges / bytes supplied from the
+    /// capture, ranges unreadable there.
+    pub assist_refused_ops: u64,
+    pub assist_ranges: u64,
+    pub assist_bytes: u64,
+    pub assist_unreadable: u64,
+    pub assist_over_budget: u64,
+    /// Modules of resolve's live translation served to the store compiler.
+    pub live_modules: u64,
     /// Resolve derivation failures by kind, with the first examples.
     pub derive_no_mapping: u64,
     pub derive_unreadable_code: u64,
@@ -685,6 +694,14 @@ pub struct LiveRender<'s> {
     oracle: Option<crate::oracle_guard::OracleGuard>,
     /// The op being lowered is a re-resolve of the deferred resolve.
     cur_deferred: bool,
+    /// `PSVI_RENDER_CAPTURE_ASSIST=<call frame 0>[,<call frame 1>...]` with
+    /// `PSVI_FFI_REPLAY_CAPTURE` (offline replay only, a crutch for pictures): the buffer
+    /// writes of every op that did not render are supplied from the capture's memory at that
+    /// call (the frame's write-back) instead of tainting later readers. Storage images and
+    /// page-table writes stay tainted.
+    capture_assist: Option<(psvi_capture::Capture, Vec<u32>)>,
+    /// Ranges the capture assist supplied in this frame.
+    assist_frame: Vec<(u64, u64)>,
     /// Guard refusals in the open unit: (descriptor guard, oracle guard) totals at its start.
     unit_guard_base: (u64, u64),
 }
@@ -951,7 +968,23 @@ impl<'s> LiveRender<'s> {
                 None => None,
             },
             cur_deferred: false,
+            capture_assist: match (
+                std::env::var("PSVI_RENDER_CAPTURE_ASSIST"),
+                std::env::var_os("PSVI_FFI_REPLAY_CAPTURE"),
+            ) {
+                (Ok(calls), Some(dir)) => {
+                    let cap = psvi_capture::Capture::open(std::path::Path::new(&dir))
+                        .map_err(|e| format!("capture assist: {e}"))?;
+                    let calls: Vec<u32> = calls.split(',').filter_map(|c| c.trim().parse().ok()).collect();
+                    if calls.is_empty() {
+                        return Err("PSVI_RENDER_CAPTURE_ASSIST: no call numbers".into());
+                    }
+                    Some((cap, calls))
+                }
+                _ => None,
+            },
             unit_guard_base: (0, 0),
+            assist_frame: Vec::new(),
         })
     }
 
@@ -1358,6 +1391,28 @@ impl<'s> LiveRender<'s> {
             self.note_writes(seg, op, false);
             return;
         }
+        // Live translation (resolve): modules resolve emitted for programs the store lacks or
+        // for known programs under a new specialization are served to the store compiler by id
+        // (like call programs); a failed module refuses the op.
+        for sb in w.stages.get(&seg.stages).iter().filter(|sb| sb.call_link == 0) {
+            let Some(id) = sb.module.module_id else { continue };
+            let Some(lm) = self.resolve.programs().live_module(id) else { continue };
+            match self.calls.serve_live(&lm) {
+                Ok(Some(f)) => {
+                    self.stats.live_modules += 1;
+                    self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    let _ = self
+                        .renderer
+                        .lower
+                        .refuse_host(&inp, format!("live translation {id:016x}: {why}"));
+                    self.note_writes(seg, op, false);
+                    return;
+                }
+            }
+        }
         // Call programs are linked and compiled live by the reference, never stored: emitted
         // here (feature call-link-emit), the op waits (refused) until its module is ready.
         if w
@@ -1568,6 +1623,22 @@ impl<'s> LiveRender<'s> {
         let Some(w) = op.kind.shader_work() else {
             return;
         };
+        if !rendered && self.capture_assist.is_some() {
+            let mut ranges = Vec::new();
+            let all = op_writes(seg, w, &mut ranges);
+            let mut kept = Vec::new();
+            for (a, b) in ranges {
+                if b - a > (32 << 20) || !self.assist_provide(a, b) {
+                    kept.push((a, b));
+                }
+            }
+            self.stats.assist_refused_ops += 1;
+            self.unrendered.extend(kept);
+            if all {
+                self.unrendered_all = true;
+            }
+            return;
+        }
         if rendered {
             op_writes(seg, w, &mut self.rendered_writes);
             self.write_seq += 1;
@@ -1577,6 +1648,53 @@ impl<'s> LiveRender<'s> {
         } else if op_writes(seg, w, &mut self.unrendered) {
             self.unrendered_all = true;
         }
+    }
+
+    /// Capture assist: `[a, b)` from the capture's memory at this frame's call into the
+    /// overlay and the arena; no longer tainted; a rendered write for the deferred resolve.
+    fn assist_provide(&mut self, a: u64, b: u64) -> bool {
+        let Some((cap, calls)) = &self.capture_assist else {
+            return false;
+        };
+        // Supplied once per frame (the capture's bytes do not change within a frame).
+        if covered(&self.assist_frame, a, b) {
+            self.renderer.lower.host_provided_again(a, b);
+            self.rendered_writes.push((a, b));
+            self.write_seq += 1;
+            self.rendered_seq.push(self.write_seq);
+            return true;
+        }
+        // The bytes are staged through the frame's arena region: a budget per frame.
+        let budget = std::env::var("PSVI_RENDER_CAPTURE_ASSIST_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(256)
+            << 20;
+        let used: u64 = self.assist_frame.iter().map(|(x, y)| y - x).sum();
+        if used + (b - a) > budget {
+            self.stats.assist_over_budget += 1;
+            return false;
+        }
+        let f = self.frame.unwrap_or(0) as usize;
+        let call = calls[f.min(calls.len() - 1)];
+        let mut v = vec![0u8; (b - a) as usize];
+        if cap.memory_at(call).read(a, &mut v).is_err() {
+            self.stats.assist_unreadable += 1;
+            return false;
+        }
+        self.write_guest_as(a, &v, false);
+        self.renderer.lower.host_provided(a, b);
+        self.resolve.dirty.remove(a, b - a);
+        self.rendered_writes.push((a, b));
+        self.write_seq += 1;
+        self.rendered_seq.push(self.write_seq);
+        self.stats.assist_ranges += 1;
+        self.stats.assist_bytes += b - a;
+        self.assist_frame.push((a, b));
+        if self.assist_frame.len() > 64 {
+            self.assist_frame = merged(std::mem::take(&mut self.assist_frame));
+        }
+        true
     }
 
     /// Writes `data` at `addr` where it differs from `cur` (what guest memory holds), in runs
@@ -2085,6 +2203,7 @@ impl RenderSide for LiveRender<'_> {
                         self.frame = Some(op.id.frame);
                         self.unrendered.clear();
                         self.unrendered_all = false;
+                        self.assist_frame.clear();
                         self.rendered_writes.clear();
                         self.rendered_seq.clear();
                         self.cp_frame.clear();
@@ -2225,10 +2344,13 @@ impl RenderSide for LiveRender<'_> {
                             let mut cur = vec![0u8; d.len()];
                             let ok = rd.bytes(m.dst, &mut cur);
                             self.write_back(m.dst, &d, ok.then_some(&cur[..]));
-                            self.resolve.dirty.remove(m.dst, n);
-                            let pages: Vec<u64> =
-                                ((m.dst & !0xfff)..m.dst + n).step_by(0x1000).collect();
-                            self.resolve.memory_replaced(&pages);
+                            // Resolve's rule: data in the packet / copies from CPU-known
+                            // memory are not GPU-written.
+                            let cd = match m.source {
+                                S::Copy { src } => psvi_resolve::stage::CpData::Copy { src },
+                                _ => psvi_resolve::stage::CpData::Known,
+                            };
+                            self.resolve.cp_wrote_applied(m.dst, n, cd);
                             self.stats.cp_applied += 1;
                             self.stats.cp_applied_bytes += n;
                             continue;
