@@ -137,6 +137,8 @@ struct Translator<'a> {
     goto_vars: HashMap<u32, ValueId>,
     /// values read by scalar buffer loads (descriptor tables)
     buffer_loaded: std::collections::HashSet<ValueId>,
+    /// SHC7: dwords of s_load reads with a register SGPR offset: value -> (offset, immediate)
+    smem_dynamic: HashMap<ValueId, (ValueId, u32)>,
     /// V_WRITELANE results: (constant lane, written value, previous register value)
     writelanes: HashMap<ValueId, (Option<u32>, ValueId, ValueId)>,
     /// V_READLANE results with a constant lane: (result, source, lane), resolved after translation
@@ -255,6 +257,7 @@ pub fn translate_program_with_state(
         written,
         goto_vars: HashMap::new(),
         buffer_loaded: std::collections::HashSet::new(),
+        smem_dynamic: HashMap::new(),
         writelanes: HashMap::new(),
         readlanes: Vec::new(),
         phis_complete: false,
@@ -568,6 +571,23 @@ pub fn translate_program_with_state(
                         | IrOp::DeviceAddrLoad { .. }
                 ) {
                     t.ir.mem_pc.insert(i.id.0, inst.pc);
+                }
+            }
+            // SHC7: where the key of an indirect image / sampler selection would come from
+            // (psvi_shc_ir::indirect materializes it once the specialization names the roots)
+            if inst.family == psvi_shc_decode::Family::Mimg {
+                let img = t.sgpr.get(&inst.src1.reg).copied().and_then(|v| t.key_source(v));
+                let smp = t.sgpr.get(&inst.src2.reg).copied().and_then(|v| t.key_source(v));
+                let n = t.ir.blocks[bi].insts.len();
+                for k in first..n {
+                    let i = &t.ir.blocks[bi].insts[k];
+                    let sampled = matches!(i.op, IrOp::ImageSample { .. } | IrOp::ImageGather4 { .. } | IrOp::ImageQueryLod { .. });
+                    let image = sampled
+                        || matches!(i.op, IrOp::ImageLoad { .. } | IrOp::ImageStore { .. } | IrOp::ImageAtomic { .. } | IrOp::ImageQuerySize { .. });
+                    if image && (img.is_some() || (sampled && smp.is_some())) {
+                        let id = i.id.0;
+                        t.ir.key_sources.insert(id, (img, if sampled { smp } else { None }));
+                    }
                 }
             }
         }
@@ -2317,6 +2337,17 @@ impl Translator<'_> {
         } else {
             (self.read_u32(&inst.src0), self.read_u32(&inst.src1))
         }
+    }
+
+    /// SHC7: the dynamic offset and immediate of the scalar read that produced descriptor dword
+    /// `v` (an s_buffer_load through a V# table, or an s_load with a register offset).
+    fn key_source(&self, v: ValueId) -> Option<psvi_shc_ir::ir::KeySource> {
+        if let Some(&(_, _, imm, soff)) = self.ir.scalar_buffer_reads.get(&v.0) {
+            return Some(psvi_shc_ir::ir::KeySource { dynamic: soff.unwrap_or(self.zero_u32), immediate: imm, buffer_table: true });
+        }
+        self.smem_dynamic
+            .get(&v)
+            .map(|&(d, imm)| psvi_shc_ir::ir::KeySource { dynamic: d, immediate: imm, buffer_table: false })
     }
 
     /// The descriptor in `dwords` SGPRs from `base_sgpr`: walker source and value identity.
@@ -5604,6 +5635,7 @@ impl Translator<'_> {
                 let soff = self.read_u32(&inst.src1);
                 let mut imm = inst.offset;
                 let mut soff_const = 0;
+                let mut dynamic = None;
                 let known = match inst.src1.kind {
                     OperandKind::Null => Some(0),
                     OperandKind::LiteralConstant | OperandKind::IntegerInlineConstant => Some(inst.src1.value),
@@ -5615,6 +5647,7 @@ impl Translator<'_> {
                         soff_const = c;
                     }
                     None => {
+                        dynamic = Some(soff);
                         let sum = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::IAdd(lo, soff));
                         let carry = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::CmpLtU(sum, lo));
                         let one = self.const_u32(1);
@@ -5641,6 +5674,9 @@ impl Translator<'_> {
                         },
                     );
                     self.ir.scalar_reads.insert(v.0, (i, inst.glc, soff_const));
+                    if let Some(d) = dynamic {
+                        self.smem_dynamic.insert(v, (d, imm.wrapping_add(i * 4)));
+                    }
                     if inst.dst.kind == OperandKind::Sgpr {
                         self.sgpr.insert(inst.dst.reg + i, v);
                         if let Some(ref orig) = new_origin {

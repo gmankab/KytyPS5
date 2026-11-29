@@ -381,7 +381,8 @@ impl ImageDecls {
     pub fn gaps(&self, ir: &IrProgram) -> Vec<&'static str> {
         let mut g = Vec::new();
         if self.slots.contains(&Err(NoSlot::Heap)) {
-            g.push("image heap (set 1) not lowered");
+            // the heap lowering is the emitter's (README "Image heap: IR contract for the emitter")
+            g.push("heap image (emitter)");
         }
         if self.slots.contains(&Err(NoSlot::Refused)) {
             g.push("image kind the reference refuses");

@@ -106,6 +106,10 @@ pub struct ReferenceResources {
     pub srt_reads: Vec<(u32, u32)>,
     /// Number of flattened-SRT words.
     pub srt_words: u32,
+    /// The table facts of every image / sampler whose descriptor source is an indirect
+    /// descriptor (SHC7; `crate::indirect`), by resource index.
+    pub image_tables: Vec<Option<crate::indirect::TableFacts>>,
+    pub sampler_tables: Vec<Option<crate::indirect::TableFacts>>,
 }
 
 /// The reference's `ResourceKind` of a decoded memory instruction (Memory.cpp:31-63).
@@ -390,6 +394,7 @@ pub fn apply(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u32, 
                 storage: i.storage,
                 mip_dynamic: i.mip_dynamic,
                 r128: i.r128,
+                indirect: None,
             }
         })
         .collect();
@@ -399,7 +404,7 @@ pub fn apply(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u32, 
         .enumerate()
         .map(|(n, s)| {
             let (source, identity) = src(&ssrc[n]);
-            SamplerResource { identity, id: SamplerId(n as u32), source, is_depth_compare: s.depth_compare }
+            SamplerResource { identity, id: SamplerId(n as u32), source, is_depth_compare: s.depth_compare, indirect: None }
         })
         .collect();
     ir.resources.sampled_pairs = refs.sampled_pairs.iter().map(|&(i, s)| (ImageId(i), SamplerId(s))).collect();

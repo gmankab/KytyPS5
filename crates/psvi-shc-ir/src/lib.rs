@@ -6,6 +6,7 @@
 
 pub mod cfg;
 pub mod descriptor; // SHC5: descriptor equivalence and runtime validity
+pub mod indirect; // SHC7: heap / descriptor-table facts for the emitter
 pub mod ir;
 pub mod mesh; // mesh stage (SHCMESH)
 pub mod opt;
@@ -19,7 +20,7 @@ pub mod types;
 pub use cfg::{BackEdge, BasicBlock, BranchCondition, FailureKind, Graph, NaturalLoop, Terminator, TerminatorKind, build_graph};
 pub use structurize::{Assignment, ConditionExpression, ExprOp, structurize};
 pub use ir::{
-    AtomicOp, BufferResource, ComputeInputs, ComputeMeta, ImageResource, IrBlock, IrInst, IrOp, IrProgram,
+    AtomicOp, BufferResource, ComputeInputs, ComputeMeta, ImageResource, IndirectCandidate, IndirectImage, IndirectSampler, IrBlock, IrInst, IrOp, IrProgram,
     IrTerminator, ResourceRef, ResourceSource, ResourceTable, SamplerResource, SrtBufferRead, SrtExpr, SrtSlot,
 };
 pub use opt::{

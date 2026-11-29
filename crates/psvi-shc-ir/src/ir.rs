@@ -91,6 +91,85 @@ pub struct ImageResource {
     /// reference `ImageMipMode::Dynamic`
     pub mip_dynamic: bool,
     pub r128: bool,
+    /// Heap / descriptor-table selection (SHC7; README "Image heap: IR contract for the
+    /// emitter"): set when this image is the ROOT of an indirect selection, else `None`.
+    #[serde(default)]
+    pub indirect: Option<IndirectImage>,
+}
+
+/// The reference `ImageResource`'s indirect-selection fields of a root image (ShaderIR.h:243-250,
+/// filled per draw by ApplyResourceSpecialization, ResourceMaterialization.cpp:2361-2392). The
+/// emitter lowers every operation on the root through the operation's key
+/// ([`IrProgram::image_keys`]); see EmitImageAccess, spirvEmitterImage.cpp:671-760.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndirectImage {
+    /// reference `heap`: a resident image heap (slot words, set 1) rather than a descriptor table
+    pub heap: bool,
+    /// reference `indirect_mapping_offset`: flattened-SRT word index of the mapping. Heap: word
+    /// +0 = slot count (key clamp), +1 / +2 = low / high word of the slot table's device address
+    /// (ResourceMaterialization.cpp:898-904, EmitImageHeapEntry spirvEmitterMemoryHelpers.cpp:63-81).
+    /// Table: +0 = key count, then one word per key (or key/resource pairs with a search).
+    pub indirect_mapping_offset: u32,
+    /// reference `indirect_search_iterations` (tables only; 0 = direct key index)
+    pub indirect_search_iterations: u32,
+    /// reference `indirect_resources`: every image of the specialized list whose
+    /// `indirect_root` is this root, in index order; `[0]` is the root itself. Heap: `[k + 1]`
+    /// is the image of slot kind `k` (slot word = kind << 20 | element; one kind: the word is
+    /// the element).
+    pub indirect_resources: Vec<IndirectCandidate>,
+}
+
+/// One image of [`IndirectImage::indirect_resources`]: its index in the specialized image list
+/// and the facts that pick its descriptor type (DescriptorBindingForImage, ShaderIR.h:652-700;
+/// heap kinds: ImageHeapResource, ResourceMaterialization.cpp:2309-2323).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndirectCandidate {
+    /// index in the specialized image list (`>=` the translated list for appended candidates)
+    pub resource: u32,
+    /// `Prospero::TextureNumericClass` as the specialization encodes it
+    pub numeric_class: u32,
+    /// `Decoder::ImageDimension` numbering
+    pub dimension: u32,
+    pub cube: bool,
+    pub depth_compare: bool,
+    /// reference `ImageResourceClass::Storage` (heap kinds are always sampled)
+    pub storage: bool,
+    pub mip_count: u32,
+}
+
+/// The reference `SamplerResource`'s indirect-selection fields of a root sampler
+/// (ShaderIR.h:418-422; EmitIndirectResourceIndex, spirvEmitterMemoryHelpers.cpp:83-140).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndirectSampler {
+    pub indirect_mapping_offset: u32,
+    pub indirect_search_iterations: u32,
+    /// sampler indices whose `indirect_root` is this root, in index order (`[0]` = the root)
+    pub indirect_resources: Vec<u32>,
+}
+
+/// Image-heap constants of the reference (ShaderIR.h:564-572).
+pub mod image_heap {
+    /// descriptor set of the heap arrays (`ImageHeapSet`)
+    pub const SET: u32 = 1;
+    /// every per-kind heap array aliases this binding (spirvEmitterModule.cpp:255-262)
+    pub const BINDING: u32 = 0;
+    /// array length (`ImageHeapCapacity`; a device with lower limits gets the largest power of
+    /// two it allows, `Spirv::Profile::image_heap_capacity`)
+    pub const CAPACITY: u32 = 262_144;
+    /// slot word = kind << KIND_SHIFT | element (`ImageHeapKindShift`)
+    pub const KIND_SHIFT: u32 = 20;
+}
+
+/// Where an indirect operation's key comes from before it is materialized (SHC7): the dynamic
+/// offset operand of the scalar read that loaded the descriptor's first dword (reference
+/// `read.Arg(1)`) and that read's immediate byte offset (`MemoryInfo::offset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeySource {
+    pub dynamic: ValueId,
+    pub immediate: u32,
+    /// the read is a scalar BUFFER read (s_buffer_load through a V# table), else a scalar
+    /// address read (s_load through an address table)
+    pub buffer_table: bool,
 }
 
 /// Discovered sampler resource binding.
@@ -102,6 +181,9 @@ pub struct SamplerResource {
     pub id: SamplerId,
     pub source: ResourceSource,
     pub is_depth_compare: bool,
+    /// Descriptor-table selection (SHC7): set when this sampler is the root of one.
+    #[serde(default)]
+    pub indirect: Option<IndirectSampler>,
 }
 
 /// All resources discovered during translation and analysis.
@@ -211,6 +293,7 @@ impl ResourceTable {
             storage,
             mip_dynamic,
             r128,
+            indirect: None,
         });
         id
     }
@@ -232,6 +315,7 @@ impl ResourceTable {
             id,
             source,
             is_depth_compare,
+            indirect: None,
         });
         id
     }
@@ -1058,6 +1142,19 @@ pub struct IrProgram {
     /// pairs an operation with the reference plan's memory entry (`crate::refplan`).
     #[serde(default)]
     pub mem_pc: std::collections::BTreeMap<u32, u32>,
+    /// The key of every operation on an indirect root image (operation value id -> key value;
+    /// SHC7): the reference resource handle's `Arg(0)` (ResourceTracking.cpp:620-688), consumed
+    /// by EmitImageAccess (spirvEmitterImage.cpp:676-684). A byte key: the slot / key index is
+    /// `key >> 2`; `u32::MAX` selects nothing (clamped to the trailing null slot).
+    #[serde(default)]
+    pub image_keys: std::collections::BTreeMap<u32, ValueId>,
+    /// [`IrProgram::image_keys`] for the sampler of a sampled operation on an indirect root sampler.
+    #[serde(default)]
+    pub sampler_keys: std::collections::BTreeMap<u32, ValueId>,
+    /// Translator facts the keys are materialized from (operation value id -> (image source,
+    /// sampler source)); their dynamic values stay live until `crate::indirect` resolves them.
+    #[serde(default)]
+    pub key_sources: std::collections::BTreeMap<u32, (Option<KeySource>, Option<KeySource>)>,
 }
 
 impl IrProgram {

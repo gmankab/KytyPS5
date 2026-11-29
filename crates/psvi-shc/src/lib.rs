@@ -198,6 +198,24 @@ pub fn reference_resources(plan: &[u8]) -> Result<psvi_shc_ir::refplan::Referenc
             })
             .collect(),
         srt_words: p.srt_reads.len() as u32,
+        // SHC7: the root's indirect descriptor (DescriptorSource::IndirectDescriptor): the key
+        // forms of ResourceTracking.cpp:628-662
+        image_tables: p.images.iter().map(|i| table_facts(&p, i.source)).collect(),
+        sampler_tables: p.samplers.iter().map(|s| table_facts(&p, s.source)).collect(),
+    })
+}
+
+fn table_facts(p: &psvi_walk::old::decode::Plan, source: u32) -> Option<psvi_shc_ir::indirect::TableFacts> {
+    let ind = p.descriptor_sources.get(source as usize)?.indirect.as_ref()?;
+    let table = p.descriptor_sources.get(ind.table_source as usize)?;
+    Some(psvi_shc_ir::indirect::TableFacts {
+        address_table: table.dword_count == 2,
+        table_offset: ind.table_offset,
+        table_stride: ind.table_stride,
+        // the key is the table read's offset when the tracker kept the read (`table_read`): no
+        // selector key, or the V# heap branch that keeps it (table_scalar,
+        // ResourceTracking.cpp:4201-4207); selector keys of other tables are not derived
+        read_offset_key: !ind.indexed && ind.pointer_table.is_none() && (ind.selector.is_none() || ind.table_scalar),
     })
 }
 
@@ -283,6 +301,7 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
         cfg.mesh = Some(m);
     }
     let mut ir = translate_program(&decoded, &cfg)?;
+    let mut plan_refs = None;
     if let ResourceSource::ReferencePlan(bytes) = input.reference.resources {
         let refs = reference_resources(bytes)?;
         let fetch = matches!(input.stage, Stage::Vertex | Stage::Mesh);
@@ -303,6 +322,7 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
         psvi_shc_ir::opt::eliminate_dead_code(&mut ir);
         psvi_shc_ir::opt::propagate_uniformity(&mut ir);
         psvi_shc_ir::opt::recompute_device_address_access(&mut ir);
+        plan_refs = Some(refs);
     }
     ir.push_window = input.reference.push_window;
     if input.stage == Stage::Pixel {
@@ -314,6 +334,20 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
     if ir.specialization.is_none() {
         ir.gaps.insert("specialization not decodable".into());
     }
+    // SHC7: heap / descriptor-table roots and the key of every operation on one (README
+    // "Image heap: IR contract for the emitter")
+    psvi_shc_ir::indirect::fill_indirect(&mut ir);
+    let tables = |l: Option<&Vec<Option<psvi_shc_ir::indirect::TableFacts>>>, r: u32| l.and_then(|l| l.get(r as usize).copied().flatten());
+    let missing = psvi_shc_ir::indirect::materialize_keys(
+        &mut ir,
+        &|r| tables(plan_refs.as_ref().map(|p| &p.image_tables), r),
+        &|r| tables(plan_refs.as_ref().map(|p| &p.sampler_tables), r),
+    );
+    if missing != 0 {
+        ir.gaps.insert("indirect image/sampler key not derived (IR)".into());
+    }
+    psvi_shc_ir::opt::eliminate_dead_code(&mut ir);
+    psvi_shc_ir::opt::propagate_uniformity(&mut ir);
     let plan = ResourcePlan::from_ir(&ir);
     Ok(Program { ir, plan })
 }

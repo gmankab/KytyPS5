@@ -398,6 +398,11 @@ fn remove_dead(program: &mut IrProgram, live: &HashSet<ValueId>) -> usize {
 
 fn live_values(program: &IrProgram, roots: &HashSet<ValueId>) -> HashSet<ValueId> {
     let mut live: HashSet<ValueId> = roots.clone();
+    // SHC7: the inputs of not yet materialized indirect keys, and materialized keys
+    for (img, smp) in program.key_sources.values() {
+        live.extend(img.iter().chain(smp).map(|k| k.dynamic));
+    }
+    live.extend(program.image_keys.values().chain(program.sampler_keys.values()).copied());
 
     // Seed with terminators and side-effecting instructions.
     for block in &program.blocks {
