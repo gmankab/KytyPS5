@@ -876,6 +876,19 @@ impl<'c> DeviceHalf<'c> {
         rep.dispatches = u64::from(fr.ops.dispatches);
         rep.cmd_buffers = fr.jobs;
         rep.rejected = fr.ops.rejected_total();
+        if rep.rejected > 0 {
+            // Which recorder checks dropped ops (a dropped guard dispatch leaves its indirect
+            // records zero: silent no-ops downstream).
+            let by: Vec<String> = fr
+                .ops
+                .rejected
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| **n > 0)
+                .map(|(i, n)| format!("{}={n}", psvi_record::check::Reject::NAMES.get(i).copied().unwrap_or("?")))
+                .collect();
+            self.note(&format!("  recorder rejected {} ops in {label}: {}", rep.rejected, by.join(" ")));
+        }
         if let Some(host) = self.heap_host.as_mut() {
             host.after_unit(self.ctx, rep.last_value());
         }
