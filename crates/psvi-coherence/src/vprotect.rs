@@ -17,7 +17,11 @@
 //!
 //! Only committed, writable (`PAGE_READWRITE` / `PAGE_EXECUTE_READWRITE`) section views
 //! (`MEM_MAPPED`) are armed: guest direct memory. Private memory (stacks, program image,
-//! flexible memory) is never protected; the tracker counts it as unarmable.
+//! flexible memory) is never protected: the host's own system calls write into it without a
+//! fault path. Sighted writable pages that cannot be armed, and ranges the owner excludes
+//! ([`ProtectTracker::exclude`]), are *volatile*: every collect reports them, so a consumer
+//! re-reads them instead of trusting an old copy. Read-only pages are neither (a write needs a
+//! protection change first, which the host brackets).
 //!
 //! Race-freedom (as in [`crate::mprotect`]): the hook makes a page writable *before* setting its
 //! dirty bit (it also sets it once before, which only adds a spurious report), and collect
@@ -40,7 +44,7 @@
 use crate::signal::{FaultAction, FaultHook};
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::util::zeroed_u64;
-use crate::{Error, PAGE, Result};
+use crate::{Error, PAGE, Result, ranges::RangeSet};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Arc;
@@ -89,6 +93,11 @@ pub struct Region {
 }
 
 impl Region {
+    /// Committed and writable (whatever kind).
+    fn writable(&self) -> bool {
+        self.committed && matches!(self.protect & 0xff, 0x04 | 0x08 | 0x40 | 0x80)
+    }
+
     /// Writable section view the tracker may arm; `Some(exec)`.
     fn armable(&self) -> Option<bool> {
         if !self.committed || self.kind != MEM_MAPPED || self.protect & PAGE_MODIFIERS != 0 {
@@ -139,11 +148,12 @@ pub fn regions(range: Range<u64>) -> Vec<Region> {
     v
 }
 
-/// The allocation (whole section view or private allocation) holding `addr`, or None when
-/// `addr` is free.
+/// The allocation (whole section view or private allocation) holding the committed page at
+/// `addr`, or None when `addr` is not committed (free, a reservation or a placeholder: those can
+/// span terabytes and hold nothing the tracker knows).
 pub fn allocation_span(addr: u64) -> Option<Range<u64>> {
     let i = query(addr)?;
-    if i.state != MEM_COMMIT && i.allocation_base.is_null() {
+    if i.state != MEM_COMMIT {
         return None;
     }
     let base = i.allocation_base as u64;
@@ -203,6 +213,30 @@ fn clear_bits(t: &[AtomicU64], first: u64, last: u64) {
     for (w, m) in words(first, last) {
         t[w].fetch_and(!m, Ordering::AcqRel);
     }
+}
+
+/// Runs `[s, e)` of armed pages inside `[first, last)` with one exec bit each: (s, e, exec).
+/// Skips clear words.
+fn armed_runs(t: &ProtectTable, first: u64, last: u64) -> Vec<(u64, u64, bool)> {
+    let mut v: Vec<(u64, u64, bool)> = Vec::new();
+    for (w, m) in words(first, last) {
+        let mut a = t.armed[w].load(Ordering::Acquire) & m;
+        if a == 0 {
+            continue;
+        }
+        let x = t.exec[w].load(Ordering::Acquire);
+        while a != 0 {
+            let i = a.trailing_zeros() as u64;
+            a &= a - 1;
+            let p = w as u64 * 64 + i;
+            let e = x & (1 << i) != 0;
+            match v.last_mut() {
+                Some((_, end, ex)) if *end == p && *ex == e => *end = p + 1,
+                _ => v.push((p, p + 1, e)),
+            }
+        }
+    }
+    v
 }
 
 /// Per-page bits for a fixed address window, shared with the fault hook.
@@ -361,6 +395,10 @@ pub struct ProtectStats {
     pub reprotected_pages: u64,
     /// Mapping / protection operations bracketed by begin / end.
     pub ops: u64,
+    /// Writable pages that cannot be armed (private memory, excluded ranges), reported as
+    /// written by every collect, and the pages those reports covered.
+    pub volatile_now: u64,
+    pub volatile_reported: u64,
     /// Sightings skipped because an operation was open over them.
     pub skipped_sightings: u64,
     pub disarmed_pages: u64,
@@ -381,6 +419,11 @@ pub struct ProtectTracker {
     seen_gen: u64,
     rescan: bool,
     stats: ProtectStats,
+    /// Writable pages the tracker cannot see writes to: every collect reports them (the
+    /// consumer re-reads them each time instead of trusting a copy).
+    volatile: RangeSet,
+    /// Ranges never armed (treated as volatile when sighted).
+    excluded: Vec<Range<u64>>,
 }
 
 impl ProtectTracker {
@@ -394,7 +437,24 @@ impl ProtectTracker {
             seen_gen: 0,
             rescan: false,
             stats: ProtectStats::default(),
+            volatile: RangeSet::new(),
+            excluded: Vec::new(),
         }
+    }
+
+    /// Never arms `range`: when sighted, its pages are volatile (reported by every collect).
+    pub fn exclude(&mut self, range: Range<u64>) {
+        self.excluded.push(range);
+    }
+
+    /// The volatile ranges (see [`Self::exclude`] and [`ProtectStats::volatile_now`]).
+    pub fn volatile(&self) -> &[Range<u64>] {
+        self.volatile.ranges()
+    }
+
+    fn add_volatile(&mut self, r: Range<u64>) {
+        self.volatile.insert(r);
+        self.stats.volatile_now = self.volatile.len_bytes() / PAGE;
     }
 
     /// The fault hook (lock-free); also answers [`ProtectTable::all_known`].
@@ -459,6 +519,16 @@ impl ProtectTracker {
             }
             return 0;
         }
+        // Excluded pages: known and volatile, never armed.
+        for x in self.excluded.clone() {
+            if let Some((xf, xl)) = t.span(&x) {
+                let (xf, xl) = (xf.max(first), xl.min(last));
+                if xf < xl {
+                    self.add_volatile(t.addr(xf)..t.addr(xl));
+                    set_bits(&t.known, xf, xl);
+                }
+            }
+        }
         let mut armed = 0;
         for g in regions(t.addr(first)..t.addr(last)) {
             let (gf, gl) = ((g.range.start - t.base) / PAGE, (g.range.end - t.base) / PAGE);
@@ -499,6 +569,9 @@ impl ProtectTracker {
                         if g.kind == MEM_PRIVATE {
                             self.stats.private_pages += n;
                         }
+                        if g.writable() {
+                            self.add_volatile(t.addr(s)..t.addr(p));
+                        }
                         set_bits(&t.known, s, p);
                     }
                 }
@@ -517,26 +590,15 @@ impl ProtectTracker {
             return 0;
         };
         let mut n = 0;
-        let mut p = first;
-        while p < last {
-            if !bit(&t.armed, p) {
-                // Skip clear words quickly.
-                if p % 64 == 0 && t.armed[(p / 64) as usize].load(Ordering::Acquire) == 0 {
-                    p = (p + 64).min(last);
-                } else {
-                    p += 1;
-                }
-                continue;
-            }
-            let e = bit(&t.exec, p);
-            let s = p;
-            while p < last && bit(&t.armed, p) && bit(&t.exec, p) == e {
-                p += 1;
-            }
+        for (s, e, x) in armed_runs(&t, first, last) {
             // Writable first, then not armed (module docs).
-            self.protect(&(t.addr(s)..t.addr(p)), prot_rw(e));
-            clear_bits(&t.armed, s, p);
-            n += p - s;
+            self.protect(&(t.addr(s)..t.addr(e)), prot_rw(x));
+            clear_bits(&t.armed, s, e);
+            n += e - s;
+        }
+        if !self.volatile.is_empty() {
+            self.volatile.remove(t.addr(first)..t.addr(last));
+            self.stats.volatile_now = self.volatile.len_bytes() / PAGE;
         }
         // Report what was looked at (cached copies may exist), then forget it.
         for (w, m) in words(first, last) {
@@ -631,6 +693,7 @@ impl ProtectTracker {
         let t = Arc::clone(&self.table);
         let g = t.epoch.load(Ordering::Acquire);
         if g == self.seen_gen && !self.rescan {
+            self.report_volatile(out, &mut st);
             return st;
         }
         self.seen_gen = g;
@@ -727,7 +790,18 @@ impl ProtectTracker {
             }
         }
         self.stats.reported_pages += st.dirty_pages;
+        self.report_volatile(out, &mut st);
         st
+    }
+
+    /// Volatile ranges go out with every collect (after the merged runs).
+    fn report_volatile(&mut self, out: &mut Vec<Range<u64>>, st: &mut CollectStats) {
+        for r in self.volatile.ranges() {
+            let n = (r.end - r.start) / PAGE;
+            st.dirty_pages += n;
+            self.stats.volatile_reported += n;
+            out.push(r.clone());
+        }
     }
 }
 

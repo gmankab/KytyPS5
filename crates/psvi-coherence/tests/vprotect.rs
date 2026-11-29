@@ -377,6 +377,12 @@ fn private_and_read_only_memory_is_not_armed() {
     let mut tp = ProtectTracker::new(pr..pr + 4 * PAGE, PAGE);
     assert_eq!(unsafe { tp.sight(pr..pr + 4 * PAGE) }, 0, "private heap memory");
     assert_eq!(tp.stats().private_pages, 4);
+    // Writable but unprotectable: reported by every collect (re-read), until disarmed.
+    assert_eq!(collect(&mut tp), vec![pr..pr + 4 * PAGE]);
+    assert_eq!(collect(&mut tp), vec![pr..pr + 4 * PAGE]);
+    tp.disarm(pr..pr + 2 * PAGE);
+    assert_eq!(collect(&mut tp), vec![pr..pr + 2 * PAGE, pr + 2 * PAGE..pr + 4 * PAGE]);
+    assert_eq!(collect(&mut tp), vec![pr + 2 * PAGE..pr + 4 * PAGE]);
     drop(tp);
     drop(v);
     let s = Section::new(64 << 10, false);
@@ -387,7 +393,23 @@ fn private_and_read_only_memory_is_not_armed() {
     unsafe { VirtualProtect(b as *mut c_void, 4096, PAGE_READONLY, &mut old) };
     assert_eq!(unsafe { t.sight(b..b + 2 * PAGE) }, 1, "the read-only page stays alone");
     assert!(t.hook().all_known(b..b + 2 * PAGE));
+    assert!(collect(&mut t).is_empty(), "read-only pages are not volatile");
     unsafe { VirtualProtect(b as *mut c_void, 4096, PAGE_READWRITE, &mut old) };
+}
+
+#[test]
+fn excluded_ranges_are_volatile() {
+    let s = Section::new(256 << 10, false);
+    let b = s.base();
+    let mut t = ProtectTracker::new(b..b + (256 << 10), KIB64);
+    let _i = install(&t);
+    t.exclude(b + KIB64..b + 2 * KIB64);
+    assert_eq!(unsafe { t.sight(b..b + (256 << 10)) }, 48);
+    assert_eq!(prot(b + KIB64), PAGE_READWRITE, "excluded pages are never protected");
+    write_u64(b + KIB64, 1);
+    write_u64(b, 2);
+    assert_eq!(collect(&mut t), vec![b..b + KIB64, b + KIB64..b + 2 * KIB64]);
+    assert_eq!(collect(&mut t), vec![b + KIB64..b + 2 * KIB64]);
 }
 
 #[test]
