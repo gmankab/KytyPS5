@@ -458,7 +458,8 @@ impl Lowering {
         if self.stats.examples.len() < 40 {
             self.stats.examples.push(format!("op {}: {r}", op.tag));
         }
-        // Taint what the op writes.
+        // Taint the op's side-effect writes (storage buffers, storage images, page-table
+        // writes; render targets are not side effects: their contents stay what earlier ops left).
         if let Some(w) = w {
             for a in op.seg.op_accesses(w) {
                 if !a.write {
@@ -466,23 +467,20 @@ impl Lowering {
                 }
                 match a.usage {
                     psvi_ir::resolved::AccessUsage::PageTable => self.taint.all = Some(op.tag),
-                    _ => {
-                        if let Some((k, _)) = a.image {
-                            self.taint.images.insert(k.address, op.tag);
+                    psvi_ir::resolved::AccessUsage::ImageHeap => {}
+                    u => {
+                        if matches!(
+                            u,
+                            psvi_ir::resolved::AccessUsage::Sampled
+                                | psvi_ir::resolved::AccessUsage::StorageImage
+                        ) {
+                            self.taint.images.insert(a.range.address, op.tag);
                         }
                         self.taint.ranges.insert(
                             a.range.address,
                             (a.range.address.saturating_add(a.range.bytes.max(1)), op.tag),
                         );
                     }
-                }
-            }
-            if let Some(t) = &w.targets {
-                for c in t.color.iter().flatten() {
-                    self.taint.images.insert(c.image.address, op.tag);
-                }
-                if let Some(d) = &t.depth {
-                    self.taint.images.insert(d.image.address, op.tag);
                 }
             }
         }
@@ -496,29 +494,41 @@ impl Lowering {
     }
 
     fn upstream(&self, seg: &ResolvedSegment, w: &ShaderWork) -> Option<u64> {
-        if self.taint.ranges.is_empty() && self.taint.images.is_empty() && self.taint.all.is_none()
-        {
+        if self.taint.ranges.is_empty() && self.taint.all.is_none() {
             return None;
         }
         for a in seg.op_accesses(w) {
             if !a.read {
                 continue;
             }
-            if a.usage == psvi_ir::resolved::AccessUsage::PageTable {
-                if let Some((_, (_, op))) = self.taint.ranges.iter().next() {
-                    return Some(*op);
+            match a.usage {
+                // Device-address reads may reach any guest memory.
+                psvi_ir::resolved::AccessUsage::PageTable => {
+                    if let Some(op) = self.taint.all {
+                        return Some(op);
+                    }
+                    if let Some((_, (_, op))) = self.taint.ranges.iter().next() {
+                        return Some(*op);
+                    }
                 }
-            }
-            if let Some((k, _)) = a.image
-                && let Some(op) = self.taint.images.get(&k.address)
-            {
-                return Some(*op);
-            }
-            if let Some(op) = self.taint.hit_range(
-                a.range.address,
-                a.range.address.saturating_add(a.range.bytes.max(1)),
-            ) {
-                return Some(op);
+                // Image-heap reads may reach any image.
+                psvi_ir::resolved::AccessUsage::ImageHeap => {
+                    if let Some(op) = self
+                        .taint
+                        .all
+                        .or_else(|| self.taint.images.values().next().copied())
+                    {
+                        return Some(op);
+                    }
+                }
+                _ => {
+                    if let Some(op) = self.taint.hit_range(
+                        a.range.address,
+                        a.range.address.saturating_add(a.range.bytes.max(1)),
+                    ) {
+                        return Some(op);
+                    }
+                }
             }
         }
         None
@@ -618,7 +628,17 @@ impl Lowering {
             return Err(Refusal::NotShaderWork);
         };
         if let Some(r) = op.op.safe {
-            return Err(self.refuse(op, Some(&w), Refusal::Resolve(r)));
+            // A GPU-dependent walk is governed by the gpu_dependent policy below; every other
+            // safe-lane reason of resolve refuses the op.
+            let dependent_only = r == psvi_ir::SafeReason::WalkReadsGpuMemory;
+            if !dependent_only || self.cfg.gpu_dependent == GpuDependentPolicy::Refuse {
+                let reason = if dependent_only {
+                    Refusal::GpuDependent
+                } else {
+                    Refusal::Resolve(r)
+                };
+                return Err(self.refuse(op, Some(&w), reason));
+            }
         }
         if w.gpu_dependent && self.cfg.gpu_dependent == GpuDependentPolicy::Refuse {
             return Err(self.refuse(op, Some(&w), Refusal::GpuDependent));
@@ -1249,6 +1269,22 @@ impl Lowering {
             y: inst,
             z: 1,
         });
+    }
+
+    /// Depth-block facts known ahead (a draw's HTile address and depth/stencil plane bases):
+    /// lets a clear-like dispatch be recognised before the first draw that uses the HTile is
+    /// lowered (the offline replay knows every op; live, the facts of earlier frames are kept).
+    pub fn hint_depth_block(&mut self, regs: &DbRegs) {
+        if let Some((h, _)) = regs.htile() {
+            self.metas.insert(h);
+        }
+        let (z, s) = regs.planes();
+        if z != 0 {
+            self.planes.insert((z, aspect::DEPTH));
+        }
+        if s != 0 {
+            self.planes.insert((s, aspect::STENCIL));
+        }
     }
 
     /// Queues a readback of target `target`'s `aspect` at the end of the open unit; the device

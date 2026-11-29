@@ -37,7 +37,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -342,12 +342,16 @@ fn main() -> ExitCode {
     };
     let frame: Option<u32> = arg("--frame").and_then(|v| v.parse().ok());
     let single: Option<u32> = arg("--pass").and_then(|v| v.parse().ok());
+    let last_pass: u32 = arg("--last")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u32::MAX);
     let chain: Vec<psvi_trace::gold::GoldenPass> = trace
         .gold()
         .passes()
         .iter()
         .filter(|p| {
             p.kind == PassKind::Pass
+                && p.pass <= last_pass
                 && match (frame, single) {
                     (Some(f), _) => p.frame == f,
                     (None, Some(n)) => p.pass == n,
@@ -553,6 +557,12 @@ fn main() -> ExitCode {
             device,
         );
         r.begin_frame(frame.unwrap_or(0));
+        // Depth-block facts of every draw of the window (the harness sees all ops at once).
+        for po in &driven.ops {
+            if let (psvi_ir::Op::Draw(_), Some(f)) = (&po.op, po.regs.as_ref()) {
+                r.lower.hint_depth_block(&DbRegs::from_cx(|o| f.cx(o)));
+            }
+        }
         let chain_of = |ord: u64| chain.iter().position(|c| c.ops().contains(&ord));
         let mut all_ok = true;
         let mut refused_ops = 0u32;
@@ -560,6 +570,7 @@ fn main() -> ExitCode {
         let mut pending_cmp: Vec<(u32, GoldenTarget, u32)> = Vec::new();
         let t_cpu = Instant::now();
         for (ci, c) in chain.iter().enumerate() {
+            let (mut p_ops, mut p_ref, mut p_first) = (0u32, 0u32, None::<String>);
             for po in driven
                 .ops
                 .iter()
@@ -604,6 +615,13 @@ fn main() -> ExitCode {
                     }
                     None => r.push(&inp, &mem, &facts, &pipes, &seeds),
                 };
+                p_ops += 1;
+                if let Err(e) = &res {
+                    p_ref += 1;
+                    if p_first.is_none() {
+                        p_first = Some(format!("op {}: {e}", po.ordinal));
+                    }
+                }
                 if let Err(e) = res {
                     refused_ops += 1;
                     if refused_ops <= 30 {
@@ -611,6 +629,13 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            println!(
+                "  pass {}: {} ops, {} refused{}",
+                c.pass,
+                p_ops,
+                p_ref,
+                p_first.map_or(String::new(), |f| format!(" (first: {f})"))
+            );
             let last = ci + 1 == chain.len();
             if compare.contains(&c.pass) {
                 for t in psvi_firstpix::gold::targets(c) {
