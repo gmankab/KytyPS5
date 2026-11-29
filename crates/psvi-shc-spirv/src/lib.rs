@@ -154,7 +154,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     }
     let uses_v1_bda = profile.layout == LayoutVersion::V1
         && ir.resources.device_address_access != DeviceAddressAccess::None;
-    if uses_v1_bda {
+    let has_heap = ir
+        .resources
+        .images
+        .iter()
+        .any(|img| img.indirect.as_ref().is_some_and(|ind| ind.heap && ind.indirect_resources.len() >= 2));
+    if uses_v1_bda || has_heap {
         b.capability(cap::INT64);
         b.capability(cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
         b.extension("SPV_KHR_physical_storage_buffer");
@@ -192,7 +197,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let ty_fn_void = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FUNCTION, &[ty_fn_void, ty_void]);
 
-    // Optional 64-bit integer & PhysicalStorageBuffer pointer types for Layout v1 BDA
+    // Optional 64-bit integer & PhysicalStorageBuffer pointer types for Layout v1 BDA / image heap
     let (ty_u64, ty_ptr_psb_u32) = if uses_v1_bda {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
@@ -207,10 +212,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             &[ptr_psb, storage::PHYSICAL_STORAGE_BUFFER, psb_struct],
         );
         (u64_id, ptr_psb)
+    } else if has_heap {
+        let u64_id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
+        (u64_id, 0)
     } else {
         (0, 0)
     };
-    let ty_ptr_psb_elem_u32 = if uses_v1_bda {
+    let ty_ptr_psb_elem_u32 = if uses_v1_bda || has_heap {
         let id = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
@@ -435,7 +444,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // Flattened SRT (reference DefineDescriptors, spirvEmitterModule.cpp:361-364): read-only words
     // the walker fills per draw in the plan's slot order.
     let mut var_flat_srt = None;
-    if ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| matches!(i.op, IrOp::SrtRead { .. }))) {
+    if has_heap
+        || ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| matches!(i.op, IrOp::SrtRead { .. })))
+    {
         let ty_ptr = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[ty_ptr, storage::STORAGE_BUFFER, ty_ssbo_struct]);
         let var = b.alloc_id();
@@ -2570,10 +2581,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     // (spirvEmitterImage.cpp ImageLoad paths; CoordU32 :181-196, LodU32 :198-203)
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let lod_id = lod.map(|v| get(v, &val_map));
-                    if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
-                        let coord = imgs.coord_u32(&mut b, &mut u32_consts, &s, &guest);
+                    let emit_load = |b: &mut SpirvBuilder,
+                                     imgs: &mut images::ImageDecls,
+                                     u32_consts: &mut HashMap<u32, u32>,
+                                     img_val: u32,
+                                     s: images::ImageSlot|
+                     -> u32 {
+                        let coord = imgs.coord_u32(b, u32_consts, &s, &guest);
                         let sample = guest.get(s.info.coords as usize).copied().unwrap_or(c0);
-                        let tt = imgs.texel_type(&mut b, &s);
+                        let tt = imgs.texel_type(b, &s);
                         let id = b.alloc_id();
                         let opc = if s.storage { op::IMAGE_READ } else { op::IMAGE_FETCH };
                         let mut ops = vec![tt, id, img_val, coord];
@@ -2588,8 +2604,62 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             imgs.caps.insert(images::cap::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
                         }
                         SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
-                        imgs.texel_to_bits(&mut b, &s, id)
+                        imgs.texel_to_bits(b, &s, id)
+                    };
+                    let heap_ind = ir
+                        .resources
+                        .images
+                        .get(image.0 as usize)
+                        .and_then(|img| img.indirect.as_ref())
+                        .filter(|ind| ind.heap && ind.indirect_resources.len() >= 2);
+                    if let (Some(ind), Some(&key_val), Some(flat_srt)) = (heap_ind, ir.image_keys.get(&inst.id.0), var_flat_srt) {
+                        if ind.indirect_resources.len() > 2 && block.is_loop_header && !loop_merge_done {
+                            if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::LOOP_MERGE,
+                                    &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                                );
+                                let body = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                                SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                                cur_label = body;
+                            }
+                            loop_merge_done = true;
+                        }
+                        let key_id = get(key_val, &val_map);
+                        heap::emit_heap_dispatch(
+                            &mut b,
+                            &mut u32_consts,
+                            flat_srt,
+                            ty_bool,
+                            ty_u32,
+                            ty_u64,
+                            ty_ptr_ssbo_u32,
+                            ty_ptr_psb_elem_u32,
+                            c0,
+                            ind,
+                            key_id,
+                            ty_v4f32,
+                            &mut cur_label,
+                            |b, u32_consts, cand, element| {
+                                if let Some((s, decl)) = heap::candidate_slot(cand).and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d))) {
+                                    let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
+                                    emit_load(b, &mut imgs, u32_consts, img_val, s)
+                                } else {
+                                    gaps.insert("heap image (emitter)".into());
+                                    let z = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                                    z
+                                }
+                            },
+                        )
+                    } else if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                        emit_load(&mut b, &mut imgs, &mut u32_consts, img_val, s)
                     } else {
+                        if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                            gaps.insert("heap image (emitter)".into());
+                        }
                         let z = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
                         z
@@ -2600,8 +2670,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     // (EmitStorageImageWrite, spirvEmitterAnalysis.cpp:228-251)
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let vals: Vec<u32> = values.iter().map(|v| get(*v, &val_map)).collect();
-                    if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
-                        let coord = imgs.coord_u32(&mut b, &mut u32_consts, &s, &guest);
+                    let emit_store = |b: &mut SpirvBuilder,
+                                      imgs: &mut images::ImageDecls,
+                                      u32_consts: &mut HashMap<u32, u32>,
+                                      img_val: u32,
+                                      s: images::ImageSlot| {
+                        let coord = imgs.coord_u32(b, u32_consts, &s, &guest);
                         let scalar = match s.numeric_class {
                             images::numeric::UINT => ty_u32,
                             images::numeric::SINT => ty_i32,
@@ -2609,7 +2683,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         };
                         let zero = if scalar == ty_f32 { c_f0 } else { c0 };
                         let comps: Vec<u32> = (0..4).map(|i| vals.get(i).copied().unwrap_or(zero)).collect();
-                        let texel = imgs.construct(&mut b, scalar, &comps);
+                        let texel = imgs.construct(b, scalar, &comps);
                         let mut ops = vec![img_val, coord, texel];
                         if s.info.ms {
                             ops.extend([0x40, guest.get(s.info.coords as usize).copied().unwrap_or(c0)]);
@@ -2618,6 +2692,58 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             imgs.caps.insert(images::cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
                         }
                         SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_WRITE, &ops);
+                    };
+                    let heap_ind = ir
+                        .resources
+                        .images
+                        .get(image.0 as usize)
+                        .and_then(|img| img.indirect.as_ref())
+                        .filter(|ind| ind.heap && ind.indirect_resources.len() >= 2);
+                    if let (Some(ind), Some(&key_val), Some(flat_srt)) = (heap_ind, ir.image_keys.get(&inst.id.0), var_flat_srt) {
+                        if ind.indirect_resources.len() > 2 && block.is_loop_header && !loop_merge_done {
+                            if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::LOOP_MERGE,
+                                    &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                                );
+                                let body = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                                SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                                cur_label = body;
+                            }
+                            loop_merge_done = true;
+                        }
+                        let key_id = get(key_val, &val_map);
+                        heap::emit_heap_dispatch(
+                            &mut b,
+                            &mut u32_consts,
+                            flat_srt,
+                            ty_bool,
+                            ty_u32,
+                            ty_u64,
+                            ty_ptr_ssbo_u32,
+                            ty_ptr_psb_elem_u32,
+                            c0,
+                            ind,
+                            key_id,
+                            0,
+                            &mut cur_label,
+                            |b, u32_consts, cand, element| {
+                                if let Some((s, decl)) = heap::candidate_slot(cand)
+                                    .filter(|s| s.storage)
+                                    .and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d)))
+                                {
+                                    let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
+                                    emit_store(b, &mut imgs, u32_consts, img_val, s);
+                                }
+                                0
+                            },
+                        );
+                    } else if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                        emit_store(&mut b, &mut imgs, &mut u32_consts, img_val, s);
+                    } else if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                        gaps.insert("heap image (emitter)".into());
                     }
                     0
                 }
@@ -2655,6 +2781,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
                         id
                     } else {
+                        if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                            gaps.insert("heap image (emitter)".into());
+                        }
                         c0
                     }
                 }
@@ -2669,12 +2798,25 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     });
                     let offset = offset.map(|v| get(v, &val_map));
                     let grad: Vec<u32> = grad.iter().map(|v| get(*v, &val_map)).collect();
-                    let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage);
-                    let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
-                    if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
-                        let combined = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
-                        let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &s, &guest);
+                    let emit_sample = |b: &mut SpirvBuilder,
+                                           imgs: &mut images::ImageDecls,
+                                           u32_consts: &mut HashMap<u32, u32>,
+                                           f32_consts: &mut HashMap<u32, u32>,
+                                           gaps: &mut std::collections::BTreeSet<String>,
+                                           img_val: u32,
+                                           s: images::ImageSlot,
+                                           ty_sampled: u32,
+                                           samp_val: u32,
+                                           is_heap: bool|
+                     -> u32 {
+                        let combined = if is_heap {
+                            heap::HeapDecls::make_sampled_image(b, ty_sampled, img_val, samp_val)
+                        } else {
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[ty_sampled, id, img_val, samp_val]);
+                            id
+                        };
+                        let coord = imgs.coord_f32(b, u32_consts, f32_consts, &s, &guest);
                         let fbits = |b: &mut SpirvBuilder, v: u32| {
                             let id = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, v]);
@@ -2685,32 +2827,32 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         // image operands in mask-bit order: Bias, Lod, Grad, ConstOffset/Offset
                         let mut mask = if implicit {
                             if let Some(bv) = bias {
-                                operands.push(fbits(&mut b, bv));
+                                operands.push(fbits(b, bv));
                                 0x1 // Bias
                             } else {
                                 0
                             }
                         } else if !grad.is_empty() {
-                            let (dx, dy) = imgs.grad_operands(&mut b, &mut f32_consts, &s, &grad);
+                            let (dx, dy) = imgs.grad_operands(b, f32_consts, &s, &grad);
                             operands.extend([dx, dy]);
                             0x4 // Grad
                         } else {
-                            operands.push(lod.map_or(c_f0, |l| fbits(&mut b, l)));
+                            operands.push(lod.map_or(c_f0, |l| fbits(b, l)));
                             0x2 // Lod
                         };
                         if let Some(o) = offset {
-                            let (m, id) = imgs.offset_operand(&mut b, &mut u32_consts, &s, o, offset_const);
+                            let (m, id) = imgs.offset_operand(b, u32_consts, &s, o, offset_const);
                             mask |= m;
                             operands.push(id);
                         }
                         let id = b.alloc_id();
-                        let tt = imgs.texel_type(&mut b, &s);
+                        let tt = imgs.texel_type(b, &s);
                         if s.depth && s.info.spirv_dim == 2 {
                             // Vulkan has no depth-compare sampling of 3D images
                             gaps.insert("depth-compare sampling of a 3D image (compare not applied)".into());
                         }
                         if s.depth && s.info.spirv_dim != 2 {
-                            let d = dref.map_or(c_f0, |d| fbits(&mut b, d));
+                            let d = dref.map_or(c_f0, |d| fbits(b, d));
                             let opc = if implicit { op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD } else { op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD };
                             let mut ops = vec![ty_f32, id, combined, coord, d];
                             if mask != 0 {
@@ -2729,12 +2871,79 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 ops.extend(&operands);
                             }
                             SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
-                            imgs.texel_to_bits(&mut b, &s, id)
+                            imgs.texel_to_bits(b, &s, id)
+                        }
+                    };
+                    let heap_ind = ir
+                        .resources
+                        .images
+                        .get(image.0 as usize)
+                        .and_then(|img| img.indirect.as_ref())
+                        .filter(|ind| ind.heap && ind.indirect_resources.len() >= 2);
+                    if let (Some(ind), Some(&key_val), Some(flat_srt)) = (heap_ind, ir.image_keys.get(&inst.id.0), var_flat_srt) {
+                        if let Some(samp_val) = imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) {
+                            if ind.indirect_resources.len() > 2 && block.is_loop_header && !loop_merge_done {
+                                if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                                    SpirvBuilder::emit_into(
+                                        &mut b.functions,
+                                        op::LOOP_MERGE,
+                                        &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                                    );
+                                    let body = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                                    cur_label = body;
+                                }
+                                loop_merge_done = true;
+                            }
+                            let key_id = get(key_val, &val_map);
+                            heap::emit_heap_dispatch(
+                                &mut b,
+                                &mut u32_consts,
+                                flat_srt,
+                                ty_bool,
+                                ty_u32,
+                                ty_u64,
+                                ty_ptr_ssbo_u32,
+                                ty_ptr_psb_elem_u32,
+                                c0,
+                                ind,
+                                key_id,
+                                ty_v4f32,
+                                &mut cur_label,
+                                |b, u32_consts, cand, element| {
+                                    if let Some((s, decl)) = heap::candidate_slot(cand)
+                                        .filter(|s| !s.storage)
+                                        .and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d)))
+                                    {
+                                        let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
+                                        emit_sample(b, &mut imgs, u32_consts, &mut f32_consts, &mut gaps, img_val, s, decl.ty_sampled, samp_val, true)
+                                    } else {
+                                        let z = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                                        z
+                                    }
+                                },
+                            )
+                        } else {
+                            gaps.insert("heap image (emitter)".into());
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                            z
                         }
                     } else {
-                        let z = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
-                        z
+                        let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage);
+                        let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
+                        if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
+                            emit_sample(&mut b, &mut imgs, &mut u32_consts, &mut f32_consts, &mut gaps, img_val, s, k.ty_sampled, samp_val, false)
+                        } else {
+                            if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                                gaps.insert("heap image (emitter)".into());
+                            }
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                            z
+                        }
                     }
                 }
                 IrOp::ImageGather4 { image, sampler, coords, component, dref, offset, lod } => {
@@ -2746,13 +2955,26 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     });
                     let offset = offset.map(|v| get(v, &val_map));
                     let lod_nonzero = lod.is_some_and(|l| !matches!(defs.get(&l), Some(IrOp::ConstU32(0))));
-                    let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && s.info.spirv_dim == 1);
-                    let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
-                    if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
-                        let combined = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
-                        let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &s, &guest);
-                        let tt = imgs.texel_type(&mut b, &s);
+                    let emit_gather = |b: &mut SpirvBuilder,
+                                       imgs: &mut images::ImageDecls,
+                                       u32_consts: &mut HashMap<u32, u32>,
+                                       f32_consts: &mut HashMap<u32, u32>,
+                                       gaps: &mut std::collections::BTreeSet<String>,
+                                       img_val: u32,
+                                       s: images::ImageSlot,
+                                       ty_sampled: u32,
+                                       samp_val: u32,
+                                       is_heap: bool|
+                     -> u32 {
+                        let combined = if is_heap {
+                            heap::HeapDecls::make_sampled_image(b, ty_sampled, img_val, samp_val)
+                        } else {
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[ty_sampled, id, img_val, samp_val]);
+                            id
+                        };
+                        let coord = imgs.coord_f32(b, u32_consts, f32_consts, &s, &guest);
+                        let tt = imgs.texel_type(b, &s);
                         // gather operands: offsets (an explicit LOD needs ImageGatherBiasLodAMD:
                         // a nonzero LOD is a gap, level 0 is what Vulkan gathers)
                         let mut operands: Vec<u32> = Vec::new();
@@ -2761,7 +2983,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             gaps.insert("gather with a nonzero explicit LOD (level 0 used)".into());
                         }
                         if let Some(o) = offset {
-                            let (m, oid) = imgs.offset_operand(&mut b, &mut u32_consts, &s, o, offset_const);
+                            let (m, oid) = imgs.offset_operand(b, u32_consts, &s, o, offset_const);
                             mask |= m;
                             operands.push(oid);
                         }
@@ -2779,25 +3001,96 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_DREF_GATHER, &ops);
                             id
                         } else {
-                            let comp_c = get_const_u32(&mut b, &mut u32_consts, u32::from(*component));
+                            let comp_c = get_const_u32(b, u32_consts, u32::from(*component));
                             let mut ops = vec![tt, id, combined, coord, comp_c];
                             ops.extend(&tail);
                             SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_GATHER, &ops);
-                            imgs.texel_to_bits(&mut b, &s, id)
+                            imgs.texel_to_bits(b, &s, id)
+                        }
+                    };
+                    let heap_ind = ir
+                        .resources
+                        .images
+                        .get(image.0 as usize)
+                        .and_then(|img| img.indirect.as_ref())
+                        .filter(|ind| ind.heap && ind.indirect_resources.len() >= 2);
+                    if let (Some(ind), Some(&key_val), Some(flat_srt)) = (heap_ind, ir.image_keys.get(&inst.id.0), var_flat_srt) {
+                        if let Some(samp_val) = imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) {
+                            if ind.indirect_resources.len() > 2 && block.is_loop_header && !loop_merge_done {
+                                if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                                    SpirvBuilder::emit_into(
+                                        &mut b.functions,
+                                        op::LOOP_MERGE,
+                                        &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                                    );
+                                    let body = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                                    cur_label = body;
+                                }
+                                loop_merge_done = true;
+                            }
+                            let key_id = get(key_val, &val_map);
+                            heap::emit_heap_dispatch(
+                                &mut b,
+                                &mut u32_consts,
+                                flat_srt,
+                                ty_bool,
+                                ty_u32,
+                                ty_u64,
+                                ty_ptr_ssbo_u32,
+                                ty_ptr_psb_elem_u32,
+                                c0,
+                                ind,
+                                key_id,
+                                ty_v4f32,
+                                &mut cur_label,
+                                |b, u32_consts, cand, element| {
+                                    if let Some((s, decl)) = heap::candidate_slot(cand)
+                                        .filter(|s| !s.storage && s.info.spirv_dim == 1)
+                                        .and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d)))
+                                    {
+                                        let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
+                                        emit_gather(b, &mut imgs, u32_consts, &mut f32_consts, &mut gaps, img_val, s, decl.ty_sampled, samp_val, true)
+                                    } else {
+                                        let z = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                                        z
+                                    }
+                                },
+                            )
+                        } else {
+                            gaps.insert("heap image (emitter)".into());
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                            z
                         }
                     } else {
-                        let z = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
-                        z
+                        let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && s.info.spirv_dim == 1);
+                        let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
+                        if let (Some((img_val, s, k)), Some(samp_val)) = (loaded, samp) {
+                            emit_gather(&mut b, &mut imgs, &mut u32_consts, &mut f32_consts, &mut gaps, img_val, s, k.ty_sampled, samp_val, false)
+                        } else {
+                            if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                                gaps.insert("heap image (emitter)".into());
+                            }
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, z, c_f0, c_f0, c_f0, c_f0]);
+                            z
+                        }
                     }
                 }
                 IrOp::ImageQuerySize { image, lod } => {
                     // QueryDimensions (spirvEmitterImage.cpp:297-326): guest components (a 1D
                     // image's host height skipped), levels when not multisampled
                     let lod_id = get(*lod, &val_map);
-                    if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                    let emit_query_size = |b: &mut SpirvBuilder,
+                                           imgs: &mut images::ImageDecls,
+                                           img_val: u32,
+                                           s: images::ImageSlot|
+                     -> u32 {
                         let n = s.info.host_coords();
-                        let size_ty = imgs.vec(&mut b, ty_u32, n);
+                        let size_ty = imgs.vec(b, ty_u32, n);
                         let size = b.alloc_id();
                         let with_lod = !s.info.ms && !s.storage;
                         if with_lod {
@@ -2830,7 +3123,61 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let id = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, id, r[0], r[1], r[2], r[3]]);
                         id
+                    };
+                    let heap_ind = ir
+                        .resources
+                        .images
+                        .get(image.0 as usize)
+                        .and_then(|img| img.indirect.as_ref())
+                        .filter(|ind| ind.heap && ind.indirect_resources.len() >= 2);
+                    if let (Some(ind), Some(&key_val), Some(flat_srt)) = (heap_ind, ir.image_keys.get(&inst.id.0), var_flat_srt) {
+                        if ind.indirect_resources.len() > 2 && block.is_loop_header && !loop_merge_done {
+                            if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::LOOP_MERGE,
+                                    &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                                );
+                                let body = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                                SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                                cur_label = body;
+                            }
+                            loop_merge_done = true;
+                        }
+                        let key_id = get(key_val, &val_map);
+                        heap::emit_heap_dispatch(
+                            &mut b,
+                            &mut u32_consts,
+                            flat_srt,
+                            ty_bool,
+                            ty_u32,
+                            ty_u64,
+                            ty_ptr_ssbo_u32,
+                            ty_ptr_psb_elem_u32,
+                            c0,
+                            ind,
+                            key_id,
+                            ty_v4u32,
+                            &mut cur_label,
+                            |b, _u32_consts, cand, element| {
+                                if let Some((s, decl)) = heap::candidate_slot(cand).and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d))) {
+                                    let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
+                                    emit_query_size(b, &mut imgs, img_val, s)
+                                } else {
+                                    gaps.insert("heap image (emitter)".into());
+                                    let z = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, z, c0, c0, c0, c0]);
+                                    z
+                                }
+                            },
+                        )
+                    } else if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
+                        emit_query_size(&mut b, &mut imgs, img_val, s)
                     } else {
+                        if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                            gaps.insert("heap image (emitter)".into());
+                        }
                         let z = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, z, c0, c0, c0, c0]);
                         z
@@ -2838,25 +3185,106 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 }
                 IrOp::ImageQueryLod { image, sampler, coords } => {
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
-                    let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && !s.info.ms);
-                    let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
-                    if let (Some((img_val, s, k)), Some(samp_val), true) = (loaded, samp, ir.stage == Stage::Pixel) {
-                        let combined = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[k.ty_sampled, combined, img_val, samp_val]);
+                    let emit_query_lod = |b: &mut SpirvBuilder,
+                                          imgs: &mut images::ImageDecls,
+                                          u32_consts: &mut HashMap<u32, u32>,
+                                          f32_consts: &mut HashMap<u32, u32>,
+                                          img_val: u32,
+                                          s: images::ImageSlot,
+                                          ty_sampled: u32,
+                                          samp_val: u32,
+                                          is_heap: bool|
+                     -> u32 {
+                        let combined = if is_heap {
+                            heap::HeapDecls::make_sampled_image(b, ty_sampled, img_val, samp_val)
+                        } else {
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::SAMPLED_IMAGE, &[ty_sampled, id, img_val, samp_val]);
+                            id
+                        };
                         // the query takes the spatial coordinates only (no layer)
                         let mut ss = s;
                         if ss.info.arrayed {
                             ss.info.coords -= 1;
                             ss.cube = false;
                         }
-                        let coord = imgs.coord_f32(&mut b, &mut u32_consts, &mut f32_consts, &ss, &guest);
+                        let coord = imgs.coord_f32(b, u32_consts, f32_consts, &ss, &guest);
                         let id = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_LOD, &[ty_v2f32, id, combined, coord]);
                         id
+                    };
+                    let heap_ind = ir
+                        .resources
+                        .images
+                        .get(image.0 as usize)
+                        .and_then(|img| img.indirect.as_ref())
+                        .filter(|ind| ind.heap && ind.indirect_resources.len() >= 2);
+                    if let (Some(ind), Some(&key_val), Some(flat_srt), true) =
+                        (heap_ind, ir.image_keys.get(&inst.id.0), var_flat_srt, ir.stage == Stage::Pixel)
+                    {
+                        if let Some(samp_val) = imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) {
+                            if ind.indirect_resources.len() > 2 && block.is_loop_header && !loop_merge_done {
+                                if let (Some(merge), Some(cont)) = (block.merge_bb, block.continue_bb) {
+                                    SpirvBuilder::emit_into(
+                                        &mut b.functions,
+                                        op::LOOP_MERGE,
+                                        &[block_labels[merge.0 as usize], block_labels[cont.0 as usize], 0],
+                                    );
+                                    let body = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                                    cur_label = body;
+                                }
+                                loop_merge_done = true;
+                            }
+                            let key_id = get(key_val, &val_map);
+                            heap::emit_heap_dispatch(
+                                &mut b,
+                                &mut u32_consts,
+                                flat_srt,
+                                ty_bool,
+                                ty_u32,
+                                ty_u64,
+                                ty_ptr_ssbo_u32,
+                                ty_ptr_psb_elem_u32,
+                                c0,
+                                ind,
+                                key_id,
+                                ty_v2f32,
+                                &mut cur_label,
+                                |b, u32_consts, cand, element| {
+                                    if let Some((s, decl)) = heap::candidate_slot(cand)
+                                        .filter(|s| !s.storage && !s.info.ms)
+                                        .and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d)))
+                                    {
+                                        let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
+                                        emit_query_lod(b, &mut imgs, u32_consts, &mut f32_consts, img_val, s, decl.ty_sampled, samp_val, true)
+                                    } else {
+                                        let z = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, z, c_f0, c_f0]);
+                                        z
+                                    }
+                                },
+                            )
+                        } else {
+                            gaps.insert("heap image (emitter)".into());
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, z, c_f0, c_f0]);
+                            z
+                        }
                     } else {
-                        let z = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, z, c_f0, c_f0]);
-                        z
+                        let loaded = imgs.load_image(&mut b, &mut u32_consts, image.0).filter(|(_, s, _)| !s.storage && !s.info.ms);
+                        let samp = if loaded.is_some() { imgs.load_sampler(&mut b, &mut u32_consts, sampler.0) } else { None };
+                        if let (Some((img_val, s, k)), Some(samp_val), true) = (loaded, samp, ir.stage == Stage::Pixel) {
+                            emit_query_lod(&mut b, &mut imgs, &mut u32_consts, &mut f32_consts, img_val, s, k.ty_sampled, samp_val, false)
+                        } else {
+                            if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
+                                gaps.insert("heap image (emitter)".into());
+                            }
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, z, c_f0, c_f0]);
+                            z
+                        }
                     }
                 }
                 IrOp::BvhIntersectRay {

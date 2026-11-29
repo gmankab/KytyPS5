@@ -380,11 +380,19 @@ impl ImageDecls {
     /// reference does).
     pub fn gaps(&self, ir: &IrProgram) -> Vec<&'static str> {
         let mut g = Vec::new();
-        // Heap images are declared at set 1, binding 0 (heap.rs), but the slot buffer access
-        // (reading slot words via BDA and extracting element indices) is not yet lowered.
-        // The operations emit zeros for heap images until the slot computation is implemented.
-        if self.slots.contains(&Err(NoSlot::Heap)) {
-            // the heap lowering is the emitter's (README "Image heap: IR contract for the emitter")
+        // Heap images whose indirect candidates are missing cannot be lowered by the emitter.
+        // Heap images with indirect candidates are lowered per operation in lib.rs; any
+        // individual heap op that cannot be lowered (e.g. missing key or atomic) adds this gap.
+        let unlowered_heap = self.slots.iter().enumerate().any(|(i, slot)| {
+            *slot == Err(NoSlot::Heap)
+                && !ir
+                    .resources
+                    .images
+                    .get(i)
+                    .and_then(|img| img.indirect.as_ref())
+                    .is_some_and(|ind| ind.heap && ind.indirect_resources.len() >= 2)
+        });
+        if unlowered_heap {
             g.push("heap image (emitter)");
         }
         if self.slots.contains(&Err(NoSlot::Refused)) {
