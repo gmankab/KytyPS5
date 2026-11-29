@@ -897,6 +897,20 @@ fn pick_copy(copies: Vec<Vec<u8>>, guest: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
+/// The device-local memory the VRAM headroom stop takes as this process's room (bytes;
+/// `PSVI_RENDER_VRAM_FRACTION` of it): the driver's budget (`VK_EXT_memory_budget`), unless it
+/// is below the process's own `usage`, then the heaps' `size`.
+///
+/// The budget is an estimate that includes the memory the process already holds. RADV reports
+/// it as that usage plus the VRAM still free, so it is never below the usage and the stop is
+/// unchanged there. WDDM lowers it when the OS or other processes ask for memory (budget
+/// 5072 MiB at a usage of 5738 MiB on a 16 GiB RTX 5080 with most of it free): that asks the
+/// process to give memory back, the OS demotes allocations to system memory if it does not, and
+/// it says nothing about how much VRAM is left.
+fn vram_room(usage: u64, budget: u64, size: u64) -> u64 {
+    if budget >= usage { budget } else { size }
+}
+
 /// Sorted, merged copy of `[start, end)` ranges.
 fn merged(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     v.sort_unstable();
@@ -1533,13 +1547,16 @@ impl<'s> LiveRender<'s> {
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(0.75);
-            if budget > 0 && usage as f64 > budget as f64 * frac {
+            let room = vram_room(usage, budget, b.device_local_size());
+            if room > 0 && usage as f64 > room as f64 * frac {
                 self.stop(
                     format!(
-                        "VRAM {} MiB above {:.0}% of the driver's budget {} MiB (before {label})",
+                        "VRAM {} MiB above {:.0}% of {} MiB (driver's budget {} MiB, heaps {} MiB; before {label})",
                         usage >> 20,
                         frac * 100.0,
-                        budget >> 20
+                        room >> 20,
+                        budget >> 20,
+                        b.device_local_size() >> 20
                     ),
                     false,
                 );
@@ -3406,6 +3423,30 @@ mod tests {
         // Mixed: shader writes must cover the piece.
         assert_eq!(piece_producers(0x1000, 0x1010, false, &[], &[(0x1000, 0x1004)], &rendered), Ok(()));
         assert!(piece_producers(0x2700, 0x2900, false, &[], &[(0x2700, 0x2704)], &rendered).is_err());
+    }
+
+    /// The VRAM headroom stop's room: the budget while it covers the process's usage, else the
+    /// heaps' size.
+    #[test]
+    fn vram_room_ignores_a_budget_below_the_usage() {
+        const M: u64 = 1 << 20;
+        let over = |usage: u64, budget: u64, size: u64| {
+            let room = vram_room(usage, budget, size);
+            room > 0 && usage as f64 > room as f64 * 0.75
+        };
+        // RADV (budget = usage + free VRAM): the budget, as before. 16 GiB card with the
+        // desktop: stops above 75% of the budget.
+        assert_eq!(vram_room(11_000 * M, 15_500 * M, 16_384 * M), 15_500 * M);
+        assert!(!over(11_000 * M, 15_500 * M, 16_384 * M));
+        assert!(over(11_700 * M, 15_500 * M, 16_384 * M));
+        // WDDM, 16 GiB RTX 5080: budget 5072 MiB at a usage of 5738 MiB. The budget stopped
+        // rendering at a third of the card; the heap size does not.
+        assert_eq!(vram_room(5738 * M, 5072 * M, 16_384 * M), 16_384 * M);
+        assert!(!over(5738 * M, 5072 * M, 16_384 * M));
+        // Over 75% of the heaps still stops.
+        assert!(over(12_400 * M, 12_000 * M, 16_384 * M));
+        // Nothing known yet: no stop.
+        assert_eq!(vram_room(0, 0, 0), 0);
     }
 
     #[test]
