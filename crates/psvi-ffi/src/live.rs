@@ -1050,6 +1050,11 @@ impl<'s> LiveRender<'s> {
         renderer.lower.heap_wildcard = std::env::var("PSVI_RENDER_HEAP_WILDCARD").as_deref() == Ok("1");
         renderer.lower.precise_arena_reads = std::env::var("PSVI_RENDER_PRECISE_READS").as_deref() != Ok("0");
         renderer.lower.descriptor_guard = std::env::var("PSVI_RENDER_DESC_GUARD").as_deref() != Ok("0");
+        // Guest memory never receives GPU results here and the arena and the targets keep
+        // GPU-written bytes across frames: a refused op's writes stay tainted until written
+        // (PSVI_RENDER_TAINT_CARRY: 1 default, 0 observe only, strict, off = per frame).
+        renderer.lower.taint_carry =
+            psvi_backend::render::TaintCarry::parse(std::env::var("PSVI_RENDER_TAINT_CARRY").ok().as_deref())?;
         // PSVI_RENDER_INDIRECT_CAP (default 2^22, 0 = global caps only): every guarded indirect
         // record (draw elements, groups) is clamped to it while scenes are new.
         renderer.lower.indirect_cap = match std::env::var("PSVI_RENDER_INDIRECT_CAP").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -2008,6 +2013,7 @@ impl<'s> LiveRender<'s> {
         }
         self.pipes.begin_op();
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
+        self.log_carry_examples();
         if let Err(psvi_backend::render::Refusal::NoModule(slot)) = &pushed
             && self.stats.no_module_examples.len() < 16
         {
@@ -2221,6 +2227,43 @@ impl<'s> LiveRender<'s> {
             }
         }
         Err("module being emitted (first sight)".into())
+    }
+
+    /// The report line's carried-taint part (`Lowering::taint_carry`): the carried taint at the
+    /// last frame start, then cumulative counters (the interval's refusals are in the line's
+    /// `upstream-carried=` category).
+    fn taint_carry_report(&self, line: String) -> String {
+        let lw = &self.renderer.lower;
+        if lw.taint_carry == psvi_backend::render::TaintCarry::Off {
+            return line;
+        }
+        let (f, c) = (&lw.carry_last, &lw.carry_stats);
+        format!(
+            "{line} | taint_carry mode={} frame_start: ranges={} kib={} images={} all={} | refused={} unrefused={} wildcard={} healed_kib={} cpu_healed_kib={} host_healed_kib={} healed_images={} pt_dropped={}",
+            lw.taint_carry.name(),
+            f.ranges,
+            f.bytes >> 10,
+            f.images,
+            f.all,
+            c.refused,
+            c.unrefused,
+            c.unrefused_wildcard,
+            c.healed_bytes >> 10,
+            c.healed_cpu_bytes >> 10,
+            c.healed_host_bytes >> 10,
+            c.healed_images,
+            c.page_table_dropped,
+        )
+    }
+
+    /// Logs the carried-taint examples not logged yet (`PSVI-TAINT-CARRY:` lines: the first hit
+    /// per reading module, at most 256, with the op's tag and kind and the producer's tag).
+    fn log_carry_examples(&mut self) {
+        let c = &mut self.renderer.lower.carry_stats;
+        for e in &c.examples[c.examples_logged.min(c.examples.len())..] {
+            self.log.line(&format!("PSVI-TAINT-CARRY: {e}"));
+        }
+        c.examples_logged = c.examples.len();
     }
 
     /// Records an op's writes of this frame (rendered or not) for the deferred resolve.
@@ -3230,6 +3273,7 @@ impl RenderSide for LiveRender<'_> {
                 s.cpu_write_bytes >> 10,
             )
         };
+        let line = self.taint_carry_report(line);
 
         let line = match self.renderer.device.as_ref() {
             // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
@@ -3366,6 +3410,7 @@ impl RenderSide for LiveRender<'_> {
             self.renderer.stats.clone(),
             p,
         );
+        self.log_carry_examples();
         line
     }
 

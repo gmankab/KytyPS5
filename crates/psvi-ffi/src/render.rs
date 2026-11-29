@@ -23,6 +23,10 @@
 //!   had two call-program modules running for the first time in its last units.
 //! - `PSVI_RENDER_PIPELINE_WAIT=1`: lowering waits for an op's pipeline compile instead of
 //!   tainting the op's writes (offline evaluation of cold starts; live it stalls first sights).
+//! - `PSVI_RENDER_TAINT_CARRY` = `1` (default), `0` (observe: counted, not refused), `strict`
+//!   or `off` (per frame, the harness's model): the taint of a refused op's writes outlives
+//!   its frame until a rendered op or a reported CPU write writes the bytes (the persistent
+//!   arena and targets keep GPU bytes across frames; guest memory never receives GPU results).
 //! - `PSVI_RENDER_FRAME_WRITEBACK=1` (with `defer`): at each frame end the GPU-written ranges
 //!   of the frame's rendered ops are written back into guest memory too.
 //! - `PSVI_RENDER_UNIT_OPS` = largest planning unit in ops, also inside segments (default 64

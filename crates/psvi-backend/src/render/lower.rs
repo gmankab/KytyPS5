@@ -167,6 +167,10 @@ pub enum Refusal {
     NotWired(String),
     #[error("upstream-missing: reads what refused op {0} should have written")]
     Upstream(u64),
+    /// [`TaintCarry`]: reads what a refused op of an earlier frame should have written and
+    /// nothing wrote since.
+    #[error("upstream-missing (carried): reads what refused op {0} of an earlier frame should have written")]
+    Carried(u64),
     #[error("refused by the host: {0}")]
     Host(String),
     #[error("render targets: {0}")]
@@ -193,6 +197,7 @@ impl Refusal {
             Self::Texture(_) => "texture",
             Self::NotWired(_) => "not-wired",
             Self::Upstream(_) => "upstream-missing",
+            Self::Carried(_) => "upstream-carried",
             Self::Host(_) => "host",
             Self::Targets(_) => "targets",
             Self::Descriptor(_) => "descriptor",
@@ -433,10 +438,11 @@ impl Default for LowerConfig {
     }
 }
 
-/// Taint of refused ops (upstream-missing, transitive; reset per frame).
+/// Taint of refused ops (upstream-missing, transitive). The frame's taint is reset per frame;
+/// the carried taint ([`TaintCarry`]) uses the same sets across frames.
 #[derive(Default)]
 struct Taint {
-    /// Guest ranges (lo -> (hi, op)).
+    /// Guest ranges (lo -> (hi, op)), disjoint (a later writer replaces the overlapped part).
     ranges: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Image addresses written by refused ops.
     images: HashMap<u64, u64>,
@@ -450,16 +456,40 @@ impl Taint {
         self.images.clear();
         self.all = None;
     }
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.images.is_empty() && self.all.is_none()
+    }
+    /// Bytes of the tainted ranges.
+    fn bytes(&self) -> u64 {
+        self.ranges.iter().map(|(l, (h, _))| h - l).sum()
+    }
+    /// Taints `[lo, hi)` for refused op `op` (overlapped parts of older entries go to `op`).
+    fn insert(&mut self, lo: u64, hi: u64, op: u64) {
+        if lo >= hi {
+            return;
+        }
+        self.remove_range(lo, hi);
+        self.ranges.insert(lo, (hi, op));
+    }
     /// Drops `[lo, hi)` from the tainted ranges (entries partly inside keep their remainders).
-    fn remove_range(&mut self, lo: u64, hi: u64) {
+    /// Returns the bytes dropped.
+    fn remove_range(&mut self, lo: u64, hi: u64) -> u64 {
+        if lo >= hi {
+            return 0;
+        }
+        // Disjoint entries ordered by `lo` are ordered by `hi` too: walk back from `hi` while
+        // the entries still end above `lo`.
         let hit: Vec<(u64, (u64, u64))> = self
             .ranges
             .range(..hi)
-            .filter(|(l, (h, _))| **l < hi && *h > lo)
+            .rev()
+            .take_while(|(_, (h, _))| *h > lo)
             .map(|(l, v)| (*l, *v))
             .collect();
+        let mut dropped = 0;
         for (l, (h, op)) in hit {
             self.ranges.remove(&l);
+            dropped += h.min(hi) - l.max(lo);
             if l < lo {
                 self.ranges.insert(l, (lo, op));
             }
@@ -467,17 +497,102 @@ impl Taint {
                 self.ranges.insert(hi, (h, op));
             }
         }
+        dropped
     }
     fn hit_range(&self, lo: u64, hi: u64) -> Option<u64> {
         if let Some(op) = self.all {
             return Some(op);
         }
-        // Ranges are not merged: scan those starting before `hi` (few per frame).
+        // Disjoint: only the last entry starting before `hi` can reach above `lo`.
         self.ranges
             .range(..hi)
-            .find(|(l, (h, _))| **l < hi && *h > lo)
+            .next_back()
+            .filter(|(_, (h, _))| *h > lo)
             .map(|(_, (_, op))| *op)
     }
+}
+
+/// Whether the taint of refused ops outlives its frame.
+///
+/// The frame's taint is reset at every frame start: the harness's model, where each frame starts
+/// from memory that holds every earlier write (a capture's memory, golden images). A host whose
+/// GPU-written bytes persist on the GPU instead (the persistent arena and render targets of drive
+/// mode, where guest memory never receives GPU results) must keep the taint of a refused op's
+/// writes until something writes those bytes: a rendered op, a CPU write the arena takes from
+/// guest memory ([`Lowering::memory_changed`]: the CPU wrote last), or the host
+/// ([`Lowering::host_provided`]). Frame start does not heal them, and neither does an extent
+/// re-read from guest memory without a CPU write (guest memory lacks the GPU's results).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaintCarry {
+    /// Per frame only (the harness's model; offline default).
+    #[default]
+    Off,
+    /// Carried and counted, readers are not refused for it (diagnostics, A/B runs).
+    Observe,
+    /// Carried: ops whose exact reads (bound buffers and images, indirect records, indices)
+    /// hit it are refused (`upstream-carried`). Wildcard reads (page table, image heap) and
+    /// page-table writes are counted but not carried into refusals: one unhealed range would
+    /// refuse every such reader in every later frame.
+    Refuse,
+    /// [`Self::Refuse`] with wildcard reads refused and page-table writes carried too.
+    Strict,
+}
+
+impl TaintCarry {
+    /// `PSVI_RENDER_TAINT_CARRY`: unset / `1` / `refuse`, `0` / `observe`, `strict`, `off`.
+    pub fn parse(v: Option<&str>) -> Result<Self, String> {
+        match v.map(str::trim) {
+            None | Some("" | "1" | "refuse") => Ok(Self::Refuse),
+            Some("0" | "observe") => Ok(Self::Observe),
+            Some("strict") => Ok(Self::Strict),
+            Some("off") => Ok(Self::Off),
+            Some(o) => Err(format!("PSVI_RENDER_TAINT_CARRY={o}: expected 1|refuse, 0|observe, strict or off")),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Observe => "observe",
+            Self::Refuse => "refuse",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+/// The carried taint at the last frame start ([`TaintCarry`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CarriedFrame {
+    pub ranges: u64,
+    pub bytes: u64,
+    pub images: u64,
+    /// A refused page-table write is carried (strict only).
+    pub all: bool,
+}
+
+/// Counters of the carried taint (cumulative).
+#[derive(Clone, Debug, Default)]
+pub struct CarryStats {
+    /// Ops refused for carried taint alone (the frame's own taint did not refuse them).
+    pub refused: u64,
+    /// Ops that read carried taint and were not refused for it: observe mode, or wildcard
+    /// reads under `refuse`.
+    pub unrefused: u64,
+    /// Of `unrefused`: through a wildcard read.
+    pub unrefused_wildcard: u64,
+    /// Carried bytes healed by rendered writes / by CPU writes (`memory_changed`) / by
+    /// host-supplied bytes; carried images healed.
+    pub healed_bytes: u64,
+    pub healed_cpu_bytes: u64,
+    pub healed_host_bytes: u64,
+    pub healed_images: u64,
+    /// Frames that ended with a refused page-table write not carried (all but strict).
+    pub page_table_dropped: u64,
+    /// Carried hits, the first per reading module and read kind: frame, op tag, module, the
+    /// op's kind (group counts), the producer's tag, the verdict.
+    pub examples: Vec<String>,
+    modules_seen: HashSet<(u64, bool)>,
+    /// Examples a host has logged already.
+    pub examples_logged: usize,
 }
 
 /// The CPU half.
@@ -498,6 +613,13 @@ pub struct Lowering {
     /// Texture ids live from the previous frame (retired at the next unit).
     stale_images: Vec<u32>,
     taint: Taint,
+    /// Taint kept across frames ([`TaintCarry`]): refused writes not written since.
+    carried: Taint,
+    /// Whether the taint outlives its frame (default off: the harness's per-frame model).
+    pub taint_carry: TaintCarry,
+    pub carry_stats: CarryStats,
+    /// The carried taint at the last frame start.
+    pub carry_last: CarriedFrame,
     /// HTile addresses and depth/stencil planes seen at draws (persistent).
     metas: HashSet<u64>,
     planes: BTreeSet<(u64, u8)>,
@@ -640,6 +762,110 @@ pub fn descriptor_insane(v: &[u32; 4], range: &psvi_ir::resolved::GuestRange, me
     None
 }
 
+/// The refused op whose tainted writes an op's contract reads reach (`t`: the frame's or the
+/// carried taint). `wildcards`: page-table reads (any guest memory) and image-heap reads (any
+/// image) count too; else only reads with exact ranges.
+fn upstream_in(t: &Taint, seg: &ResolvedSegment, w: &ShaderWork, wildcards: bool) -> Option<u64> {
+    if t.ranges.is_empty() && t.all.is_none() {
+        return None;
+    }
+    let first = w.accesses.start as usize;
+    for (i, a) in seg.op_accesses(w).iter().enumerate() {
+        if !a.read {
+            continue;
+        }
+        match a.usage {
+            // Device-address reads may reach any guest memory.
+            psvi_ir::resolved::AccessUsage::PageTable => {
+                if !wildcards {
+                    continue;
+                }
+                if let Some(op) = t.all {
+                    return Some(op);
+                }
+                if let Some((_, (_, op))) = t.ranges.iter().next() {
+                    return Some(*op);
+                }
+            }
+            // Image-heap reads may reach any image.
+            psvi_ir::resolved::AccessUsage::ImageHeap => {
+                if !wildcards {
+                    continue;
+                }
+                if let Some(op) = t.all.or_else(|| t.images.values().next().copied()) {
+                    return Some(op);
+                }
+            }
+            _ => {
+                for r in seg.canonical_ranges(first + i) {
+                    if let Some(op) = t.hit_range(r.address, r.address.saturating_add(r.bytes.max(1))) {
+                        return Some(op);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Upstream-missing check of the ranges the command processor reads for `scan`: indirect
+/// draw/dispatch records and index buffers (canonical where the segment knows the alias).
+fn fixed_function_upstream_in(t: &Taint, seg: &ResolvedSegment, scan: &Op) -> Option<u64> {
+    if t.ranges.is_empty() && t.all.is_none() {
+        return None;
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    match scan {
+        Op::Draw(d) => {
+            let elem = u64::from(index_elem(d.index_type));
+            match d.kind {
+                DrawKind::Index {
+                    index_address,
+                    index_count,
+                    ..
+                } => ranges.push((index_address, u64::from(index_count) * elem)),
+                DrawKind::IndexOffset {
+                    index_offset,
+                    index_count,
+                    ..
+                } => ranges.push((
+                    d.index_base.wrapping_add(u64::from(index_offset) * elem),
+                    u64::from(index_count) * elem,
+                )),
+                DrawKind::Indirect { base, data_offset, .. } => {
+                    ranges.push((base.wrapping_add(u64::from(data_offset)), 16));
+                }
+                DrawKind::IndexIndirect { base, data_offset, .. } => {
+                    ranges.push((base.wrapping_add(u64::from(data_offset)), 20));
+                    ranges.push((d.index_base, u64::from(d.index_buffer_size) * elem));
+                }
+                DrawKind::IndexAuto { .. } => {}
+            }
+        }
+        Op::Dispatch(d) => match d.kind {
+            DispatchKind::Indirect { base, offset } => {
+                ranges.push((base.wrapping_add(u64::from(offset)), 12));
+            }
+            DispatchKind::IndirectAddress { address } => ranges.push((address, 12)),
+            _ => {}
+        },
+        _ => {}
+    }
+    for (a, n) in ranges {
+        if n == 0 {
+            continue;
+        }
+        if let Some(op) = t.all {
+            return Some(op);
+        }
+        let a = seg.canonical_base(a);
+        if let Some(op) = t.hit_range(a, a.saturating_add(n)) {
+            return Some(op);
+        }
+    }
+    None
+}
+
 /// Three dispatch argument dwords at `a` (guest memory).
 fn read_dims(mem: &dyn GuestRead, a: u64) -> Result<[u32; 3], Refusal> {
     let mut b = [0u8; 12];
@@ -692,6 +918,10 @@ impl Lowering {
             samplers_made: 0,
             stale_images: Vec::new(),
             taint: Taint::default(),
+            carried: Taint::default(),
+            taint_carry: TaintCarry::Off,
+            carry_stats: CarryStats::default(),
+            carry_last: CarriedFrame::default(),
             metas: HashSet::new(),
             planes: BTreeSet::new(),
             meta_pending: HashSet::new(),
@@ -874,9 +1104,16 @@ impl Lowering {
     /// Guest memory `[lo, hi)` changed: cached textures over it are read again at their next
     /// binding (offline, capture memory is static within a frame; live, the host's write
     /// detection calls this).
+    ///
+    /// Carried taint over `[lo, hi)` is healed: the arena replaces its bytes there with guest
+    /// memory's (the CPU wrote last), so they no longer depend on a refused producer (a rendered
+    /// producer's bytes there are replaced the same way). The frame's own taint stays.
     pub fn memory_changed(&mut self, lo: u64, hi: u64) {
         self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
         self.arena.memory_changed(lo, hi);
+        if !self.carried.ranges.is_empty() {
+            self.carry_stats.healed_cpu_bytes += self.carried.remove_range(lo, hi);
+        }
     }
 
     /// The host supplies the bytes of guest range `[lo, hi)` (canonical addresses) that a refused
@@ -884,6 +1121,7 @@ impl Lowering {
     /// the capture's write-back): the range is no longer tainted and the arena re-reads it from
     /// the memory passed with the next op.
     pub fn host_provided(&mut self, lo: u64, hi: u64) {
+        self.carry_stats.healed_host_bytes += self.carried.remove_range(lo, hi);
         self.memory_changed(lo, hi);
         self.taint.remove_range(lo, hi);
     }
@@ -892,6 +1130,7 @@ impl Lowering {
     /// since): only the taint of a later refused writer is dropped, nothing is read again.
     pub fn host_provided_again(&mut self, lo: u64, hi: u64) {
         self.taint.remove_range(lo, hi);
+        self.carry_stats.healed_host_bytes += self.carried.remove_range(lo, hi);
     }
 
     /// [`Self::host_provided`] for the page-table writes of refused ops: the host vouches that
@@ -899,43 +1138,65 @@ impl Lowering {
     /// [`Self::host_provided`]); the "all memory" taint is dropped.
     pub fn host_provided_page_table(&mut self) {
         self.taint.all = None;
+        self.carried.all = None;
     }
 
     /// Drops the taint of `[lo, hi)` (canonical) without re-reading memory: the host supplied
     /// the contents another way (a golden target image over that memory).
     pub fn untaint(&mut self, lo: u64, hi: u64) {
         self.taint.remove_range(lo, hi);
+        self.carry_stats.healed_host_bytes += self.carried.remove_range(lo, hi);
     }
 
     /// The refused op whose writes cover some byte of `[lo, hi)` (canonical), page-table
     /// writes included: the arena's bytes there are not what the reference's GPU left (a host
-    /// reading them back for a GPU-dependent resolve must not use them).
+    /// reading them back for a GPU-dependent resolve must not use them). Carried taint counts
+    /// unless the carry is off or only observed.
     pub fn tainted(&self, lo: u64, hi: u64) -> Option<u64> {
-        self.taint.hit_range(lo, hi)
+        self.taint.hit_range(lo, hi).or_else(|| {
+            matches!(self.taint_carry, TaintCarry::Refuse | TaintCarry::Strict)
+                .then(|| self.carried.hit_range(lo, hi))
+                .flatten()
+        })
+    }
+
+    /// Whether a refused op wrote the image at `address` (its contents are incomplete: a host
+    /// should not present it): in the open frame, or carried from an earlier one.
+    pub fn image_tainted(&self, address: u64) -> bool {
+        self.taint.images.contains_key(&address)
+            || (matches!(self.taint_carry, TaintCarry::Refuse | TaintCarry::Strict)
+                && self.carried.images.contains_key(&address))
     }
 
     /// Diagnostics: what is tainted now (ranges, images, all-memory) with a few examples.
-    /// Whether a refused op of the open frame wrote the image at `address` (its contents are
-    /// incomplete: a host should not present it).
-    pub fn image_tainted(&self, address: u64) -> bool {
-        self.taint.images.contains_key(&address)
-    }
-
     pub fn taint_summary(&self) -> String {
-        format!(
+        let mut s = format!(
             "{} ranges {:x?}, {} images {:x?}, all {:?}",
             self.taint.ranges.len(),
             self.taint.ranges.iter().take(4).collect::<Vec<_>>(),
             self.taint.images.len(),
             self.taint.images.iter().take(4).collect::<Vec<_>>(),
             self.taint.all
-        )
+        );
+        if self.taint_carry != TaintCarry::Off {
+            s += &format!(
+                "; carried ({}): {} ranges {} bytes {:x?}, {} images, all {:?}",
+                self.taint_carry.name(),
+                self.carried.ranges.len(),
+                self.carried.bytes(),
+                self.carried.ranges.iter().take(4).collect::<Vec<_>>(),
+                self.carried.images.len(),
+                self.carried.all
+            );
+        }
+        s
     }
 
     /// [`Self::host_provided`] for an image a refused op wrote (canonical base), whose contents
     /// the host supplies (a target's end image, or guest memory the texture is read from).
     pub fn host_provided_image(&mut self, base: u64) {
         self.taint.images.remove(&base);
+        self.carried.images.remove(&base);
     }
 
     /// Guest memory `[lo, hi)` now holds bytes read back from the arena (deferred resolve):
@@ -988,6 +1249,19 @@ impl Lowering {
         self.seeded.clear();
         self.images_made = 0;
         self.views_made = 0;
+        // The frame's taint ends here; the carried taint keeps every refused write not written
+        // since (it was updated with the frame's refusals and rendered writes as they came).
+        if self.taint_carry != TaintCarry::Off {
+            if self.taint.all.is_some() && self.carried.all.is_none() {
+                self.carry_stats.page_table_dropped += 1;
+            }
+            self.carry_last = CarriedFrame {
+                ranges: self.carried.ranges.len() as u64,
+                bytes: self.carried.bytes(),
+                images: self.carried.images.len() as u64,
+                all: self.carried.all.is_some(),
+            };
+        }
         self.taint.clear();
         true
     }
@@ -1001,14 +1275,21 @@ impl Lowering {
         // writes; render targets are not side effects: their contents stay what earlier ops left).
         // Identity is canonical (aliased guest memory: one physical page under several
         // addresses): taint by canonical pieces and canonical image bases.
+        // The carried taint takes the same writes (page-table writes only when strict).
         if let Some(w) = w {
+            let carry = self.taint_carry != TaintCarry::Off;
             let first = w.accesses.start as usize;
             for (i, a) in op.seg.op_accesses(w).iter().enumerate() {
                 if !a.write {
                     continue;
                 }
                 match a.usage {
-                    psvi_ir::resolved::AccessUsage::PageTable => self.taint.all = Some(op.tag),
+                    psvi_ir::resolved::AccessUsage::PageTable => {
+                        self.taint.all = Some(op.tag);
+                        if self.taint_carry == TaintCarry::Strict {
+                            self.carried.all = Some(op.tag);
+                        }
+                    }
                     psvi_ir::resolved::AccessUsage::ImageHeap => {}
                     u => {
                         if matches!(
@@ -1016,15 +1297,18 @@ impl Lowering {
                             psvi_ir::resolved::AccessUsage::Sampled
                                 | psvi_ir::resolved::AccessUsage::StorageImage
                         ) {
-                            self.taint
-                                .images
-                                .insert(op.seg.canonical_base(a.range.address), op.tag);
+                            let base = op.seg.canonical_base(a.range.address);
+                            self.taint.images.insert(base, op.tag);
+                            if carry {
+                                self.carried.images.insert(base, op.tag);
+                            }
                         }
                         for r in op.seg.canonical_ranges(first + i) {
-                            self.taint.ranges.insert(
-                                r.address,
-                                (r.address.saturating_add(r.bytes.max(1)), op.tag),
-                            );
+                            let hi = r.address.saturating_add(r.bytes.max(1));
+                            self.taint.insert(r.address, hi, op.tag);
+                            if carry {
+                                self.carried.insert(r.address, hi, op.tag);
+                            }
                         }
                     }
                 }
@@ -1033,112 +1317,87 @@ impl Lowering {
         r
     }
 
+    /// A prepared (rendered) op wrote its side-effect ranges and images: carried taint there is
+    /// healed (partial overlaps keep their remainders). Page-table writes heal nothing (their
+    /// ranges are unknown). The frame's own taint is not healed (per-frame rule unchanged).
+    fn heal_carried(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
+        if self.carried.ranges.is_empty() && self.carried.images.is_empty() {
+            return;
+        }
+        let first = w.accesses.start as usize;
+        for (i, a) in seg.op_accesses(w).iter().enumerate() {
+            if !a.write {
+                continue;
+            }
+            match a.usage {
+                psvi_ir::resolved::AccessUsage::PageTable | psvi_ir::resolved::AccessUsage::ImageHeap => {}
+                u => {
+                    if matches!(
+                        u,
+                        psvi_ir::resolved::AccessUsage::Sampled | psvi_ir::resolved::AccessUsage::StorageImage
+                    ) && self.carried.images.remove(&seg.canonical_base(a.range.address)).is_some()
+                    {
+                        self.carry_stats.healed_images += 1;
+                    }
+                    for r in seg.canonical_ranges(first + i) {
+                        self.carry_stats.healed_bytes +=
+                            self.carried.remove_range(r.address, r.address.saturating_add(r.bytes.max(1)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The carried-taint check of an op the frame's taint let through: refuses it
+    /// (`upstream-carried`) when its mode says so, else counts the hit.
+    fn carried_upstream(&mut self, op: &OpIn<'_>, w: &ShaderWork) -> Option<Refusal> {
+        if self.taint_carry == TaintCarry::Off || self.carried.is_empty() {
+            return None;
+        }
+        let exact = upstream_in(&self.carried, op.seg, w, false)
+            .or_else(|| fixed_function_upstream_in(&self.carried, op.seg, op.scan));
+        let (producer, wildcard) = match exact {
+            Some(p) => (p, false),
+            None => (upstream_in(&self.carried, op.seg, w, true)?, true),
+        };
+        let refuse = match self.taint_carry {
+            TaintCarry::Off | TaintCarry::Observe => false,
+            TaintCarry::Refuse => !wildcard,
+            TaintCarry::Strict => true,
+        };
+        // One example per reading module (the first stage's), so a later frame's readers are
+        // not crowded out by the loading frames'.
+        let module = w.stages.get(&op.seg.stages).iter().find_map(|sb| sb.module.module_id).unwrap_or(0);
+        if self.carry_stats.examples.len() < 256 && self.carry_stats.modules_seen.insert((module, wildcard)) {
+            let what = if wildcard { "wildcard read" } else { "read" };
+            let verdict = if refuse { "refused" } else { "not refused" };
+            let kind = match op.scan {
+                Op::Dispatch(d) => format!("dispatch {:?}", d.kind),
+                Op::Draw(d) => format!("draw {:?}", d.kind),
+                _ => "op".into(),
+            };
+            self.carry_stats.examples.push(format!(
+                "frame {} op {} module {module:016x} {kind}: {what} of carried taint of refused op {producer}: {verdict}",
+                self.frame.unwrap_or(0),
+                op.tag
+            ));
+        }
+        if refuse {
+            self.carry_stats.refused += 1;
+            Some(Refusal::Carried(producer))
+        } else {
+            self.carry_stats.unrefused += 1;
+            if wildcard {
+                self.carry_stats.unrefused_wildcard += 1;
+            }
+            None
+        }
+    }
+
     /// Refuses an op the host rejects (e.g. a module-equality check) and taints its writes.
     pub fn refuse_host(&mut self, op: &OpIn<'_>, why: String) -> Refusal {
         let w = op.op.kind.shader_work().copied();
         self.refuse(op, w.as_ref(), Refusal::Host(why))
-    }
-
-    fn upstream(&self, seg: &ResolvedSegment, w: &ShaderWork) -> Option<u64> {
-        if self.taint.ranges.is_empty() && self.taint.all.is_none() {
-            return None;
-        }
-        let first = w.accesses.start as usize;
-        for (i, a) in seg.op_accesses(w).iter().enumerate() {
-            if !a.read {
-                continue;
-            }
-            match a.usage {
-                // Device-address reads may reach any guest memory.
-                psvi_ir::resolved::AccessUsage::PageTable => {
-                    if let Some(op) = self.taint.all {
-                        return Some(op);
-                    }
-                    if let Some((_, (_, op))) = self.taint.ranges.iter().next() {
-                        return Some(*op);
-                    }
-                }
-                // Image-heap reads may reach any image.
-                psvi_ir::resolved::AccessUsage::ImageHeap => {
-                    if let Some(op) = self
-                        .taint
-                        .all
-                        .or_else(|| self.taint.images.values().next().copied())
-                    {
-                        return Some(op);
-                    }
-                }
-                _ => {
-                    for r in seg.canonical_ranges(first + i) {
-                        if let Some(op) = self
-                            .taint
-                            .hit_range(r.address, r.address.saturating_add(r.bytes.max(1)))
-                        {
-                            return Some(op);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Upstream-missing check of the ranges the command processor reads for `scan`: indirect
-    /// draw/dispatch records and index buffers (canonical where the segment knows the alias).
-    fn fixed_function_upstream(&self, seg: &ResolvedSegment, scan: &Op) -> Option<u64> {
-        if self.taint.ranges.is_empty() && self.taint.all.is_none() {
-            return None;
-        }
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        match scan {
-            Op::Draw(d) => {
-                let elem = u64::from(index_elem(d.index_type));
-                match d.kind {
-                    DrawKind::Index {
-                        index_address,
-                        index_count,
-                        ..
-                    } => ranges.push((index_address, u64::from(index_count) * elem)),
-                    DrawKind::IndexOffset {
-                        index_offset,
-                        index_count,
-                        ..
-                    } => ranges.push((
-                        d.index_base.wrapping_add(u64::from(index_offset) * elem),
-                        u64::from(index_count) * elem,
-                    )),
-                    DrawKind::Indirect { base, data_offset, .. } => {
-                        ranges.push((base.wrapping_add(u64::from(data_offset)), 16));
-                    }
-                    DrawKind::IndexIndirect { base, data_offset, .. } => {
-                        ranges.push((base.wrapping_add(u64::from(data_offset)), 20));
-                        ranges.push((d.index_base, u64::from(d.index_buffer_size) * elem));
-                    }
-                    DrawKind::IndexAuto { .. } => {}
-                }
-            }
-            Op::Dispatch(d) => match d.kind {
-                DispatchKind::Indirect { base, offset } => {
-                    ranges.push((base.wrapping_add(u64::from(offset)), 12));
-                }
-                DispatchKind::IndirectAddress { address } => ranges.push((address, 12)),
-                _ => {}
-            },
-            _ => {}
-        }
-        for (a, n) in ranges {
-            if n == 0 {
-                continue;
-            }
-            if let Some(op) = self.taint.all {
-                return Some(op);
-            }
-            let a = seg.canonical_base(a);
-            if let Some(op) = self.taint.hit_range(a, a.saturating_add(n)) {
-                return Some(op);
-            }
-        }
-        None
     }
 
     /// The target-table index of a guest target, created on first sight.
@@ -1252,14 +1511,18 @@ impl Lowering {
         if w.gpu_dependent && self.cfg.gpu_dependent == GpuDependentPolicy::Refuse {
             return Err(self.refuse(op, Some(&w), Refusal::GpuDependent));
         }
-        if let Some(o) = self.upstream(op.seg, &w) {
+        if let Some(o) = upstream_in(&self.taint, op.seg, &w, true) {
             return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
         }
         // What the command processor reads (indirect records, index buffers) is not always in
         // the contract's accesses: a draw whose record or indices a refused op should have
         // written is refused too, never drawn with whatever bytes the arena holds.
-        if let Some(o) = self.fixed_function_upstream(op.seg, op.scan) {
+        if let Some(o) = fixed_function_upstream_in(&self.taint, op.seg, op.scan) {
             return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
+        }
+        // The same for refused writes of earlier frames nothing wrote since ([`TaintCarry`]).
+        if let Some(r) = self.carried_upstream(op, &w) {
+            return Err(self.refuse(op, Some(&w), r));
         }
         if self.descriptor_guard {
             for sb in w.stages.get(&op.seg.stages) {
@@ -1294,6 +1557,9 @@ impl Lowering {
             Ok(p) => {
                 self.preps.push(p);
                 self.stats.prepared += 1;
+                // A host that drops the op after all (rollback, pipeline not ready) refuses it
+                // with [`Self::refuse_host`], which taints these writes again.
+                self.heal_carried(op.seg, &w);
                 Ok(())
             }
             Err(r) => {
@@ -3936,6 +4202,232 @@ mod tests {
             guarded_mesh_args(true, 3),
             DrawArgs::MeshTask { res: GUARD, offset: 3 * SLOT_BYTES }
         );
+    }
+
+    /// Tainted ranges stay disjoint: a later writer takes over the overlapped part (an entry
+    /// at the same start no longer replaces a longer one), removals keep partial remainders.
+    #[test]
+    fn taint_ranges_stay_disjoint() {
+        let mut t = Taint::default();
+        t.insert(0x1000, 0x3000, 1);
+        t.insert(0x1000, 0x1100, 2);
+        assert_eq!(t.hit_range(0x2000, 0x2001), Some(1), "the longer entry survives");
+        assert_eq!(t.hit_range(0x1000, 0x1001), Some(2));
+        t.insert(0x2f00, 0x4000, 3);
+        t.insert(0x500, 0x1080, 4);
+        let v: Vec<(u64, u64, u64)> = t.ranges.iter().map(|(l, (h, o))| (*l, *h, *o)).collect();
+        assert_eq!(
+            v,
+            vec![(0x500, 0x1080, 4), (0x1080, 0x1100, 2), (0x1100, 0x2f00, 1), (0x2f00, 0x4000, 3)]
+        );
+        assert_eq!(t.bytes(), 0x4000 - 0x500);
+        // Removal across several entries: dropped bytes, remainders on both sides.
+        assert_eq!(t.remove_range(0x1000, 0x3000), 0x2000);
+        assert_eq!(t.hit_range(0x1000, 0x3000), None);
+        assert_eq!(t.hit_range(0xfff, 0x1000), Some(4));
+        assert_eq!(t.hit_range(0x3000, 0x3001), Some(3));
+        assert_eq!(t.remove_range(0x8000, 0x9000), 0);
+        assert_eq!(t.hit_range(0x4000, 0x5000), None);
+        assert_eq!(t.hit_range(0x0, 0x501), Some(4));
+    }
+
+    /// The writer-only twin of [`dispatch_segment`]'s op: writes `[lo, lo + n)`, reads nothing.
+    fn writer_segment(lo: u64, n: u64) -> (ResolvedSegment, Op) {
+        let (mut s, op) = dispatch_segment(false, false);
+        s.accesses[0].range = GuestRange { address: lo, bytes: n };
+        s.accesses[0].read = false;
+        (s, op)
+    }
+
+    /// A reader of `[lo, lo + n)` that writes nothing.
+    fn reader_segment(lo: u64, n: u64) -> (ResolvedSegment, Op) {
+        let (mut s, op) = dispatch_segment(false, false);
+        s.accesses[0].range = GuestRange { address: lo, bytes: n };
+        s.accesses[0].write = false;
+        (s, op)
+    }
+
+    /// Carried taint: a refused op's writes stay tainted across frame starts until a rendered op
+    /// writes them; readers in later frames are refused (`upstream-carried`). Off: the
+    /// harness's per-frame model.
+    #[test]
+    fn carried_taint_outlives_the_frame_until_written() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        for mode in [TaintCarry::Off, TaintCarry::Refuse] {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.taint_carry = mode;
+            l.begin_frame(0);
+            // Frame 0: the producer of 0x2000..0x2100 is refused.
+            let (s, op) = dispatch_segment(true, false);
+            assert_eq!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n), Err(Refusal::GpuDependent));
+            let (r, rop) = reader_segment(0x2000, 0x100);
+            // Frames 1 and 2: frame start heals nothing.
+            for f in 1..3 {
+                l.begin_frame(f);
+                let got = l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n);
+                if mode == TaintCarry::Off {
+                    assert!(got.is_ok(), "{got:?}");
+                    l.preps.clear();
+                    continue;
+                }
+                assert_eq!(got, Err(Refusal::Carried(1)), "frame {f}");
+                assert_eq!(l.carry_last, CarriedFrame { ranges: 1, bytes: 0x100, images: 0, all: false });
+                assert_eq!(l.tainted(0x20ff, 0x2100), Some(1));
+            }
+            if mode == TaintCarry::Off {
+                assert_eq!(l.carry_stats.refused, 0);
+                assert_eq!(l.carry_last, CarriedFrame::default());
+                continue;
+            }
+            assert_eq!(l.carry_stats.refused, 2);
+            assert_eq!(l.stats.refused.get("upstream-carried"), Some(&2));
+            // Frame 3: a rendered op writes 0x2000..0x2080; the rest stays carried.
+            l.begin_frame(3);
+            let (wr, wop) = writer_segment(0x2000, 0x80);
+            l.push(&op_in(&wr, &wop), &Mem, &Facts, &reqs, n).unwrap();
+            assert_eq!(l.carry_stats.healed_bytes, 0x80);
+            let (r1, r1op) = reader_segment(0x2000, 0x40);
+            assert!(l.push(&op_in(&r1, &r1op), &Mem, &Facts, &reqs, n).is_ok());
+            let (r2, r2op) = reader_segment(0x2040, 0x80);
+            assert_eq!(l.push(&op_in(&r2, &r2op), &Mem, &Facts, &reqs, n), Err(Refusal::Carried(1)));
+            l.preps.clear();
+            // Frame 4: the other half is written too: every reader renders again.
+            l.begin_frame(4);
+            assert_eq!(l.carry_last.bytes, 0x80);
+            let (wr, wop) = writer_segment(0x2080, 0x80);
+            l.push(&op_in(&wr, &wop), &Mem, &Facts, &reqs, n).unwrap();
+            assert!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n).is_ok());
+            assert_eq!(l.tainted(0x2000, 0x2100), None);
+            l.preps.clear();
+            l.begin_frame(5);
+            assert_eq!(l.carry_last, CarriedFrame::default());
+        }
+    }
+
+    /// Within a frame the rule is unchanged: a rendered write after a refused one does not make
+    /// the range valid for later readers of that frame; across the boundary it does (the
+    /// rendered op wrote last).
+    #[test]
+    fn carried_taint_keeps_the_frame_rule() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Refuse;
+        l.begin_frame(0);
+        let (s, op) = dispatch_segment(true, false);
+        assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+        let (wr, wop) = writer_segment(0x2000, 0x100);
+        l.push(&op_in(&wr, &wop), &Mem, &Facts, &reqs, n).unwrap();
+        let (r, rop) = reader_segment(0x2000, 0x100);
+        assert_eq!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n), Err(Refusal::Upstream(1)));
+        l.preps.clear();
+        l.begin_frame(1);
+        assert_eq!(l.carry_last.ranges, 0);
+        assert!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n).is_ok());
+        // A host that drops a prepared op refuses it: its writes are carried again.
+        l.preps.clear();
+        l.begin_frame(2);
+        l.push(&op_in(&wr, &wop), &Mem, &Facts, &reqs, n).unwrap();
+        let _ = l.refuse_host(&op_in(&wr, &wop), "pipeline not compiled yet".into());
+        l.preps.clear();
+        l.begin_frame(3);
+        assert_eq!(l.carry_last.bytes, 0x100);
+        assert_eq!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n), Err(Refusal::Carried(1)));
+    }
+
+    /// Indirect records a refused op of an earlier frame should have written refuse the
+    /// indirect op (the fixed-function reads are exact reads).
+    #[test]
+    fn carried_indirect_records_refuse_the_op() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Refuse;
+        l.begin_frame(0);
+        let (mut s, op) = dispatch_segment(true, false);
+        s.accesses[0].range = GuestRange { address: 0x3000, bytes: 64 };
+        assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+        l.begin_frame(1);
+        let (s2, op2) = dispatch_segment(false, true);
+        assert_eq!(l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, n), Err(Refusal::Carried(1)));
+    }
+
+    /// Observe counts carried hits without refusing; reported CPU writes heal their range
+    /// (the arena takes guest memory's bytes there), host-provided bytes heal.
+    #[test]
+    fn carried_taint_observe_and_host_writes() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (s, op) = dispatch_segment(true, false);
+        let (r, rop) = reader_segment(0x2000, 0x100);
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Observe;
+        l.begin_frame(0);
+        assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+        l.begin_frame(1);
+        assert!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n).is_ok());
+        assert_eq!((l.carry_stats.refused, l.carry_stats.unrefused), (0, 1));
+        assert_eq!(l.carry_last.bytes, 0x100);
+        assert_eq!(l.tainted(0x2000, 0x2100), None, "observe: hosts are not told");
+        assert_eq!(l.carry_stats.examples.len(), 1);
+
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Refuse;
+        l.begin_frame(0);
+        assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+        l.begin_frame(1);
+        l.memory_changed(0x2000, 0x2010);
+        assert_eq!(l.tainted(0x2000, 0x2010), None);
+        assert_eq!(l.tainted(0x2010, 0x2011), Some(1));
+        assert_eq!(l.carry_stats.healed_cpu_bytes, 0x10);
+        assert_eq!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n), Err(Refusal::Carried(1)));
+        l.host_provided(0x2010, 0x2100);
+        assert_eq!(l.carry_stats.healed_host_bytes, 0xf0);
+        assert!(l.push(&op_in(&r, &rop), &Mem, &Facts, &reqs, n).is_ok());
+    }
+
+    /// Wildcard reads (page table) of carried taint: counted under `refuse`, refused under
+    /// `strict`; page-table writes are carried only under `strict`.
+    #[test]
+    fn carried_taint_wildcards() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (s, op) = dispatch_segment(true, false);
+        let (mut pt, ptop) = reader_segment(0x9000, 0x10);
+        pt.accesses[0].usage = psvi_ir::resolved::AccessUsage::PageTable;
+        let (mut ptw, ptwop) = dispatch_segment(true, false);
+        ptw.accesses[0].usage = psvi_ir::resolved::AccessUsage::PageTable;
+        for mode in [TaintCarry::Refuse, TaintCarry::Strict] {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.taint_carry = mode;
+            l.begin_frame(0);
+            assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+            l.begin_frame(1);
+            let got = l.push(&op_in(&pt, &ptop), &Mem, &Facts, &reqs, n);
+            l.preps.clear();
+            if mode == TaintCarry::Strict {
+                assert_eq!(got, Err(Refusal::Carried(1)));
+            } else {
+                assert!(got.is_ok(), "{got:?}");
+                assert_eq!(l.carry_stats.unrefused_wildcard, 1);
+            }
+            // A refused page-table writer.
+            assert!(l.push(&op_in(&ptw, &ptwop), &Mem, &Facts, &reqs, n).is_err());
+            l.begin_frame(2);
+            assert_eq!(l.carry_last.all, mode == TaintCarry::Strict);
+            assert_eq!(l.carry_stats.page_table_dropped, u64::from(mode != TaintCarry::Strict));
+        }
+    }
+
+    #[test]
+    fn taint_carry_parses() {
+        assert_eq!(TaintCarry::parse(None), Ok(TaintCarry::Refuse));
+        assert_eq!(TaintCarry::parse(Some("1")), Ok(TaintCarry::Refuse));
+        assert_eq!(TaintCarry::parse(Some("0")), Ok(TaintCarry::Observe));
+        assert_eq!(TaintCarry::parse(Some("strict")), Ok(TaintCarry::Strict));
+        assert_eq!(TaintCarry::parse(Some("off")), Ok(TaintCarry::Off));
+        assert!(TaintCarry::parse(Some("yes")).is_err());
     }
 
     /// A nearly full frame region refuses the next op (no unit failing at upload time).
