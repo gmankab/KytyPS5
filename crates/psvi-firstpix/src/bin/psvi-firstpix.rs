@@ -133,13 +133,17 @@ fn main() -> ExitCode {
                     println!("first divergence: pass {p}: {why}");
                 }
                 println!(
-                    "PROGRESS frame {f}: {} passes rendered unassisted and matching ({} of them before the first divergence), {} differing, {} assisted, of {} passes",
-                    r.unassisted_matching,
+                    "PROGRESS frame {f}: STRICT {} (rendered and matching, no golden data upstream), ASSISTED-UPSTREAM {} (matching, golden data reached an input); {} of the {} matching before the first divergence; {} differing, {} assisted, of {} passes",
+                    r.strict_matching,
+                    r.assisted_upstream_matching,
                     r.leading_matching,
+                    r.unassisted_matching,
                     r.differing,
                     r.assisted,
                     rep.passes.len()
                 );
+                let keyed: Vec<String> = rep.passes.iter().filter(|p| p.skipped.is_none() && p.oracle_keys > 0).map(|p| format!("{}:{}", p.pass, p.oracle_keys)).collect();
+                println!("oracle-assisted items per rendered pass (pass:draws whose pipeline key came from the oracle store): {}", keyed.join(" "));
                 let c = rep.cpu;
                 println!(
                     "CPU (ms): resolve {:.1} ({:.2} us/op), plan {:.1}, record {:.1}, record+submit wall {:.1}; {} ops",

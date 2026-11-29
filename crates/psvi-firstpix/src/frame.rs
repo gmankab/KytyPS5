@@ -320,6 +320,9 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     return Err(Error::Stage(format!("op {} slot {}: no module in the store (needs a live translation)", po.ordinal, sb.slot)));
                 };
                 stage_ids[sb.slot as usize] = mid;
+                if std::env::var_os("PSVI_FP_DUMP_SPIRV").is_some() {
+                    rep.line(format!("  op {} slot {} module {mid:016x}", po.ordinal, sb.slot));
+                }
                 let m = modules.get(programs.store(), mid)?.clone();
                 if m.info.stage == psvi_pipeline::layout::Stage::Mesh.raw() && po.mesh.is_none() {
                     return Err(Error::Stage(format!("op {} slot {}: mesh-shader module but no mesh launch info in the resolved stage", po.ordinal, sb.slot)));
@@ -337,6 +340,15 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     program = m.info.shader_hash;
                 }
                 let mut sd = bind::stage_descs(sb, &m, &mut arena, &mem)?;
+                if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
+                    rep.line(format!("  op {} slot {} user data {:x?} push {:x?} flat srt {:x?} descs {:?}", po.ordinal, sb.slot, sb.user_data, sd.push, &sb.flat_srt[..sb.flat_srt.len().min(24)], sd.descs));
+                    for b in &sd.buffers {
+                        let o = b.arena_offset as usize;
+                        let n = (b.bytes as usize).min(64);
+                        let w: Vec<String> = arena.bytes[o..o + n].chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                        rep.line(format!("  op {} slot {} buffer @ {:#x}+{:#x} written {}: {}", po.ordinal, sb.slot, b.guest, b.bytes, b.written, w.join(" ")));
+                    }
+                }
                 for n in &sd.notes {
                     rep.line(format!("  op {} {n}", po.ordinal));
                 }
@@ -421,6 +433,11 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     let mut vertex_caps = Vec::new();
                     if po.mesh.is_none() {
                         for (off, b) in bind::vertex_buffers(vs, &key.vertex_input, &mut arena, &mem)? {
+                            if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
+                                let n = (b.bytes as usize).min(96);
+                                let fl: Vec<f32> = arena.bytes[off as usize..off as usize + n].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                                rep.line(format!("  op {} vertex binding @ {:#x} ({} bytes) attrs {:?} resources {:x?}: {fl:?}", po.ordinal, b.guest, b.bytes, &key.vertex_input.attributes[..key.vertex_input.attribute_count as usize], vs));
+                            }
                             vertex.push(off);
                             vertex_caps.push(b.bytes);
                             buffers.push(b);
@@ -429,13 +446,21 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     let regs = po.regs.as_ref().ok_or_else(|| Error::Stage(format!("op {}: no register snapshot", po.ordinal)))?;
                     let dt = depth_target(&all_targets, ci);
                     let extent = all_targets.iter().filter(|(c, _)| *c == ci).map(|(_, t)| (t.layout.width, t.layout.height)).fold((u32::MAX, u32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
-                    let dec = state::decode(regs, Some(orec), dt, extent, key.is_rect_list());
+                    let mut dec = state::decode(regs, Some(orec), dt, extent, key.is_rect_list());
+                    if std::env::var_os("PSVI_FP_NO_CULL").is_some() {
+                        dec.state.cull_mode = 0;
+                    }
                     if dec.scissor_mismatch {
                         rep.scissor_mismatches += 1;
                     }
                     for n in &dec.notes {
                         rep.line(format!("  op {} state: {n}", po.ordinal));
                     }
+                    rep.line(format!("  op {} draw: prim type {} (VGT_PRIMITIVE_TYPE), key topology {} patch points {}, kind {:?}", po.ordinal, regs.uc(0x242) & 0x3f, key.static_params.topology, key.static_params.patch_control_points, d.kind));
+                    if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
+                        rep.line(format!("  op {} key {:?} rendering {:?}", po.ordinal, key.static_params, key.rendering));
+                    }
+                    rep.line(format!("  op {} viewport {:?} scissor {:?} clip cntl {:#x} oracle viewport {:?} scissor {:?} state {:?}", po.ordinal, dec.viewport, dec.scissor, regs.cx(0x204), orec.viewport, orec.scissor, dec.state));
                     let instances = d.instances.max(1);
                     if let Some(ml) = po.mesh {
                         let regs = po.regs.as_ref().expect("checked above");
@@ -514,21 +539,35 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         let _ = object_id;
                         return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
                     }
+                    // First vertex / instance of direct draws (renderDraw.cpp ResolveDrawOffsets):
+                    // GE_INDX_OFFSET, or with a rewritten vertex fetch the VS's vertex/instance
+                    // offset SGPRs from its user data.
+                    let (vertex_offset, instance_offset) = {
+                        let vs_stage = r.stages.iter().find(|s| s.slot == 0);
+                        let vs_info = match vs_stage.and_then(|s| s.module_id) {
+                            Some(id) => Some(modules.get(programs.store(), id)?.info),
+                            None => None,
+                        };
+                        draw_offsets(regs.uc(GE_INDX_OFFSET), !vs.is_empty(), vs_info.as_ref(), vs_stage.map_or(&[][..], |s| &s.user_data[..]))
+                    };
+                    if vertex_offset != 0 || instance_offset != 0 {
+                        rep.line(format!("  op {} first vertex {vertex_offset}, first instance {instance_offset}", po.ordinal));
+                    }
                     draw_args = Some(match d.kind {
                         DrawKind::IndexAuto { vertex_count } => {
-                            DrawArgs::Direct { vertex_count, instance_count: instances, first_vertex: 0, first_instance: 0 }
+                            DrawArgs::Direct { vertex_count, instance_count: instances, first_vertex: vertex_offset as u32, first_instance: instance_offset }
                         }
                         DrawKind::Index { index_address, index_count, .. } => {
                             let (off, size) = indices(&mut arena, &mem, po.ordinal, index_address, index_count, d.index_type, &key.vertex_input, &vertex_caps)?;
                             index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
-                            DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset: 0, first_instance: 0 }
+                            DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset, first_instance: instance_offset }
                         }
                         DrawKind::IndexOffset { index_offset, index_count, .. } => {
                             let elem = if d.index_type & 3 == 1 { 4 } else if d.index_type & 3 == 2 { 1 } else { 2 };
                             let addr = d.index_base.wrapping_add(u64::from(index_offset) * elem);
                             let (off, size) = indices(&mut arena, &mem, po.ordinal, addr, index_count, d.index_type, &key.vertex_input, &vertex_caps)?;
                             index = Some(psvi_record::input::IndexBuffer { res: ARENA, offset: off, index_size: size });
-                            DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset: 0, first_instance: 0 }
+                            DrawArgs::Indexed { index_count, instance_count: instances, first_index: 0, vertex_offset, first_instance: instance_offset }
                         }
                         DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
                             let a = base.wrapping_add(u64::from(data_offset));
@@ -674,6 +713,53 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             }
         ));
     }
+    // Golden data flow (the strict meter): a pass is "golden upstream" when it is assisted, or
+    // reads an image or buffer range that golden data reached (golden-filled targets of assisted
+    // passes, golden-pass textures/start images, and transitively whatever such passes wrote).
+    // Ops reading through the address page table read any buffer; ops writing through it taint
+    // every buffer.
+    let golden_upstream: Vec<bool> = {
+        let mut img: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut bufs: Vec<(u64, u64)> = Vec::new();
+        let mut all_bufs = false;
+        let mut out = vec![false; chain.len()];
+        for ci in 0..chain.len() {
+            let targets: Vec<u64> = all_targets.iter().filter(|(c, _)| *c == ci).map(|(_, t)| t.guest_address).collect();
+            let ops: Vec<&Prep> = preps.iter().filter(|p| p.chain == ci).collect();
+            let mut t = skipped[ci].is_some() || targets.iter().any(|a| img.contains(a));
+            // Single-pass / --from mode: start images come from earlier golden passes.
+            t |= cfg.frame.is_none();
+            for p in &ops {
+                for (v, _) in &p.views {
+                    let ti = &textures.images[textures.views[*v].image];
+                    t |= img.contains(&ti.address) || matches!(ti.source, TexSource::GoldenPass(_));
+                }
+                for b in &p.buffers {
+                    t |= all_bufs || bufs.iter().any(|&(a, n)| b.guest < a + n && a < b.guest + b.bytes);
+                }
+                t |= p.page_table && (all_bufs || !bufs.is_empty());
+            }
+            if t {
+                img.extend(targets);
+                for p in &ops {
+                    for (v, _) in &p.views {
+                        if textures.views[*v].storage {
+                            img.insert(textures.images[textures.views[*v].image].address);
+                        }
+                    }
+                    bufs.extend(p.buffers.iter().filter(|b| b.written).map(|b| (b.guest, b.bytes)));
+                    all_bufs |= p.page_table && p.buffers.iter().any(|b| b.written);
+                }
+            }
+            out[ci] = t;
+        }
+        out
+    };
+    // Diagnostic: execute only ops up to this ordinal (bisecting which op of a pass goes wrong).
+    if let Some(last) = std::env::var("PSVI_FP_LAST_OP").ok().and_then(|v| v.parse::<u64>().ok()) {
+        preps.retain(|p| p.ordinal <= last);
+        rep.line(format!("PSVI_FP_LAST_OP={last}: ops after it dropped"));
+    }
     rep.line(format!("prepared {} ops; upload arena {} KiB", preps.len(), arena.bytes.len() / 1024));
 
     // ---- device ----
@@ -717,7 +803,18 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let t = Instant::now();
                 let b = pipes.get(p.req.clone())?;
                 let bp = bound_from_built(&b);
-                rep.line(format!("  pipeline for op {} ({}): built in {:.1} ms (set-0 push {}, heap {})", p.ordinal, if p.compute { "compute" } else { "graphics" }, t.elapsed().as_secs_f64() * 1e3, bp.set0_push, bp.uses_heap));
+                let shape = match &p.req {
+                    psvi_compile::store::PipelineRequest::Graphics { key, rect, .. } => format!(
+                        ", topology {} patch points {} rect list {} ({} rect params), draw {:?}",
+                        key.static_params.topology,
+                        key.static_params.patch_control_points,
+                        key.is_rect_list(),
+                        rect.len(),
+                        p.draw_args
+                    ),
+                    _ => String::new(),
+                };
+                rep.line(format!("  pipeline for op {} ({}): built in {:.1} ms (set-0 push {}, heap {}){shape}", p.ordinal, if p.compute { "compute" } else { "graphics" }, t.elapsed().as_secs_f64() * 1e3, bp.set0_push, bp.uses_heap));
                 bound.push(bp);
                 built.push(b);
                 slots.push(p.req.clone());
@@ -1121,7 +1218,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             plan_ns += pns;
             worker_ns += fr.worker_ns;
             wall_ns += fr.wall_ns;
-            let mut outcome = PassOutcome { pass: cp.pass, skipped: skipped[ci].clone(), executed: (fr.ops.draws + fr.ops.dispatches) as usize, rejected: fr.ops.rejected_total(), ..Default::default() };
+            let mut outcome = PassOutcome { pass: cp.pass, skipped: skipped[ci].clone(), golden_upstream: golden_upstream[ci], oracle_keys: preps.iter().filter(|p| p.chain == ci && p.is_draw).count() as u32, executed: (fr.ops.draws + fr.ops.dispatches) as usize, rejected: fr.ops.rejected_total(), ..Default::default() };
             rep.rejected_ops += fr.ops.rejected_total();
             rep.executed_ops += outcome.executed;
             if let Some(pool) = pool {
@@ -1246,6 +1343,11 @@ pub struct PassOutcome {
     pub pass: u32,
     /// Skipped (assisted: targets from golden) and why.
     pub skipped: Option<String>,
+    /// Golden data reached the pass's inputs (assisted itself, or reads what golden data or a
+    /// pass fed by it wrote).
+    pub golden_upstream: bool,
+    /// Draws whose graphics pipeline key came from the oracle's key hash (oracle-assisted).
+    pub oracle_keys: u32,
     pub targets: Vec<TargetResult>,
     pub executed: usize,
     pub rejected: u32,
@@ -1444,6 +1546,31 @@ const PUSH_OBJECT_ID: u32 = 31;
 const PUSH_CLIP_PLANES: usize = 5;
 /// User-config VGT_OBJECT_ID.
 const VGT_OBJECT_ID: u32 = 0x248;
+/// `ResolveDrawOffsets` (renderDraw.cpp): the Vulkan first vertex (vertex offset of indexed
+/// draws) and first instance of a direct draw. `index_offset` is GE_INDX_OFFSET; with a rewritten
+/// (dynamic) vertex fetch and no GE_INDX_OFFSET, the VS's vertex-offset SGPR from its user data,
+/// and the instance-offset SGPR likewise.
+fn draw_offsets(index_offset: u32, dynamic_fetch: bool, vs: Option<&psvi_shader::ModuleInfo>, user_data: &[u32]) -> (i32, u32) {
+    let mut vertex = index_offset as i32;
+    let mut instance = 0;
+    let Some(m) = vs.filter(|_| dynamic_fetch) else {
+        return (vertex, instance);
+    };
+    let ud = |sgpr: i32| -> Option<u32> {
+        let i = u32::try_from(sgpr).ok()?.checked_sub(m.user_data_base)?;
+        user_data.get(i as usize).copied()
+    };
+    if index_offset == 0
+        && let Some(v) = ud(m.vertex_offset_sgpr)
+    {
+        vertex = v as i32;
+    }
+    if let Some(v) = ud(m.instance_offset_sgpr) {
+        instance = v;
+    }
+    (vertex, instance)
+}
+
 /// User-config GE_INDX_OFFSET.
 const GE_INDX_OFFSET: u32 = 0x24A;
 /// Context PA_CL_UCP_0_X.

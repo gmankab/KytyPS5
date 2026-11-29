@@ -97,6 +97,11 @@ impl Modules {
         if !self.by_id.contains_key(&id) {
             let idx = store.find_module(id).map_err(|e| Error::Stage(format!("module {id:016x} not in the store: {e}")))?;
             let m = store.load_module(idx).map_err(|e| Error::Stage(format!("module {id:016x} load: {e}")))?;
+            // Diagnostic: SPIR-V of every module used, for spirv-dis.
+            if let Some(dir) = std::env::var_os("PSVI_FP_DUMP_SPIRV") {
+                let bytes: Vec<u8> = m.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{id:016x}.spv")), bytes);
+            }
             let f = facts(id, &m)?;
             self.by_id.insert(id, f);
         }

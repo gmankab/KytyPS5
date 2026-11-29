@@ -15,6 +15,11 @@ pub struct FrameResult {
     pub summary: FrameSummary,
     /// Passes rendered by PSVI (not assisted) whose every target matched.
     pub unassisted_matching: u32,
+    /// STRICT meter: of those, the ones with no golden data anywhere upstream (every input from
+    /// PSVI's own output, guest memory or the frame-start GPU state).
+    pub strict_matching: u32,
+    /// Matching, but golden data reached an input (through an assisted pass).
+    pub assisted_upstream_matching: u32,
     /// Of those, the ones before the first differing or assisted pass (nothing taken from golden
     /// on the way).
     pub leading_matching: u32,
@@ -40,7 +45,7 @@ pub fn reason_category(r: &str) -> String {
 pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
     let mut reports = Vec::new();
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut ok, mut lead, mut assisted, mut differing) = (0, 0, 0, 0);
+    let (mut ok, mut lead, mut assisted, mut differing, mut strict) = (0, 0, 0, 0, 0);
     let mut first: Option<(u32, String)> = None;
     for o in &rep.passes {
         let Some(g) = trace.gold().passes().iter().find(|p| p.pass == o.pass && p.kind == psvi_trace::gold::PassKind::Pass) else { continue };
@@ -80,6 +85,9 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
         match verdict {
             PassVerdict::Matched => {
                 ok += 1;
+                if !o.golden_upstream {
+                    strict += 1;
+                }
                 if first.is_none() {
                     lead += 1;
                 }
@@ -103,7 +111,7 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
     if let Some(c) = summary.per_frame.values().next() {
         summary.total = c.clone();
     }
-    FrameResult { summary, unassisted_matching: ok, leading_matching: lead, assisted, differing, first_divergence: first, reasons }
+    FrameResult { summary, unassisted_matching: ok, strict_matching: strict, assisted_upstream_matching: ok - strict, leading_matching: lead, assisted, differing, first_divergence: first, reasons }
 }
 
 /// Writes the frame summary JSON and the ratchet file next to the pictures.
