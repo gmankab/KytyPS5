@@ -80,22 +80,62 @@ pub struct OpenOptions {
 }
 
 impl OpenOptions {
-    /// Smaller decompression caches for whole-frame tools that hold much other data (the
-    /// offline replays): 128 MiB of snapshot chunks, 192 MiB of memory-record blobs, or
-    /// `PSVI_CAPTURE_CACHE_MIB` in total (2:3).
+    /// Budget value that [`Capture::open_with`] replaces by [`lean_cache_bytes`] of the
+    /// capture's snapshot file (2:3 split between snapshot chunks and memory-record blobs).
+    pub const AUTO: usize = usize::MAX;
+
+    /// Decompression caches for whole-frame tools that hold much other data (the offline
+    /// replays): `PSVI_CAPTURE_CACHE_MIB` in total (2:3 snapshot chunks : memory-record blobs),
+    /// else sized from the capture at open ([`Self::AUTO`], [`lean_cache_bytes`]).
     #[must_use]
     pub fn lean() -> Self {
-        let total: usize = std::env::var("PSVI_CAPTURE_CACHE_MIB")
+        let (chunk_cache_bytes, blob_cache_bytes) = match std::env::var("PSVI_CAPTURE_CACHE_MIB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(320)
-            << 20;
+        {
+            Some(mib) => split_cache(mib << 20),
+            None => (Self::AUTO, Self::AUTO),
+        };
         Self {
-            chunk_cache_bytes: total * 2 / 5,
-            blob_cache_bytes: total * 3 / 5,
+            chunk_cache_bytes,
+            blob_cache_bytes,
             ..Self::default()
         }
     }
+}
+
+/// The lean caches' floor: the fixed total used before (enough for the reference captures,
+/// whose snapshot files are ~2 GiB).
+pub const LEAN_CACHE_MIN: usize = 320 << 20;
+/// The lean caches' ceiling: never more than this, nor more than a quarter of the memory
+/// available at open (the floor still applies).
+pub const LEAN_CACHE_MAX: usize = 4 << 30;
+
+/// The lean caches' total for a capture whose `snapshot.bin` has `snapshot_file_bytes`:
+/// an eighth of it, at least [`LEAN_CACHE_MIN`], at most [`LEAN_CACHE_MAX`] and a quarter of
+/// `mem_available` (bytes, when known). The decompressed working set of a frame grows with the
+/// snapshot: a 320 MiB total re-decompressed the same chunks for 20+ minutes on an 11.6 GiB
+/// snapshot that needed ~1.3 GiB (an eighth: 1.45 GiB), while ~2 GiB snapshots stay at the floor.
+pub fn lean_cache_bytes(snapshot_file_bytes: u64, mem_available: Option<u64>) -> usize {
+    let want = usize::try_from(snapshot_file_bytes / 8).unwrap_or(usize::MAX);
+    let ceiling = mem_available
+        .map_or(LEAN_CACHE_MAX, |m| {
+            LEAN_CACHE_MAX.min(usize::try_from(m / 4).unwrap_or(usize::MAX))
+        })
+        .max(LEAN_CACHE_MIN);
+    want.clamp(LEAN_CACHE_MIN, ceiling)
+}
+
+fn split_cache(total: usize) -> (usize, usize) {
+    (total / 5 * 2, total / 5 * 3)
+}
+
+/// `MemAvailable` from /proc/meminfo (Linux), in bytes.
+fn mem_available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
 }
 
 impl Default for OpenOptions {
@@ -159,6 +199,9 @@ pub struct CacheStats {
     pub blob_hits: u64,
     pub blob_misses: u64,
     pub blob_resident: usize,
+    /// Misses on blocks that had been evicted before (re-decompressions).
+    pub chunk_reloads: u64,
+    pub blob_reloads: u64,
 }
 
 /// An open frame capture. `Sync`: share it by reference between threads.
@@ -268,6 +311,15 @@ impl Capture {
             .map(|c| CallKind::from_raw(c.kind))
             .collect();
         let (frames, boundary) = compute_frames(&kinds);
+        let (chunk_budget, blob_budget) = {
+            let auto = || split_cache(lean_cache_bytes(snapshot.len() as u64, mem_available()));
+            match (options.chunk_cache_bytes, options.blob_cache_bytes) {
+                (OpenOptions::AUTO, OpenOptions::AUTO) => auto(),
+                (OpenOptions::AUTO, b) => (auto().0, b),
+                (c, OpenOptions::AUTO) => (c, auto().1),
+                (c, b) => (c, b),
+            }
+        };
         let report = OpenReport {
             source,
             index_path,
@@ -285,8 +337,8 @@ impl Capture {
             index,
             frames,
             boundary,
-            chunk_cache: Lru::new(options.chunk_cache_bytes),
-            blob_cache: Lru::new(options.blob_cache_bytes),
+            chunk_cache: Lru::named("snapshot chunk", chunk_budget),
+            blob_cache: Lru::named("memory record", blob_budget),
             report,
         })
     }
@@ -418,6 +470,8 @@ impl Capture {
             blob_hits: self.blob_cache.hits.load(Ordering::Relaxed),
             blob_misses: self.blob_cache.misses.load(Ordering::Relaxed),
             blob_resident: self.blob_cache.resident_bytes(),
+            chunk_reloads: self.chunk_cache.reloads.load(Ordering::Relaxed),
+            blob_reloads: self.blob_cache.reloads.load(Ordering::Relaxed),
         }
     }
 
@@ -514,6 +568,24 @@ fn compute_frames(kinds: &[CallKind]) -> (Vec<Frame>, FrameBoundary) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lean_cache_sized_from_snapshot() {
+        const GIB: u64 = 1 << 30;
+        const MIB: usize = 1 << 20;
+        // The reference captures (~2 GiB snapshot files): unchanged 320 MiB.
+        assert_eq!(lean_cache_bytes(2 * GIB, Some(16 * GIB)), LEAN_CACHE_MIN);
+        // The tester's 11.6 GiB snapshot: an eighth, above the 1280 MiB that ran in 26-30 s.
+        let big = lean_cache_bytes(116 * GIB / 10, Some(16 * GIB));
+        assert!((1280 * MIB..1500 * MIB).contains(&big), "{big}");
+        // Ceilings: 4 GiB, a quarter of the available memory, never below the floor.
+        assert_eq!(lean_cache_bytes(100 * GIB, Some(64 * GIB)), LEAN_CACHE_MAX);
+        assert_eq!(lean_cache_bytes(100 * GIB, Some(4 * GIB)), GIB as usize);
+        assert_eq!(lean_cache_bytes(100 * GIB, Some(GIB)), LEAN_CACHE_MIN);
+        assert_eq!(lean_cache_bytes(100 * GIB, None), LEAN_CACHE_MAX);
+        let (c, b) = split_cache(320 * MIB);
+        assert_eq!((c, b), (128 * MIB, 192 * MIB));
+    }
 
     #[test]
     fn capture_is_send_sync() {
