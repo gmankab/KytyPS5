@@ -60,7 +60,7 @@ use psvi_replayd::gpu_resolve::{self, RunWords};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--compare-buffers 49,122] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--gold-buffers-before] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE]";
 
 /// Whether the environment variable `k` is `1`.
 fn env_on(k: &str) -> bool {
@@ -1714,6 +1714,45 @@ fn main() -> ExitCode {
         if !flag("--no-alias-arena") {
             r.lower.set_aliases(Some(Arc::clone(&amap)));
         }
+        // `--isolate` or `--gold-buffers-before`, with a window that starts after the frame's
+        // first pass (`--pass N`): the reference's GPU-written buffer ranges of the EARLIER
+        // passes (golden/buffers; the newest record of a byte wins) are the window's memory from
+        // the start, as the pass-by-pass isolation leaves them. So one pass is judged on the
+        // reference's inputs without running the passes before it (the capture's CPU memory
+        // holds older bytes where an earlier pass wrote on the GPU). `--gold-buffers-before`
+        // does only this: with `--gpu-resolve` the pass still resolves on its own GPU words.
+        if isolate || flag("--gold-buffers-before") {
+            let mut before: Vec<_> =
+                trace.gold().pass_buffers().iter().filter(|p| p.pass < chain[0].pass).collect();
+            before.sort_by_key(|p| p.pass);
+            let (mut n, mut bytes) = (0u32, 0u64);
+            let mut canon = Vec::new();
+            for pb in before {
+                for x in pb.ranges.iter().filter(|x| x.status == DataStatus::Ok) {
+                    let Some(w) = trace.golden_bytes(&x.data) else { continue };
+                    mem.gold_put(x.address, w);
+                    canon.clear();
+                    amap.canonical(x.address, x.size, &mut canon);
+                    let mut off = 0usize;
+                    for &(c0, cn) in &canon {
+                        if c0 != x.address + off as u64 {
+                            mem.gold_put(c0, &w[off..off + cn as usize]);
+                        }
+                        off += cn as usize;
+                    }
+                    n += 1;
+                    bytes += x.size;
+                }
+            }
+            if n > 0 {
+                println!(
+                    "golden buffers before the window: {n} ranges ({} MiB recorded, {} MiB overlay) of the passes before pass {} are the window's memory from the start",
+                    bytes >> 20,
+                    mem.gold_bytes() >> 20,
+                    chain[0].pass
+                );
+            }
+        }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
         // PSVI_RENDER_MESH_DRY=1 (diagnostics, as in the live path): one [mesh-dry] line per
@@ -2089,6 +2128,11 @@ fn main() -> ExitCode {
         let mut iso_rows: Vec<String> = Vec::new();
         // golden/buffers comparison after every pass that has a record (on by default).
         let compare_buffers = !flag("--no-compare-buffers");
+        // `--compare-buffers 49,122`: the buffer comparison (a readback of every recorded range)
+        // only after those passes; with `--compare 49,122` a run reads back, dumps and compares
+        // nothing else (`--isolate` needs every pass's ranges and ignores it).
+        let buffer_passes: Option<Vec<u32>> =
+            arg("--compare-buffers").map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
         if let Some(mut c) = psvi_replayd::perf::InstructionCounter::new() {
             c.start();
             let c = Arc::new(c);
@@ -2593,6 +2637,15 @@ fn main() -> ExitCode {
                         {
                             match r.read_back_guest(a, n).map(|v| v.concat()) {
                                 Some(b) => {
+                                    // With `PSVI_RR_BUF_DUMP=<dir>` the bytes go to
+                                    // passNNN-<address>-guest.bin as well.
+                                    if let Ok(dir) = std::env::var("PSVI_RR_BUF_DUMP") {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let _ = std::fs::write(
+                                            format!("{dir}/pass{:03}-{a:x}-guest.bin", chain[ci].pass),
+                                            &b,
+                                        );
+                                    }
                                     let mut h: HashMap<u32, u64> = HashMap::new();
                                     for w in b.chunks_exact(4) {
                                         *h.entry(u32::from_le_bytes([w[0], w[1], w[2], w[3]])).or_default() += 1;
@@ -2623,6 +2676,7 @@ fn main() -> ExitCode {
                 // (golden/buffers), against the arena's bytes after the pass.
                 if it == 0
                     && (compare_buffers || isolate)
+                    && (isolate || buffer_passes.as_ref().is_none_or(|v| v.contains(&chain[ci].pass)))
                     && let Some(gb) = trace.gold().pass_buffers_for(chain[ci].pass)
                 {
                     let want: Vec<(u64, u64)> = gb.ranges.iter().map(|x| (x.address, x.size)).collect();
@@ -2648,8 +2702,16 @@ fn main() -> ExitCode {
                             for l in &br.lines {
                                 println!("{l}");
                             }
-                            // Every differing range (address, size, writers, differing bytes).
+                            // Every differing range (address, size, writers, differing bytes);
+                            // a recorded range the arena does not hold is named too (it is
+                            // not compared: "missing from arena").
                             for (x, g) in gb.ranges.iter().zip(&got) {
+                                if g.is_none() {
+                                    println!(
+                                        "    buffer MISSING pass {}: {:#x}+{:#x} writers {:?}: not in the arena, not compared",
+                                        chain[ci].pass, x.address, x.size, x.writer_ops
+                                    );
+                                }
                                 let (Some(g), Some(w)) = (g, trace.golden_bytes(&x.data)) else { continue };
                                 if g.as_slice() != w {
                                     let d = g.iter().zip(w).filter(|(p, q)| p != q).count();
@@ -2661,8 +2723,14 @@ fn main() -> ExitCode {
                                         chain[ci].pass, x.address, x.size, x.writer_ops
                                     );
                                     // Diagnostic `PSVI_RR_BUF_DUMP=<dir>`: both sides of every
-                                    // differing range (passNNN-<address>-psvi.bin / -gold.bin).
-                                    if let Ok(dir) = std::env::var("PSVI_RR_BUF_DUMP") {
+                                    // differing range (passNNN-<address>-psvi.bin / -gold.bin);
+                                    // `PSVI_RR_BUF_DUMP_PASSES=49,50` limits it to those passes.
+                                    let wanted = std::env::var("PSVI_RR_BUF_DUMP_PASSES").map_or(true, |v| {
+                                        v.split(',').any(|p| p.trim().parse::<u32>().ok() == Some(chain[ci].pass))
+                                    });
+                                    if let Ok(dir) = std::env::var("PSVI_RR_BUF_DUMP")
+                                        && wanted
+                                    {
                                         let stem = format!("{dir}/pass{:03}-{:x}", chain[ci].pass, x.address);
                                         let _ = std::fs::create_dir_all(&dir);
                                         let _ = std::fs::write(format!("{stem}-psvi.bin"), g);
