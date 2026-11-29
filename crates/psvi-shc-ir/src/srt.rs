@@ -161,7 +161,7 @@ fn expr(
     let e = |x: ValueId| expr(x, defs, slot_of, ud, depth + 1).map(Box::new);
     Some(match op {
         IrOp::ConstU32(c) => SrtExpr::Const(*c),
-        IrOp::GetUserData(r) if *r < ud.1 => SrtExpr::UserData(*r),
+        IrOp::GetUserData(r) if *r >= ud.0 && *r - ud.0 < ud.1 => SrtExpr::UserData(*r),
         IrOp::IAdd(a, b) | IrOp::BitOr(a, b) if matches!(defs.get(b), Some((IrOp::ConstU32(0), _))) => *e(*a)?,
         IrOp::IAdd(a, b) => SrtExpr::Add(e(*a)?, e(*b)?),
         IrOp::ISub(a, b) => SrtExpr::Sub(e(*a)?, e(*b)?),

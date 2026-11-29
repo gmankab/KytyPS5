@@ -700,12 +700,19 @@ impl Translator<'_> {
 
     fn init_stage_inputs(&mut self) {
         let bb = self.cur_bb;
+        // user data starts at the stage's user-data base SGPR (reference Translate.cpp:1135-1143:
+        // GetUserData(base + index) into s[base + index]); GetUserData carries the register
+        let base = self.cfg.user_data_base;
         for i in 0..self.cfg.user_data_count.min(32) {
+            let reg = base + i;
+            if reg >= 106 {
+                break;
+            }
             let v = self
                 .ir
-                .emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(i));
-            self.sgpr.insert(i, v);
-            self.srt_origin.insert(i, SrtOrigin::UserData(i));
+                .emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(reg));
+            self.sgpr.insert(reg, v);
+            self.srt_origin.insert(reg, SrtOrigin::UserData(reg));
         }
         match self.cfg.stage {
             Stage::Compute => self.init_compute_inputs(),
@@ -820,7 +827,7 @@ impl Translator<'_> {
     fn init_compute_inputs(&mut self) {
         let bb = self.cur_bb;
         let Some(ci) = self.cfg.compute.inputs else {
-            let wg_base = self.cfg.user_data_count;
+            let wg_base = self.cfg.user_data_base + self.cfg.user_data_count;
             for axis in 0..3u8 {
                 let v = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetWorkgroupId(axis));
                 self.sgpr.insert(wg_base + u32::from(axis), v);
@@ -1474,7 +1481,7 @@ impl Translator<'_> {
     }
 
     fn read_sgpr(&mut self, reg: u32) -> ValueId {
-        if reg < self.cfg.user_data_count {
+        if reg >= self.cfg.user_data_base && reg < self.cfg.user_data_base + self.cfg.user_data_count {
             self.ir.resources.record_user_data(reg);
         }
         *self.sgpr.entry(reg).or_insert(self.zero_u32)
@@ -2190,7 +2197,7 @@ impl Translator<'_> {
             }
         } else {
             for i in 0..dwords {
-                if base_sgpr + i < self.cfg.user_data_count {
+                if base_sgpr + i >= self.cfg.user_data_base && base_sgpr + i < self.cfg.user_data_base + self.cfg.user_data_count {
                     self.ir.resources.record_user_data(base_sgpr + i);
                 }
             }
