@@ -14,6 +14,7 @@
 pub mod backend_lib;
 pub mod load;
 pub mod perf;
+pub mod render_heap;
 pub mod server;
 pub mod stats;
 pub mod transport;

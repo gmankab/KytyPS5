@@ -12,8 +12,11 @@
 //! A [`Renderer`] without a device is a dry run: everything but Vulkan (lowering, unit build,
 //! planning) runs and is measured.
 
+pub mod assist;
 pub mod chain_slot;
+pub mod clear;
 pub mod device;
+pub mod heap;
 pub mod lower;
 pub mod tex;
 
@@ -27,6 +30,8 @@ pub use lower::{
     GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn, PipelineDesc, PipelineRequests,
     Refusal, RegFacts, Unit,
 };
+pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};
+pub use heap::{HeapElementView, HeapHost, HeapKey};
 pub use tex::{NoSeeds, SeedImage, Seeds};
 
 /// Counters of the renderer (CPU ns per stage, GPU work submitted).
@@ -49,7 +54,18 @@ pub struct RenderStats {
     pub setup_ns: u64,
     pub plan_ns: u64,
     pub record_ns: u64,
+    /// User-space instructions of the calling thread per stage (with a meter).
+    pub lower_instr: u64,
+    pub build_instr: u64,
+    pub setup_instr: u64,
+    pub plan_instr: u64,
+    pub record_instr: u64,
+    /// CPU time of the record workers (sum), ns.
+    pub record_worker_ns: u64,
 }
+
+/// Reads the calling thread's running user-space instruction count (host-supplied meter).
+pub type InstrMeter = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// The renderer: CPU half plus (optionally) the device half.
 pub struct Renderer<'c> {
@@ -60,6 +76,8 @@ pub struct Renderer<'c> {
     unit: Unit,
     frame: u32,
     pub stats: RenderStats,
+    /// Instruction meter of the calling thread (measurements only).
+    pub meter: Option<InstrMeter>,
 }
 
 impl<'c> Renderer<'c> {
@@ -72,6 +90,7 @@ impl<'c> Renderer<'c> {
             unit: Unit::default(),
             frame: 0,
             stats: RenderStats::default(),
+            meter: None,
         }
     }
 
@@ -92,9 +111,79 @@ impl<'c> Renderer<'c> {
         seeds: &dyn Seeds,
     ) -> Result<(), Refusal> {
         let t = Instant::now();
+        let i0 = self.instr();
         let r = self.lower.push(op, mem, modules, pipelines, seeds);
+        self.stats.lower_instr += self.instr() - i0;
         self.stats.lower_ns += t.elapsed().as_nanos() as u64;
         r
+    }
+
+    /// Prepares a group of ops (offline: one golden pass) with the host's [`Assist`]
+    /// plug-in: its check runs before each op, GPU-dependent ops are rendered only when it vouches
+    /// for late memory, and with atomic groups a group with a refused op is dropped as a whole
+    /// (every op's side effects taint later readers) and its targets get the assist's contents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_group(
+        &mut self,
+        group: u64,
+        ops: &[OpIn<'_>],
+        mem: &dyn GuestRead,
+        modules: &dyn ModuleSource,
+        pipelines: &dyn PipelineRequests,
+        seeds: &dyn Seeds,
+        assist: &dyn Assist,
+    ) -> GroupOutcome {
+        let t = Instant::now();
+        let i0 = self.instr();
+        let mut out = GroupOutcome::default();
+        let mark = self.lower.mark();
+        let policy = self.lower.cfg.gpu_dependent;
+        self.lower.cfg.gpu_dependent = if assist.late_memory() {
+            policy
+        } else {
+            GpuDependentPolicy::Refuse
+        };
+        let atomic = assist.atomic_groups();
+        for op in ops {
+            out.ops += 1;
+            let r = match assist.check(op) {
+                Some(why) => {
+                    out.checks_failed += 1;
+                    Err(self.lower.refuse_host(op, why))
+                }
+                None if atomic && out.refused > 0 => Ok(()),
+                None => self.lower.push(op, mem, modules, pipelines, seeds),
+            };
+            if let Err(e) = r {
+                out.refused += 1;
+                if out.first.is_none() {
+                    out.first = Some(format!("op {}: {e}", op.tag));
+                }
+            }
+        }
+        self.lower.cfg.gpu_dependent = policy;
+        if atomic && out.refused > 0 {
+            self.lower.rollback(mark);
+            for op in ops {
+                let _ = self.lower.refuse_host(op, format!("group {group} not rendered"));
+            }
+            out.skipped = true;
+            for (t, a, bytes) in assist.skipped_group(group) {
+                if let Ok(ti) =
+                    self.lower
+                        .ensure_target(t.address, t.width, t.height, t.format, t.color)
+                {
+                    self.lower.host_contents(ti, a, bytes);
+                }
+            }
+        }
+        self.stats.lower_instr += self.instr() - i0;
+        self.stats.lower_ns += t.elapsed().as_nanos() as u64;
+        out
+    }
+
+    fn instr(&self) -> u64 {
+        self.meter.as_ref().map_or(0, |m| m())
     }
 
     /// Ops waiting in the open unit.
@@ -110,21 +199,44 @@ impl<'c> Renderer<'c> {
         pipelines: &dyn PipelineSource,
         label: &str,
     ) -> Result<Option<UnitReport>, DeviceError> {
+        self.flush_mem(seeds, pipelines, label, None)
+    }
+
+    /// [`Self::flush`] with guest memory for the deferred (image-heap) texture contents.
+    pub fn flush_mem(
+        &mut self,
+        seeds: &dyn Seeds,
+        pipelines: &dyn PipelineSource,
+        label: &str,
+        mem: Option<&dyn GuestRead>,
+    ) -> Result<Option<UnitReport>, DeviceError> {
         let t = Instant::now();
-        self.lower.build_unit(seeds, &mut self.unit);
+        let i0 = self.instr();
+        let frame = u64::from(self.frame);
+        match self.device.as_mut().and_then(|d| d.arena_access(frame)) {
+            Some(mut acc) => self
+                .lower
+                .build_unit_with(seeds, &mut self.unit, Some(&mut acc)),
+            None => self.lower.build_unit(seeds, &mut self.unit),
+        }
+        self.stats.build_instr += self.instr() - i0;
         self.stats.build_ns += t.elapsed().as_nanos() as u64;
         self.stats.units += 1;
         self.stats.plan_ops += self.unit.pi.ops.len() as u64;
         self.stats.rendered_ops += u64::from(self.unit.ops);
         self.stats.htile_clears += u64::from(self.unit.htile_clears);
+        if let (Some(d), Some(m)) = (self.device.as_mut(), self.meter.as_ref()) {
+            d.meter = Some(std::sync::Arc::clone(m));
+        }
         match self.device.as_mut() {
             Some(d) => {
-                let r = d.run_unit(
+                let r = d.run_unit_mem(
                     u64::from(self.frame),
                     &mut self.lower,
                     &mut self.unit,
                     pipelines,
                     label,
+                    mem,
                 )?;
                 self.stats.submits += r.batch_values.len() as u64;
                 self.stats.cmd_buffers += u64::from(r.cmd_buffers);
@@ -137,14 +249,20 @@ impl<'c> Renderer<'c> {
                 self.stats.setup_ns += r.setup_ns;
                 self.stats.plan_ns += r.plan_ns;
                 self.stats.record_ns += r.record_ns;
+                self.stats.setup_instr += r.setup_instr;
+                self.stats.plan_instr += r.plan_instr;
+                self.stats.record_instr += r.record_instr;
+                self.stats.record_worker_ns += r.record_worker_ns;
                 Ok(Some(r))
             }
             None => {
                 let tp = Instant::now();
+                let ip = self.instr();
                 self.dry_planner
                     .plan(&self.unit.pi, &mut self.dry_plan)
                     .map_err(|e| DeviceError::Plan(e.to_string()))?;
                 self.stats.plan_ns += tp.elapsed().as_nanos() as u64;
+                self.stats.plan_instr += self.instr() - ip;
                 self.stats.passes += u64::from(self.dry_plan.stats.passes);
                 self.stats.nodes += self.dry_plan.nodes.len() as u64;
                 self.stats.barrier_cmds += u64::from(self.dry_plan.stats.barrier_cmds);

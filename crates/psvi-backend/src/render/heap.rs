@@ -1,0 +1,568 @@
+//! Image heap in the shared renderer.
+//!
+//! The heap's mirror (CPU half, `psvi-imageheap-core`) and its set 1 / slot-word arena (GPU half,
+//! `psvi-imageheap`) belong to the host: both link the translator, which must not live in the
+//! reloadable backend. The renderer owns what the heap shows:
+//!
+//! - CPU half ([`HeapCpu`], in [`super::Lowering`]): residency. Every element key the host
+//!   hands over ([`super::Lowering::heap_admit`]) gets a texture of the persistent heap table
+//!   (a render target's image, or a deferred upload of a seed image or guest memory, only the
+//!   resident levels from BASE_LEVEL + MIN_LOD up) under a byte budget, ranked render targets
+//!   first, then textures some op binds directly, then table order; the rest reads null and is
+//!   counted. The rule is the offline harness's.
+//! - device half ([`HeapDevice`], in [`super::DeviceHalf`]): creates the heap images and views,
+//!   uploads deferred contents in bounded chunks (own submits, waited, logged before submit),
+//!   then lets the host write the element descriptors and slot words of the unit's packets
+//!   ([`HeapHost::before_unit`]) and binds set 1 for heap pipelines.
+//!
+//! Heap ops declare a sampled read of every render target the heap shows (the plan orders and
+//! transitions them), except targets the op itself writes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use psvi_record::aspect;
+use psvi_record::bind::GuestRead;
+use psvi_record::upload::Arena;
+use psvi_vk::{Buffer, BufferDesc, Context, Image, ImageView, MemoryClass};
+
+use super::tex::{Deferred, Region, Seeds, TargetRef, TexImage, TexSource, Textures};
+
+/// Identity of a bindless element (`ImageHeap::Key`): descriptor dwords as the root reads them,
+/// root dimension, r128, depth view. Plain data mirror of `psvi_imageheap::ElementKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeapKey {
+    pub dwords: [u32; 8],
+    pub dimension: u8,
+    pub r128: bool,
+    pub depth_view: bool,
+}
+
+impl HeapKey {
+    /// Guest address of the texture (T# BASE).
+    pub fn address(&self) -> u64 {
+        (u64::from(self.dwords[0]) | (u64::from(self.dwords[1] & 0xff) << 32)) << 8
+    }
+}
+
+/// The view an element resolved to on the device (what the host writes into set 1).
+#[derive(Clone, Debug)]
+pub struct HeapElementView {
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+    /// Device bytes and guest range of the texture (the mirror's invalidation bookkeeping).
+    pub bytes: u64,
+    pub range: Range<u64>,
+}
+
+/// The host's heap slot: set 1, the element descriptors and the slot words of the packets the
+/// host queued for the open unit.
+pub trait HeapHost {
+    /// Set 1 (bound by record for pipelines that use the heap).
+    fn descriptor_set(&self) -> vk::DescriptorSet;
+    /// Before the unit is submitted: resolve the queued packets' new elements through `views`,
+    /// write their descriptors and upload the slot words (ordered after every earlier unit).
+    /// `note` is the pre-submit log.
+    fn before_unit(
+        &mut self,
+        ctx: &Context,
+        views: &dyn Fn(&HeapKey) -> Option<HeapElementView>,
+        note: &dyn Fn(&str),
+    ) -> Result<(), String>;
+    /// The unit's last batch was submitted with timeline value `value`.
+    fn after_unit(&mut self, ctx: &Context, value: Option<u64>);
+}
+
+/// Residency counters.
+#[derive(Clone, Debug, Default)]
+pub struct HeapStats {
+    pub admitted_keys: u64,
+    pub on_target: u64,
+    pub on_texture: u64,
+    pub new_bytes: u64,
+    /// Null elements per reason.
+    pub refused: BTreeMap<String, u64>,
+    pub admit_ns: u64,
+}
+
+/// CPU half: residency decisions and the persistent heap texture table.
+pub struct HeapCpu {
+    pub tex: Textures,
+    /// Element key -> view index in `tex` (`Err`: reads null, why).
+    pub elements: HashMap<HeapKey, Result<usize, String>>,
+    /// Bytes the heap textures may hold.
+    pub budget: u64,
+    pub used: u64,
+    /// Guest addresses some op binds directly (rank 1).
+    pub direct: HashSet<u64>,
+    /// Heap elements may show render targets (off: the offline single-pass mode, where heap
+    /// elements take seed images).
+    pub use_targets: bool,
+    /// Device creation watermarks.
+    pub(crate) images_made: usize,
+    pub(crate) views_made: usize,
+    scratch: Arena,
+    pub stats: HeapStats,
+}
+
+impl HeapCpu {
+    pub fn new(budget: u64) -> Self {
+        Self {
+            tex: Textures::default(),
+            elements: HashMap::new(),
+            budget,
+            used: 0,
+            direct: HashSet::new(),
+            use_targets: true,
+            images_made: 0,
+            views_made: 0,
+            scratch: Arena::new(256),
+            stats: HeapStats::default(),
+        }
+    }
+
+    /// Resolves the keys not seen before, in rank order (render targets, directly bound
+    /// textures, the rest; stable within a rank), under the budget.
+    pub fn admit(
+        &mut self,
+        keys: &[HeapKey],
+        mem: &dyn GuestRead,
+        targets: &[TargetRef],
+        seeds: &dyn Seeds,
+    ) {
+        let t0 = Instant::now();
+        let mut seen = HashSet::new();
+        let mut todo: Vec<HeapKey> = keys
+            .iter()
+            .copied()
+            .filter(|k| !self.elements.contains_key(k) && seen.insert(*k))
+            .collect();
+        let rank = |k: &HeapKey| {
+            if targets.iter().any(|t| t.address == k.address()) {
+                0
+            } else if self.direct.contains(&k.address()) {
+                1
+            } else {
+                2
+            }
+        };
+        todo.sort_by_key(rank);
+        let no_targets: [TargetRef; 0] = [];
+        let tg: &[TargetRef] = if self.use_targets { targets } else { &no_targets };
+        for k in &todo {
+            let r = self.tex.heap_element(
+                k,
+                &mut self.scratch,
+                mem,
+                tg,
+                seeds,
+                self.budget.saturating_sub(self.used),
+            );
+            match &r {
+                Ok(h) => {
+                    self.used += h.new_bytes;
+                    self.stats.new_bytes += h.new_bytes;
+                    if matches!(
+                        self.tex.images[self.tex.views[h.view].image].source,
+                        TexSource::Target(_)
+                    ) {
+                        self.stats.on_target += 1;
+                    } else {
+                        self.stats.on_texture += 1;
+                    }
+                }
+                Err(e) => {
+                    let cat: String = e.split(':').next().unwrap_or("").chars().take(80).collect();
+                    *self.stats.refused.entry(cat).or_default() += 1;
+                }
+            }
+            self.elements.insert(*k, r.map(|h| h.view));
+        }
+        self.stats.admitted_keys += todo.len() as u64;
+        self.scratch.reset();
+        self.stats.admit_ns += t0.elapsed().as_nanos() as u64;
+    }
+
+    /// Render targets (target-table indices) the heap shows.
+    pub fn target_images(&self) -> Vec<(u32, u8)> {
+        let mut v: Vec<(u32, u8)> = self
+            .tex
+            .images
+            .iter()
+            .filter_map(|t| match t.source {
+                TexSource::Target(ti) => Some((ti, t.aspect)),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+/// Bytes per staging chunk of the deferred uploads.
+const UPLOAD_CHUNK: u64 = 256 << 20;
+
+/// Device half: heap images and views.
+#[derive(Default)]
+pub struct HeapDevice {
+    pub images: Vec<Option<Arc<Image>>>,
+    pub views: Vec<Option<ImageView>>,
+    /// Images whose bytes could not be read (their elements read null).
+    pub failed: HashSet<usize>,
+    pub uploaded_bytes: u64,
+    pub upload_chunks: u64,
+    pub upload_ns: u64,
+    pub notes: Vec<String>,
+}
+
+impl HeapDevice {
+    /// The element view of `key` (`None`: null).
+    pub fn element(&self, cpu: &HeapCpu, key: &HeapKey) -> Option<HeapElementView> {
+        let v = *cpu.elements.get(key)?.as_ref().ok()?;
+        let tv = cpu.tex.views.get(v)?;
+        if self.failed.contains(&tv.image) {
+            return None;
+        }
+        let img = &cpu.tex.images[tv.image];
+        let view = self.views.get(v)?.as_ref()?;
+        Some(HeapElementView {
+            view: view.raw(),
+            layout: if img.aspect == aspect::COLOR {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            },
+            bytes: img.bytes(),
+            range: img.address..img.address + img.bytes().max(1),
+        })
+    }
+
+    /// Creates the heap images and views made since the last call and uploads the deferred
+    /// contents. `target_image(ti)`: the device image of render target `ti`.
+    pub fn sync(
+        &mut self,
+        ctx: &Context,
+        cpu: &mut HeapCpu,
+        mem: &dyn GuestRead,
+        target_image: &dyn Fn(u32) -> Option<Arc<Image>>,
+        note: &dyn Fn(&str),
+    ) -> Result<(), String> {
+        let (mut im, mut vm) = (cpu.images_made, cpu.views_made);
+        let r = self.sync_table(ctx, &mut cpu.tex, &mut im, &mut vm, mem, target_image, note);
+        cpu.images_made = im;
+        cpu.views_made = vm;
+        r.map(|_| ())
+    }
+
+    /// [`Self::sync`] over any persistent table (the heap's, the texture cache): creates the
+    /// images `[images_made..)` and views `[views_made..)`, uploads deferred contents (linear
+    /// bytes are dropped once uploaded). Returns the first new view index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_table(
+        &mut self,
+        ctx: &Context,
+        tex: &mut Textures,
+        images_made: &mut usize,
+        views_made: &mut usize,
+        mem: &dyn GuestRead,
+        target_image: &dyn Fn(u32) -> Option<Arc<Image>>,
+        note: &dyn Fn(&str),
+    ) -> Result<usize, String> {
+        let t0 = Instant::now();
+        let first = *images_made;
+        for i in first..tex.images.len() {
+            let t = &tex.images[i];
+            let img = match t.source {
+                TexSource::Target(ti) => target_image(ti),
+                _ => Some(Arc::new(
+                    super::device::texture_image(ctx, t, false).map_err(|e| e.to_string())?,
+                )),
+            };
+            self.images.push(img);
+        }
+        *images_made = tex.images.len();
+        self.upload(ctx, tex, first, mem, note)?;
+        for t in tex.images.iter_mut().skip(first) {
+            if matches!(t.deferred, Some(Deferred::Linear(_))) {
+                t.deferred = None;
+            }
+        }
+        let first_view = *views_made;
+        for vi in *views_made..tex.views.len() {
+            let v = &tex.views[vi];
+            let t = &tex.images[v.image];
+            let view = match self.images.get(v.image).and_then(|x| x.as_ref()) {
+                Some(img) => Some(super::device::texture_view(ctx, img, t, v).map_err(|e| {
+                    format!("heap view {vi} ({:#x} {:?} levels {} layers {} aspect {} {:?}): {v:?}: {e}", t.address, t.format, t.levels, t.layers, t.aspect, t.source)
+                })?),
+                None => None,
+            };
+            self.views.push(view);
+        }
+        *views_made = tex.views.len();
+        self.upload_ns += t0.elapsed().as_nanos() as u64;
+        Ok(first_view)
+    }
+
+    /// Uploads deferred images `first..` through a staging buffer of at most [`UPLOAD_CHUNK`]
+    /// bytes per submit (waited), leaving each in its read-only layout.
+    fn upload(
+        &mut self,
+        ctx: &Context,
+        table: &Textures,
+        first: usize,
+        mem: &dyn GuestRead,
+        note: &dyn Fn(&str),
+    ) -> Result<(), String> {
+        use psvi_detile::Detiler;
+        let e = |w: &str, x: String| format!("heap upload {w}: {x}");
+        let mut pending: Vec<(usize, Vec<vk::BufferImageCopy>)> = Vec::new();
+        let mut staging: Option<Buffer> = None;
+        let mut fill = 0u64;
+        let images = &self.images;
+        let texs = &table.images;
+        let mut chunks = 0u64;
+        let mut flush = |staging: &Option<Buffer>,
+                         pending: &mut Vec<(usize, Vec<vk::BufferImageCopy>)>,
+                         fill: &mut u64|
+         -> Result<(), String> {
+            let Some(st) = staging.as_ref() else {
+                return Ok(());
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let mut pool = psvi_vk::CommandPool::new(ctx, "heap-upload")
+                .map_err(|x| e("pool", x.to_string()))?;
+            let mut r = pool
+                .begin_primary()
+                .map_err(|x| e("begin", x.to_string()))?;
+            let range = |i: usize| {
+                let t = &texs[i];
+                vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+                    base_mip_level: 0,
+                    level_count: t.levels,
+                    base_array_layer: 0,
+                    layer_count: t.layers,
+                }
+            };
+            let img = |i: usize| images[i].as_ref().expect("heap image");
+            let to_dst: Vec<psvi_vk::ImageBarrier<'_>> = pending
+                .iter()
+                .map(|(i, _)| {
+                    psvi_vk::ImageBarrier::new(
+                        img(*i),
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        psvi_vk::MemoryDependency {
+                            src_stage: vk::PipelineStageFlags2::NONE,
+                            src_access: vk::AccessFlags2::NONE,
+                            dst_stage: vk::PipelineStageFlags2::COPY,
+                            dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                        },
+                    )
+                    .range(range(*i))
+                })
+                .collect();
+            r.barrier(&[], &[], &to_dst)
+                .map_err(|x| e("barrier", x.to_string()))?;
+            for (i, regions) in pending.iter() {
+                if regions.is_empty() {
+                    continue;
+                }
+                r.copy_buffer_to_image(st, img(*i), vk::ImageLayout::TRANSFER_DST_OPTIMAL, regions)
+                    .map_err(|x| e("copy", format!("image {i}: {x}")))?;
+            }
+            let to_read: Vec<psvi_vk::ImageBarrier<'_>> = pending
+                .iter()
+                .map(|(i, _)| {
+                    let depth = texs[*i].aspect != aspect::COLOR;
+                    psvi_vk::ImageBarrier::new(
+                        img(*i),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        if depth {
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        },
+                        psvi_vk::MemoryDependency {
+                            src_stage: vk::PipelineStageFlags2::COPY,
+                            src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                            dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                            dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        },
+                    )
+                    .range(range(*i))
+                })
+                .collect();
+            r.barrier(&[], &[], &to_read)
+                .map_err(|x| e("barrier", x.to_string()))?;
+            let list = r.finish().map_err(|x| e("finish", x.to_string()))?;
+            note(&format!(
+                "heap texture upload chunk {chunks}: {} images, {} KiB",
+                pending.len(),
+                *fill / 1024
+            ));
+            let v = ctx
+                .queue()
+                .submit(psvi_vk::Batch::new().with(list))
+                .map_err(|x| e("submit", x.to_string()))?;
+            ctx.queue()
+                .wait(v, Some(Duration::from_secs(60)))
+                .map_err(|x| e("wait", x.to_string()))?;
+            chunks += 1;
+            pending.clear();
+            *fill = 0;
+            Ok(())
+        };
+        let mut failed = Vec::new();
+        let mut bytes_total = 0u64;
+        for (i, t) in texs.iter().enumerate().skip(first) {
+            let Some(d) = &t.deferred else { continue };
+            let mut parts: Vec<(Vec<u8>, Region)> = Vec::new();
+            let mut linear_first = false;
+            match d {
+                Deferred::Guest { key, floor } => {
+                    let r = (|| -> Result<Vec<u8>, String> {
+                        let desc =
+                            psvi_cache::textures::surface_of(key).map_err(|x| x.to_string())?;
+                        let layout =
+                            psvi_detile::surface_layout(&desc).map_err(|x| x.to_string())?;
+                        let (guest, _) = psvi_cache::textures::read_resident(
+                            &layout,
+                            key.address,
+                            *floor,
+                            |a, o| mem.read(a, o),
+                        )?;
+                        let mut linear = vec![0u8; layout.linear().size as usize];
+                        psvi_detile::CpuDetiler::default()
+                            .detile(&layout, &guest, &mut linear)
+                            .map_err(|x| x.to_string())?;
+                        Ok(linear)
+                    })();
+                    match r {
+                        Ok(l) => {
+                            linear_first = true;
+                            parts.push((
+                                l,
+                                Region {
+                                    arena_offset: 0,
+                                    mip: 0,
+                                    layer: 0,
+                                    layers: 0,
+                                    extent: [0; 3],
+                                },
+                            ));
+                        }
+                        Err(why) => {
+                            failed.push((i, t.address, why));
+                        }
+                    }
+                }
+                Deferred::Bytes(blobs) => {
+                    for (g, b) in blobs {
+                        parts.push((b.clone(), *g));
+                    }
+                }
+                Deferred::Linear(l) => {
+                    linear_first = true;
+                    parts.push((
+                        l.clone(),
+                        Region {
+                            arena_offset: 0,
+                            mip: 0,
+                            layer: 0,
+                            layers: 0,
+                            extent: [0; 3],
+                        },
+                    ));
+                }
+            }
+            let total: u64 = parts.iter().map(|(b, _)| b.len() as u64).sum();
+            if total == 0 || failed.last().is_some_and(|f| f.0 == i) {
+                // Transitioned only (the element reads null).
+                pending.push((i, Vec::new()));
+                continue;
+            }
+            let need = total.next_multiple_of(256) + 16 * parts.len() as u64;
+            if fill + need > staging.as_ref().map_or(0, Buffer::size) {
+                flush(&staging, &mut pending, &mut fill)?;
+                if staging.as_ref().is_none_or(|s| s.size() < need) {
+                    staging = Some(
+                        Buffer::new(
+                            ctx,
+                            &BufferDesc {
+                                name: "heap-staging",
+                                size: need.max(UPLOAD_CHUNK),
+                                usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                                class: MemoryClass::Upload,
+                            },
+                        )
+                        .map_err(|x| e("staging", x.to_string()))?,
+                    );
+                }
+            }
+            let st = staging.as_mut().expect("staging");
+            let mut regions = Vec::new();
+            let mut off = fill;
+            if linear_first {
+                let (b, _) = &parts[0];
+                st.write(off, b)
+                    .map_err(|x| e("staging write", x.to_string()))?;
+                let base = off;
+                for g in &t.regions {
+                    regions.push(region(t, base + g.arena_offset, g));
+                }
+            } else {
+                for (b, g) in &parts {
+                    st.write(off, b)
+                        .map_err(|x| e("staging write", x.to_string()))?;
+                    regions.push(region(t, off, g));
+                    off += (b.len() as u64).next_multiple_of(16);
+                }
+            }
+            if linear_first {
+                off += total;
+            }
+            fill = off.next_multiple_of(256);
+            bytes_total += total;
+            pending.push((i, regions));
+        }
+        flush(&staging, &mut pending, &mut fill)?;
+        self.uploaded_bytes += bytes_total;
+        self.upload_chunks += chunks;
+        for (i, a, why) in failed {
+            if self.notes.len() < 20 {
+                self.notes.push(format!("heap texture {a:#x}: {why}"));
+            }
+            self.failed.insert(i);
+        }
+        Ok(())
+    }
+}
+
+fn region(t: &TexImage, src: u64, g: &Region) -> vk::BufferImageCopy {
+    vk::BufferImageCopy {
+        buffer_offset: src,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+            mip_level: g.mip,
+            base_array_layer: g.layer,
+            layer_count: g.layers.max(1),
+        },
+        image_offset: vk::Offset3D::default(),
+        image_extent: vk::Extent3D {
+            width: g.extent[0],
+            height: g.extent[1],
+            depth: g.extent[2].max(1),
+        },
+    }
+}
+

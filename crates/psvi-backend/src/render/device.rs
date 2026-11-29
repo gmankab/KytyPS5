@@ -25,8 +25,9 @@ use psvi_vk::{
     Buffer, BufferDesc, Context, DeviceContext, Image, ImageDesc, ImageView, MemoryClass, ViewDesc,
 };
 
+use super::heap::{HeapDevice, HeapHost};
 use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
-use super::tex::{TexSource, format_aspects};
+use super::tex::{TexImage, TexSource, TexView, format_aspects};
 
 /// Errors of the device half.
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +82,11 @@ pub struct UnitReport {
     pub plan_ns: u64,
     pub record_ns: u64,
     pub setup_ns: u64,
+    pub setup_instr: u64,
+    pub plan_instr: u64,
+    pub record_instr: u64,
+    /// CPU time of the record workers (sum), ns.
+    pub record_worker_ns: u64,
     /// Readback bytes: (target index, aspect, bytes).
     pub readbacks: Vec<(u32, u8, Vec<u8>)>,
 }
@@ -130,6 +136,12 @@ pub struct DeviceHalf<'c> {
     tex_views: Vec<ImageView>,
     samplers: Vec<psvi_vk::Sampler>,
     log: Option<std::sync::Mutex<std::fs::File>>,
+    heap_host: Option<Box<dyn HeapHost + 'c>>,
+    pub heap: HeapDevice,
+    /// The texture cache's device images and views.
+    pub cache: HeapDevice,
+    /// Instruction meter of the calling thread (measurements only).
+    pub meter: Option<super::InstrMeter>,
 }
 
 fn srgb_twin(f: vk::Format) -> vk::Format {
@@ -171,7 +183,17 @@ impl<'c> DeviceHalf<'c> {
             tex_views: Vec::new(),
             samplers: Vec::new(),
             log,
+            heap_host: None,
+            heap: HeapDevice::default(),
+            cache: HeapDevice::default(),
+            meter: None,
         })
+    }
+
+    /// Installs the host's image heap (set 1, element descriptors, slot words).
+    pub fn set_heap_host(&mut self, host: Box<dyn HeapHost + 'c>) {
+        self.res.image_heap = Some(host.descriptor_set());
+        self.heap_host = Some(host);
     }
 
     pub fn context(&self) -> &'c Context {
@@ -180,15 +202,7 @@ impl<'c> DeviceHalf<'c> {
 
     /// Writes a pre-submit line (stderr and the log file, synced).
     pub fn note(&self, line: &str) {
-        eprintln!("[psvi-render] {line}");
-        if let Some(f) = &self.log
-            && let Ok(mut f) = f.lock()
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
-            let _ = f.sync_data();
-        }
+        note_to(&self.log, line);
     }
 
     fn buffer(
@@ -284,7 +298,23 @@ impl<'c> DeviceHalf<'c> {
         pipelines: &dyn PipelineSource,
         label: &str,
     ) -> Result<UnitReport, DeviceError> {
+        self.run_unit_mem(frame, low, unit, pipelines, label, None)
+    }
+
+    /// [`Self::run_unit`] with guest memory for deferred (image-heap) texture contents.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_unit_mem(
+        &mut self,
+        frame: u64,
+        low: &mut Lowering,
+        unit: &mut Unit,
+        pipelines: &dyn PipelineSource,
+        label: &str,
+        mem: Option<&dyn psvi_record::bind::GuestRead>,
+    ) -> Result<UnitReport, DeviceError> {
         let t0 = Instant::now();
+        let instr = |m: &Option<super::InstrMeter>| m.as_ref().map_or(0, |f| f());
+        let i0 = instr(&self.meter);
         let mut rep = UnitReport::default();
         let mut keep: Vec<Buffer> = Vec::new();
         // ---- frame resources ----
@@ -525,36 +555,9 @@ impl<'c> DeviceHalf<'c> {
                 self.tex_images.push(img);
                 continue;
             }
-            let usage = vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | if storage_imgs[i] {
-                    vk::ImageUsageFlags::STORAGE
-                } else {
-                    vk::ImageUsageFlags::empty()
-                }
-                | if t.aspect != aspect::COLOR {
-                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                } else {
-                    vk::ImageUsageFlags::empty()
-                };
-            let img_fmt = if storage_imgs[i] {
-                srgb_twin(t.format)
-            } else {
-                t.format
-            };
-            let mut d = ImageDesc::new_2d("texture", img_fmt, t.extent[0], t.extent[1], usage)
-                .mips(t.levels)
-                .layers(t.layers)
-                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
-            if t.volume {
-                d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
-            } else if t.cube {
-                d = d.flags(
-                    vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE,
-                );
-            }
-            let im = Arc::new(Image::new(self.ctx, &d)?);
+            let im = Arc::new(texture_image(self.ctx, t, storage_imgs[i]).map_err(|e| {
+                DeviceError::Other(format!("texture {i} ({:#x} {:?}): {e}", t.address, t.format))
+            })?);
             self.res.set_image(
                 TEX_IMG0 + i as u32,
                 ImageEntry {
@@ -583,36 +586,12 @@ impl<'c> DeviceHalf<'c> {
                     v.image
                 )));
             };
-            let fmt = match (
-                t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR,
-                v.format,
-                v.storage,
-            ) {
-                (true, _, _) => t.format,
-                (_, f, true) => srgb_twin(f),
-                (_, f, _) => f,
-            };
-            let view = ImageView::new(
-                self.ctx,
-                img,
-                &ViewDesc {
-                    view_type: Some(v.view_type),
-                    format: Some(fmt),
-                    components: v.swizzle,
-                    range: Some(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
-                        base_mip_level: v.base_level,
-                        level_count: v.level_count,
-                        base_array_layer: v.base_layer,
-                        layer_count: v.layer_count,
-                    }),
-                    usage: Some(if v.storage {
-                        vk::ImageUsageFlags::STORAGE
-                    } else {
-                        vk::ImageUsageFlags::SAMPLED
-                    }),
-                },
-            )?;
+            let view = texture_view(self.ctx, img, t, v).map_err(|e| {
+                DeviceError::Other(format!(
+                    "view {vi} of texture {} ({:#x} {:?} {}x{}x{} levels {} layers {} aspect {} source {:?}): {:?}: {e}",
+                    v.image, t.address, t.format, t.extent[0], t.extent[1], t.extent[2], t.levels, t.layers, t.aspect, t.source, v
+                ))
+            })?;
             let res_id = match t.source {
                 TexSource::Target(ti) => low.targets.get(ti as usize).map_or(0, |x| x.id),
                 _ => TEX_IMG0 + v.image as u32,
@@ -649,6 +628,57 @@ impl<'c> DeviceHalf<'c> {
             self.res.set_sampler(si as u32, s.raw());
             self.samplers.push(s);
         }
+        // ---- image heap: heap textures, then the host's descriptors and slot words ----
+        if let Some(h) = low.heap.as_mut() {
+            let targets = &self.targets;
+            let tgt = |ti: u32| {
+                targets
+                    .get(ti as usize)
+                    .and_then(|x| x.as_ref())
+                    .map(|x| Arc::clone(&x.image))
+            };
+            let none = NoMem;
+            let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
+            let log = &self.log;
+            let note = |l: &str| note_to(log, l);
+            self.heap
+                .sync(self.ctx, h, m, &tgt, &note)
+                .map_err(DeviceError::Other)?;
+        }
+        // ---- texture cache: new images (uploaded outside the plan, read-only layouts) ----
+        {
+            let none = NoMem;
+            let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
+            let log = &self.log;
+            let note = |l: &str| note_to(log, l);
+            let (mut im, mut vm) = (low.cache_images_made, low.cache_views_made);
+            let first = self
+                .cache
+                .sync_table(self.ctx, &mut low.cache, &mut im, &mut vm, m, &|_| None, &note)
+                .map_err(DeviceError::Other)?;
+            low.cache_images_made = im;
+            low.cache_views_made = vm;
+            for vi in first..vm {
+                if let Some(Some(v)) = self.cache.views.get(vi) {
+                    self.res.set_view(
+                        super::lower::CACHE_VIEW0 + vi as u32,
+                        psvi_record::resources::ViewEntry {
+                            raw: v.raw(),
+                            image: 0,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(host) = self.heap_host.as_mut() {
+            let heap = &self.heap;
+            let cpu = low.heap.as_ref();
+            let views = |k: &super::heap::HeapKey| cpu.and_then(|c| heap.element(c, k));
+            let log = &self.log;
+            let note = |l: &str| note_to(log, l);
+            host.before_unit(self.ctx, &views, &note)
+                .map_err(DeviceError::Other)?;
+        }
         // ---- readbacks ----
         let mut readbacks: Vec<(u32, u8, Buffer)> = Vec::new();
         for &(rid, ti, a, size) in &unit.needs.readbacks {
@@ -670,6 +700,8 @@ impl<'c> DeviceHalf<'c> {
             readbacks.push((ti, a, rb));
         }
         rep.setup_ns = t0.elapsed().as_nanos() as u64;
+        let i1 = instr(&self.meter);
+        rep.setup_instr = i1 - i0;
         // ---- plan, record, submit ----
         unit.ri
             .validate(unit.pi.ops.len())
@@ -679,6 +711,8 @@ impl<'c> DeviceHalf<'c> {
             .plan(&unit.pi, &mut self.plan)
             .map_err(|e| DeviceError::Plan(e.to_string()))?;
         rep.plan_ns = tp.elapsed().as_nanos() as u64;
+        let i2 = instr(&self.meter);
+        rep.plan_instr = i2 - i1;
         rep.passes = self.plan.stats.passes;
         rep.nodes = self.plan.nodes.len() as u32;
         rep.barrier_commands = self.plan.stats.barrier_cmds;
@@ -707,11 +741,16 @@ impl<'c> DeviceHalf<'c> {
             None,
         )?;
         rep.record_ns = tr.elapsed().as_nanos() as u64;
+        rep.record_instr = instr(&self.meter) - i2;
+        rep.record_worker_ns = fr.worker_ns;
         rep.batch_values = fr.batch_values.clone();
         rep.draws = u64::from(fr.ops.draws);
         rep.dispatches = u64::from(fr.ops.dispatches);
         rep.cmd_buffers = fr.jobs;
         rep.rejected = fr.ops.rejected_total();
+        if let Some(host) = self.heap_host.as_mut() {
+            host.after_unit(self.ctx, rep.last_value());
+        }
         drop(keep);
         if !readbacks.is_empty()
             && let Some(v) = rep.last_value()
@@ -806,6 +845,15 @@ impl<'c> DeviceHalf<'c> {
         Ok(())
     }
 
+    /// The open frame's device arena (`None`: no arena of `frame` yet).
+    pub fn arena_access(&mut self, frame: u64) -> Option<DeviceArena<'_, 'c>> {
+        if self.arena_frame != frame {
+            return None;
+        }
+        let ctx = self.ctx;
+        self.arena.as_mut().map(|a| DeviceArena { ctx, buf: &mut a.buf })
+    }
+
     /// Waits until the GPU reached `value`.
     pub fn wait(&self, value: u64, timeout: Duration) -> Result<u64, DeviceError> {
         Ok(self.ctx.queue().wait(value, Some(timeout))?)
@@ -827,5 +875,113 @@ impl PipelineSource for UnitSource<'_> {
             };
         }
         self.host.resolve(key)
+    }
+}
+
+fn note_to(log: &Option<std::sync::Mutex<std::fs::File>>, line: &str) {
+    eprintln!("[psvi-render] {line}");
+    if let Some(f) = log
+        && let Ok(mut f) = f.lock()
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+        let _ = f.sync_data();
+    }
+}
+
+/// No guest memory (deferred guest contents then read as unavailable).
+struct NoMem;
+impl psvi_record::bind::GuestRead for NoMem {
+    fn read(&self, _: u64, _: &mut [u8]) -> bool {
+        false
+    }
+}
+
+/// The device image of a texture of the CPU tables.
+pub(crate) fn texture_image(
+    ctx: &Context,
+    t: &TexImage,
+    storage: bool,
+) -> Result<Image, DeviceError> {
+    let usage = vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_DST
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | if storage {
+            vk::ImageUsageFlags::STORAGE
+        } else {
+            vk::ImageUsageFlags::empty()
+        }
+        | if t.aspect != aspect::COLOR {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::empty()
+        };
+    let img_fmt = if storage { srgb_twin(t.format) } else { t.format };
+    let mut d = ImageDesc::new_2d("texture", img_fmt, t.extent[0], t.extent[1], usage)
+        .mips(t.levels)
+        .layers(t.layers)
+        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
+    if t.volume {
+        d = d.kind(psvi_vk::ImageKind::D3).depth(t.extent[2]);
+    } else if t.cube {
+        d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE);
+    }
+    Ok(Image::new(ctx, &d)?)
+}
+
+/// A shader view of a texture image.
+pub(crate) fn texture_view(
+    ctx: &Context,
+    img: &Arc<Image>,
+    t: &TexImage,
+    v: &TexView,
+) -> Result<ImageView, DeviceError> {
+    let fmt = match (
+        t.aspect == aspect::COLOR && format_aspects(v.format) != aspect::COLOR,
+        v.format,
+        v.storage,
+    ) {
+        (true, _, _) => t.format,
+        (_, f, true) => srgb_twin(f),
+        (_, f, _) => f,
+    };
+    Ok(ImageView::new(
+        ctx,
+        img,
+        &ViewDesc {
+            view_type: Some(v.view_type),
+            format: Some(fmt),
+            components: v.swizzle,
+            range: Some(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+                base_mip_level: v.base_level,
+                level_count: v.level_count,
+                base_array_layer: v.base_layer,
+                layer_count: v.layer_count,
+            }),
+            usage: Some(if v.storage {
+                vk::ImageUsageFlags::STORAGE
+            } else {
+                vk::ImageUsageFlags::SAMPLED
+            }),
+        },
+    )?)
+}
+
+/// [`super::lower::ArenaAccess`] over the device arena: reads wait for every submitted value.
+pub struct DeviceArena<'a, 'c> {
+    ctx: &'c Context,
+    buf: &'a mut Buffer,
+}
+
+impl super::lower::ArenaAccess for DeviceArena<'_, '_> {
+    fn read(&mut self, offset: u64, bytes: u64) -> Option<Vec<u8>> {
+        let v = self.ctx.queue().timeline().last_submitted();
+        self.ctx.queue().wait(v, Some(Duration::from_secs(20))).ok()?;
+        self.buf.read(offset, bytes).ok()
+    }
+    fn fill(&mut self, offset: u64, bytes: u64, value: u8) {
+        let _ = self.buf.write(offset, &vec![value; bytes as usize]);
     }
 }

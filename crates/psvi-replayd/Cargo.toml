@@ -46,6 +46,7 @@ psvi-shader = { path = "../psvi-shader" }
 psvi-compile = { path = "../psvi-compile" }
 psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-guestmap = { path = "../psvi-guestmap" }
+psvi-imageheap.workspace = true
 psvi-ir.workspace = true
 ash.workspace = true
 

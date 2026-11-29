@@ -1546,36 +1546,41 @@ pub(crate) fn node_category(
     }
 }
 
-/// Records a whole node into a primary command buffer from `pool`.
-pub(crate) fn record_node(
+/// Records nodes `[first, end)` into one primary command buffer from `pool`.
+pub(crate) fn record_nodes(
     f: &FrameRefs<'_>,
     pool: &mut CommandPool,
-    node_idx: u32,
+    first: u32,
+    end: u32,
 ) -> Result<(CommandList, OpStats), VkError> {
-    let node = &f.plan.nodes[node_idx as usize];
     let mut rec = pool.begin_primary()?;
-    let crumb = prologue(f, &mut rec, node_idx)?;
-    // SAFETY: `rec` is a recording primary owned by this thread for this scope.
-    let mut r = unsafe { OpRecorder::new(f, rec.raw()) };
-    r.barrier(&node.pre);
-    match node.kind {
-        NodeKind::Pass => {
-            if let Some(pass) = f.plan.passes.get(node.pass as usize) {
-                if r.begin_pass(pass, false).is_some() {
-                    let (folded, nf) = folded_clears(pass);
-                    r.pass_ops(node.ops_start, node.ops_end, &folded[..nf]);
-                    r.end_pass();
-                } else {
-                    r.stats.reject(Reject::MissingResource);
+    let mut stats = OpStats::default();
+    for node_idx in first..end {
+        let node = &f.plan.nodes[node_idx as usize];
+        let crumb = prologue(f, &mut rec, node_idx)?;
+        // SAFETY: `rec` is a recording primary owned by this thread for this scope; one
+        // `OpRecorder` at a time records into it (bound state is not carried between nodes).
+        let mut r = unsafe { OpRecorder::new(f, rec.raw()) };
+        r.barrier(&node.pre);
+        match node.kind {
+            NodeKind::Pass => {
+                if let Some(pass) = f.plan.passes.get(node.pass as usize) {
+                    if r.begin_pass(pass, false).is_some() {
+                        let (folded, nf) = folded_clears(pass);
+                        r.pass_ops(node.ops_start, node.ops_end, &folded[..nf]);
+                        r.end_pass();
+                    } else {
+                        r.stats.reject(Reject::MissingResource);
+                    }
                 }
             }
+            NodeKind::Group => r.group_ops(node.ops_start, node.ops_end),
+            NodeKind::Present | NodeKind::Empty => {}
         }
-        NodeKind::Group => r.group_ops(node.ops_start, node.ops_end),
-        NodeKind::Present | NodeKind::Empty => {}
+        r.barrier(&node.post);
+        stats.add(&r.finish_stats());
+        epilogue(f, &mut rec, node_idx, crumb)?;
     }
-    r.barrier(&node.post);
-    let stats = r.finish_stats();
-    epilogue(f, &mut rec, node_idx, crumb)?;
     Ok((rec.finish()?, stats))
 }
 

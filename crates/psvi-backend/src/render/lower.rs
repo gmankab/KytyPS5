@@ -48,6 +48,8 @@ pub const STAGING_ID0: u32 = 1000;
 pub const READBACK_ID0: u32 = 2000;
 /// First texture image resource id (frame-local).
 pub const TEX_IMG0: u32 = 3000;
+/// First view id of the persistent texture cache (frame views stay below it).
+pub const CACHE_VIEW0: u32 = 1 << 18;
 
 /// Module facts by module id (the host loads them from its shader store).
 pub trait ModuleSource {
@@ -82,6 +84,36 @@ pub struct RegFacts {
     pub index_offset: u32,
     /// VGT_PRIMITIVE_TYPE & 0x3f.
     pub prim_type: u32,
+    /// Colour targets with DCC per slot: (metadata address, CB_COLOR_CLEAR_WORD1:0).
+    pub dcc: [Option<(u64, u64)>; 8],
+}
+
+impl RegFacts {
+    /// The DCC facts of the colour targets from the context registers (`cx(offset)`).
+    pub fn dcc_from_cx(cx: impl Fn(u32) -> u32) -> [Option<(u64, u64)>; 8] {
+        let regs: Vec<u32> = (0..0x400u32).map(&cx).collect();
+        let mut out = [None; 8];
+        for (s, o) in out.iter_mut().enumerate() {
+            if let Some(c) = psvi_desc::target::ColorTarget::decode(&regs, s)
+                && !c.is_disabled()
+                && c.dcc_enable
+                && c.dcc != 0
+            {
+                *o = Some((
+                    c.dcc,
+                    u64::from(regs[0x323 + s * 15]) | (u64::from(regs[0x324 + s * 15]) << 32),
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// The device's upload arena of the open frame, for decisions that read GPU-written bytes
+/// (DCC metadata keys): reads wait until the GPU completed everything submitted.
+pub trait ArenaAccess {
+    fn read(&mut self, offset: u64, bytes: u64) -> Option<Vec<u8>>;
+    fn fill(&mut self, offset: u64, bytes: u64, value: u8);
 }
 
 /// One resolved draw/dispatch handed to the renderer.
@@ -190,6 +222,8 @@ pub struct TargetSlot {
     pub format: vk::Format,
     pub aspects: u8,
     pub id: u32,
+    /// Canonical address (identity; `address` is what is read and compared).
+    pub canon: u64,
     /// Defined in the plan (and created on the device) already.
     pub defined: bool,
     /// Some op binds it as a storage image.
@@ -229,6 +263,10 @@ struct Prep {
     planes: (u64, u64),
     /// Target set of a draw (indices into the target table: colour slots, depth).
     targets: TargetSetRef,
+    /// Samples through the image heap (set 1).
+    heap: bool,
+    /// Colour targets with DCC: (slot, metadata address, clear words).
+    dcc: Vec<(u8, u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -318,10 +356,16 @@ pub struct LowerStats {
 #[derive(Clone, Debug)]
 pub struct LowerConfig {
     pub gpu_dependent: GpuDependentPolicy,
-    /// The host binds the image heap (set 1) for heap modules.
+    /// The host binds the image heap (set 1) for heap modules ([`super::heap::HeapHost`]).
     pub heap: bool,
+    /// Bytes the heap textures may hold (residency budget).
+    pub heap_budget: u64,
     /// Frames a render target may go unused before it is retired.
     pub target_max_age: u32,
+    /// Sampled CPU-written textures go through the persistent texture cache (detiled and
+    /// uploaded once, reused across ops and frames until their memory changes) instead of the
+    /// frame's upload arena.
+    pub texture_cache: bool,
 }
 
 impl Default for LowerConfig {
@@ -329,7 +373,9 @@ impl Default for LowerConfig {
         Self {
             gpu_dependent: GpuDependentPolicy::Refuse,
             heap: false,
+            heap_budget: 6144 << 20,
             target_max_age: 8,
+            texture_cache: true,
         }
     }
 }
@@ -387,12 +433,46 @@ pub struct Lowering {
     meta_pending: HashSet<u64>,
     fill_pending: HashMap<(u64, u8), u32>,
     readbacks: Vec<(u32, u8)>,
+    /// Host-supplied target contents queued at a position of the open unit: (prepared ops
+    /// before it, target index, aspect, bytes).
+    contents: Vec<(usize, u32, u8, Vec<u8>)>,
+    /// Image-heap residency (with `cfg.heap`).
+    pub heap: Option<super::heap::HeapCpu>,
+    /// The persistent texture cache (sampled CPU-written textures; views at [`CACHE_VIEW0`]).
+    pub cache: Textures,
+    pub(crate) cache_images_made: usize,
+    pub(crate) cache_views_made: usize,
+    pub cache_stats: CacheStats,
+    /// Guest buffers written by rendered ops of the frame: address -> (unit, max bytes) (DCC
+    /// metadata writers).
+    written: HashMap<u64, (u64, u64)>,
+    pub dcc_cleared: u64,
+    pub dcc_checked: u64,
     pub stats: LowerStats,
+}
+
+/// Texture-cache counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStats {
+    pub lookups: u64,
+    pub created: u64,
+    pub invalidated: u64,
+}
+
+/// A position in the open unit ([`Lowering::mark`]).
+#[derive(Clone, Copy, Debug)]
+pub struct UnitMark {
+    preps: usize,
+    guard_slots: u32,
+    contents: usize,
 }
 
 /// `GuestRead` over the host's memory for one op.
 impl Lowering {
     pub fn new(cfg: LowerConfig) -> Self {
+        let heap = cfg
+            .heap
+            .then(|| super::heap::HeapCpu::new(cfg.heap_budget));
         Self {
             cfg,
             arena: Arena::new(256),
@@ -413,7 +493,119 @@ impl Lowering {
             meta_pending: HashSet::new(),
             fill_pending: HashMap::new(),
             readbacks: Vec::new(),
+            contents: Vec::new(),
+            heap,
+            cache: {
+                let mut t = Textures::default();
+                t.linear = true;
+                t
+            },
+            cache_images_made: 0,
+            cache_views_made: 0,
+            cache_stats: CacheStats::default(),
+            written: HashMap::new(),
+            dcc_cleared: 0,
+            dcc_checked: 0,
             stats: LowerStats::default(),
+        }
+    }
+
+    /// The current position of the open unit.
+    pub fn mark(&self) -> UnitMark {
+        UnitMark {
+            preps: self.preps.len(),
+            guard_slots: self.guard_slots,
+            contents: self.contents.len(),
+        }
+    }
+
+    /// Drops every op prepared since `m` (they are not rendered; the caller refuses them with
+    /// [`Self::refuse_host`] so their side effects taint later readers). Returns how many.
+    /// Arena bytes and textures stay (guest copies may be shared).
+    pub fn rollback(&mut self, m: UnitMark) -> usize {
+        let n = self.preps.len().saturating_sub(m.preps);
+        self.preps.truncate(m.preps);
+        self.guard_slots = m.guard_slots;
+        self.contents.truncate(m.contents);
+        self.stats.prepared -= n as u64;
+        n
+    }
+
+    /// The target-table index of a render target, created (with its start contents from the
+    /// seeds) when unknown. `format`: the attachment view format (colour) or the depth-stencil
+    /// format. Hosts that know targets ahead (the offline replay) declare them so heap elements
+    /// and seeds can refer to them before their first draw.
+    pub fn ensure_target(
+        &mut self,
+        address: u64,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        color: bool,
+    ) -> Result<u32, Refusal> {
+        self.target(address, address, width, height, format, color)
+    }
+
+    /// Queues host-supplied contents for a target's aspect at the current position of the open
+    /// unit (offline: golden images of a pass the replay did not render).
+    pub fn host_contents(&mut self, target: u32, aspect: u8, bytes: Vec<u8>) {
+        self.contents.push((self.preps.len(), target, aspect, bytes));
+    }
+
+    /// Copies the union of guest buffer ranges (address, bytes) into the arena before the ops
+    /// that bind them are pushed: one copy per overlapping group (GPU writes through one binding
+    /// reach every reader of the same bytes). The host passes the ranges of a released batch
+    /// (offline: of the whole window). Returns (copies, bytes).
+    pub fn reserve_ranges(&mut self, ranges: &mut [(u64, u64)], mem: &dyn GuestRead) -> (usize, u64) {
+        // Groups over the per-binding cap are left to the bindings (the harness's rule).
+        self.arena.reserve_union(
+            ranges,
+            psvi_record::bind::MAX_UNION,
+            |a, n| mem.readable_len(a, n.min(psvi_record::bind::MAX_BUFFER)),
+            |a, out| mem.read(a, out),
+        )
+    }
+
+    /// Guest buffer ranges an op binds (V# range clipped to the binding cap): what
+    /// [`Self::reserve_ranges`] takes.
+    pub fn bound_ranges(seg: &ResolvedSegment, w: &ShaderWork, out: &mut Vec<(u64, u64)>) {
+        for sb in w.stages.get(&seg.stages) {
+            for bb in sb.buffers.get(&seg.buffers) {
+                if bb.range.address != 0 && bb.range.bytes != 0 {
+                    out.push((
+                        bb.range.address,
+                        bb.range.bytes.min(psvi_record::bind::buffer_cap(&bb.vsharp)),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Image-heap elements the host's mirror created: resolved (residency) in rank order under
+    /// the budget. Directly bound texture addresses can be hinted with [`Self::heap_hint_direct`].
+    pub fn heap_admit(
+        &mut self,
+        keys: &[super::heap::HeapKey],
+        mem: &dyn GuestRead,
+        seeds: &dyn Seeds,
+    ) {
+        let trefs = self.target_refs();
+        if let Some(h) = self.heap.as_mut() {
+            h.admit(keys, mem, &trefs, seeds);
+        }
+    }
+
+    /// Guest memory `[lo, hi)` changed: cached textures over it are read again at their next
+    /// binding (offline, capture memory is static within a frame; live, the host's write
+    /// detection calls this).
+    pub fn memory_changed(&mut self, lo: u64, hi: u64) {
+        self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
+    }
+
+    /// Texture addresses some op binds directly (heap rank 1).
+    pub fn heap_hint_direct(&mut self, addresses: impl IntoIterator<Item = u64>) {
+        if let Some(h) = self.heap.as_mut() {
+            h.direct.extend(addresses);
         }
     }
 
@@ -447,6 +639,7 @@ impl Lowering {
             .map(|i| TEX_IMG0 + i)
             .collect();
         self.textures.reset_frame();
+        self.written.clear();
         self.images_made = 0;
         self.views_made = 0;
         self.taint.clear();
@@ -460,8 +653,11 @@ impl Lowering {
         }
         // Taint the op's side-effect writes (storage buffers, storage images, page-table
         // writes; render targets are not side effects: their contents stay what earlier ops left).
+        // Identity is canonical (aliased guest memory: one physical page under several
+        // addresses): taint by canonical pieces and canonical image bases.
         if let Some(w) = w {
-            for a in op.seg.op_accesses(w) {
+            let first = w.accesses.start as usize;
+            for (i, a) in op.seg.op_accesses(w).iter().enumerate() {
                 if !a.write {
                     continue;
                 }
@@ -474,12 +670,16 @@ impl Lowering {
                             psvi_ir::resolved::AccessUsage::Sampled
                                 | psvi_ir::resolved::AccessUsage::StorageImage
                         ) {
-                            self.taint.images.insert(a.range.address, op.tag);
+                            self.taint
+                                .images
+                                .insert(op.seg.canonical_base(a.range.address), op.tag);
                         }
-                        self.taint.ranges.insert(
-                            a.range.address,
-                            (a.range.address.saturating_add(a.range.bytes.max(1)), op.tag),
-                        );
+                        for r in op.seg.canonical_ranges(first + i) {
+                            self.taint.ranges.insert(
+                                r.address,
+                                (r.address.saturating_add(r.bytes.max(1)), op.tag),
+                            );
+                        }
                     }
                 }
             }
@@ -497,7 +697,8 @@ impl Lowering {
         if self.taint.ranges.is_empty() && self.taint.all.is_none() {
             return None;
         }
-        for a in seg.op_accesses(w) {
+        let first = w.accesses.start as usize;
+        for (i, a) in seg.op_accesses(w).iter().enumerate() {
             if !a.read {
                 continue;
             }
@@ -522,11 +723,13 @@ impl Lowering {
                     }
                 }
                 _ => {
-                    if let Some(op) = self.taint.hit_range(
-                        a.range.address,
-                        a.range.address.saturating_add(a.range.bytes.max(1)),
-                    ) {
-                        return Some(op);
+                    for r in seg.canonical_ranges(first + i) {
+                        if let Some(op) = self
+                            .taint
+                            .hit_range(r.address, r.address.saturating_add(r.bytes.max(1)))
+                        {
+                            return Some(op);
+                        }
                     }
                 }
             }
@@ -538,6 +741,7 @@ impl Lowering {
     fn target(
         &mut self,
         address: u64,
+        canon: u64,
         width: u32,
         height: u32,
         format: vk::Format,
@@ -546,7 +750,7 @@ impl Lowering {
         let frame = self.frame.unwrap_or(0);
         let found = self.targets.iter().position(|t| {
             t.alive
-                && t.address == address
+                && t.canon == canon
                 && t.width == width
                 && t.height == height
                 && (if color {
@@ -576,6 +780,7 @@ impl Lowering {
         };
         let slot = TargetSlot {
             address,
+            canon,
             width,
             height,
             format,
@@ -681,7 +886,14 @@ impl Lowering {
             if let Some(rt) = &w.targets {
                 for c in rt.color.iter().flatten() {
                     let f = vk::Format::from_raw(c.view_format);
-                    let i = self.target(c.image.address, c.image.width, c.image.height, f, true)?;
+                    let i = self.target(
+                        c.image.address,
+                        seg.canonical_base(c.image.address),
+                        c.image.width,
+                        c.image.height,
+                        f,
+                        true,
+                    )?;
                     tset.color[usize::from(c.slot.min(7))] = Some(i);
                 }
                 if let Some(d) = &rt.depth
@@ -690,6 +902,7 @@ impl Lowering {
                     let f = vk::Format::from_raw(d.view_format);
                     tset.depth = Some(self.target(
                         d.image.address,
+                        seg.canonical_base(d.image.address),
                         d.image.width,
                         d.image.height,
                         f,
@@ -718,6 +931,16 @@ impl Lowering {
         let mut rect = Vec::new();
         let mut views = Vec::new();
         let mut program = 0u64;
+        let mut uses_heap = false;
+        // DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS (bit 5) of a direct dispatch: the packet's
+        // sizes are thread counts (the shader data carries them).
+        let thread_dims = match op.scan {
+            Op::Dispatch(d) if d.initiator & (1 << 5) != 0 => match d.kind {
+                DispatchKind::Direct { x, y, z } => Some([x, y, z]),
+                _ => None,
+            },
+            _ => None,
+        };
         let mut vs_facts: Option<Arc<BindFacts>> = None;
         let mut vs_user: &[u32] = &[];
         let mut vs_vertex: &[[u32; 4]] = &[];
@@ -731,8 +954,11 @@ impl Lowering {
             if m.is_mesh() && w.state.and_then(|s| s.mesh_launch).is_none() {
                 return Err(Refusal::NoMeshLaunch);
             }
-            if m.uses_image_heap() && !self.cfg.heap {
-                return Err(Refusal::ImageHeap);
+            if m.uses_image_heap() {
+                if !self.cfg.heap {
+                    return Err(Refusal::ImageHeap);
+                }
+                uses_heap = true;
             }
             any_xor |= m.has_xor();
             if m.mesh_task {
@@ -749,7 +975,7 @@ impl Lowering {
                 vs_user = view.user_data;
                 vs_vertex = view.vertex_resources;
             }
-            let mut sd = bind::stage_descs(&view, &m, &mut self.arena, mem)
+            let mut sd = bind::stage_descs_with(&view, &m, &mut self.arena, mem, thread_dims)
                 .map_err(|e| Refusal::Bind(e.to_string()))?;
             let smask = if compute {
                 shader::COMPUTE
@@ -759,6 +985,35 @@ impl Lowering {
                 shader::PRE_RASTER
             };
             for ir in &sd.images {
+                // Sampled CPU-written textures: the persistent cache.
+                let cached = self.cfg.texture_cache
+                    && !ir.storage
+                    && Textures::binding_surface(ir).is_some_and(|(a, w, h)| {
+                        !trefs
+                            .iter()
+                            .any(|t| t.address == a && t.width == w && t.height == h)
+                            && !self.textures.has_surface(a, w, h)
+                            && !seeds.has_texture(a, w, h)
+                    });
+                if cached {
+                    self.cache_stats.lookups += 1;
+                    let n = self.cache.images.len();
+                    let v = self
+                        .cache
+                        .image(ir, &mut self.arena, mem, &[], &[], &super::NoSeeds)
+                        .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
+                    self.cache_stats.created += (self.cache.images.len() - n) as u64;
+                    let depth = self.cache.images[self.cache.views[v].image].aspect != aspect::COLOR;
+                    sd.descs[ir.desc].kind = DescKind::SampledImage {
+                        view: CACHE_VIEW0 + v as u32,
+                        layout: if depth {
+                            ImageUseLayout::DepthReadOnly
+                        } else {
+                            ImageUseLayout::ShaderReadOnly
+                        },
+                    };
+                    continue;
+                }
                 let v = self
                     .textures
                     .image(ir, &mut self.arena, mem, &trefs, &rendering, seeds)
@@ -878,6 +1133,17 @@ impl Lowering {
             fill: op.fill,
             planes,
             targets: tset,
+            heap: uses_heap,
+            dcc: if compute {
+                Vec::new()
+            } else {
+                op.regs
+                    .dcc
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(s, d)| d.map(|(a, w)| (s as u8, a, w)))
+                    .collect()
+            },
         };
         match op.scan {
             Op::Draw(d) => {
@@ -1318,8 +1584,20 @@ impl Lowering {
 
     /// Builds the open unit's plan input and record input (and what the device must create),
     /// and clears it.
-    #[allow(clippy::too_many_lines)]
     pub fn build_unit(&mut self, seeds: &dyn Seeds, out: &mut Unit) {
+        self.build_unit_with(seeds, out, None);
+    }
+
+    /// [`Self::build_unit`] with the device arena: DCC colour clears at target binding (an
+    /// earlier unit wrote the target's DCC run and it holds one key naming a clear: the target
+    /// is cleared and the keys expanded, textureCache.cpp MaterializeColorClear).
+    #[allow(clippy::too_many_lines)]
+    pub fn build_unit_with(
+        &mut self,
+        seeds: &dyn Seeds,
+        out: &mut Unit,
+        mut arena_access: Option<&mut dyn ArenaAccess>,
+    ) {
         out.pi = PlanInput::default();
         out.ri = RecordInput::default();
         out.needs = UnitNeeds::default();
@@ -1602,6 +1880,13 @@ impl Lowering {
             }
         }
         self.images_made = self.textures.images.len();
+        // What the device half creates now: storage usage where a view of the frame stores.
+        let tx = &mut self.textures;
+        let storage: Vec<bool> = (tx.frozen_storage.len()..tx.images.len())
+            .map(|i| tx.views.iter().any(|v| v.image == i && v.storage))
+            .collect();
+        tx.frozen_storage.extend(storage);
+        tx.frozen = tx.images.len();
         self.views_made = self.textures.views.len();
         self.samplers_made = self.textures.samplers.len();
         self.stats.textures += needs.new_images.len() as u64;
@@ -1771,11 +2056,161 @@ impl Lowering {
         let pt_any = self.preps.iter().any(|p| p.page_table);
         needs.page_table = pt_any;
         let preps = std::mem::take(&mut self.preps);
-        for p in &preps {
+        let contents = std::mem::take(&mut self.contents);
+        let mut next_content = 0usize;
+        let emit_content = |pi: &mut PlanInput,
+                            ri: &mut RecordInput,
+                            needs: &mut UnitNeeds,
+                            staging: &mut u32,
+                            targets: &[TargetSlot],
+                            (_, ti, a, bytes): &(usize, u32, u8, Vec<u8>)| {
+            let Some(t) = targets.get(*ti as usize) else {
+                return;
+            };
+            let sid = STAGING_ID0 + *staging;
+            *staging += 1;
+            let size = bytes.len() as u64;
+            needs.target_starts.push((sid, *ti, *a, bytes.clone()));
+            pi.push(
+                OpKind::Copy,
+                0,
+                None,
+                &[
+                    Access {
+                        res: sid,
+                        range: Range::Buffer {
+                            offset: 0,
+                            len: size,
+                        },
+                        kind: AccessKind::Read,
+                        usage: Usage::TransferSrc,
+                        shader: 0,
+                        flags: access_flags::CPU_ONLY,
+                    },
+                    Access {
+                        res: t.id,
+                        range: Range::Image(ImageRange {
+                            aspects: *a,
+                            mip_base: 0,
+                            mip_count: 1,
+                            layer_base: 0,
+                            layer_count: 1,
+                        }),
+                        kind: AccessKind::Write,
+                        usage: Usage::TransferDst,
+                        shader: 0,
+                        flags: 0,
+                    },
+                ],
+            );
+            ri.ops.push(RecOp::Copy(Copy {
+                src: sid,
+                dst: t.id,
+                region: CopyRegion::BufferToImage {
+                    buffer_offset: 0,
+                    row_length: 0,
+                    aspect: *a,
+                    mip: 0,
+                    layer: 0,
+                    layers: 1,
+                    offset: [0; 3],
+                    extent: [t.width, t.height, 1],
+                },
+            }));
+        };
+        // Render targets the image heap shows: every heap op reads them.
+        let heap_targets: Vec<(u32, u8, u32)> = self
+            .heap
+            .as_ref()
+            .map(|h| h.target_images())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(ti, a)| target_id(&self.targets, ti).map(|id| (id, a, ti)))
+            .collect();
+        for (pidx, p) in preps.iter().enumerate() {
+            while next_content < contents.len() && contents[next_content].0 <= pidx {
+                emit_content(pi, ri, needs, &mut staging, &self.targets, &contents[next_content]);
+                next_content += 1;
+            }
             if let Some(g) = &p.guard
                 && !hoist
             {
                 guard_op(pi, ri, g.slot, 1);
+            }
+            let unit_no = self.stats.units;
+            for b in p.buffers.iter().filter(|b| b.written) {
+                let e = self.written.entry(b.guest).or_insert((unit_no, 0));
+                *e = (unit_no, e.1.max(b.bytes));
+            }
+            if !p.compute
+                && let Some(acc) = arena_access.as_deref_mut()
+            {
+                for &(cslot, d, words) in &p.dcc {
+                    let Some(&(wu, n)) = self.written.get(&d) else {
+                        continue;
+                    };
+                    if wu == unit_no {
+                        // Written in the same unit: not materialised (the harness's rule).
+                        self.written.remove(&d);
+                        continue;
+                    }
+                    self.written.remove(&d);
+                    let Some(off) = self.arena.find_guest(d, n) else {
+                        continue;
+                    };
+                    let Some(keys) = acc.read(off, n) else {
+                        continue;
+                    };
+                    self.dcc_checked += 1;
+                    let code = keys.first().copied().unwrap_or(0xff);
+                    let Some(ti) = p.targets.color[usize::from(cslot & 7)] else {
+                        continue;
+                    };
+                    let Some(t) = self.targets.get(ti as usize) else {
+                        continue;
+                    };
+                    let Some(v) = keys
+                        .iter()
+                        .all(|k| *k == code)
+                        .then(|| super::clear::dcc_clear(t.format, code, words))
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    let range = ImageRange {
+                        aspects: aspect::COLOR,
+                        mip_base: 0,
+                        mip_count: 1,
+                        layer_base: 0,
+                        layer_count: 1,
+                    };
+                    push_op(
+                        pi,
+                        ri,
+                        OpKind::Clear { value: 0 },
+                        &[Access {
+                            res: t.id,
+                            range: Range::Image(range),
+                            kind: AccessKind::Write,
+                            usage: Usage::TransferDst,
+                            shader: 0,
+                            flags: 0,
+                        }],
+                        RecOp::Clear(Clear {
+                            res: t.id,
+                            value: v,
+                            aspects: aspect::COLOR,
+                            mip_base: 0,
+                            mip_count: 1,
+                            layer_base: 0,
+                            layer_count: 1,
+                            offset: 0,
+                            size: 0,
+                        }),
+                    );
+                    acc.fill(off, n, 0xff);
+                    self.dcc_cleared += 1;
+                }
             }
             if let Some((base, bytes, value)) = p.fill {
                 for &(pl, a) in &self.planes {
@@ -2021,6 +2456,32 @@ impl Lowering {
                     flags: 0,
                 });
             }
+            if p.heap {
+                for &(id, a, ti) in &heap_targets {
+                    let written_here = p.views.iter().any(|(w, _)| {
+                        let tv = &self.textures.views[*w];
+                        tv.storage
+                            && matches!(self.textures.images[tv.image].source, TexSource::Target(x) if x == ti)
+                    }) || p.targets.color.iter().flatten().chain(p.targets.depth.iter()).any(|x| *x == ti);
+                    if written_here {
+                        continue;
+                    }
+                    acc.push(Access {
+                        res: id,
+                        range: Range::Image(ImageRange {
+                            aspects: a,
+                            mip_base: 0,
+                            mip_count: 1,
+                            layer_base: 0,
+                            layer_count: 1,
+                        }),
+                        kind: AccessKind::Read,
+                        usage: Usage::Sampled,
+                        shader: sh,
+                        flags: 0,
+                    });
+                }
+            }
             let depth_att = p
                 .targets
                 .depth
@@ -2177,6 +2638,9 @@ impl Lowering {
             }
             out.ops += 1;
             needs.tags.push(p.tag);
+        }
+        for c in &contents[next_content..] {
+            emit_content(pi, ri, needs, &mut staging, &self.targets, c);
         }
         // Readbacks.
         for (k, (ti, a)) in std::mem::take(&mut self.readbacks).into_iter().enumerate() {

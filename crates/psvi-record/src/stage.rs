@@ -158,7 +158,8 @@ pub struct FrameIn<'a> {
 }
 
 enum JobKind {
-    Node,
+    /// Nodes `[node, end)` of one plan batch into one primary command buffer.
+    Nodes { end: u32 },
     Chunk { start: u32, end: u32, last: bool },
 }
 
@@ -331,10 +332,47 @@ impl<'c> RecordStage<'c> {
     }
 }
 
+/// Record slots of a plan: consecutive nodes of one plan batch share a primary command buffer
+/// up to about `split` GPU ops (the driver's per-buffer cost is paid per slot, not per node);
+/// a pass with more ops than that is split into secondary chunks.
 fn make_jobs(plan: &Plan, split: u32) -> Vec<Job> {
     let mut jobs = Vec::with_capacity(plan.nodes.len());
+    let batch_end = |i: u32| {
+        plan.batches
+            .iter()
+            .map(|b| b.node_end)
+            .find(|&e| i < e)
+            .unwrap_or(u32::MAX)
+    };
+    // The open run: (first node, batch end, GPU ops).
+    let mut run: Option<(u32, u32, u32)> = None;
+    let close = |run: &mut Option<(u32, u32, u32)>, end: u32, jobs: &mut Vec<Job>| {
+        if let Some((first, _, _)) = run.take() {
+            jobs.push(Job {
+                node: first,
+                kind: JobKind::Nodes { end },
+            });
+        }
+    };
     for (i, n) in plan.nodes.iter().enumerate() {
+        let i = i as u32;
         if n.kind == NodeKind::Pass && n.gpu_ops > split {
+            close(&mut run, i, &mut jobs);
+        } else {
+            let be = batch_end(i);
+            if let Some((_, rbe, ops)) = run
+                && (rbe != be || ops + n.gpu_ops > split)
+            {
+                close(&mut run, i, &mut jobs);
+            }
+            match run.as_mut() {
+                Some(r) => r.2 += n.gpu_ops,
+                None => run = Some((i, be, n.gpu_ops)),
+            }
+            continue;
+        }
+        let i = i as usize;
+        {
             let parts = n.gpu_ops.div_ceil(split);
             let len = n.ops_end - n.ops_start;
             let step = len.div_ceil(parts).max(1);
@@ -351,13 +389,9 @@ fn make_jobs(plan: &Plan, split: u32) -> Vec<Job> {
                 });
                 s = e;
             }
-        } else {
-            jobs.push(Job {
-                node: i as u32,
-                kind: JobKind::Node,
-            });
         }
     }
+    close(&mut run, plan.nodes.len() as u32, &mut jobs);
     jobs
 }
 
@@ -373,7 +407,7 @@ fn worker(
         let Some(job) = jobs.get(j) else { return };
         let t = Instant::now();
         let r = match job.kind {
-            JobKind::Node => record::record_node(refs, pool, job.node),
+            JobKind::Nodes { end } => record::record_nodes(refs, pool, job.node, end),
             JobKind::Chunk { start, end, .. } => {
                 record::record_chunk(refs, pool, job.node, start, end)
             }
@@ -417,9 +451,12 @@ fn submit_loop(
         report.worker_ns += out.ns;
         report.ops.add(&out.stats);
         let list = out.list?;
-        let node = job.node;
+        let node = match job.kind {
+            JobKind::Nodes { end } => end - 1,
+            JobKind::Chunk { .. } => job.node,
+        };
         match job.kind {
-            JobKind::Node => batch.push(list),
+            JobKind::Nodes { .. } => batch.push(list),
             JobKind::Chunk { last, .. } => {
                 chunks.push(list);
                 if !last {

@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use ash::vk;
 use psvi_backend::render::{
-    DeviceConfig, DeviceHalf, GpuDependentPolicy, LowerConfig, ModuleSource, OpIn, PipelineDesc,
+    Assist, TargetDecl, DeviceConfig, DeviceHalf, GpuDependentPolicy, LowerConfig, ModuleSource, OpIn, PipelineDesc,
     PipelineRequests, RegFacts, Renderer, SeedImage, Seeds,
 };
 use psvi_compile::service::{BuildMode, Compiler};
@@ -37,13 +37,29 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
 impl GuestRead for Mem<'_, '_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
         self.0.read(addr, out)
+    }
+    /// A range check against the map's reserved spans (no page is populated).
+    fn readable_len(&self, addr: u64, size: u64) -> u64 {
+        let mut end = addr;
+        for (s, n) in self.0.regions() {
+            if s <= end && end < s + n {
+                end = s + n;
+            } else if s > end {
+                break;
+            }
+            if end >= addr.saturating_add(size) {
+                break;
+            }
+        }
+        // Page granular, as the probing default.
+        size.min(end.saturating_sub(addr))
     }
 }
 
@@ -70,6 +86,7 @@ fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
         push_data_start_dword: i.push_data_start_dword,
         memory_offset_dword: i.memory_offset_dword,
         shader_data_dwords: i.shader_data_dwords,
+        dispatch_thread_dword: Some(i.dispatch_thread_dword),
         buffers: m
             .buffers()
             .iter()
@@ -145,7 +162,10 @@ impl PipelineRequests for Pipes {
                 psvi_firstpix::pipes::graphics_request(**key, rect)
             }
             PipelineDesc::Compute { module_id } => {
-                psvi_firstpix::pipes::compute_request(*module_id)
+                PipelineRequest::Compute {
+                module_id: *module_id,
+                translate: None,
+            }
             }
         };
         let mut v = self.reqs.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,6 +226,46 @@ struct TraceSeeds<'t> {
 }
 
 impl Seeds for TraceSeeds<'_> {
+    fn has_texture(&self, address: u64, width: u32, height: u32) -> bool {
+        let gold = self.trace.gold();
+        if !self.frame_mode
+            && gold.passes().iter().any(|p| {
+                p.pass < self.first_pass
+                    && p.kind == PassKind::Pass
+                    && p.targets.iter().any(|t| {
+                        t.guest_address == address
+                            && t.layout.width == width
+                            && t.layout.height == height
+                            && t.status == DataStatus::Ok
+                            && t.data.is_some()
+                            && t.aspect != Aspect::Stencil
+                    })
+            })
+        {
+            return true;
+        }
+        let q = ImageQuery {
+            width: Some(width),
+            height: Some(height),
+            ..Default::default()
+        };
+        gold.lookup(address, &q).iter().any(|m| {
+            if !m.mismatches.is_empty() {
+                return false;
+            }
+            let img = &gold.gpu_images()[m.index];
+            let f = vk::Format::from_raw(img.backing.format as i32);
+            let asp = if psvi_backend::render::tex::format_aspects(f) == psvi_record::aspect::COLOR
+            {
+                Aspect::Color
+            } else {
+                Aspect::Depth
+            };
+            img.subresource(asp, 0, 0)
+                .is_some_and(|s| s.status == DataStatus::Ok)
+        })
+    }
+
     fn texture(&self, address: u64, width: u32, height: u32) -> Option<SeedImage> {
         let gold = self.trace.gold();
         if !self.frame_mode {
@@ -321,6 +381,107 @@ impl Seeds for TraceSeeds<'_> {
     }
 }
 
+/// The offline shortcuts ([`Assist`]): late memory (the drive re-resolved GPU-dependent walks
+/// over frame-end memory and checked their modules), the oracle check (GPU rule 1: modules equal
+/// the reference's; ops the drive could not resolve completely are refused too, as in the
+/// harness) and the harness's pass semantics (a pass with a refused op is not rendered; its
+/// targets get the golden end images).
+struct ReplayAssist<'t> {
+    refuse: HashMap<u64, String>,
+    trace: &'t Trace,
+    chain: &'t [psvi_trace::gold::GoldenPass],
+    atomic: bool,
+}
+
+impl<'t> ReplayAssist<'t> {
+    fn new(
+        ops: &[psvi_firstpix::drive::PassOp],
+        oracle: &psvi_oracle::OracleDump,
+        facts: &dyn ModuleSource,
+        trace: &'t Trace,
+        chain: &'t [psvi_trace::gold::GoldenPass],
+        atomic: bool,
+    ) -> Self {
+        let mut refuse = HashMap::new();
+        for po in ops {
+            let (Some(seg), Some(lr)) = (&po.contract, &po.resolved) else {
+                continue;
+            };
+            let Some(w) = seg.ops.iter().find_map(|o| o.kind.shader_work()) else {
+                continue;
+            };
+            let why = if !po.stage_errors.is_empty() || !lr.unresolved.is_empty() {
+                Some(format!("unresolved {:?}", po.stage_errors))
+            } else if po.heap_requests.is_empty()
+                && w.stages.get(&seg.stages).iter().any(|sb| {
+                    sb.module
+                        .module_id
+                        .and_then(|m| facts.facts(m))
+                        .is_some_and(|f| f.uses_image_heap())
+                })
+            {
+                Some("image-heap module but no heap acquisition answered by the mirror".into())
+            } else {
+                let orec = &oracle.ops[po.ordinal as usize];
+                w.stages.get(&seg.stages).iter().find_map(|sb| {
+                    let i = usize::from(sb.slot.min(3));
+                    let sl = &orec.slots[i];
+                    let m = sb.module.module_id.unwrap_or(0);
+                    (sl.present() && sl.module_id != 0 && m != 0 && m != sl.module_id).then(|| {
+                        format!(
+                            "module mismatch slot {i}: {m:016x} vs reference {:016x}",
+                            sl.module_id
+                        )
+                    })
+                })
+            };
+            if let Some(w) = why {
+                refuse.insert(po.ordinal, w);
+            }
+        }
+        Self {
+            refuse,
+            trace,
+            chain,
+            atomic,
+        }
+    }
+}
+
+impl Assist for ReplayAssist<'_> {
+    fn check(&self, op: &OpIn<'_>) -> Option<String> {
+        self.refuse.get(&op.tag).cloned()
+    }
+    fn late_memory(&self) -> bool {
+        true
+    }
+    fn atomic_groups(&self) -> bool {
+        self.atomic
+    }
+    fn skipped_group(&self, group: u64) -> Vec<(TargetDecl, u8, Vec<u8>)> {
+        let Some(c) = self.chain.get(group as usize) else {
+            return Vec::new();
+        };
+        psvi_firstpix::gold::targets(c)
+            .into_iter()
+            .filter_map(|t| {
+                let g = psvi_firstpix::gold::expected(self.trace, &t)?;
+                Some((
+                    TargetDecl {
+                        address: t.guest_address,
+                        width: t.layout.width,
+                        height: t.layout.height,
+                        format: vk::Format::from_raw(t.view_format as i32),
+                        color: t.role == Role::Color,
+                    },
+                    plan_aspect(t.aspect),
+                    g.bytes.to_vec(),
+                ))
+            })
+            .collect()
+    }
+}
+
 fn plan_aspect(a: Aspect) -> u8 {
     match a {
         Aspect::Depth => psvi_record::aspect::DEPTH,
@@ -431,44 +592,6 @@ fn main() -> ExitCode {
             "device"
         }
     );
-    // ---- the harness's drive (scan + resolve, late memory; no image heap) ----
-    let t = Instant::now();
-    let driven = match psvi_firstpix::drive::drive(
-        &cap,
-        &oracle.ops,
-        ops_range.clone(),
-        &programs,
-        true,
-        None,
-        true,
-    ) {
-        Ok(d) => d,
-        Err(e) => return fail("drive", e.to_string()),
-    };
-    let drive_s = t.elapsed().as_secs_f64();
-    println!(
-        "drive: {:.1} s, {} ops resolved in the window",
-        drive_s,
-        driven.ops.len()
-    );
-    let mem = Mem(&driven.map);
-    let facts = StoreFacts {
-        store: programs.store(),
-        cache: RefCell::new(HashMap::new()),
-    };
-    let mut targets = Vec::new();
-    for c in &chain {
-        for t in psvi_firstpix::gold::targets(c) {
-            targets.push((c.pass, t));
-        }
-    }
-    let seeds = TraceSeeds {
-        trace: &trace,
-        targets: targets.clone(),
-        frame_mode: frame.is_some(),
-        first_pass: chain[0].pass,
-    };
-
     // ---- device ----
     let ctx = if no_gpu {
         None
@@ -517,6 +640,122 @@ fn main() -> ExitCode {
         .map(|i| i.profile.image_heap_capacity)
         .unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
 
+    // ---- image heap: set 1 and the slot arena first (its device addresses go into the walks'
+    // flattened SRTs); without a device an offline mirror with placeholder addresses ----
+    let (gpu_heap, mirror) = match &ctx {
+        Some(c) => match psvi_imageheap::GpuHeap::new(
+            c,
+            psvi_imageheap::HeapConfig {
+                capacity: heap_cap,
+                arena_bytes: 128 << 20,
+            },
+        ) {
+            Ok((h, arena)) => {
+                if h.capacity() != heap_cap {
+                    println!(
+                        "image heap: device capacity {} differs from the store's {heap_cap}",
+                        h.capacity()
+                    );
+                }
+                let m = psvi_imageheap::Mirror::new(
+                    Box::new(psvi_imageheap::mirror::TranslatorClassifier),
+                    Box::new(arena),
+                    h.capacity(),
+                );
+                (Some(h), m)
+            }
+            Err(e) => return fail("image heap", e.to_string()),
+        },
+        None => (None, psvi_imageheap::Mirror::offline()),
+    };
+    let mirror = Mutex::new(mirror);
+    let heap_batch_of = |ord: u64| {
+        chain
+            .iter()
+            .position(|c| c.ops().contains(&ord))
+            .unwrap_or(chain.len().saturating_sub(1)) as u64
+            + 1
+    };
+    // ---- the harness's drive (scan + resolve, late memory, the heap mirror's re-walks) ----
+    let t = Instant::now();
+    let mut driven = match psvi_firstpix::drive::drive(
+        &cap,
+        &oracle.ops,
+        ops_range.clone(),
+        &programs,
+        true,
+        Some(&psvi_firstpix::drive::HeapDrive {
+            mirror: &mirror,
+            batch_of: &heap_batch_of,
+        }),
+        true,
+    ) {
+        Ok(d) => d,
+        Err(e) => return fail("drive", e.to_string()),
+    };
+    let drive_s = t.elapsed().as_secs_f64();
+    println!(
+        "drive: {:.1} s, {} ops resolved in the window",
+        drive_s,
+        driven.ops.len()
+    );
+    for n in &driven.notes {
+        println!("  note: {n}");
+    }
+    // The drive's heap re-walk patched the slot addresses into the legacy output only: copy them
+    // into the contract segment (where resolve left its placeholder).
+    let fake_lo = psvi_resolve::heap::FAKE_SLOTS as u32;
+    let fake_hi = (psvi_resolve::heap::FAKE_SLOTS >> 32) as u32;
+    let mut patched_words = 0u64;
+    for po in driven.ops.iter_mut() {
+        let (Some(seg), Some(lr)) = (po.contract.as_mut(), po.resolved.as_ref()) else {
+            continue;
+        };
+        for i in 0..seg.stages.len() {
+            let sb = seg.stages[i];
+            let Some(l) = lr.stages.iter().find(|x| x.slot == sb.slot) else {
+                continue;
+            };
+            let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
+            let Some(w) = seg.words.get_mut(a..a + n) else {
+                continue;
+            };
+            for k in 0..n.saturating_sub(1) {
+                if w[k] == fake_lo && w[k + 1] == fake_hi && k + 1 < l.flat_srt.len() {
+                    w[k] = l.flat_srt[k];
+                    w[k + 1] = l.flat_srt[k + 1];
+                    patched_words += 2;
+                }
+            }
+        }
+    }
+    let heap_packets = std::mem::take(&mut driven.heap_packets);
+    println!(
+        "image heap: {} packets, {} slot words patched into contract segments",
+        heap_packets.len(),
+        patched_words
+    );
+    let mem = Mem(&driven.map);
+    let facts = StoreFacts {
+        store: programs.store(),
+        cache: RefCell::new(HashMap::new()),
+    };
+    let mut targets = Vec::new();
+    for c in &chain {
+        for t in psvi_firstpix::gold::targets(c) {
+            targets.push((c.pass, t));
+        }
+    }
+    let seeds = TraceSeeds {
+        trace: &trace,
+        targets: targets.clone(),
+        frame_mode: frame.is_some(),
+        first_pass: chain[0].pass,
+    };
+
+    let atomic = !flag("--op-refusals");
+    let repeat: u32 = arg("--repeat").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let heap_parts = RefCell::new(gpu_heap.map(|h| (h, mirror, heap_packets.clone())));
     let run = |pdev: Option<&Arc<psvi_pipeline::device::PipelineDevice>>| -> Result<bool, String> {
         let compiler = match pdev {
             Some(d) => {
@@ -565,8 +804,14 @@ fn main() -> ExitCode {
         let mut r = Renderer::new(
             LowerConfig {
                 gpu_dependent: GpuDependentPolicy::Render,
-                heap: false,
+                heap: true,
+                heap_budget: std::env::var("PSVI_HEAP_BUDGET_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(6144)
+                    << 20,
                 target_max_age: 8,
+                texture_cache: !flag("--no-texture-cache"),
             },
             device,
         );
@@ -577,14 +822,155 @@ fn main() -> ExitCode {
                 r.lower.hint_depth_block(&DbRegs::from_cx(|o| f.cx(o)));
             }
         }
+        // ---- offline hints (the harness sees the whole window at once) ----
+        // Render targets of the window (golden pass targets), declared before any op so heap
+        // elements and seeds can refer to them.
+        if frame.is_some() {
+            for (_, t) in &targets {
+                let color = t.role == Role::Color;
+                let fmt = vk::Format::from_raw(t.view_format as i32);
+                let _ = r.lower.ensure_target(
+                    t.guest_address,
+                    t.layout.width,
+                    t.layout.height,
+                    fmt,
+                    color,
+                );
+            }
+        }
+        // One arena copy per overlapping group of the window's buffer ranges.
+        {
+            let mut ranges: Vec<(u64, u64)> = driven
+                .ops
+                .iter()
+                .filter_map(|po| po.resolved.as_ref())
+                .flat_map(|r| r.stages.iter())
+                .flat_map(|sb| sb.buffers.iter())
+                .filter(|bb| bb.range.address != 0 && bb.range.bytes != 0)
+                .map(|bb| {
+                    (
+                        bb.range.address,
+                        bb.range.bytes.min(psvi_record::bind::buffer_cap(&bb.vsharp)),
+                    )
+                })
+                .collect();
+            let n = ranges.len();
+            let (k, bytes) = r.lower.reserve_ranges(&mut ranges, &mem);
+            println!("arena: {n} buffer ranges reserved as {k} disjoint copies ({} MiB)", bytes >> 20);
+        }
+        // Image-heap residency over every element of the window's packets.
+        r.lower.heap_hint_direct(
+            driven
+                .ops
+                .iter()
+                .filter_map(|po| po.resolved.as_ref())
+                .flat_map(|r| r.stages.iter())
+                .flat_map(|sb| sb.images.iter())
+                .map(|ib| ib.address),
+        );
+        if let Some(h) = r.lower.heap.as_mut() {
+            h.use_targets = frame.is_some();
+        }
+        let keys = psvi_replayd::render_heap::packet_keys(&heap_packets);
+        r.lower.heap_admit(&keys, &mem, &seeds);
+        if let Some(h) = &r.lower.heap {
+            let st = &h.stats;
+            println!(
+                "image heap residency: {} elements reached ({} packets): {} on targets, {} on textures ({:.1} MiB new, budget {} MiB), {} null; {:.1} ms",
+                st.admitted_keys,
+                heap_packets.len(),
+                st.on_target,
+                st.on_texture,
+                st.new_bytes as f64 / (1u64 << 20) as f64,
+                h.budget >> 20,
+                st.refused.values().sum::<u64>(),
+                st.admit_ns as f64 / 1e6
+            );
+            for (k, n) in &st.refused {
+                println!("  heap elements null: {n:6}  {k}");
+            }
+        }
+        // Heap slot (device): packets per unit in batch order. Unit-per-frame mode flushes
+        // early where a batch rewrites slot words an earlier batch of the unit uploaded.
+        let mut heap_flush_before: Vec<bool> = vec![false; chain.len()];
+        if per_frame {
+            let mut seen: HashMap<(u64, u32), u32> = HashMap::new();
+            for (ci, flag) in heap_flush_before.iter_mut().enumerate() {
+                let b = ci as u64 + 1;
+                let mut conflict = false;
+                for p in heap_packets.iter().filter(|p| p.batch == b) {
+                    for u in &p.uploads {
+                        for (k, w) in u.words.iter().enumerate() {
+                            if seen
+                                .get(&(u.address, u.offset_words + k as u32))
+                                .is_some_and(|o| o != w)
+                            {
+                                conflict = true;
+                            }
+                        }
+                    }
+                }
+                if conflict {
+                    *flag = true;
+                    seen.clear();
+                }
+                for p in heap_packets.iter().filter(|p| p.batch == b) {
+                    for u in &p.uploads {
+                        for (k, w) in u.words.iter().enumerate() {
+                            seen.insert((u.address, u.offset_words + k as u32), *w);
+                        }
+                    }
+                }
+            }
+        }
+        let heap_batch = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let mut heap_stats = None;
+        if let (Some(d), Some(h)) = (r.device.as_mut(), heap_parts.borrow_mut().take()) {
+            let mut rh = psvi_replayd::render_heap::ReplayHeap::new(h.0, h.1, h.2);
+            rh.batch = std::rc::Rc::clone(&heap_batch);
+            heap_stats = Some(std::rc::Rc::clone(&rh.stats));
+            d.set_heap_host(Box::new(rh));
+        }
         let chain_of = |ord: u64| chain.iter().position(|c| c.ops().contains(&ord));
+        let assist = ReplayAssist::new(&driven.ops, &oracle, &facts, &trace, &chain, atomic);
+        let mut skipped_passes = 0u32;
         let mut all_ok = true;
         let mut refused_ops = 0u32;
         let mut module_refusals = 0u32;
         let mut pending_cmp: Vec<(u32, GoldenTarget, u32)> = Vec::new();
-        let t_cpu = Instant::now();
+        if let Some(mut c) = psvi_replayd::perf::InstructionCounter::new() {
+            c.start();
+            let c = Arc::new(c);
+            r.meter = Some(Arc::new(move || c.read().unwrap_or(0)));
+        }
+        let mut t_cpu = Instant::now();
+        for it in 0..=repeat {
+        if it > 0 {
+            // Measurement repeat: the same window as the next frame (warm memory, persistent
+            // caches); counters restart.
+            r.begin_frame(frame.unwrap_or(0) + it);
+            r.stats = Default::default();
+            let mut ranges: Vec<(u64, u64)> = driven
+                .ops
+                .iter()
+                .filter_map(|po| po.resolved.as_ref())
+                .flat_map(|r| r.stages.iter())
+                .flat_map(|sb| sb.buffers.iter())
+                .map(|bb| (bb.range.address, bb.range.bytes.min(psvi_record::bind::buffer_cap(&bb.vsharp))))
+                .collect();
+            r.lower.reserve_ranges(&mut ranges, &mem);
+            skipped_passes = 0;
+            t_cpu = Instant::now();
+        }
         for (ci, c) in chain.iter().enumerate() {
-            let (mut p_ops, mut p_ref, mut p_first) = (0u32, 0u32, None::<String>);
+            if heap_flush_before[ci] && r.pending() > 0 {
+                let rep = r
+                    .flush_mem(&seeds, &pipes, &format!("before pass {} (heap slot rewrite)", c.pass), Some(&mem))
+                    .map_err(|e| e.to_string())?;
+                let _ = rep;
+            }
+            heap_batch.set(ci as u64 + 1);
+            let mut pass_inputs: Vec<OpIn<'_>> = Vec::new();
             for po in driven
                 .ops
                 .iter()
@@ -596,100 +982,39 @@ fn main() -> ExitCode {
                 let Some(rop) = seg.ops.iter().find(|o| o.kind.is_shader_work()) else {
                     continue;
                 };
-                if std::env::var_os("PSVI_RENDER_CMP_LEGACY").is_some()
-                    && let (Some(lr), Some(w)) = (&po.resolved, rop.kind.shader_work())
-                {
-                    for sb in w.stages.get(&seg.stages) {
-                        let v = psvi_record::bind::StageView::of(seg, sb);
-                        let Some(l) = lr.stages.iter().find(|x| x.slot == sb.slot) else {
-                            println!("  cmp op {} slot {}: no legacy stage", po.ordinal, sb.slot);
-                            continue;
-                        };
-                        let lb: Vec<_> = l
-                            .buffers
-                            .iter()
-                            .map(|b| (b.vsharp, b.range.address, b.range.bytes))
-                            .collect();
-                        let cb: Vec<_> = v
-                            .buffers
-                            .iter()
-                            .map(|b| (b.vsharp, b.range.address, b.range.bytes))
-                            .collect();
-                        let li: Vec<_> =
-                            l.images.iter().map(|b| (b.tsharp, b.dword_count)).collect();
-                        let ci: Vec<_> =
-                            v.images.iter().map(|b| (b.tsharp, b.dword_count)).collect();
-                        println!(
-                            "  cmp op {} slot {}: user_data {} buffers {} images {} samplers {} srt {} vres {} module {:?}/{:?}",
-                            po.ordinal,
-                            sb.slot,
-                            l.user_data == v.user_data,
-                            lb == cb,
-                            li == ci,
-                            l.samplers == v.samplers,
-                            l.flat_srt == v.flat_srt,
-                            l.vertex_resources == v.vertex_resources,
-                            l.module_id,
-                            sb.module.module_id
-                        );
-                    }
-                }
                 let regs = po.regs.as_ref().map(|f| RegFacts {
                     db: DbRegs::from_cx(|o| f.cx(o)),
                     index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
                     prim_type: f.uc(0x242) & 0x3f,
+                    dcc: RegFacts::dcc_from_cx(|o| f.cx(o)),
                 });
-                let inp = OpIn {
+                pass_inputs.push(OpIn {
                     tag: po.ordinal,
                     seg,
                     op: rop,
                     scan: &po.op,
                     regs: regs.unwrap_or_default(),
                     fill: po.uniform_fill,
-                };
-                // GPU rule 1: a stage whose module differs from the reference's is refused.
-                let orec = &oracle.ops[po.ordinal as usize];
-                let w = rop.kind.shader_work().copied();
-                let mismatch = w.and_then(|w| {
-                    w.stages.get(&seg.stages).iter().find_map(|sb| {
-                        let i = usize::from(sb.slot.min(3));
-                        let sl = &orec.slots[i];
-                        let m = sb.module.module_id.unwrap_or(0);
-                        (sl.present() && sl.module_id != 0 && m != 0 && m != sl.module_id).then(
-                            || format!("slot {i}: {m:016x} vs reference {:016x}", sl.module_id),
-                        )
-                    })
                 });
-                let res = match mismatch {
-                    Some(why) => {
-                        module_refusals += 1;
-                        Err(r.lower.refuse_host(&inp, format!("module mismatch {why}")))
-                    }
-                    None => r.push(&inp, &mem, &facts, &pipes, &seeds),
-                };
-                p_ops += 1;
-                if let Err(e) = &res {
-                    p_ref += 1;
-                    if p_first.is_none() {
-                        p_first = Some(format!("op {}: {e}", po.ordinal));
-                    }
-                }
-                if let Err(e) = res {
-                    refused_ops += 1;
-                    if refused_ops <= 30 {
-                        println!("  pass {} op {}: refused: {e}", c.pass, po.ordinal);
-                    }
-                }
             }
+            let o = r.push_group(ci as u64, &pass_inputs, &mem, &facts, &pipes, &seeds, &assist);
+            module_refusals += o.checks_failed;
+            refused_ops += o.refused;
+            if o.skipped {
+                skipped_passes += 1;
+            }
+            if it == 0 {
             println!(
-                "  pass {}: {} ops, {} refused{}",
+                "  pass {}: {} ops, {} refused{}{}",
                 c.pass,
-                p_ops,
-                p_ref,
-                p_first.map_or(String::new(), |f| format!(" (first: {f})"))
+                o.ops,
+                o.refused,
+                if o.skipped { ", SKIPPED (golden end images copied)" } else { "" },
+                o.first.map_or(String::new(), |f| format!(" (first: {f})"))
             );
+            }
             let last = ci + 1 == chain.len();
-            if compare.contains(&c.pass) {
+            if it == 0 && compare.contains(&c.pass) {
                 for t in psvi_firstpix::gold::targets(c) {
                     let color = t.role == Role::Color;
                     let fmt = vk::Format::from_raw(t.view_format as i32);
@@ -735,7 +1060,9 @@ fn main() -> ExitCode {
                 "pass {} (chain {ci}) oracle ops {}..={}",
                 c.pass, c.first_op, c.last_op
             );
-            let rep = r.flush(&seeds, &pipes, &label).map_err(|e| e.to_string())?;
+            let rep = r
+                .flush_mem(&seeds, &pipes, &label, Some(&mem))
+                .map_err(|e| e.to_string())?;
             if let Some(c) = &ctx {
                 let vram = c.memory_budget().device_local_usage();
                 if vram > VRAM_REFUSE {
@@ -831,6 +1158,7 @@ fn main() -> ExitCode {
                 pending_cmp.clear();
             }
         }
+        }
         let cpu_s = t_cpu.elapsed().as_secs_f64();
         let s = &r.stats;
         let ops = s.rendered_ops.max(1) as f64;
@@ -862,7 +1190,38 @@ fn main() -> ExitCode {
             s.record_ns as f64 / ops,
             cpu_s
         );
+        let ops_all = s.rendered_ops.max(1) as f64;
+        println!(
+            "CPU instructions/op (calling thread): lower {:.0}, unit build {:.0}, device setup {:.0}, plan {:.0}, record+submit {:.0}; record workers {:.0} ns/op",
+            s.lower_instr as f64 / ops_all,
+            s.build_instr as f64 / ops_all,
+            s.setup_instr as f64 / ops_all,
+            s.plan_instr as f64 / ops_all,
+            s.record_instr as f64 / ops_all,
+            s.record_worker_ns as f64 / ops_all
+        );
         println!("arena: {} KiB", r.lower.arena.bytes.len() / 1024);
+        println!("skipped passes (harness rule): {skipped_passes}");
+        if let Some(st) = &heap_stats {
+            let st = st.get();
+            println!(
+                "image heap slot: {} packets, {} new elements, {} KiB slot words in {} submits",
+                st.packets,
+                st.new_elements,
+                st.slot_upload_bytes / 1024,
+                st.slot_submits
+            );
+        }
+        if let Some(d) = &r.device {
+            println!(
+                "heap textures: {:.1} MiB uploaded in {} chunks, {:.1} ms, {} not resident (null): {:?}",
+                d.heap.uploaded_bytes as f64 / (1u64 << 20) as f64,
+                d.heap.upload_chunks,
+                d.heap.upload_ns as f64 / 1e6,
+                d.heap.failed.len(),
+                &d.heap.notes[..d.heap.notes.len().min(4)]
+            );
+        }
         for f in pipes
             .failed
             .lock()

@@ -88,6 +88,10 @@ pub struct BindFacts {
     pub push_data_start_dword: u32,
     pub memory_offset_dword: u32,
     pub shader_data_dwords: u32,
+    /// Shader-data dword of the dispatch thread extent (`dispatch_thread_dword`; `None`: the
+    /// module has none).
+    #[serde(default)]
+    pub dispatch_thread_dword: Option<u32>,
     pub buffers: Vec<BufferFact>,
     pub images: Vec<ImageFact>,
     pub samplers: Vec<SamplerFact>,

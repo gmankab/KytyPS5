@@ -110,6 +110,51 @@ impl Arena {
             .map(|(a, o)| o + (address - a))
     }
 
+    /// Copies the union of guest `ranges` (address, bytes; merged where they overlap or touch,
+    /// each clamped to readable memory by `readable`) before any op of a planning unit binds
+    /// them, so every later binding inside one of them shares one copy: GPU writes through one
+    /// binding reach every reader of the same bytes, and the page table maps each page to that
+    /// copy. Ranges already inside a copy are skipped; groups over `cap` are left to the
+    /// per-binding path. Returns (new copies, bytes).
+    pub fn reserve_union(
+        &mut self,
+        ranges: &mut [(u64, u64)],
+        cap: u64,
+        mut readable: impl FnMut(u64, u64) -> u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> (usize, u64) {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for &(a, n) in ranges.iter() {
+            if a == 0 || n == 0 {
+                continue;
+            }
+            let n = readable(a, n);
+            if n == 0 {
+                continue;
+            }
+            match merged.last_mut() {
+                Some((b, m)) if a <= *b + *m => *m = (*m).max(a + n - *b),
+                _ => merged.push((a, n)),
+            }
+        }
+        let (mut copies, mut bytes) = (0, 0);
+        let mut data = Vec::new();
+        for &(a, n) in &merged {
+            if n > cap || self.containing(a, n).is_some() {
+                continue;
+            }
+            data.clear();
+            data.resize(n as usize, 0);
+            if read(a, &mut data) {
+                self.put_guest(a, &data);
+                copies += 1;
+                bytes += n;
+            }
+        }
+        (copies, bytes)
+    }
+
     pub fn put_words(&mut self, w: &[u32]) -> (u64, u64) {
         let (off, dst) = self.put_zeroed(w.len() * 4);
         for (d, x) in dst.chunks_exact_mut(4).zip(w) {

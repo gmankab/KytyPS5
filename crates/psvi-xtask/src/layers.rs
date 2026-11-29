@@ -32,6 +32,7 @@ pub const LAYERS: &[(&str, u8)] = &[
     ("psvi-shc-translate", 0),
     ("psvi-shc-plan", 0),
     ("psvi-shc-spirv", 0),
+    ("psvi-walk", 0),
     // 1. Contracts
     ("psvi-ir", 1),
     ("psvi-host", 1),
@@ -175,27 +176,9 @@ pub const OPEN_VIOLATIONS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "psvi-record",
-        "psvi-compile",
-        "RECORD",
-        "take pipelines as handles from the backend (pipeline slots behind a trait / psvi-ir type), not from the compile crate",
-    ),
-    (
-        "psvi-record",
         "psvi-gputime",
         "RECORD",
         "timing categories / query pools handed in by psvi-backend",
-    ),
-    (
-        "psvi-record",
-        "psvi-plan",
-        "RECORD",
-        "use psvi_ir::plan::{input, output} (the plan types moved there)",
-    ),
-    (
-        "psvi-record",
-        "psvi-sync",
-        "RECORD",
-        "label scheduling belongs to submit/complete in psvi-backend (LabelTarget from PlanInput::label_of)",
     ),
     (
         "psvi-resolve",

@@ -23,8 +23,12 @@ use psvi_pipeline::layout::{
 use crate::input::{Desc, DescKind, ImageUseLayout};
 use crate::upload::Arena;
 
-/// Largest guest buffer copied into the arena (the reference clamps unbounded V#s to 256 MiB).
-pub const MAX_BUFFER: u64 = 64 << 20;
+/// Largest bounded guest buffer bound whole (the reference binds bounded V#s below 1 GiB).
+pub const MAX_BUFFER: u64 = 1 << 30;
+/// Largest union of overlapping bindings reserved as one arena copy.
+pub const MAX_UNION: u64 = 2 << 30;
+/// Cap of an unbounded V# (NUM_RECORDS all ones; the reference clamps those to 256 MiB).
+pub const MAX_UNBOUNDED: u64 = 256 << 20;
 const RUNTIME_STRIDE: u32 = 1 << 31;
 
 /// Plan-visible id of the upload arena.
@@ -40,6 +44,31 @@ pub const WHOLE: u64 = u64::MAX;
 /// Reads guest memory as of the op.
 pub trait GuestRead {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool;
+    /// `size` clamped to the readable prefix of guest memory at `addr` (page granular). The
+    /// default probes one byte per 4 KiB page; hosts with a mapping table answer with a range
+    /// check.
+    fn readable_len(&self, addr: u64, size: u64) -> u64 {
+        let mut ok = 0u64;
+        let mut probe = [0u8; 1];
+        while ok < size {
+            if !self.read(addr.wrapping_add(ok), &mut probe) {
+                break;
+            }
+            ok = ((addr.wrapping_add(ok)) & !0xfff)
+                .wrapping_add(0x1000)
+                .wrapping_sub(addr);
+        }
+        size.min(ok)
+    }
+}
+
+/// The byte cap of a binding of V# `v` (unbounded V#s get the larger cap).
+pub fn buffer_cap(v: &[u32; 4]) -> u64 {
+    if v[2] == u32::MAX {
+        MAX_UNBOUNDED
+    } else {
+        MAX_BUFFER
+    }
 }
 
 /// Why a stage cannot be bound.
@@ -165,19 +194,9 @@ fn binding_size(
     if !scalar && size != 0 && stride == 0 && oob == 2 {
         size = size.max(u64::from(b.max_byte_extent));
     }
-    size = size.min(MAX_BUFFER);
+    size = size.min(buffer_cap(v));
     // Clamp to readable guest memory (page granular).
-    let mut ok = 0u64;
-    let mut probe = [0u8; 1];
-    while ok < size {
-        if !mem.read(addr.wrapping_add(ok), &mut probe) {
-            break;
-        }
-        ok = ((addr.wrapping_add(ok)) & !0xfff)
-            .wrapping_add(0x1000)
-            .wrapping_sub(addr);
-    }
-    size.min(ok)
+    mem.readable_len(addr, size)
 }
 
 /// Materialises one stage.
@@ -186,6 +205,19 @@ pub fn stage_descs(
     m: &BindFacts,
     arena: &mut Arena,
     mem: &dyn GuestRead,
+) -> Result<StageDescs, BindError> {
+    stage_descs_with(sb, m, arena, mem, None)
+}
+
+/// [`stage_descs`] with the dispatch thread extent of a direct dispatch whose
+/// DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS is set (renderCompute.cpp `dispatch_threads_num`;
+/// zero otherwise): the translated program bounds its invocations by it.
+pub fn stage_descs_with(
+    sb: &StageView<'_>,
+    m: &BindFacts,
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    thread_dims: Option<[u32; 3]>,
 ) -> Result<StageDescs, BindError> {
     let stage = Stage::from_raw(m.stage).ok_or(BindError::Stage(m.stage))?;
     let counts = &m.descriptor_counts;
@@ -211,6 +243,14 @@ pub fn stage_descs(
     let stride_dw = mem_size + nbuf as usize;
     for w in shader_data.iter_mut().skip(mem_off) {
         *w = 0;
+    }
+    if let Some(td) = m.dispatch_thread_dword.filter(|t| *t != PUSH_NO_START) {
+        let dims = thread_dims.unwrap_or([0; 3]);
+        for (k, v) in dims.iter().enumerate() {
+            if let Some(w) = shader_data.get_mut(td as usize + k) {
+                *w = *v;
+            }
+        }
     }
 
     // ---- buffers (FindBuffers / RebindBuffers) ----
@@ -248,15 +288,22 @@ pub fn stage_descs(
             // Null binding: reads zero, drops writes (size word 0).
             continue;
         }
-        data.clear();
-        data.resize(size as usize, 0);
-        if !mem.read(bb.range.address, &mut data) {
-            out.notes.push(format!(
-                "slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable",
-                sb.slot, bb.range.address
-            ));
-        }
-        let (off, range, _) = arena.put_guest(bb.range.address, &data);
+        // A range inside an earlier copy shares its bytes: no guest read.
+        let (off, range) = match arena.find_guest(bb.range.address, size) {
+            Some(off) => (off, size.max(16).min(arena.bytes.len() as u64 - off)),
+            None => {
+                data.clear();
+                data.resize(size as usize, 0);
+                if !mem.read(bb.range.address, &mut data) {
+                    out.notes.push(format!(
+                        "slot {} buffer {i}: guest range {:#x}+{size:#x} unreadable",
+                        sb.slot, bb.range.address
+                    ));
+                }
+                let (off, range, _) = arena.put_guest(bb.range.address, &data);
+                (off, range)
+            }
+        };
         buf_desc[idx as usize] = Some((off, range));
         out.buffers.push(BoundBuffer {
             guest: bb.range.address,
@@ -500,6 +547,10 @@ pub fn vertex_buffers(
         }
         let size = size.min(MAX_BUFFER);
         let (off, bytes, guest) = match base {
+            Some(g) if g != 0 && size != 0 && arena.find_guest(g, size).is_some() => {
+                let o = arena.find_guest(g, size).unwrap_or(0);
+                (o, size.max(16).min(arena.bytes.len() as u64 - o), g)
+            }
             Some(g) if g != 0 && size != 0 => {
                 data.clear();
                 data.resize(size as usize, 0);

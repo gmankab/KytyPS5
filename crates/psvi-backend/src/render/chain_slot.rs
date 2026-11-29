@@ -85,7 +85,12 @@ impl<'c, 'a> ChainRender<'c, 'a> {
         );
         let r = self
             .renderer
-            .flush(self.host.seeds, self.host.pipelines, &label)
+            .flush_mem(
+                self.host.seeds,
+                self.host.pipelines,
+                &label,
+                Some(self.host.mem),
+            )
             .map_err(|e| Error::Stage {
                 stage: "render",
                 msg: e.to_string(),

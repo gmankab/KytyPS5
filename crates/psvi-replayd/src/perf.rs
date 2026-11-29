@@ -115,6 +115,31 @@ impl InstructionCounter {
         }
     }
 
+    /// Starts free-running counting (for [`Self::read`]).
+    pub fn start(&mut self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `fd` is our perf event fd; these ioctls take no argument.
+        unsafe {
+            libc::ioctl(self.fd, sys::IOC_RESET as _, 0);
+            libc::ioctl(self.fd, sys::IOC_ENABLE as _, 0);
+        }
+    }
+
+    /// The running instruction count since [`Self::start`] (counting continues).
+    pub fn read(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut count = 0u64;
+            // SAFETY: `fd` is our perf event fd; `read` writes 8 bytes into `count`.
+            let n = unsafe { libc::read(self.fd, (&mut count as *mut u64).cast(), 8) };
+            (n == 8).then_some(count)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     /// Instructions and cycles retired while `f` ran on this thread.
     pub fn measure<T>(&mut self, f: impl FnOnce() -> T) -> (T, Option<u64>, Option<u64>) {
         #[cfg(target_os = "linux")]

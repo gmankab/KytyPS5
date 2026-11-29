@@ -65,6 +65,54 @@ pub struct TexImage {
     pub cube: bool,
     pub regions: Vec<Region>,
     pub source: TexSource,
+    /// Contents uploaded by the device half outside the upload arena (image-heap textures:
+    /// residency bounded by the heap budget, not by the arena); `regions` then index into the
+    /// image's own linear bytes.
+    pub deferred: Option<Deferred>,
+}
+
+/// Where a deferred image's bytes come from.
+#[derive(Clone, Debug)]
+pub enum Deferred {
+    /// Guest memory, read (levels from `floor` up must be resident) and detiled at device time.
+    Guest {
+        key: psvi_desc::texture::ImageKey,
+        floor: u32,
+    },
+    /// Host-supplied bytes per region (seed images).
+    Bytes(Vec<(Region, Vec<u8>)>),
+    /// Detiled linear bytes (read and checked at lowering; `regions` index into them),
+    /// dropped once uploaded.
+    Linear(Vec<u8>),
+}
+
+impl TexImage {
+    /// Device bytes of the image's contents (heap budget accounting; the harness's rule).
+    pub fn bytes(&self) -> u64 {
+        if let Some(Deferred::Guest { key, .. }) = &self.deferred
+            && let Ok(d) = psvi_cache::textures::surface_of(key)
+            && let Ok(l) = psvi_detile::surface_layout(&d)
+        {
+            return l.linear().size;
+        }
+        let tb = u64::from(texel_bytes(self.format).unwrap_or(4));
+        let mut n = 0u64;
+        for l in 0..self.levels {
+            let w = u64::from((self.extent[0] >> l).max(1));
+            let h = u64::from((self.extent[1] >> l).max(1));
+            let d = u64::from((self.extent[2] >> l).max(1));
+            n += w * h * d * tb;
+        }
+        n * u64::from(self.layers.max(1))
+    }
+}
+
+/// What a heap element resolved to in the heap texture table.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapView {
+    pub view: usize,
+    /// Device bytes newly made resident for it (0: an image already present).
+    pub new_bytes: u64,
 }
 
 /// One view on a [`TexImage`].
@@ -99,6 +147,10 @@ pub trait Seeds {
     fn texture(&self, _address: u64, _width: u32, _height: u32) -> Option<SeedImage> {
         None
     }
+    /// Whether [`Self::texture`] has an image for this surface (cheap check).
+    fn has_texture(&self, address: u64, width: u32, height: u32) -> bool {
+        self.texture(address, width, height).is_some()
+    }
     /// Start contents of a render target's aspect (`aspect` one of the plan aspect bits).
     fn target_start(
         &self,
@@ -130,6 +182,16 @@ pub struct Textures {
     pub notes: Vec<String>,
     /// Targets some op binds as a storage image.
     pub target_storage: Vec<u32>,
+    /// Insertions into the identity maps, in order (undo of refused heap elements).
+    image_log: Vec<(ImageIdentity, usize)>,
+    view_log: Vec<(ViewIdentity, usize)>,
+    /// Guest textures keep their detiled bytes in the image (`Deferred::Linear`) instead of the
+    /// upload arena (the persistent texture cache).
+    pub linear: bool,
+    /// Images `[0, frozen)` exist on the device already; `frozen_storage[i]`: created with
+    /// storage usage.
+    pub frozen: usize,
+    pub frozen_storage: Vec<bool>,
 }
 
 fn aspect_of(f: vk::Format) -> u8 {
@@ -218,6 +280,10 @@ impl Textures {
         self.view_by_key.clear();
         self.notes.clear();
         self.target_storage.clear();
+        self.image_log.clear();
+        self.view_log.clear();
+        self.frozen = 0;
+        self.frozen_storage.clear();
     }
 
     fn view_for(
@@ -228,6 +294,29 @@ impl Textures {
         mip: Option<u32>,
         atomic: Option<vk::Format>,
     ) -> usize {
+        // An image already created on the device (an earlier unit of the frame) that a storage
+        // binding needs differently (storage usage, the colour twin of a depth format): a fresh
+        // image of the same contents takes over its identity.
+        let mut image = image;
+        if storage
+            && image < self.frozen
+            && !matches!(
+                self.images[image].source,
+                TexSource::Target(_) | TexSource::TargetCopy(_)
+            )
+            && (!self.frozen_storage.get(image).copied().unwrap_or(false)
+                || self.images[image].aspect != aspect::COLOR)
+        {
+            let copy = self.images[image].clone();
+            self.images.push(copy);
+            let n = self.images.len() - 1;
+            for v in self.image_by_key.values_mut() {
+                if *v == image {
+                    *v = n;
+                }
+            }
+            image = n;
+        }
         // Depth formats have no storage usage: a depth texture bound as a storage image is held
         // in the equivalent colour format (same texel bytes; uploads are byte copies).
         if storage
@@ -267,6 +356,7 @@ impl Textures {
             base += m.min(count.saturating_sub(1));
             count = 1;
         }
+        // Deferred heap images may change aspect later (depth views): views follow the image.
         base = base.min(img.levels.saturating_sub(1));
         count = count.clamp(1, img.levels.saturating_sub(base).max(1));
         let base_layer = v.base_layer.min(img.layers.saturating_sub(1));
@@ -306,7 +396,40 @@ impl Textures {
             storage,
         });
         self.view_by_key.insert(key, i);
+        self.view_log.push((key, i));
         i
+    }
+
+    /// The guest address and extent a T# binding shows (`None`: null or undecodable).
+    pub fn binding_surface(req: &ImageReq) -> Option<(u64, u32, u32)> {
+        let d = TextureDescriptor::decode(&req.tsharp, req.dword_count);
+        if d.is_null() {
+            return None;
+        }
+        let b = d.binding(TextureUsage::default()).ok()?;
+        Some((b.image.address, b.image.width, b.image.height))
+    }
+
+    /// Whether this table holds an image for a guest surface (any T# range).
+    pub fn has_surface(&self, address: u64, width: u32, height: u32) -> bool {
+        self.image_by_key
+            .keys()
+            .any(|k| k.0 == address && k.2 == width && k.3 == height)
+    }
+
+    /// Forgets the images whose guest bytes overlap `[lo, hi)` (their memory changed): the next
+    /// binding reads them again. The device objects stay until the table is dropped.
+    pub fn invalidate(&mut self, lo: u64, hi: u64) -> usize {
+        let hit: std::collections::HashSet<usize> = self
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.address < hi && lo < t.address + t.bytes().max(1))
+            .map(|(i, _)| i)
+            .collect();
+        self.image_by_key.retain(|_, i| !hit.contains(i));
+        self.view_by_key.retain(|k, _| !hit.contains(&k.0));
+        hit.len()
     }
 
     /// Materialises one image binding; returns the view index. `targets`: the renderer's
@@ -360,7 +483,151 @@ impl Textures {
             targets,
             rendering,
             seeds,
+            false,
         )
+    }
+
+    /// An image-heap element: the T# seen through its root's dimension (`TextureViewInfo`,
+    /// descriptors.cpp:378-433: 3D -> 3D view; 1D/2D/MSAA -> 2D view of layer BASE_ARRAY;
+    /// arrays -> 2D-array view from BASE_ARRAY), sampled view format, no skip-degamma.
+    /// Depth-compare elements need a depth image: a render target (or a seed depth image);
+    /// CPU-written textures are held in the depth format of the same texel size. New contents are
+    /// deferred. `budget_left`: bytes that may still be made resident (`Err` when the element
+    /// needs more). The offline harness's rule, unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heap_element(
+        &mut self,
+        key: &super::heap::HeapKey,
+        arena: &mut Arena,
+        mem: &dyn GuestRead,
+        targets: &[TargetRef],
+        seeds: &dyn Seeds,
+        budget_left: u64,
+    ) -> Result<HeapView, String> {
+        let td = TextureDescriptor::decode(&key.dwords, if key.r128 { 4 } else { 8 });
+        if td.is_null() {
+            return Err("null descriptor".into());
+        }
+        let mut b = td
+            .binding(TextureUsage::default())
+            .map_err(|e| format!("{e:?}"))?;
+        let layers = b.image.layers;
+        let base = u32::from(td.base_array);
+        match key.dimension {
+            4 => {
+                b.view.view_type = psvi_desc::texture::ViewType::D3;
+                b.view.base_layer = 0;
+                b.view.layer_count = 1;
+            }
+            2 | 5 | 7 => {
+                b.view.view_type = psvi_desc::texture::ViewType::D2Array;
+                b.view.base_layer = base;
+                b.view.layer_count = layers.saturating_sub(base).max(1);
+            }
+            _ => {
+                b.view.view_type = psvi_desc::texture::ViewType::D2;
+                b.view.base_layer = base;
+                b.view.layer_count = 1;
+            }
+        }
+        let n0 = self.images.len();
+        let logs = (self.image_log.len(), self.view_log.len());
+        let v = self.materialise(
+            &b,
+            TextureUsage::default(),
+            false,
+            None,
+            None,
+            arena,
+            mem,
+            targets,
+            &[],
+            seeds,
+            true,
+        )?;
+        let ii = self.views[v].image;
+        let depth = self.images[ii].aspect != aspect::COLOR;
+        if key.depth_view && !depth {
+            let dfmt = match self.images[ii].format {
+                vk::Format::R32_SFLOAT => Some(vk::Format::D32_SFLOAT),
+                vk::Format::R16_UNORM => Some(vk::Format::D16_UNORM),
+                _ => None,
+            };
+            match dfmt {
+                Some(f) if ii >= n0 && self.images[ii].deferred.is_some() => {
+                    self.images[ii].format = f;
+                    self.images[ii].aspect = aspect::DEPTH;
+                    for tv in self.views.iter_mut().filter(|w| w.image == ii) {
+                        tv.format = f;
+                        tv.swizzle = vk::ComponentMapping::default();
+                    }
+                }
+                Some(f) if self.images[ii].deferred.is_some() => {
+                    let mut img = self.images[ii].clone();
+                    img.format = f;
+                    img.aspect = aspect::DEPTH;
+                    self.images.push(img);
+                    let mut tv = self.views[v];
+                    tv.image = self.images.len() - 1;
+                    tv.format = f;
+                    tv.swizzle = vk::ComponentMapping::default();
+                    self.views.push(tv);
+                    let nv = self.views.len() - 1;
+                    let new_bytes = self.images[self.images.len() - 1].bytes();
+                    if new_bytes > budget_left {
+                        self.views.pop();
+                        self.images.pop();
+                        return Err("over the heap residency budget".into());
+                    }
+                    return Ok(HeapView {
+                        view: nv,
+                        new_bytes,
+                    });
+                }
+                _ => {
+                    let f0 = self.images[ii].format;
+                    self.drop_new_images(n0, logs);
+                    return Err(format!(
+                        "depth-compare element of a colour image ({f0:?}, not a deferred texture)"
+                    ));
+                }
+            }
+        }
+        let new_bytes: u64 = self.images[n0..].iter().map(TexImage::bytes).sum();
+        if new_bytes > budget_left {
+            self.drop_new_images(n0, logs);
+            return Err("over the heap residency budget".into());
+        }
+        Ok(HeapView { view: v, new_bytes })
+    }
+
+    /// Removes images (and their views) created since `n0` (a refused element); `logs`: the
+    /// identity-map log lengths at `n0` (only entries inserted since then are undone).
+    fn drop_new_images(&mut self, n0: usize, logs: (usize, usize)) {
+        if self.images.len() <= n0 {
+            return;
+        }
+        self.images.truncate(n0);
+        let first_bad = self
+            .views
+            .iter()
+            .position(|v| v.image >= n0)
+            .unwrap_or(self.views.len());
+        self.views.truncate(first_bad);
+        for (k, i) in self.image_log.drain(logs.0.min(self.image_log.len())..).collect::<Vec<_>>() {
+            if i >= n0 && self.image_by_key.get(&k) == Some(&i) {
+                self.image_by_key.remove(&k);
+            } else if i < n0 {
+                self.image_log.push((k, i));
+            }
+        }
+        for (k, i) in self.view_log.drain(logs.1.min(self.view_log.len())..).collect::<Vec<_>>() {
+            if i >= first_bad && self.view_by_key.get(&k) == Some(&i) {
+                self.view_by_key.remove(&k);
+            } else if i < first_bad {
+                self.view_log.push((k, i));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -376,6 +643,7 @@ impl Textures {
         targets: &[TargetRef],
         rendering: &[u32],
         seeds: &dyn Seeds,
+        defer: bool,
     ) -> Result<usize, String> {
         let k = b.image;
         let ikey = (k.address, 0, k.width, k.height, k.levels, k.layers);
@@ -385,6 +653,47 @@ impl Textures {
                 && self.images[i].aspect != aspect::COLOR)
         {
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
+        }
+        // Heap textures: one image per guest surface whatever layer/level range a T# shows
+        // (cascades select slices through LAST_ARRAY): an earlier deferred image of the same
+        // surface grows to the larger range.
+        if defer
+            && let Some(i) = self.images.iter().position(|t| {
+                t.address == k.address
+                    && t.extent[0] == k.width
+                    && t.extent[1] == k.height
+                    && t.aspect == aspect::COLOR
+                    && matches!(t.deferred, Some(Deferred::Guest { .. }))
+            })
+        {
+            if let Some(Deferred::Guest { key, floor }) = self.images[i].deferred.clone()
+                && key.format == k.format
+                && key.tile_mode == k.tile_mode
+                && key.dim == k.dim
+                && (k.layers > key.layers || k.levels > key.levels)
+            {
+                let mut grown = key;
+                grown.layers = key.layers.max(k.layers);
+                grown.levels = key.levels.max(k.levels);
+                if let Ok(t) = self.guest_texture(&grown, floor, arena, mem, true) {
+                    let keep_fmt = self.images[i].format;
+                    let keep_aspect = self.images[i].aspect;
+                    self.images[i] = TexImage {
+                        format: keep_fmt,
+                        aspect: keep_aspect,
+                        ..t
+                    };
+                }
+            }
+            if let Some(Deferred::Guest { key, .. }) = &self.images[i].deferred
+                && key.format == k.format
+                && key.layers >= k.layers
+                && key.levels >= k.levels
+            {
+                self.image_by_key.insert(ikey, i);
+        self.image_log.push((ikey, i));
+                return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
+            }
         }
         // 0. A render target at the address.
         if let Some((ti, t)) = targets
@@ -432,22 +741,28 @@ impl Textures {
                 cube: false,
                 regions: Vec::new(),
                 source,
+                deferred: None,
             });
             self.image_by_key.insert(ikey2, i);
+        self.image_log.push((ikey2, i));
             return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
         }
         // 1. A seed image (GPU-written texture not rendered by this run).
         let ti = if let Some(s) = seeds.texture(k.address, k.width, k.height) {
             let mut regions = Vec::new();
-            for (l, (base_layer, layers, extent, bytes)) in s.levels.iter().enumerate() {
-                let off = arena.put(bytes).0;
-                regions.push(Region {
-                    arena_offset: off,
+            let mut blobs = Vec::new();
+            for (l, (base_layer, layers, extent, bytes)) in s.levels.into_iter().enumerate() {
+                let r = Region {
+                    arena_offset: if defer { 0 } else { arena.put(&bytes).0 },
                     mip: l as u32,
-                    layer: *base_layer,
-                    layers: (*layers).max(1),
-                    extent: *extent,
-                });
+                    layer: base_layer,
+                    layers: layers.max(1),
+                    extent,
+                };
+                regions.push(r);
+                if defer {
+                    blobs.push((r, bytes));
+                }
             }
             TexImage {
                 address: k.address,
@@ -460,14 +775,22 @@ impl Textures {
                 cube: s.layers >= 6 && s.layers % 6 == 0 && s.extent[0] == s.extent[1],
                 regions,
                 source: TexSource::Seed,
+                deferred: defer.then_some(Deferred::Bytes(blobs)),
             }
         } else {
             // 2. CPU-written: detile guest memory.
-            self.guest_texture(&k, b.view.base_level + b.view.min_lod / 256, arena, mem)?
+            self.guest_texture(
+                &k,
+                b.view.base_level + b.view.min_lod / 256,
+                arena,
+                mem,
+                defer,
+            )?
         };
         let i = self.images.len();
         self.images.push(ti);
         self.image_by_key.insert(ikey, i);
+        self.image_log.push((ikey, i));
         Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic))
     }
 
@@ -514,7 +837,9 @@ impl Textures {
             6 => (vk::ImageViewType::TYPE_3D, 1, true),
             _ => (vk::ImageViewType::TYPE_2D, 1, false),
         };
-        let key = (0u64, format.as_raw(), 1, 1, dim, 0);
+        // Storage nulls get an image of their own (created with storage usage; a sampled null
+        // image may exist on the device already).
+        let key = (0u64, format.as_raw(), 1, 1, dim, u32::from(req.storage));
         let image = match self.image_by_key.get(&key) {
             Some(&i) => i,
             None => {
@@ -530,8 +855,10 @@ impl Textures {
                     cube: false,
                     regions: Vec::new(),
                     source: TexSource::Null,
+                    deferred: None,
                 });
                 self.image_by_key.insert(key, i);
+        self.image_log.push((key, i));
                 i
             }
         };
@@ -556,6 +883,7 @@ impl Textures {
         base_level: u32,
         arena: &mut Arena,
         mem: &dyn GuestRead,
+        defer: bool,
     ) -> Result<TexImage, String> {
         let host = texture_host_format(k.format);
         if host.conversion == Conversion::Unsupported
@@ -591,6 +919,35 @@ impl Textures {
             ));
         }
         let floor = base_level.min(k.levels.saturating_sub(1));
+        if defer {
+            let regions = psvi_cache::textures::copy_regions(&layout, vk::ImageAspectFlags::COLOR)
+                .iter()
+                .map(|r| Region {
+                    arena_offset: r.buffer_offset,
+                    mip: r.image_subresource.mip_level,
+                    layer: 0,
+                    layers: r.image_subresource.layer_count,
+                    extent: [
+                        r.image_extent.width,
+                        r.image_extent.height,
+                        r.image_extent.depth,
+                    ],
+                })
+                .collect();
+            return Ok(TexImage {
+                address: k.address,
+                format: host.format,
+                aspect: aspect::COLOR,
+                volume: desc.volume,
+                extent: [k.width, k.height, k.depth.max(1)],
+                levels: k.levels,
+                layers: k.layers,
+                cube: !desc.volume && k.layers >= 6 && k.layers % 6 == 0 && k.width == k.height,
+                regions,
+                source: TexSource::Guest,
+                deferred: Some(Deferred::Guest { key: *k, floor }),
+            });
+        }
         let (guest, missing) =
             psvi_cache::textures::read_resident(&layout, k.address, floor, |a, out| {
                 mem.read(a, out)
@@ -603,7 +960,13 @@ impl Textures {
             ));
         }
         let lin = layout.linear();
-        let (base, dst) = arena.put_zeroed(lin.size as usize);
+        let mut linear = Vec::new();
+        let (base, dst) = if self.linear {
+            linear.resize(lin.size as usize, 0u8);
+            (0, &mut linear[..])
+        } else {
+            arena.put_zeroed(lin.size as usize)
+        };
         psvi_detile::CpuDetiler::default()
             .detile(&layout, &guest, dst)
             .map_err(|e| format!("texture {:#x} detile: {e}", k.address))?;
@@ -632,6 +995,7 @@ impl Textures {
             cube: !desc.volume && k.layers >= 6 && k.layers % 6 == 0 && k.width == k.height,
             regions,
             source: TexSource::Guest,
+            deferred: self.linear.then_some(Deferred::Linear(linear)),
         })
     }
 
