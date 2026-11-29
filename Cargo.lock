@@ -519,6 +519,7 @@ dependencies = [
  "psvi-detile",
  "psvi-gputime",
  "psvi-guestmap",
+ "psvi-imageheap",
  "psvi-ir",
  "psvi-oracle",
  "psvi-pipeline",

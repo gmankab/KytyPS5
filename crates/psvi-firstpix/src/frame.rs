@@ -36,7 +36,7 @@ use crate::gold::{self, StartSource};
 use crate::modules::Modules;
 use crate::pipes::{self, Pipes};
 use crate::report::{self, TargetResult};
-use crate::tex::{TexSource, Textures};
+use crate::tex::{Deferred, Region, TexSource, Textures};
 use crate::{Error, safety};
 
 /// Run settings.
@@ -297,6 +297,99 @@ pub fn run(
         return Err(Error::Input("pass has no readable targets".into()));
     }
 
+    // ---- device first: the image heap's slot-word arena (a device address) goes into the
+    // walks' flattened SRTs. `--no-gpu`: an offline mirror with placeholder addresses. ----
+    let store_path = psvi_shader::files::store_file(&programs_dir()?)
+        .ok_or_else(|| Error::Input("no .shaders file".into()))?;
+    let store_info =
+        psvi_shader::Store::open(&store_path).map_err(|e| Error::Stage(format!("store: {e}")))?;
+    let heap_cap = store_info
+        .info()
+        .map(|i| i.profile.image_heap_capacity)
+        .unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
+    let mut store2 = Some(store_info);
+    let dev: Option<Context> = if cfg.no_gpu {
+        store2 = None;
+        None
+    } else {
+        if cfg.real_gpu {
+            let h = safety::kernel_hits();
+            if !h.is_empty() {
+                return Err(Error::Stage(format!(
+                    "kernel log reports GPU trouble before the run, not starting: {h:?}"
+                )));
+            }
+        }
+        // Robust buffer/image access as the reference's device enables it (out-of-range reads
+        // give zero, e.g. page-table entries past the table this harness sizes to the frame's
+        // pages).
+        let ctx = Context::with_options(
+            &ContextConfig {
+                app_name: "psvi-firstpix".into(),
+                policy: if cfg.real_gpu {
+                    DevicePolicy::RealGpuIfAllowed
+                } else {
+                    DevicePolicy::CpuOnly
+                },
+                validation: cfg.validation,
+                print_validation: true,
+                sync_validation: false,
+            },
+            &psvi_vk::DeviceOptions {
+                robust_buffer_access2: true,
+                robust_image_access2: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
+        rep.line(format!(
+            "device: {} ({}), validation {}, mesh shaders {}",
+            ctx.caps().device_name,
+            ctx.caps().driver_name,
+            cfg.validation,
+            ctx.mesh_shader().is_some()
+        ));
+        if cfg.real_gpu && ctx.caps().is_cpu {
+            return Err(Error::Stage(
+                "real GPU requested but a CPU device was selected (PSVI_ALLOW_REAL_GPU=1?)".into(),
+            ));
+        }
+        Some(ctx)
+    };
+    let (mut gpu_heap, mirror) = match &dev {
+        Some(ctx) => {
+            let (h, arena) = psvi_imageheap::GpuHeap::new(
+                ctx,
+                psvi_imageheap::HeapConfig {
+                    capacity: heap_cap,
+                    arena_bytes: 128 << 20,
+                },
+            )
+            .map_err(|e| Error::Stage(format!("image heap: {e}")))?;
+            if h.capacity() != heap_cap {
+                rep.line(format!(
+                    "image heap: device capacity {} differs from the store's {heap_cap}: heap pipelines would not be layout-compatible",
+                    h.capacity()
+                ));
+            }
+            let m = psvi_imageheap::Mirror::new(
+                Box::new(psvi_imageheap::mirror::TranslatorClassifier),
+                Box::new(arena),
+                h.capacity(),
+            );
+            (Some(h), m)
+        }
+        None => (None, psvi_imageheap::Mirror::offline()),
+    };
+    let mirror = std::sync::Mutex::new(mirror);
+    let heap_batch_of = |ord: u64| {
+        chain
+            .iter()
+            .position(|c| c.ops().contains(&ord))
+            .unwrap_or(chain.len().saturating_sub(1)) as u64
+            + 1
+    };
+
     // ---- scan + resolve ----
     let t = Instant::now();
     if chain.len() > 1 {
@@ -315,6 +408,10 @@ pub fn run(
         chain_ops.clone(),
         programs,
         cfg.resolve_prefix,
+        Some(&crate::drive::HeapDrive {
+            mirror: &mirror,
+            batch_of: &heap_batch_of,
+        }),
     )?;
     rep.line(format!(
         "scan + resolve: {:.1} s ({} scan ops; {} pass ops resolved, {} earlier ops resolved)",
@@ -465,6 +562,22 @@ pub fn run(
         writes_memory: bool,
         /// (stage slot, program hash, module id) of every stage.
         modules: Vec<(u8, u64, u64)>,
+        /// Samples through the image heap (set 1).
+        heap: bool,
+        /// DB_RENDER_CONTROL depth/stencil clear: (aspects, depth value, stencil value). The
+        /// reference turns such a draw's attachment load into a clear (renderDraw.cpp:563-633,
+        /// depthRenderTarget.cpp:304-312); the draw itself writes no depth.
+        db_clear: Option<(u8, f32, u32)>,
+        /// DB_DEPTH_CLEAR / DB_STENCIL_CLEAR at the draw.
+        db_values: (f32, u32),
+        /// Draws: the depth target's HTile (address, stencil compressed) when HTile is on.
+        htile: Option<(u64, bool)>,
+        /// Some stage uses bitwise XOR (the reference never treats such a dispatch as a clear).
+        xor: bool,
+        /// Dispatches: a proven uniform buffer fill (base, bytes, value).
+        fill: Option<(u64, u64, u32)>,
+        /// Draws: guest bases of the depth and stencil planes (DB_Z/STENCIL_READ_BASE).
+        planes: (u64, u64),
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
@@ -476,6 +589,83 @@ pub fn run(
         }
     }
     let mut textures = Textures::default();
+    // ---- image heap residency: every element the frame's views reach gets a texture of the
+    // run (targets: their device image; others: a deferred upload) under a byte budget, in
+    // table order after the run's targets (they cost nothing); the rest reads the null image
+    // and is counted. ----
+    let heap_budget: u64 = std::env::var("PSVI_HEAP_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(6144)
+        << 20;
+    let mut heap_views: std::collections::HashMap<
+        psvi_imageheap::ElementKey,
+        Result<usize, String>,
+    > = std::collections::HashMap::new();
+    {
+        let t0 = Instant::now();
+        let mut keys: Vec<psvi_imageheap::ElementKey> = Vec::new();
+        for pk in &driven.heap_packets {
+            for e in &pk.new_elements {
+                keys.push(e.key);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|k| seen.insert(*k));
+        // Run targets first, then table order.
+        let is_target =
+            |k: &psvi_imageheap::ElementKey| trefs.iter().any(|t| t.address == k.address());
+        keys.sort_by_key(|k| !is_target(k));
+        let mut used = 0u64;
+        let (mut on_target, mut on_texture) = (0u32, 0u32);
+        let mut refused: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        let last_pass = chain.last().map_or(cfg.pass, |c| c.pass);
+        for k in &keys {
+            let r = textures.heap_element(
+                k,
+                trace,
+                last_pass,
+                &mut arena,
+                &mem,
+                &trefs,
+                cfg.frame.is_some(),
+                heap_budget.saturating_sub(used),
+            );
+            match &r {
+                Ok(h) => {
+                    used += h.new_bytes;
+                    if matches!(
+                        textures.images[textures.views[h.view].image].source,
+                        TexSource::Target(_)
+                    ) {
+                        on_target += 1;
+                    } else {
+                        on_texture += 1;
+                    }
+                }
+                Err(e) => {
+                    let cat: String = e.split(':').next().unwrap_or("").chars().take(80).collect();
+                    *refused.entry(cat).or_default() += 1;
+                }
+            }
+            heap_views.insert(*k, r.map(|h| h.view));
+        }
+        if !keys.is_empty() {
+            rep.line(format!(
+                "image heap residency: {} elements reached ({} packets): {on_target} on run targets, {on_texture} on textures ({:.1} MiB new, budget {} MiB), {} null; {:.1} ms",
+                keys.len(),
+                driven.heap_packets.len(),
+                used as f64 / (1u64 << 20) as f64,
+                heap_budget >> 20,
+                refused.values().sum::<u32>(),
+                t0.elapsed().as_secs_f64() * 1e3
+            ));
+            for (k, n) in &refused {
+                rep.line(format!("  heap elements null: {n:6}  {k}"));
+            }
+        }
+    }
     let mut preps: Vec<Prep> = Vec::new();
     let mut guard_slots: u32 = 0;
     // Frame mode: chain passes that cannot run (first reason); their targets come from golden.
@@ -518,6 +708,8 @@ pub fn run(
             let mut push = vec![0u32; 32];
             let mut any_push = false;
             let mut page_table = false;
+            let mut uses_heap = false;
+            let mut any_xor = false;
             let mut addr_writes = false;
             let mut stage_mods: Vec<(u8, u64, u64)> = Vec::new();
             let mut buffers = Vec::new();
@@ -547,11 +739,17 @@ pub fn run(
                     )));
                 }
                 if m.info.info_flags & (1 << 7) != 0 {
-                    return Err(Error::Stage(format!(
-                        "op {} slot {}: image heap (bindless T# table, set 1) not wired",
-                        po.ordinal, sb.slot
-                    )));
+                    // Image heap: set 1 and the slot words (addresses patched into the flattened
+                    // SRT by the drive's mirror re-walk).
+                    if po.heap_requests.is_empty() {
+                        return Err(Error::Stage(format!(
+                            "op {} slot {}: image-heap module but no heap acquisition answered by the mirror",
+                            po.ordinal, sb.slot
+                        )));
+                    }
+                    uses_heap = true;
                 }
+                any_xor |= m.info.info_flags & 1 != 0;
                 if m.info.mesh_task != 0 {
                     return Err(Error::Stage(format!(
                         "op {} slot {}: module needs the task shader (refused: no task shaders)",
@@ -698,6 +896,57 @@ pub fn run(
                 _ => None,
             };
             let mut cdyn = cdraw.map(|(seg, ds)| crate::contract::dynamic(seg, &ds.dynamic));
+            // DB_RENDER_CONTROL (CX 0x000) bits 0/1, DB_STENCIL_CLEAR (0x00A), DB_DEPTH_CLEAR (0x00B).
+            let db_clear = match (&po.op, po.regs.as_ref()) {
+                (Op::Draw(_), Some(regs)) => {
+                    let rc = regs.cx(0x000);
+                    let mut a = 0u8;
+                    if rc & 1 != 0 {
+                        a |= aspect::DEPTH;
+                    }
+                    if rc & 2 != 0 {
+                        a |= aspect::STENCIL;
+                    }
+                    (a != 0).then(|| (a, f32::from_bits(regs.cx(0x00B)), regs.cx(0x00A) & 0xff))
+                }
+                _ => None,
+            };
+            if let (Op::Draw(_), Some(r)) = (&po.op, po.regs.as_ref()) {
+                rep.line(format!(
+                    "  op {} db: render control {:#x} depth control {:#x} z info {:#x} stencil info {:#x} htile base {:#x}/{:#x} clear depth {} stencil {}",
+                    po.ordinal,
+                    r.cx(0x000),
+                    r.cx(0x200),
+                    r.cx(0x010),
+                    r.cx(0x011),
+                    r.cx(0x005),
+                    r.cx(0x01E),
+                    f32::from_bits(r.cx(0x00B)),
+                    r.cx(0x00A)
+                ));
+            }
+            // DB_Z_READ_BASE (0x012) / DB_STENCIL_READ_BASE (0x013), 256-byte units, _HI
+            // (0x01A / 0x01B) bits 0-7 << 40.
+            let planes = match (&po.op, po.regs.as_ref()) {
+                (Op::Draw(_), Some(r)) => (
+                    (u64::from(r.cx(0x012)) << 8) | (u64::from(r.cx(0x01A) & 0xff) << 40),
+                    (u64::from(r.cx(0x013)) << 8) | (u64::from(r.cx(0x01B) & 0xff) << 40),
+                ),
+                _ => (0, 0),
+            };
+            let db_values = po.regs.as_ref().map_or((0.0, 0), |r| {
+                (f32::from_bits(r.cx(0x00B)), r.cx(0x00A) & 0xff)
+            });
+            // DB_Z_INFO (0x010) bit 29: HTile; DB_STENCIL_INFO (0x011) bit 29: HTile stencil off;
+            // DB_HTILE_DATA_BASE (0x005) << 8 | DB_HTILE_DATA_BASE_HI (0x01E) bits 0-7 << 40
+            // (pm4Handlers.cpp:2058-2070, depthRenderTarget.cpp:143-211).
+            let htile = match (&po.op, po.regs.as_ref()) {
+                (Op::Draw(_), Some(r)) if r.cx(0x010) & (1 << 29) != 0 => Some((
+                    (u64::from(r.cx(0x005)) << 8) | (u64::from(r.cx(0x01E) & 0xff) << 40),
+                    r.cx(0x011) & (1 << 29) == 0,
+                )),
+                _ => None,
+            };
             let object_id = cdyn.as_ref().and_then(|d| d.object_id);
             if let Some(d) = &cdyn {
                 if let Some(v) = d.object_id {
@@ -1041,6 +1290,13 @@ pub fn run(
                                 writes_memory: addr_writes,
                                 modules: stage_mods.clone(),
                                 oracle_key: cfg.oracle_key,
+                                heap: uses_heap,
+                                db_clear,
+                                db_values,
+                                htile,
+                                xor: any_xor,
+                                fill: po.uniform_fill,
+                                planes,
                             }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
@@ -1110,6 +1366,13 @@ pub fn run(
                             writes_memory: addr_writes,
                             modules: stage_mods.clone(),
                             oracle_key: cfg.oracle_key,
+                            heap: uses_heap,
+                            db_clear,
+                            db_values,
+                            htile,
+                            xor: any_xor,
+                            fill: po.uniform_fill,
+                            planes,
                         }));
                     }
                     if regs.uc(0x242) & 0x3f == 19 {
@@ -1329,6 +1592,13 @@ pub fn run(
                 writes_memory: addr_writes,
                 modules: stage_mods.clone(),
                 oracle_key: is_draw && cfg.oracle_key,
+                heap: uses_heap,
+                db_clear,
+                db_values,
+                htile,
+                xor: any_xor,
+                fill: po.uniform_fill,
+                planes,
             }))
         })();
         match r {
@@ -1613,56 +1883,8 @@ pub fn run(
         }
         return Ok(rep);
     }
-    // ---- device ----
-    if cfg.real_gpu {
-        let h = safety::kernel_hits();
-        if !h.is_empty() {
-            return Err(Error::Stage(format!(
-                "kernel log reports GPU trouble before the run, not starting: {h:?}"
-            )));
-        }
-    }
-    // Robust buffer/image access as the reference's device enables it (out-of-range reads give
-    // zero, e.g. page-table entries past the table this harness sizes to the frame's pages).
-    let ctx = Context::with_options(
-        &ContextConfig {
-            app_name: "psvi-firstpix".into(),
-            policy: if cfg.real_gpu {
-                DevicePolicy::RealGpuIfAllowed
-            } else {
-                DevicePolicy::CpuOnly
-            },
-            validation: cfg.validation,
-            print_validation: true,
-            sync_validation: false,
-        },
-        &psvi_vk::DeviceOptions {
-            robust_buffer_access2: true,
-            robust_image_access2: true,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| Error::Stage(format!("vulkan: {e}")))?;
-    rep.line(format!(
-        "device: {} ({}), validation {}, mesh shaders {}",
-        ctx.caps().device_name,
-        ctx.caps().driver_name,
-        cfg.validation,
-        ctx.mesh_shader().is_some()
-    ));
-    if cfg.real_gpu && ctx.caps().is_cpu {
-        return Err(Error::Stage(
-            "real GPU requested but a CPU device was selected (PSVI_ALLOW_REAL_GPU=1?)".into(),
-        ));
-    }
-    let store_path = psvi_shader::files::store_file(&programs_dir()?)
-        .ok_or_else(|| Error::Input("no .shaders file".into()))?;
-    let store2 =
-        psvi_shader::Store::open(&store_path).map_err(|e| Error::Stage(format!("store: {e}")))?;
-    let heap_cap = store2
-        .info()
-        .map(|i| i.profile.image_heap_capacity)
-        .unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
+    let ctx = dev.ok_or_else(|| Error::Stage("no device".into()))?;
+    let store2 = store2.ok_or_else(|| Error::Stage("no store".into()))?;
     let info = device_info(&ctx, heap_cap);
 
     let frame_mode = cfg.frame.is_some();
@@ -2130,13 +2352,19 @@ pub fn run(
                     views: Vec::new(),
                 },
             );
+            // Deferred contents are uploaded before the setup batch and left read-only optimal.
+            let (layout, init) = match (&t.deferred, t.aspect == aspect::COLOR) {
+                (Some(_), true) => (Layout::ShaderReadOnly, true),
+                (Some(_), false) => (Layout::DepthReadOnly, true),
+                (None, _) => (Layout::Undefined, false),
+            };
             push_op(
                 &mut pi,
                 &mut ri,
                 OpKind::Define {
                     res: id,
-                    layout: Layout::Undefined,
-                    init: false,
+                    layout,
+                    init,
                 },
                 &[],
                 RecOp::None,
@@ -2182,7 +2410,7 @@ pub fn run(
                     }),
                 );
             }
-            for r in &t.regions {
+            for r in t.regions.iter().filter(|_| t.deferred.is_none()) {
                 let range = ImageRange {
                     aspects: t.aspect,
                     mip_base: r.mip as u8,
@@ -2278,6 +2506,89 @@ pub fn run(
             res.set_sampler(si as u32, smp.raw());
             keep_smp.push(smp);
         }
+        // Deferred (image-heap) texture contents, in chunks through a bounded staging buffer.
+        let plog = safety::PresubmitLog::open(cfg.out.as_deref());
+        let up = upload_deferred(&ctx, &textures, &tex_imgs, &mem, trace, &plog)?;
+        if up.images > 0 {
+            rep.line(format!(
+                "deferred texture uploads: {} images, {:.1} MiB in {} chunks, {:.1} ms; {} not resident (zero): {:?}",
+                up.images,
+                up.bytes as f64 / (1u64 << 20) as f64,
+                up.chunks,
+                up.ns as f64 / 1e6,
+                up.failed.len(),
+                &up.failed[..up.failed.len().min(6)]
+            ));
+        }
+        // Image heap: element views of the run's textures; set 1 bound by record per layout.
+        let heap_elems: std::collections::HashMap<
+            psvi_imageheap::ElementKey,
+            (vk::ImageView, vk::ImageLayout, u64, std::ops::Range<u64>),
+        > = heap_views
+            .iter()
+            .filter_map(|(k, r)| {
+                let v = *r.as_ref().ok()?;
+                let img = &textures.images[textures.views[v].image];
+                if up.failed_images.contains(&textures.views[v].image) {
+                    return None;
+                }
+                let layout = if img.aspect == aspect::COLOR {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                };
+                Some((
+                    *k,
+                    (
+                        keep_tex[v].raw(),
+                        layout,
+                        img.bytes(),
+                        img.address..img.address + img.bytes().max(1),
+                    ),
+                ))
+            })
+            .collect();
+        if let Some(h) = &gpu_heap {
+            res.image_heap = Some(h.set().raw());
+        }
+        // GPU-written images that heap elements show (run targets, storage-written textures):
+        // every heap op declares a sampled read of them so the plan orders and transitions them.
+        let heap_gpu_images: Vec<usize> = {
+            let mut v: Vec<usize> = heap_views
+                .values()
+                .filter_map(|r| r.as_ref().ok())
+                .map(|&vi| textures.views[vi].image)
+                .filter(|&i| {
+                    matches!(textures.images[i].source, TexSource::Target(_))
+                        || textures.views.iter().any(|w| w.image == i && w.storage)
+                })
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let mut heap_prepared = 0usize;
+        // HTile fast clears (renderCompute.cpp:79-110, textureCache.cpp ClearMeta /
+        // ApplyPendingMetaClears): a dispatch that only writes a depth target's HTile (no read,
+        // no XOR) is a clear; it is not executed and the next draw on that depth target clears
+        // depth (and stencil when HTile-compressed) with the draw's clear values.
+        let metas: std::collections::HashSet<u64> =
+            preps.iter().filter_map(|p| p.htile.map(|h| h.0)).collect();
+        let mut meta_pending: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // Uniform buffer fills over a depth or stencil plane (FillBuffer + image re-read in the
+        // reference): the next draw on that plane clears the aspect to the filled value.
+        let planes: Vec<(u64, u8)> = preps
+            .iter()
+            .filter(|p| p.is_draw)
+            .flat_map(|p| [(p.planes.0, aspect::DEPTH), (p.planes.1, aspect::STENCIL)])
+            .filter(|x| x.0 != 0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut fill_pending: std::collections::HashMap<(u64, u8), u32> =
+            std::collections::HashMap::new();
+        let mut fills_applied = 0u32;
+        let (mut meta_consumed, mut meta_applied) = (0u32, 0u32);
         pi.targets.extend_from_slice(&tsets);
         ri.pipelines = (0..bound.len() as u64).collect();
         let mut planner = Planner::new(PlanConfig::default());
@@ -2296,7 +2607,6 @@ pub fn run(
         let period = f64::from(ctx.caps().limits.timestamp_period_ns);
         // Setup batch: defines, start contents, texture uploads.
         let mut plan = Plan::default();
-        let plog = safety::PresubmitLog::open(cfg.out.as_deref());
         let (_, _, mut plan_ns) = submit_batch(
             &ctx,
             &mut planner,
@@ -2571,6 +2881,37 @@ pub fn run(
                 {
                     guard_op(&mut pi, &mut ri, g.slot, 1);
                 }
+                if let Some((base, bytes, value)) = p.fill {
+                    for &(pl, a) in &planes {
+                        if base <= pl && pl < base + bytes {
+                            fill_pending.insert((pl, a), value);
+                            rep.line(format!(
+                                "  op {}: uniform fill {base:#x}+{bytes:#x} = {value:#x} covers a {} plane at {pl:#x}",
+                                p.ordinal,
+                                if a == aspect::DEPTH { "depth" } else { "stencil" }
+                            ));
+                        }
+                    }
+                }
+                if !p.is_draw
+                    && !p.xor
+                    && !p
+                        .buffers
+                        .iter()
+                        .any(|b| (!b.written || b.read) && metas.contains(&b.guest))
+                    && let Some(b) = p
+                        .buffers
+                        .iter()
+                        .find(|b| b.written && metas.contains(&b.guest))
+                {
+                    meta_pending.insert(b.guest);
+                    meta_consumed += 1;
+                    rep.line(format!(
+                        "  op {}: HTile clear of {:#x} (dispatch replaced by a pending depth clear)",
+                        p.ordinal, b.guest
+                    ));
+                    continue;
+                }
                 let slot = slots.iter().position(|s| *s == p.req).expect("slot") as u32;
                 let dstart = ri.descs.len() as u32;
                 ri.descs.extend(p.descs.iter().map(|d| {
@@ -2746,6 +3087,94 @@ pub fn run(
                         flags: 0,
                     });
                 }
+                if p.heap {
+                    for &i in &heap_gpu_images {
+                        let t = &textures.images[i];
+                        let written_here = p.views.iter().any(|(w, _)| {
+                            textures.views[*w].storage && textures.views[*w].image == i
+                        }) || matches!(t.source, TexSource::Target(ti)
+                                if tsets[p.chain].color.iter().flatten().chain(tsets[p.chain].depth.iter()).any(|a| a.res == TARGET_ID0 + ti));
+                        if written_here {
+                            continue;
+                        }
+                        acc.push(Access {
+                            res: tex_res(i),
+                            range: Range::Image(ImageRange {
+                                aspects: t.aspect,
+                                mip_base: 0,
+                                mip_count: t.levels as u8,
+                                layer_base: 0,
+                                layer_count: t.layers as u16,
+                            }),
+                            kind: AccessKind::Read,
+                            usage: Usage::Sampled,
+                            shader: sh,
+                            flags: 0,
+                        });
+                    }
+                }
+                let mut clear = p.db_clear;
+                if let Some((h, stencil_compressed)) = p.htile
+                    && meta_pending.remove(&h)
+                {
+                    meta_applied += 1;
+                    let a = aspect::DEPTH
+                        | if stencil_compressed {
+                            aspect::STENCIL
+                        } else {
+                            0
+                        };
+                    let (d, st) = p.db_values;
+                    clear = Some((clear.map_or(0, |c| c.0) | a, d, st));
+                }
+                if p.is_draw {
+                    if let Some(v) = fill_pending.remove(&(p.planes.0, aspect::DEPTH)) {
+                        let c = clear.unwrap_or((0, f32::from_bits(v), 0));
+                        clear = Some((c.0 | aspect::DEPTH, f32::from_bits(v), c.2));
+                        fills_applied += 1;
+                    }
+                    if let Some(v) = fill_pending.remove(&(p.planes.1, aspect::STENCIL)) {
+                        let c = clear.unwrap_or((0, 0.0, 0));
+                        clear = Some((c.0 | aspect::STENCIL, c.1, v & 0xff));
+                        fills_applied += 1;
+                    }
+                }
+                if let (Some((a, depth, stencil)), Some(att)) = (clear, tsets[p.chain].depth) {
+                    let a = a & att.range.aspects;
+                    if a != 0 {
+                        let range = ImageRange {
+                            aspects: a,
+                            ..att.range
+                        };
+                        push_op(
+                            &mut pi,
+                            &mut ri,
+                            OpKind::Clear { value: 0 },
+                            &[Access {
+                                res: att.res,
+                                range: Range::Image(range),
+                                kind: AccessKind::Write,
+                                usage: Usage::TransferDst,
+                                shader: 0,
+                                flags: 0,
+                            }],
+                            RecOp::Clear(psvi_record::input::Clear {
+                                res: att.res,
+                                value: psvi_record::input::ClearValue::DepthStencil {
+                                    depth,
+                                    stencil,
+                                },
+                                aspects: a,
+                                mip_base: 0,
+                                mip_count: 1,
+                                layer_base: 0,
+                                layer_count: 1,
+                                offset: 0,
+                                size: 0,
+                            }),
+                        );
+                    }
+                }
                 if p.is_draw {
                     let dec = p.state.as_ref().expect("draw state");
                     let vstart = ri.viewports.len() as u32;
@@ -2920,6 +3349,47 @@ pub fn run(
                 );
                 readbacks.push(rb);
             }
+            // Image heap: descriptors of the batch's new elements, then its slot words (own
+            // submit, waited: every earlier batch completed, so in-place slot writes are safe).
+            if let Some(h) = gpu_heap.as_mut() {
+                let src = HeapTextures(&heap_elems);
+                while heap_prepared < driven.heap_packets.len()
+                    && driven.heap_packets[heap_prepared].batch <= ci as u64 + 1
+                {
+                    let pk = &driven.heap_packets[heap_prepared];
+                    let mut m = mirror
+                        .lock()
+                        .map_err(|_| Error::Stage("heap mirror poisoned".into()))?;
+                    h.prepare(pk, &mut m, &src);
+                    drop(m);
+                    if pk.upload_bytes() > 0 {
+                        let e = |w: &str, x: String| Error::Stage(format!("heap slots {w}: {x}"));
+                        let mut pool = psvi_vk::CommandPool::new(&ctx, "heap-slots")
+                            .map_err(|x| e("pool", x.to_string()))?;
+                        let mut r = pool
+                            .begin_primary()
+                            .map_err(|x| e("begin", x.to_string()))?;
+                        h.record(&ctx, pk, &mut r)
+                            .map_err(|x| e("record", x.to_string()))?;
+                        let list = r.finish().map_err(|x| e("finish", x.to_string()))?;
+                        plog.note(&format!(
+                            "image heap batch {}: {} slot uploads ({} KiB), {} new elements",
+                            pk.batch,
+                            pk.uploads.len(),
+                            pk.upload_bytes() / 1024,
+                            pk.new_elements.len()
+                        ));
+                        let v = ctx
+                            .queue()
+                            .submit(psvi_vk::Batch::new().with(list))
+                            .map_err(|x| e("submit", x.to_string()))?;
+                        ctx.queue()
+                            .wait(v, Some(Duration::from_secs(20)))
+                            .map_err(|x| e("wait", x.to_string()))?;
+                    }
+                    heap_prepared += 1;
+                }
+            }
             let (fr, pool, pns) = submit_batch(
                 &ctx,
                 &mut planner,
@@ -2945,6 +3415,9 @@ pub fn run(
                 &plog,
             )?;
             plan_ns += pns;
+            if let (Some(h), Ok(mut m)) = (gpu_heap.as_mut(), mirror.lock()) {
+                h.gpu_completed(ci as u64 + 1, &mut m);
+            }
             worker_ns += fr.worker_ns;
             wall_ns += fr.wall_ns;
             let mut outcome = PassOutcome {
@@ -3182,6 +3655,15 @@ pub fn run(
                 Err(e) => rep.line(format!("modules.tsv: {e}")),
             }
         }
+        if fills_applied > 0 {
+            rep.line(format!("plane fills applied at draws: {fills_applied}"));
+        }
+        if meta_consumed > 0 {
+            rep.line(format!(
+                "HTile clears: {meta_consumed} dispatches consumed, {meta_applied} applied at a draw, {} pending at the end",
+                meta_pending.len()
+            ));
+        }
         let n_ops = preps.len().max(1) as f64;
         rep.line(format!(
             "CPU: plan {:.1} us ({:.2} us per op); record workers {:.1} us ({:.2} us per op), record+submit wall {:.1} us",
@@ -3214,6 +3696,7 @@ pub fn run(
             )?;
         }
         drop(stage);
+        drop(gpu_heap.take());
         drop(keep_bufs);
         drop(built);
         drop(pipes);
@@ -4051,4 +4534,307 @@ fn vertex_capacities(vi: &psvi_pipeline::key::VertexInputState, bytes: &[u64]) -
 /// Guest ranges an op writes.
 trait WrittenRanges {
     fn writes(&self, address: u64, len: u64) -> bool;
+}
+
+/// Image-heap texture source over the run's element views (resolved at CPU preparation).
+struct HeapTextures<'a>(
+    &'a std::collections::HashMap<
+        psvi_imageheap::ElementKey,
+        (vk::ImageView, vk::ImageLayout, u64, std::ops::Range<u64>),
+    >,
+);
+
+impl psvi_imageheap::TextureSource for HeapTextures<'_> {
+    fn resolve(
+        &self,
+        e: &psvi_imageheap::NewElement,
+    ) -> Result<psvi_imageheap::Resolved, psvi_imageheap::Unresolved> {
+        let Some((v, layout, bytes, range)) = self.0.get(&e.key) else {
+            return Err(psvi_imageheap::Unresolved::Permanent(
+                "not resident in this run".into(),
+            ));
+        };
+        Ok(psvi_imageheap::Resolved {
+            view: psvi_imageheap::ElementView::Raw(*v),
+            layout: *layout,
+            keep: None,
+            texture: psvi_imageheap::mirror::TextureInfo {
+                range: range.clone(),
+                bytes: *bytes,
+            },
+        })
+    }
+}
+
+/// Result of the deferred uploads.
+#[derive(Default)]
+struct Uploaded {
+    images: usize,
+    bytes: u64,
+    chunks: usize,
+    ns: u64,
+    /// (address, why) of images whose bytes could not be read (left zero).
+    failed: Vec<(u64, String)>,
+    failed_images: std::collections::HashSet<usize>,
+}
+
+/// Staging chunk of the deferred uploads.
+const UPLOAD_CHUNK: u64 = 256 << 20;
+
+/// Uploads every deferred image (guest bytes detiled now, trace blobs) through a staging
+/// buffer of at most [`UPLOAD_CHUNK`] bytes per submit (waited), leaving each image in its
+/// read-only layout (the setup batch defines them initialised in that layout). Images whose
+/// bytes are unavailable are zero-filled and reported.
+fn upload_deferred(
+    ctx: &Context,
+    textures: &Textures,
+    imgs: &[Arc<Image>],
+    mem: &dyn GuestRead,
+    trace: &Trace,
+    plog: &safety::PresubmitLog,
+) -> Result<Uploaded, Error> {
+    use psvi_detile::Detiler;
+    let t0 = Instant::now();
+    let mut out = Uploaded::default();
+    let e = |w: &str, x: String| Error::Stage(format!("deferred upload {w}: {x}"));
+    // (image, staging offset, regions) of the open chunk.
+    let mut pending: Vec<(usize, Vec<vk::BufferImageCopy>)> = Vec::new();
+    let mut staging: Option<Buffer> = None;
+    let mut fill = 0u64;
+    let flush = |staging: &mut Option<Buffer>,
+                 pending: &mut Vec<(usize, Vec<vk::BufferImageCopy>)>,
+                 fill: &mut u64,
+                 out: &mut Uploaded|
+     -> Result<(), Error> {
+        let Some(st) = staging.as_ref() else {
+            return Ok(());
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut pool = psvi_vk::CommandPool::new(ctx, "deferred-upload")
+            .map_err(|x| e("pool", x.to_string()))?;
+        let mut r = pool
+            .begin_primary()
+            .map_err(|x| e("begin", x.to_string()))?;
+        let range = |i: usize| {
+            let t = &textures.images[i];
+            vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+                base_mip_level: 0,
+                level_count: t.levels,
+                base_array_layer: 0,
+                layer_count: t.layers,
+            }
+        };
+        let to_dst: Vec<psvi_vk::ImageBarrier<'_>> = pending
+            .iter()
+            .map(|(i, _)| {
+                psvi_vk::ImageBarrier::new(
+                    &imgs[*i],
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    psvi_vk::MemoryDependency {
+                        src_stage: vk::PipelineStageFlags2::NONE,
+                        src_access: vk::AccessFlags2::NONE,
+                        dst_stage: vk::PipelineStageFlags2::COPY,
+                        dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    },
+                )
+                .range(range(*i))
+            })
+            .collect();
+        r.barrier(&[], &[], &to_dst)
+            .map_err(|x| e("barrier", x.to_string()))?;
+        for (i, regions) in pending.iter() {
+            r.copy_buffer_to_image(
+                st,
+                &imgs[*i],
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                regions,
+            )
+            .map_err(|x| e("copy", format!("image {i}: {x}")))?;
+        }
+        let to_read: Vec<psvi_vk::ImageBarrier<'_>> = pending
+            .iter()
+            .map(|(i, _)| {
+                let depth = textures.images[*i].aspect != aspect::COLOR;
+                psvi_vk::ImageBarrier::new(
+                    &imgs[*i],
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    if depth {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
+                    psvi_vk::MemoryDependency {
+                        src_stage: vk::PipelineStageFlags2::COPY,
+                        src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                        dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    },
+                )
+                .range(range(*i))
+            })
+            .collect();
+        r.barrier(&[], &[], &to_read)
+            .map_err(|x| e("barrier", x.to_string()))?;
+        let list = r.finish().map_err(|x| e("finish", x.to_string()))?;
+        plog.note(&format!(
+            "deferred texture upload chunk {}: {} images, {} KiB",
+            out.chunks,
+            pending.len(),
+            *fill / 1024
+        ));
+        let v = ctx
+            .queue()
+            .submit(psvi_vk::Batch::new().with(list))
+            .map_err(|x| e("submit", x.to_string()))?;
+        ctx.queue()
+            .wait(v, Some(Duration::from_secs(60)))
+            .map_err(|x| e("wait", x.to_string()))?;
+        out.chunks += 1;
+        pending.clear();
+        *fill = 0;
+        Ok(())
+    };
+    for (i, t) in textures.images.iter().enumerate() {
+        let Some(d) = &t.deferred else { continue };
+        // The image's bytes as (bytes, region) parts.
+        let mut parts: Vec<(Vec<u8>, Region)> = Vec::new();
+        match d {
+            Deferred::Guest { key, floor } => {
+                let r = (|| -> Result<Vec<u8>, String> {
+                    let desc = psvi_cache::textures::surface_of(key).map_err(|x| x.to_string())?;
+                    let layout = psvi_detile::surface_layout(&desc).map_err(|x| x.to_string())?;
+                    let (guest, _) = psvi_cache::textures::read_resident(
+                        &layout,
+                        key.address,
+                        *floor,
+                        |a, o| mem.read(a, o),
+                    )?;
+                    let mut linear = vec![0u8; layout.linear().size as usize];
+                    psvi_detile::CpuDetiler::default()
+                        .detile(&layout, &guest, &mut linear)
+                        .map_err(|x| x.to_string())?;
+                    Ok(linear)
+                })();
+                let linear = match r {
+                    Ok(l) => l,
+                    Err(why) => {
+                        // Not resident: transitioned only (the element reads null; a direct
+                        // binding of the same image sees undefined contents).
+                        out.failed.push((t.address, why));
+                        out.failed_images.insert(i);
+                        pending.push((i, Vec::new()));
+                        continue;
+                    }
+                };
+                // One part: regions index into the linear bytes.
+                for g in &t.regions {
+                    parts.push((Vec::new(), *g));
+                }
+                parts.insert(
+                    0,
+                    (
+                        linear,
+                        Region {
+                            arena_offset: u64::MAX,
+                            mip: 0,
+                            layer: 0,
+                            layers: 0,
+                            extent: [0; 3],
+                        },
+                    ),
+                );
+            }
+            Deferred::Trace(blobs) => {
+                for (golden, data, g) in blobs {
+                    let b = if *golden {
+                        trace.golden_bytes(data)
+                    } else {
+                        trace.gpu_state_bytes(data)
+                    };
+                    match b {
+                        Some(b) => parts.push((b.to_vec(), *g)),
+                        None => {
+                            out.failed.push((t.address, "trace blob missing".into()));
+                            out.failed_images.insert(i);
+                        }
+                    }
+                }
+            }
+        }
+        let total: u64 = parts.iter().map(|(b, _)| b.len() as u64).sum();
+        if total == 0 || out.failed_images.contains(&i) {
+            pending.push((i, Vec::new()));
+            continue;
+        }
+        let need = total.next_multiple_of(256);
+        if fill + need > staging.as_ref().map_or(0, Buffer::size) {
+            flush(&mut staging, &mut pending, &mut fill, &mut out)?;
+            if staging.as_ref().is_none_or(|s| s.size() < need) {
+                staging = Some(
+                    Buffer::new(
+                        ctx,
+                        &BufferDesc {
+                            name: "deferred-staging",
+                            size: need.max(UPLOAD_CHUNK),
+                            usage: vk::BufferUsageFlags::TRANSFER_SRC,
+                            class: MemoryClass::Upload,
+                        },
+                    )
+                    .map_err(|x| e("staging", x.to_string()))?,
+                );
+            }
+        }
+        let st = staging.as_mut().expect("staging");
+        let mut regions = Vec::new();
+        let mut base_of_linear = None;
+        let mut off = fill;
+        for (b, g) in &parts {
+            if g.arena_offset == u64::MAX {
+                // Guest image: the linear bytes; following regions index into it.
+                st.write(off, b)
+                    .map_err(|x| e("staging write", x.to_string()))?;
+                base_of_linear = Some(off);
+                off += b.len() as u64;
+                continue;
+            }
+            let src = match base_of_linear {
+                Some(base) => base + g.arena_offset,
+                None => {
+                    st.write(off, b)
+                        .map_err(|x| e("staging write", x.to_string()))?;
+                    let o = off;
+                    off += (b.len() as u64).next_multiple_of(16);
+                    o
+                }
+            };
+            regions.push(vk::BufferImageCopy {
+                buffer_offset: src,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)),
+                    mip_level: g.mip,
+                    base_array_layer: g.layer,
+                    layer_count: g.layers.max(1),
+                },
+                image_offset: vk::Offset3D::default(),
+                image_extent: vk::Extent3D {
+                    width: g.extent[0],
+                    height: g.extent[1],
+                    depth: g.extent[2].max(1),
+                },
+            });
+        }
+        fill = off.next_multiple_of(256);
+        out.images += 1;
+        out.bytes += total;
+        pending.push((i, regions));
+    }
+    flush(&mut staging, &mut pending, &mut fill, &mut out)?;
+    out.ns = t0.elapsed().as_nanos() as u64;
+    Ok(out)
 }

@@ -99,6 +99,8 @@ pub struct BoundBuffer {
     pub bytes: u64,
     pub arena_offset: u64,
     pub written: bool,
+    /// The shader also reads it.
+    pub read: bool,
 }
 
 /// An image binding to be materialised by the texture step.
@@ -261,6 +263,7 @@ pub fn stage_descs(
             bytes: size,
             arena_offset: off,
             written: b.flags & psvi_shader::BUFFER_WRITTEN != 0,
+            read: b.flags & psvi_shader::BUFFER_READ != 0,
         });
         if let Some(w) = shader_data.get_mut(mem_size + idx as usize) {
             *w = size as u32;
@@ -514,6 +517,7 @@ pub fn vertex_buffers(
                 bytes,
                 arena_offset: off,
                 written: false,
+                read: true,
             },
         ));
     }

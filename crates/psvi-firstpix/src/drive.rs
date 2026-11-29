@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use psvi_capture::Capture;
 use psvi_guestmap::GuestMap;
+use psvi_imageheap::mirror::{Mirror, TableSource};
+use psvi_imageheap::{Packet, SerialSource};
 use psvi_ir::{Op, SnapshotId, UserDataRef};
 use psvi_resolve::chain::{self, CpWrite};
 use psvi_resolve::output::ResolvedOp;
@@ -20,7 +22,7 @@ use psvi_resolve::regs::{RegFile, SnapshotStore};
 use psvi_resolve::resolve::MapReader;
 use psvi_resolve::run::{Registry, late_ordinal, memory_waits};
 use psvi_resolve::stage::{OpInput, ResolveStage};
-use psvi_shader::WalkerGuard;
+use psvi_shader::{ImageHeapRequest, WalkInput, WalkScratch, WalkerGuard};
 
 use crate::Error;
 
@@ -59,6 +61,63 @@ pub struct PassOp {
     pub mesh: Option<MeshLaunch>,
     /// PA_CL_CLIP_CNTL user clip plane mask of the last vertex stage (0: none).
     pub user_clip_planes: u32,
+    /// Image-heap acquisitions of the op's stages (requests answered by the heap mirror).
+    pub heap_requests: Vec<ImageHeapRequest>,
+    /// Dispatches the translator proved to be a uniform buffer fill: (V# base, V# bytes, value
+    /// dword) of the filled buffer (the reference turns them into a guest-memory fill, which
+    /// also replaces the contents of any image in that memory: renderCompute.cpp:112-236).
+    pub uniform_fill: Option<(u64, u64, u32)>,
+}
+
+/// The image heap during the drive: the mirror answers every heap acquisition again (a re-walk
+/// of the stage with the mirror as source), so the flattened SRT carries the slot-word device
+/// addresses of the mirror's arena instead of resolve's placeholder, and the table follows the
+/// pages the capture and the command processor write. `batch_of(ordinal)`: the batch an op's
+/// slot changes belong to (monotonic; the harness uses one batch per chain pass).
+pub struct HeapDrive<'m> {
+    pub mirror: &'m std::sync::Mutex<Mirror>,
+    pub batch_of: &'m dyn Fn(u64) -> u64,
+}
+
+struct Tables<'a, 'c>(&'a GuestMap<'c>);
+impl TableSource for Tables<'_, '_> {
+    fn mapped(&self, a: u64, n: u64) -> bool {
+        n == 0 || (self.0.contains(a) && self.0.contains(a + n - 1))
+    }
+    fn read(&self, a: u64, out: &mut [u32]) -> bool {
+        self.0.read_dwords(a, out)
+    }
+}
+
+/// Resolve's placeholder slot address in the flattened SRT (`psvi_resolve::heap::FAKE_SLOTS`).
+const FAKE_SLOTS_HI: u32 = (psvi_resolve::heap::FAKE_SLOTS >> 32) as u32;
+const FAKE_SLOTS_LO: u32 = psvi_resolve::heap::FAKE_SLOTS as u32;
+
+/// A uniform buffer fill (kind 1, 1-4 dword elements of one replicated dword value) of `buffers[resource]`: (base, bytes, value).
+fn fill_of(uf: &psvi_shader::UniformFill, buffers: &[[u32; 4]]) -> Option<(u64, u64, u32)> {
+    if uf.kind != 1 || !(1..=4).contains(&uf.words) {
+        return None;
+    }
+    let d = buffers.get(uf.resource as usize)?;
+    let mut w = [0u32; 8];
+    w[..4].copy_from_slice(d);
+    let (base, bytes) = psvi_resolve::resolve::vsharp_range(&w);
+    (base != 0 && bytes != 0).then_some((base, bytes, uf.value))
+}
+
+/// Feeds a range of written guest memory to the mirror (page runs merged).
+fn heap_written(h: &HeapDrive<'_>, map: &GuestMap<'_>, pages: &[u64]) {
+    let Ok(mut m) = h.mirror.lock() else { return };
+    let t = Tables(map);
+    let mut k = 0;
+    while k < pages.len() {
+        let mut e = k + 1;
+        while e < pages.len() && pages[e] == pages[e - 1] + 4096 {
+            e += 1;
+        }
+        m.apply_written(pages[k]..pages[e - 1] + 4096, &t);
+        k = e;
+    }
 }
 
 /// The mesh launch fields of the translator's `ShaderMeshInputInfo` (what the reference's
@@ -139,6 +198,8 @@ pub struct Driven<'c> {
     pub scan_ops: usize,
     pub resolved_before: usize,
     pub notes: Vec<String>,
+    /// Image-heap packets, one per batch, in order (empty without a heap).
+    pub heap_packets: Vec<Packet>,
 }
 
 fn apply_cp(map: &GuestMap<'_>, w: &CpWrite) -> Option<(u64, u64)> {
@@ -176,6 +237,7 @@ pub fn drive<'c>(
     want: std::ops::Range<u64>,
     programs: &Programs,
     resolve_prefix: bool,
+    heap: Option<&HeapDrive<'_>>,
 ) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
     // ---- scan ----
@@ -293,6 +355,11 @@ pub fn drive<'c>(
     let want_idx: HashMap<usize, u64> = targets.iter().map(|(o, i)| (*i, *o)).collect();
     let mut out_ops = Vec::new();
     let mut resolved_before = 0usize;
+    let mut heap_packets: Vec<Packet> = Vec::new();
+    let mut heap_batch: Option<u64> = None;
+    let mut scratch = WalkScratch::new().map_err(|e| Error::Stage(format!("walk scratch: {e}")))?;
+    let rows = psvi_resolve::heap::HeapRows::default();
+    let (mut heap_stages, mut heap_row_diffs) = (0u64, 0u64);
     for (i, op) in ops.iter().enumerate().take(last + 1) {
         while next_seg < segs.len() && segs[next_seg].0 <= i {
             stage.add_segment(&segs[next_seg].1);
@@ -307,6 +374,11 @@ pub fn drive<'c>(
                 .max(1);
             for _ in 0..steps {
                 stage.suspend_point();
+                if let Some(h) = heap
+                    && let Ok(mut m) = h.mirror.lock()
+                {
+                    m.suspend_point();
+                }
             }
             cur_frame = op.frame;
         }
@@ -337,11 +409,19 @@ pub fn drive<'c>(
                 .advance(want_call)
                 .map_err(|e| Error::Stage(format!("guest map advance: {e}")))?;
             stage.cpu_wrote(&pages);
+            if let Some(h) = heap {
+                heap_written(h, &map, &pages);
+            }
         }
         if let Some(si) = site_of[i] {
             while next_cp < chain.cp_writes.len() && chain.cp_writes[next_cp].before_site <= si {
                 if let Some((a, n)) = apply_cp(&map, &chain.cp_writes[next_cp].write) {
                     stage.cp_wrote(a, n);
+                    if let Some(h) = heap
+                        && let Ok(mut m) = h.mirror.lock()
+                    {
+                        m.apply_written(a..a + n, &Tables(&map));
+                    }
                 }
                 next_cp += 1;
             }
@@ -362,11 +442,165 @@ pub fn drive<'c>(
         })
         .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
         let resolve_ns = t_op.elapsed().as_nanos() as u64;
+        let mut out = out;
+        // The image heap answers the op's acquisitions (zero-work ops acquire nothing).
+        let mut heap_requests = Vec::new();
+        let mut heap_errors: Vec<(u8, String)> = Vec::new();
+        let mut uniform_fill = None;
+        // Dispatches without a heap: walk again for the translator's uniform-fill proof.
+        if matches!(op.op, Op::Dispatch(_)) && target.is_some() {
+            for st in out.stages.iter().filter(|st| st.heap.is_empty()) {
+                let Some(plan) = &st.plan else { continue };
+                let input = WalkInput {
+                    flags: 0,
+                    user_data: &st.desc.user_data,
+                    shader_base: st.desc.code_addr,
+                    memory: Some(&reader),
+                    workgroup_counts: st.desc.workgroup_counts,
+                    indirect_args_address: st.desc.indirect_args,
+                    image_heap: None,
+                    heap_rows: Some(&rows),
+                };
+                if let Ok(Ok(Some(f))) = WalkerGuard::scoped(map.guard_counts(), &load, || {
+                    scratch.walk(plan, &input).map(|w| {
+                        let uf = w.uniform_fill();
+                        if std::env::var_os("PSVI_FP_FILLS").is_some() && uf.kind != 0 {
+                            eprintln!("[psvi-firstpix] op index {i}: uniform fill {uf:?}");
+                        }
+                        let b: Vec<[u32; 4]> = w
+                            .buffers()
+                            .iter()
+                            .map(|d| [d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]])
+                            .collect();
+                        fill_of(&uf, &b)
+                    })
+                }) {
+                    uniform_fill = Some(f);
+                }
+            }
+        }
+        if let (Some(h), Some(rop)) = (heap, out.op.as_mut()) {
+            let b = target.map_or(heap_batch.unwrap_or(1), |o| (h.batch_of)(o));
+            if heap_batch != Some(b) {
+                if let Ok(mut m) = h.mirror.lock() {
+                    if heap_batch.is_some() {
+                        heap_packets.push(m.finish_batch());
+                    }
+                    m.begin_batch(b);
+                }
+                heap_batch = Some(b);
+            }
+            if let Ok(mut m) = h.mirror.lock() {
+                m.begin_draw();
+            }
+            let tables = Tables(&map);
+            for st in &out.stages {
+                let (Some(plan), Some(Ok(theirs))) = (&st.plan, &st.walk) else {
+                    continue;
+                };
+                if st.heap.is_empty() {
+                    continue;
+                }
+                heap_stages += 1;
+                let mut src = SerialSource::new(h.mirror, &tables);
+                let input = WalkInput {
+                    flags: 0,
+                    user_data: &st.desc.user_data,
+                    shader_base: st.desc.code_addr,
+                    memory: Some(&reader),
+                    workgroup_counts: st.desc.workgroup_counts,
+                    indirect_args_address: st.desc.indirect_args,
+                    image_heap: Some(&src),
+                    heap_rows: Some(&rows),
+                };
+                let walked = WalkerGuard::scoped(map.guard_counts(), &load, || {
+                    scratch.walk(plan, &input).map(|w| {
+                        (
+                            psvi_resolve::resolve::stage_from_output(&w, plan, false),
+                            w.uniform_fill(),
+                        )
+                    })
+                });
+                let mut acq = Vec::new();
+                src.drain(&mut acq);
+                let mine = match walked {
+                    Ok(Ok((m, uf))) => {
+                        if matches!(op.op, Op::Dispatch(_)) {
+                            uniform_fill = fill_of(&uf, &m.buffers);
+                        }
+                        m
+                    }
+                    Ok(Err(e)) => {
+                        heap_errors.push((st.desc.slot, format!("image heap re-walk failed: {e}")));
+                        continue;
+                    }
+                    Err(e) => {
+                        heap_errors.push((st.desc.slot, format!("image heap re-walk guard: {e}")));
+                        continue;
+                    }
+                };
+                // Same answers (slot count, kinds) as resolve's model, in the same order.
+                let same = acq.len() == st.heap.len()
+                    && acq.iter().zip(&st.heap).all(|(a, (n, k))| {
+                        a.answer
+                            .as_ref()
+                            .is_some_and(|x| x.slot_count == *n && x.kinds[..] == k[..])
+                    });
+                if !same
+                    || mine.images != theirs.images
+                    || mine.specialization != theirs.specialization
+                    || mine.flat_srt.len() != theirs.flat_srt.len()
+                {
+                    heap_errors.push((
+                        st.desc.slot,
+                        format!(
+                            "image heap answers differ from resolve's model ({} vs {} acquisitions)",
+                            acq.len(),
+                            st.heap.len()
+                        ),
+                    ));
+                    continue;
+                }
+                heap_requests.extend(acq.iter().map(|a| a.request));
+                // Copy the slot addresses (where resolve wrote its placeholder) from our walk.
+                let Some(sb) = rop.stages.iter_mut().find(|s| s.slot == st.desc.slot) else {
+                    continue;
+                };
+                let f = &theirs.flat_srt;
+                let mut patched = 0;
+                for k in 0..f.len().saturating_sub(1) {
+                    if f[k] == FAKE_SLOTS_LO
+                        && f[k + 1] == FAKE_SLOTS_HI
+                        && k + 1 < sb.flat_srt.len()
+                    {
+                        sb.flat_srt[k] = mine.flat_srt[k];
+                        sb.flat_srt[k + 1] = mine.flat_srt[k + 1];
+                        patched += 1;
+                    }
+                }
+                heap_row_diffs += f
+                    .iter()
+                    .zip(&mine.flat_srt)
+                    .enumerate()
+                    .filter(|(k, (a, b))| {
+                        a != b
+                            && !(**a == FAKE_SLOTS_HI
+                                || (**a == FAKE_SLOTS_LO && f.get(k + 1) == Some(&FAKE_SLOTS_HI)))
+                    })
+                    .count() as u64;
+                if patched == 0 {
+                    heap_errors.push((
+                        st.desc.slot,
+                        "image heap: no slot address in the flattened SRT".into(),
+                    ));
+                }
+            }
+        }
         let Some(ordinal) = target else {
             resolved_before += 1;
             continue;
         };
-        let mut stage_errors = Vec::new();
+        let mut stage_errors = heap_errors;
         let (mut mesh, mut user_clip_planes) = (None, 0);
         if let Some(st) = out
             .stages
@@ -397,7 +631,20 @@ pub fn drive<'c>(
             resolve_ns,
             mesh,
             user_clip_planes,
+            heap_requests,
+            uniform_fill,
         });
+    }
+    if let (Some(h), Some(_)) = (heap, heap_batch)
+        && let Ok(mut m) = h.mirror.lock()
+    {
+        heap_packets.push(m.finish_batch());
+        notes.push(format!(
+            "image heap: {heap_stages} stages answered by the mirror ({} tables, {} views, {} live elements); {heap_row_diffs} flattened-SRT words besides slot addresses differ from resolve's walk (kept resolve's)",
+            m.table_count(),
+            m.view_count(),
+            m.live_elements()
+        ));
     }
     out_ops.sort_by_key(|o| o.ordinal);
     Ok(Driven {
@@ -406,5 +653,6 @@ pub fn drive<'c>(
         scan_ops: ops.len(),
         resolved_before,
         notes,
+        heap_packets,
     })
 }
