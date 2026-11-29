@@ -676,6 +676,13 @@ pub struct LiveRender<'s> {
     /// The live image-heap slot's shared state (`PSVI_RENDER_HEAP=1`) and the mirror batch.
     heap: Option<std::rc::Rc<RefCell<crate::heap::HeapShared>>>,
     heap_batch: u64,
+    /// `PSVI_RENDER_ORACLE=<dir>` (offline replay only): stages checked against the
+    /// reference's snapshots before lowering.
+    oracle: Option<crate::oracle_guard::OracleGuard>,
+    /// The op being lowered is a re-resolve of the deferred resolve.
+    cur_deferred: bool,
+    /// Guard refusals in the open unit: (descriptor guard, oracle guard) totals at its start.
+    unit_guard_base: (u64, u64),
 }
 
 /// A command-processor write of the frame (deferred resolve replays it).
@@ -746,6 +753,42 @@ fn covered(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     at >= hi
 }
 
+/// Whether a GPU-written piece `[a, b)` that a walk loaded (descriptor tables included: every
+/// load of the walk counts) may be brought back for a deferred resolve: ALL of it must be
+/// written by producers that rendered in this frame (shader writes of rendered ops, or
+/// command-processor writes known on the CPU); a piece an unrendered op writes, or one only
+/// partly covered, refuses the deferred op.
+fn piece_producers(
+    a: u64,
+    b: u64,
+    unrendered_all: bool,
+    unrendered: &[(u64, u64)],
+    cp_frame: &[(u64, u64)],
+    rendered_writes: &[(u64, u64)],
+) -> Result<(), &'static str> {
+    if unrendered_all || hits(unrendered, a, b) {
+        return Err("a producer did not render");
+    }
+    if hits(cp_frame, a, b) {
+        if hits(rendered_writes, a, b) {
+            // Both: the arena holds the shader writes; the command-processor writes after the
+            // last of them are replayed over it (fetch).
+            if !covered(rendered_writes, a, b) {
+                return Err("command-processor and partial shader writes");
+            }
+            return Ok(());
+        }
+        if !covered(cp_frame, a, b) {
+            return Err("partly command-processor written");
+        }
+        return Ok(());
+    }
+    if !covered(rendered_writes, a, b) {
+        return Err("not written by a rendered op of this frame");
+    }
+    Ok(())
+}
+
 /// The GPU's bytes among the arena copies of one range: all equal -> those; else the one value
 /// that differs from guest memory (the copies that kept their copy-time bytes saw no GPU
 /// write); else unknown.
@@ -811,7 +854,7 @@ impl<'s> LiveRender<'s> {
             DeviceConfig {
                 arena_bytes: cfg.arena_mib << 20,
                 presubmit_log: Some(cfg.out.join("presubmit.log")),
-                presubmit_ops: std::env::var("PSVI_RENDER_PRESUBMIT_OPS").as_deref() == Ok("1"),
+                presubmit_ops: std::env::var("PSVI_RENDER_PRESUBMIT_OPS").as_deref() != Ok("0"),
                 record: psvi_record::RecordConfig {
                     threads: cfg.record_threads.max(1),
                     split_draws: 256,
@@ -846,6 +889,7 @@ impl<'s> LiveRender<'s> {
             Some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        renderer.lower.descriptor_guard = std::env::var("PSVI_RENDER_DESC_GUARD").as_deref() != Ok("0");
         // Guest memory on the GPU at one place, kept across frames (GPU-written bytes stay;
         // CPU writes arrive through memory_changed).
         if cfg.arena_persist_mib > 0 {
@@ -885,7 +929,7 @@ impl<'s> LiveRender<'s> {
             unrendered: Vec::new(),
             unrendered_all: false,
             from_gpu: false,
-            submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() == Ok("1"),
+            submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() != Ok("0"),
             writes_seq: 0,
             cpu_writes_off: std::env::var("PSVI_RENDER_CPU_WRITES").as_deref() == Ok("0"),
             rendered_writes: Vec::new(),
@@ -898,7 +942,21 @@ impl<'s> LiveRender<'s> {
             profile: programs.profile,
             heap,
             heap_batch: 0,
+            oracle: match std::env::var_os("PSVI_RENDER_ORACLE") {
+                Some(d) => Some(crate::oracle_guard::OracleGuard::open(std::path::Path::new(&d))?),
+                None => None,
+            },
+            cur_deferred: false,
+            unit_guard_base: (0, 0),
         })
+    }
+
+    /// (descriptor-guard refusals, oracle-guard refusals) so far.
+    fn guard_totals(&self) -> (u64, u64) {
+        (
+            self.renderer.lower.stats.refused.get("descriptor").copied().unwrap_or(0),
+            self.oracle.as_ref().map_or(0, |o| o.stats.refused()),
+        )
     }
 
     fn seq(&self) -> u64 {
@@ -1096,6 +1154,15 @@ impl<'s> LiveRender<'s> {
             return;
         }
         let t = Instant::now();
+        // Pre-submit line: the unit's guard refusals (descriptor guard, oracle guard).
+        let g = self.guard_totals();
+        let label = format!(
+            "{label} [guards in unit: descriptor {} oracle {}]",
+            g.0 - self.unit_guard_base.0,
+            g.1 - self.unit_guard_base.1
+        );
+        let label = label.as_str();
+        self.unit_guard_base = g;
         // The heap slot applies the queued mirror packets inside the flush: lend it the mirror.
         if let Some(h) = &self.heap {
             let m = std::mem::replace(
@@ -1277,6 +1344,15 @@ impl<'s> LiveRender<'s> {
             regs,
             fill: None,
         };
+        // Offline guard: modules, flattened-SRT pointer words and buffer bases equal the
+        // reference's (PSVI_RENDER_ORACLE).
+        if let Some(g) = self.oracle.as_mut()
+            && let Some(why) = g.check(op.id.op, seg, &w, self.cur_deferred)
+        {
+            let _ = self.renderer.lower.refuse_host(&inp, format!("oracle guard: {why}"));
+            self.note_writes(seg, op, false);
+            return;
+        }
         // Call programs are linked and compiled live by the reference, never stored: emitted
         // here (feature call-link-emit), the op waits (refused) until its module is ready.
         if w
@@ -1587,26 +1663,14 @@ impl<'s> LiveRender<'s> {
         }
         let pieces = merged(pieces);
         for &(a, b) in &pieces {
-            if self.unrendered_all || hits(&self.unrendered, a, b) {
-                return Err("a producer did not render");
-            }
-            if hits(&self.cp_frame, a, b) {
-                if hits(&self.rendered_writes, a, b) {
-                    // Both: the arena holds the shader writes; the command-processor writes
-                    // after the last of them are replayed over it (fetch below).
-                    if !covered(&self.rendered_writes, a, b) {
-                        return Err("command-processor and partial shader writes");
-                    }
-                    continue;
-                }
-                if !covered(&self.cp_frame, a, b) {
-                    return Err("partly command-processor written");
-                }
-                continue;
-            }
-            if !covered(&self.rendered_writes, a, b) {
-                return Err("not written by a rendered op of this frame");
-            }
+            piece_producers(
+                a,
+                b,
+                self.unrendered_all,
+                &self.unrendered,
+                &self.cp_frame,
+                &self.rendered_writes,
+            )?;
         }
         Ok(pieces)
     }
@@ -1885,6 +1949,9 @@ impl RenderSide for LiveRender<'_> {
         }
         let mut resolved = std::mem::take(&mut self.resolved);
         let first_index = self.op_index;
+        if let Some(g) = self.oracle.as_mut() {
+            g.begin_segment(&scan.ops);
+        }
         // GPU-written loads of each emitted draw/dispatch, in output order (deferred resolve).
         let mut dep: Vec<Vec<GuestRange>> = Vec::new();
         if !barrier_only {
@@ -2053,7 +2120,9 @@ impl RenderSide for LiveRender<'_> {
                         Some(Some((ai, k, _))) => {
                             let (ai, k) = (*ai, *k);
                             let a = &alts[ai];
+                            self.cur_deferred = true;
                             self.lower_op(&rd, scan, sop, snapshot, &a.seg, &a.seg.ops[k]);
+                            self.cur_deferred = false;
                         }
                         _ => self.lower_op(&rd, scan, sop, snapshot, &resolved, op),
                     }
@@ -2247,6 +2316,26 @@ impl RenderSide for LiveRender<'_> {
                 s.cpu_write_bytes >> 10,
             )
         };
+        let line = match &self.oracle {
+            // Cumulative counts of the offline oracle guard.
+            Some(o) => {
+                let g = &o.stats;
+                format!(
+                    "{line} | oracle matched={} unmatched={} stages={} nosnap={} refused(module={} srt={} buffer={}) callprog_mod_diff={} deferred_equal={}/{}",
+                    g.matched,
+                    g.unmatched,
+                    g.stages_compared,
+                    g.stages_without_snapshot,
+                    g.refused_module,
+                    g.refused_srt,
+                    g.refused_buffer,
+                    g.callprog_module_differs,
+                    g.deferred_equal,
+                    g.deferred_compared
+                )
+            }
+            None => line,
+        };
         let line = if self.cfg.defer {
             let (d, l) = (&s.defer, &ls.defer);
             let mut by: Vec<String> = d
@@ -2307,6 +2396,8 @@ impl RenderSide for LiveRender<'_> {
             },
             "pipelines": self.pipes.stats(),
             "call_programs": &self.calls.stats,
+            "oracle_guard": self.oracle.as_ref().map(|o| &o.stats),
+            "descriptor_guard": self.renderer.lower.stats.refused.get("descriptor"),
             "heap_slot": self.heap.as_ref().map(|h| h.borrow().stats),
             "heap": self.renderer.lower.heap.as_ref().map(|h| serde_json::json!({
                 "used_mib": h.used >> 20, "budget_mib": h.budget >> 20,
@@ -2473,6 +2564,30 @@ mod tests {
         let one = (15u32 << 6) | ((15u32 << 6) << 11) | ((15u32 << 5) << 22);
         let v = to_rgba8(F::B10G11R11_UFLOAT_PACK32, 1, 1, &one.to_le_bytes()).unwrap();
         assert_eq!(v, vec![255, 255, 255, 255]);
+    }
+
+    /// Guard (b), deferred resolve: a re-resolve happens only when every GPU-written range the
+    /// walk loaded is covered by producers that rendered.
+    #[test]
+    fn deferred_loads_need_rendered_producers() {
+        let rendered = [(0x1000, 0x2000), (0x2000, 0x2800)];
+        // Fully covered by rendered writes (two adjacent producers).
+        assert_eq!(piece_producers(0x1800, 0x2400, false, &[], &[], &rendered), Ok(()));
+        // A gap at the end: refused.
+        assert!(piece_producers(0x1800, 0x3000, false, &[], &[], &rendered).is_err());
+        // Written by an op that did not render (even if a rendered one wrote it too): refused.
+        assert_eq!(
+            piece_producers(0x1800, 0x1900, false, &[(0x1880, 0x1890)], &[], &rendered),
+            Err("a producer did not render")
+        );
+        // An unrendered page-table writer taints everything.
+        assert!(piece_producers(0x1800, 0x1900, true, &[], &[], &rendered).is_err());
+        // Command-processor writes known on the CPU cover their range; a partial one does not.
+        assert_eq!(piece_producers(0x8000, 0x8010, false, &[], &[(0x8000, 0x8010)], &[]), Ok(()));
+        assert!(piece_producers(0x8000, 0x8020, false, &[], &[(0x8000, 0x8010)], &[]).is_err());
+        // Mixed: shader writes must cover the piece.
+        assert_eq!(piece_producers(0x1000, 0x1010, false, &[], &[(0x1000, 0x1004)], &rendered), Ok(()));
+        assert!(piece_producers(0x2700, 0x2900, false, &[], &[(0x2700, 0x2704)], &rendered).is_err());
     }
 
     #[test]
