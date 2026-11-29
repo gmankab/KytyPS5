@@ -499,6 +499,9 @@ pub struct LiveStats {
     pub lower_ns: u64,
     pub flush_ns: u64,
     pub vram_max_mib: u64,
+    /// Times device-local use went over the VRAM headroom fraction and came back under it
+    /// before the stop (fewer than VRAM_STOP_CHECKS submits in a row).
+    pub vram_headroom_dips: u64,
     pub cp_writes: u64,
     /// Command-processor writes with CPU-known data applied in stream order (memory overlay
     /// and arena) instead of being counted as GPU-written.
@@ -655,6 +658,8 @@ pub struct LiveRender<'s> {
     pool_set: bool,
     next_shot: Instant,
     stopped: Option<String>,
+    /// Persistence of the VRAM headroom stop (checked before each submit).
+    vram_headroom: VramHeadroom,
     pub stats: LiveStats,
     last: (LiveStats, BTreeMap<&'static str, u64>, psvi_backend::render::RenderStats, PipeStats),
     /// Seq of the event the walker guard reads memory for (live hosts ignore it).
@@ -911,6 +916,54 @@ fn vram_room(usage: u64, budget: u64, size: u64) -> u64 {
     if budget >= usage { budget } else { size }
 }
 
+/// Checks in a row the VRAM headroom condition must hold before rendering stops. The check runs
+/// once per submit (a unit of at most `PSVI_RENDER_UNIT_OPS`, 64 ops by default, or a frame
+/// change), so 3 is two submits after the first reading over the fraction.
+const VRAM_STOP_CHECKS: u32 = 3;
+
+/// What [`VramHeadroom::check`] decided for one reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadroomVerdict {
+    /// Under the fraction, no dip ended.
+    Under,
+    /// Over the fraction, fewer than [`VRAM_STOP_CHECKS`] times in a row so far.
+    Over,
+    /// Back under the fraction after this many readings over it: a dip, counted, no stop.
+    Dip(u32),
+    /// Over the fraction [`VRAM_STOP_CHECKS`] times in a row: stop rendering.
+    Stop,
+}
+
+/// Persistence of the VRAM headroom stop: one reading over the fraction (a budget that moves
+/// for a moment, memory freed by the next unit) does not stop rendering; a real exhaustion
+/// keeps the usage over it and stops [`VRAM_STOP_CHECKS`] readings after it started.
+#[derive(Clone, Copy, Debug, Default)]
+struct VramHeadroom {
+    /// Readings over the fraction in a row, up to now.
+    run: u32,
+    /// Dips so far: runs over the fraction that ended before the stop.
+    dips: u64,
+}
+
+impl VramHeadroom {
+    fn check(&mut self, over: bool) -> HeadroomVerdict {
+        if over {
+            self.run += 1;
+            if self.run >= VRAM_STOP_CHECKS {
+                HeadroomVerdict::Stop
+            } else {
+                HeadroomVerdict::Over
+            }
+        } else if self.run > 0 {
+            let run = std::mem::take(&mut self.run);
+            self.dips += 1;
+            HeadroomVerdict::Dip(run)
+        } else {
+            HeadroomVerdict::Under
+        }
+    }
+}
+
 /// Sorted, merged copy of `[start, end)` ranges.
 fn merged(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     v.sort_unstable();
@@ -1079,6 +1132,7 @@ impl<'s> LiveRender<'s> {
             pool_set: false,
             next_shot: Instant::now(),
             stopped: None,
+            vram_headroom: VramHeadroom::default(),
             stats: LiveStats::default(),
             last: Default::default(),
             guard_seq,
@@ -1539,7 +1593,8 @@ impl<'s> LiveRender<'s> {
         // PSVI_RENDER_VRAM_FRACTION (0.75) of the driver's budget (VK_EXT_memory_budget: what
         // the whole system leaves to this process) stops rendering instead of submitting. Three
         // GPU incidents (w13-3b full reset, l2_live5a stop, l2_live5c ring timeout) all came at
-        // 11.5-12.1 GiB of usage on the 16 GiB device with the desktop beside it.
+        // 11.5-12.1 GiB of usage on the 16 GiB device with the desktop beside it. It stops when
+        // that holds at VRAM_STOP_CHECKS submits in a row; a shorter dip is counted, logged once.
         {
             let b = self.ctx.memory_budget();
             let (usage, budget) = (b.device_local_usage(), b.device_local_budget());
@@ -1548,19 +1603,41 @@ impl<'s> LiveRender<'s> {
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(0.75);
             let room = vram_room(usage, budget, b.device_local_size());
-            if room > 0 && usage as f64 > room as f64 * frac {
-                self.stop(
-                    format!(
-                        "VRAM {} MiB above {:.0}% of {} MiB (driver's budget {} MiB, heaps {} MiB; before {label})",
-                        usage >> 20,
-                        frac * 100.0,
-                        room >> 20,
-                        budget >> 20,
-                        b.device_local_size() >> 20
-                    ),
-                    false,
-                );
-                return;
+            let over = room > 0 && usage as f64 > room as f64 * frac;
+            let what = || {
+                format!(
+                    "VRAM {} MiB above {:.0}% of {} MiB (driver's budget {} MiB, heaps {} MiB; before {label})",
+                    usage >> 20,
+                    frac * 100.0,
+                    room >> 20,
+                    budget >> 20,
+                    b.device_local_size() >> 20
+                )
+            };
+            match self.vram_headroom.check(over) {
+                HeadroomVerdict::Under | HeadroomVerdict::Over => {}
+                HeadroomVerdict::Dip(run) => {
+                    self.stats.vram_headroom_dips = self.vram_headroom.dips;
+                    // Logged once: later dips are only counted (vram_headroom_dips).
+                    if self.vram_headroom.dips == 1 {
+                        self.log.line(&format!(
+                            "PSVI-RENDER: VRAM was above {:.0}% of the room for {run} check(s) and came back to {} MiB (before {label}): not stopping; later dips are counted in vram_headroom_dips",
+                            frac * 100.0,
+                            usage >> 20
+                        ));
+                    }
+                }
+                HeadroomVerdict::Stop => {
+                    let dips = self.vram_headroom.dips;
+                    self.stop(
+                        format!(
+                            "{} at {VRAM_STOP_CHECKS} checks in a row ({dips} shorter dips before)",
+                            what()
+                        ),
+                        false,
+                    );
+                    return;
+                }
             }
         }
         let t = Instant::now();
@@ -3447,6 +3524,38 @@ mod tests {
         assert!(over(12_400 * M, 12_000 * M, 16_384 * M));
         // Nothing known yet: no stop.
         assert_eq!(vram_room(0, 0, 0), 0);
+    }
+
+    /// The VRAM headroom stop needs VRAM_STOP_CHECKS readings over the fraction in a row; a
+    /// shorter run is a dip, counted once when it ends.
+    #[test]
+    fn vram_headroom_stops_only_when_it_persists() {
+        use HeadroomVerdict::*;
+        assert_eq!(VRAM_STOP_CHECKS, 3);
+        let mut h = VramHeadroom::default();
+        assert_eq!(h.check(false), Under);
+        // One reading over: a dip, no stop.
+        assert_eq!(h.check(true), Over);
+        assert_eq!(h.check(false), Dip(1));
+        assert_eq!(h.check(false), Under);
+        assert_eq!(h.dips, 1);
+        // Two in a row: still a dip.
+        assert_eq!(h.check(true), Over);
+        assert_eq!(h.check(true), Over);
+        assert_eq!(h.check(false), Dip(2));
+        assert_eq!(h.dips, 2);
+        // Three in a row: stop, at the third reading; the dips before do not add up to it.
+        assert_eq!(h.check(true), Over);
+        assert_eq!(h.check(true), Over);
+        assert_eq!(h.check(true), Stop);
+        assert_eq!(h.dips, 2);
+        // Readings alternating over/under never stop.
+        let mut a = VramHeadroom::default();
+        for _ in 0..100 {
+            assert_eq!(a.check(true), Over);
+            assert_eq!(a.check(false), Dip(1));
+        }
+        assert_eq!(a.dips, 100);
     }
 
     #[test]
