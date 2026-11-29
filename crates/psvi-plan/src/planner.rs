@@ -321,6 +321,8 @@ pub struct Planner {
     seg_pool: Vec<Vec<Seg>>,
     /// Scratch: tracks a heap read of the current op is not ordered after (same-epoch write).
     heap_keep: Vec<u32>,
+    /// Scratch: heap candidates found to keep their same-epoch write pending (`add_heap_subs`).
+    heap_pre_keep: Vec<u32>,
     heap_r_stage: u16,
     heap_r_node: u64,
     /// Image-heap reads not yet ordered before later image writes: `heap_r_ep[r][d]` is the
@@ -392,6 +394,7 @@ impl Planner {
             marks: Marks::default(),
             seg_pool: Vec::new(),
             heap_keep: Vec::new(),
+            heap_pre_keep: Vec::new(),
             heap_r_stage: 0,
             heap_r_node: NO_NODE,
             heap_r_ep: [[0; stage::COUNT]; stage::COUNT],
@@ -916,35 +919,91 @@ impl Planner {
         self.marks.cached = false;
         let info = self.build_subs(input, op);
         if info.heap != 0 {
+            self.heap_sampled_layouts();
+        }
+        self.resolve_op_layouts();
+        if info.heap != 0 {
             let target = match op.kind {
                 OpKind::Draw { target, .. } => input.targets.get(target as usize).copied(),
                 _ => None,
             };
-            self.add_heap_subs(target.as_ref());
+            if self.add_heap_subs(target.as_ref()) {
+                self.resolve_op_layouts();
+            }
         }
-        self.resolve_op_layouts();
         info
     }
 
-    /// Image-heap wildcard: every dirty image (not an attachment of the op) becomes a sampled
-    /// read of the whole plane by every shader stage.
-    fn add_heap_subs(&mut self, ts: Option<&TargetSet>) {
-        // Dirty tracks, plus the images this op touches itself (its own transitions must be
-        // visible to its heap read).
+    /// An op that also reads the image heap samples its own images in the layout they are in
+    /// when that layout allows sampling (`General` stays `General`: no transition back and forth
+    /// between storage writes and sampled reads). Images with a layer range in a layout that
+    /// does not allow sampling keep the preferred layout (and become heap candidates).
+    fn heap_sampled_layouts(&mut self) {
+        for k in 0..self.subs.len() {
+            let s = self.subs[k];
+            if !s.image || s.attach || s.usage != Usage::Sampled || s.write {
+                continue;
+            }
+            let segs = &self.tracks[s.track as usize].segs;
+            let mut uni: Option<Layout> = None;
+            let mut mixed = false;
+            let mut ok = true;
+            for g in segs.range(s.lo, s.hi) {
+                if !sampleable(g.layout, s.aspect) {
+                    ok = false;
+                    break;
+                }
+                match uni {
+                    None => uni = Some(g.layout),
+                    Some(l) if l != g.layout => mixed = true,
+                    _ => {}
+                }
+            }
+            if ok && let Some(l) = uni {
+                self.subs[k].layout = if mixed { Layout::General } else { l };
+            }
+        }
+    }
+
+    /// Image-heap wildcard: every heap-dirty image (not an attachment of the op), plus the
+    /// op's own images that it transitions (the transition must be visible to the heap read),
+    /// becomes a sampled read of the plane by every shader stage, but only for the segments
+    /// that need something (a transition or a barrier). Segments whose last write is of the
+    /// current epoch (trust) keep the track heap-dirty; tracks that need nothing become clean
+    /// when the op is applied (`heap_scratch` lists the tracks examined). True if subs were
+    /// added.
+    fn add_heap_subs(&mut self, ts: Option<&TargetSet>) -> bool {
         let mut cand = std::mem::take(&mut self.heap_scratch);
         cand.clear();
-        cand.extend_from_slice(&self.heap_dirty);
+        self.heap_pre_keep.clear();
         let g = self.marks.next_gen();
-        for &t in &cand {
-            self.marks.set(t, g);
-        }
-        for s in &self.subs {
-            if s.image && !s.attach && !self.marks.is(s.track, g) {
+        // Own images the op transitions: always expanded (in sub order after the own subs).
+        for k in 0..self.subs.len() {
+            let s = self.subs[k];
+            if !s.image || s.attach || self.marks.is(s.track, g) {
+                continue;
+            }
+            let trans = self.tracks[s.track as usize]
+                .segs
+                .range(s.lo, s.hi)
+                .any(|x| x.layout != s.layout);
+            if trans {
                 self.marks.set(s.track, g);
                 cand.push(s.track);
             }
         }
-        for &t in &cand {
+        let n_forced = cand.len();
+        for &t in &self.heap_dirty {
+            if !self.marks.is(t, g) {
+                self.marks.set(t, g);
+                cand.push(t);
+            }
+        }
+        let (trust, epoch) = (self.trust, self.epoch);
+        let before = self.subs.len();
+        let mut w = 0usize;
+        for k in 0..cand.len() {
+            let t = cand[k];
             let tr = &self.tracks[t as usize];
             if !tr.live {
                 continue;
@@ -962,9 +1021,27 @@ impl Planner {
             if own {
                 continue;
             }
+            let forced = k < n_forced;
+            let mut keep = false;
             for g in tr.segs.iter() {
                 if g.lo >= MAX_LAYERS as u64 || untouched(g) {
                     continue;
+                }
+                // A layout that allows sampling is kept (no transition back and forth
+                // between storage writes and heap reads).
+                let layout = if sampleable(g.layout, ab) {
+                    g.layout
+                } else {
+                    preferred_layout(Usage::Sampled, ab)
+                };
+                if !forced {
+                    let unseen = g.w_node != NO_NODE
+                        && !covered(&g.vis, stage::SHADERS, access::SAMPLED_READ);
+                    let same = same_epoch_write(trust, epoch, g);
+                    if layout == g.layout && !(unseen && !same) {
+                        keep |= unseen && same;
+                        continue;
+                    }
                 }
                 self.subs.push(Sub {
                     track: t,
@@ -975,13 +1052,7 @@ impl Planner {
                     access: access::SAMPLED_READ,
                     read: true,
                     write: false,
-                    // A layout that allows sampling is kept (no transition back and forth
-                    // between storage writes and heap reads).
-                    layout: if sampleable(g.layout, ab) {
-                        g.layout
-                    } else {
-                        preferred_layout(Usage::Sampled, ab)
-                    },
+                    layout,
                     image: true,
                     attach: false,
                     feedback_ok: false,
@@ -992,8 +1063,15 @@ impl Planner {
                     mip,
                 });
             }
+            if keep {
+                self.heap_pre_keep.push(t);
+            }
+            cand[w] = t;
+            w += 1;
         }
+        cand.truncate(w);
         self.heap_scratch = cand;
+        self.subs.len() > before
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1493,6 +1571,9 @@ impl Planner {
             }
             OpKind::Draw { .. } => {
                 self.subs.clear();
+                // Nothing of the op is applied: no heap candidate becomes clean.
+                self.heap_scratch.clear();
+                self.heap_pre_keep.clear();
                 self.marks.cached = false;
                 self.open_node(NodeKind::Empty, None, out);
             }
@@ -1810,6 +1891,9 @@ impl Planner {
         let mut parts = std::mem::take(&mut self.node_parts);
         let mut heap_keep = std::mem::take(&mut self.heap_keep);
         heap_keep.clear();
+        if info.heap != 0 {
+            heap_keep.extend_from_slice(&self.heap_pre_keep);
+        }
         // Phase A.
         for si in 0..self.subs.len() {
             let s = self.subs[si];
@@ -2024,10 +2108,8 @@ impl Planner {
             // Heap subs are added only for heap reads, so `heap_keep` is empty otherwise.
             // Heap-read tracks are clean now (sampleable, visible to every shader stage).
             let g = self.marks.next_gen();
-            for s in &self.subs {
-                if s.heap {
-                    self.marks.set(s.track, g);
-                }
+            for &t in &self.heap_scratch {
+                self.marks.set(t, g);
             }
             for &t in &heap_keep {
                 self.marks.set(t, 0);
@@ -2047,7 +2129,8 @@ impl Planner {
         for pass_writes in [true, false] {
             for si in 0..self.subs.len() {
                 let s = self.subs[si];
-                if s.write != pass_writes || (!s.write && !s.read) {
+                if s.write != pass_writes || (!s.write && !s.read) || s.heap {
+                    // Heap reads are recorded globally (`heap_r_*`), not per range.
                     continue;
                 }
                 let t = s.track as usize;

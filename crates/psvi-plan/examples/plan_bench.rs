@@ -143,10 +143,21 @@ fn print_stats(name: &str, fi: usize, f: &PlanInput) {
             }
         }
     }
+    let (mut defs, mut rets, mut max_id) = (0, 0, 0u32);
+    for op in &f.ops {
+        match op.kind {
+            psvi_plan::model::OpKind::Define { res, .. } => {
+                defs += 1;
+                max_id = max_id.max(res);
+            }
+            psvi_plan::model::OpKind::Retire { .. } => rets += 1,
+            _ => {}
+        }
+    }
     let ranges: usize = bufs.values().map(|s| s.len()).sum();
     let maxr = bufs.values().map(|s| s.len()).max().unwrap_or(0);
     println!(
-        "{name} frame {fi} stats: {} ops (heap-read ops {heap_ops}, max accesses/op {max_acc}); buffer accesses {nb} (writes {nbw}, host-only {ncpu}) over {} buffers, {ranges} distinct ranges (max {maxr} in one buffer); image accesses {ni} (writes {niw}) over {} images; heap accesses {heap}, page-table accesses {mem}; {} targets",
+        "{name} frame {fi} stats: {} ops (heap-read ops {heap_ops}, max accesses/op {max_acc}); buffer accesses {nb} (writes {nbw}, host-only {ncpu}) over {} buffers, {ranges} distinct ranges (max {maxr} in one buffer); image accesses {ni} (writes {niw}) over {} images; heap accesses {heap}, page-table accesses {mem}; {} targets; defines {defs} retires {rets} max defined id {max_id}",
         f.ops.len(),
         bufs.len(),
         imgs.len(),
@@ -398,6 +409,16 @@ fn main() {
                         );
                     } else if !chk.starts_with("SAFE") && check {
                         println!("{name} input {fi}: {chk}");
+                    }
+                    if s.safe_lane > 0 && (batch.is_none() || f.ops.len() > 1000) {
+                        let by: Vec<String> = psvi_ir::SafeReason::ALL
+                            .iter()
+                            .filter_map(|r| {
+                                let n = s.safe_by_reason.get(r.index()).copied().unwrap_or(0);
+                                (n > 0).then(|| format!("{} {n}", r.name()))
+                            })
+                            .collect();
+                        println!("  safe lane {}: {}", s.safe_lane, by.join(", "));
                     }
                 }
             }
