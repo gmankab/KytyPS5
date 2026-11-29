@@ -19,6 +19,7 @@ psvi-shader = { path = "../psvi-shader" }
 psvi-imageheap-core.workspace = true
 psvi-guestmap = { path = "../psvi-guestmap" }
 psvi-walk = { path = "../psvi-walk" }
+bytemuck.workspace = true
 thiserror.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

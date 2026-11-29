@@ -7,7 +7,7 @@
 //! specialization, failure, and the loaded byte ranges; must be zero). The walk-side adapters
 //! (guest memory, image heap, heap rows) are here so the call site stays one branch.
 
-use crate::heap::{RecordingHeap, RecordingRows, TableReader};
+use crate::heap::{RecordingHeap, RecordingRows};
 use crate::resolve::{BufferRange, ResolvedStage, vsharp_range};
 use psvi_ir::resolved::GuestRange;
 use psvi_shader::{Access, HeapRowSource, ImageHeapRequest, ImageHeapSource, Plan, Specialization};
@@ -42,17 +42,24 @@ pub fn lower_plan(plan: &Plan) -> Option<Fast> {
     Some(Fast::new(prog))
 }
 
-/// Guest memory as the Rust walker reads it (the stage's table reader; loads go through the
-/// walker's line cache, so one read per 256-byte line).
-pub struct Mem<'a>(pub &'a dyn TableReader);
+/// Guest memory as the Rust walker reads it (the stage's byte reader straight into the dword
+/// buffer; loads go through the walker's line cache, so one read per 256-byte line).
+pub struct Mem<'a>(pub &'a dyn crate::work::StageMemory);
 
 impl WalkMemory for Mem<'_> {
     fn read_dword(&self, address: u64) -> Option<u32> {
         let mut v = [0u32];
-        self.0.read_dwords(address, &mut v).then_some(v[0])
+        self.read_dwords(address, &mut v).then_some(v[0])
     }
     fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
-        self.0.read_dwords(address, out)
+        #[cfg(target_endian = "little")]
+        {
+            crate::derive::GuestBytes::read(self.0, address, bytemuck::cast_slice_mut(out))
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            crate::heap::TableReader::read_dwords(self.0, address, out)
+        }
     }
 }
 
