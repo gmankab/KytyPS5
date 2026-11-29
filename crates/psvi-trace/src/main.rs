@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  psvi-trace convert --capture <capture dir> --out <new trace dir> [--pages walked|all-nonzero] [--threads N] [--no-golden] [--no-gold]
+  psvi-trace convert --capture <capture dir> --out <new trace dir> [--pages walked|all-nonzero] [--threads N] [--no-golden (no golden data at all)] [--no-gold (no golden passes / GPU-state)]
   psvi-trace gold <trace dir> [--passes] [--images] [--lookup <guest addr> [--guest-format N] [--width N] [--height N] [--levels N] [--tile-mode N]]
   psvi-trace info <trace dir>
   psvi-trace events <trace dir> [--frame N] [--limit N]
@@ -111,7 +111,11 @@ fn cmd_convert(a: &Args) -> Result<(), String> {
         opts.threads = t.parse().map_err(|_| "--threads: a number")?;
     }
     opts.golden = !a.opts.contains_key("no-golden");
-    let gold = (!a.opts.contains_key("no-gold")).then(|| psvi_trace::gold_convert::GoldOptions {
+    // `--no-golden` leaves out every golden datum (reference image, golden passes, GPU-state
+    // images); `--no-gold` only the golden passes and GPU-state images. Before, `--no-golden`
+    // dropped only the reference image and still stored the passes (15 GB for a daylight set).
+    let no_gold = a.opts.contains_key("no-gold") || a.opts.contains_key("no-golden");
+    let gold = (!no_gold).then(|| psvi_trace::gold_convert::GoldOptions {
         threads: opts.threads.max(1),
     });
     let t0 = Instant::now();
