@@ -529,6 +529,9 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
     if std::env::var_os("SHC_NO_GPU_SELECTED").is_none() {
         crate::descriptor::lower_gpu_selected_buffers(program);
     }
+    let tables = crate::descriptor::image_table_sources(program);
+
+    let stables = crate::descriptor::sampler_table_sources(program);
     let mut cn = crate::descriptor::Canon::new(program);
     let res = &program.resources;
     let canon_ids = |ids: &[u32], cn: &mut crate::descriptor::Canon<'_>| ids.iter().map(|&x| cn.get(x)).collect::<Vec<u32>>();
@@ -542,16 +545,24 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
     }
     let mut imap: Vec<u32> = Vec::with_capacity(res.images.len());
     let mut ikeys: Vec<(Vec<u32>, bool, psvi_shc_decode::ImageDimension, bool, bool, bool)> = Vec::new();
-    for i in &res.images {
-        let k = (canon_ids(&i.identity, &mut cn), i.storage, i.dimension, i.mip_dynamic, i.is_depth_compare, i.r128);
+    for (n, i) in res.images.iter().enumerate() {
+        // an image read from a descriptor table: one indirect source per table position
+        let ident = match tables.get(n).cloned().flatten() {
+            Some((b, c0, _)) => vec![u32::MAX - 1, bmap.get(b as usize).copied().unwrap_or(b), c0],
+            None => canon_ids(&i.identity, &mut cn),
+        };
+        let k = (ident, i.storage, i.dimension, i.mip_dynamic, i.is_depth_compare, i.r128);
         let rep = if i.identity.is_empty() { None } else { ikeys.iter().position(|x| *x == k) };
         imap.push(rep.map_or(i.id.0, |r| imap[r]));
         ikeys.push(k);
     }
     let mut smap: Vec<u32> = Vec::with_capacity(res.samplers.len());
     let mut skeys: Vec<Vec<u32>> = Vec::new();
-    for s in &res.samplers {
-        let k = canon_ids(&s.identity, &mut cn);
+    for (n, s) in res.samplers.iter().enumerate() {
+        let k = match stables.get(n).cloned().flatten() {
+            Some((b, c0, key)) => [vec![u32::MAX - 1, bmap.get(b as usize).copied().unwrap_or(b), c0], key].concat(),
+            None => canon_ids(&s.identity, &mut cn),
+        };
         let rep = if s.identity.is_empty() { None } else { skeys.iter().position(|x| *x == k) };
         smap.push(rep.map_or(s.id.0, |r| smap[r]));
         skeys.push(k);

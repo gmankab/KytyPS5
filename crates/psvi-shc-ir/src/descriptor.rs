@@ -444,3 +444,158 @@ pub fn lower_gpu_selected_buffers(program: &mut IrProgram) -> usize {
     }
     rewritten
 }
+
+/// Per image resource: `Some((table buffer, first dword offset))` when its descriptor is not a
+/// valid runtime value and every dword is a scalar buffer read of one descriptor table at
+/// `dynamic + constant` dword offsets with consecutive constants: the reference plans such a
+/// handle as an indirect descriptor (TryMakeTableDescriptor / MatchDescriptorReads,
+/// ResourceTracking.cpp:3746-3832, :4015) whose source holds the table, offset and stride but
+/// not the key (InternSource :1713-1767), so every image read from the same table position is
+/// one resource.
+pub fn image_table_sources(program: &IrProgram) -> Vec<Option<(u32, u32, Vec<u32>)>> {
+    let ids: Vec<Vec<u32>> = program.resources.images.iter().map(|i| i.identity.clone()).collect();
+    table_sources(program, &ids, false)
+}
+
+/// [`image_table_sources`] for samplers (sampler handles are planned the same way, :5474-5477),
+/// The reference plans samplers as finite descriptors first (:5459, one source per candidate),
+/// which is not ported; the third field is the key's shape when requested.
+pub fn sampler_table_sources(program: &IrProgram) -> Vec<Option<(u32, u32, Vec<u32>)>> {
+    let ids: Vec<Vec<u32>> = program.resources.samplers.iter().map(|i| i.identity.clone()).collect();
+    // measured on the sample: keeping the key (table position of a key read from a table)
+    // separates more samplers than the reference (finite descriptors not ported); without it
+    // fewer: the keyless rule matches more modules
+    table_sources(program, &ids, false)
+}
+
+fn table_sources(program: &IrProgram, ids: &[Vec<u32>], with_key: bool) -> Vec<Option<(u32, u32, Vec<u32>)>> {
+    let mut canon = Canon::new(program);
+    let mut consts: HashMap<u32, u32> = HashMap::new();
+    for b in &program.blocks {
+        for i in &b.insts {
+            if let IrOp::ConstU32(c) = i.op {
+                consts.insert(i.id.0, c);
+            }
+        }
+    }
+    let mut val = Validity::new(program, &mut canon);
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if id.is_empty() || id.iter().all(|&v| val.valid(v)) {
+            out.push(None);
+            continue;
+        }
+        let mut table: Option<(u32, u32)> = None;
+        let mut keys: Vec<u32> = Vec::new();
+        let mut ok = true;
+        for (k, &w) in id.iter().enumerate() {
+            let w = val.canon().get(w);
+            let Some(IrOp::BufferLoad { buffer, dword_offset, .. }) = val.canon().op(w) else {
+                ok = false;
+                break;
+            };
+            let Some((c, stride, key)) = table_offset(val.canon(), &consts, dword_offset.0, 0) else {
+                ok = false;
+                break;
+            };
+            let c = c.wrapping_add(stride.wrapping_mul(1 << 20));
+            if with_key {
+                keys.push(key);
+            }
+            match table {
+                None if k == 0 => table = Some((buffer.0, c)),
+                Some((b, c0)) if b == buffer.0 && c == c0 + k as u32 => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        keys.dedup();
+        let key: Vec<u32> = if !with_key {
+            Vec::new()
+        } else if keys.len() == 1 {
+            // a key read from a table itself: its table position (one level, as the image rule)
+            let k = val.canon().get(keys[0]);
+            match val.canon().op(k) {
+                Some(IrOp::BufferLoad { buffer, dword_offset, .. }) => {
+                    let (b, d) = (buffer.0, dword_offset.0);
+                    match table_offset(val.canon(), &consts, d, 0) {
+                        Some((o, st, _)) => vec![u32::MAX - 2, b, o, st],
+                        None => vec![k],
+                    }
+                }
+                _ => vec![k],
+            }
+        } else {
+            ok = false;
+            Vec::new()
+        };
+        out.push(if ok { table.map(|(b, c)| (b, c, key)) } else { None });
+    }
+    out
+}
+
+/// MatchTableOffset (ResourceTracking.cpp:1961-1995) on a dword offset: (constant offset,
+/// stride) of `key * stride + offset` through adds of constants, shifts and multiplies by
+/// constants and masks; the key itself is not part of the indirect source.
+fn table_offset(canon: &mut Canon<'_>, consts: &HashMap<u32, u32>, v: u32, depth: u32) -> Option<(u32, u32, u32)> {
+    if depth > 16 {
+        return Some((0, 1, v));
+    }
+    let v = canon.get(v);
+    let op = canon.op(v);
+    let k = |x: &ValueId| const_eval(canon, consts, x.0, 0);
+    Some(match op {
+        Some(IrOp::ConstU32(c)) => (*c, 0, u32::MAX),
+        Some(IrOp::IAdd(a, b)) => match (k(a), k(b)) {
+            (_, Some(c)) => {
+                let (o, s, key) = table_offset(canon, consts, a.0, depth + 1)?;
+                (o.wrapping_add(c), s, key)
+            }
+            (Some(c), _) => {
+                let (o, s, key) = table_offset(canon, consts, b.0, depth + 1)?;
+                (o.wrapping_add(c), s, key)
+            }
+            _ => (0, 1, v),
+        },
+        Some(IrOp::Shl(a, b)) if k(b).is_some() => {
+            let n = k(b).unwrap_or(0) & 31;
+            let (o, s, key) = table_offset(canon, consts, a.0, depth + 1)?;
+            (o << n, s << n, key)
+        }
+        Some(IrOp::LShr(a, b)) if k(b).is_some() => {
+            let n = k(b).unwrap_or(0) & 31;
+            let (o, s, key) = table_offset(canon, consts, a.0, depth + 1)?;
+            (o >> n, s >> n, key)
+        }
+        Some(IrOp::IMul(a, b)) if k(b).is_some() => {
+            let m = k(b).unwrap_or(1);
+            let (o, s, key) = table_offset(canon, consts, a.0, depth + 1)?;
+            (o.wrapping_mul(m), s.wrapping_mul(m), key)
+        }
+        Some(IrOp::BitAnd(a, b)) if k(b).is_some() => table_offset(canon, consts, a.0, depth + 1)?,
+        _ => (0, 1, v),
+    })
+}
+
+/// The constant a value folds to (constants under integer ALU ops), if any.
+fn const_eval(canon: &Canon<'_>, consts: &HashMap<u32, u32>, v: u32, depth: u32) -> Option<u32> {
+    if let Some(&c) = consts.get(&v) {
+        return Some(c);
+    }
+    if depth > 8 {
+        return None;
+    }
+    let e = |x: &ValueId| const_eval(canon, consts, x.0, depth + 1);
+    match canon.op(v)? {
+        IrOp::BitAnd(a, b) => Some(e(a)? & e(b)?),
+        IrOp::BitOr(a, b) => Some(e(a)? | e(b)?),
+        IrOp::IAdd(a, b) => Some(e(a)?.wrapping_add(e(b)?)),
+        IrOp::ISub(a, b) => Some(e(a)?.wrapping_sub(e(b)?)),
+        IrOp::IMul(a, b) => Some(e(a)?.wrapping_mul(e(b)?)),
+        IrOp::Shl(a, b) => Some(e(a)?.wrapping_shl(e(b)? & 31)),
+        IrOp::LShr(a, b) => Some(e(a)?.wrapping_shr(e(b)? & 31)),
+        _ => None,
+    }
+}
