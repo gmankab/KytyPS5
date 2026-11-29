@@ -801,6 +801,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "psvi-shc-sem"
+version = "0.1.0"
+dependencies = [
+ "psvi-shader",
+ "psvi-shc-decode",
+ "psvi-shc-ir",
+ "psvi-shc-translate",
+]
+
+[[package]]
 name = "psvi-shc-spirv"
 version = "0.1.0"
 dependencies = [
