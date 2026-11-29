@@ -610,13 +610,27 @@ pub fn translate_program_with_state(
     // V_READLANEs of lanes written in a loop: resolvable once the loop Phis are complete; the
     // read becomes the written value (`x | 0`, folded later)
     t.phis_complete = true;
-    for (r, src, lane) in std::mem::take(&mut t.readlanes) {
-        if let Some(v) = t.written_lane(src, lane, &mut HashMap::new(), 0) {
+    let readlanes = std::mem::take(&mut t.readlanes);
+    if !readlanes.is_empty() {
+        let idom = ir_idoms(&t.ir);
+        let block_of: HashMap<ValueId, (usize, usize)> = t
+            .ir
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(bi, b)| b.insts.iter().enumerate().map(move |(ii, i)| (i.id, (bi, ii))))
+            .collect();
+        for (r, src, lane) in readlanes {
+            let Some(v) = t.written_lane(src, lane, &mut HashMap::new(), 0) else { continue };
+            // the written value must dominate the read (SSA)
+            let (Some(&(vb, vi)), Some(&(rb, ri))) = (block_of.get(&v), block_of.get(&r)) else { continue };
+            let dominates = if vb == rb { vi < ri } else { ir_dominates(&idom, vb, rb) };
+            if !dominates {
+                continue;
+            }
             let zero = t.zero_u32;
-            for b in &mut t.ir.blocks {
-                if let Some(i) = b.insts.iter_mut().find(|i| i.id == r) {
-                    i.op = IrOp::BitOr(v, zero);
-                }
+            if let Some(i) = t.ir.blocks[rb].insts.get_mut(ri) {
+                i.op = IrOp::BitOr(v, zero);
             }
         }
     }
@@ -637,6 +651,104 @@ pub fn translate_program_with_state(
         optimize(&mut ir);
     }
     Ok((ir, fin))
+}
+
+/// Immediate dominators of the IR blocks (block 0 is the entry; Cooper-Harvey-Kennedy over a
+/// reverse post-order); `usize::MAX` for unreachable blocks.
+fn ir_idoms(ir: &IrProgram) -> Vec<usize> {
+    let n = ir.blocks.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match &ir.blocks[b].terminator {
+            IrTerminator::Branch(t) => vec![t.0 as usize],
+            IrTerminator::CondBranch { true_bb, false_bb, .. } => vec![true_bb.0 as usize, false_bb.0 as usize],
+            IrTerminator::Return => vec![],
+        }
+        .into_iter()
+        .filter(|&s| s < n)
+        .collect()
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in succ(b) {
+            preds[s].push(b);
+        }
+    }
+    // reverse post-order
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    if n > 0 {
+        seen[0] = true;
+        stack.push((0, 0));
+    }
+    while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+        let ss = succ(b);
+        if *i < ss.len() {
+            let s = ss[*i];
+            *i += 1;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            order.push(b);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    let mut rpo = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        rpo[b] = k;
+    }
+    let mut idom = vec![usize::MAX; n];
+    if n > 0 {
+        idom[0] = 0;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    p
+                } else {
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while rpo[x] > rpo[y] {
+                            x = idom[x];
+                        }
+                        while rpo[y] > rpo[x] {
+                            y = idom[y];
+                        }
+                    }
+                    x
+                };
+            }
+            if new != idom[b] {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+fn ir_dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    for _ in 0..idom.len() + 1 {
+        if a == b {
+            return true;
+        }
+        let up = idom.get(b).copied().unwrap_or(usize::MAX);
+        if up == usize::MAX || up == b {
+            return false;
+        }
+        b = up;
+    }
+    false
 }
 
 impl Translator<'_> {
@@ -3542,12 +3654,6 @@ impl Translator<'_> {
                 let m = self.const_u32(self.cfg.wave_size.max(1) - 1);
                 // a lane an earlier V_WRITELANE wrote (an SGPR spilled to a VGPR lane) reads that
                 // value (reference ReadLaneElimination.cpp:18-60)
-                if let Some(l) = self.const_value(lane_raw).map(|l| l & (self.cfg.wave_size.max(1) - 1)) {
-                    if let Some(v) = self.written_lane(val, l, &mut HashMap::new(), 0) {
-                        self.write_operand(&inst.dst, v);
-                        return Ok(());
-                    }
-                }
                 let lane = self.u32_op(IrOp::BitAnd(lane_raw, m));
                 let r = self.ir.emit(
                     bb,
