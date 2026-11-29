@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod explain;
+
 use psvi_backend::plan_adapter::{AdapterStats, PlanAdapter};
 use psvi_ir::plan::input::PlanInput;
 use psvi_ir::plan::output::{Plan, PlanStats};
@@ -266,6 +268,10 @@ pub struct FrameResult {
     /// The first checker violations (kind, op, resource, detail), with the op's metadata.
     pub violations: Vec<String>,
     pub resolve_reasons: Vec<(&'static str, u64)>,
+    /// Cause tables (with `ProbeOptions::explain`).
+    pub explain: Option<explain::FrameExplain>,
+    /// Planner wall time for the frame (ns).
+    pub plan_ns: u64,
 }
 
 /// Probe results.
@@ -285,6 +291,11 @@ pub struct ProbeOptions {
     /// Frames to plan (flip-delimited; `None` = all).
     pub max_frames: Option<u32>,
     pub check: bool,
+    /// Record the planner's diagnostics and classify every boundary and barrier.
+    pub explain: bool,
+    /// Order every hazard between known accesses (`KnownOrdering::Always`) instead of
+    /// trusting the title's barrier epochs (the production setting).
+    pub known_always: bool,
 }
 
 /// Scans `cap`, resolves every op with the current resolve stage and plans each frame.
@@ -323,8 +334,18 @@ pub fn probe(
     let mut map = psvi_guestmap::GuestMap::new(cap, first)?;
     let _ = psvi_shader::install_walker_fault_handler();
     let mut adapter = PlanAdapter::new();
-    let mut planner = psvi_plan::Planner::new(psvi_plan::Config::default());
-    let mut checker = psvi_plan::Checker::new(psvi_plan::WildcardOrdering::TitleSyncPoints);
+    let known = if opts.known_always {
+        psvi_plan::KnownOrdering::Always
+    } else {
+        psvi_plan::KnownOrdering::TitleSyncPoints
+    };
+    let mut planner = psvi_plan::Planner::new(psvi_plan::Config {
+        known,
+        ..Default::default()
+    });
+    planner.set_explain(opts.explain);
+    let mut checker =
+        psvi_plan::Checker::with_known(psvi_plan::WildcardOrdering::TitleSyncPoints, known);
     let mut input = PlanInput::default();
     let mut plan = Plan::default();
     let mut rseg = ResolvedSegment::default();
@@ -335,9 +356,14 @@ pub fn probe(
                       reasons: &mut psvi_ir::ReasonCounts,
                       rep: &mut ProbeReport|
      -> Result<(), Error> {
+        let t0 = std::time::Instant::now();
         planner
             .plan(input, &mut plan)
             .map_err(|e| Error::Plan(e.to_string()))?;
+        let plan_ns = t0.elapsed().as_nanos() as u64;
+        let explain = planner
+            .take_explain()
+            .map(|e| explain::classify(input, &plan, &e));
         let mut violations = Vec::new();
         let check = if opts.check {
             checker.check(input, &plan).map(|_| ()).map_err(|v| {
@@ -368,6 +394,8 @@ pub fn probe(
             check,
             violations,
             resolve_reasons: reasons.entries(),
+            explain,
+            plan_ns,
         });
         *input = PlanInput::default();
         *reasons = psvi_ir::ReasonCounts::default();
@@ -388,6 +416,7 @@ pub fn probe(
                 adapter.append(&rseg, &mut input);
                 rseg.begin(s);
                 let f = cur.unwrap_or(0);
+                adapter.mark_host_only(&mut input);
                 finish(f, &mut input, &mut reasons, &mut rep)?;
                 if opts
                     .max_frames
@@ -451,6 +480,7 @@ pub fn probe(
         && let Some(f) = cur
         && !input.ops.is_empty()
     {
+        adapter.mark_host_only(&mut input);
         finish(f, &mut input, &mut reasons, &mut rep)?;
     }
     rep.adapter = adapter.stats.clone();

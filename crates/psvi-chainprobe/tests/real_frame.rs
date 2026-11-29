@@ -18,6 +18,16 @@ fn plan_real_frames_and_check_them() {
     let cap_dir = std::env::split_paths(&cap).next().unwrap();
     let _ = psvi_shader::init(false, true);
     let cap = psvi_capture::Capture::open(&cap_dir).unwrap();
+    let ends = cap
+        .ranges()
+        .iter()
+        .map(|r| r.start + r.size)
+        .max()
+        .unwrap_or(0);
+    eprintln!(
+        "guest ranges: {} (highest end {ends:#x})",
+        cap.ranges().len()
+    );
     let t = std::time::Instant::now();
     let r = psvi_chainprobe::probe(
         &cap,
@@ -25,6 +35,8 @@ fn plan_real_frames_and_check_them() {
         &psvi_chainprobe::ProbeOptions {
             max_frames: None,
             check: true,
+            explain: std::env::var_os("PSVI_PROBE_EXPLAIN").is_some(),
+            known_always: std::env::var_os("PSVI_PROBE_KNOWN_ALWAYS").is_some(),
         },
     )
     .unwrap();
@@ -75,6 +87,14 @@ fn plan_real_frames_and_check_them() {
             s.folded_clears,
             s.load_dont_care
         );
+        eprintln!(
+            "  planner {:.1} ms, {:.0} ns per plan op",
+            f.plan_ns as f64 / 1e6,
+            f.plan_ns as f64 / f.plan_ops.max(1) as f64
+        );
+        if let Some(e) = &f.explain {
+            psvi_chainprobe::explain::print(f.frame, e, 25);
+        }
         for v in &f.violations {
             eprintln!("  {v}");
         }
