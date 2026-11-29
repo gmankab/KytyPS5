@@ -573,12 +573,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         ty_f32,
         &mut imgs.types,
         &mut u32_consts,
-        &mut descriptor_counts,
-        &mut descriptor_mask,
     );
     if heap.used {
-        // TODO: Track heap usage in EmittedModule facts (uses_image_heap flag).
-        // The heap is at set 1, separate from set 0 descriptor tracking.
+        // Set 1 is tracked separately from set 0 descriptor_counts/descriptor_mask.
+        // The pipeline layout builder reads uses_image_heap from the EmittedModule facts.
     }
 
     // Stage interface built-ins
