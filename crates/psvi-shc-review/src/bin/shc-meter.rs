@@ -51,6 +51,8 @@ struct Row {
     /// READY to replace the stored module: compute, spirv-val clean, bindable, resource lists
     /// equal, no gaps, same shader-data layout, same flattened SRT
     ready: bool,
+    /// mesh stage (SHCMESH): first structural difference from the stored module (empty = equal)
+    mesh: String,
 }
 
 fn spirv_val(path: &Path, words: &[u32]) -> Result<(), String> {
@@ -129,6 +131,11 @@ fn measure(
             match resource_diff(&ours, &theirs) {
                 None => row.res_equal = true,
                 Some(d) => row.res_reason = d,
+            }
+            if r.stage == 4 {
+                // mesh stage (SHCMESH): structure against the stored module
+                let (a, b) = (psvi_shc_review::mesh::structure(&module.spirv), psvi_shc_review::mesh::structure(refm.spirv()));
+                row.mesh = psvi_shc_review::mesh::structure_diff(&a, &b).unwrap_or_default();
             }
             let (ia, ib) = (interface(&module.spirv), interface(refm.spirv()));
             match bindable(&ia, &ib) {
@@ -255,8 +262,11 @@ fn main() {
     let rows: Vec<Row> = rows.into_inner().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
 
     let mut tsv = String::from(
-        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tgaps\tlayout\tsrt\tready\n",
+        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tgaps\tlayout\tsrt\tready\tmesh_structure\n",
     );
+    // mesh stage (SHCMESH): [compared, structure equal] and difference classes
+    let mut mesh_table = [0usize; 2];
+    let mut mesh_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     // stage -> [modules, programs, compiled, val, iface, both, bindable, val+bindable]
     let mut table: BTreeMap<&str, [usize; 8]> = BTreeMap::new();
     let mut progs: HashMap<&str, HashSet<u64>> = HashMap::new();
@@ -275,7 +285,7 @@ fn main() {
         let s = r.stage_class();
         let _ = writeln!(
             tsv,
-            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.hash,
             r.module_id,
             u8::from(row.compiled),
@@ -292,8 +302,16 @@ fn main() {
             row.gaps,
             row.layout,
             row.srt,
-            u8::from(row.ready)
+            u8::from(row.ready),
+            row.mesh
         );
+        if r.stage == 4 && row.compiled && row.has_ref {
+            mesh_table[0] += 1;
+            mesh_table[1] += usize::from(row.mesh.is_empty());
+            if !row.mesh.is_empty() {
+                *mesh_reasons.entry((s, row.mesh.clone())).or_default() += 1;
+            }
+        }
         if row.compiled {
             let e = ready_table.entry(s).or_default();
             e[0] += usize::from(row.gaps.is_empty());
@@ -375,4 +393,8 @@ fn main() {
     top(&gap_reasons, "gap classes (modules per class, top 25):");
     top(&layout_reasons, "shader-data layout difference classes (top 25):");
     top(&srt_reasons, "flattened-SRT difference classes (top 25):");
+    if mesh_table[0] > 0 {
+        println!("\nmesh structure equal to the stored module's (model, topology, max vertices/primitives, local size, outputs, built-ins written): {} / {}", mesh_table[1], mesh_table[0]);
+        top(&mesh_reasons, "mesh structure difference classes (top 25):");
+    }
 }

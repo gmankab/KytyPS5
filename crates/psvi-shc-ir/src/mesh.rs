@@ -163,3 +163,31 @@ impl MeshInputInfo {
         )
     }
 }
+
+/// Slots of [`crate::IrOp::MeshExport`]: which mesh output a per-invocation copy feeds.
+pub mod slot {
+    /// parameter `n` (`exp param n`, Location n): `PARAM + n` for n < 32
+    pub const PARAM: u32 = 0;
+    /// `pos0` (reference `StageOutputKind::Position`)
+    pub const POSITION: u32 = 0x100;
+    /// clip distance `i` (component 0): `CLIP + i` for i < 8
+    pub const CLIP: u32 = 0x200;
+    /// cull distance `i` (component 0): `CULL + i` for i < 8
+    pub const CULL: u32 = 0x300;
+    /// `exp prim`: component 0 = packed vertex indices (3 x 9 bits at a 10-bit stride, bit 31 =
+    /// null primitive), component 1 = primitive id
+    pub const PRIMITIVE: u32 = 0x400;
+    /// `s_sendmsg MSG_GS_ALLOC_REQ`: component 0 = M0 (vertices in bits 0..9, primitives in bits
+    /// 12..22; Control.cpp:197-204, spirvEmitterMesh.cpp:132-150)
+    pub const ALLOC: u32 = 0x500;
+
+    /// Whether `s` names a slot this compiler emits.
+    pub const fn valid(s: u32) -> bool {
+        s < 32
+            || s == POSITION
+            || (s >= CLIP && s < CLIP + 8)
+            || (s >= CULL && s < CULL + 8)
+            || s == PRIMITIVE
+            || s == ALLOC
+    }
+}
