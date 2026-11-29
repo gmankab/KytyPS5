@@ -304,7 +304,7 @@ pub fn drive_range<'c>(
     ops: std::ops::Range<u64>,
     late: bool,
 ) -> Result<Driven<'c>> {
-    psvi_firstpix::drive::drive(cap, &oracle.ops, ops, programs, false, None, late)
+    psvi_firstpix::drive::drive(cap, &oracle.ops, ops, programs, false, None, late, None)
         .map_err(|e| Error::Input(format!("drive: {e}")))
 }
 
