@@ -181,7 +181,9 @@ impl Textures {
         count = count.clamp(1, img.levels - base);
         let layer_count = v.layer_count.min(img.layers.saturating_sub(v.base_layer)).max(1);
         let mut vt = v.view_type.to_vk();
-        if matches!(vt, vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) && !img.cube {
+        // The translator has no cube binding kinds (sampled dims: 1D, 2D, MS, 3D and arrays):
+        // cube T#s are read as 2D arrays of faces.
+        if matches!(vt, vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) {
             vt = vk::ImageViewType::TYPE_2D_ARRAY;
         }
         if vt == vk::ImageViewType::TYPE_2D_ARRAY && img.layers == 1 {

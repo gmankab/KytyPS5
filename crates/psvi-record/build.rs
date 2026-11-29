@@ -11,7 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-env-changed=GLSLC");
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
-    for n in ["indirect_guard"] {
+    let shaders: &[&str] = &["indirect_guard"];
+    for n in shaders {
         let p = src.join(format!("{n}.comp"));
         let dst = out.join(format!("{n}.spv"));
         let ok = Command::new(&glslc)

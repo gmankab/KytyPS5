@@ -107,6 +107,14 @@ impl GuardJob {
         w
     }
 
+    /// First word of the record in the source binding.
+    #[must_use]
+    pub fn source_word(&self) -> u32 {
+        match *self {
+            Self::Dispatch { source_word, .. } | Self::Draw { source_word, .. } | Self::Mesh { source_word, .. } => source_word,
+        }
+    }
+
     /// Words of the guarded record (3 dispatch, 4 draw, 5 indexed draw or mesh record).
     #[must_use]
     pub fn record_words(&self) -> u32 {

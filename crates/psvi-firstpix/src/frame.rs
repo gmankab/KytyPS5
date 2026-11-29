@@ -15,6 +15,7 @@ use psvi_record::input::{Copy, CopyRegion, DescKind, Dispatch, ImageUseLayout, D
 use psvi_record::pipelines::{BoundPipeline, PipelineSource, Slot, bound_from_built};
 use psvi_record::resources::{BufferEntry, ImageEntry, ResourceTable, SubView, ViewEntry};
 use psvi_record::{FrameIn, RecordConfig, RecordStage};
+use psvi_record::guard::{GuardJob, SLOT_BYTES};
 use psvi_resolve::output::OpClass;
 use psvi_resolve::programs::Programs;
 use psvi_trace::Trace;
@@ -146,6 +147,9 @@ struct TargetImage {
 }
 
 const TARGET_ID0: u32 = 100;
+/// The indirect guard's slot buffer (clamped records) and job buffer.
+const GUARD: u32 = 53;
+const GUARD_JOBS: u32 = 54;
 const STAGING_ID0: u32 = 1000;
 const READBACK_ID0: u32 = 2000;
 const TEX_IMG0: u32 = 3000;
@@ -275,8 +279,6 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         buffers: Vec<bind::BoundBuffer>,
         vertex: Vec<u64>,
         index: Option<psvi_record::input::IndexBuffer>,
-        /// Arena offset of indirect arguments.
-        indirect: Option<u64>,
         /// (view index, shader mask) of every image binding.
         views: Vec<(usize, u8)>,
         compute: bool,
@@ -292,14 +294,19 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         /// Indirect-buffer mesh modules: arena offset of the 6-dword parameter block whose
         /// device address goes into push dwords 0..1 (instead of `mesh`).
         mesh_params: Option<u64>,
+        /// Indirect record executed through the indirect guard.
+        guard: Option<GuardUse>,
+        /// Writes guest memory through the address page table (any guest range).
+        writes_memory: bool,
     }
     impl WrittenRanges for Prep {
         fn writes(&self, address: u64, len: u64) -> bool {
-            self.buffers.iter().any(|b| b.written && address < b.guest + b.bytes && b.guest < address + len)
+            self.writes_memory || self.buffers.iter().any(|b| b.written && address < b.guest + b.bytes && b.guest < address + len)
         }
     }
     let mut textures = Textures::default();
     let mut preps: Vec<Prep> = Vec::new();
+    let mut guard_slots: u32 = 0;
     // Frame mode: chain passes that cannot run (first reason); their targets come from golden.
     let mut skipped: Vec<Option<String>> = vec![None; chain.len()];
     let chain_of = |ord: u64| chain.iter().position(|c| c.ops().contains(&ord)).unwrap_or(chain.len().saturating_sub(1));
@@ -326,6 +333,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut push = vec![0u32; 32];
             let mut any_push = false;
             let mut page_table = false;
+            let mut addr_writes = false;
             let mut buffers = Vec::new();
             let mut stage_ids = [0u64; 4];
             let mut rect = Vec::new();
@@ -392,6 +400,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     any_push = true;
                 }
                 page_table |= sd.page_table;
+                addr_writes |= sd.page_table && m.info.has_address_writes != 0;
                 descs.extend(sd.descs);
                 buffers.extend(sd.buffers);
             }
@@ -434,7 +443,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut mesh_launch: Option<(u32, u32)> = None;
             let mut vertex = Vec::new();
             let mut index = None;
-            let mut indirect: Option<u64> = None;
+            let mut guard: Option<GuardUse> = None;
             match &po.op {
                 Op::Draw(d) => {
                     is_draw = true;
@@ -487,6 +496,21 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                                 let e = index_elem(d.index_type);
                                 (index_count, Some(d.index_base.wrapping_add(u64::from(index_offset) * u64::from(e))), e)
                             }
+                            DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } if ml.indirect_buffer => {
+                                let a = base.wrapping_add(u64::from(data_offset));
+                                let g = mesh_guard(&mut arena, &mem, po.ordinal, &ml, a, None, &mut guard_slots)?;
+                                mesh_launch = Some((u32::MAX, u32::MAX));
+                                guard = Some(g);
+                                (u32::MAX, None, 0)
+                            }
+                            DrawKind::IndexIndirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280, index_offset_reg: None } if ml.indirect_buffer => {
+                                let a = base.wrapping_add(u64::from(data_offset));
+                                let e = index_elem(d.index_type);
+                                let g = mesh_guard(&mut arena, &mem, po.ordinal, &ml, a, Some((d.index_base, d.index_buffer_size, e)), &mut guard_slots)?;
+                                mesh_launch = Some((u32::MAX, u32::MAX));
+                                guard = Some(g);
+                                (u32::MAX, None, 0)
+                            }
                             DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
                                 let rec = mesh_indirect_record(&mut arena, &mem, &preps, po.ordinal, base.wrapping_add(u64::from(data_offset)), false, cfg.real_gpu)?;
                                 let params = MeshParams::from_record(&ml, &rec, false, 0, 0);
@@ -522,12 +546,16 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                             k => return Err(Error::Stage(format!("op {}: mesh draw kind {k:?} not wired yet", po.ordinal))),
                         };
                         if let Some((groups, inst)) = mesh_launch {
-                            // Indirect: launch and push data set above.
-                            draw_args = Some(DrawArgs::Mesh { x: groups, y: inst, z: 1 });
+                            // Indirect: launch and push data set above (guarded: read from the
+                            // guard slot, parameters by device address from the slot).
+                            draw_args = Some(match &guard {
+                                Some(g) => DrawArgs::MeshIndirect { res: GUARD, offset: u64::from(g.slot) * SLOT_BYTES },
+                                None => DrawArgs::Mesh { x: groups, y: inst, z: 1 },
+                            });
                             dispatch = None;
                             req = pipes::graphics_request(key, &rect);
                             st = Some(dec);
-                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
+                            return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
                             return Err(Error::Stage(format!("op {}: fast-launch mesh draw with indices (reference: not implemented)", po.ordinal)));
@@ -553,7 +581,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         req = pipes::graphics_request(key, &rect);
                         st = Some(dec);
                         let _ = object_id;
-                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }));
+                        return Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes }));
                     }
                     if regs.uc(0x242) & 0x3f == 19 {
                         // kQuadListLegacy: the reference draws a fan per quad; the key's fan
@@ -592,11 +620,18 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         }
                         DrawKind::Indirect { base, data_offset, vertex_offset_reg: 0x280, instance_offset_reg: 0x280 } => {
                             let a = base.wrapping_add(u64::from(data_offset));
-                            let (off, g) = indirect_args(&mut arena, &mem, &preps, po.ordinal, a, 16, cfg.real_gpu)?;
-                            indirect = Some(off);
-                            let rec = DrawArgs::Direct { vertex_count: g[0], instance_count: g[1], first_vertex: g[2], first_instance: g[3] };
-                            safety::check_draw(po.ordinal, &rec)?;
-                            DrawArgs::Indirect { res: ARENA, offset: off, count: 1, stride: 16, indexed: false }
+                            let off = indirect_source(&mut arena, &mem, po.ordinal, a, 16)?;
+                            let (capacity, instance_capacity) = vertex_capacities(&key.vertex_input, &vertex_caps);
+                            let slot = guard_slots;
+                            guard_slots += 1;
+                            guard = Some(GuardUse {
+                                slot,
+                                job: GuardJob::Draw { source_word: (off / 4) as u32, indexed: false, capacity, max_count: safety::MAX_VERTICES, max_instances: safety::MAX_INSTANCES, max_total: psvi_record::guard::MAX_TOTAL_ELEMENTS, instance_capacity },
+                                index_arena: None,
+                                source: (a, 16),
+                                mesh_params: false,
+                            });
+                            DrawArgs::Indirect { res: GUARD, offset: u64::from(slot) * SLOT_BYTES, count: 1, stride: 16, indexed: false }
                         }
                         k => return Err(Error::Stage(format!("op {}: draw kind {k:?} not wired yet", po.ordinal))),
                     });
@@ -612,14 +647,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                         DispatchKind::Direct { x, y, z } => [x, y, z],
                         DispatchKind::Indirect { base, offset } => {
                             let a = base.wrapping_add(u64::from(offset));
-                            let (off, g) = indirect_args(&mut arena, &mem, &preps, po.ordinal, a, 12, cfg.real_gpu)?;
-                            indirect = Some(off);
-                            [g[0], g[1], g[2]]
+                            guard = Some(dispatch_guard(&mut arena, &mem, po.ordinal, a, &mut guard_slots)?);
+                            [0, 0, 0]
                         }
                         DispatchKind::IndirectAddress { address } => {
-                            let (off, g) = indirect_args(&mut arena, &mem, &preps, po.ordinal, address, 12, cfg.real_gpu)?;
-                            indirect = Some(off);
-                            [g[0], g[1], g[2]]
+                            guard = Some(dispatch_guard(&mut arena, &mem, po.ordinal, address, &mut guard_slots)?);
+                            [0, 0, 0]
                         }
                     });
                     req = pipes::compute_request(stage_ids[0]);
@@ -640,7 +673,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     if alias.is_empty() { String::new() } else { format!(" OVERLAPPING target memory of {alias:?} (written to the arena copy only)") }
                 ));
             }
-            Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, indirect, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params }))
+            Ok(Some(Prep { ordinal: po.ordinal, req, descs, push, is_draw, draw_args, dispatch, state: st, buffers, vertex, index, views, compute, chain: ci, program, resolve_ns: po.resolve_ns, mesh: mesh_push, page_table, mesh_params: indirect_params, guard, writes_memory: addr_writes }))
         })();
         match r {
             Ok(Some(p)) => preps.push(p),
@@ -691,12 +724,13 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
     for p in &preps {
         let mut r = Ok(());
         if let Some(a) = &p.draw_args
-            && p.indirect.is_none()
+            && p.guard.is_none()
         {
             r = safety::check_draw(p.ordinal, a);
         }
         if let Some(g) = &p.dispatch
             && r.is_ok()
+            && p.guard.is_none()
         {
             r = safety::check_dispatch(p.ordinal, g);
         }
@@ -880,6 +914,42 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
         }
         let mut seen_faults: u64 = 0;
         keep_bufs.push(ab);
+        // Indirect guard: slot buffer (clamped records; read back after the frame) and jobs.
+        let guard_pipe = if preps.iter().any(|p| p.guard.is_some()) {
+            Some(psvi_record::guard::IndirectGuard::new(&ctx).map_err(|e| Error::Stage(format!("indirect guard: {e}")))?.ok_or_else(|| Error::Stage("indirect guard shader missing (glslc at build time)".into()))?)
+        } else {
+            None
+        };
+        let n_slots = guard_slots.max(1);
+        let guard_bytes = u64::from(n_slots) * SLOT_BYTES;
+        let jobs_bytes = u64::from(n_slots) * psvi_record::guard::JOB_WORDS as u64 * 4;
+        let mut gbuf = Buffer::new(&ctx, &BufferDesc { name: "indirect-guard", size: guard_bytes, usage: vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC, class: MemoryClass::Readback })
+            .map_err(|e| Error::Stage(format!("guard buffer: {e}")))?;
+        let init: Vec<u8> = psvi_record::guard::initial_slots(n_slots).iter().flat_map(|w| w.to_le_bytes()).collect();
+        gbuf.write(0, &init).map_err(|e| Error::Stage(format!("guard init: {e}")))?;
+        let guard_address = gbuf.device_address().ok_or_else(|| Error::Stage("guard buffer has no device address".into()))?;
+        let mut jbuf = Buffer::new(&ctx, &BufferDesc { name: "indirect-guard-jobs", size: jobs_bytes, usage: vk::BufferUsageFlags::STORAGE_BUFFER, class: MemoryClass::Upload }).map_err(|e| Error::Stage(format!("guard jobs: {e}")))?;
+        {
+            let mut words = vec![0u32; n_slots as usize * psvi_record::guard::JOB_WORDS];
+            for p in &preps {
+                let Some(g) = &p.guard else { continue };
+                let mut job = g.job;
+                if let (GuardJob::Mesh { index_address, .. }, Some(o)) = (&mut job, g.index_arena) {
+                    *index_address = arena_address + o;
+                }
+                let w = job.encode(g.slot);
+                let b = g.slot as usize * psvi_record::guard::JOB_WORDS;
+                words[b..b + w.len()].copy_from_slice(&w);
+            }
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            jbuf.write(0, &bytes).map_err(|e| Error::Stage(format!("guard jobs write: {e}")))?;
+        }
+        res.set_buffer(GUARD, BufferEntry { raw: gbuf.raw(), size: guard_bytes, host_readable: false, guarded: true });
+        res.set_buffer(GUARD_JOBS, BufferEntry { raw: jbuf.raw(), size: jobs_bytes, host_readable: true, guarded: false });
+        let guard_slot_index = slots.len() as u32;
+        if let Some(g) = &guard_pipe {
+            bound.push(g.bound());
+        }
 
         // Targets (the run's list: TARGET_ID0 + index); depth and stencil share one image.
         let mut timgs: Vec<TargetImage> = Vec::new();
@@ -1051,7 +1121,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             keep_smp.push(smp);
         }
         pi.targets.extend_from_slice(&tsets);
-        ri.pipelines = (0..slots.len() as u64).collect();
+        ri.pipelines = (0..bound.len() as u64).collect();
         let mut planner = Planner::new(PlanConfig::default());
         let src = Fixed(bound);
         let mut stage = RecordStage::new(&ctx, RecordConfig { threads: 1, split_draws: 256, breadcrumbs: true, timing: frame_mode, submit: true }).map_err(|e| Error::Stage(format!("record stage: {e}")))?;
@@ -1071,7 +1141,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let mut pi = PlanInput::default();
             let mut ri = RecordInput::default();
             pi.targets.extend_from_slice(&tsets);
-            ri.pipelines = (0..slots.len() as u64).collect();
+            ri.pipelines = (0..src.0.len() as u64).collect();
             let mut pass_bufs: Vec<Buffer> = Vec::new();
             // Copies of targets this pass also renders into, taken before its ops.
             for (i, t) in textures.images.iter().enumerate() {
@@ -1119,7 +1189,50 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     );
                 }
             }
-            for p in preps.iter().filter(|p| p.chain == ci && skipped[ci].is_none()) {
+            // Indirect guard: one dispatch in front of the pass for all its guarded records when no
+            // op of the pass writes a record's source (no render pass split); otherwise one right
+            // before each consumer.
+            let pass_ops: Vec<&Prep> = preps.iter().filter(|p| p.chain == ci && skipped[ci].is_none()).collect();
+            let guarded: Vec<u32> = pass_ops.iter().filter_map(|p| p.guard.as_ref().map(|g| g.slot)).collect();
+            let hoist = !guarded.is_empty()
+                && !pass_ops.iter().any(|w| pass_ops.iter().filter_map(|p| p.guard.as_ref()).any(|g| w.writes(g.source.0, g.source.1)));
+            let guard_op = |pi: &mut PlanInput, ri: &mut RecordInput, first: u32, count: u32| {
+                let dstart = ri.descs.len() as u32;
+                for (binding, res_id, range) in [(psvi_record::guard::BINDING_SOURCE, ARENA, arena_size), (psvi_record::guard::BINDING_JOBS, GUARD_JOBS, jobs_bytes), (psvi_record::guard::BINDING_SLOTS, GUARD, guard_bytes)] {
+                    ri.descs.push(psvi_record::input::Desc { binding, element: 0, kind: DescKind::Buffer { res: res_id, offset: 0, range } });
+                }
+                let pstart = ri.push.len() as u32;
+                ri.push.extend_from_slice(&[first, count]);
+                let acc = [
+                    Access { res: ARENA, range: Range::Buffer { offset: 0, len: arena_size }, kind: AccessKind::Read, usage: Usage::Storage, shader: shader::COMPUTE, flags: 0 },
+                    Access { res: GUARD_JOBS, range: Range::Buffer { offset: 0, len: jobs_bytes }, kind: AccessKind::Read, usage: Usage::Storage, shader: shader::COMPUTE, flags: access_flags::CPU_ONLY },
+                    Access { res: GUARD, range: Range::Buffer { offset: u64::from(first) * SLOT_BYTES, len: u64::from(count) * SLOT_BYTES }, kind: AccessKind::ReadWrite, usage: Usage::Storage, shader: shader::COMPUTE, flags: 0 },
+                ];
+                push_op(
+                    pi,
+                    ri,
+                    OpKind::Dispatch { indirect: false },
+                    &acc,
+                    RecOp::Dispatch(Dispatch {
+                        pipeline: guard_slot_index,
+                        descs: Span { start: dstart, len: 3 },
+                        push: Span { start: pstart, len: 2 },
+                        push_offset: 0,
+                        args: DispatchArgs::Direct { x: psvi_record::guard::IndirectGuard::groups(count), y: 1, z: 1 },
+                        program: 0,
+                    }),
+                );
+            };
+            if hoist {
+                let (lo, hi) = (guarded.iter().copied().min().unwrap_or(0), guarded.iter().copied().max().unwrap_or(0));
+                guard_op(&mut pi, &mut ri, lo, hi - lo + 1);
+            }
+            for p in pass_ops.iter().copied() {
+                if let Some(g) = &p.guard
+                    && !hoist
+                {
+                    guard_op(&mut pi, &mut ri, g.slot, 1);
+                }
                 let slot = slots.iter().position(|s| *s == p.req).expect("slot") as u32;
                 let dstart = ri.descs.len() as u32;
                 ri.descs.extend(p.descs.iter().map(|d| {
@@ -1134,7 +1247,10 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 let descs = Span { start: dstart, len: p.descs.len() as u32 };
                 let pstart = ri.push.len() as u32;
                 let mut pw = p.push.clone();
-                if let Some(po) = p.mesh_params {
+                if let Some(g) = p.guard.as_ref().filter(|g| g.mesh_params) {
+                    let pa = guard_address + u64::from(g.slot) * SLOT_BYTES + psvi_record::guard::MESH_PARAMS_OFFSET;
+                    pw[..5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, 0, 0, 0]);
+                } else if let Some(po) = p.mesh_params {
                     let pa = arena_address + po;
                     pw[..5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, 0, 0, 0]);
                 } else if let Some(m) = &p.mesh {
@@ -1161,8 +1277,12 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     // A written range inside the arena: the arena is not CPU-only for this frame.
                     acc[0].flags = 0;
                 }
-                if let Some(o) = p.indirect {
-                    acc.push(Access { res: ARENA, range: Range::Buffer { offset: o, len: 16 }, kind: AccessKind::Read, usage: Usage::Indirect, shader: 0, flags: 0 });
+                if let Some(g) = &p.guard {
+                    let range = Range::Buffer { offset: u64::from(g.slot) * SLOT_BYTES, len: SLOT_BYTES };
+                    acc.push(Access { res: GUARD, range, kind: AccessKind::Read, usage: Usage::Indirect, shader: 0, flags: 0 });
+                    if g.mesh_params {
+                        acc.push(Access { res: GUARD, range, kind: AccessKind::Read, usage: Usage::Storage, shader: shader::PRE_RASTER, flags: 0 });
+                    }
                 }
                 for &(v, smask) in &p.views {
                     let tv = &textures.views[v];
@@ -1204,15 +1324,15 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                     push_op(
                         &mut pi,
                         &mut ri,
-                        OpKind::Dispatch { indirect: p.indirect.is_some() },
+                        OpKind::Dispatch { indirect: p.guard.is_some() },
                         &acc,
                         RecOp::Dispatch(Dispatch {
                             pipeline: slot,
                             descs,
                             push,
                             push_offset: 0,
-                            args: match p.indirect {
-                                Some(offset) => DispatchArgs::Indirect { res: ARENA, offset },
+                            args: match &p.guard {
+                                Some(g) => DispatchArgs::Indirect { res: GUARD, offset: u64::from(g.slot) * SLOT_BYTES },
                                 None => DispatchArgs::Direct { x, y, z },
                             },
                             program: p.program,
@@ -1322,6 +1442,49 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             rep.passes.push(outcome);
             last = Some((pi, ri, std::mem::take(&mut plan)));
         }
+        // Indirect guard report: every slot of an executed pass, with what the guard changed and
+        // a cross-check against the reference's outcome (oracle status: zero work / instances).
+        if guard_pipe.is_some() {
+            let bytes = gbuf.read(0, guard_bytes).map_err(|e| Error::Stage(format!("guard readback: {e}")))?;
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+            let mut lines = Vec::new();
+            let (mut empty_ours, mut agree_empty, mut disagree) = (0u32, 0u32, 0u32);
+            for p in preps.iter().filter(|p| skipped[p.chain].is_none()) {
+                let Some(g) = &p.guard else { continue };
+                let Some(r) = psvi_record::guard::decode_slot(&words, g.slot) else { continue };
+                *counts.entry(format!("{:?}", r.verdict)).or_default() += 1;
+                let kind = match g.job {
+                    GuardJob::Dispatch { .. } => "dispatch",
+                    GuardJob::Draw { .. } => "draw",
+                    GuardJob::Mesh { .. } => "mesh",
+                };
+                let empty = match g.job {
+                    GuardJob::Dispatch { .. } => r.executed[..3].contains(&0),
+                    _ => r.executed[0] == 0 || r.executed[1] == 0,
+                };
+                let ostat = oracle.ops.get(p.ordinal as usize).map_or(u32::MAX, |o| o.status);
+                let oracle_empty = matches!(ostat, psvi_oracle::status::ZERO_WORK | psvi_oracle::status::ZERO_INSTANCES | psvi_oracle::status::MESH_EMPTY | psvi_oracle::status::DISPATCH_LIMIT);
+                if empty {
+                    empty_ours += 1;
+                    if oracle_empty {
+                        agree_empty += 1;
+                    }
+                }
+                if empty != oracle_empty && ostat != u32::MAX {
+                    disagree += 1;
+                    lines.push(format!("  guard op {} ({kind}): empty {empty} but oracle status {} (record {:?} -> {:?})", p.ordinal, psvi_oracle::status::name(ostat), r.original, r.executed));
+                }
+                if !matches!(r.verdict, psvi_record::guard::Verdict::Unchanged) {
+                    lines.push(format!("  guard op {} pass {} ({kind}): {:?}: record {:?} -> executed {:?}{}", p.ordinal, chain[p.chain].pass, r.verdict, r.original, r.executed, if kind == "mesh" { format!(" params {:?}", r.mesh_params) } else { String::new() }));
+                }
+            }
+            rep.line(format!("GUARD: {} guarded indirect records in executed passes, verdicts {counts:?}; {empty_ours} executed empty ({agree_empty} of them empty in the reference too); {disagree} disagree with the oracle's empty/non-empty status", counts.values().sum::<u32>()));
+            for l in lines.iter().take(60) {
+                rep.line(l.clone());
+            }
+        }
+        drop(jbuf);
         let n_ops = preps.len().max(1) as f64;
         rep.line(format!(
             "CPU: plan {:.1} us ({:.2} us per op); record workers {:.1} us ({:.2} us per op), record+submit wall {:.1} us",
@@ -1800,29 +1963,98 @@ fn indices(
     }
 }
 
-/// Indirect arguments: copied from guest memory into the arena (sharing the bytes of a buffer an
-/// earlier op of the run binds, so a producing dispatch in the run writes them on the GPU) and
-/// validated on the CPU from the guest copy. Arguments that an earlier op of this run writes
-/// cannot be validated before submission: refused on the real GPU.
-fn indirect_args<P>(arena: &mut Arena, mem: &dyn GuestRead, earlier: &[P], op: u64, address: u64, len: usize, real_gpu: bool) -> Result<(u64, [u32; 4]), Error>
-where
-    P: WrittenRanges,
-{
-    let mut raw = [0u8; 16];
-    if !mem.read(address, &mut raw[..len]) {
-        return Err(Error::Input(format!("op {op}: indirect arguments at {address:#x} unreadable")));
+/// An indirect record's bytes: copied from guest memory into the arena (sharing the bytes of a
+/// buffer an earlier op of the run binds, so a producing op of the run writes them on the GPU).
+/// Never validated from these CPU bytes: the indirect guard clamps the record on the GPU.
+fn indirect_source(arena: &mut Arena, mem: &dyn GuestRead, op: u64, address: u64, len: usize) -> Result<u64, Error> {
+    if address % 4 != 0 {
+        return Err(Error::Input(format!("op {op}: indirect record at {address:#x} is not dword aligned")));
     }
-    let gpu_written = earlier.iter().any(|p| p.writes(address, len as u64));
-    if gpu_written && real_gpu {
-        return Err(Error::Input(format!("op {op}: indirect arguments at {address:#x} are written by an earlier op of this run: cannot be validated on the CPU, refused on the real GPU")));
+    let mut raw = [0u8; 20];
+    let len = len.min(raw.len());
+    if !mem.read(address, &mut raw[..len]) {
+        return Err(Error::Input(format!("op {op}: indirect record at {address:#x} unreadable")));
     }
     let (off, _, _) = arena.put_guest(address, &raw[..len]);
-    let w = |i: usize| u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
-    let g = [w(0), w(1), w(2), w(3)];
-    if len == 12 {
-        safety::check_dispatch(op, &[g[0], g[1], g[2]])?;
+    if off % 4 != 0 {
+        return Err(Error::Input(format!("op {op}: indirect record at {address:#x}: arena copy not dword aligned")));
     }
-    Ok((off, g))
+    Ok(off)
+}
+
+/// An indirect record executed through the indirect guard.
+#[derive(Clone, Copy, Debug)]
+struct GuardUse {
+    slot: u32,
+    /// The job (a mesh job's index address is relative to the arena until device time).
+    job: GuardJob,
+    /// Arena offset of the index data of an indexed mesh record.
+    index_arena: Option<u64>,
+    /// Guest range of the record (ordering against writers in the same pass).
+    source: (u64, u64),
+    /// Indirect-buffer mesh module: its parameter block is the slot's mesh parameters.
+    mesh_params: bool,
+}
+
+fn dispatch_guard(arena: &mut Arena, mem: &dyn GuestRead, op: u64, address: u64, slots: &mut u32) -> Result<GuardUse, Error> {
+    let off = indirect_source(arena, mem, op, address, 12)?;
+    let slot = *slots;
+    *slots += 1;
+    let job = GuardJob::Dispatch { source_word: (off / 4) as u32, max: [safety::MAX_GROUPS_X, safety::MAX_GROUPS, safety::MAX_GROUPS], max_total: safety::MAX_TOTAL_GROUPS as u32 };
+    Ok(GuardUse { slot, job, index_arena: None, source: (address, 12), mesh_params: false })
+}
+
+/// An indirect mesh record of an indirect-buffer mesh module: launch and parameters from the
+/// guard (task-less prepass). `index`: (index base, index buffer size in indices, index bytes);
+/// the whole index buffer goes into the arena.
+fn mesh_guard(arena: &mut Arena, mem: &dyn GuestRead, op: u64, ml: &crate::drive::MeshLaunch, address: u64, index: Option<(u64, u32, u32)>, slots: &mut u32) -> Result<GuardUse, Error> {
+    let len = if index.is_some() { 20 } else { 16 };
+    let off = indirect_source(arena, mem, op, address, len)?;
+    let (index_limit, index_size, index_arena) = match index {
+        Some((base, size, e)) => {
+            let bytes = u64::from(size).checked_mul(u64::from(e)).filter(|&b| b <= crate::bind::MAX_BUFFER).ok_or_else(|| Error::Input(format!("op {op}: mesh index buffer of {size} indices over the cap")))?;
+            let begin = base & !3;
+            let end = base.checked_add(bytes).and_then(|x| x.checked_add(3)).ok_or_else(|| Error::Input(format!("op {op}: mesh index range overflows")))? & !3;
+            let mut raw = vec![0u8; (end - begin).max(4) as usize];
+            if !mem.read(begin, &mut raw) {
+                return Err(Error::Input(format!("op {op}: mesh index buffer {base:#x}+{bytes:#x} unreadable")));
+            }
+            let (o, _, _) = arena.put_guest(begin, &raw);
+            (size, e, Some(o + (base & 3)))
+        }
+        None => (0, 0, None),
+    };
+    let slot = *slots;
+    *slots += 1;
+    let job = GuardJob::Mesh {
+        source_word: (off / 4) as u32,
+        index_limit,
+        index_size,
+        primitive_size: ml.input_primitive_size(),
+        group_step: ml.input_primitive_step(),
+        max_groups: safety::MAX_GROUPS,
+        max_instances: safety::MAX_GROUPS,
+        max_total: safety::MAX_TOTAL_GROUPS as u32,
+        index_address: 0,
+    };
+    Ok(GuardUse { slot, job, index_arena, source: (address, len as u64), mesh_params: true })
+}
+
+/// (vertices, instances) addressable by the bound vertex buffers (`u32::MAX`: no limit).
+fn vertex_capacities(vi: &psvi_pipeline::key::VertexInputState, bytes: &[u64]) -> (u32, u32) {
+    let (mut v, mut i) = (u32::MAX, u32::MAX);
+    for (b, &n) in vi.bindings.iter().zip(bytes).take(vi.binding_count as usize) {
+        if b.stride == 0 {
+            continue;
+        }
+        let c = u32::try_from(n / u64::from(b.stride)).unwrap_or(u32::MAX);
+        if b.instance {
+            i = i.min(c);
+        } else {
+            v = v.min(c);
+        }
+    }
+    (v, i)
 }
 
 /// Guest ranges an op writes.

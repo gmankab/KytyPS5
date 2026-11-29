@@ -142,8 +142,10 @@ void main() {
             mp[4] = hi;
             mp[5] = o[base + 1u];
             const uint raw_groups = o[0] < prim ? 0u : (o[0] - prim) / step + 1u;
+            // An empty record (no groups before clamping) is unchanged even though its instance
+            // word is written as 0.
             verdict = (groups == 0u && raw_groups != 0u) ? VERDICT_ZEROED
-                    : ((vertices != o[0] || r[1] != o[1]) ? VERDICT_CLAMPED : VERDICT_UNCHANGED);
+                    : ((vertices != o[0] || (groups != 0u && r[1] != o[1])) ? VERDICT_CLAMPED : VERDICT_UNCHANGED);
         }
         if (kind != KIND_MESH) {
             bool same = true;
