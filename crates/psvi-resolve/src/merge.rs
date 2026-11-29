@@ -60,6 +60,9 @@ pub fn append_op(dst: &mut ResolvedSegment, src: &ResolvedSegment, op: &Resolved
                     &src.vertex_state,
                     st.vertex_resources,
                 );
+                st.dynamic.viewports =
+                    copy(&mut dst.viewports, &src.viewports, st.dynamic.viewports);
+                st.dynamic.clip_planes = copy(&mut dst.words, &src.words, st.dynamic.clip_planes);
             }
         }
         ResolvedKind::MemWrite(m) => {

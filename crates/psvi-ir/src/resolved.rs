@@ -310,6 +310,66 @@ pub struct DrawState {
     pub polygon_mode: i32,
     pub vertex_buffers: Span32,
     pub vertex_resources: Span32,
+    /// The record stage's dynamic state of the draw.
+    pub dynamic: DynamicState,
+}
+
+/// One viewport with its scissor (`UpdateGraphicsDynamicState`: viewport and
+/// `calc_final_scissor` per slot). Floats are IEEE-754 bit patterns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ViewportState {
+    /// x, y, width, height, min depth, max depth (`f32::to_bits`).
+    pub viewport: [u32; 6],
+    /// Scissor offset (x, y) and extent (width, height).
+    pub scissor_offset: [i32; 2],
+    pub scissor_extent: [u32; 2],
+}
+
+/// One stencil face (`VkStencilOpState` with raw Vulkan enum values).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StencilFaceState {
+    pub fail_op: u8,
+    pub pass_op: u8,
+    pub depth_fail_op: u8,
+    pub compare_op: u8,
+    pub compare_mask: u8,
+    pub write_mask: u8,
+    pub reference: u8,
+}
+
+/// The dynamic state of a draw (`UpdateGraphicsDynamicState`, renderDraw.cpp:320-435) and its
+/// draw push dwords (renderDraw.cpp:1648-1655). Raw Vulkan enum values; floats as bit patterns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DynamicState {
+    /// Viewports with scissors (segment `viewports`): one, or 16 when the last vertex stage
+    /// writes a viewport index.
+    pub viewports: Span32,
+    /// `VkCullModeFlags` (none for rectangle lists).
+    pub cull_mode: u8,
+    /// `VkFrontFace`.
+    pub front_face: u8,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    /// `VkCompareOp`.
+    pub depth_compare: u8,
+    pub depth_bounds_test: bool,
+    /// min, max (`f32` bits).
+    pub depth_bounds: [u32; 2],
+    pub depth_bias_enable: bool,
+    /// constant factor (converted for the depth view format), clamp, slope factor (`f32` bits).
+    pub depth_bias: [u32; 3],
+    pub stencil_test: bool,
+    pub stencil_front: StencilFaceState,
+    pub stencil_back: StencilFaceState,
+    /// RGBA (`f32` bits).
+    pub blend_constants: [u32; 4],
+    /// `f32` bits (the reference clamps every width to 1.0).
+    pub line_width: u32,
+    /// VGT_OBJECT_ID, pushed at the object-id dword when the pixel stage reads it.
+    pub object_id: Option<u32>,
+    /// User clip planes pushed at the clip-plane dwords: `bit_width(planes) * 4` raw float
+    /// words in the segment's `words`.
+    pub clip_planes: Span32,
 }
 
 /// Indirect arguments of a draw/dispatch: read by the GPU, never on the CPU (class C).
@@ -528,6 +588,7 @@ pub struct ResolvedSegment {
     pub color_states: Vec<ColorKeyState>,
     pub vertex_buffers: Vec<VertexBufferState>,
     pub vertex_state: Vec<VertexResourceState>,
+    pub viewports: Vec<ViewportState>,
     pub words: Vec<u32>,
     pub bytes: Vec<u8>,
     pub reasons: Vec<SafeReason>,
@@ -549,6 +610,7 @@ impl ResolvedSegment {
         self.color_states.clear();
         self.vertex_buffers.clear();
         self.vertex_state.clear();
+        self.viewports.clear();
         self.words.clear();
         self.bytes.clear();
         self.reasons.clear();
@@ -577,11 +639,20 @@ impl ResolvedSegment {
 
     /// Converts a non-draw scan op (op `index` of `scan`) and appends it. Returns `false` (and
     /// appends nothing) for draws and dispatches, which resolve fills itself.
+    ///
+    /// Computes the op's id with [`SegmentOutput::op_id`], which counts the flips before
+    /// `index`: converting a whole segment this way is quadratic. Loops over a segment use
+    /// [`Self::push_scan_op_id`] with [`SegmentOutput::op_ids`] (one pass).
     pub fn push_scan_op(&mut self, scan: &SegmentOutput, index: usize) -> bool {
+        self.push_scan_op_id(scan, index, scan.op_id(index))
+    }
+
+    /// [`Self::push_scan_op`] with the op's id given (O(1) per op): `id` must be
+    /// `scan.op_id(index)`, normally taken from the [`SegmentOutput::op_ids`] cursor.
+    pub fn push_scan_op_id(&mut self, scan: &SegmentOutput, index: usize, id: OpId) -> bool {
         let Some(op) = scan.ops.get(index) else {
             return false;
         };
-        let id = scan.op_id(index);
         let w = |is64: bool| if is64 { Width::U64 } else { Width::U32 };
         let (kind, reason): (ResolvedKind, Option<SafeReason>) = match *op {
             Op::Draw(_) | Op::Dispatch(_) => return false,
@@ -808,7 +879,9 @@ impl ResolvedSegment {
                 if let Some(s) = &w.state
                     && (!s.colors.in_bounds(self.color_states.len())
                         || !s.vertex_buffers.in_bounds(self.vertex_buffers.len())
-                        || !s.vertex_resources.in_bounds(self.vertex_state.len()))
+                        || !s.vertex_resources.in_bounds(self.vertex_state.len())
+                        || !s.dynamic.viewports.in_bounds(self.viewports.len())
+                        || !s.dynamic.clip_planes.in_bounds(self.words.len()))
                 {
                     return bad("draw state span out of range");
                 }
@@ -895,6 +968,44 @@ mod tests {
             },
         ];
         o
+    }
+
+    /// Converting a whole segment through the id cursor is linear: the work per op at 32k ops
+    /// stays within a small factor of the work per op at 2k ops (a quadratic conversion would be
+    /// ~16x slower per op). Ids equal the per-index ones.
+    #[test]
+    fn segment_conversion_is_linear() {
+        let big = |n: usize| {
+            let mut s = scan();
+            let base = s.ops.clone();
+            s.ops = (0..n).map(|i| base[i % base.len()]).collect();
+            s
+        };
+        let convert = |s: &SegmentOutput, r: &mut ResolvedSegment| {
+            r.begin(s);
+            for (i, id) in s.op_ids().enumerate() {
+                r.push_scan_op_id(s, i, id);
+            }
+        };
+        let small = big(2_000);
+        let large = big(32_000);
+        let mut r = ResolvedSegment::default();
+        convert(&small, &mut r);
+        for (i, op) in r.ops.iter().enumerate().step_by(97) {
+            assert_eq!(op.id, small.op_id(i));
+        }
+        let time = |s: &SegmentOutput, reps: u32| {
+            let mut r = ResolvedSegment::default();
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                convert(s, &mut r);
+                best = best.min(t.elapsed());
+            }
+            best.as_secs_f64() / s.ops.len() as f64
+        };
+        let (a, b) = (time(&small, 16), time(&large, 4));
+        assert!(b < a * 5.0, "per-op cost {a:e} s at 2k ops, {b:e} s at 32k ops");
     }
 
     #[test]

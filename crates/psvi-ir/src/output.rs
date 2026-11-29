@@ -107,7 +107,8 @@ impl SegmentOutput {
     }
 
     /// Frame of op `index`: the segment's frame plus the flip ops before it in this segment
-    /// (the flip op itself still belongs to the frame it ends).
+    /// (the flip op itself still belongs to the frame it ends). O(index): per-op loops use
+    /// [`Self::op_ids`] / [`Self::op_frames`].
     pub fn frame_of(&self, index: usize) -> FrameIndex {
         let flips = self
             .ops
@@ -123,7 +124,8 @@ impl SegmentOutput {
         self.frame_of(self.ops.len())
     }
 
-    /// The stable identity of op `index` (see [`crate::id`]).
+    /// The stable identity of op `index` (see [`crate::id`]). O(index) (counts flips): per-op
+    /// loops use [`Self::op_ids`].
     pub fn op_id(&self, index: usize) -> OpId {
         OpId::new(
             self.segment.seq,
@@ -143,6 +145,11 @@ impl SegmentOutput {
             }
             id
         })
+    }
+
+    /// Frame of every op, in order (one pass).
+    pub fn op_frames(&self) -> impl Iterator<Item = FrameIndex> + '_ {
+        self.op_ids().map(|id| id.frame)
     }
 
     pub fn draws(&self) -> usize {

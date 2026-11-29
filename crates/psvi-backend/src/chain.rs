@@ -58,8 +58,8 @@ impl ResolveSlot for NonDrawResolve {
         scan: &SegmentOutput,
         out: &mut ResolvedSegment,
     ) -> Result<(), Error> {
-        for (i, op) in scan.ops.iter().enumerate() {
-            if out.push_scan_op(scan, i) {
+        for (i, (op, id)) in scan.ops.iter().zip(scan.op_ids()).enumerate() {
+            if out.push_scan_op_id(scan, i, id) {
                 continue;
             }
             let (snapshot, draw) = match op {
@@ -82,7 +82,7 @@ impl ResolveSlot for NonDrawResolve {
                 ResolvedKind::Dispatch(w)
             };
             out.push_op(
-                scan.op_id(i),
+                id,
                 op.packet(),
                 kind,
                 &[SafeReason::UnknownAccess],

@@ -264,8 +264,8 @@ impl<'p> ResolveStage<'p> {
         let mut index = first_index;
         seg.ops
             .iter()
-            .enumerate()
-            .map(|(i, op)| {
+            .zip(seg.op_ids())
+            .map(|(op, id)| {
                 let (snapshot, r) = match op {
                     Op::Draw(d) => (d.snapshot, d.user_data),
                     Op::Dispatch(d) => (d.snapshot, d.user_data),
@@ -273,7 +273,7 @@ impl<'p> ResolveStage<'p> {
                 };
                 let s = r.start as usize;
                 let ud = seg.user_data.get(s..s + r.total() as usize).unwrap_or(&[]);
-                let it = self.item(seg.op_id(i), index, op, snapshot, ud, r);
+                let it = self.item(id, index, op, snapshot, ud, r);
                 index += 1;
                 it
             })
@@ -319,10 +319,10 @@ impl<'p> ResolveStage<'p> {
         // Draws/dispatches are batched; the other ops are converted in place, in order.
         let mut batch_out = ResolvedSegment::default();
         let batch = self.resolve_items(mem, &work, &mut batch_out);
-        for (i, it) in items.iter().enumerate() {
+        for (i, (it, id)) in items.iter().zip(seg.op_ids()).enumerate() {
             match it {
                 None => {
-                    out.push_scan_op(seg, i);
+                    out.push_scan_op_id(seg, i, id);
                 }
                 Some(_) => {
                     let r = &batch[wi];

@@ -382,9 +382,8 @@ pub fn probe(
         }
         stage.add_segment(s);
         rseg.begin(s);
-        for (i, op) in s.ops.iter().enumerate() {
+        for (i, (op, id)) in s.ops.iter().zip(s.op_ids()).enumerate() {
             rep.scan_ops += 1;
-            let id = s.op_id(i);
             if cur.is_some_and(|f| f != id.frame) {
                 adapter.append(&rseg, &mut input);
                 rseg.begin(s);
@@ -398,7 +397,7 @@ pub fn probe(
                 }
             }
             cur = Some(id.frame);
-            if rseg.push_scan_op(s, i) {
+            if rseg.push_scan_op_id(s, i, id) {
                 continue;
             }
             let (snapshot, r) = match op {
