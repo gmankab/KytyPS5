@@ -131,6 +131,18 @@ fn texel_bytes(f: vk::Format) -> Option<u32> {
 
 impl Textures {
     fn view_for(&mut self, image: usize, v: &ViewDesc, storage: bool, mip: Option<u32>) -> usize {
+        // Depth formats have no storage usage: a depth texture bound as a storage image is held
+        // in the equivalent colour format (same texel bytes; uploads are byte copies).
+        if storage && self.images[image].aspect != psvi_plan::model::aspect::COLOR && !matches!(self.images[image].source, TexSource::Target(_) | TexSource::TargetCopy(..)) {
+            let img = &mut self.images[image];
+            img.format = match img.format {
+                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => vk::Format::R32_SFLOAT,
+                vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT => vk::Format::R32_UINT,
+                vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => vk::Format::R16_UNORM,
+                f => f,
+            };
+            img.aspect = aspect_of(img.format);
+        }
         let img = &self.images[image];
         let mut fmt = vk::Format::from_raw(v.format);
         // A golden/GPU-state backing may differ from the T#'s host format: views keep the

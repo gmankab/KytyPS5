@@ -14,8 +14,10 @@ use crate::Error;
 pub const MAX_VERTICES: u32 = 1 << 24;
 /// Largest instance count.
 pub const MAX_INSTANCES: u32 = 1 << 16;
-/// Largest workgroup count per dimension.
+/// Largest workgroup count in y and z (the Vulkan minimum; RADV allows 2^32-1 in x).
 pub const MAX_GROUPS: u32 = 65_535;
+/// Largest workgroup count in x.
+pub const MAX_GROUPS_X: u32 = 1 << 22;
 /// Largest total workgroups of one dispatch.
 pub const MAX_TOTAL_GROUPS: u64 = 1 << 22;
 
@@ -59,7 +61,7 @@ pub fn check_draw(op: u64, a: &DrawArgs) -> Result<(), Error> {
 
 pub fn check_dispatch(op: u64, g: &[u32; 3]) -> Result<(), Error> {
     let total = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
-    if g.iter().any(|&v| v > MAX_GROUPS) || total > MAX_TOTAL_GROUPS {
+    if g[0] > MAX_GROUPS_X || g[1] > MAX_GROUPS || g[2] > MAX_GROUPS || total > MAX_TOTAL_GROUPS {
         return Err(Error::Input(format!("op {op}: refused before submission: dispatch {g:?} over the cap")));
     }
     Ok(())
@@ -102,7 +104,8 @@ mod tests {
         assert!(check_draw(1, &DrawArgs::Direct { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).is_ok());
         assert!(check_draw(1, &DrawArgs::Direct { vertex_count: u32::MAX, instance_count: 1, first_vertex: 0, first_instance: 0 }).is_err());
         assert!(check_dispatch(1, &[18432, 1, 1]).is_ok());
-        assert!(check_dispatch(1, &[65536, 1, 1]).is_err());
+        assert!(check_dispatch(1, &[552_960, 1, 1]).is_ok());
+        assert!(check_dispatch(1, &[1, 65536, 1]).is_err());
         assert!(check_dispatch(1, &[4096, 4096, 1]).is_err());
     }
 }

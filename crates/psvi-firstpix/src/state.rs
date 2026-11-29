@@ -76,7 +76,7 @@ impl Sc {
         Sc { l: self.l.max(o.l), t: self.t.max(o.t), r: self.r.min(o.r), b: self.b.min(o.b) }
     }
     fn clamp(self, w: u32, h: u32) -> Sc {
-        let (w, h) = (w as i32, h as i32);
+        let (w, h) = (w.min(16384) as i32, h.min(16384) as i32);
         let mut s = Sc { l: self.l.clamp(0, w), r: self.r.clamp(0, w), t: self.t.clamp(0, h), b: self.b.clamp(0, h) };
         if !(s.r > s.l && s.b > s.t) {
             s.r = s.l;

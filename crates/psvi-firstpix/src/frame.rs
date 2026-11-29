@@ -582,16 +582,33 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             Err(e) => return Err(e),
         }
     }
-    // GPU safety: CPU-side caps of every guest-derived count.
+    // GPU safety: CPU-side caps of every guest-derived count (frame mode: the pass is skipped).
+    let mut refused: Vec<(usize, String)> = Vec::new();
     for p in &preps {
+        let mut r = Ok(());
         if let Some(a) = &p.draw_args
             && p.indirect.is_none()
         {
-            safety::check_draw(p.ordinal, a)?;
+            r = safety::check_draw(p.ordinal, a);
         }
-        if let Some(g) = &p.dispatch {
-            safety::check_dispatch(p.ordinal, g)?;
+        if let Some(g) = &p.dispatch
+            && r.is_ok()
+        {
+            r = safety::check_dispatch(p.ordinal, g);
         }
+        if let Err(e) = r {
+            if cfg.frame.is_none() {
+                return Err(e);
+            }
+            refused.push((p.chain, e.to_string()));
+        }
+    }
+    for (ci, e) in refused {
+        if skipped[ci].is_none() {
+            rep.line(format!("  pass {} skipped (assisted): {e}", chain[ci].pass));
+            skipped[ci] = Some(e);
+        }
+        preps.retain(|p| p.chain != ci);
     }
     for n in &textures.notes {
         rep.line(format!("  texture note: {n}"));
@@ -701,7 +718,14 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 | vk::ImageUsageFlags::SAMPLED
                 | if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() }
                 | if asp == aspect::COLOR { vk::ImageUsageFlags::COLOR_ATTACHMENT } else { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT };
-            let mut d = ImageDesc::new_2d("target", fmt, t.layout.width, t.layout.height, usage);
+            // sRGB formats have no storage usage: such a target is created UNORM and every view
+            // (attachment sRGB, storage UNORM) reinterprets it (mutable format).
+            let img_fmt = match fmt {
+                vk::Format::R8G8B8A8_SRGB if storage => vk::Format::R8G8B8A8_UNORM,
+                vk::Format::B8G8R8A8_SRGB if storage => vk::Format::B8G8R8A8_UNORM,
+                f => f,
+            };
+            let mut d = ImageDesc::new_2d("target", img_fmt, t.layout.width, t.layout.height, usage);
             if color {
                 d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
             }
@@ -709,6 +733,8 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
             let vd = ViewDesc {
                 format: Some(vk::Format::from_raw(if color { t.view_format } else { fmt_raw } as i32)),
                 range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(asp)), base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }),
+                // The attachment view never needs the storage usage (sRGB views cannot have it).
+                usage: Some(usage & !vk::ImageUsageFlags::STORAGE),
                 ..Default::default()
             };
             let view = ImageView::new(&ctx, &im, &vd).map_err(|e| Error::Stage(format!("target view: {e}")))?;
@@ -833,6 +859,7 @@ pub fn run(trace: &Trace, oracle: &psvi_oracle::OracleDump, cap: &Capture, progr
                 format: Some(v.format),
                 components: v.swizzle,
                 range: Some(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspect)), base_mip_level: v.base_level, level_count: v.level_count, base_array_layer: v.base_layer, layer_count: v.layer_count }),
+                usage: Some(if v.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED }),
             };
             let view = ImageView::new(&ctx, &tex_imgs[v.image], &vd).map_err(|e| Error::Stage(format!("texture view {vi}: {e}")))?;
             res.set_view(TEX_VIEW0 + vi as u32, ViewEntry { raw: view.raw(), image: tex_res(v.image) });

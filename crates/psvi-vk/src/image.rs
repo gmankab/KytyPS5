@@ -679,6 +679,9 @@ pub struct ViewDesc {
     pub format: Option<vk::Format>,
     pub components: vk::ComponentMapping,
     pub range: Option<vk::ImageSubresourceRange>,
+    /// The view's usage, a subset of the image's (`VkImageViewUsageCreateInfo`); `None` = the
+    /// image's usage. Needed for e.g. an sRGB attachment view of a storage-capable UNORM image.
+    pub usage: Option<vk::ImageUsageFlags>,
 }
 
 /// An image view; keeps its image alive.
@@ -731,12 +734,16 @@ impl ImageView {
             ));
         }
         let format = d.format.unwrap_or(image.format);
-        let ci = vk::ImageViewCreateInfo::default()
+        let mut usage_ci = vk::ImageViewUsageCreateInfo::default().usage(d.usage.unwrap_or_default());
+        let mut ci = vk::ImageViewCreateInfo::default()
             .image(image.raw)
             .view_type(view_type)
             .format(format)
             .components(d.components)
             .subresource_range(range);
+        if d.usage.is_some() {
+            ci = ci.push_next(&mut usage_ci);
+        }
         // SAFETY: the image is alive (held by the view) and bound to memory; the range was
         // checked against it.
         let raw = unsafe { shared.device.create_image_view(&ci, None) }.ctx("vkCreateImageView")?;
