@@ -162,6 +162,21 @@ fn bar_reads(r: &mut Reads, b: &Bar) {
     }
 }
 
+/// Apply a barrier to the per-(read stage, later stage) heap-read epochs: the reads of stage
+/// `i` are ordered before the barrier's destination stages if `i` is a source stage, or if
+/// they were all already ordered before one of its source stages (dependency chain).
+fn bar_heap_ep(ep: &mut [[u64; stage::COUNT]; stage::COUNT], b: &Bar) {
+    for row in ep.iter_mut().enumerate().filter_map(|(i, row)| {
+        let direct = (1u16 << i) & b.src_s != 0;
+        let chained = stage_indices(b.src_s).any(|x| row[x] == u64::MAX);
+        (direct || chained).then_some(row)
+    }) {
+        for d in stage_indices(b.dst_s) {
+            row[d] = u64::MAX;
+        }
+    }
+}
+
 fn write_ordered_before(w: &CWrite, b: &Bar) -> bool {
     let direct = w.stage != 0 && w.stage & !b.src_s == 0;
     let chained = b.src_s & w.ordered != 0;
@@ -210,6 +225,11 @@ pub struct Checker {
     wild_w: Vec<CWrite>,
     wild_r: Reads,
     heap_r: Reads,
+    /// Per (read stage, later stage): the title epoch of the earliest image-heap read not yet
+    /// ordered before that stage (`u64::MAX`: none). Decides precisely whether every heap read
+    /// a storage write is not ordered after is of the write's own epoch (`heap_r` merges reads
+    /// of several nodes into one record and loses that).
+    heap_ep: [[u64; stage::COUNT]; stage::COUNT],
     epoch: u64,
     node_base: u64,
     op_base: u64,
@@ -245,6 +265,7 @@ impl Checker {
             wild_w: Vec::new(),
             wild_r: [CRead::default(); RN],
             heap_r: [CRead::default(); RN],
+            heap_ep: [[u64::MAX; stage::COUNT]; stage::COUNT],
             epoch: 0,
             node_base: 0,
             op_base: 0,
@@ -539,6 +560,7 @@ impl Checker {
             }
             bar_reads(&mut self.wild_r, &b);
             bar_reads(&mut self.heap_r, &b);
+            bar_heap_ep(&mut self.heap_ep, &b);
             self.wild_w.retain(|w| w.vis != [access::ALL; stage::COUNT]);
         }
         for ib in plan.images(set) {
@@ -578,6 +600,7 @@ impl Checker {
             self.violate(ViolationKind::TransitionUnordered, ib.res, d);
         }
         bar_reads(&mut self.heap_r, &b);
+        bar_heap_ep(&mut self.heap_ep, &b);
         let epoch = self.epoch;
         let mut errs: Vec<(ViolationKind, String)> = Vec::new();
         for mip in ib.mip_base..ib.mip_base + ib.mip_count {
@@ -1178,6 +1201,11 @@ impl Checker {
             false,
         );
         add_reads(&mut self.heap_r, heap, nid, gop, epoch, false, false, false);
+        for i in stage_indices(heap) {
+            for e in &mut self.heap_ep[i] {
+                *e = (*e).min(epoch);
+            }
+        }
     }
 
     fn image_access(
@@ -1227,18 +1255,30 @@ impl Checker {
             }
         }
         if acc.write {
-            // WAR against image-heap reads.
+            // WAR against image-heap reads. With trust, a storage write of the heap reads'
+            // title epoch needs no ordering (the title cannot have sampled, through the heap,
+            // an image it writes concurrently without a barrier); attachment writes always do.
             let mut bad = false;
+            let same_epoch_ok = self.trust && acc.attach.is_none();
             for (i, rd) in self.heap_r.iter().enumerate() {
                 let last = i < stage::COUNT;
                 if !rd.present
                     || (last && (rd.op == gop || (acc.attach.is_some() && rd.node_min == nid)))
+                    || (same_epoch_ok && rd.epoch_min == self.epoch)
                 {
                     continue;
                 }
                 if rd.ordered & acc.stage != acc.stage {
                     bad = true;
                 }
+            }
+            if bad && same_epoch_ok {
+                // Every heap read not ordered before the write's stages is of its epoch?
+                let e = self.epoch;
+                bad = !(0..stage::COUNT).all(|i| {
+                    stage_indices(acc.stage)
+                        .all(|d| matches!(self.heap_ep[i][d], u64::MAX) || self.heap_ep[i][d] == e)
+                });
             }
             if bad {
                 self.violate(
@@ -1366,8 +1406,13 @@ impl Checker {
                 if let Some(w) = &s.w {
                     // A layout transition of contents never written carries no data.
                     let empty_transition = w.op == u64::MAX && s.content != Content::Valid;
+                    // With trust, a storage write of the same title epoch need not be seen
+                    // (as for known accesses; attachment and transition writes always).
+                    let same_epoch =
+                        self.trust && w.epoch == self.epoch && !w.attach && w.op != u64::MAX;
                     if w.op != gop
                         && !empty_transition
+                        && !same_epoch
                         && !covered(&w.vis, st, access::SAMPLED_READ)
                     {
                         bad = Some((res, "image-heap read does not see a write".into()));

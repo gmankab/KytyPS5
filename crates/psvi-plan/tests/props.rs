@@ -70,6 +70,41 @@ fn planner_output_passes_checker() {
     }
 }
 
+/// Many image-heap reads (wildcard over every image) with the production ordering.
+#[test]
+fn heap_heavy_streams_pass_checker() {
+    for wildcard in [WildcardOrdering::TitleSyncPoints, WildcardOrdering::Strict] {
+        let cfg = Config {
+            wildcard,
+            known: KnownOrdering::TitleSyncPoints,
+            cut_label_min_ops: 8,
+            cut_force_ops: 30,
+            max_batch_ops: 50,
+            ..Config::default()
+        };
+        for seed in 0..seeds() {
+            let opts = RandomOpts {
+                ops: 90,
+                heap: 0.35,
+                ..RandomOpts::default()
+            };
+            let mut planner = Planner::new(cfg);
+            let mut checker = Checker::with_known(cfg.wildcard, cfg.known);
+            for part in 0..3 {
+                let input = random_stream(seed * 3 + part + 100_000, opts);
+                let mut plan = Plan::default();
+                planner.plan(&input, &mut plan).unwrap();
+                if let Err(v) = checker.check(&input, &plan) {
+                    panic!(
+                        "seed {seed} part {part} cfg {cfg:?}: {:#?}",
+                        &v[..v.len().min(4)]
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn reference_passes_checker() {
     for wildcard in [WildcardOrdering::TitleSyncPoints, WildcardOrdering::Strict] {

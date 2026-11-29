@@ -46,6 +46,11 @@ pub enum KnownOrdering {
     /// shader that writes a slice of it), and this is what keeps them from serialising
     /// independent work. Layout transitions, attachment writes and transition writes are
     /// always ordered. With `WildcardOrdering::Strict` every op is its own epoch (= `Always`).
+    ///
+    /// The same holds between image-heap wildcard reads and image storage writes (both
+    /// directions): a heap read that is not ordered after a same-epoch write leaves the image
+    /// heap-dirty, so a heap read of a later epoch orders after the write. Heap reads keep a
+    /// layout that allows sampling (`General` stays `General`).
     TitleSyncPoints,
 }
 
@@ -312,9 +317,14 @@ pub struct Planner {
     marks: Marks,
     /// Free segment chunks (`SegList`), so steady-state splits do not allocate.
     seg_pool: Vec<Vec<Seg>>,
+    /// Scratch: tracks a heap read of the current op is not ordered after (same-epoch write).
+    heap_keep: Vec<u32>,
     heap_r_stage: u16,
     heap_r_node: u64,
-    heap_r_ord: [u16; stage::COUNT],
+    /// Image-heap reads not yet ordered before later image writes: `heap_r_ep[r][d]` is the
+    /// title epoch of the earliest heap read in stage `r` not ordered before stage `d` (0:
+    /// none). A write of the same epoch needs no ordering (`trust`, see `heap_war_same_epoch`).
+    heap_r_ep: [[u64; stage::COUNT]; stage::COUNT],
     wild: Wild,
     full_node: u64,
     node_base: u64,
@@ -370,9 +380,10 @@ impl Planner {
             heap_scratch: Vec::new(),
             marks: Marks::default(),
             seg_pool: Vec::new(),
+            heap_keep: Vec::new(),
             heap_r_stage: 0,
             heap_r_node: NO_NODE,
-            heap_r_ord: [0; stage::COUNT],
+            heap_r_ep: [[0; stage::COUNT]; stage::COUNT],
             wild: Wild::default(),
             full_node: 0,
             node_base: 0,
@@ -946,7 +957,13 @@ impl Planner {
                     access: access::SAMPLED_READ,
                     read: true,
                     write: false,
-                    layout: preferred_layout(Usage::Sampled, ab),
+                    // A layout that allows sampling is kept (no transition back and forth
+                    // between storage writes and heap reads).
+                    layout: if sampleable(g.layout, ab) {
+                        g.layout
+                    } else {
+                        preferred_layout(Usage::Sampled, ab)
+                    },
                     image: true,
                     attach: false,
                     feedback_ok: false,
@@ -1620,7 +1637,7 @@ impl Planner {
                 }
                 if w_in
                     && !(s.feedback_ok && g.w_attach)
-                    && !same_epoch_write(self.trust && !s.heap, self.epoch, g)
+                    && !same_epoch_write(self.trust, self.epoch, g)
                 {
                     let k = if s.write {
                         HazardKind::Waw
@@ -1633,7 +1650,12 @@ impl Planner {
                     return Some(hz(HazardKind::War, g, g.r_stage, 0));
                 }
             }
-            if s.image && s.write && self.heap_r_stage != 0 && self.heap_r_node == cur {
+            if s.image
+                && s.write
+                && self.heap_r_stage != 0
+                && self.heap_r_node == cur
+                && !self.heap_war_same_epoch(s)
+            {
                 return Some(Hazard {
                     kind: HazardKind::HeapWar,
                     res: s.res,
@@ -1649,6 +1671,25 @@ impl Planner {
             }
         }
         None
+    }
+
+    /// Whether the image write `s` needs no ordering after the unordered image-heap reads:
+    /// with `trust`, a storage write in the same title epoch as every heap read it is not yet
+    /// ordered after. The title placed no barrier between them, so its shaders did not sample
+    /// (through the heap) an image it writes concurrently. Attachment writes are always
+    /// ordered; transitions always follow heap reads (their source stages include them). The
+    /// written track becomes heap-dirty as every write does, so a heap read of a later epoch
+    /// still orders after the write.
+    #[inline]
+    fn heap_war_same_epoch(&self, s: &Sub) -> bool {
+        if !self.trust || s.attach {
+            return false;
+        }
+        let e = self.epoch;
+        stage_indices(self.heap_r_stage).all(|r| {
+            stage_indices(s.stage)
+                .all(|d| matches!(self.heap_r_ep[r][d], 0) || self.heap_r_ep[r][d] == e)
+        })
     }
 
     fn apply(&mut self, i: u32, op: &Op, info: OpInfo, need_full: bool, out: &mut Plan) {
@@ -1699,6 +1740,8 @@ impl Planner {
             );
         }
         let mut parts = std::mem::take(&mut self.node_parts);
+        let mut heap_keep = std::mem::take(&mut self.heap_keep);
+        heap_keep.clear();
         // Phase A.
         for si in 0..self.subs.len() {
             let s = self.subs[si];
@@ -1729,11 +1772,16 @@ impl Planner {
                     g.norm(full);
                     let w_exists = g.w_node != NO_NODE;
                     let w_in = w_exists && g.w_node == cur && !g.w_pre;
+                    let unseen = w_exists
+                        && !(w_in && s.feedback_ok && g.w_attach)
+                        && !covered(&g.vis, s.stage, s.access);
+                    if s.heap && unseen && same_epoch_write(trust, epoch, g) {
+                        // A same-epoch write the heap read is not ordered after: the track
+                        // stays heap-dirty (a heap read of a later epoch must see it).
+                        heap_keep.push(s.track);
+                    }
                     if (s.image && g.layout != s.layout)
-                        || (w_exists
-                            && !(w_in && s.feedback_ok && g.w_attach)
-                            && !same_epoch_write(trust && !s.heap, epoch, g)
-                            && !covered(&g.vis, s.stage, s.access))
+                        || (unseen && !same_epoch_write(trust, epoch, g))
                         || (s.write
                             && g.r_stage != 0
                             && !same_epoch_reads(trust && !s.heap, epoch, g)
@@ -1805,11 +1853,13 @@ impl Planner {
                     continue;
                 }
                 let w_in = w_exists && seg.w_node == cur && !seg.w_pre;
-                if w_exists
+                let unseen = w_exists
                     && !(w_in && s.feedback_ok && seg.w_attach)
-                    && !same_epoch_write(trust && !s.heap, epoch, seg)
-                    && !covered(&seg.vis, s.stage, s.access)
-                {
+                    && !covered(&seg.vis, s.stage, s.access);
+                if s.heap && unseen && same_epoch_write(trust, epoch, seg) {
+                    heap_keep.push(s.track);
+                }
+                if unseen && !same_epoch_write(trust, epoch, seg) {
                     if seg.w_pre && seg.trans_node == cur {
                         let e = &mut self.trans[seg.trans as usize];
                         e.dst_stage |= s.stage;
@@ -1851,13 +1901,17 @@ impl Planner {
             }
             if s.image && s.write && self.heap_r_stage != 0 {
                 if self.heap_r_node < full {
-                    self.heap_r_ord = [stage::ALL; stage::COUNT];
+                    self.heap_r_ep = [[0; stage::COUNT]; stage::COUNT];
                 }
                 let mut un = 0;
-                for r in stage_indices(self.heap_r_stage) {
-                    if self.heap_r_ord[r] & s.stage != s.stage {
-                        un |= 1 << r;
-                        self.heap_r_ord[r] |= s.stage;
+                if !self.heap_war_same_epoch(&s) {
+                    for r in stage_indices(self.heap_r_stage) {
+                        for d in stage_indices(s.stage) {
+                            if self.heap_r_ep[r][d] != 0 {
+                                un |= 1 << r;
+                                self.heap_r_ep[r][d] = 0;
+                            }
+                        }
                     }
                 }
                 if un != 0 {
@@ -1876,12 +1930,16 @@ impl Planner {
         }
         self.node_parts = parts;
         if info.heap != 0 {
+            // Heap subs are added only for heap reads, so `heap_keep` is empty otherwise.
             // Heap-read tracks are clean now (sampleable, visible to every shader stage).
             let g = self.marks.next_gen();
             for s in &self.subs {
                 if s.heap {
                     self.marks.set(s.track, g);
                 }
+            }
+            for &t in &heap_keep {
+                self.marks.set(t, 0);
             }
             let marks = &self.marks;
             let tracks = &mut self.tracks;
@@ -1893,6 +1951,7 @@ impl Planner {
                 !cleaned
             });
         }
+        self.heap_keep = heap_keep;
         // Phase B: writes, then reads.
         for pass_writes in [true, false] {
             for si in 0..self.subs.len() {
@@ -1997,7 +2056,11 @@ impl Planner {
             self.heap_r_stage |= info.heap;
             self.heap_r_node = cur;
             for st in stage_indices(info.heap) {
-                self.heap_r_ord[st] = 0;
+                for e in &mut self.heap_r_ep[st] {
+                    if *e == 0 {
+                        *e = epoch;
+                    }
+                }
             }
         }
         // Wildcard bookkeeping.

@@ -294,6 +294,9 @@ fn main() {
         let mut sum = vec![0f64; frames.len()];
         for rep in 0..reps.max(1) {
             let mut planner = Planner::new(cfg);
+            // `--explain`: cause tables (diagnostics on; first repetition only).
+            let explain = rep == 0 && a.iter().any(|x| x == "--explain");
+            planner.set_explain(explain);
             let mut checker = Checker::with_known(WildcardOrdering::TitleSyncPoints, known);
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for (fi, f) in frames.iter().enumerate() {
@@ -302,6 +305,12 @@ fn main() {
                 let ns = t0.elapsed().as_nanos() as f64;
                 best[fi] = best[fi].min(ns);
                 sum[fi] += ns;
+                if let Some(e) = planner.take_explain()
+                    && f.ops.len() > 1000
+                {
+                    let fe = psvi_chainprobe::explain::classify(f, &plan, &e);
+                    psvi_chainprobe::explain::print(fi as u32, &fe, 12);
+                }
                 if rep == 0 {
                     let enc = codec::encode_plan(&plan).expect("encode");
                     if let Some(r) = reference.as_mut() {
