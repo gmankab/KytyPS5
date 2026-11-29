@@ -47,6 +47,9 @@ pub struct PassOp {
     pub regs: Option<Arc<RegFile>>,
     /// `None`: resolve returned a zero-work op.
     pub resolved: Option<ResolvedOp>,
+    /// The op in resolve's contract form (a one-op segment: bindings, accesses, render
+    /// targets, draw state).
+    pub contract: Option<psvi_ir::resolved::ResolvedSegment>,
     pub derive_error: Option<String>,
     /// Per stage: (slot, walk error) for stages whose walk failed or had no program.
     pub stage_errors: Vec<(u8, String)>,
@@ -388,6 +391,7 @@ pub fn drive<'c>(
             op: op.op,
             regs: snaps.file(op.snapshot),
             resolved: out.op,
+            contract: out.segment,
             derive_error: out.derive_error.map(|e| format!("{e:?}")),
             stage_errors,
             resolve_ns,

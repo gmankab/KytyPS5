@@ -37,7 +37,7 @@ use crate::modules::Modules;
 use crate::pipes::{self, Pipes};
 use crate::report::{self, TargetResult};
 use crate::tex::{TexSource, Textures};
-use crate::{Error, safety, state};
+use crate::{Error, safety};
 
 /// Run settings.
 #[derive(Clone, Debug)]
@@ -72,6 +72,12 @@ pub struct RunConfig {
     /// Write `<out>/modules.tsv`: (pass, op, stage slot, program hash, module id) of every op
     /// rendered.
     pub list_modules: bool,
+    /// Diagnostic: take each draw's graphics pipeline key from the store by the oracle's key
+    /// hash instead of building it from resolve's draw state (counted as oracle-assisted).
+    pub oracle_key: bool,
+    /// CPU preparation only: no device is created (pipeline-key report, skip reasons,
+    /// dependency analysis).
+    pub no_gpu: bool,
 }
 
 /// What a run produced.
@@ -87,6 +93,79 @@ pub struct RunReport {
     pub cpu: CpuTimes,
     /// Draws whose register-decoded scissor differs from the oracle record (cross-check).
     pub scissor_mismatches: u32,
+    /// Pipeline keys built from the draw state vs the oracle's key hash.
+    pub keys: KeyStats,
+    /// Passes not rendered because they read a side effect of a skipped pass.
+    pub upstream_missing: usize,
+    /// Root skip categories by passes they would unlock.
+    pub blockers: Vec<String>,
+}
+
+/// Pipeline-key comparison: the key built from resolve's draw state against the oracle's.
+#[derive(Default)]
+pub struct KeyStats {
+    pub draws: u32,
+    pub exact: u32,
+    pub not_buildable: u32,
+    /// Oracle hash not among the store's keys (fields cannot be named).
+    pub unknown_reference: u32,
+    /// Field name -> draws in which it differs.
+    pub fields: std::collections::BTreeMap<String, u32>,
+    pub examples: Vec<String>,
+}
+
+impl KeyStats {
+    fn compare(
+        &mut self,
+        op: u64,
+        ours: Option<&psvi_pipeline::key::GraphicsPipelineKey>,
+        oracle_hash: u64,
+        store: &std::collections::HashMap<u64, psvi_pipeline::key::GraphicsPipelineKey>,
+    ) {
+        self.draws += 1;
+        let Some(k) = ours else {
+            self.not_buildable += 1;
+            return;
+        };
+        if k.hash() == oracle_hash {
+            self.exact += 1;
+            return;
+        }
+        let Some(rk) = store.get(&oracle_hash) else {
+            self.unknown_reference += 1;
+            return;
+        };
+        let diff = psvi_resolve::draw_state::key_diff(k, rk);
+        for d in &diff {
+            *self.fields.entry(d.clone()).or_default() += 1;
+        }
+        if self.examples.len() < 12 {
+            self.examples.push(format!("op {op}: {diff:?}"));
+        }
+    }
+
+    /// One summary line plus the mismatching fields.
+    pub fn lines(&self) -> Vec<String> {
+        let mut v = vec![format!(
+            "pipeline keys from resolve's draw state: {} of {} draws equal the oracle's key hash ({:.1}%), {} not buildable, {} with an oracle key unknown to the store",
+            self.exact,
+            self.draws,
+            if self.draws == 0 {
+                100.0
+            } else {
+                100.0 * f64::from(self.exact) / f64::from(self.draws)
+            },
+            self.not_buildable,
+            self.unknown_reference
+        )];
+        for (f, n) in &self.fields {
+            v.push(format!("  key field {f}: {n} draws"));
+        }
+        for e in &self.examples {
+            v.push(format!("  key mismatch {e}"));
+        }
+        v
+    }
 }
 
 impl RunReport {
@@ -359,7 +438,9 @@ pub fn run(
         is_draw: bool,
         draw_args: Option<DrawArgs>,
         dispatch: Option<[u32; 3]>,
-        state: Option<state::Decoded>,
+        state: Option<crate::contract::Dynamic>,
+        /// The pipeline key came from the oracle store (diagnostic `--oracle-key`).
+        oracle_key: bool,
         buffers: Vec<bind::BoundBuffer>,
         vertex: Vec<u64>,
         index: Option<psvi_record::input::IndexBuffer>,
@@ -582,21 +663,51 @@ pub fn run(
             }
             // Fixed push dwords of graphics programs (renderDraw.cpp:1630-1655): mesh draw data at
             // 0..5 (filled below / at device time), user clip planes from dword 5, object id at 31.
-            let mut object_id = false;
-            if let (Op::Draw(_), Some(regs)) = (&po.op, po.regs.as_ref()) {
-                object_id = r.stages.iter().any(|s| s.push_window.1 == PUSH_OBJECT_ID);
-                if object_id {
-                    push[PUSH_OBJECT_ID as usize] = regs.uc(VGT_OBJECT_ID);
+            // GPU safety (harness net): a stage whose resolved module differs from the module the
+            // reference ran is refused. A wrong module selection (resolve's mesh-module mismatch)
+            // executed on the real GPU hung the gfx ring once (pass 61, op 9212: resolve's
+            // 424fc4c85e8ca1ff instead of the reference's f58e272fda2b1dab). The oracle is only
+            // consulted to refuse, never as an input.
+            for (i, sl) in orec.slots.iter().enumerate() {
+                if sl.present()
+                    && sl.module_id != 0
+                    && stage_ids[i] != 0
+                    && stage_ids[i] != sl.module_id
+                {
+                    return Err(Error::Stage(format!(
+                        "op {}: resolve/reference module mismatch at slot {i} (resolved {:016x}, reference {:016x}): refused (GPU safety)",
+                        po.ordinal, stage_ids[i], sl.module_id
+                    )));
+                }
+            }
+            // Draw state from resolve's contract output (pipeline-key inputs, dynamic state,
+            // object-id and clip-plane push dwords).
+            let cdraw = match &po.op {
+                Op::Draw(_) => {
+                    let seg = po.contract.as_ref().ok_or_else(|| {
+                        Error::Stage(format!(
+                            "op {}: no contract output from resolve",
+                            po.ordinal
+                        ))
+                    })?;
+                    let ds = crate::contract::draw_state(seg).ok_or_else(|| {
+                        Error::Stage(format!("op {}: resolve emitted no draw state", po.ordinal))
+                    })?;
+                    Some((seg, ds))
+                }
+                _ => None,
+            };
+            let mut cdyn = cdraw.map(|(seg, ds)| crate::contract::dynamic(seg, &ds.dynamic));
+            let object_id = cdyn.as_ref().and_then(|d| d.object_id);
+            if let Some(d) = &cdyn {
+                if let Some(v) = d.object_id {
+                    push[PUSH_OBJECT_ID as usize] = v;
                     any_push = true;
                 }
-                if po.user_clip_planes != 0 {
-                    let n = (32 - po.user_clip_planes.leading_zeros()) as usize * 4;
-                    for (i, w) in push[PUSH_CLIP_PLANES..PUSH_CLIP_PLANES + n]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        *w = regs.cx(PA_CL_UCP_0_X + i as u32);
-                    }
+                let n = d.clip_planes.len().min(32 - PUSH_CLIP_PLANES);
+                if n > 0 {
+                    push[PUSH_CLIP_PLANES..PUSH_CLIP_PLANES + n]
+                        .copy_from_slice(&d.clip_planes[..n]);
                     any_push = true;
                 }
             }
@@ -630,19 +741,37 @@ pub fn run(
             match &po.op {
                 Op::Draw(d) => {
                     is_draw = true;
-                    let Some(key) = keys.get(&orec.pipeline_key_hash).copied() else {
-                        return Err(Error::Stage(format!(
-                            "op {}: oracle key {:016x} not in the store",
-                            po.ordinal, orec.pipeline_key_hash
-                        )));
+                    let (seg, ds) = cdraw.expect("draw: checked above");
+                    let ours = crate::contract::key(seg, ds, stage_ids);
+                    rep.keys.compare(
+                        po.ordinal,
+                        ours.as_ref().ok(),
+                        orec.pipeline_key_hash,
+                        &keys,
+                    );
+                    let key = if cfg.oracle_key {
+                        let Some(key) = keys.get(&orec.pipeline_key_hash).copied() else {
+                            return Err(Error::Stage(format!(
+                                "op {}: oracle key {:016x} not in the store",
+                                po.ordinal, orec.pipeline_key_hash
+                            )));
+                        };
+                        rep.assist("graphics pipeline key taken from the store by the oracle's key hash (--oracle-key)");
+                        if key.stage_ids != stage_ids {
+                            return Err(Error::Stage(format!(
+                                "op {}: store key stage ids {:x?} != resolved module ids {:x?}",
+                                po.ordinal, key.stage_ids, stage_ids
+                            )));
+                        }
+                        key
+                    } else {
+                        ours.map_err(|e| {
+                            Error::Stage(format!(
+                                "op {}: pipeline key not buildable from the draw state: {e}",
+                                po.ordinal
+                            ))
+                        })?
                     };
-                    rep.assist("graphics pipeline key taken from the store by the oracle's key hash (draw-state decode S6 missing)");
-                    if key.stage_ids != stage_ids {
-                        return Err(Error::Stage(format!(
-                            "op {}: store key stage ids {:x?} != resolved module ids {:x?}",
-                            po.ordinal, key.stage_ids, stage_ids
-                        )));
-                    }
                     let vs = r
                         .stages
                         .iter()
@@ -669,21 +798,40 @@ pub fn run(
                     let regs = po.regs.as_ref().ok_or_else(|| {
                         Error::Stage(format!("op {}: no register snapshot", po.ordinal))
                     })?;
-                    let dt = depth_target(&all_targets, ci);
-                    let extent = all_targets
-                        .iter()
-                        .filter(|(c, _)| *c == ci)
-                        .map(|(_, t)| (t.layout.width, t.layout.height))
-                        .fold((u32::MAX, u32::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
-                    let mut dec = state::decode(regs, Some(orec), dt, extent, key.is_rect_list());
+                    let mut dec = cdyn.take().expect("draw: dynamic state");
                     if std::env::var_os("PSVI_FP_NO_CULL").is_some() {
                         dec.state.cull_mode = 0;
                     }
-                    if dec.scissor_mismatch {
-                        rep.scissor_mismatches += 1;
+                    // Cross-check only: viewport 0 / scissor 0 against the oracle record.
+                    if let (Some(v), Some(sc)) = (dec.viewports.first(), dec.scissors.first()) {
+                        let (sx, sy, sw, sh) = orec.scissor;
+                        if (sx, sy, sw, sh) != (sc.x, sc.y, sc.width, sc.height) {
+                            rep.scissor_mismatches += 1;
+                            rep.line(format!(
+                                "  op {} state: scissor {sc:?} differs from oracle {:?}",
+                                po.ordinal, orec.scissor
+                            ));
+                        }
+                        let ov = orec.viewport;
+                        if v.width != 16384.0
+                            && (ov[0] != v.x
+                                || ov[1] != v.y
+                                || ov[2] != v.width
+                                || ov[3] != v.height)
+                        {
+                            rep.line(format!(
+                                "  op {} state: viewport {v:?} differs from oracle {ov:?}",
+                                po.ordinal
+                            ));
+                        }
                     }
-                    for n in &dec.notes {
-                        rep.line(format!("  op {} state: {n}", po.ordinal));
+                    if dec.viewports.len() as u32 != orec.viewport_count.max(1) {
+                        rep.line(format!(
+                            "  op {} state: {} viewports, oracle {}",
+                            po.ordinal,
+                            dec.viewports.len(),
+                            orec.viewport_count
+                        ));
                     }
                     rep.line(format!("  op {} draw: prim type {} (VGT_PRIMITIVE_TYPE), key topology {} patch points {}, kind {:?}", po.ordinal, regs.uc(0x242) & 0x3f, key.static_params.topology, key.static_params.patch_control_points, d.kind));
                     if std::env::var_os("PSVI_FP_VERBOSE").is_some() {
@@ -692,7 +840,7 @@ pub fn run(
                             po.ordinal, key.static_params, key.rendering
                         ));
                     }
-                    rep.line(format!("  op {} viewport {:?} scissor {:?} clip cntl {:#x} oracle viewport {:?} scissor {:?} state {:?}", po.ordinal, dec.viewport, dec.scissor, regs.cx(0x204), orec.viewport, orec.scissor, dec.state));
+                    rep.line(format!("  op {} viewports {:?} scissors {:?} clip cntl {:#x} oracle viewport {:?} scissor {:?} state {:?}", po.ordinal, dec.viewports, dec.scissors, regs.cx(0x204), orec.viewport, orec.scissor, dec.state));
                     let instances = d.instances.max(1);
                     if let Some(ml) = po.mesh {
                         let regs = po.regs.as_ref().expect("checked above");
@@ -892,6 +1040,7 @@ pub fn run(
                                 guard,
                                 writes_memory: addr_writes,
                                 modules: stage_mods.clone(),
+                                oracle_key: cfg.oracle_key,
                             }));
                         }
                         if ml.fast_launch && index_addr.is_some() {
@@ -960,6 +1109,7 @@ pub fn run(
                             guard,
                             writes_memory: addr_writes,
                             modules: stage_mods.clone(),
+                            oracle_key: cfg.oracle_key,
                         }));
                     }
                     if regs.uc(0x242) & 0x3f == 19 {
@@ -1178,6 +1328,7 @@ pub fn run(
                 guard,
                 writes_memory: addr_writes,
                 modules: stage_mods.clone(),
+                oracle_key: is_draw && cfg.oracle_key,
             }))
         })();
         match r {
@@ -1289,7 +1440,93 @@ pub fn run(
             }
         ));
     }
-    // Golden data flow (the strict meter): a pass is "golden upstream" when it is assisted, or
+    // Side effects of skipped passes (step 3): passes reading a storage buffer/image or
+    // page-table range that a skipped pass (or an upstream-missing one) should have written are
+    // not rendered ("upstream-missing"): they would run on inputs nobody produced.
+    if cfg.frame.is_some() {
+        let touches: Vec<crate::upstream::OpTouches> = driven
+            .ops
+            .iter()
+            .filter_map(|po| {
+                po.contract
+                    .as_ref()
+                    .map(|seg| crate::upstream::touches(chain_of(po.ordinal), po.ordinal, seg))
+            })
+            .collect();
+        let roots: Vec<bool> = skipped.iter().map(Option::is_some).collect();
+        let missing = crate::upstream::upstream_missing(chain.len(), &touches, &roots);
+        let mut n_missing = 0;
+        for (ci, m) in missing.iter().enumerate() {
+            let Some(m) = m else { continue };
+            n_missing += 1;
+            let ch: Vec<String> = crate::upstream::chain(ci, &missing)
+                .iter()
+                .map(|c| chain[*c].pass.to_string())
+                .collect();
+            let why = format!(
+                "upstream-missing: op {} reads what op {} of pass {} should have written (chain {})",
+                m.reader_op,
+                m.writer_op,
+                chain[m.from_pass].pass,
+                ch.join(" <- ")
+            );
+            rep.line(format!("  pass {} not rendered: {why}", chain[ci].pass));
+            skipped[ci] = Some(why);
+            preps.retain(|p| p.chain != ci);
+        }
+        rep.upstream_missing = n_missing;
+        // Blockers: per root skip category, how many passes become renderable (skip and
+        // upstream-missing both lifted) if that category alone were fixed.
+        let cats: Vec<Option<String>> = roots
+            .iter()
+            .enumerate()
+            .map(|(ci, r)| {
+                r.then(|| crate::summary::reason_category(skipped[ci].as_deref().unwrap_or("")))
+            })
+            .collect();
+        let blocked = |rs: &[bool]| {
+            let m = crate::upstream::upstream_missing(chain.len(), &touches, rs);
+            rs.iter()
+                .zip(&m)
+                .filter(|(r, m)| **r || m.is_some())
+                .count()
+        };
+        let base = blocked(&roots);
+        let mut uniq: Vec<String> = cats.iter().flatten().cloned().collect();
+        uniq.sort();
+        uniq.dedup();
+        let mut gains: Vec<(usize, String, usize)> = uniq
+            .into_iter()
+            .map(|c| {
+                let rs: Vec<bool> = roots
+                    .iter()
+                    .zip(&cats)
+                    .map(|(r, k)| *r && k.as_deref() != Some(c.as_str()))
+                    .collect();
+                let direct = cats
+                    .iter()
+                    .filter(|k| k.as_deref() == Some(c.as_str()))
+                    .count();
+                (base - blocked(&rs), c, direct)
+            })
+            .collect();
+        gains.sort_by(|a, b| b.0.cmp(&a.0));
+        rep.line(format!(
+            "blockers: {} passes skipped, {} upstream-missing ({} not renderable)",
+            roots.iter().filter(|r| **r).count(),
+            n_missing,
+            base
+        ));
+        for (g, c, d) in &gains {
+            rep.blockers
+                .push(format!("fixing \"{c}\" ({d} passes) unlocks {g} passes"));
+        }
+        for b in rep.blockers.clone() {
+            rep.line(format!("  blocker: {b}"));
+        }
+    }
+    // Golden data flow (the strict meter): a pass is "golden upstream" when it is assisted, uses
+    // an oracle pipeline key, or
     // reads an image or buffer range that golden data reached (golden-filled targets of assisted
     // passes, golden-pass textures/start images, and transitively whatever such passes wrote).
     // Ops reading through the address page table read any buffer; ops writing through it taint
@@ -1306,7 +1543,10 @@ pub fn run(
                 .map(|(_, t)| t.guest_address)
                 .collect();
             let ops: Vec<&Prep> = preps.iter().filter(|p| p.chain == ci).collect();
-            let mut t = skipped[ci].is_some() || targets.iter().any(|a| img.contains(a));
+            // An oracle-keyed pipeline (diagnostic --oracle-key) is oracle data too.
+            let mut t = skipped[ci].is_some()
+                || targets.iter().any(|a| img.contains(a))
+                || ops.iter().any(|p| p.oracle_key);
             // Single-pass / --from mode: start images come from earlier golden passes.
             t |= cfg.frame.is_none();
             for p in &ops {
@@ -1357,6 +1597,22 @@ pub fn run(
         arena.bytes.len() / 1024
     ));
 
+    if cfg.no_gpu {
+        rep.line("--no-gpu: CPU preparation only (no device created)".to_string());
+        for (ci, c) in chain.iter().enumerate() {
+            rep.passes.push(PassOutcome {
+                pass: c.pass,
+                skipped: skipped[ci].clone(),
+                golden_upstream: golden_upstream[ci],
+                oracle_keys: preps
+                    .iter()
+                    .filter(|p| p.chain == ci && p.oracle_key)
+                    .count() as u32,
+                ..Default::default()
+            });
+        }
+        return Ok(rep);
+    }
     // ---- device ----
     if cfg.real_gpu {
         let h = safety::kernel_hits();
@@ -2491,12 +2747,12 @@ pub fn run(
                 if p.is_draw {
                     let dec = p.state.as_ref().expect("draw state");
                     let vstart = ri.viewports.len() as u32;
-                    ri.viewports.push(dec.viewport);
-                    ri.scissors.push(dec.scissor);
+                    ri.viewports.extend_from_slice(&dec.viewports);
+                    ri.scissors.extend_from_slice(&dec.scissors);
                     let mut s = dec.state;
                     s.viewports = Span {
                         start: vstart,
-                        len: 1,
+                        len: dec.viewports.len() as u32,
                     };
                     let sidx = ri.states.len() as u32;
                     ri.states.push(s);
@@ -2682,7 +2938,10 @@ pub fn run(
                 pass: cp.pass,
                 skipped: skipped[ci].clone(),
                 golden_upstream: golden_upstream[ci],
-                oracle_keys: preps.iter().filter(|p| p.chain == ci && p.is_draw).count() as u32,
+                oracle_keys: preps
+                    .iter()
+                    .filter(|p| p.chain == ci && p.oracle_key)
+                    .count() as u32,
                 executed: (fr.ops.draws + fr.ops.dispatches) as usize,
                 rejected: fr.ops.rejected_total(),
                 ..Default::default()
@@ -3341,8 +3600,6 @@ fn repeat_timing(
 const PUSH_OBJECT_ID: u32 = 31;
 /// First push dword of the user clip planes (`PushData::UserClipPlaneDword`).
 const PUSH_CLIP_PLANES: usize = 5;
-/// User-config VGT_OBJECT_ID.
-const VGT_OBJECT_ID: u32 = 0x248;
 /// `ResolveDrawOffsets` (renderDraw.cpp): the Vulkan first vertex (vertex offset of indexed
 /// draws) and first instance of a direct draw. `index_offset` is GE_INDX_OFFSET; with a rewritten
 /// (dynamic) vertex fetch and no GE_INDX_OFFSET, the VS's vertex-offset SGPR from its user data,
@@ -3375,8 +3632,6 @@ fn draw_offsets(
 
 /// User-config GE_INDX_OFFSET.
 const GE_INDX_OFFSET: u32 = 0x24A;
-/// Context PA_CL_UCP_0_X.
-const PA_CL_UCP_0_X: u32 = 0x16F;
 
 /// Push data of a mesh draw: (index or vertex count, vertex offset, guest index size, index
 /// address = arena device address + `index`).
@@ -3499,23 +3754,6 @@ fn index_elem(index_type: u32) -> u32 {
 }
 
 /// The depth/stencil attachment of chain pass `ci`.
-fn depth_target(all: &[(usize, psvi_trace::gold::GoldenTarget)], ci: usize) -> state::DepthTarget {
-    let mut d = state::DepthTarget::default();
-    for (c, t) in all {
-        if *c != ci {
-            continue;
-        }
-        match t.aspect {
-            Aspect::Depth => {
-                d.has_depth = true;
-                d.format = vk::Format::from_raw(t.view_format as i32);
-            }
-            Aspect::Stencil => d.has_stencil = true,
-            _ => {}
-        }
-    }
-    d
-}
 
 fn programs_dir() -> Result<PathBuf, Error> {
     std::env::var_os("PSVI_SHADER_STORE")

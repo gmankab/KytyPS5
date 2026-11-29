@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use psvi_firstpix::frame::{RunConfig, run};
 
-const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules]";
+const USAGE: &str = "usage: psvi-firstpix --trace <dir> --oracle <dir> --pass N [--capture <dir>] [--out <dir>] [--device real|lavapipe] [--no-validation] [--prefix] [--tolerance exact|lsb1|float] [--from M | --frame F] [--repeat N] [--list] [--spirv-override DIR] [--list-modules] [--oracle-key] [--no-gpu]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -161,6 +161,8 @@ fn main() -> ExitCode {
             .or_else(|| std::env::var("PSVI_SPIRV_OVERRIDE_DIR").ok())
             .map(PathBuf::from),
         list_modules: flag("--list-modules"),
+        oracle_key: flag("--oracle-key"),
+        no_gpu: flag("--no-gpu"),
     };
     // GPU shader clock sampled during the run (sysfs, every 100 ms, side thread).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -202,6 +204,9 @@ fn main() -> ExitCode {
     println!("GPU clock during the run: {clock}");
     match result {
         Ok(rep) => {
+            for l in rep.keys.lines() {
+                println!("{l}");
+            }
             if let Some(f) = frame {
                 let r = psvi_firstpix::summary::frame_result(&trace, &rep);
                 println!("{}", r.summary.render());
@@ -213,13 +218,14 @@ fn main() -> ExitCode {
                     println!("first divergence: pass {p}: {why}");
                 }
                 println!(
-                    "PROGRESS frame {f}: STRICT {} (rendered and matching, no golden data upstream), ASSISTED-UPSTREAM {} (matching, golden data reached an input); {} of the {} matching before the first divergence; {} differing, {} assisted, of {} passes",
+                    "PROGRESS frame {f}: STRICT {} (rendered and matching, no golden data upstream), ASSISTED-UPSTREAM {} (matching, golden data reached an input); {} of the {} matching before the first divergence; {} differing, {} not rendered (of which {} upstream-missing), of {} passes",
                     r.strict_matching,
                     r.assisted_upstream_matching,
                     r.leading_matching,
                     r.unassisted_matching,
                     r.differing,
                     r.assisted,
+                    r.upstream_missing,
                     rep.passes.len()
                 );
                 let keyed: Vec<String> = rep

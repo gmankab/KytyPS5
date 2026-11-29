@@ -24,6 +24,9 @@ pub struct FrameResult {
     /// on the way).
     pub leading_matching: u32,
     pub assisted: u32,
+    /// Of the assisted (not rendered) passes: those blocked only because they read a side
+    /// effect of a skipped pass.
+    pub upstream_missing: u32,
     pub differing: u32,
     /// First pass that differs or had to be assisted, with why.
     pub first_divergence: Option<(u32, String)>,
@@ -55,6 +58,7 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let (mut ok, mut lead, mut assisted, mut differing, mut strict) = (0, 0, 0, 0, 0);
     let mut first: Option<(u32, String)> = None;
+    let mut upstream_missing = 0;
     for o in &rep.passes {
         let Some(g) = trace
             .gold()
@@ -66,6 +70,9 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
         };
         if let Some(r) = &o.skipped {
             assisted += 1;
+            if r.starts_with("upstream-missing") {
+                upstream_missing += 1;
+            }
             *reasons.entry(reason_category(r)).or_default() += 1;
             if first.is_none() {
                 first = Some((o.pass, format!("assisted: {r}")));
@@ -157,6 +164,7 @@ pub fn frame_result(trace: &Trace, rep: &RunReport) -> FrameResult {
         assisted_upstream_matching: ok - strict,
         leading_matching: lead,
         assisted,
+        upstream_missing,
         differing,
         first_divergence: first,
         reasons,
