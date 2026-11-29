@@ -1,5 +1,20 @@
 # `psvi-shc` — Pure-Rust Shader Compiler Pipeline for PSVI
 
+> **Status after review (2026-11-29): experimental, not usable for rendering, not used by any stage.**
+> Measured on the full 3,168-program corpus with real stages and recipe inputs (harness: `psvi-shc-review`):
+> the decoder matches the reference decoder's instruction boundaries on every program; 2,635 programs
+> compile (the mesh/primitive stage is not supported); 293 of those pass `spirv-val` after two emitter
+> fixes; no module has the same interface as the reference module, so nothing can be substituted per
+> program yet; the walk finds the reference's resources on 16% of real draws and errors on 64%.
+> Known semantic defects include execution-mask handling (writes are not masked, `cmpx` does not combine
+> with the current mask), carry-in/out of add-with-carry, select conditions other than VCC, ignored
+> image-sampling modifiers, device-address loads returning zero, and no input for specialisation.
+> The "Verified" figures further down describe a sweep that compiled every stage as compute and counted
+> IR operations; they do not describe correctness or speed. Next steps: make the corpus the test (real
+> stages, zero `spirv-val` failures, interface equality with stored modules), fix the execution model and
+> add a structurizer, implement the existing binding layout and consume the specialisation.
+
+
 GPL-2.0-only, `#![forbid(unsafe_code)]`, MSRV 1.85.
 
 Pure-Rust replacement/side-by-side implementation of the console shader compilation path,
