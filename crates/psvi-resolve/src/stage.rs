@@ -675,13 +675,17 @@ impl<'p> ResolveStage<'p> {
             targets: o.targets,
             state: o.state.map(|mut st| {
                 st.colors = copy_span(&mut out.color_states, &a.color_states, st.colors);
-                st.vertex_buffers =
-                    copy_span(&mut out.vertex_buffers, &a.vertex_buffers, st.vertex_buffers);
+                st.vertex_buffers = copy_span(
+                    &mut out.vertex_buffers,
+                    &a.vertex_buffers,
+                    st.vertex_buffers,
+                );
                 st.vertex_resources =
                     copy_span(&mut out.vertex_state, &a.vertex_state, st.vertex_resources);
                 st.dynamic.viewports =
                     copy_span(&mut out.viewports, &a.viewports, st.dynamic.viewports);
-                st.dynamic.clip_planes = copy_span(&mut out.words, &a.words, st.dynamic.clip_planes);
+                st.dynamic.clip_planes =
+                    copy_span(&mut out.words, &a.words, st.dynamic.clip_planes);
                 st
             }),
         };

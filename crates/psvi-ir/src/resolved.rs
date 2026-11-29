@@ -1101,7 +1101,10 @@ mod tests {
             best.as_secs_f64() / s.ops.len() as f64
         };
         let (a, b) = (time(&small, 16), time(&large, 4));
-        assert!(b < a * 5.0, "per-op cost {a:e} s at 2k ops, {b:e} s at 32k ops");
+        assert!(
+            b < a * 5.0,
+            "per-op cost {a:e} s at 2k ops, {b:e} s at 32k ops"
+        );
     }
 
     #[test]

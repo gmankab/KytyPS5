@@ -141,7 +141,10 @@ pub enum DataSource {
     GpuClock,
     /// GDS read (data_sel 5): `count` dwords from dword `first` of the GDS (data lo bits 0-15
     /// and 16-31).
-    Gds { first: u16, count: u16 },
+    Gds {
+        first: u16,
+        count: u16,
+    },
     /// Another data_sel value.
     Other(u8),
 }

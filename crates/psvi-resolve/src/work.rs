@@ -723,7 +723,22 @@ impl Shared<'_> {
                     access: bind_access(access),
                 });
                 let write = access.written || access.atomic;
-                if address != 0 && bytes != 0 {
+                if address != 0 && bytes != 0 && !plausible_range(address, bytes) {
+                    // Not a buffer the shader can reach on the console (a store through it
+                    // would fault): the walk read data words as a descriptor on a path the
+                    // shader does not take, or the record count is not a size. The access is
+                    // unknown guest memory (the page-table wildcard), never a huge range that
+                    // would overlap every other access.
+                    a.accesses.push(GuestAccess {
+                        range: GuestRange::default(),
+                        read: true,
+                        write,
+                        usage: AccessUsage::PageTable,
+                        stages: stage_bits,
+                        host_only: false,
+                        image: None,
+                    });
+                } else if address != 0 && bytes != 0 {
                     a.accesses.push(GuestAccess {
                         range,
                         read: access.read || access.atomic || !write,
@@ -738,7 +753,7 @@ impl Shared<'_> {
                         image: None,
                     });
                 }
-                if write && address != 0 && bytes <= 1 << 32 {
+                if write && address != 0 && plausible_range(address, bytes) {
                     w.writes.push(range);
                 }
             }
@@ -830,6 +845,31 @@ impl Shared<'_> {
                 }
             }
             let heap = Span32::since(&a.heap, heap_before);
+            // Wildcards for the planner: images selected through the bindless heap (always a
+            // read: heap views are sampled) and guest memory reached through device addresses
+            // (a write only when the module's facts say it stores through one).
+            if !heap.is_empty() {
+                a.accesses.push(GuestAccess {
+                    range: GuestRange::default(),
+                    read: true,
+                    write: false,
+                    usage: AccessUsage::ImageHeap,
+                    stages: stage_bits,
+                    host_only: false,
+                    image: None,
+                });
+            }
+            if page_table != PageTableUse::None {
+                a.accesses.push(GuestAccess {
+                    range: GuestRange::default(),
+                    read: true,
+                    write: matches!(page_table, PageTableUse::ReadWrite | PageTableUse::Unknown),
+                    usage: AccessUsage::PageTable,
+                    stages: stage_bits,
+                    host_only: false,
+                    image: None,
+                });
+            }
             a.stages.push(StageBinding {
                 slot: sd.slot,
                 stage: sd.stage,
@@ -908,4 +948,17 @@ impl Shared<'_> {
         op.details = Span32::since(&w.details, op.details.start as usize);
         w.ops.push(op);
     }
+}
+
+/// End of the guest GPU address space a buffer can reach (the platform's mappings end below
+/// 2^43 on every capture; descriptors read from data words land far above).
+const GUEST_VA_END: u64 = 1 << 44;
+
+/// Whether a buffer descriptor's range is one the shader can reach: at most 4 GiB (the record
+/// count is 32 bits and real buffers stay below that) and inside the guest address space.
+pub(crate) fn plausible_range(address: u64, bytes: u64) -> bool {
+    bytes <= 1 << 32
+        && address
+            .checked_add(bytes)
+            .is_some_and(|e| e <= GUEST_VA_END)
 }

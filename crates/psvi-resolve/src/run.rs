@@ -1386,7 +1386,9 @@ fn timing(jobs: &[Job], ops: usize, map: &GuestMap<'_>, cfg: &RunConfig) -> Resu
 }
 
 /// Graphics pipeline keys of the store by XXH3 of their bytes (the oracle's key hash).
-fn store_graphics_keys(programs: &Programs) -> HashMap<u64, psvi_pipeline::key::GraphicsPipelineKey> {
+fn store_graphics_keys(
+    programs: &Programs,
+) -> HashMap<u64, psvi_pipeline::key::GraphicsPipelineKey> {
     let mut keys = HashMap::new();
     let store = programs.store();
     let Ok(info) = store.info() else {
@@ -1455,7 +1457,11 @@ fn key_check(
     let mut ours = [0u64; 4];
     for s in &out.stages {
         if let Some(Ok(w)) = &s.walk {
-            let i = if s.desc.slot == 3 { 3 } else { usize::from(s.desc.slot).min(2) };
+            let i = if s.desc.slot == 3 {
+                3
+            } else {
+                usize::from(s.desc.slot).min(2)
+            };
             ours[i] = w.module_id.unwrap_or(0);
         }
     }
@@ -1469,7 +1475,11 @@ fn key_check(
     let Ok(key) = build(ours) else {
         kp.no_state += 1;
         if kp.examples.len() < ex * 4 {
-            kp.examples.push(format!("op {}: key not buildable: {:?}", r.ordinal, build(ours).err()));
+            kp.examples.push(format!(
+                "op {}: key not buildable: {:?}",
+                r.ordinal,
+                build(ours).err()
+            ));
         }
         return;
     };
@@ -1481,7 +1491,9 @@ fn key_check(
     let Ok(key2) = build(theirs) else { return };
     if key2.hash() == r.pipeline_key_hash {
         kp.exact_with_oracle_ids += 1;
-        *kp.fields.entry("stage_ids (module id parity)".into()).or_default() += 1;
+        *kp.fields
+            .entry("stage_ids (module id parity)".into())
+            .or_default() += 1;
         return;
     }
     let Some(rk) = ref_keys.get(&r.pipeline_key_hash) else {

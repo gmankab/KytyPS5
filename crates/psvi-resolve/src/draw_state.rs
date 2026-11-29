@@ -342,9 +342,9 @@ fn depth_target(f: &RegFile, notes: &mut Vec<StateNote>) -> Option<DepthBound> {
     let view_format = d.host_format().as_raw();
     // `ImageAspectMask(format)`: the aspects of the host format.
     let (fd, fs) = match view_format {
-        124 | 126 => (true, false),       // D16, D32
-        127 => (false, true),             // S8
-        128..=130 => (true, true),        // D16S8, D24S8, D32S8
+        124 | 126 => (true, false), // D16, D32
+        127 => (false, true),       // S8
+        128..=130 => (true, true),  // D16S8, D24S8, D32S8
         _ => (has_depth, has_stencil),
     };
     Some(DepthBound {
@@ -452,10 +452,7 @@ pub fn draw_state(
         let mip = t.mip_level;
         cols.push(Col {
             key,
-            extent: (
-                ((t.width) >> mip).max(1),
-                ((t.height) >> mip).max(1),
-            ),
+            extent: (((t.width) >> mip).max(1), ((t.height) >> mip).max(1)),
         });
     }
     let mut depth = depth_target(f, notes);
@@ -550,7 +547,17 @@ pub fn draw_state(
         }
         e
     };
-    st.dynamic = dynamic_state(f, depth, extent, rect, facts, modules, max_viewport, out, notes);
+    st.dynamic = dynamic_state(
+        f,
+        depth,
+        extent,
+        rect,
+        facts,
+        modules,
+        max_viewport,
+        out,
+        notes,
+    );
     st
 }
 
@@ -637,34 +644,76 @@ pub fn key_diff(
         }
     };
     f("stage_ids[vertex]".into(), a.stage_ids[0] != b.stage_ids[0]);
-    f("stage_ids[1..3]".into(), a.stage_ids[1..3] != b.stage_ids[1..3]);
+    f(
+        "stage_ids[1..3]".into(),
+        a.stage_ids[1..3] != b.stage_ids[1..3],
+    );
     f("stage_ids[pixel]".into(), a.stage_ids[3] != b.stage_ids[3]);
     let (ra, rb) = (&a.rendering, &b.rendering);
     f("color_count".into(), ra.color_count != rb.color_count);
     for i in 0..8 {
-        f(format!("color_formats[{i}]"), ra.color_formats[i] != rb.color_formats[i]);
+        f(
+            format!("color_formats[{i}]"),
+            ra.color_formats[i] != rb.color_formats[i],
+        );
     }
     f("depth_format".into(), ra.depth_format != rb.depth_format);
-    f("stencil_format".into(), ra.stencil_format != rb.stencil_format);
+    f(
+        "stencil_format".into(),
+        ra.stencil_format != rb.stencil_format,
+    );
     let (va, vb) = (&a.vertex_input, &b.vertex_input);
-    f("vertex.binding_count".into(), va.binding_count != vb.binding_count);
-    f("vertex.attribute_count".into(), va.attribute_count != vb.attribute_count);
+    f(
+        "vertex.binding_count".into(),
+        va.binding_count != vb.binding_count,
+    );
+    f(
+        "vertex.attribute_count".into(),
+        va.attribute_count != vb.attribute_count,
+    );
     f("vertex.bindings".into(), va.bindings != vb.bindings);
     f("vertex.attributes".into(), va.attributes != vb.attributes);
     let (sa, sb) = (&a.static_params, &b.static_params);
-    f("negative_one_to_one".into(), sa.negative_one_to_one != sb.negative_one_to_one);
-    f("depth_clip_enable".into(), sa.depth_clip_enable != sb.depth_clip_enable);
+    f(
+        "negative_one_to_one".into(),
+        sa.negative_one_to_one != sb.negative_one_to_one,
+    );
+    f(
+        "depth_clip_enable".into(),
+        sa.depth_clip_enable != sb.depth_clip_enable,
+    );
     f("topology".into(), sa.topology != sb.topology);
-    f("patch_control_points".into(), sa.patch_control_points != sb.patch_control_points);
-    f("primitive_restart".into(), sa.primitive_restart_enable != sb.primitive_restart_enable);
+    f(
+        "patch_control_points".into(),
+        sa.patch_control_points != sb.patch_control_points,
+    );
+    f(
+        "primitive_restart".into(),
+        sa.primitive_restart_enable != sb.primitive_restart_enable,
+    );
     f("samples".into(), sa.samples != sb.samples);
-    f("sample_shading".into(), sa.sample_shading_enable != sb.sample_shading_enable);
-    f("alpha_to_coverage".into(), sa.alpha_to_coverage_enable != sb.alpha_to_coverage_enable);
-    f("provoking_vtx_last".into(), sa.provoking_vtx_last != sb.provoking_vtx_last);
+    f(
+        "sample_shading".into(),
+        sa.sample_shading_enable != sb.sample_shading_enable,
+    );
+    f(
+        "alpha_to_coverage".into(),
+        sa.alpha_to_coverage_enable != sb.alpha_to_coverage_enable,
+    );
+    f(
+        "provoking_vtx_last".into(),
+        sa.provoking_vtx_last != sb.provoking_vtx_last,
+    );
     f("polygon_mode".into(), sa.polygon_mode != sb.polygon_mode);
     for i in 0..8 {
-        f(format!("color_mask[{i}]"), sa.color_mask[i] != sb.color_mask[i]);
-        f(format!("blend_enable[{i}]"), sa.blend_enable[i] != sb.blend_enable[i]);
+        f(
+            format!("color_mask[{i}]"),
+            sa.color_mask[i] != sb.color_mask[i],
+        );
+        f(
+            format!("blend_enable[{i}]"),
+            sa.blend_enable[i] != sb.blend_enable[i],
+        );
         let blend = sa.color_srcblend[i] != sb.color_srcblend[i]
             || sa.color_comb_fcn[i] != sb.color_comb_fcn[i]
             || sa.color_destblend[i] != sb.color_destblend[i]
@@ -955,8 +1004,7 @@ fn dynamic_state(
         if d.has_depth {
             let depth_clear = rc & 1 != 0;
             ds.depth_test = dc & 2 != 0;
-            ds.depth_write =
-                ds.depth_test && dc & 4 != 0 && view & (1 << 24) == 0 && !depth_clear;
+            ds.depth_write = ds.depth_test && dc & 4 != 0 && view & (1 << 24) == 0 && !depth_clear;
             ds.depth_bounds_test = dc & 8 != 0;
             if ds.depth_bounds_test {
                 ds.depth_bounds = [
@@ -969,7 +1017,10 @@ fn dynamic_state(
         ds.depth_compare = ((dc >> 4) & 7) as u8;
         if d.has_stencil && dc & 1 != 0 {
             let sc = f.cx(reg::DB_STENCIL_CONTROL);
-            let (m, mb) = (f.cx(reg::DB_STENCILREFMASK), f.cx(reg::DB_STENCILREFMASK_BF));
+            let (m, mb) = (
+                f.cx(reg::DB_STENCILREFMASK),
+                f.cx(reg::DB_STENCILREFMASK_BF),
+            );
             let disabled = rc & 2 != 0 || view & (1 << 25) != 0;
             let fw = if disabled { 0 } else { (m >> 16) & 0xff };
             let bw = if disabled { 0 } else { (mb >> 16) & 0xff };
@@ -1067,9 +1118,15 @@ mod tests {
     #[test]
     fn polygon_modes_and_topology() {
         assert_eq!(polygon_mode(0, false, false), Some(vk::POLYGON_FILL));
-        assert_eq!(polygon_mode(8 | (1 << 5) | (1 << 8), false, false), Some(vk::POLYGON_LINE));
+        assert_eq!(
+            polygon_mode(8 | (1 << 5) | (1 << 8), false, false),
+            Some(vk::POLYGON_LINE)
+        );
         assert_eq!(polygon_mode(8 | (1 << 5) | (2 << 8), false, false), None);
-        assert_eq!(polygon_mode(8 | (1 << 5) | (2 << 8), true, false), Some(vk::POLYGON_FILL));
+        assert_eq!(
+            polygon_mode(8 | (1 << 5) | (2 << 8), true, false),
+            Some(vk::POLYGON_FILL)
+        );
         assert_eq!(topology(7), Some(vk::PATCH_LIST));
         assert_eq!(topology(0), None);
     }

@@ -51,7 +51,10 @@ fn first_ops_match_the_oracle() {
     // hash: 100% of the first frame's draws on both reference captures.
     eprintln!("pipeline keys {keys} of {draws}");
     assert!(draws > 0);
-    assert!(keys * 1000 >= draws * 995, "pipeline keys {keys} of {draws}");
+    assert!(
+        keys * 1000 >= draws * 995,
+        "pipeline keys {keys} of {draws}"
+    );
     eprintln!("stages {compared} exact {exact}");
     assert!(compared > 0);
     // 99.93%: the measured level (99.94%) minus one stage of slack per ~1500.
