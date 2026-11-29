@@ -127,6 +127,34 @@ fn measure(
                 eprintln!("  spec {:?}", psvi_shader::Specialization::decode(&r.specialization));
                 eprintln!("  rust iface      {:?}\n  reference iface {:?}", a, b);
                 eprintln!("  gaps {:?}", module.gaps);
+                for b in &prog.ir().resources.buffers {
+                    eprintln!("  buffer {:?} source {:?} identity {:?}", b.id, b.source, b.identity);
+                }
+                if std::env::var_os("SHC_RAW_IR").is_some() {
+                    let raw = psvi_shc::translate::translate_program(
+                        &psvi_shc::decode::decode_program(&r.code).unwrap(),
+                        &psvi_shc::translate::TranslateConfig {
+                            stage: input.stage, shader_hash: r.hash, wave_size: 64, user_data_base: r.user_data_base,
+                            user_data_count: r.user_data_count, compute: input.compute, run_optimizations: false, mesh: None,
+                        },
+                    );
+                    if let Ok(ir) = raw {
+                        let ops: std::collections::HashMap<u32, String> = ir.blocks.iter().flat_map(|bl| bl.insts.iter().map(move |i| (i.id.0, format!("b{} {:?}", bl.id.0, i.op)))).collect();
+                        for b in &ir.resources.buffers {
+                            let mut v = b.identity.first().copied().unwrap_or(0);
+                            let mut line = format!("  raw buffer {:?}:", b.id);
+                            for _ in 0..4 {
+                                let o = ops.get(&v).cloned().unwrap_or_default();
+                                line.push_str(&format!(" [{v}: {}]", o.chars().take(160).collect::<String>()));
+                                match o.split("ValueId(").nth(1).and_then(|t| t.split(')').next()).and_then(|t| t.parse().ok()) {
+                                    Some(n) if o.contains("Phi") => v = n,
+                                    _ => break,
+                                }
+                            }
+                            eprintln!("{line}");
+                        }
+                    }
+                }
             }
             match resource_diff(&ours, &theirs) {
                 None => row.res_equal = true,

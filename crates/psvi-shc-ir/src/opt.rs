@@ -561,28 +561,44 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
             }
             let c = match self.ops.get(&v).copied() {
                 None => v,
-                Some(IrOp::Phi { incoming }) => {
-                    let incoming: Vec<u32> = incoming.iter().map(|(_, x)| x.0).collect();
-                    let mut seen: Option<u32> = None;
-                    let mut trivial = true;
-                    for x in incoming {
-                        if x == v {
-                            continue;
-                        }
-                        let cx = self.get(x, depth + 1);
-                        if cx == v {
-                            continue;
-                        }
-                        match seen {
-                            None => seen = Some(cx),
-                            Some(s) if s == cx => {}
-                            _ => {
-                                trivial = false;
-                                break;
+                Some(IrOp::Phi { .. }) => {
+                    // A web of Phis whose only non-Phi operands are one value is that value (the
+                    // reference's SSA rewrite leaves no such Phis; loop headers merge registers
+                    // the body never writes into Phi cycles here).
+                    let mut web: Vec<u32> = vec![v];
+                    let mut in_web: HashSet<u32> = HashSet::from([v]);
+                    let mut leaves: HashSet<u32> = HashSet::new();
+                    let mut i = 0;
+                    while i < web.len() && web.len() <= 4096 {
+                        if let Some(IrOp::Phi { incoming }) = self.ops.get(&web[i]).copied() {
+                            for &(_, x) in incoming {
+                                if matches!(self.ops.get(&x.0), Some(IrOp::Phi { .. })) {
+                                    if in_web.insert(x.0) {
+                                        web.push(x.0);
+                                    }
+                                } else {
+                                    leaves.insert(x.0);
+                                }
                             }
                         }
+                        i += 1;
                     }
-                    if trivial { seen.unwrap_or(v) } else { v }
+                    let canon: HashSet<u32> = if web.len() > 4096 {
+                        HashSet::from([v, u32::MAX])
+                    } else {
+                        leaves.into_iter().map(|x| self.get(x, depth + 1)).collect()
+                    };
+                    if canon.len() == 1 {
+                        let x = canon.into_iter().next().unwrap_or(v);
+                        for &p in &web {
+                            if p != v {
+                                self.memo.insert(p, x);
+                            }
+                        }
+                        x
+                    } else {
+                        v
+                    }
                 }
                 Some(op) => {
                     let dbg = format!("{op:?}");

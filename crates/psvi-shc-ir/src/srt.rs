@@ -171,8 +171,29 @@ fn expr(
         IrOp::Shl(a, b) => SrtExpr::Shl(e(*a)?, e(*b)?),
         IrOp::LShr(a, b) => SrtExpr::LShr(e(*a)?, e(*b)?),
         // a Phi all of whose incoming values are one expression (ResolveInvariantPhi)
-        IrOp::Phi { incoming } => {
-            let mut it = incoming.iter().filter(|(_, x)| *x != v).map(|(_, x)| expr(*x, defs, slot_of, ud, depth + 1));
+        IrOp::Phi { .. } => {
+            // the web of Phis reachable through Phi operands: its non-Phi operands must all be
+            // one expression
+            let mut web = vec![v];
+            let mut seen: HashSet<ValueId> = HashSet::from([v]);
+            let mut leaves: Vec<ValueId> = Vec::new();
+            let mut i = 0;
+            while i < web.len() {
+                if web.len() > 1024 {
+                    return None;
+                }
+                if let Some((IrOp::Phi { incoming }, _)) = defs.get(&web[i]) {
+                    for &(_, x) in incoming {
+                        if slot_of.contains_key(&x) || !matches!(defs.get(&x), Some((IrOp::Phi { .. }, _))) {
+                            leaves.push(x);
+                        } else if seen.insert(x) {
+                            web.push(x);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let mut it = leaves.into_iter().map(|x| expr(x, defs, slot_of, ud, depth + 1));
             let first = it.next()??;
             for x in it {
                 if x? != first {
