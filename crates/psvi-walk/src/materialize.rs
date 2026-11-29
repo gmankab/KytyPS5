@@ -121,22 +121,23 @@ impl Specialization {
     /// The reference's serialization (ir/Serialize.h: u32 counts, fields in order, bools as one
     /// byte, little endian).
     pub fn encode_into(&self, o: &mut Vec<u8>) {
+        let n = 12 + 31 * self.buffers.len() + 41 * self.images.len() + 12 * self.samplers.len();
         o.clear();
-        o.reserve(12 + 31 * self.buffers.len() + 41 * self.images.len() + 12 * self.samplers.len());
-        let u = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
-        u(o, self.buffers.len() as u32);
+        o.resize(n, 0);
+        let mut w = Wr { o, at: 0 };
+        w.u(self.buffers.len() as u32);
         for b in &self.buffers {
-            u(o, b.packed_stride);
-            u(o, b.descriptor_format);
-            u(o, b.descriptor_swizzle);
-            o.push(u8::from(b.zero_stride_oob));
-            o.push(u8::from(b.scalar_empty));
-            u(o, b.indirect_root);
-            u(o, b.indirect_mapping_offset);
-            u(o, b.indirect_search_iterations);
-            o.push(u8::from(b.heap_rows));
+            w.u(b.packed_stride);
+            w.u(b.descriptor_format);
+            w.u(b.descriptor_swizzle);
+            w.b(b.zero_stride_oob);
+            w.b(b.scalar_empty);
+            w.u(b.indirect_root);
+            w.u(b.indirect_mapping_offset);
+            w.u(b.indirect_search_iterations);
+            w.b(b.heap_rows);
         }
-        u(o, self.images.len() as u32);
+        w.u(self.images.len() as u32);
         for i in &self.images {
             for v in [
                 i.numeric_class,
@@ -149,18 +150,41 @@ impl Specialization {
                 i.indirect_mapping_offset,
                 i.indirect_search_iterations,
             ] {
-                u(o, v);
+                w.u(v);
             }
             for b in [i.cube, i.skip_degamma, i.fmask, i.heap, i.clamp_half_float] {
-                o.push(u8::from(b));
+                w.b(b);
             }
         }
-        u(o, self.samplers.len() as u32);
+        w.u(self.samplers.len() as u32);
         for s in &self.samplers {
-            u(o, s.indirect_root);
-            u(o, s.indirect_mapping_offset);
-            u(o, s.indirect_search_iterations);
+            w.u(s.indirect_root);
+            w.u(s.indirect_mapping_offset);
+            w.u(s.indirect_search_iterations);
         }
+    }
+}
+
+/// Writes little-endian fields into a pre-sized buffer.
+struct Wr<'a> {
+    o: &'a mut [u8],
+    at: usize,
+}
+
+impl Wr<'_> {
+    #[inline(always)]
+    fn u(&mut self, v: u32) {
+        if let Some(d) = self.o.get_mut(self.at..self.at + 4) {
+            d.copy_from_slice(&v.to_le_bytes());
+        }
+        self.at += 4;
+    }
+    #[inline(always)]
+    fn b(&mut self, v: bool) {
+        if let Some(d) = self.o.get_mut(self.at) {
+            *d = u8::from(v);
+        }
+        self.at += 1;
     }
 }
 

@@ -26,6 +26,7 @@ use psvi_resolve::run::{Registry, ScanOp, late_ordinal, memory_waits};
 use psvi_resolve::stage::{OpInput, ResolveStage};
 use psvi_shader::{Plan, WalkInput, WalkScratch, WalkerGuard};
 use psvi_walk::old::{self, Coverage};
+use psvi_walk::fast::Fast;
 use psvi_walk::partition::{self, Partition};
 use psvi_walk::{Config, Inputs, Program, WalkContext, WalkError, WalkMemory};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -181,6 +182,7 @@ struct Entry {
     /// Keeps the plan alive: entries are found by plan address, which must not be reused.
     _plan: Arc<Plan>,
     prog: Result<Arc<Program>, Coverage>,
+    fast: Option<Arc<Fast>>,
     part: Partition,
     hash: u64,
 }
@@ -304,6 +306,33 @@ fn walk_case<'c>(
     )
 }
 
+fn walk_case_fast<'c>(
+    ctx: &'c mut WalkContext,
+    f: &Fast,
+    c: &Case,
+    mem: &dyn WalkMemory,
+    want_pages: bool,
+) -> Result<psvi_walk::WalkOutput<'c>, WalkError> {
+    let heap = RAnswers {
+        answers: &c.heap,
+        next: Default::default(),
+    };
+    let rows = RRows::default();
+    ctx.walk_fast(
+        f,
+        &Inputs {
+            user_data: &c.user_data,
+            shader_base: c.base,
+            indirect_args_address: c.indirect,
+            workgroup_counts: c.wg,
+            image_heap: Some(&heap),
+            heap_rows: Some(&rows),
+        },
+        mem,
+        want_pages,
+    )
+}
+
 fn rust_walk(
     ctx: &mut WalkContext,
     p: &Program,
@@ -311,10 +340,24 @@ fn rust_walk(
     mem: &dyn WalkMemory,
 ) -> Result<Out, WalkError> {
     let o = walk_case(ctx, p, c, mem, false)?;
+    Ok(out_of(&o))
+}
+
+fn rust_walk_fast(
+    ctx: &mut WalkContext,
+    f: &Fast,
+    c: &Case,
+    mem: &dyn WalkMemory,
+) -> Result<Out, WalkError> {
+    let o = walk_case_fast(ctx, f, c, mem, false)?;
+    Ok(out_of(&o))
+}
+
+fn out_of(o: &psvi_walk::WalkOutput<'_>) -> Out {
     let d =
         |v: &[psvi_walk::materialize::Descriptor]| v.iter().map(|d| (d.dwords, d.count)).collect();
     let uf = o.uniform_fill();
-    Ok(Out {
+    Out {
         buffers: d(o.buffers()),
         images: d(o.images()),
         samplers: d(o.samplers()),
@@ -344,7 +387,7 @@ fn rust_walk(
                 )
             })
             .collect(),
-    })
+    }
 }
 
 fn first_diff(a: &Out, b: &Out) -> Option<&'static str> {
@@ -382,6 +425,7 @@ fn first_diff(a: &Out, b: &Out) -> Option<&'static str> {
 
 #[derive(Default)]
 struct Tally {
+    fast_diff: u64,
     stages: u64,
     covered: u64,
     exact: u64,
@@ -415,6 +459,8 @@ fn main() {
     let mut examples = 3usize;
     let mut perf_walker: Option<String> = None;
     let mut no_values = false;
+    // Timing over programs without indirect roots only (the set the first version covered).
+    let mut direct_only = false;
     let mut it = argv.iter();
     while let Some(x) = it.next() {
         let mut v = || it.next().cloned().unwrap_or_default();
@@ -426,6 +472,7 @@ fn main() {
             "--examples" => examples = v().parse().unwrap_or(3),
             "--perf-walker" => perf_walker = Some(v()),
             "--ranges-only" => no_values = true,
+            "--direct-only" => direct_only = true,
             o => {
                 eprintln!("unknown argument {o}");
                 std::process::exit(2);
@@ -631,8 +678,10 @@ fn main() {
                     .as_ref()
                     .map(|p| partition::partition(p))
                     .unwrap_or_default();
+                let fast = prog.as_ref().ok().map(|p| Arc::new(Fast::new((**p).clone())));
                 entries.push(Entry {
                     _plan: plan.clone(),
+                    fast,
                     prog,
                     part,
                     hash: sd.code_hash,
@@ -663,6 +712,20 @@ fn main() {
             .expect("guard");
             let mem = MapMem(&map);
             let r_out = rust_walk(&mut ctx, &prog, &case, &mem);
+            if let Some(f) = &e.fast {
+                let f_out = rust_walk_fast(&mut ctx, f, &case, &mem);
+                let same = match (&r_out, &f_out) {
+                    (Ok(a), Ok(b)) => first_diff(a, b).is_none(),
+                    (Err(a), Err(b)) => a == b,
+                    _ => false,
+                };
+                if !same {
+                    t.fast_diff += 1;
+                    if t.fast_diff <= 3 {
+                        eprintln!("FASTDIFF {set} f{frame} op {i} {kind} {:016x}", e.hash);
+                    }
+                }
+            }
             let verdict = match (&c_out, &r_out) {
                 (Err(_), Err(WalkError::Failed(_))) => {
                     t.both_failed += 1;
@@ -799,8 +862,8 @@ fn main() {
     println!("frame kind      stages  covered  exact  (both failed)  mismatches  refused");
     for ((f, k), t) in &tally {
         println!(
-            "f{f} {k:8} {:8} {:8} {:6} {:6}  {:?}  {:?}",
-            t.stages, t.covered, t.exact, t.both_failed, t.mismatch, t.refused
+            "f{f} {k:8} {:8} {:8} {:6} {:6}  {:?}  {:?}  fast!=reference {}",
+            t.stages, t.covered, t.exact, t.both_failed, t.mismatch, t.refused, t.fast_diff
         );
     }
     let (s, c, x): (u64, u64, u64) = tally.values().fold((0, 0, 0), |a, t| {
@@ -897,7 +960,12 @@ fn main() {
     // ---- timing over frame F (memory resident, as of the end of the run) ----
     let cases: Vec<Case> = cases
         .into_iter()
-        .filter(|c| entries[c.entry].prog.is_ok())
+        .filter(|c| {
+            entries[c.entry]
+                .prog
+                .as_ref()
+                .is_ok_and(|p| !direct_only || p.indirect.is_empty())
+        })
         .collect();
     if cases.is_empty() {
         return;
@@ -925,6 +993,7 @@ fn main() {
         .iter()
         .map(|e| e.prog.as_ref().ok().cloned())
         .collect();
+    let fasts: Vec<Option<Arc<Fast>>> = entries.iter().map(|e| e.fast.clone()).collect();
     let counted = std::sync::atomic::AtomicU64::new(0);
     let run = |walker: &str, nthreads: usize, reps: usize| -> f64 {
         let chunk = cases.len().div_ceil(nthreads);
@@ -932,6 +1001,7 @@ fn main() {
         std::thread::scope(|s| {
             for part in cases.chunks(chunk) {
                 let progs = &progs;
+                let fasts = &fasts;
                 let pages = &pages;
                 let reader = MapReader(&map);
                 let counted = &counted;
@@ -953,6 +1023,15 @@ fn main() {
                                     } else {
                                         0
                                     },
+                                );
+                            } else if walker == "fast" {
+                                let f = fasts[c.entry].as_ref().unwrap();
+                                let r = walk_case_fast(&mut cx, f, c, pages, false);
+                                let ok = r.is_ok();
+                                let n = cx.stats.nodes_evaluated;
+                                counted.fetch_add(
+                                    u64::from(n) | (u64::from(!ok) << 40),
+                                    std::sync::atomic::Ordering::Relaxed,
                                 );
                             } else {
                                 let p = progs[c.entry].as_ref().unwrap();
@@ -992,9 +1071,10 @@ fn main() {
     for &n in &threads {
         let c = run("c", n, repeats);
         let r = run("rust", n, repeats);
+        let f = run("fast", n, repeats);
         println!(
-            "  threads {n}: C {c:.0} ns, Rust {r:.0} ns, ratio {:.2}",
-            c / r
+            "  threads {n}: C {c:.0} ns, Rust {r:.0} ns, compiled {f:.0} ns, C/compiled {:.2}",
+            c / f
         );
     }
 }

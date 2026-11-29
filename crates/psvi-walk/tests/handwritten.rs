@@ -11,6 +11,45 @@ use psvi_walk::program::{
 use psvi_walk::{Config, Inputs, WalkContext, WalkError, WalkMemory};
 use std::collections::HashMap;
 
+/// Walks with the reference executor after checking that the compiled executor gives the same
+/// results (outputs, loads, failure).
+trait Checked {
+    fn checked<'c>(
+        &'c mut self,
+        p: &Program,
+        i: &Inputs<'_>,
+        m: &dyn WalkMemory,
+        pages: bool,
+    ) -> Result<psvi_walk::WalkOutput<'c>, WalkError>;
+}
+
+type Summary = (Vec<u32>, Vec<psvi_walk::Descriptor>, Vec<psvi_walk::Descriptor>, Vec<u8>, Vec<(u64, u32)>);
+
+fn summary(r: Result<psvi_walk::WalkOutput<'_>, WalkError>) -> Result<Summary, WalkError> {
+    r.map(|o| {
+        let mut d = o.buffers().to_vec();
+        d.extend_from_slice(o.samplers());
+        (o.flattened_srt().to_vec(), d, o.images().to_vec(), o.specialization().to_vec(), o.loads().to_vec())
+    })
+}
+
+impl Checked for WalkContext {
+    fn checked<'c>(
+        &'c mut self,
+        p: &Program,
+        i: &Inputs<'_>,
+        m: &dyn WalkMemory,
+        pages: bool,
+    ) -> Result<psvi_walk::WalkOutput<'c>, WalkError> {
+        let f = psvi_walk::fast::Fast::new(p.clone());
+        let mut other = WalkContext::new(self.config);
+        let a = summary(other.walk_fast(&f, i, m, pages));
+        let b = summary(self.walk(p, i, m, pages));
+        assert_eq!(a, b, "compiled and reference executors differ");
+        self.walk(p, i, m, pages)
+    }
+}
+
 struct Mem(HashMap<u64, u32>);
 
 impl WalkMemory for Mem {
@@ -135,7 +174,7 @@ fn straight_chain() {
     }
     let mut cx = WalkContext::new(Config::default());
     let o = cx
-        .walk(
+        .checked(
             &b.p,
             &Inputs {
                 user_data: &[table as u32, (table >> 32) as u32],
@@ -221,7 +260,7 @@ fn uniform_branch_selects_texture() {
         }
         let mut cx = WalkContext::new(Config::default());
         let o = cx
-            .walk(
+            .checked(
                 &b.p,
                 &Inputs {
                     user_data: &[base as u32, 0],
@@ -297,7 +336,7 @@ fn loop_phi_restarts() {
     b.p.min_user_data = 1;
     b.p.validate().unwrap();
     let mut cx = WalkContext::new(Config::default());
-    let r = cx.walk(
+    let r = cx.checked(
         &b.p,
         &Inputs {
             user_data: &[5],
@@ -313,7 +352,7 @@ fn loop_phi_restarts() {
     // As branch-only, the unknown word is left 0 instead.
     b.p.flat[0].branch_only = true;
     let o = cx
-        .walk(
+        .checked(
             &b.p,
             &Inputs {
                 user_data: &[5],

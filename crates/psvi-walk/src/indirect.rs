@@ -1276,13 +1276,17 @@ impl Cx<'_, '_> {
     }
 }
 
-/// XXH3 of dwords (the scan cache's content hash).
+/// XXH3 of dwords (the scan cache's content hash), streamed without a byte copy of the table.
 fn words_hash(w: &[u32], seed: u64) -> u64 {
-    let mut b = Vec::with_capacity(w.len() * 4);
-    for x in w {
-        b.extend_from_slice(&x.to_le_bytes());
+    let mut h = xxhash_rust::xxh3::Xxh3::with_seed(seed);
+    let mut buf = [0u8; 4096];
+    for chunk in w.chunks(1024) {
+        for (k, x) in chunk.iter().enumerate() {
+            buf[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        h.update(&buf[..4 * chunk.len()]);
     }
-    xxhash_rust::xxh3::xxh3_64_with_seed(&b, seed)
+    h.digest()
 }
 
 /// ResolveSelectorKeys (:391-637).
@@ -1708,4 +1712,26 @@ fn resolve_selector_keys(
         keys.dedup();
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_hash_is_xxh3_of_the_bytes() {
+        let w: Vec<u32> = (0..3000u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect();
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(words_hash(&w, 0), xxhash_rust::xxh3::xxh3_64(&b));
+        assert_eq!(words_hash(&w[..5], 1), xxhash_rust::xxh3::xxh3_64_with_seed(&b[..20], 1));
+    }
+
+    #[test]
+    fn indexed_selector_reads() {
+        // records 4, stride 16, aligned base: readable; misaligned offset: not
+        let m = Vs([0x1000, 16 << 16, 4, 4 << 12]);
+        assert!(can_read_indexed_selector(m, 4));
+        assert!(!can_read_indexed_selector(m, 2));
+        assert!(can_read_indexed_selector(m, 16));
+    }
 }

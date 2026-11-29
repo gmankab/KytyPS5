@@ -130,6 +130,7 @@ pub struct WalkContext {
     pub(crate) calls: Vec<Option<u64>>,
     pub(crate) pages: Vec<u64>,
     pub(crate) mat: Materialized,
+    pub(crate) lines: Vec<[u32; 64]>,
     /// Statistics of the last walk.
     pub stats: WalkStats,
 }

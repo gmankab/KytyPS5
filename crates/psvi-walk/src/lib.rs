@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod exec;
+pub mod fast;
 pub mod format;
 mod indirect;
 pub mod materialize;
