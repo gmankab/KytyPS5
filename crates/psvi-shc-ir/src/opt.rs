@@ -466,6 +466,17 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
     impl Canon<'_> {
         fn get(&mut self, v: u32, depth: u32) -> u32 {
             if let Some(&c) = self.memo.get(&v) {
+                // a Phi resolved inside a cycle may have recorded the cycle's head, which
+                // resolved later: follow the chain
+                let mut c = c;
+                let mut hops = 0;
+                while let Some(&n) = self.memo.get(&c) {
+                    if n == c || hops > 64 {
+                        break;
+                    }
+                    c = n;
+                    hops += 1;
+                }
                 return c;
             }
             if depth > 48 || !self.active.insert(v) {
@@ -584,4 +595,57 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
             }
         }
     }
+}
+
+/// User-data registers the program reads as DATA (the shader-data registers): live
+/// `GetUserData` values with a use other than as the address of a uniform (scalar) memory read.
+/// The reference turns scalar reads through user-data pointer chains into flattened-SRT reads
+/// (`ReadConst`), after which the pointer registers have no uses and are not shader data
+/// (ShaderInfoCollection.cpp:505-516 counts only `GetUserData` with uses, :604-608).
+pub fn shader_data_user_registers(program: &IrProgram) -> Vec<u32> {
+    // values with a data use; Phis pass a data use on to their incoming values
+    let mut data: HashSet<ValueId> = HashSet::new();
+    let mut phis: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for block in &program.blocks {
+        for inst in &block.insts {
+            match &inst.op {
+                IrOp::Phi { incoming } => {
+                    phis.insert(inst.id, incoming.iter().map(|x| x.1).collect());
+                }
+                IrOp::DeviceAddrLoad { addr_lo, addr_hi, .. } if inst.uniformity == Uniformity::Uniform => {
+                    inst.op.for_each_operand(|v| {
+                        if v != *addr_lo && v != *addr_hi {
+                            data.insert(v);
+                        }
+                    });
+                }
+                op => op.for_each_operand(|v| {
+                    data.insert(v);
+                }),
+            }
+        }
+        if let IrTerminator::CondBranch { cond, .. } = &block.terminator {
+            data.insert(*cond);
+        }
+    }
+    let mut work: Vec<ValueId> = data.iter().copied().filter(|v| phis.contains_key(v)).collect();
+    while let Some(p) = work.pop() {
+        for &x in phis.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+            if data.insert(x) && phis.contains_key(&x) {
+                work.push(x);
+            }
+        }
+    }
+    let mut used: Vec<u32> = program
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i.op {
+            IrOp::GetUserData(r) if data.contains(&i.id) => Some(r),
+            _ => None,
+        })
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    used
 }

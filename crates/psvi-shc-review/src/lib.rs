@@ -322,14 +322,7 @@ pub fn reference_lists(m: &psvi_shader::Module) -> ResourceLists {
 /// This compiler's lists from its resource table.
 pub fn our_lists(ir: &psvi_shc::ir::IrProgram) -> ResourceLists {
     let t = &ir.resources;
-    let mut user_data: Vec<u32> = ir
-        .blocks
-        .iter()
-        .flat_map(|b| b.insts.iter())
-        .filter_map(|i| if let psvi_shc::ir::IrOp::GetUserData(r) = i.op { Some(r) } else { None })
-        .collect();
-    user_data.sort_unstable();
-    user_data.dedup();
+    let user_data = psvi_shc::ir::shader_data_user_registers(ir);
     ResourceLists {
         buffers: t.buffers.iter().map(|b| (b.access.read, b.access.written, b.access.atomic)).collect(),
         images: t

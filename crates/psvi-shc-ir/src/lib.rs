@@ -19,7 +19,7 @@ pub use ir::{
 };
 pub use opt::{
     OptStats, coalesce_constant_loads, compact_resources, eliminate_dead_code, fold_constants,
-    merge_equivalent_resources, optimize, propagate_uniformity,
+    merge_equivalent_resources, optimize, propagate_uniformity, shader_data_user_registers,
 };
 pub use types::{
     AccessFlags, BlockId, BufferId, DeviceAddressAccess, HostProfile, ImageId, IrType,

@@ -1,15 +1,19 @@
-//! `shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1]`
+//! `shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict]`
 //!
 //! For each requested module (module ids as 16 hex digits, or program hashes meaning every module
 //! of that program, first whitespace-separated column of each line; `all` = every recipe
-//! variant), compiles the recipe's inputs with psvi-shc and writes `<module id>.spv` only when
-//! (a) `spirv-val --target-env vulkan1.3` passes and (b) the module interface (descriptor
-//! set/binding/kind/array length, push-constant block, stage inputs/outputs) equals the stored
-//! reference module's. Every decision goes to `<out>/report.tsv`; a summary goes to stdout.
+//! variant), compiles exactly the recipe's inputs with psvi-shc and writes `<module id>.spv` only
+//! when (a) `spirv-val --target-env vulkan1.3` passes and (b) the module is BINDABLE by the
+//! existing backend in place of the stored module (`psvi_shc_review::bindable`; with `--strict`:
+//! its interface equals the stored module's). Beside each written module, `<module id>.iface.txt`
+//! lists every interface difference to the stored module (shorter arrays, omitted built-ins, ...)
+//! for the harness owner to accept or not. Every decision goes to `<out>/report.tsv` (with the
+//! number of stored modules of the program whose compiled SPIR-V is byte-identical to this one:
+//! the modules one variant can replace); a summary goes to stdout. Nothing here runs a module.
 
-use psvi_shc::ir::{ComputeMeta, LayoutVersion, Stage};
-use psvi_shc::{ShaderCompiler, TranslateInput};
-use psvi_shc_review::{diff, interface, le_u32};
+use psvi_shc::ShaderCompiler;
+use psvi_shc::ir::LayoutVersion;
+use psvi_shc_review::{Interface, OwnedRecipe, bindable, diff, interface};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -25,6 +29,7 @@ fn main() {
         eprintln!("usage: shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1]");
         std::process::exit(2);
     };
+    let strict = a.iter().any(|x| x == "--strict");
     let layout = if arg("--layout").as_deref() == Some("v1") { LayoutVersion::V1 } else { LayoutVersion::V0 };
     let out = PathBuf::from(out);
     fs::create_dir_all(&out).unwrap();
@@ -55,7 +60,8 @@ fn main() {
         }
     }
     let mut done = HashSet::new();
-    let mut cache: HashMap<(u32, u64), Result<psvi_shc::spirv::EmittedModule, String>> = HashMap::new();
+    let mut same_spirv: HashMap<(u32, u64, u64), u32> = HashMap::new();
+    let mut written: Vec<(u32, u64, u64, u64)> = Vec::new();
     for i in 0..info.variant_count {
         let Ok(r) = rec.get(i) else { continue };
         if let Some(w) = &want {
@@ -72,30 +78,12 @@ fn main() {
             _ => "vertex+mesh",
         };
         let nmod = per_prog[&(r.key.stage, r.key.hash)];
-        let mut compute = ComputeMeta::default();
-        if r.key.stage == 3 && r.input_info.len() >= 16 {
-            let x = le_u32(r.input_info, 0).unwrap();
-            let y = le_u32(r.input_info, 4).unwrap();
-            let z = le_u32(r.input_info, 8).unwrap();
-            if x > 0 && y > 0 && z > 0 && x * y * z <= 1024 {
-                compute.workgroup_size = [x, y, z];
-            }
-            compute.lds_size_dwords = le_u32(r.input_info, 12).unwrap();
+        let owned = OwnedRecipe::from_recipe(&r);
+        let compiled = comp.compile(&owned.input()).map(|(_, m)| m).map_err(|e| e.to_string());
+        if let Ok(m) = &compiled {
+            *same_spirv.entry((r.key.stage, r.key.hash, xxh(&m.spirv))).or_default() += 1;
         }
-        // What psvi-shc cannot consume: back code, the specialization, the push window.
-        let input = TranslateInput {
-            stage: Stage::from_raw(r.key.stage).unwrap_or(Stage::Compute),
-            code: r.code,
-            user_data_base: r.user_data_base,
-            user_data_count: r.key.user_data_count,
-            wave_size: if r.wave_size == 0 { 64 } else { r.wave_size },
-            shader_hash: r.key.hash,
-            compute,
-            reference: Default::default(),
-        };
-        // psvi-shc output depends only on the program (not on the specialization): compile once.
-        let compiled = cache.entry((r.key.stage, r.key.hash)).or_insert_with(|| comp.compile(&input).map(|(_, m)| m).map_err(|e| e.to_string()));
-        let (result, reason) = match compiled.clone() {
+        let (result, reason) = match compiled {
             Err(e) => ("fail", format!("not compiled: {}", e.split(" at pc ").next().unwrap_or(""))),
             Ok(m) => {
                 let bytes: Vec<u8> = m.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -119,13 +107,19 @@ fn main() {
                 } else {
                     match st.find_module(r.module_id).and_then(|ix| st.load_module(ix)) {
                         Err(e) => ("fail", format!("stored module not found: {e}")),
-                        Ok(refm) => match diff(&interface(&m.spirv), &interface(refm.spirv())) {
-                            Some(d) => ("fail", format!("interface: {d}")),
-                            None => {
-                                fs::write(out.join(format!("{:016x}.spv", r.module_id)), &bytes).unwrap();
-                                ("written", String::new())
+                        Ok(refm) => {
+                            let (ours, theirs) = (interface(&m.spirv), interface(refm.spirv()));
+                            let gate = if strict { diff(&ours, &theirs) } else { bindable(&ours, &theirs) };
+                            match gate {
+                                Some(d) => ("fail", format!("{}: {d}", if strict { "interface" } else { "not bindable" })),
+                                None => {
+                                    fs::write(out.join(format!("{:016x}.spv", r.module_id)), &bytes).unwrap();
+                                    fs::write(out.join(format!("{:016x}.iface.txt", r.module_id)), sidecar(&ours, &theirs)).unwrap();
+                                    written.push((r.key.stage, r.key.hash, xxh(&m.spirv), r.module_id));
+                                    ("written", String::new())
+                                }
                             }
-                        },
+                        }
                     }
                 }
             }
@@ -140,7 +134,59 @@ fn main() {
     }
     let _ = fs::remove_file(&tmp);
     fs::write(out.join("report.tsv"), report).unwrap();
+    let mut rep = String::from("module_id\tstored_modules_with_identical_spirv\n");
+    for (stage, hash, h, id) in &written {
+        let _ = writeln!(rep, "{id:016x}\t{}", same_spirv.get(&(*stage, *hash, *h)).copied().unwrap_or(1));
+    }
+    fs::write(out.join("replaces.tsv"), rep).unwrap();
     for ((s, c), n) in summary {
         println!("{n:7}  {s:12}  {c}");
     }
+}
+
+fn xxh(words: &[u32]) -> u64 {
+    // FNV-1a over the words (identity of compiled modules within one run)
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in words {
+        for b in w.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Every interface difference to the stored module, one per line (empty: equal).
+fn sidecar(ours: &Interface, theirs: &Interface) -> String {
+    let mut s = String::new();
+    for (k, v) in &theirs.descriptors {
+        match ours.descriptors.get(k) {
+            None => {
+                let _ = writeln!(s, "binding set {} binding {}: not declared (reference: {v})", k.0, k.1);
+            }
+            Some(o) if o != v => {
+                let _ = writeln!(s, "binding set {} binding {}: {o} (reference: {v})", k.0, k.1);
+            }
+            _ => {}
+        }
+    }
+    if ours.push != theirs.push {
+        let _ = writeln!(s, "push block: {:?} (reference: {:?})", ours.push, theirs.push);
+    }
+    for (k, v) in &theirs.io {
+        match ours.io.get(k) {
+            None => {
+                let _ = writeln!(s, "{k}: not declared (reference: {v})");
+            }
+            Some(o) if o != v => {
+                let _ = writeln!(s, "{k}: {o} (reference: {v})");
+            }
+            _ => {}
+        }
+    }
+    for (k, v) in &ours.io {
+        if !theirs.io.contains_key(k) {
+            let _ = writeln!(s, "{k}: {v} (not in the reference)");
+        }
+    }
+    s
 }
