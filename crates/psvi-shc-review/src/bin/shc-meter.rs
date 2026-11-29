@@ -56,6 +56,68 @@ struct Row {
     ready: bool,
     /// mesh stage (SHCMESH): first structural difference from the stored module (empty = equal)
     mesh: String,
+    /// image operation classes of the module (`;`-joined; SHCBIND): op, operands, dimension,
+    /// numeric class / storage
+    image_ops: String,
+}
+
+/// Image operation classes of a program (SHCBIND): what kinds of image work the corpus needs.
+fn image_op_classes(ir: &psvi_shc::ir::IrProgram) -> String {
+    use psvi_shc::ir::IrOp;
+    use std::collections::BTreeSet;
+    let (slots, _) = psvi_shc::spirv::images::plan(ir);
+    let kind = |img: u32| match slots.get(img as usize) {
+        Some(Ok(s)) => {
+            let d = match s.dimension {
+                1 => "1d",
+                2 => "1darr",
+                3 => "2d",
+                4 => "3d",
+                5 if s.cube => "cube",
+                5 => "2darr",
+                6 => "2dms",
+                7 => "2dmsarr",
+                _ => "?",
+            };
+            let c = match (s.storage, s.atomic, s.numeric_class) {
+                (_, true, _) => "atomic",
+                (true, _, 2) => "storage-u",
+                (true, _, _) => "storage-f",
+                (false, _, 2) => "u",
+                (false, _, 3) => "s",
+                (false, _, _) if s.depth => "depth",
+                _ => "f",
+            };
+            format!("{d}:{c}")
+        }
+        Some(Err(psvi_shc::spirv::images::NoSlot::Heap)) => "heap".into(),
+        _ => "refused".into(),
+    };
+    let mut set = BTreeSet::new();
+    for i in ir.blocks.iter().flat_map(|b| b.insts.iter()) {
+        let c = match &i.op {
+            IrOp::ImageSample { image, lod, bias, dref, offset, grad, .. } => format!(
+                "sample{}{}{}{}{}:{}",
+                if dref.is_some() { "_c" } else { "" },
+                if !grad.is_empty() { "_d" } else { "" },
+                if bias.is_some() { "_b" } else { "" },
+                if lod.is_some() { "_l" } else { "" },
+                if offset.is_some() { "_o" } else { "" },
+                kind(image.0)
+            ),
+            IrOp::ImageGather4 { image, dref, offset, .. } => {
+                format!("gather4{}{}:{}", if dref.is_some() { "_c" } else { "" }, if offset.is_some() { "_o" } else { "" }, kind(image.0))
+            }
+            IrOp::ImageLoad { image, lod, .. } => format!("load{}:{}", if lod.is_some() { "_mip" } else { "" }, kind(image.0)),
+            IrOp::ImageStore { image, lod, .. } => format!("store{}:{}", if lod.is_some() { "_mip" } else { "" }, kind(image.0)),
+            IrOp::ImageAtomic { image, op, .. } => format!("atomic_{op:?}:{}", kind(image.0)),
+            IrOp::ImageQuerySize { image, .. } => format!("resinfo:{}", kind(image.0)),
+            IrOp::ImageQueryLod { image, .. } => format!("get_lod:{}", kind(image.0)),
+            _ => continue,
+        };
+        set.insert(c);
+    }
+    set.into_iter().collect::<Vec<_>>().join(";")
 }
 
 fn spirv_val(path: &Path, words: &[u32]) -> Result<(), String> {
@@ -101,6 +163,7 @@ fn measure(
     };
     let (prog, module) = module;
     row.compiled = true;
+    row.image_ops = image_op_classes(prog.ir());
     row.gaps = module.gaps.iter().map(|g| reason_class(g)).collect::<Vec<_>>().join(";");
     match spirv_val(tmp, &module.spirv) {
         Ok(()) => row.val_clean = true,
@@ -295,7 +358,7 @@ fn main() {
     let rows: Vec<Row> = rows.into_inner().unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
 
     let mut tsv = String::from(
-        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tdiscovery_only\tgaps\tlayout\tsrt\tready\tmesh_structure\n",
+        "stage\tprogram_hash\tmodule_id\tcompiled\tspirv_val_clean\tinterface_equal\treason\tspirv_val_reason\tinterface_reason\tunconsumed_inputs\tresources_equal\tresource_reason\tbindable\tbind_reason\tdiscovery_only\tgaps\tlayout\tsrt\tready\tmesh_structure\timage_ops\n",
     );
     // mesh stage (SHCMESH): [compared, structure equal] and difference classes
     let mut mesh_table = [0usize; 2];
@@ -314,13 +377,14 @@ fn main() {
     // stage -> [no gaps, layout equal, flattened SRT equal, ready]
     let mut ready_table: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
     let mut gap_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut image_ops: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut srt_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut layout_reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
     for (r, row) in work.iter().zip(&rows) {
         let s = r.stage_class();
         let _ = writeln!(
             tsv,
-            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{s}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.hash,
             r.module_id,
             u8::from(row.compiled),
@@ -339,7 +403,8 @@ fn main() {
             row.layout,
             row.srt,
             u8::from(row.ready),
-            row.mesh
+            row.mesh,
+            row.image_ops
         );
         if r.stage == 4 && row.compiled && row.has_ref {
             mesh_table[0] += 1;
@@ -354,6 +419,9 @@ fn main() {
             e[1] += usize::from(row.layout.is_empty() && row.has_ref);
             e[2] += usize::from(row.srt.is_empty() && row.has_ref);
             e[3] += usize::from(row.ready);
+            for c in row.image_ops.split(';').filter(|c| !c.is_empty()) {
+                *image_ops.entry((s, c.to_string())).or_default() += 1;
+            }
             for g in row.gaps.split(';').filter(|g| !g.is_empty()) {
                 *gap_reasons.entry((s, g.to_string())).or_default() += 1;
             }
@@ -432,6 +500,7 @@ fn main() {
         println!("{:<8} {:>6} {:>6} {:>6} {:>6}", s, e[0], e[1], e[2], e[3]);
     }
     top(&gap_reasons, "gap classes (modules per class, top 25):");
+    top(&image_ops, "image operation classes (modules per class, top 25):");
     top(&layout_reasons, "shader-data layout difference classes (top 25):");
     top(&srt_reasons, "flattened-SRT difference classes (top 25):");
     if mesh_table[0] > 0 {
