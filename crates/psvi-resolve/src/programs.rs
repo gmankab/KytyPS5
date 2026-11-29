@@ -43,6 +43,10 @@ pub struct ModuleFacts {
     pub device_address: bool,
     /// Stores through device addresses.
     pub address_writes: bool,
+    /// Locations of its MRT and object/primitive-id outputs (`state.mrt_mask` of a pixel module).
+    pub mrt_mask: u32,
+    /// Writes a viewport index (vertex stages: indexed viewports).
+    pub viewport_index: bool,
 }
 
 /// A program ready to walk.
@@ -200,12 +204,26 @@ impl Programs {
                 .find_module(module_id)
                 .ok()
                 .and_then(|i| self.store.load_module(i).ok())
-                .and_then(|m| m.info().ok())
-                .map(|i| ModuleFacts {
-                    push_start: i.push_data_start_dword,
-                    shader_data_dwords: i.shader_data_dwords,
-                    device_address: i.info_flags & psvi_shader::INFO_USES_DEVICE_ADDRESS != 0,
-                    address_writes: i.has_address_writes != 0,
+                .and_then(|m| {
+                    let i = m.info().ok()?;
+                    let mut f = ModuleFacts {
+                        push_start: i.push_data_start_dword,
+                        shader_data_dwords: i.shader_data_dwords,
+                        device_address: i.info_flags & psvi_shader::INFO_USES_DEVICE_ADDRESS != 0,
+                        address_writes: i.has_address_writes != 0,
+                        ..Default::default()
+                    };
+                    use psvi_shader::output_kind as k;
+                    for o in m.outputs().unwrap_or_default() {
+                        match o.kind {
+                            k::MRT | k::OBJECT_PRIMITIVE_ID if o.location < 32 => {
+                                f.mrt_mask |= 1 << o.location
+                            }
+                            k::VIEWPORT_INDEX => f.viewport_index = true,
+                            _ => {}
+                        }
+                    }
+                    Some(f)
                 })
         };
         match self.layouts.get(&module_id) {

@@ -150,6 +150,8 @@ pub struct WorkOp {
     pub serial: bool,
     /// Draws: the render-target set.
     pub targets: Option<psvi_ir::resolved::RenderTargets>,
+    /// Draws: the draw state (spans into the worker arena).
+    pub state: Option<psvi_ir::resolved::DrawState>,
     pub counters: OpCounters,
 }
 
@@ -468,6 +470,7 @@ impl Shared<'_> {
             new: &mut w.hashes,
             mem,
         };
+        let mut draw_facts: Option<derive::DrawFacts> = None;
         let stages = match kind {
             OpKind::Dispatch { .. } => {
                 derive::derive_compute(regs, it.user(UdStage::Cs), kind, &self.host, &mut lookup)
@@ -482,7 +485,10 @@ impl Shared<'_> {
                 &mut lookup,
                 mem,
             )
-            .map(|g| g.stages),
+            .map(|g| {
+                draw_facts = Some(g.facts);
+                g.stages
+            }),
         };
         op.hashes = Span32::since(&w.hashes, hashes_before);
         let mut stages = match stages {
@@ -499,6 +505,7 @@ impl Shared<'_> {
         // window the pixel module leaves.
         stages.sort_by_key(|s| std::cmp::Reverse(s.slot));
         let mut window_end: Option<u32> = None;
+        let mut outputs = crate::draw_state::ModuleOutputs::default();
         let compute = op.dispatch;
         for mut sd in stages {
             op.counters.stages += 1;
@@ -658,6 +665,9 @@ impl Shared<'_> {
             let facts = module_id.and_then(|m| self.programs.facts(m));
             if sd.slot == 3 {
                 window_end = facts.map(|f| f.push_start).filter(|&p| p != u32::MAX);
+                outputs.pixel_mrt = facts.map(|f| f.mrt_mask);
+            } else {
+                outputs.viewport_index = facts.is_some_and(|f| f.viewport_index);
             }
             let page_table = match (function_code.is_some(), facts) {
                 (true, _) | (false, None) => PageTableUse::Unknown,
@@ -877,6 +887,18 @@ impl Shared<'_> {
                 host_only: false,
                 image: None,
             });
+        }
+        if let (Some(facts), Op::Draw(d)) = (&draw_facts, it.op) {
+            let mut notes = Vec::new();
+            op.state = Some(crate::draw_state::draw_state(
+                regs,
+                d,
+                facts,
+                outputs,
+                self.host.max_viewport_dimensions,
+                &mut w.arena,
+                &mut notes,
+            ));
         }
         op.stages = Span32::since(&w.arena.stages, op.stages.start as usize);
         op.marks = Span32::since(&w.marks, op.marks.start as usize);

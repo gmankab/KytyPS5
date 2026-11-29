@@ -41,6 +41,25 @@ fn print_frame(f: u32, s: &FrameStats) {
         s.keys_exact,
         s.user_data_exact
     );
+    let k = &s.keys;
+    if k.draws > 0 {
+        println!(
+            "    pipeline keys: {} draws, exact {} ({:.2}%), exact with oracle module ids {} ({:.2}%), no state {}, reference key unknown {}",
+            k.draws,
+            k.exact,
+            pct(k.exact, k.draws),
+            k.exact_with_oracle_ids,
+            pct(k.exact_with_oracle_ids, k.draws),
+            k.no_state,
+            k.unknown_reference
+        );
+        for (field, n) in &k.fields {
+            println!("      key field {field}: {n}");
+        }
+        for e in &k.examples {
+            println!("        {e}");
+        }
+    }
     for (class, (n, nu, ex)) in &s.classes {
         println!("    mismatch {class}: {n} stages ({nu} in unstable ops)");
         for e in ex {

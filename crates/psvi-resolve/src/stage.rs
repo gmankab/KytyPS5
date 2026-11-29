@@ -61,6 +61,8 @@ pub struct OpOutcome {
     pub derive_error: Option<DeriveError>,
     /// Nanoseconds spent in walks that acquired an image heap.
     pub heap_ns: u64,
+    /// The op in the contract form (a one-op segment), when it was emitted.
+    pub segment: Option<ResolvedSegment>,
 }
 
 /// Counters of a stage instance.
@@ -671,7 +673,17 @@ impl<'p> ResolveStage<'p> {
                 bytes: 12,
             }),
             targets: o.targets,
-            state: None,
+            state: o.state.map(|mut st| {
+                st.colors = copy_span(&mut out.color_states, &a.color_states, st.colors);
+                st.vertex_buffers =
+                    copy_span(&mut out.vertex_buffers, &a.vertex_buffers, st.vertex_buffers);
+                st.vertex_resources =
+                    copy_span(&mut out.vertex_state, &a.vertex_state, st.vertex_resources);
+                st.dynamic.viewports =
+                    copy_span(&mut out.viewports, &a.viewports, st.dynamic.viewports);
+                st.dynamic.clip_planes = copy_span(&mut out.words, &a.words, st.dynamic.clip_planes);
+                st
+            }),
         };
         let kind = if o.dispatch {
             ResolvedKind::Dispatch(work)
@@ -698,6 +710,7 @@ impl<'p> ResolveStage<'p> {
             stages: Vec::new(),
             derive_error: None,
             heap_ns: 0,
+            segment: None,
         };
         let r = UserDataRef {
             start: 0,
@@ -776,6 +789,7 @@ impl<'p> ResolveStage<'p> {
             }
         }
         outcome.op = Some(rop);
+        outcome.segment = Some(seg);
         outcome
     }
 }
@@ -862,4 +876,10 @@ fn legacy_targets(f: &RegFile, out: &mut Vec<old::GuestAccess>) {
             image: Some([0, 1, 0, 1]),
         });
     }
+}
+
+fn copy_span<T: Clone>(dst: &mut Vec<T>, src: &[T], s: Span32) -> Span32 {
+    let before = dst.len();
+    dst.extend_from_slice(s.get(src));
+    Span32::since(dst, before)
 }

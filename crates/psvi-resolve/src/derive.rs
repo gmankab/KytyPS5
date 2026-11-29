@@ -455,8 +455,8 @@ struct VertexInfo {
     has_dynamic_vertex_fetch: bool,
     fetch_attrib_reg: u32,
     fetch_buffer_reg: u32,
-    /// (registers_num, attr_id, resource V#).
-    resources: Vec<(u32, u32, [u32; 4])>,
+    /// (registers_num, attr_id, resource V#, fetch_index).
+    resources: Vec<(u32, u32, [u32; 4], u32)>,
     wave_size: u32,
     float_mode: u32,
     scratch: u32,
@@ -495,7 +495,7 @@ fn vertex_key(v: &VertexInfo) -> Vec<u32> {
     if v.mesh[0] != 0 {
         k.extend_from_slice(&v.mesh[1..]);
     }
-    for (regs, attr, r) in &v.resources {
+    for (regs, attr, r, _) in &v.resources {
         k.push(*regs);
         k.push(*attr);
         k.push((r[3] & 0xfff) | (psvi_shader::vertex_fetch_format((r[3] >> 12) & 0x7f) << 12));
@@ -508,6 +508,29 @@ pub struct GraphicsStages {
     pub stages: Vec<StageDesc>,
     /// Pixel stage inactive (no colour output, no depth/coverage side effects).
     pub pixel_active: bool,
+    /// The draw-state inputs the derivation computes on the way (`crate::draw_state`).
+    pub facts: DrawFacts,
+}
+
+/// Facts of a draw's derivation the draw state needs (`PrepareGraphicsStages` intermediates).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawFacts {
+    pub pixel_active: bool,
+    /// Vertex stage runs as a mesh shader (merged/NGG).
+    pub mesh: bool,
+    /// Slots with an export (output mode, target and shader mask), bit 7 = object/primitive id.
+    pub color_output_mask: u32,
+    pub object_primitive_id: bool,
+    /// PA_CL_CLIP_CNTL.UCP_ENA as the last vertex stage uses it (0 under CLIP_DISABLE).
+    pub user_clip_planes: u32,
+    /// `ShaderAlphaBlendSource` of the pixel stage (0 None, 1 SourceAlpha, 2 One, 3 Zero).
+    pub alpha_blend_source: u32,
+    /// `ps_input_info.ps_sample_shading`.
+    pub ps_sample_shading: bool,
+    /// `AlphaToMask()`: DB_ALPHA_TO_MASK enable and not disabled by DB_SHADER_CONTROL.
+    pub alpha_to_mask: bool,
+    /// Vertex fetch resources (V# after the attribute rewrite, fetch index) in attribute order.
+    pub vertex: Vec<([u32; 4], u32)>,
 }
 
 /// Derives a draw's stages (slot 0 VS/mesh, slot 3 PS). `gs_user` / `ps_user`: the user-data
@@ -715,6 +738,15 @@ pub fn derive_graphics(
         v.user_clip_planes = clip & 0x3f;
     }
     let vertex_key = vertex_key(&v);
+    let mut facts = DrawFacts {
+        mesh: v.logical_mesh,
+        color_output_mask,
+        object_primitive_id,
+        user_clip_planes: v.user_clip_planes,
+        alpha_to_mask,
+        vertex: v.resources.iter().map(|r| (r.2, r.3)).collect(),
+        ..Default::default()
+    };
     let mut out = vec![StageDesc {
         slot: 0,
         stage: if v.logical_mesh {
@@ -776,6 +808,7 @@ pub fn derive_graphics(
             }
         }
         let active = ena & addr;
+        facts.ps_sample_shading = active & 0x11 != 0;
         let sample_vgpr = if active & 1 != 0 { 0 } else { u32::MAX };
         let center_vgpr = if active & 2 != 0 {
             if active & 1 != 0 { 2 } else { 0 }
@@ -900,6 +933,7 @@ pub fn derive_graphics(
                 export_map[0],
             );
             if alpha_blend_source != 0 {
+                facts.alpha_blend_source = alpha_blend_source;
                 dual_source = true;
                 out_mode[1] = out_mode[0];
                 export_map[1] = 0xe4;
@@ -964,9 +998,11 @@ pub fn derive_graphics(
             compute: None,
         });
     }
+    facts.pixel_active = pixel_active;
     Ok(GraphicsStages {
         stages: out,
         pixel_active,
+        facts,
     })
 }
 
@@ -1106,6 +1142,7 @@ fn static_vertex_info(
         let index = a & 0x1f;
         let format = (a >> 5) & 0x1ff;
         let offset = (a >> 14) & 0xfff;
+        let fetch_index = (a >> 26) & 1;
         let mut rb = [0u8; 16];
         if !mem.read(buffer + u64::from(index) * 16, &mut rb) {
             return Err(DeriveError::Unsupported(
@@ -1131,7 +1168,7 @@ fn static_vertex_info(
             r[0] = b as u32;
             r[1] = (r[1] & 0xffff_0000) | ((b >> 32) as u32 & 0xffff);
         }
-        v.resources.push((size, semantic, r));
+        v.resources.push((size, semantic, r, fetch_index));
     }
     Ok(())
 }

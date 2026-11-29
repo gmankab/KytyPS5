@@ -14,6 +14,7 @@ psvi-title.workspace = true
 psvi-ir.workspace = true
 psvi-scan.workspace = true
 psvi-desc.workspace = true
+psvi-pipeline = { path = "../psvi-pipeline" }
 psvi-shader = { path = "../psvi-shader" }
 psvi-guestmap = { path = "../psvi-guestmap" }
 thiserror.workspace = true

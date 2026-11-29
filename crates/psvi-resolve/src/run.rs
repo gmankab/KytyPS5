@@ -232,6 +232,26 @@ pub struct FrameStats {
     /// Stages resolved through a live call-program link.
     pub live_call_links: usize,
     pub classes: Classes,
+    /// Graphics pipeline keys built from the resolved draw state vs the oracle's key hash.
+    pub keys: KeyParity,
+}
+
+/// Pipeline-key parity of a frame's executed draws.
+#[derive(Clone, Debug, Default)]
+pub struct KeyParity {
+    /// Executed draws with an oracle key.
+    pub draws: usize,
+    /// Our key (our draw state, our module ids) has the oracle's hash.
+    pub exact: usize,
+    /// Our draw state with the oracle's module ids has the oracle's hash.
+    pub exact_with_oracle_ids: usize,
+    /// No draw state (derivation failed, op not emitted) or the key could not be built.
+    pub no_state: usize,
+    /// The oracle's key bytes not in the store (fields cannot be compared).
+    pub unknown_reference: usize,
+    /// Differing fields (draw state with the oracle's module ids) -> draws.
+    pub fields: BTreeMap<String, usize>,
+    pub examples: Vec<String>,
 }
 
 impl FrameStats {
@@ -413,6 +433,11 @@ pub fn run(
     let t = Instant::now();
     let registry = Registry::from_capture(cap);
     rep.shaders_registered = registry.len();
+    let ref_keys = if oracle.is_some() {
+        store_graphics_keys(programs)
+    } else {
+        HashMap::new()
+    };
     let mut stage = ResolveStage::new(programs, cfg.host)?;
     stage.verify = oracle.is_some();
     // Timing passes resolve the timing frame's ops again: keep their snapshots.
@@ -665,6 +690,12 @@ pub fn run(
             }
             finish_stage(fstats, &diffs, unstable, !st.heap.is_empty(), ex, ord, sd);
             op_exact &= diffs.is_empty();
+        }
+        if let (Some(r), true, Op::Draw(_)) = (orec, oracle_executed, &op.op)
+            && r.pipeline_key_hash != 0
+            && !unstable
+        {
+            key_check(&mut fstats.keys, r, &out, &ref_keys, ex);
         }
         if compared {
             fstats.ops_compared += 1;
@@ -1200,4 +1231,100 @@ fn timing(jobs: &[Job], ops: usize, map: &GuestMap<'_>, cfg: &RunConfig) -> Resu
         );
     }
     Ok(())
+}
+
+/// Graphics pipeline keys of the store by XXH3 of their bytes (the oracle's key hash).
+fn store_graphics_keys(programs: &Programs) -> HashMap<u64, psvi_pipeline::key::GraphicsPipelineKey> {
+    let mut keys = HashMap::new();
+    let store = programs.store();
+    let Ok(info) = store.info() else {
+        return keys;
+    };
+    for i in 0..info.record_count {
+        if let Ok(r) = store.record(i)
+            && r.kind == psvi_shader::RecordKind::GraphicsPipeline
+            && let Ok(k) = psvi_pipeline::key::GraphicsPipelineKey::from_bytes(&r.pipeline_key)
+        {
+            keys.insert(xxhash_rust::xxh3::xxh3_64(&r.pipeline_key), k);
+        }
+    }
+    keys
+}
+
+/// Builds the draw's pipeline key from its resolved draw state and compares it with the
+/// oracle's key hash; on a mismatch, decodes both and counts the differing fields.
+fn key_check(
+    kp: &mut KeyParity,
+    r: &crate::oracle::OpRecord,
+    out: &crate::stage::OpOutcome,
+    ref_keys: &HashMap<u64, psvi_pipeline::key::GraphicsPipelineKey>,
+    ex: usize,
+) {
+    kp.draws += 1;
+    let state = out.segment.as_ref().and_then(|s| {
+        s.ops.first().and_then(|o| match o.kind {
+            psvi_ir::resolved::ResolvedKind::Draw(w) => w.state.map(|st| (s, st)),
+            _ => None,
+        })
+    });
+    let Some((seg, st)) = state else {
+        kp.no_state += 1;
+        if kp.examples.len() < ex * 4 {
+            kp.examples.push(format!("op {}: no draw state", r.ordinal));
+        }
+        return;
+    };
+    let mut ours = [0u64; 4];
+    for s in &out.stages {
+        if let Some(Ok(w)) = &s.walk {
+            let i = if s.desc.slot == 3 { 3 } else { usize::from(s.desc.slot).min(2) };
+            ours[i] = w.module_id.unwrap_or(0);
+        }
+    }
+    let mut theirs = [0u64; 4];
+    for (i, sl) in r.slots.iter().enumerate() {
+        if sl.present() {
+            theirs[i] = sl.module_id;
+        }
+    }
+    let build = |ids| crate::draw_state::key_inputs(seg, &st, ids).build();
+    let Ok(key) = build(ours) else {
+        kp.no_state += 1;
+        if kp.examples.len() < ex * 4 {
+            kp.examples.push(format!("op {}: key not buildable: {:?}", r.ordinal, build(ours).err()));
+        }
+        return;
+    };
+    if key.hash() == r.pipeline_key_hash {
+        kp.exact += 1;
+        kp.exact_with_oracle_ids += 1;
+        return;
+    }
+    let Ok(key2) = build(theirs) else { return };
+    if key2.hash() == r.pipeline_key_hash {
+        kp.exact_with_oracle_ids += 1;
+        *kp.fields.entry("stage_ids (module id parity)".into()).or_default() += 1;
+        return;
+    }
+    let Some(rk) = ref_keys.get(&r.pipeline_key_hash) else {
+        kp.unknown_reference += 1;
+        return;
+    };
+    let diff = crate::draw_state::key_diff(&key2, rk);
+    for d in &diff {
+        *kp.fields.entry(d.clone()).or_default() += 1;
+    }
+    if kp.examples.len() < ex * 4 {
+        kp.examples.push(format!(
+            "op {} {:?}: ours {:?} / {:?} / {:?}, reference {:?} / {:?} / {:?}",
+            r.ordinal,
+            diff,
+            key2.rendering,
+            key2.static_params.color_mask,
+            key2.static_params.samples,
+            rk.rendering,
+            rk.static_params.color_mask,
+            rk.static_params.samples
+        ));
+    }
 }

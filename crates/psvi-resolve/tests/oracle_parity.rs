@@ -38,11 +38,20 @@ fn first_ops_match_the_oracle() {
     };
     let rep = run(&cap, Some(&oracle), &programs, &cfg).unwrap();
     let (mut compared, mut exact) = (0, 0);
+    let (mut draws, mut keys) = (0, 0);
     for f in rep.frames.values() {
         compared += f.stages_compared;
         exact += f.stages_exact;
+        draws += f.keys.draws;
+        keys += f.keys.exact;
         eprintln!("{:?}", f.classes);
+        eprintln!("{:?}", f.keys.fields);
     }
+    // Pipeline keys from the resolved draw state (+ resolved module ids) vs the oracle's key
+    // hash: 100% of the first frame's draws on both reference captures.
+    eprintln!("pipeline keys {keys} of {draws}");
+    assert!(draws > 0);
+    assert!(keys * 1000 >= draws * 995, "pipeline keys {keys} of {draws}");
     eprintln!("stages {compared} exact {exact}");
     assert!(compared > 0);
     // 99.93%: the measured level (99.94%) minus one stage of slack per ~1500.
