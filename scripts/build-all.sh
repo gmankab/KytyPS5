@@ -53,8 +53,12 @@ fi
 
 targets=(kyty_emulator)
 have_lib=0
-if [ $print = 0 ] && ninja -C "$build" -t targets all 2>/dev/null | grep -q '^kyty_shader_bundle'; then
-  targets+=(kyty_shader_bundle); have_lib=1
+# The list is captured first: with pipefail, `grep -q` closing the pipe early would fail the test.
+if [ $print = 0 ]; then
+  all_targets=$(ninja -C "$build" -t targets all 2>/dev/null || true)
+  if grep -q '^kyty_shader_bundle:' <<<"$all_targets"; then
+    targets+=(kyty_shader_bundle); have_lib=1
+  fi
 fi
 run nice -n 19 ninja -C "$build" -j"$jobs" "${targets[@]}"
 
