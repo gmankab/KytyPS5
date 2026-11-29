@@ -874,6 +874,16 @@ impl Lowering {
     /// Surfaces some op binds as a storage image (T# words, dword count), before
     /// [`Self::heap_admit`]: their heap textures are shared with the direct bindings, so heap
     /// elements see what those ops write.
+    /// Diagnostic: a T#'s decode (image identity, view) as text.
+    #[must_use]
+    pub fn describe_tsharp(t: &[u32; 8], n: u32) -> String {
+        let d = psvi_desc::texture::TextureDescriptor::decode(t, n);
+        match d.binding(psvi_desc::texture::TextureUsage::default()) {
+            Ok(b) => format!("{:?} view {:?}", b.image, b.view),
+            Err(e) => format!("decode error {e:?}"),
+        }
+    }
+
     pub fn heap_hint_storage<'t>(&mut self, tsharps: impl IntoIterator<Item = (&'t [u32; 8], u32)>) {
         if let Some(h) = self.heap.as_mut() {
             for (t, n) in tsharps {

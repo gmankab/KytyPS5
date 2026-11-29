@@ -1387,6 +1387,18 @@ fn main() -> ExitCode {
         if let Some(o) = oracle.ops.get(ord as usize) {
             println!("  op-info {ord}: oracle status {} flags {:#x} kind {}; uniform fill {:?}", o.status, o.flags, o.kind, po.uniform_fill);
         }
+        // Bound images: the T# words and their decode (image identity, format, tiling).
+        for (si, sb) in po.resolved.iter().flat_map(|r| r.stages.iter()).enumerate() {
+            for ib in &sb.images {
+                let text = psvi_backend::render::lower::Lowering::describe_tsharp(&ib.tsharp, ib.dword_count);
+                println!(
+                    "  op-info {ord}: stage {si} image {:x?} written {}: {}",
+                    ib.tsharp,
+                    ib.access.written,
+                    text.chars().take(400).collect::<String>()
+                );
+            }
+        }
         let Some(seg) = &po.contract else { continue };
         for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
             if let Some(t) = &w.targets {
@@ -2192,6 +2204,19 @@ fn main() -> ExitCode {
                     }
                     None => false,
                 });
+            // `--stop-after-op N` (diagnostic, with `--last` at N's pass): the ops after N in
+            // its pass are left out, so the pass-end dumps show the state right after N.
+            if it == 0
+                && let Some(n) = arg("--stop-after-op").and_then(|v| v.parse::<u64>().ok())
+                && let Some(p) = pass_inputs.iter().position(|op| op.tag == n)
+            {
+                println!(
+                    "  pass {}: stop after op {n}: {} later ops left out (diagnostic)",
+                    c.pass,
+                    pass_inputs.len() - p - 1
+                );
+                pass_inputs.truncate(p + 1);
+            }
             let known = pass_inputs.iter().any(|op| assist.refuse.contains_key(&op.tag));
             let chunk = if known || per_frame { pass_inputs.len().max(1) } else { unit_ops };
             let mut o = psvi_backend::render::GroupOutcome::default();
