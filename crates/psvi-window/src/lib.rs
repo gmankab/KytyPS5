@@ -99,13 +99,17 @@ pub struct StartInfo {
 }
 
 enum Msg {
-    Frame(DiagFrame),
+    /// A frame waits in the slot.
+    Frame,
     Stop,
 }
 
 /// The presenter: a thread with its own Vulkan device presenting into the window.
 pub struct WindowPresenter {
     tx: SyncSender<Msg>,
+    /// The newest frame not yet taken by the presenter thread (newest wins: a frame handed
+    /// over while one waits replaces it; the replaced one counts as dropped).
+    pending: Arc<Mutex<Option<DiagFrame>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     pub stats: Arc<PresenterStats>,
     pub info: StartInfo,
@@ -408,13 +412,16 @@ impl WindowPresenter {
         let (itx, irx) = std::sync::mpsc::channel::<Result<StartInfo, String>>();
         let stats = Arc::new(PresenterStats::default());
         let st = stats.clone();
+        let pending: Arc<Mutex<Option<DiagFrame>>> = Arc::default();
+        let pend = pending.clone();
         let thread = std::thread::Builder::new()
             .name("psvi-present".into())
-            .spawn(move || run(w, cfg, rx, itx, st))
+            .spawn(move || run(w, cfg, rx, itx, st, pend))
             .map_err(|e| Error::Setup(e.to_string()))?;
         match irx.recv() {
             Ok(Ok(info)) => Ok(Self {
                 tx,
+                pending,
                 thread: Mutex::new(Some(thread)),
                 stats,
                 info,
@@ -433,11 +440,17 @@ impl WindowPresenter {
     /// Hands a frame to the presenter; never blocks (a frame still waiting is replaced).
     pub fn frame(&self, f: DiagFrame) {
         self.stats.frames_in.fetch_add(1, Relaxed);
-        match self.tx.try_send(Msg::Frame(f)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.stats.frames_dropped.fetch_add(1, Relaxed);
-            }
+        let replaced = match self.pending.lock() {
+            Ok(mut p) => p.replace(f).is_some(),
+            Err(_) => true,
+        };
+        if replaced {
+            self.stats.frames_dropped.fetch_add(1, Relaxed);
+        }
+        // A wake token; one already queued covers this frame too.
+        match self.tx.try_send(Msg::Frame) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
@@ -463,6 +476,7 @@ fn run(
     rx: Receiver<Msg>,
     info: std::sync::mpsc::Sender<Result<StartInfo, String>>,
     st: Arc<PresenterStats>,
+    pending: Arc<Mutex<Option<DiagFrame>>>,
 ) {
     let mut gpu = match Gpu::new(w, &cfg) {
         Ok(g) => g,
@@ -478,7 +492,10 @@ fn run(
         extent: gpu.desc.extent,
     }));
     st.running.store(true, Relaxed);
-    while let Ok(Msg::Frame(f)) = rx.recv() {
+    while let Ok(Msg::Frame) = rx.recv() {
+        let Some(f) = pending.lock().ok().and_then(|mut p| p.take()) else {
+            continue;
+        };
         st.width.store(u64::from(gpu.desc.extent.0), Relaxed);
         st.height.store(u64::from(gpu.desc.extent.1), Relaxed);
         let mut tries = 0;

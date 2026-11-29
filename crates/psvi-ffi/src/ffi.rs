@@ -407,13 +407,133 @@ pub unsafe extern "C" fn psvi_ffi_host_counter(ctx: *const PsviFfi, id: u32, val
 /// `ctx` null or live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psvi_ffi_mem_event(ctx: *const PsviFfi, kind: u32, addr: u64, len: u64) {
+    // Ordered with the other hooks (one global sequence, REVIEW-2 D8); the scan thread hands
+    // it to the coherence thread between the batches around it.
     // SAFETY: caller contract.
+    if let Some(c) = unsafe { ctx_ref(ctx) } {
+        guarded(|| c.rt.intake().mem_event(kind, addr, len));
+    }
+}
+
+/// Drive mode: a fatal error of PSVI (scan-thread panic, scan error, lost release). Returns 1
+/// and copies the message (UTF-8, no NUL; `*needed` = its size, truncated to `cap`) when one
+/// happened, else 0. The emulator polls it (cheap: one atomic load) and stops the run with the
+/// message instead of hanging in a label wait.
+///
+/// # Safety
+/// `ctx` null or live; `out` valid for `cap` bytes (or null with 0); `needed` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_fatal(
+    ctx: *const PsviFfi,
+    out: *mut u8,
+    cap: usize,
+    needed: *mut usize,
+) -> i32 {
+    // SAFETY: caller contract.
+    let Some(c) = (unsafe { ctx_ref(ctx) }) else {
+        return 0;
+    };
+    let Some(msg) = c.rt.intake().fatal.get() else {
+        return 0;
+    };
+    let n = msg.len().min(cap);
+    if !out.is_null() && n > 0 {
+        // SAFETY: caller contract (`out` valid for `cap` >= `n` bytes).
+        unsafe { std::ptr::copy_nonoverlapping(msg.as_ptr(), out, n) };
+    }
+    if !needed.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *needed = msg.len() };
+    }
+    1
+}
+
+/// Interface v4: the emulator's dynamic-resource lock ring (`PsviLockRing` in the header): the
+/// title's lock function appends `{address, size | type << 32, base, caller, tag}` per call; the
+/// coherence thread drains it once per frame and declares the locked ranges rewritten. Once per
+/// context. Returns 0, or BAD_ARG (null, capacity not a power of two >= 16, already set, no
+/// coherence thread).
+///
+/// # Safety
+/// `ctx` null or live; `ring` valid for `64 + 64 * capacity` bytes for the process lifetime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_lock_ring(ctx: *const PsviFfi, ring: *const u8, capacity: u32) -> i32 {
     #[cfg(target_os = "linux")]
+    {
+        // SAFETY: caller contract.
+        if let Some(c) = unsafe { ctx_ref(ctx) }
+            && let Some(coh) = c.rt.coh.as_ref()
+            // SAFETY: forwarded caller contract.
+            && unsafe { coh.shared.set_ring(ring, capacity) }
+        {
+            c.rt.log(&format!("PSVI: dynamic-resource lock ring at {ring:p}, {capacity} entries"));
+            return status::OK;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ctx, ring, capacity);
+    status::BAD_ARG
+}
+
+/// Interface v4: one guest virtual range (protection, memory type | kind bits << 16, name) for
+/// the coherence audit's classification. The emulator sends its whole range list before it
+/// switches the audit on.
+///
+/// # Safety
+/// `ctx` null or live; `name` valid for `name_len` bytes (or null with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_mem_region(
+    ctx: *const PsviFfi,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    type_kind: u32,
+    name: *const u8,
+    name_len: usize,
+) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: caller contract.
     if let Some(c) = unsafe { ctx_ref(ctx) }
         && let Some(coh) = c.rt.coh.as_ref()
     {
-        guarded(|| coh.send(crate::coh_audit::CohMsg::Mem(kind, addr, len)));
+        let name = if name.is_null() || name_len == 0 {
+            String::new()
+        } else {
+            // SAFETY: caller contract.
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name, name_len.min(64)) })
+                .into_owned()
+        };
+        guarded(|| {
+            coh.send(crate::coh_audit::CohMsg::Region(crate::coh_audit::Region {
+                start: addr,
+                len,
+                prot,
+                type_kind,
+                name,
+            }))
+        });
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (ctx, kind, addr, len);
+    let _ = (ctx, addr, len, prot, type_kind, name, name_len);
+}
+
+/// Interface v4: called first by the emulator's fault handler (signal context, faulting
+/// thread). Returns 1 when PSVI resolved the fault (a class-E range was fetched and made
+/// accessible again: retry the access), 0 when the address is not PSVI's. Async-signal-safe:
+/// atomics, `clock_gettime`, `mprotect` and the fetch; no allocation, no lock.
+///
+/// # Safety
+/// `ctx` null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn psvi_ffi_fault(ctx: *const PsviFfi, addr: u64, write: i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    // SAFETY: caller contract.
+    if let Some(c) = unsafe { ctx_ref(ctx) }
+        && let Some(coh) = c.rt.coh.as_ref()
+    {
+        return i32::from(coh.shared.fault(addr, write != 0));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ctx, addr, write);
+    0
 }

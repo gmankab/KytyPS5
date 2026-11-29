@@ -99,6 +99,41 @@ pub const POOL_GLOBALS: PoolGlobals = PoolGlobals {
     total_u64: va::POOL_TOTAL,
 };
 
+/// Bindless descriptor pools, created once by device init (0x8517ca0 at 0x851a3b4-0x851a4d4):
+/// descriptors (count x element bytes) followed by a u32 free list; edited in place by the
+/// texture streamer and texture create/free (LIFO slot reuse). Read the globals at run time.
+/// // engine notes §6.1; K6 §B1; stores verified at 0x851a3ee/0x851a404/0x851a40e (T#) and
+/// // 0x851a47c/0x851a48f/0x851a499 (16-byte pool)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptorPoolGlobals {
+    /// Global (u64): pool base.
+    pub base_u64: u64,
+    /// Global (u32): element size (32 for T#s, 16 for buffer views).
+    pub element_u32: u64,
+    /// Global (u32): element count.
+    pub count_u32: u64,
+}
+
+/// Texture descriptors (T#, 32 bytes; 131,072 at run time).
+pub const TEXTURE_DESCRIPTOR_POOL: DescriptorPoolGlobals = DescriptorPoolGlobals {
+    base_u64: 0xE3BEC30,
+    element_u32: 0xE3BEC40,
+    count_u32: 0xE3BEC44,
+};
+
+/// 16-byte descriptors (buffer views; 196,608 at run time).
+pub const BUFFER_DESCRIPTOR_POOL: DescriptorPoolGlobals = DescriptorPoolGlobals {
+    base_u64: 0xE3BEC80,
+    element_u32: 0xE3BEC90,
+    count_u32: 0xE3BEC94,
+};
+
+/// Dynamic resources: `lock(dynres = rdi, lockinfo = rsi)` picks buffer `frame % (2|3)` and
+/// returns its address (lockinfo +0), size (u32 +0x18) and resource object (+0x30; object
+/// +0x10 type bits, +0x18 base); the CPU then rewrites that buffer with its descriptor unchanged.
+/// 97 call sites in 39 functions; one `ret` (0x133e6e2). // K6 §A3; KUNAMAP dc/0x133e600.c
+pub const DYNAMIC_LOCK_FN: u64 = 0x133e600;
+
 /// Timeline label value semantics. // K4 §1.1, §1.4
 pub mod timeline {
     /// Values are 56-bit counters; the hardware id is the top byte.

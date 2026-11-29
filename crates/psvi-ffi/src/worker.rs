@@ -338,6 +338,9 @@ impl Worker {
                 },
             };
             match m {
+                Msg::Event { ev, .. } if ev.kind == crate::abi::kind::MEM_EVENT => {
+                    self.mem_event(&mut r, &ev);
+                }
                 Msg::Event { ev, at } => {
                     let depth = self.intake.pending();
                     r.depth_max = r.depth_max.max(depth);
@@ -351,6 +354,13 @@ impl Worker {
                     if !self.single_step(&r) && !(drive_mode && suspend) {
                         while batch.len() < r.batch_max {
                             match self.rx.try_recv() {
+                                Ok(Msg::Event { ev, .. })
+                                    if ev.kind == crate::abi::kind::MEM_EVENT =>
+                                {
+                                    // In stream order: before the suspend point that ends
+                                    // this batch (whose Tick is sent when it is processed).
+                                    self.mem_event(&mut r, &ev);
+                                }
                                 Ok(Msg::Event { ev, at }) if !is_frame_start(&ev) => {
                                     let sp = ev.event_kind() == EventKind::SuspendPoint;
                                     batch.push((ev, at));
@@ -397,6 +407,11 @@ impl Worker {
                 Ok(m) => return Some(m),
                 Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => {}
+            }
+            if let Some(d) = r.drive.as_mut()
+                && let Some(w) = d.watchdog()
+            {
+                self.log.line(&w);
             }
             let now = Instant::now();
             if now >= *next_report {
@@ -504,7 +519,13 @@ impl Worker {
             #[cfg(target_os = "linux")]
             "coherence" => {
                 if let Some(c) = &self.coh {
-                    c.send(crate::coh_audit::CohMsg::Mode(value.clamp(0, 2) as u8));
+                    c.send(crate::coh_audit::CohMsg::Mode(value.clamp(0, 4) as u8));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "coh_e" => {
+                if let Some(c) = &self.coh {
+                    c.send(crate::coh_audit::CohMsg::ClassE(value != 0));
                 }
             }
             _ => {}
@@ -533,6 +554,31 @@ impl Worker {
         let size = rd(G.chunk_size_u32, 4)?;
         let bytes = if total != 0 { total } else { count * size };
         (base != 0 && bytes != 0 && bytes < (1 << 32)).then_some((base, bytes))
+    }
+
+    /// The title's bindless descriptor pools (base, slot bytes, count), read from their globals.
+    fn read_descriptor_pools(&self) -> Vec<(u64, u32, u32)> {
+        use psvi_title::{BUFFER_DESCRIPTOR_POOL, TEXTURE_DESCRIPTOR_POOL, guest};
+        let rd = |a: u64, n: usize| {
+            let mut b = [0u8; 8];
+            self.mem.read_at(0, guest(a), &mut b[..n]).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let mut v = Vec::new();
+        for (g, want) in [(TEXTURE_DESCRIPTOR_POOL, 32u64), (BUFFER_DESCRIPTOR_POOL, 16)] {
+            if let (Some(base), Some(el), Some(n)) =
+                (rd(g.base_u64, 8), rd(g.element_u32, 4), rd(g.count_u32, 4))
+                && base != 0
+                && base % 8 == 0
+                && el == want
+                && n > 0
+                && n <= 1 << 20
+            {
+                v.push((base, el as u32, n as u32));
+            }
+        }
+        self.log.line(&format!("PSVI: descriptor pools {v:x?}"));
+        v
     }
 
     /// Applies the placement policy to this (the scan) thread and logs it.
@@ -770,9 +816,47 @@ impl Worker {
     }
 
     /// Runs one batch through the pipeline (see the module comment for batching rules).
+    /// A guest memory event from the ordered stream (interface v4): to the coherence thread.
+    fn mem_event(&self, r: &mut Run, ev: &IntakeEvent) {
+        #[cfg(target_os = "linux")]
+        if let Some(c) = &self.coh {
+            c.send(crate::coh_audit::CohMsg::Mem(
+                u32::from(ev.queue),
+                ev.addr,
+                ev.dwords,
+            ));
+        }
+        let _ = ev;
+        r.stats.processed += 1;
+        self.intake.processed.store(r.stats.processed, Relaxed);
+        self.intake.space_freed();
+    }
+
+    /// Drive mode: an error that loses labels is fatal (REVIEW-2 D5): recorded once with the
+    /// event the scan thread was on, logged, and polled by the emulator (`psvi_ffi_fatal`).
+    fn fail(&self, r: &Run, what: &str) {
+        if r.drive.is_none() {
+            return;
+        }
+        let msg = format!(
+            "{what} at {} (t={:.1} s)",
+            self.intake.last_event(),
+            r.start.elapsed().as_secs_f64()
+        );
+        if self.intake.set_fatal(msg.clone()) {
+            self.log.line(&format!("PSVI-FATAL {msg}"));
+        }
+    }
+
     fn process(&self, r: &mut Run, batch: &mut Vec<(IntakeEvent, Instant)>) {
         let t = Instant::now();
         let n = batch.len() as u64;
+        self.intake.space_freed();
+        if let Some((ev, _)) = batch.last() {
+            self.intake.last_seq.store(ev.seq, Relaxed);
+            self.intake.last_kind.store(u64::from(ev.kind), Relaxed);
+            self.intake.last_addr.store(ev.addr, Relaxed);
+        }
         r.stats.batches += 1;
         let mut segs: Vec<SegmentSummary> = Vec::new();
         match &mut r.pipe {
@@ -790,12 +874,16 @@ impl Worker {
                     let before = Self::unmatched(r);
                     if let Pipe::Backend(b) = &mut r.pipe {
                         b.feed(batch.iter().map(|(e, _)| *e));
-                        if b.run().is_err() {
+                        if let Err(e) = b.run() {
                             r.stats.scan_errors += 1;
+                            self.fail(r, &format!("scan error {e:?}"));
                         }
-                        segs = b.take_segments();
+                        if let Pipe::Backend(b) = &mut r.pipe {
+                            segs = b.take_segments();
+                        }
                     }
                     if Self::unmatched(r) > before {
+                        self.fail(r, "release no walk waited for (labels lost)");
                         // Rare: resynchronise one event at a time from now on.
                         r.stats.unmatched_in_batch += 1;
                         r.resync_watch = true;
@@ -823,6 +911,8 @@ impl Worker {
                 }
                 if frame_end {
                     if !r.pool_sent && let Some((a, n)) = self.read_pool() {
+                        // The descriptor pools are created by the same device init.
+                        c.send(crate::coh_audit::CohMsg::Tables(self.read_descriptor_pools()));
                         c.send(crate::coh_audit::CohMsg::Pool(a, n));
                         r.pool_sent = true;
                     }
@@ -884,10 +974,13 @@ impl Worker {
         let before = Self::unmatched(r);
         if let Pipe::Backend(b) = &mut r.pipe {
             b.feed([ev]);
-            if b.run().is_err() {
+            if let Err(e) = b.run() {
                 r.stats.scan_errors += 1;
+                self.fail(r, &format!("scan error {e:?}"));
             }
-            segs.extend(b.take_segments());
+            if let Pipe::Backend(b) = &mut r.pipe {
+                segs.extend(b.take_segments());
+            }
         }
         if is_frame_start(&ev) {
             r.resync_watch = false;
@@ -899,6 +992,7 @@ impl Worker {
             // A release no parked walk waits for (the submit that started the chain was
             // missed, e.g. after a reset): resume the chain at the released REWIND itself.
             r.stats.resyncs += 1;
+            self.fail(r, "resynchronised after an unmatched release (labels lost)");
             let mut sub =
                 IntakeEvent::submit(ev.seq, ORIGIN_RESYNC, 0, rewind, REWIND_AND_CHAIN_DWORDS);
             if self.mem.recording()
@@ -908,10 +1002,12 @@ impl Worker {
             }
             if let Pipe::Backend(b) = &mut r.pipe {
                 b.feed([sub]);
-                if b.run().is_err() {
-                    r.stats.scan_errors += 1;
-                }
+                let res = b.run();
                 segs.extend(b.take_segments());
+                if let Err(e) = res {
+                    r.stats.scan_errors += 1;
+                    self.fail(r, &format!("scan error {e:?}"));
+                }
             }
         }
     }
@@ -1047,28 +1143,7 @@ impl Worker {
         #[cfg(target_os = "linux")]
         if let Some(c) = &self.coh {
             let t = c.take();
-            let f = t.frames.max(1) as f64;
-            self.log.line(&format!(
-                "PSVI-COH t={now_s:.1} mode={} frames={} tracked_mb={:.0} cpu_ms/f={:.3} instr/f={:.0} syscalls/f={:.1} scanned/f={:.0} dirty/f={:.1} tables/f={:.1} shaders/f={:.1} streamed/f={:.1} other/f={:.1} streamed_kb/f={:.1} armed_mb={:.1} arm_fail={} unmaps={} errors={} top_other={:?}",
-                t.mode,
-                t.frames,
-                t.tracked_bytes as f64 / 1048576.0,
-                t.cpu_ns as f64 / f / 1e6,
-                t.instructions as f64 / f,
-                t.syscalls as f64 / f,
-                t.pages_scanned as f64 / f,
-                t.dirty_pages as f64 / f,
-                t.dirty_tables as f64 / f,
-                t.dirty_shaders as f64 / f,
-                t.dirty_streamed as f64 / f,
-                t.dirty_other as f64 / f,
-                t.streamed_bytes as f64 / f / 1024.0,
-                t.armed_bytes as f64 / 1048576.0,
-                t.arm_failures,
-                t.unmaps,
-                t.errors,
-                t.top_other,
-            ));
+            self.log.line(&t.line(now_s));
         }
         r.last = Mark {
             counters,

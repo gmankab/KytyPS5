@@ -12,7 +12,7 @@
 use crate::abi::kind;
 use crate::hist::bucket;
 use psvi_host::IntakeEvent;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed, fence};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::Thread;
@@ -65,6 +65,19 @@ pub struct Intake {
     /// Drive mode: suspend points wait for the previous one (0 = off), bounded by this many ms.
     pub suspend_wait_ms: AtomicU64,
     pub gate: std::sync::Arc<crate::drive_run::SuspendGate>,
+    /// Drive mode: hooks waiting for queue space park here (bounded waits) instead of
+    /// spinning; the scan thread notifies after it took messages, only when `space_waiters`
+    /// is non-zero (REVIEW-2 D6).
+    space: (Mutex<()>, Condvar),
+    pub space_waiters: AtomicU64,
+    pub full_wait_ns: AtomicU64,
+    /// Drive mode: a fatal error (scan-thread panic, scan error, lost release). Set once; the
+    /// emulator polls it (`psvi_ffi_fatal`) and stops the run with this message (REVIEW-2 D5).
+    pub fatal: OnceLock<String>,
+    /// The last event the scan thread started on (seq, kind, addr): the fatal report names it.
+    pub last_seq: AtomicU64,
+    pub last_kind: AtomicU64,
+    pub last_addr: AtomicU64,
 }
 
 impl Intake {
@@ -89,6 +102,13 @@ impl Intake {
             full_waits: AtomicU64::new(0),
             suspend_wait_ms: AtomicU64::new(0),
             gate: Default::default(),
+            space: (Mutex::new(()), Condvar::new()),
+            space_waiters: AtomicU64::new(0),
+            full_wait_ns: AtomicU64::new(0),
+            fatal: OnceLock::new(),
+            last_seq: AtomicU64::new(0),
+            last_kind: AtomicU64::new(0),
+            last_addr: AtomicU64::new(0),
         }
     }
 
@@ -141,24 +161,7 @@ impl Intake {
         };
         match self.tx.try_send(Msg::Event { ev, at }) {
             Ok(()) => self.maybe_wake(kind == kind::SUSPEND_POINT),
-            Err(TrySendError::Full(m)) if self.blocking.load(Relaxed) => {
-                self.full_waits.fetch_add(1, Relaxed);
-                let mut m = m;
-                loop {
-                    self.maybe_wake(true);
-                    match self.tx.try_send(m) {
-                        Ok(()) => break,
-                        Err(TrySendError::Full(back)) => {
-                            m = back;
-                            std::thread::yield_now();
-                        }
-                        Err(TrySendError::Disconnected(_)) => {
-                            self.dropped.fetch_add(1, Relaxed);
-                            break;
-                        }
-                    }
-                }
-            }
+            Err(TrySendError::Full(m)) if self.blocking.load(Relaxed) => self.wait_for_space(m),
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Relaxed);
             }
@@ -170,6 +173,76 @@ impl Intake {
             self.hook_ns_max.fetch_max(ns, Relaxed);
             self.hook_hist[bucket(ns)].fetch_add(1, Relaxed);
         }
+    }
+
+    /// Drive mode, queue full: park on the space condition (1 ms bounded waits, re-checked)
+    /// until the scan thread took messages; a dead scan thread (fatal / disconnected) ends it.
+    #[cold]
+    fn wait_for_space(&self, mut m: Msg) {
+        self.full_waits.fetch_add(1, Relaxed);
+        let t = Instant::now();
+        self.space_waiters.fetch_add(1, Ordering::SeqCst);
+        loop {
+            self.maybe_wake(true);
+            match self.tx.try_send(m) {
+                Ok(()) => break,
+                Err(TrySendError::Full(back)) => m = back,
+                Err(TrySendError::Disconnected(_)) => {
+                    self.dropped.fetch_add(1, Relaxed);
+                    break;
+                }
+            }
+            if self.fatal.get().is_some() || self.closed.load(Relaxed) {
+                self.dropped.fetch_add(1, Relaxed);
+                break;
+            }
+            if let Ok(g) = self.space.0.lock() {
+                let _ = self
+                    .space
+                    .1
+                    .wait_timeout(g, std::time::Duration::from_millis(1));
+            }
+        }
+        self.space_waiters.fetch_sub(1, Ordering::SeqCst);
+        self.full_wait_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Scan thread: messages were taken; wakes hooks waiting for space (one atomic load when
+    /// nobody waits).
+    #[inline]
+    pub fn space_freed(&self) {
+        if self.space_waiters.load(Ordering::SeqCst) != 0 {
+            let _g = self.space.0.lock();
+            self.space.1.notify_all();
+        }
+    }
+
+    /// Records a fatal error once (drive mode): later hooks stop waiting, the suspend gate
+    /// stops blocking, the emulator's poll sees the message. Returns true for the first call.
+    pub fn set_fatal(&self, msg: String) -> bool {
+        let first = self.fatal.set(msg).is_ok();
+        if first {
+            self.suspend_wait_ms.store(0, Relaxed);
+            self.gate.done(u64::MAX);
+            self.space_freed();
+        }
+        first
+    }
+
+    /// The event the scan thread worked on last, for fatal reports.
+    pub fn last_event(&self) -> String {
+        format!(
+            "seq={} kind={} addr={:#x}",
+            self.last_seq.load(Relaxed),
+            self.last_kind.load(Relaxed),
+            self.last_addr.load(Relaxed)
+        )
+    }
+
+    /// Interface v4: a guest memory event, ordered with the other hooks (one global sequence).
+    pub fn mem_event(&self, kind: u32, addr: u64, len: u64) {
+        self.push(crate::abi::kind::MEM_EVENT, kind as u16, addr, len, 0);
     }
 
     /// Offline hosts: an event with its flags, frame and origin as recorded (seq assigned
@@ -274,5 +347,81 @@ impl Intake {
         let ok = self.tx.send(m).is_ok();
         self.maybe_wake(true);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn blocking_intake(cap: usize) -> (Arc<Intake>, std::sync::mpsc::Receiver<Msg>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(cap);
+        let i = Arc::new(Intake::new(tx, 0, 1));
+        i.blocking.store(true, Relaxed);
+        (i, rx)
+    }
+
+    /// Drive mode, full queue: the hook parks (no spinning) until the consumer takes a message.
+    #[test]
+    fn full_queue_parks_until_space() {
+        let (i, rx) = blocking_intake(1);
+        i.release(0x1000, 6);
+        let p = {
+            let i = i.clone();
+            std::thread::spawn(move || i.release(0x2000, 6))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!p.is_finished());
+        assert!(matches!(rx.recv(), Ok(Msg::Event { .. })));
+        i.space_freed();
+        p.join().unwrap();
+        assert_eq!(i.full_waits.load(Relaxed), 1);
+        assert_eq!(i.dropped.load(Relaxed), 0);
+        assert!(i.full_wait_ns.load(Relaxed) >= 20_000_000);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Event { ev, .. }) if ev.addr == 0x2000));
+    }
+
+    /// A fatal error ends every wait: a hook on a full queue returns (event dropped), the
+    /// suspend gate stops blocking.
+    #[test]
+    fn fatal_releases_waiters() {
+        let (i, _rx) = blocking_intake(1);
+        i.suspend_wait_ms.store(10_000, Relaxed);
+        i.release(0x1000, 6);
+        let p = {
+            let i = i.clone();
+            std::thread::spawn(move || i.release(0x2000, 6))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(i.set_fatal("test".into()));
+        assert!(!i.set_fatal("second".into()));
+        p.join().unwrap();
+        assert_eq!(i.dropped.load(Relaxed), 1);
+        let t = Instant::now();
+        i.gate.wait_previous(5, Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(i.fatal.get().map(String::as_str), Some("test"));
+    }
+
+    /// Memory events take the same sequence as the other hooks.
+    #[test]
+    fn mem_events_are_ordered() {
+        let (i, rx) = blocking_intake(8);
+        i.release(0x1000, 6);
+        i.mem_event(2, 0x5000, 4096);
+        i.suspend_point();
+        let kinds: Vec<(u64, u16)> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::Event { ev, .. } => Some((ev.seq, ev.kind)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![(0, kind::RELEASE), (1, kind::MEM_EVENT), (2, kind::SUSPEND_POINT)]
+        );
     }
 }

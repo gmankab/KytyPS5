@@ -10,6 +10,11 @@
  * only on PSVI's own scan thread, through PsviHostVTable::view (zero-copy, optional) and ::read; both must be
  * fault-free.
  *
+ * Version 4: coherence. psvi_ffi_lock_ring hands PSVI the emulator's dynamic-resource lock ring (PsviLockRing, filled
+ * by a title hook on game threads with one atomic add per call); psvi_ffi_mem_region describes guest ranges for the
+ * coherence audit; psvi_ffi_fault is called first by the emulator's fault handler (class-E ranges). Options
+ * "coherence" 0-4 (3 = production tracking, 4 = production + audit net) and "coh_e" (synthetic class-E range).
+ *
  * Version 3: drive mode. psvi_ffi_create(host, drive, config, len): with "mode": "drive" in the config, PSVI is
  * the title's GPU (null rendering): the emulator's command processor does not run for the title's submissions; PSVI
  * walks the released stream on its scan thread and performs what the guest observes through PsviDriveVTable (label
@@ -32,7 +37,7 @@
 extern "C" {
 #endif
 
-#define PSVI_FFI_ABI_VERSION 3u
+#define PSVI_FFI_ABI_VERSION 4u
 #define PSVI_DRIVE_TABLE_VERSION 1u
 #define PSVI_HOST_TABLE_VERSION 2u
 
@@ -155,6 +160,37 @@ int32_t psvi_ffi_attach_window(const PsviFfi* ctx, const PsviWindow* window);
 /* Drive mode: a cumulative host counter (id 0 = guest usleep(1000) calls: the title's command-chunk pool ran dry). */
 void psvi_ffi_host_counter(const PsviFfi* ctx, uint32_t id, uint64_t value);
 
+/* Version 4. The dynamic-resource lock ring: written by a hook in the title's lock function on game threads
+ * (idx = atomic fetch_add(&write, 1); entry idx % capacity filled; tag = idx + 1 stored last); drained by PSVI's
+ * coherence thread once per frame. Entries a writer lapped are counted as lost. */
+typedef struct PsviLockEntry {
+	uint64_t address;   /* the locked (sub)resource address */
+	uint64_t size_type; /* low 32 bits: size in bytes; high 32 bits: the resource object's type bits (0x980 texture, 0x1600 buffer) */
+	uint64_t base;      /* the resource's base address */
+	uint64_t caller;    /* return address of the lock call */
+	uint64_t tag;       /* write index + 1, stored last */
+	uint64_t reserved[3];
+} PsviLockEntry;
+typedef struct PsviLockRing {
+	uint64_t      write; /* next write index (atomic) */
+	uint64_t      reserved[7];
+	PsviLockEntry entries[]; /* capacity entries */
+} PsviLockRing;
+/* ring valid for the process lifetime; capacity a power of two >= 16. 0 = ok. */
+int32_t psvi_ffi_lock_ring(const PsviFfi* ctx, const void* ring, uint32_t capacity);
+/* A guest virtual range: prot = the guest protection bits (0x10/0x20 GPU read/write), type_kind = memory type | kind
+ * bits << 16 (1 flexible, 2 direct, 4 stack, 8 pooled, 16 committed, 32 GPU PRT, 64 AMM), name = the range's name. */
+void psvi_ffi_mem_region(const PsviFfi* ctx, uint64_t addr, uint64_t len, uint32_t prot, uint32_t type_kind,
+                         const uint8_t* name, size_t name_len);
+/* Called first by the emulator's fault handler, in signal context: 1 = PSVI resolved the fault (retry the access),
+ * 0 = not PSVI's address. Async-signal-safe. */
+int32_t psvi_ffi_fault(const PsviFfi* ctx, uint64_t addr, int32_t write);
+
+/* Version 4, drive mode: 1 when PSVI hit a fatal error (scan-thread panic, scan error, lost release; the message is copied
+ * to out, *needed = its length), else 0. Poll it (one atomic load) and stop the run with the message instead of hanging.
+ * psvi_ffi_mem_event events are ordered with the other hooks (same sequence) from version 4 on. */
+int32_t psvi_ffi_fatal(const PsviFfi* ctx, uint8_t* out, size_t cap, size_t* needed);
+
 /* Off: hooks return at once. On again: scan state starts over and resynchronises at the next release. */
 void    psvi_ffi_set_enabled(const PsviFfi* ctx, int32_t on);
 /* Run-time switch, applied by the scan thread between events: "view" 0/1, "engine" 0/1 (1 = legacy), "verify" 0/1,
@@ -173,11 +209,13 @@ static_assert(sizeof(PsviHostVTable) == 40, "PsviHostVTable layout");
 static_assert(sizeof(PsviFfiCounters) == 24 * 8, "PsviFfiCounters layout");
 static_assert(sizeof(PsviDriveVTable) == 72, "PsviDriveVTable layout");
 static_assert(sizeof(PsviWindow) == 32, "PsviWindow layout");
+static_assert(sizeof(PsviLockEntry) == 64, "PsviLockEntry layout");
 #else
 _Static_assert(sizeof(PsviHostVTable) == 40, "PsviHostVTable layout");
 _Static_assert(sizeof(PsviFfiCounters) == 24 * 8, "PsviFfiCounters layout");
 _Static_assert(sizeof(PsviDriveVTable) == 72, "PsviDriveVTable layout");
 _Static_assert(sizeof(PsviWindow) == 32, "PsviWindow layout");
+_Static_assert(sizeof(PsviLockEntry) == 64, "PsviLockEntry layout");
 #endif
 
 #endif /* PSVI_FFI_H_ */

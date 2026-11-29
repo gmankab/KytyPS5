@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use worker::{Published, Worker};
 
 /// Errors of this crate.
@@ -196,6 +197,8 @@ pub struct Runtime {
     log: HostLog,
     published: Arc<Mutex<Published>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The scan thread returned (normally or after a caught panic).
+    done: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Runtime {
@@ -235,8 +238,9 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         let coh = drive
             .is_some()
-            .then(|| coh_audit::CohAudit::start(cfg.coherence).map(Arc::new))
+            .then(|| coh_audit::CohAudit::start(cfg.coherence, drive.clone()).map(Arc::new))
             .flatten();
+        let cfg_drive = cfg.mode == Mode::Drive;
         let w = Worker {
             cfg,
             rx,
@@ -248,9 +252,28 @@ impl Runtime {
             #[cfg(target_os = "linux")]
             coh: coh.clone(),
         };
+        let (fi, flog, fdrive) = (intake.clone(), log, cfg_drive);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = done.clone();
         let thread = std::thread::Builder::new()
             .name("psvi-scan".into())
-            .spawn(move || w.run())
+            .spawn(move || {
+                // A panic must never leave the title waiting for labels silently (REVIEW-2 D5).
+                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run())) {
+                    let what = p
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "non-string panic".into());
+                    let msg = format!("scan thread panicked: {what} at {}", fi.last_event());
+                    flog.line(&format!("PSVI-FATAL {msg}"));
+                    if fdrive {
+                        fi.set_fatal(msg);
+                    }
+                    fi.closed.store(true, Relaxed);
+                }
+                done2.store(true, Relaxed);
+            })
             .map_err(|e| Error::Thread(e.to_string()))?;
         Ok(Self {
             intake,
@@ -260,6 +283,7 @@ impl Runtime {
             log,
             published,
             thread: Mutex::new(Some(thread)),
+            done,
         })
     }
 
@@ -285,7 +309,7 @@ impl Runtime {
         if !matches!(
             name,
             "view" | "engine" | "verify" | "record" | "wake_min" | "batch" | "reset" | "affinity"
-                | "coherence"
+                | "coherence" | "coh_e"
         ) {
             return false;
         }
@@ -329,10 +353,29 @@ impl Runtime {
         if self.intake.closed.swap(true, Relaxed) {
             return;
         }
-        self.intake.send_control(Msg::Stop);
+        // Bounded (REVIEW-2 D9): the scan thread may sit in an emulator callback (e.g. the
+        // flip wait) while the emulator tears down. Stop is offered for up to 2 s, the join
+        // waits up to 5 s; after that the thread is left detached and logged.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.intake.send_control_nowait(Msg::Stop) {
+            if Instant::now() >= deadline || self.done.load(Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.intake.gate.done(u64::MAX);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.done.load(Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let handle = self.thread.lock().ok().and_then(|mut t| t.take());
         if let Some(h) = handle {
-            let _ = h.join();
+            if self.done.load(Relaxed) {
+                let _ = h.join();
+            } else {
+                self.log
+                    .line("PSVI: shutdown: the scan thread did not stop within 5 s (left detached)");
+            }
         }
     }
 }

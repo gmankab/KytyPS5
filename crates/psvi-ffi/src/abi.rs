@@ -15,7 +15,9 @@ pub use psvi_host::abi::HostVTable;
 /// 3: drive mode: `psvi_ffi_create(host, drive, config, len)` takes the emulator's
 /// `PsviDriveVTable` (label / memory writes, clock, interrupts, flips, safe-for-rendering);
 /// `psvi_ffi_attach_window` (presentation into the emulator's window).
-pub const FFI_ABI_VERSION: u32 = 3;
+/// 4: coherence: `psvi_ffi_lock_ring` (dynamic-resource lock ring), `psvi_ffi_mem_region`
+/// (guest range census), `psvi_ffi_fault` (the emulator's fault handler asks PSVI first).
+pub const FFI_ABI_VERSION: u32 = 4;
 
 /// Status codes of the `i32` results.
 pub mod status {
@@ -37,6 +39,10 @@ pub mod kind {
     pub const FLIP: u16 = 4;
     pub const SUSPEND_POINT: u16 = 5;
     pub const SHADER: u16 = 6;
+    /// Interface v4: a guest memory event (`psvi_ffi_mem_event`) in the ordered stream; `queue`
+    /// holds the event kind (1 unmap, 2 streamed data landed, 3 AMPR commit / unmap), `addr` and
+    /// `dwords` the range. Consumed by the scan thread before the backend sees the batch.
+    pub const MEM_EVENT: u16 = 0x40;
 }
 
 /// A snapshot of the counters (cumulative since create).

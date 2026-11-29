@@ -463,3 +463,97 @@ fn coalescing() {
     assert!(!c.changed(k(100)..k(110), f.epoch));
     unhook(ids);
 }
+
+/// Host-declared writes (streamed data through the backing alias, dynamic-resource locks) stamp
+/// tracked pages at the next boundary; untracked pages keep answering "changed".
+#[test]
+fn written_events_stamp_tracked_pages() {
+    let m = Mapping::new(4 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::UffdAsync);
+    let c = d.coherence();
+    let tracked = m.base..m.base + (2 << 20);
+    c.declare(tracked.clone(), Class::B);
+    let f1 = d.begin_frame().unwrap();
+    assert!(!c.changed(tracked.clone(), f1.epoch));
+    // No CPU write through the tracked view: only the declaration says the bytes changed.
+    c.written(tracked.start + 3 * PAGE + 100..tracked.start + 5 * PAGE);
+    c.written(m.base + (3 << 20)..m.base + (3 << 20) + PAGE); // untracked: no stamp
+    assert!(!c.changed(tracked.clone(), f1.epoch), "applied at the boundary");
+    let f2 = d.begin_frame().unwrap();
+    assert_eq!(f2.written_events, 2);
+    assert_eq!(f2.written_pages, 2);
+    assert!(c.changed(tracked.start + 3 * PAGE..tracked.start + 4 * PAGE, f1.epoch));
+    assert!(c.changed(tracked.start + 4 * PAGE..tracked.start + 5 * PAGE, f1.epoch));
+    assert!(!c.changed(tracked.start + 5 * PAGE..tracked.end, f1.epoch));
+    assert!(!c.changed(tracked.clone(), f2.epoch));
+    assert!(c.changed(m.base + (3 << 20)..m.base + (3 << 20) + PAGE, f2.epoch));
+    // Owner-side immediate form.
+    assert_eq!(d.note_written(tracked.start..tracked.start + 1), 1);
+    assert!(c.changed(tracked.start..tracked.start + PAGE, f2.epoch));
+    unhook(ids);
+}
+
+/// Bounded arming: a large declaration is armed in budget-sized slices, one per frame; pages
+/// still queued answer "changed"; writes to armed slices are seen.
+#[test]
+fn incremental_arming() {
+    let m = Mapping::new(8 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::UffdAsync);
+    d.set_arm_budget(2 << 20);
+    let c = d.coherence();
+    c.declare(m.base..m.base + (7 << 20), Class::B);
+    let f1 = d.begin_frame().unwrap();
+    assert_eq!(f1.armed_bytes, 2 << 20);
+    assert_eq!(f1.pending_arm_bytes, 5 << 20);
+    assert!(!c.changed(m.base..m.base + (2 << 20), f1.epoch));
+    assert!(c.changed(m.base + (2 << 20)..m.base + (3 << 20), f1.epoch));
+    write(m.base + 8, 1);
+    // The query above also queued that 1 MiB as a first sighting (lazy tracking): armed now.
+    let f2 = d.begin_frame().unwrap();
+    assert_eq!(f2.armed_bytes, 3 << 20);
+    assert!(f2.stamped_pages >= 1);
+    let f3 = d.begin_frame().unwrap();
+    let f4 = d.begin_frame().unwrap();
+    assert_eq!(f4.pending_arm_bytes, 0);
+    assert!(f3.armed_bytes > 0);
+    assert!(!c.changed(m.base..m.base + (7 << 20), f4.epoch));
+    assert_eq!(d.tracked_bytes().0, 7 << 20);
+    unhook(ids);
+}
+
+/// K6 exception cases at the registry level: a freed descriptor slot that returns with the same
+/// 32 bytes reports no slot change, but the memory events (streamed data landing through the
+/// alias, unmap) make the texture's range "changed", so a cache keyed on (slot bytes, memory
+/// epoch) re-reads; a refcount-held old descriptor whose memory was unmapped also sees "changed".
+#[test]
+fn identical_slot_bytes_need_memory_events() {
+    let m = Mapping::new(4 << 20, Backing::Anon).unwrap();
+    let (mut d, ids) = driver(&m, BMechanism::UffdAsync);
+    let c = d.coherence();
+    let table = m.base;
+    let tex = m.base + (1 << 20)..m.base + (2 << 20);
+    let (ti, view) = unsafe { d.register_table(table, 32, 64) }.unwrap();
+    c.declare(tex.clone(), Class::B);
+    write(table + 5 * 32, 0xdead_beef); // slot 5 describes `tex`
+    let f1 = d.begin_frame().unwrap();
+    assert_eq!(f1.table_changes, vec![(ti, vec![5])]);
+    // The cache reads slot 5 and the texture in frame f1.
+    let e = f1.epoch;
+    assert!(!view.slot_changed(5, e));
+    assert!(!c.changed(tex.clone(), e));
+    // Free (zero) and re-create the slot with identical bytes within one frame, while the
+    // streamer refills the texture memory through the alias (no CPU write seen by the tracker).
+    write(table + 5 * 32, 0);
+    write(table + 5 * 32, 0xdead_beef);
+    c.written(tex.start + 64 * PAGE..tex.start + 80 * PAGE);
+    let f2 = d.begin_frame().unwrap();
+    assert!(f2.table_changes.is_empty(), "same 32 bytes: no slot change");
+    assert!(!view.slot_changed(5, e));
+    assert!(c.changed(tex.clone(), e), "the memory event invalidates");
+    // Unmap under a still-referenced descriptor: forget -> changed for every epoch.
+    c.forget(tex.clone());
+    let f3 = d.begin_frame().unwrap();
+    assert_eq!(f3.forgets, 1);
+    assert!(c.changed(tex.clone(), f3.epoch));
+    unhook(ids);
+}

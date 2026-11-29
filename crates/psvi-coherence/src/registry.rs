@@ -94,6 +94,7 @@ enum Msg {
     Declare(Range<u64>, Class),
     Track(Range<u64>),
     Forget(Range<u64>),
+    Written(Range<u64>),
 }
 
 /// Query-side counters.
@@ -235,6 +236,17 @@ impl ChangeTable {
         let _ = self.tx.send(Msg::Forget(range));
     }
 
+    /// Queues "these bytes were (or are about to be) rewritten by a writer no page tracker sees"
+    /// (streamed data landing through the backing alias, a dynamic-resource lock): at the next
+    /// frame boundary its tracked pages are stamped with the new epoch, exactly like pages the
+    /// tracker found written. Pages not tracked yet already answer "changed".
+    ///
+    /// Epoch rule: an event sent during frame `F` is stamped `F + 1` at the boundary, so a cache
+    /// that read the range in frame `F` (before or after the write) re-reads it once.
+    pub fn written(&self, range: Range<u64>) {
+        let _ = self.tx.send(Msg::Written(range));
+    }
+
     /// Class of the page holding `addr` (None: unknown or not yet armed).
     pub fn class_of(&self, addr: u64) -> Option<Class> {
         let p = self.idx(addr)?;
@@ -369,6 +381,15 @@ pub struct FrameReport {
     pub table_changes: Vec<(usize, Vec<u32>)>,
     /// Class E ranges fetched by the CPU since the last frame.
     pub fetched: Vec<Range<u64>>,
+    /// [`ChangeTable::written`] events applied and the tracked pages they stamped.
+    pub written_events: u64,
+    pub written_pages: u64,
+    /// [`ChangeTable::forget`] events applied.
+    pub forgets: u64,
+    /// Class B bytes still queued for arming (see [`FrameDriver::set_arm_budget`]).
+    pub pending_arm_bytes: u64,
+    /// Wall time spent arming (registration + write-protect system calls) in this call.
+    pub arm_wall_ns: u64,
 }
 
 /// The frame-boundary owner.
@@ -387,6 +408,9 @@ pub struct FrameDriver {
     gpu: Option<GpuOwned>,
     runs: Vec<Range<u64>>,
     coalesce_gap: u64,
+    /// Class B declarations waiting to be armed (bounded work per frame).
+    pending: std::collections::VecDeque<Range<u64>>,
+    arm_budget: u64,
 }
 
 impl FrameDriver {
@@ -430,6 +454,8 @@ impl FrameDriver {
             gpu: None,
             runs: Vec::new(),
             coalesce_gap: cfg.coalesce_gap,
+            pending: Default::default(),
+            arm_budget: 0,
         })
     }
 
@@ -518,6 +544,42 @@ impl FrameDriver {
         Ok(armed)
     }
 
+    /// Bounds the class B arming work per [`Self::begin_frame`] to `bytes` (0: unbounded, the
+    /// default). Registering a large range write-protects every page table entry under the
+    /// address-space lock, which stalls guest threads that fault or map memory meanwhile
+    /// (5.4 GiB at once stalled the title for 0.3-1.4 s); queued class B declarations are armed
+    /// in slices instead. Pages waiting in the queue keep answering "changed".
+    pub fn set_arm_budget(&mut self, bytes: u64) {
+        self.arm_budget = bytes;
+    }
+
+    /// Class B bytes still queued for arming.
+    pub fn pending_arm_bytes(&self) -> u64 {
+        self.pending.iter().map(|r| r.end - r.start).sum()
+    }
+
+    /// Stamps the tracked pages of `range` with the epoch of the next frame boundary, now
+    /// (owner thread). Same rule as [`ChangeTable::written`].
+    pub fn note_written(&mut self, range: Range<u64>) -> u64 {
+        let new = self.shared.epoch() + 1;
+        self.stamp_range(range, new)
+    }
+
+    fn stamp_range(&self, range: Range<u64>, stamp: u64) -> u64 {
+        if range.is_empty() {
+            return 0;
+        }
+        let r = page_align(range);
+        let base = self.shared.base;
+        let end_win = base + self.shared.pages * PAGE;
+        let (s, e) = (r.start.max(base), r.end.min(end_win));
+        if s >= e {
+            return 0;
+        }
+        let first = (s - base) / PAGE;
+        self.shared.stamp(first, first + (e - s) / PAGE, stamp)
+    }
+
     /// Registers a descriptor table (`count` slots of `slot_size` bytes at `base`, 8-aligned)
     /// for slot-granular change reports; its range becomes class B. Returns the table index and
     /// the lock-free view.
@@ -562,8 +624,16 @@ impl FrameDriver {
             }
         }
         // Queued messages.
+        let mut written: Vec<Range<u64>> = Vec::new();
         while let Ok(m) = self.rx.try_recv() {
             match m {
+                Msg::Written(r) => {
+                    rep.written_events += 1;
+                    written.push(r);
+                }
+                Msg::Declare(r, Class::B) if self.arm_budget > 0 => {
+                    self.pending.push_back(page_align(r));
+                }
                 Msg::Declare(r, c) => {
                     // SAFETY: declarations come from the host, which owns guest memory; the
                     // contract is the one of `ChangeTable::declare`.
@@ -611,6 +681,7 @@ impl FrameDriver {
                     }
                 }
                 Msg::Forget(r) => {
+                    rep.forgets += 1;
                     let r = page_align(r);
                     self.disarm(r.clone());
                     if let Some(first) = self.shared.idx(r.start) {
@@ -620,6 +691,27 @@ impl FrameDriver {
                 }
             }
         }
+        // Bounded arming of queued class B declarations.
+        if self.arm_budget > 0 && !self.pending.is_empty() {
+            let w0 = std::time::Instant::now();
+            let mut budget = self.arm_budget;
+            while budget > 0 {
+                let Some(r) = self.pending.pop_front() else { break };
+                let take = (r.end - r.start).min(budget);
+                let piece = r.start..r.start + take;
+                if piece.end < r.end {
+                    self.pending.push_front(piece.end..r.end);
+                }
+                budget -= take;
+                // SAFETY: queued declarations carry the `ChangeTable::declare` contract.
+                match unsafe { self.apply(piece, Class::B, new) } {
+                    Ok(n) => rep.armed_bytes += n,
+                    Err(_) => rep.arm_failures += 1,
+                }
+            }
+            rep.arm_wall_ns = w0.elapsed().as_nanos() as u64;
+        }
+        rep.pending_arm_bytes = self.pending_arm_bytes();
         // Collect.
         self.runs.clear();
         for (t, _) in &mut self.trackers {
@@ -632,6 +724,10 @@ impl FrameDriver {
             };
             let end = (first + (r.end - r.start) / PAGE).min(self.shared.pages);
             rep.stamped_pages += self.shared.stamp(first, end, new);
+        }
+        // Writes no tracker sees (declared by the host).
+        for r in written {
+            rep.written_pages += self.stamp_range(r, new);
         }
         // Descriptor tables: compare dirty slots with the shadow.
         for (i, t) in self.tables.iter_mut().enumerate() {

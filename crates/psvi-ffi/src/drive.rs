@@ -86,6 +86,12 @@ pub struct DriveHost {
     pub diag: std::sync::Mutex<psvi_window::DiagFrame>,
     flip_clock: std::sync::Mutex<(Option<std::time::Instant>, f32, u64, u64)>,
     pub host_counters: [AtomicU64; host_counter::COUNT],
+    /// Guest address of the latest timer-query result written (the coherence thread's
+    /// synthetic class-E range); 0 = none yet.
+    pub last_timestamp_dst: AtomicU64,
+    clock_pending: std::sync::atomic::AtomicBool,
+    last_label_addr: AtomicU64,
+    last_label_value: AtomicU64,
 }
 
 // SAFETY: the interface contract requires every callback and `ctx` to be callable from any
@@ -107,6 +113,32 @@ impl DriveHost {
             diag: Default::default(),
             flip_clock: std::sync::Mutex::new((None, 0.0, 0, 0)),
             host_counters: Default::default(),
+            last_timestamp_dst: AtomicU64::new(0),
+            clock_pending: std::sync::atomic::AtomicBool::new(false),
+            last_label_addr: AtomicU64::new(0),
+            last_label_value: AtomicU64::new(0),
+        }
+    }
+
+    /// The last label PSVI wrote (address, value): watchdog reports.
+    pub fn last_label(&self) -> (u64, u64) {
+        (
+            self.last_label_addr.load(Relaxed),
+            self.last_label_value.load(Relaxed),
+        )
+    }
+
+    fn note_label(&self, addr: u64, value: u64) {
+        self.last_label_addr.store(addr, Relaxed);
+        self.last_label_value.store(value, Relaxed);
+    }
+
+    /// The host address of a zero-copy view of `[addr, addr + len)` (the backing alias), if
+    /// the host offers one.
+    pub fn view_ptr(&self, addr: u64, len: usize) -> Option<u64> {
+        match self.mem.view_at(0, addr, len) {
+            Ok(std::borrow::Cow::Borrowed(b)) => Some(b.as_ptr() as u64),
+            _ => None,
         }
     }
 
@@ -121,8 +153,17 @@ impl DriveHost {
 
 impl GuestSync for DriveHost {
     fn write_label(&self, addr: u64, value: u64) -> Result<(), MemError> {
+        self.note_label(addr, value);
         // SAFETY: interface contract (callable from any thread; plain integers).
         Self::status(unsafe { (self.vt.write_label)(self.vt.ctx, addr, value, 8) }, addr)
+    }
+    fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError> {
+        self.note_label(addr, u64::from(value));
+        // SAFETY: as above.
+        Self::status(
+            unsafe { (self.vt.write_label)(self.vt.ctx, addr, u64::from(value), 4) },
+            addr,
+        )
     }
     fn wake(&self, addr: u64) {
         if let Some(f) = self.vt.wake {
@@ -133,17 +174,14 @@ impl GuestSync for DriveHost {
 }
 
 impl CompleteHost for DriveHost {
-    fn write_label32(&self, addr: u64, value: u32) -> Result<(), MemError> {
-        // SAFETY: as above.
-        Self::status(
-            unsafe { (self.vt.write_label)(self.vt.ctx, addr, u64::from(value), 4) },
-            addr,
-        )
-    }
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), MemError> {
         self.mem.read_at(0, addr, out)
     }
     fn write(&self, addr: u64, data: &[u8]) -> Result<(), MemError> {
+        // A clock value followed by its 8-byte store is a timer-query result.
+        if data.len() == 8 && self.clock_pending.swap(false, Relaxed) {
+            self.last_timestamp_dst.store(addr, Relaxed);
+        }
         // SAFETY: `data` is valid for `data.len()` bytes for the call; the host copies it.
         Self::status(
             unsafe { (self.vt.write)(self.vt.ctx, addr, data.as_ptr(), data.len()) },
@@ -151,6 +189,7 @@ impl CompleteHost for DriveHost {
         )
     }
     fn gpu_clock(&self) -> u64 {
+        self.clock_pending.store(true, Relaxed);
         // SAFETY: as above.
         unsafe { (self.vt.gpu_clock)(self.vt.ctx) }
     }

@@ -96,7 +96,13 @@ pub struct DriveRun {
     suspend_seen: u64,
     pub stats: DriveStats,
     last_stats: (DriveStats, CompleteStats, u64),
+    /// When the watchdog last reported the current blocked episode.
+    watchdog_at: Option<Instant>,
 }
+
+/// A blocked guest-visible wait is reported after this long, then every [`WATCHDOG_REPEAT`].
+pub const WATCHDOG: Duration = Duration::from_secs(2);
+pub const WATCHDOG_REPEAT: Duration = Duration::from_secs(10);
 
 const BACKOFF_MIN: Duration = Duration::from_micros(50);
 const BACKOFF_MAX: Duration = Duration::from_millis(2);
@@ -114,6 +120,7 @@ impl DriveRun {
             suspend_seen: 0,
             stats: DriveStats::default(),
             last_stats: Default::default(),
+            watchdog_at: None,
         }
     }
 
@@ -188,7 +195,9 @@ impl DriveRun {
                                     self.blocked = Some((Instant::now(), wait));
                                     self.backoff = BACKOFF_MIN;
                                 }
-                                Some(_) => {
+                                Some((since, _)) => {
+                                    // Keep the latest evaluation (value read last) for reports.
+                                    self.blocked = Some((since, wait));
                                     if by_timer {
                                         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
                                     }
@@ -202,6 +211,32 @@ impl DriveRun {
             self.fifo.pop_front();
         }
         self.stats.complete_ns += t.elapsed().as_nanos() as u64;
+    }
+
+    /// Watchdog (REVIEW-2 D7): a line when the FIFO head has been blocked for [`WATCHDOG`]
+    /// (then every [`WATCHDOG_REPEAT`]): what it waits for (address, function, reference, mask,
+    /// the value read last), how long, the last label PSVI wrote, the FIFO depth.
+    pub fn watchdog(&mut self) -> Option<String> {
+        let Some((since, w)) = &self.blocked else {
+            self.watchdog_at = None;
+            return None;
+        };
+        let age = since.elapsed();
+        let due = match self.watchdog_at {
+            None => age >= WATCHDOG,
+            Some(at) => at.elapsed() >= WATCHDOG_REPEAT,
+        };
+        if !due {
+            return None;
+        }
+        self.watchdog_at = Some(Instant::now());
+        let (la, lv) = self.host.last_label();
+        Some(format!(
+            "PSVI-WATCHDOG blocked {:.1} s on {w:?}; last label written {la:#x} = {lv:#x}; fifo={} suspend points done={}",
+            age.as_secs_f64(),
+            self.fifo.len(),
+            self.stats.suspend_points
+        ))
     }
 
     pub fn complete_stats(&self) -> &CompleteStats {
