@@ -11,8 +11,13 @@ use psvi_ir::resolved::{ColorAttachment, DepthAttachment, ImageKey, ImageWindow,
 const DB_DEPTH_CONTROL: u32 = psvi_pm4::regs::DB_DEPTH_CONTROL;
 
 /// `None` when the draw has no attachment. `z16_s8`: the host's format for Z16 with S8
-/// (`HostConfig::z16_stencil_format`).
-pub fn render_targets(f: &RegFile, z16_s8: ash::vk::Format) -> Option<RenderTargets> {
+/// (`HostConfig::z16_stencil_format`); `r4g4b4a4`: the host renders 4_4_4_4 targets
+/// (`HostConfig::r4g4b4a4_render_targets`; else they render as 5_5_5_1).
+pub fn render_targets(
+    f: &RegFile,
+    z16_s8: ash::vk::Format,
+    r4g4b4a4: bool,
+) -> Option<RenderTargets> {
     let mut rt = RenderTargets::default();
     let mut extent = [u32::MAX; 2];
     let mask = f.cx(reg::CB_TARGET_MASK);
@@ -26,7 +31,7 @@ pub fn render_targets(f: &RegFile, z16_s8: ash::vk::Format) -> Option<RenderTarg
         if t.is_disabled() || t.base == 0 {
             continue;
         }
-        let fmt = t.format(true);
+        let fmt = t.format(r4g4b4a4);
         let layers = t.depth.max(1);
         let image = ImageKey {
             address: t.base,
@@ -107,7 +112,7 @@ mod tests {
     #[test]
     fn no_attachments_without_targets() {
         let f = ash::vk::Format::D16_UNORM_S8_UINT;
-        assert_eq!(render_targets(&RegFile::default(), f), None);
+        assert_eq!(render_targets(&RegFile::default(), f, true), None);
     }
 
     #[test]
@@ -119,7 +124,7 @@ mod tests {
         r.cx[0x11] = 1;
         r.cx[0x7] = 63 | (63 << 16);
         for host in [F::D16_UNORM_S8_UINT, F::D24_UNORM_S8_UINT] {
-            let d = render_targets(&r, host).unwrap().depth.unwrap();
+            let d = render_targets(&r, host, true).unwrap().depth.unwrap();
             assert_eq!(d.view_format, host.as_raw());
             assert!(d.has_depth && d.has_stencil);
         }

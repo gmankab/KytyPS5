@@ -937,17 +937,19 @@ impl<'s> LiveRender<'s> {
         if dry_render {
             cfg.defer = false;
         }
-        // Z16 with stencil: the device's format, as the reference probes it (NVIDIA has no
-        // D16_UNORM_S8_UINT and takes D24_UNORM_S8_UINT).
-        let z16_stencil_format = psvi_backend::render::z16_stencil_format(ctx);
-        log.line(&format!(
-            "PSVI-RENDER: depth host format for Z16 with stencil: {z16_stencil_format:?} (device)"
-        ));
+        // The host facts of the rendering device, by the reference's rules (subgroup sizes,
+        // shared memory, task shaders off AMD, mesh limits, viewport/framebuffer limits, the
+        // Z16+S8 and 4_4_4_4 fallbacks): the program keys select the variants the reference
+        // compiles on this device.
         let host_cfg = psvi_resolve::derive::HostConfig {
             cpu_reads_thread_dimension_args: dims_cpu,
-            z16_stencil_format,
-            ..Default::default()
+            ..psvi_resolve::derive::HostConfig::for_device(&crate::hostfacts::host_device(ctx))
         };
+        log.line(&format!(
+            "PSVI-RENDER: host facts (device {:#06x}): {}",
+            ctx.caps().vendor_id,
+            host_cfg.summary()
+        ));
         let mut resolve = ResolveStage::new(programs, host_cfg)
             .map_err(|e| format!("resolve stage: {e}"))?;
         resolve.threads = cfg.resolve_threads.max(1);
@@ -3259,7 +3261,9 @@ pub fn with_live<R>(
     if !psvi_shader::available() {
         return Err("psvi-shader built against the stub (KYTY_SHADER_LIB_DIR at build time)".into());
     }
-    psvi_shader::init(false, true).map_err(|e| format!("translator init: {e:?}"))?;
+    // Ballot guards in live translations as the reference sets them for this driver.
+    let ballot_guards = crate::hostfacts::ballot_guards_default(ctx);
+    psvi_shader::init(ballot_guards, true).map_err(|e| format!("translator init: {e:?}"))?;
     let programs = Programs::open(&rc.store).map_err(|e| format!("shader store: {e}"))?;
     let store_file = psvi_shader::files::store_file(&rc.store).ok_or("no .shaders file in the store")?;
     let heap_cap = programs
@@ -3269,12 +3273,23 @@ pub fn with_live<R>(
         .unwrap_or(psvi_pipeline::layout::IMAGE_HEAP_CAPACITY);
     let ctx: &psvi_vk::Context = ctx;
     log.line(&format!(
-        "PSVI-RENDER: device {} ({}), store {} modules indexed, out {}",
+        "PSVI-RENDER: device {} ({}), ballot guards {}, store {} modules indexed, out {}",
         ctx.caps().device_name,
         ctx.caps().driver_name,
+        ballot_guards,
         programs.store().info().map(|i| i.record_count).unwrap_or(0),
         rc.out.display()
     ));
+    // The reference keeps a store only when its header matches the device (StoreHeader:
+    // maxComputeSharedMemorySize among others); one recorded on another device has keys of
+    // other host facts, so few stored programs would be found.
+    let store_shared = programs.store().info().map_or(0, |i| i.max_compute_shared_memory);
+    if store_shared != 0 && store_shared != ctx.caps().limits.max_compute_shared_memory_size {
+        log.line(&format!(
+            "PSVI-RENDER: warning: the store was recorded on another device (compute shared memory {store_shared}, this device {})",
+            ctx.caps().limits.max_compute_shared_memory_size
+        ));
+    }
     let info = psvi_record::device::device_info(ctx, heap_cap);
     log.line(&format!(
         "PSVI-RENDER: subgroup size control: compute={} fragment={} (min {} max {}): pipelines require the guest wave",

@@ -42,6 +42,8 @@ pub mod render;
 #[cfg(feature = "render")]
 pub mod live;
 #[cfg(feature = "render")]
+pub mod hostfacts;
+#[cfg(feature = "render")]
 pub mod callprog;
 #[cfg(feature = "render")]
 pub mod oracle_guard;
