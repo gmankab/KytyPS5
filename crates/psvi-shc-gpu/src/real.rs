@@ -286,14 +286,17 @@ pub fn clamp_groups(g: [u32; 3]) -> [u32; 3] {
     g
 }
 
-/// Scan + resolve over `ops` (ascending ordinals of one frame).
+/// Scan + resolve over `ops` (ascending ordinals of one frame). `late`: GPU-dependent walks
+/// again over later capture memory (the harness's late memory: the memory point whose modules
+/// equal the reference's), used when the release-time walk selects another module variant.
 pub fn drive_range<'c>(
     cap: &'c psvi_capture::Capture,
     oracle: &psvi_oracle::OracleDump,
     programs: &Programs,
     ops: std::ops::Range<u64>,
+    late: bool,
 ) -> Result<Driven<'c>> {
-    psvi_firstpix::drive::drive(cap, &oracle.ops, ops, programs, false, None, false)
+    psvi_firstpix::drive::drive(cap, &oracle.ops, ops, programs, false, None, late)
         .map_err(|e| Error::Input(format!("drive: {e}")))
 }
 

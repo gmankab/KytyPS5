@@ -167,7 +167,7 @@ fn run(a: &Args) -> Result<()> {
         let chunk = &cases[i..j];
         i = j;
         let range = chunk[0].ordinal..chunk[chunk.len() - 1].ordinal + 1;
-        let driven = match real::drive_range(&cap, &oracle, &programs, range.clone()) {
+        let driven = match real::drive_range(&cap, &oracle, &programs, range.clone(), false) {
             Ok(d) => d,
             Err(e) => {
                 for c in chunk {
@@ -176,8 +176,26 @@ fn run(a: &Args) -> Result<()> {
                 continue;
             }
         };
+        let mut late: Option<Option<psvi_firstpix::drive::Driven<'_>>> = None;
         for &c in chunk {
             let p = match real::prepare(&driven, &programs, &mut modules, c) {
+                Ok(p) => Ok(p),
+                Err(why) if why.starts_with("resolve module") => {
+                    // the release-time walk chose another variant: late memory (harness shortcut)
+                    let d = late.get_or_insert_with(|| real::drive_range(&cap, &oracle, &programs, range.clone(), true).ok());
+                    match d {
+                        Some(d) => real::prepare(d, &programs, &mut modules, c)
+                            .map(|mut p| {
+                                p.notes.push("late memory (module variant as the reference's)".into());
+                                p
+                            })
+                            .map_err(|w| format!("{why}; with late memory: {w}")),
+                        None => Err(why),
+                    }
+                }
+                Err(why) => Err(why),
+            };
+            let p = match p {
                 Ok(p) => p,
                 Err(why) => {
                     row(&mut tsv, &c, "", "skipped", &why)?;
