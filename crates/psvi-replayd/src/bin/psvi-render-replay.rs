@@ -53,7 +53,7 @@ use psvi_record::pipelines::{PipelineSource, Slot, bound_from_built};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate]";
 const VRAM_REFUSE: u64 = 12 << 30;
 
 struct Mem<'a, 'c>(&'a psvi_guestmap::GuestMap<'c>);
@@ -1830,6 +1830,8 @@ fn main() -> ExitCode {
         let mut module_refusals = 0u32;
         let mut pending_cmp: Vec<(u32, GoldenTarget, u32)> = Vec::new();
         let mut iso_rows: Vec<String> = Vec::new();
+        // golden/buffers comparison after every pass that has a record (on by default).
+        let compare_buffers = !flag("--no-compare-buffers");
         if let Some(mut c) = psvi_replayd::perf::InstructionCounter::new() {
             c.start();
             let c = Arc::new(c);
@@ -2265,23 +2267,25 @@ fn main() -> ExitCode {
                 // GPU-written buffer ranges the capture recorded at the end of this pass
                 // (golden/buffers), against the arena's bytes after the pass.
                 if it == 0
+                    && (compare_buffers || isolate)
                     && let Some(gb) = trace.gold().pass_buffers_for(chain[ci].pass)
                 {
                     let want: Vec<(u64, u64)> = gb.ranges.iter().map(|x| (x.address, x.size)).collect();
-                    let got = r.read_back_guest_many(&want);
+                    // Batches of at most 64 MiB keep staging memory bounded on large passes.
+                    let got = r.read_back_guest_batched(&want, 64 << 20);
                     let mut k = 0usize;
-                    let br = psvi_firstpix::report::compare_pass_buffers(
+                    let br = psvi_trace::gold::compare_pass_buffers(
                         chain[ci].pass,
                         gb,
                         |a, n| {
                             let i = want[k..].iter().position(|w| *w == (a, n)).map_or(want.len(), |p| p + k);
                             k = (i + 1).min(want.len());
-                            Ok(got.get(i).cloned().flatten())
+                            Ok::<_, std::convert::Infallible>(got.get(i).cloned().flatten())
                         },
                         |d| trace.golden_bytes(d),
                     );
                     match br {
-                        Ok(br) => {
+                        Ok(br) if compare_buffers => {
                             let m = &mut meter[ci];
                             m.buf_compared += br.compared as u32;
                             m.buf_matching += br.matching as u32;
@@ -2301,7 +2305,7 @@ fn main() -> ExitCode {
                                 }
                             }
                         }
-                        Err(e) => println!("  buffers vs golden (pass {}): {e}", chain[ci].pass),
+                        _ => {}
                     }
                     if isolate {
                         let (mut eq, mut ne, mut absent, mut supplied) = (0u32, 0u32, 0u32, 0u64);

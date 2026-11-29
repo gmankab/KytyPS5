@@ -469,4 +469,41 @@ fn golden_pass_buffers_round_trip() {
     assert_eq!(p2.ranges[0].data, p0.ranges[0].data);
     assert_eq!(t.golden_bytes(&p2.ranges[1].data), Some(d1.as_slice()));
     assert!(p2.ranges[1].writer_ops.is_empty());
+
+    // Batched comparison: first range matches, second differs -> reports second with its writer_ops;
+    // pass 0 skips the Cap range and counts a missing range in missing_in_arena.
+    let mut bad_d1 = d1.clone();
+    bad_d1[5] ^= 0xff;
+    let rep2 = psvi_trace::gold::compare_pass_buffers_batched(
+        2,
+        p2,
+        |ranges| {
+            assert_eq!(ranges, &[(0x1000_0000, d0.len() as u64), (0x3000_0000, d1.len() as u64)]);
+            vec![Some(d0.clone()), Some(bad_d1.clone())]
+        },
+        |d| t.golden_bytes(d),
+    );
+    assert_eq!(rep2.compared, 2);
+    assert_eq!(rep2.matching, 1);
+    assert_eq!(rep2.missing_in_arena, 0);
+    let diff = rep2.first_diff.as_ref().unwrap();
+    assert_eq!(diff.address, 0x3000_0000);
+    assert_eq!(diff.first_offset, 5);
+    assert_eq!(diff.got_byte, bad_d1[5]);
+    assert_eq!(diff.want_byte, d1[5]);
+    assert_eq!(diff.diff_bytes, 1);
+
+    let rep0 = psvi_trace::gold::compare_pass_buffers_batched(
+        0,
+        p0,
+        |ranges| {
+            assert_eq!(ranges, &[(0x1000_0000, d0.len() as u64)]);
+            vec![None]
+        },
+        |d| t.golden_bytes(d),
+    );
+    assert_eq!(rep0.total_ranges, 2);
+    assert_eq!(rep0.compared, 0);
+    assert_eq!(rep0.missing_in_arena, 1);
+    assert!(rep0.first_diff.is_none());
 }

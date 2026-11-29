@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
-  psvi-ffi-replay run <trace> [--config JSON] [--pace] [--load N] [--repeat R]
+  psvi-ffi-replay run <trace> [--config JSON] [--pace] [--load N] [--repeat R] [--compare-buffers]
   psvi-ffi-replay compare <trace> [--config JSON] [--repeat R] [--load N] [--replay-json FILE] [--margin PCT]";
 
 struct Args {
@@ -39,6 +39,7 @@ struct Args {
     repeat: usize,
     replay_json: Option<PathBuf>,
     margin: f64,
+    compare_buffers: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -55,6 +56,7 @@ fn parse() -> Result<Args, String> {
         repeat: 3,
         replay_json: None,
         margin: 10.0,
+        compare_buffers: false,
     };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or(format!("{k} needs a value"));
@@ -65,6 +67,7 @@ fn parse() -> Result<Args, String> {
             "--repeat" => a.repeat = val()?.parse().map_err(|_| "--repeat R")?,
             "--replay-json" => a.replay_json = Some(PathBuf::from(val()?)),
             "--margin" => a.margin = val()?.parse().map_err(|_| "--margin PCT")?,
+            "--compare-buffers" => a.compare_buffers = true,
             _ => return Err(format!("unknown argument {k}\n{USAGE}")),
         }
     }
@@ -445,7 +448,10 @@ fn print_frames(f: &[FrameStat]) {
 }
 
 fn cmd_run(a: &Args) -> Result<i32, String> {
-    let cfg = runtime_config(a.config.as_deref())?;
+    let mut cfg = runtime_config(a.config.as_deref())?;
+    if a.compare_buffers {
+        cfg.gold_buffers = Some(a.trace.clone());
+    }
     for i in 0..a.repeat.max(1) {
         let (frames, last, wall) = runtime_pass(&a.trace, &cfg, a.pace, a.load)?;
         println!(

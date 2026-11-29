@@ -248,6 +248,33 @@ impl<'c> Renderer<'c> {
             .collect()
     }
 
+    /// Batched [`Self::read_back_guest_many`]: reads `ranges` in batches of at most `batch_bytes`
+    /// so staging memory stays bounded when comparing large passes.
+    pub fn read_back_guest_batched(
+        &mut self,
+        ranges: &[(u64, u64)],
+        batch_bytes: u64,
+    ) -> Vec<Option<Vec<u8>>> {
+        let cap = batch_bytes.max(1);
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut first = 0usize;
+        while first < ranges.len() {
+            let mut total = 0u64;
+            let mut last = first;
+            while last < ranges.len() {
+                let bytes = ranges[last].1;
+                if last > first && total.saturating_add(bytes) > cap {
+                    break;
+                }
+                total = total.saturating_add(bytes);
+                last += 1;
+            }
+            out.extend(self.read_back_guest_many(&ranges[first..last]));
+            first = last;
+        }
+        out
+    }
+
     /// Ops waiting in the open unit.
     pub fn pending(&self) -> usize {
         self.lower.pending()

@@ -150,6 +150,10 @@ pub struct Config {
     /// Drive mode, Linux: coherence audit mode at start (0 off, 1 GPU-read set, 2 everything;
     /// option `coherence`).
     pub coherence: u8,
+    /// Offline live-render replay: trace directory carrying `golden/buffers/` for the per-pass
+    /// GPU buffer comparison (`psvi-ffi-replay run --compare-buffers`; the environment's
+    /// `PSVI_RENDER_PASS_BUFFERS` wins). Needs `PSVI_RENDER_ORACLE` for the pass boundaries.
+    pub gold_buffers: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -182,6 +186,7 @@ impl Default for Config {
             drive_batch_max: 32,
             affinity: false,
             coherence: 0,
+            gold_buffers: None,
         }
     }
 }
@@ -234,7 +239,10 @@ impl Runtime {
             // precondition holds.
             match render::from_env().map_err(Error::Config)? {
                 render::RenderSwitch::Off => {}
-                render::RenderSwitch::On(rc) => {
+                render::RenderSwitch::On(mut rc) => {
+                    if rc.gold_buffers.is_none() {
+                        rc.gold_buffers = cfg.gold_buffers.clone();
+                    }
                     if let Err(missing) = render::preflight(&rc) {
                         let msg = format!(
                             "PSVI_RENDER=1: live rendering cannot start; missing: {}",

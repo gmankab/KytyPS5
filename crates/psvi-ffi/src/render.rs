@@ -77,6 +77,11 @@ pub struct RenderConfig {
     pub call_programs: bool,
     /// `PSVI_RENDER_HEAP_MIB`: residency budget of heap textures (default 3072).
     pub heap_mib: u64,
+    /// `PSVI_RENDER_PASS_BUFFERS=<trace dir>` (alias `PSVI_RENDER_GOLD_BUFFERS`; offline replay
+    /// with `PSVI_RENDER_ORACLE`, or `psvi-ffi-replay run --compare-buffers`): after the last op
+    /// of every golden pass with recorded GPU-written buffers the unit is submitted and waited
+    /// for and the pass's ranges are compared with the arena. Off: no extra submit or wait.
+    pub gold_buffers: Option<std::path::PathBuf>,
     /// When the switch was read (screenshot names carry seconds since then).
     pub started: std::time::Instant,
 }
@@ -164,6 +169,10 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         heap: get("PSVI_RENDER_HEAP").as_deref() == Some("1"),
         call_programs: get("PSVI_RENDER_CALL_PROGRAMS").as_deref() == Some("1"),
         heap_mib: num(&get, "PSVI_RENDER_HEAP_MIB", 3072u64, |n| (256..=8192).contains(n))?,
+        gold_buffers: get("PSVI_RENDER_PASS_BUFFERS")
+            .filter(|s| !s.is_empty())
+            .or_else(|| get("PSVI_RENDER_GOLD_BUFFERS").filter(|s| !s.is_empty()))
+            .map(std::path::PathBuf::from),
         started: std::time::Instant::now(),
     }))
 }

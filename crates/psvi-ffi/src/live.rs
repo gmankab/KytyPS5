@@ -742,11 +742,14 @@ struct PassBuffers {
 
 impl PassBuffers {
     fn open(dir: &std::path::Path) -> Result<Self, String> {
-        let trace = psvi_trace::Trace::open(dir).map_err(|e| format!("PSVI_RENDER_PASS_BUFFERS: {e}"))?;
+        let trace = psvi_trace::Trace::open(dir).map_err(|e| format!("PSVI_RENDER_PASS_BUFFERS {}: {e}", dir.display()))?;
         let pb = trace.gold().pass_buffers();
         let mut order: Vec<usize> = (0..pb.len()).filter(|&i| pb[i].last_op >= pb[i].first_op).collect();
         order.sort_by_key(|&i| pb[i].last_op);
         eprintln!("[pass-buffers] {} passes with recorded GPU-written buffers", order.len());
+        if std::env::var_os("PSVI_RENDER_ORACLE").is_none() {
+            eprintln!("[pass-buffers] PSVI_RENDER_ORACLE is not set: without oracle ordinals no pass boundary is seen and nothing is compared");
+        }
         Ok(Self {
             trace,
             order,
@@ -1023,6 +1026,10 @@ impl<'s> LiveRender<'s> {
                 .lower
                 .configure_arena(cfg.arena_persist_mib << 20, cfg.arena_frame_mib << 20);
         }
+        let pass_buffers = match &cfg.gold_buffers {
+            Some(d) => Some(PassBuffers::open(d)?),
+            None => None,
+        };
         Ok(Self {
             ctx,
             host,
@@ -1095,10 +1102,7 @@ impl<'s> LiveRender<'s> {
             cp_retire: std::collections::VecDeque::new(),
             cp_retire_next: None,
             last_seg: 0,
-            pass_buffers: match std::env::var_os("PSVI_RENDER_PASS_BUFFERS") {
-                Some(d) => Some(PassBuffers::open(std::path::Path::new(&d))?),
-                None => None,
-            },
+            pass_buffers,
             toggles: std::env::var_os("PSVI_RENDER_TOGGLE_FILE").map(|p| (p.into(), String::new())),
             assist_frame: Vec::new(),
             writer_log: Vec::new(),
@@ -1128,7 +1132,8 @@ impl<'s> LiveRender<'s> {
                 .iter()
                 .map(|x| (x.address, x.size))
                 .collect();
-            let got = self.renderer.read_back_guest_many(&want);
+            // Batches of at most 64 MiB keep staging memory bounded on large passes.
+            let got = self.renderer.read_back_guest_batched(&want, 64 << 20);
             let pb = self.pass_buffers.as_mut().expect("pass buffers");
             let g = &pb.trace.gold().pass_buffers()[i];
             let (mut cmp, mut same, mut diff, mut missing) = (0u64, 0u64, 0u64, 0u64);
@@ -3142,6 +3147,18 @@ impl RenderSide for LiveRender<'_> {
         } else {
             line
         };
+        let line = match &self.pass_buffers {
+            Some(pb) if pb.compared > 0 => format!(
+                "{line} | pass_buffers passes={}/{} equal={}/{} differ={}{}",
+                pb.next,
+                pb.order.len(),
+                pb.matching,
+                pb.compared,
+                pb.differing,
+                if pb.first.is_some() { " (first differing range with all writers rendered: see [pass-buffers])" } else { "" }
+            ),
+            _ => line,
+        };
         self.last = (
             self.stats.clone(),
             refused.clone(),
@@ -3168,6 +3185,14 @@ impl RenderSide for LiveRender<'_> {
             "pipelines": self.pipes.stats(),
             "call_programs": &self.calls.stats,
             "oracle_guard": self.oracle.as_ref().map(|o| &o.stats),
+            "pass_buffers": self.pass_buffers.as_ref().map(|pb| serde_json::json!({
+                "passes_checked": pb.next,
+                "passes": pb.order.len(),
+                "ranges_compared": pb.compared,
+                "ranges_matching": pb.matching,
+                "ranges_differing": pb.differing,
+                "first": pb.first,
+            })),
             "descriptor_guard": self.renderer.lower.stats.refused.get("descriptor"),
             "heap_slot": self.heap.as_ref().map(|h| h.borrow().stats),
             "heap": self.renderer.lower.heap.as_ref().map(|h| serde_json::json!({
