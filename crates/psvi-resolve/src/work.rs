@@ -877,16 +877,26 @@ impl Shared<'_> {
             let rows = RecordingRows::new(self.rows);
             let mut rheap = RecordingHeap::new(self.heap);
             let mut rrows = RecordingRows::new(self.rows);
+            // Parallel-phase walks read the frozen heap answers; an op whose walk misses one is
+            // redone serially and this walk discarded, like the emulator's lookahead walks
+            // (lookahead.cpp, DecliningImageHeap), which are speculative too: a materialization
+            // failure such a walk hits is not logged (it would name a failure the op never has).
+            let speculative = matches!(self.heap, HeapSource::Frozen(_));
+            let walk_flags = if direct_reads {
+                psvi_shader::WALK_DIRECT_TABLE_READS
+            } else {
+                0
+            } | if self.skip_loads {
+                psvi_shader::WALK_SKIP_LOADS
+            } else {
+                0
+            } | if speculative {
+                psvi_shader::WALK_SPECULATIVE
+            } else {
+                0
+            };
             let input = WalkInput {
-                flags: if direct_reads {
-                    psvi_shader::WALK_DIRECT_TABLE_READS
-                } else {
-                    0
-                } | if self.skip_loads {
-                    psvi_shader::WALK_SKIP_LOADS
-                } else {
-                    0
-                },
+                flags: walk_flags,
                 user_data: &sd.user_data,
                 shader_base: sd.code_addr,
                 memory: if direct_reads {
@@ -1010,6 +1020,29 @@ impl Shared<'_> {
             let out = match walk {
                 Ok(o) => o,
                 Err(e) => {
+                    if relog_failed_walk(speculative && !use_rust, op.serial, true)
+                        && let Some(p) = plan.or_else(|| self.programs.plan(key_hash))
+                    {
+                        // A speculative walk that is not redone: walk again unflagged, so the
+                        // translator logs why it failed (same inputs, same result).
+                        let heap = RecordingHeap::new(self.heap);
+                        let rows = RecordingRows::new(self.rows);
+                        let input = WalkInput {
+                            flags: walk_flags & !psvi_shader::WALK_SPECULATIVE,
+                            user_data: &sd.user_data,
+                            shader_base: sd.code_addr,
+                            memory: if direct_reads {
+                                None
+                            } else {
+                                Some(mem as &dyn GuestReader)
+                            },
+                            workgroup_counts: sd.workgroup_counts,
+                            indirect_args_address: sd.indirect_args,
+                            image_heap: Some(&heap),
+                            heap_rows: Some(&rows),
+                        };
+                        let _ = w.scratch.walk(p, &input);
+                    }
                     op.counters.walk_failed += 1;
                     w.arena.reasons.push(SafeReason::WalkFailed);
                     if self.detail {
@@ -1478,6 +1511,12 @@ impl Shared<'_> {
     }
 }
 
+/// Whether a failed walk is walked again unflagged for the translator's log: only a speculative
+/// (C) walk whose op is not redone serially. A walk the serial post-pass redoes stays quiet.
+fn relog_failed_walk(speculative: bool, redone: bool, failed: bool) -> bool {
+    speculative && !redone && failed
+}
+
 /// Descriptors without a real size: their first 64 MiB (what consumers bind).
 #[inline]
 pub(crate) fn canon_bytes(bytes: u64) -> u64 {
@@ -1648,4 +1687,23 @@ pub(crate) fn plausible_range(address: u64, bytes: u64) -> bool {
         && address
             .checked_add(bytes)
             .is_some_and(|e| e <= GUEST_VA_END)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_failed_speculative_walks_that_stand_are_walked_again() {
+        // Parallel walk that missed a frozen heap answer: redone serially, stays quiet.
+        assert!(!relog_failed_walk(true, true, true));
+        // Parallel walk that failed on its own: walked again for the translator's message.
+        assert!(relog_failed_walk(true, false, true));
+        // Walks that succeeded, and serial (unflagged) walks, which log themselves.
+        assert!(!relog_failed_walk(true, false, false));
+        assert!(!relog_failed_walk(false, false, true));
+        assert!(!relog_failed_walk(false, true, true));
+        // The flag the parallel walks pass is the C interface's speculative walk.
+        assert_eq!(psvi_shader::WALK_SPECULATIVE, 1 << 2);
+    }
 }
