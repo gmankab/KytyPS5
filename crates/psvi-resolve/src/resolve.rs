@@ -32,6 +32,47 @@ impl crate::derive::GuestBytes for MapReader<'_, '_> {
     }
 }
 
+/// [`MapReader`] with whole-page access ([`psvi_guestmap::Pages`]): the walkers read populated
+/// pages in place. [`GuestMap::write`] blocks while it lives (memory must not change during a
+/// batch anyway): create it per batch, never across the map's writes on the same thread.
+pub struct PagedReader<'a, 'c> {
+    pub map: &'a GuestMap<'c>,
+    pages: psvi_guestmap::Pages<'a, 'c>,
+}
+
+impl<'a, 'c> PagedReader<'a, 'c> {
+    pub fn new(map: &'a GuestMap<'c>) -> Self {
+        Self {
+            map,
+            pages: map.pages(),
+        }
+    }
+}
+
+impl GuestReader for PagedReader<'_, '_> {
+    fn read(&self, address: u64, out: &mut [u32]) -> bool {
+        self.map.read_dwords(address, out)
+    }
+}
+
+impl crate::heap::TableReader for PagedReader<'_, '_> {
+    fn read_dwords(&self, address: u64, out: &mut [u32]) -> bool {
+        self.map.read_dwords(address, out)
+    }
+    fn mapped(&self, address: u64, bytes: u64) -> bool {
+        MapReader(self.map).mapped(address, bytes)
+    }
+}
+
+impl crate::derive::GuestBytes for PagedReader<'_, '_> {
+    fn read(&self, address: u64, out: &mut [u8]) -> bool {
+        self.map.read(address, out)
+    }
+    fn page(&self, page: u64) -> Option<&[u32; 1024]> {
+        self.pages.page(page)
+    }
+}
+
 /// Inputs of one stage walk.
 #[derive(Clone, Copy, Debug)]
 pub struct StageRequest<'a> {

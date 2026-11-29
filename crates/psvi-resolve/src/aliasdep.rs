@@ -207,7 +207,8 @@ impl AliasReport {
         // (writer kind, reader kind) -> granules; (writer op, writer addr, reader op, reader addr)
         // -> granules.
         let mut kinds: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
-        let mut flows: std::collections::BTreeMap<(u32, &str, u32, &str), (usize, u64, u64)> =
+        type Flow<'k> = (u32, &'k str, u32, &'k str);
+        let mut flows: std::collections::BTreeMap<Flow<'_>, (usize, u64, u64)> =
             Default::default();
         for s in self.granules.values() {
             if s.len() == 1 {

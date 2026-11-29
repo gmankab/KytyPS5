@@ -162,6 +162,86 @@ impl GpuDirty {
         }
     }
 
+    /// The canonical pieces `(start, bytes)` that [`Self::add_clipped`] would insert for a guest
+    /// range, appended to `out` (zero-length pieces left out), without changing the set.
+    pub fn clipped_pieces(
+        aliases: Option<&AliasMap>,
+        start: u64,
+        bytes: u64,
+        holes: &[(u64, u64)],
+        out: &mut Vec<(u64, u64)>,
+    ) {
+        let one = |s: u64, n: u64, out: &mut Vec<(u64, u64)>| match aliases {
+            Some(m) if m.may_alias(s, n) => {
+                let k = out.len();
+                m.canonical(s, n, out);
+                let mut j = k;
+                for i in k..out.len() {
+                    if out[i].1 != 0 {
+                        out[j] = out[i];
+                        j += 1;
+                    }
+                }
+                out.truncate(j);
+            }
+            _ => {
+                if n != 0 {
+                    out.push((s, n));
+                }
+            }
+        };
+        let end = start.saturating_add(bytes);
+        if holes.iter().all(|&(a, b)| b <= start || a >= end) {
+            one(start, bytes, out);
+            return;
+        }
+        let mut parts = vec![(start, end)];
+        for &(a, b) in holes {
+            let mut next = Vec::with_capacity(parts.len() + 1);
+            for (s, e) in parts {
+                if b <= s || a >= e {
+                    next.push((s, e));
+                    continue;
+                }
+                if s < a {
+                    next.push((s, a));
+                }
+                if b < e {
+                    next.push((b, e));
+                }
+            }
+            parts = next;
+        }
+        for (s, e) in parts {
+            one(s, e - s, out);
+        }
+    }
+
+    /// Inserts a canonical range as it is (no translation; see [`Self::clipped_pieces`]).
+    pub fn add_canonical(&mut self, start: u64, bytes: u64) {
+        self.raw_add(start, bytes);
+    }
+
+    /// Any byte of the canonical range `[start, start + bytes)` in the set (no translation)?
+    pub fn overlaps_canonical(&self, start: u64, bytes: u64) -> bool {
+        !self.ranges.is_empty() && self.raw_overlaps(start, bytes)
+    }
+
+    /// [`Self::overlaps`] with a caller-provided scratch vector (no allocation in aliased memory).
+    pub fn overlaps_with(&self, start: u64, bytes: u64, scratch: &mut Vec<(u64, u64)>) -> bool {
+        if self.ranges.is_empty() {
+            return false;
+        }
+        match &self.aliases {
+            Some(m) if m.may_alias(start, bytes) => {
+                scratch.clear();
+                m.canonical(start, bytes, scratch);
+                scratch.iter().any(|&(a, n)| self.raw_overlaps(a, n))
+            }
+            _ => self.raw_overlaps(start, bytes),
+        }
+    }
+
     /// Any byte of `[start, start + bytes)` GPU-written?
     pub fn overlaps(&self, start: u64, bytes: u64) -> bool {
         if self.ranges.is_empty() {

@@ -27,7 +27,10 @@ use crate::heap::{HeapAnswers, HeapSource, RowSource, RowState, Tables, heap_key
 use crate::output::{self as old};
 use crate::programs::Programs;
 use crate::regs::{RegFile, SnapshotStore};
-use crate::work::{CallLinker, Item, Shared, StageDetail, StageMemory, Worker, ZeroCheck};
+use crate::post::{Emit, View, WriteIndex};
+use crate::work::{
+    CallLinker, Item, PostFacts, Shared, StageDetail, StageMemory, Worker, ZeroCheck,
+};
 use psvi_ir::resolved::{GuestAccess, IndirectArgs, ResolvedKind, ResolvedSegment, ShaderWork};
 use psvi_ir::{Op, OpId, SegmentOutput, SnapshotId, Span32, UserDataRef};
 use psvi_shader::{Plan, ProgramKey};
@@ -215,6 +218,10 @@ pub struct ResolveStage<'p> {
     detail: bool,
     /// Called with "enable" / "disable" around each post-pass (measurement hook).
     pub post_pass_hook: Option<fn(&str)>,
+    /// With [`Self::post_pass_hook`]: count only the serial parts of the restructured
+    /// post-pass (sweep, write index, GPU-written set update, the final concatenation of the
+    /// per-thread segments), not the output work done on the calling thread or the workers.
+    pub post_hook_serial_only: bool,
     /// Guest ranges no shader writes (memory class A of ARCHITECTURE §7: the command-chunk
     /// pool, whose released bytes the GPU only reads; title facts handed in by the host).
     /// Shader write ranges are clipped against them before they enter the GPU-written set, so
@@ -229,6 +236,14 @@ pub struct ResolveStage<'p> {
     /// CPU-owned pages are keyed canonically, and the output carries canonical ranges / bases.
     aliases: Option<Arc<psvi_ir::alias::AliasMap>>,
     canon_scratch: Vec<(u64, u64)>,
+    /// Use the serial post-pass of earlier versions for every batch (`PSVI_RESOLVE_SERIAL_POST=1`
+    /// at construction; reference for the restructured one, which detail / legacy / write-log
+    /// batches use anyway).
+    pub serial_post: bool,
+    /// The current batch uses the restructured post-pass (facts from the parallel phase).
+    fast_post: bool,
+    windex: WriteIndex,
+    locals: Vec<ResolvedSegment>,
 }
 
 impl<'p> ResolveStage<'p> {
@@ -258,11 +273,16 @@ impl<'p> ResolveStage<'p> {
             last_frame: None,
             detail: false,
             post_pass_hook: None,
+            post_hook_serial_only: false,
             cpu_only: Vec::new(),
             write_log: None,
             dep_log: Vec::new(),
             aliases: None,
             canon_scratch: Vec::new(),
+            serial_post: std::env::var_os("PSVI_RESOLVE_SERIAL_POST").is_some(),
+            fast_post: false,
+            windex: WriteIndex::default(),
+            locals: Vec::new(),
         })
     }
 
@@ -505,6 +525,8 @@ impl<'p> ResolveStage<'p> {
         let threads = threads.min(self.workers.len().saturating_sub(1)).max(1);
         let detail = self.verify || legacy.is_some();
         self.detail = detail;
+        let fast_post = !detail && self.write_log.is_none() && !self.serial_post;
+        self.fast_post = fast_post;
         let t_par = std::time::Instant::now();
         // ---- parallel phase (workers 0..threads; the last worker is kept for serial redos) ----
         let heap_answers = &self.heap_answers;
@@ -521,13 +543,25 @@ impl<'p> ResolveStage<'p> {
             direct_reads: self.direct_reads,
             skip_loads: self.skip_loads,
             walk: self.walk,
+            post: fast_post.then(|| PostFacts {
+                aliases: self.aliases.as_deref(),
+                dirty: &self.dirty,
+                gpu_pages: self.gpu_pages.as_ref(),
+                cpu_only: &self.cpu_only,
+            }),
         };
         for w in self.workers.iter_mut() {
             w.heap_ns = 0;
         }
-        let (par, _serial) = self.workers.split_at_mut(threads);
+        let (par, serial) = self.workers.split_at_mut(threads);
         for w in par.iter_mut() {
             w.clear();
+        }
+        if fast_post {
+            // Serial redos stay referenced until the output phase.
+            if let Some(w) = serial.first_mut() {
+                w.clear();
+            }
         }
         if threads == 1 {
             let w = &mut par[0];
@@ -570,6 +604,14 @@ impl<'p> ResolveStage<'p> {
             }
         }
         let mut results = Vec::with_capacity(items.len());
+        if fast_post {
+            self.post_fast(mem, items, &at, threads, out, &mut results);
+            self.phase_ns[1] += t_post.elapsed().as_nanos() as u64;
+            if let Some(h) = self.post_pass_hook {
+                h("disable");
+            }
+            return results;
+        }
         for (k, it) in items.iter().enumerate() {
             let (wi, oi) = at[k];
             results.push(self.commit(
@@ -588,6 +630,232 @@ impl<'p> ResolveStage<'p> {
             h("disable");
         }
         results
+    }
+
+    /// The restructured post-pass: a serial sweep in item order over compact per-op facts
+    /// (zero work, heap / row replay and serial redos, code hashes, CPU-owned pages, the list
+    /// of emitted writes), then GPU dependence and the output in parallel.
+    fn post_fast(
+        &mut self,
+        mem: &dyn StageMemory,
+        items: &[Item<'_>],
+        at: &[(u16, u32)],
+        threads: usize,
+        out: &mut ResolvedSegment,
+        results: &mut Vec<OpResult>,
+    ) {
+        let mut emits: Vec<Emit> = Vec::with_capacity(items.len());
+        let mut bw: Vec<(u64, u64, u32)> = Vec::new();
+        let mut zw = ZeroWork::default();
+        for (k, it) in items.iter().enumerate() {
+            let (wi, oi) = at[k];
+            let r = self.sweep_one(mem, it, k as u32, wi as usize, oi as usize, threads, &mut emits, &mut bw, &mut zw);
+            results.push(r);
+        }
+        let mut ix = std::mem::take(&mut self.windex);
+        ix.build(&bw);
+        let dirty = &mut self.dirty;
+        ix.union(|a, b| dirty.add_canonical(a, b - a));
+        let hook = self.post_pass_hook.filter(|_| self.post_hook_serial_only);
+        if let Some(h) = hook {
+            h("disable");
+        }
+        let mut locals = std::mem::take(&mut self.locals);
+        let views: Vec<View<'_>> = self.workers[..=threads.min(self.workers.len() - 1)]
+            .iter()
+            .map(|w| View {
+                arena: &w.arena,
+                ops: &w.ops,
+                marks: &w.marks,
+                loads: &w.loads,
+                load_flags: &w.load_flags,
+                canon: &w.canon,
+                bases: &w.bases,
+            })
+            .collect();
+        let aliases = self.aliases.as_deref();
+        let dependent = output_phase(
+            &views,
+            &emits,
+            &ix,
+            aliases,
+            threads,
+            out,
+            results,
+            &mut locals,
+            hook,
+        );
+        drop(views);
+        self.counters.gpu_dependent += dependent;
+        self.windex = ix;
+        self.locals = locals;
+    }
+
+    /// One op of the serial sweep (see [`Self::post_fast`]).
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_one(
+        &mut self,
+        mem: &dyn StageMemory,
+        it: &Item<'_>,
+        k: u32,
+        mut wi: usize,
+        mut oi: usize,
+        threads: usize,
+        emits: &mut Vec<Emit>,
+        bw: &mut Vec<(u64, u64, u32)>,
+        zw: &mut ZeroWork,
+    ) -> OpResult {
+        let res = OpResult::default();
+        self.age_to(it.id.frame);
+        let serial_w = threads;
+        if wi >= threads {
+            self.redo(mem, it, k, serial_w);
+            wi = serial_w;
+            oi = self.workers[wi].ops.len() - 1;
+        } else if self.workers[wi].ops[oi].serial {
+            if self.zero_work_batch(self.workers[wi].ops[oi].zero, bw, zw) {
+                self.counters.zero_work += 1;
+                return res;
+            }
+            self.counters.serial_calls += u64::from(self.workers[wi].ops[oi].stages.is_empty());
+            self.counters.serial_unknown += u64::from(!self.workers[wi].ops[oi].stages.is_empty());
+            self.heap_state().begin_draw();
+            self.counters.ops += 1;
+            self.redo(mem, it, k, serial_w);
+            let oi = self.workers[serial_w].ops.len() - 1;
+            return self.note_emit(it, k, serial_w, oi, emits, bw, res);
+        }
+        if self.zero_work_batch(self.workers[wi].ops[oi].zero, bw, zw) {
+            self.counters.zero_work += 1;
+            return res;
+        }
+        self.heap_state().begin_draw();
+        self.counters.ops += 1;
+        let mut same = true;
+        {
+            let w = &self.workers[wi];
+            let o = &w.ops[oi];
+            if !o.heap.is_empty() {
+                let heap = self.heap.get_mut().unwrap_or_else(|e| e.into_inner());
+                for e in o.heap.get(&w.heap_log) {
+                    let real = heap
+                        .acquire(&e.request, &Tables(mem))
+                        .map(|a| ((a.slot_count, a.kinds), a.slots));
+                    if let Some(a) = &real {
+                        self.heap_answers.insert(heap_key(&e.request), a.clone());
+                    }
+                    if !same_answer(real.as_ref().map(|r| &r.0), e.answer.as_ref())
+                        || real.as_ref().is_some_and(|r| r.1 != e.slots)
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same && !o.rows.is_empty() {
+                let rows = self.rows.get_mut().unwrap_or_else(|e| e.into_inner());
+                for e in o.rows.get(&w.row_log) {
+                    if Some(rows.acquire(e.shader, e.source, e.count)) != e.first {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !same {
+            self.counters.serial_mismatch += 1;
+            self.redo(mem, it, k, serial_w);
+            wi = serial_w;
+            oi = self.workers[wi].ops.len() - 1;
+        }
+        self.note_emit(it, k, wi, oi, emits, bw, res)
+    }
+
+    /// The serial bookkeeping of an emitted op (code hashes, counters, CPU-owned pages, its
+    /// writes in emission order).
+    #[allow(clippy::too_many_arguments)]
+    fn note_emit(
+        &mut self,
+        it: &Item<'_>,
+        k: u32,
+        wi: usize,
+        oi: usize,
+        emits: &mut Vec<Emit>,
+        bw: &mut Vec<(u64, u64, u32)>,
+        mut res: OpResult,
+    ) -> OpResult {
+        let w = &mut self.workers[wi];
+        let o = &mut w.ops[oi];
+        for &(a, h) in o.hashes.get(&w.hashes) {
+            self.hashes.entry(a).or_insert(h);
+        }
+        let c = &mut self.counters;
+        c.stages += u64::from(o.counters.stages);
+        c.no_program += u64::from(o.counters.no_program);
+        c.walk_failed += u64::from(o.counters.walk_failed);
+        c.live_links += u64::from(o.counters.live_links);
+        c.rust_walks += u64::from(o.counters.rust_walks);
+        c.rust_fallback += u64::from(o.counters.rust_fallback);
+        c.verify_compared += u64::from(o.counters.verify_compared);
+        c.verify_diffs += u64::from(o.counters.verify_diffs);
+        res.derive_error = o.derive_error.take();
+        res.checks = o.checks;
+        if o.pt_write {
+            self.cpu_owned.clear();
+        }
+        let order = emits.len() as u32;
+        for &(a, n) in o.cwrites.get(&w.cwrites) {
+            bw.push((a, a + n, order));
+        }
+        res.out = Some(order);
+        emits.push(Emit {
+            item: k,
+            wi: wi as u16,
+            oi: oi as u32,
+            order,
+            id: it.id,
+            packet: it.packet,
+            snapshot: it.snapshot,
+        });
+        res
+    }
+
+    /// [`Self::zero_work`] inside the restructured sweep: the GPU-written set is the one of the
+    /// batch start plus the writes of the ops emitted so far (fed into `zw` on demand).
+    fn zero_work_batch(&mut self, z: ZeroCheck, bw: &[(u64, u64, u32)], zw: &mut ZeroWork) -> bool {
+        match z {
+            ZeroCheck::Works => false,
+            ZeroCheck::Always => true,
+            ZeroCheck::Args { address, ok, zero } => {
+                if !(ok && zero) {
+                    return false;
+                }
+                for &(a, b, _) in &bw[zw.fed..] {
+                    zw.set.add_canonical(a, b - a);
+                }
+                zw.fed = bw.len();
+                let in_batch = !zw.set.is_empty() && {
+                    self.canon_scratch.clear();
+                    match &self.aliases {
+                        Some(m) => m.canonical(address, 12, &mut self.canon_scratch),
+                        None => self.canon_scratch.push((address, 12)),
+                    }
+                    self.canon_scratch
+                        .iter()
+                        .any(|&(a, n)| zw.set.overlaps_canonical(a, n))
+                };
+                let known = !self.dirty.overlaps(address, 12)
+                    && !in_batch
+                    && self.cpu_owned.contains(&self.canon_page(address & !0xfff))
+                    && self
+                        .cpu_owned
+                        .contains(&self.canon_page((address + 11) & !0xfff));
+                if !known {
+                    self.counters.zero_work_unknown += 1;
+                }
+                known
+            }
+        }
     }
 
     /// Image-heap ageing at frame boundaries (`OpId::frame`, the scan's flip-based frame):
@@ -721,9 +989,15 @@ impl<'p> ResolveStage<'p> {
             direct_reads: self.direct_reads,
             skip_loads: self.skip_loads,
             walk: self.walk,
+            post: self.fast_post.then(|| PostFacts {
+                aliases: self.aliases.as_deref(),
+                dirty: &self.dirty,
+                gpu_pages: self.gpu_pages.as_ref(),
+                cpu_only: &self.cpu_only,
+            }),
         };
         let worker = &mut self.workers[w];
-        if worker.ops.len() > 4096 {
+        if !self.fast_post && worker.ops.len() > 4096 {
             worker.clear();
         }
         shared.resolve(worker, mem, it, k, Some(&mut calls));
@@ -1067,6 +1341,116 @@ impl<'p> ResolveStage<'p> {
         outcome.segment = Some(seg);
         outcome
     }
+}
+
+/// The batch's writes as fed to the zero-work decisions so far.
+#[derive(Default)]
+struct ZeroWork {
+    set: GpuDirty,
+    fed: usize,
+}
+
+/// Emitted ops below this count are output on the calling thread.
+const PARALLEL_OUTPUT_MIN: usize = 512;
+
+/// GPU dependence and output of the emitted ops (in parallel for large batches: per-thread
+/// segments, rebased and appended in order). Returns the number of GPU-dependent ops.
+#[allow(clippy::too_many_arguments)]
+fn output_phase(
+    views: &[View<'_>],
+    emits: &[Emit],
+    ix: &WriteIndex,
+    aliases: Option<&psvi_ir::alias::AliasMap>,
+    threads: usize,
+    out: &mut ResolvedSegment,
+    results: &mut [OpResult],
+    locals: &mut Vec<ResolvedSegment>,
+    hook: Option<fn(&str)>,
+) -> u64 {
+    let generation = aliases.map(|m| m.generation());
+    let uploads_len = out.uploads.len() as u32;
+    let base_ops = out.ops.len() as u32;
+    let run = |dst: &mut ResolvedSegment, emits: &[Emit], results: &mut [OpResult], first: u32| {
+        let mut scratch = Vec::new();
+        let mut n = 0u64;
+        for e in emits {
+            let v = &views[e.wi as usize];
+            let o = &v.ops[e.oi as usize];
+            let r = &mut results[(e.item - first) as usize];
+            r.out = Some(base_ops + e.order);
+            let dep = crate::post::gpu_dependence(
+                v,
+                o,
+                e.order,
+                ix,
+                aliases,
+                &mut scratch,
+                Some(&mut r.gpu_loads),
+            );
+            n += u64::from(dep);
+            crate::post::emit_op(dst, v, o, e, dep, generation, uploads_len);
+        }
+        n
+    };
+    let t = threads.max(1);
+    if t == 1 || emits.len() < PARALLEL_OUTPUT_MIN {
+        return run(out, emits, results, 0);
+    }
+    while locals.len() < t {
+        locals.push(ResolvedSegment::default());
+    }
+    // Contiguous chunks of emitted ops; each owns the results of its item range.
+    let per = emits.len().div_ceil(t);
+    let mut jobs = Vec::with_capacity(t);
+    let mut rest: &mut [OpResult] = results;
+    let mut first = 0u32;
+    for (c, chunk) in emits.chunks(per).enumerate() {
+        let end = emits
+            .get((c + 1) * per)
+            .map_or(first as usize + rest.len(), |e| e.item as usize);
+        let (mine, tail) = rest.split_at_mut(end - first as usize);
+        jobs.push((chunk, mine, first));
+        rest = tail;
+        first = end as u32;
+    }
+    let mut dependent = 0u64;
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = jobs
+            .into_iter()
+            .zip(locals.iter_mut())
+            .map(|((chunk, mine, first), local)| {
+                sc.spawn(move || {
+                    local.clear();
+                    run(local, chunk, mine, first)
+                })
+            })
+            .collect();
+        for h in hs {
+            dependent += h.join().unwrap_or(0);
+        }
+    });
+    let used = emits.len().div_ceil(per);
+    let mut bases = Vec::with_capacity(used);
+    let mut b = crate::post::Bases::of(out);
+    for l in &locals[..used] {
+        bases.push(b);
+        b = b.plus(crate::post::Bases::of(l));
+    }
+    std::thread::scope(|sc| {
+        for (l, b) in locals[..used].iter_mut().zip(&bases) {
+            sc.spawn(move || crate::post::rebase(l, b));
+        }
+    });
+    if let Some(h) = hook {
+        h("enable");
+    }
+    for l in &locals[..used] {
+        crate::post::append_segment(out, l);
+    }
+    if let Some(g) = generation {
+        out.alias_generation = g;
+    }
+    dependent
 }
 
 fn legacy_access(g: &GuestAccess, slot: u8, dirty: &GpuDirty) -> old::GuestAccess {

@@ -139,6 +139,12 @@ pub struct ShaderMapping {
 /// Guest memory for the derivation (shader code, headers, vertex tables).
 pub trait GuestBytes {
     fn read(&self, address: u64, out: &mut [u8]) -> bool;
+    /// Optional fast path: the 4 KiB page at `page` (page-aligned) as little-endian dwords,
+    /// unchanged for as long as the borrow lives (the walkers read it in place instead of
+    /// copying lines). Default: none (reads go through [`Self::read`]).
+    fn page(&self, _page: u64) -> Option<&[u32; 1024]> {
+        None
+    }
 }
 
 /// Shader registrations and the code hashes computed from guest memory (once per shader).

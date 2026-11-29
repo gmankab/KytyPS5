@@ -43,7 +43,7 @@
 use psvi_capture::{Call, Capture, format::iter_pages};
 pub use psvi_ir::alias::{AliasMap, AliasStats, PhysMapping};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 pub const PAGE: u64 = 4096;
@@ -176,7 +176,37 @@ pub struct GuestMap<'c> {
     /// Writes made through [`GuestMap::write`] (the command processor's memory writes), per page:
     /// (offset, bytes) in order; re-applied when a page is refilled.
     overlay: Mutex<Overlay>,
+    /// Held shared by every [`Pages`] guard and exclusively by [`GuestMap::write`]: populated
+    /// pages do not change while a guard lives (the other mutators take `&mut self`).
+    pages_lock: RwLock<()>,
     pub stats: Stats,
+}
+
+/// Read access to whole populated pages as dwords, without copying ([`GuestMap::pages`]).
+///
+/// While a guard lives, [`GuestMap::write`] blocks (do not call it on a thread that holds a
+/// guard), and [`GuestMap::advance`] / [`GuestMap::invalidate_all`] cannot run (`&mut self`), so
+/// the bytes behind every page handed out stay unchanged for the guard's lifetime.
+pub struct Pages<'m, 'c> {
+    map: &'m GuestMap<'c>,
+    _shared: RwLockReadGuard<'m, ()>,
+}
+
+impl Pages<'_, '_> {
+    /// The 4 KiB page holding `addr` as 1024 little-endian dwords (host byte order on
+    /// little-endian hosts; `None` on other hosts), populating it first. `None` outside the map.
+    #[inline]
+    pub fn page(&self, addr: u64) -> Option<&[u32; 1024]> {
+        if cfg!(not(target_endian = "little")) || !self.map.ensure(addr) {
+            return None;
+        }
+        os::page_ref(addr & !(PAGE - 1))
+    }
+
+    /// The map the guard reads.
+    pub fn map(&self) -> &GuestMap<'_> {
+        self.map
+    }
 }
 
 impl std::fmt::Debug for GuestMap<'_> {
@@ -248,6 +278,7 @@ impl<'c> GuestMap<'c> {
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             aliases: Aliases::new(cap),
             overlay: Mutex::new(std::collections::HashMap::new()),
+            pages_lock: RwLock::new(()),
             stats: Stats::default(),
         };
         // Map one by one so Drop unmaps exactly what was mapped.
@@ -383,11 +414,21 @@ impl<'c> GuestMap<'c> {
         true
     }
 
+    /// Whole-page read access without copies, for as long as the guard lives (see [`Pages`]).
+    pub fn pages(&self) -> Pages<'_, 'c> {
+        Pages {
+            map: self,
+            _shared: self.pages_lock.read().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
     /// Writes guest bytes (the command processor's memory writes: WRITE_DATA, DMA_DATA, labels).
     /// The bytes survive refills; a later CPU memory record of the page (see
     /// [`GuestMap::advance`]) drops them. Must not run concurrently with walks reading the same
-    /// bytes. Returns false if any byte lies outside the map (those bytes are dropped).
+    /// bytes; blocks while a [`Pages`] guard lives. Returns false if any byte lies outside the
+    /// map (those bytes are dropped).
     pub fn write(&self, addr: u64, data: &[u8]) -> bool {
+        let _excl = self.pages_lock.write().unwrap_or_else(|e| e.into_inner());
         let mut done = 0usize;
         let mut ok = true;
         while done < data.len() {
@@ -606,6 +647,17 @@ mod os {
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) }
     }
 
+    /// A populated page of the mapping as dwords.
+    pub fn page_ref<'a>(page: u64) -> Option<&'a [u32; 1024]> {
+        // SAFETY: the caller (`Pages::page`) checked that `page` is a populated, page-aligned
+        // (so 4-byte aligned) page of a live read-write reservation of the map, borrowed for 'a
+        // through a `Pages` guard: the reservation is unmapped / discarded only under `&mut`
+        // (Drop, `invalidate_all`, `advance`), the only `&self` writer (`write`) is excluded by
+        // the guard's shared lock, and population writes only unpopulated pages. Every bit
+        // pattern is a valid u32.
+        Some(unsafe { &*(page as *const [u32; 1024]) })
+    }
+
     /// Drops the pages' contents (they read as zero again; RSS freed).
     pub fn release(start: u64, len: u64) {
         // SAFETY: the range is our reservation; MADV_DONTNEED on private anonymous memory only
@@ -636,6 +688,9 @@ mod os {
         out.fill(0)
     }
     pub fn write_bytes(_addr: u64, _data: &[u8]) {}
+    pub fn page_ref<'a>(_page: u64) -> Option<&'a [u32; 1024]> {
+        None
+    }
     pub fn release(_start: u64, _len: u64) {}
     pub fn unmap(_start: u64, _len: u64) {}
 }
@@ -738,6 +793,13 @@ mod tests {
         m.invalidate_all();
         assert_eq!(m.guard_load(base + 4096 + 4), Some(0xabcd_ef01));
         assert!(!m.write(0x20, &[1]));
+        {
+            let p = m.pages();
+            let pg = p.page(base + 4096 + 100).unwrap();
+            assert_eq!(pg[1], 0xabcd_ef01);
+            assert_eq!(pg[0], 0x0707_0707);
+            assert!(p.page(0x20).is_none());
+        }
         // Concurrent population of the same pages from many threads.
         m.invalidate_all();
         std::thread::scope(|sc| {

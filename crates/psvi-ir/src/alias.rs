@@ -43,6 +43,10 @@ struct Window {
     hi: u64,
     /// Per granule: canonical address of the granule (its own address when not aliased).
     home: Vec<u64>,
+    /// Per granule: end (granule index, exclusive) of the run of granules from it on whose homes
+    /// stay contiguous (`home[j + 1] == home[j] + granule`): a range is translated per run, not
+    /// per granule.
+    run_end: Vec<u32>,
 }
 
 /// Guest address -> canonical address of the same memory (see the module docs).
@@ -178,12 +182,15 @@ impl AliasMap {
         let g = 1u64 << self.shift;
         let mut a = addr;
         while a < end {
-            // Next stop: the end of this granule inside a window, or the next window start.
+            // Next stop: the end of this run of contiguous homes inside a window, or the next
+            // window start.
             let (c, stop) = match self.window_at_or_after(a) {
                 Some(w) if w.lo <= a => {
                     let i = ((a - w.lo) >> self.shift) as usize;
-                    let gend = ((a >> self.shift) + 1)
-                        .checked_shl(self.shift)
+                    let rend = w.run_end.get(i).map_or(i + 1, |&e| e as usize);
+                    let gend = w
+                        .lo
+                        .checked_add((rend as u64) << self.shift)
                         .filter(|&x| x > a)
                         .unwrap_or(end);
                     (w.home[i] | (a & (g - 1)), gend.min(end))
@@ -348,7 +355,19 @@ impl AliasMap {
                     lo: v,
                     hi: v + g,
                     home: vec![h],
+                    run_end: Vec::new(),
                 }),
+            }
+        }
+        for w in &mut self.windows {
+            let n = w.home.len();
+            w.run_end = vec![0; n];
+            let mut end = n as u32;
+            for i in (0..n).rev() {
+                if i + 1 < n && w.home[i].checked_add(g) != Some(w.home[i + 1]) {
+                    end = i as u32 + 1;
+                }
+                w.run_end[i] = end;
             }
         }
         self.shift = shift;
@@ -425,6 +444,50 @@ mod tests {
         let s = m.stats();
         assert_eq!(s.alias_sets, 2);
         assert_eq!(s.aliased_granules, 5);
+    }
+
+    /// Byte-by-granule reference of `canonical` (piece per granule, merged when contiguous).
+    fn naive(m: &AliasMap, a: u64, n: u64) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let end = a + n;
+        let step = 0x1000u64;
+        let mut x = a;
+        while x < end {
+            let stop = ((x / step) + 1) * step;
+            let stop = stop.min(end);
+            let c = m.canonical_addr(x);
+            match out.last_mut() {
+                Some(l) if l.0 + l.1 == c => l.1 += stop - x,
+                _ => out.push((c, stop - x)),
+            }
+            x = stop;
+        }
+        out
+    }
+
+    #[test]
+    fn runs_match_the_per_granule_translation() {
+        // Contiguous homes, a reversed pair, identity fill inside a window, two windows.
+        let m = AliasMap::from_mappings([
+            pm(0xfb00_0000, 4 * G, 0x100 * G),
+            pm(0xfc00_0000, 2 * G, 0x101 * G),
+            pm(0xfc00_0000 + 2 * G, G, 0x100 * G),
+            pm(0xfc00_0000 + 5 * G, 3 * G, 0x100 * G),
+            pm(0xfe00_0000, G, 0x103 * G),
+        ]);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..4000 {
+            let base = [0xfaff_0000u64, 0xfb00_0000, 0xfc00_0000, 0xfdff_0000][(next() % 4) as usize];
+            let a = base + (next() % (12 * G)) / 4 * 4;
+            let n = 1 + next() % (16 * G);
+            assert_eq!(canon(&m, a, n), naive(&m, a, n), "{a:#x}+{n:#x}");
+        }
     }
 
     #[test]

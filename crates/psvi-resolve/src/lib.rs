@@ -15,6 +15,7 @@ pub mod draw_state;
 pub mod heap;
 pub mod merge;
 pub mod oracle;
+pub mod post;
 pub mod output;
 pub mod programs;
 pub mod regs;

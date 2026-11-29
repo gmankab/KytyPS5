@@ -1496,7 +1496,8 @@ fn scale(
     stage.direct_reads = cfg.direct_stage_timing;
     stage.skip_loads = std::env::var_os("PSVI_SKIP_LOADS").is_some();
     let mut all_same = true;
-    let reader = MapReader(map);
+    // Whole-page reads in place (the walkers' page fast path); the map is not written here.
+    let reader = crate::resolve::PagedReader::new(map);
     let idx: Vec<usize> = (0..ops.len())
         .filter(|&i| ops[i].frame.unwrap_or(0) == tf)
         .collect();
@@ -1505,7 +1506,7 @@ fn scale(
     // One pass: pre-pass (items), parallel phase + post-pass (resolve_items).
     let pass = |stage: &mut ResolveStage<'_>,
                 out: &mut psvi_ir::resolved::ResolvedSegment|
-     -> (Duration, Duration) {
+     -> (Duration, Duration, u64) {
         out.clear();
         let t = Instant::now();
         let items: Vec<crate::work::Item<'_>> = idx
@@ -1525,15 +1526,42 @@ fn scale(
             })
             .collect();
         let pre = t.elapsed();
-        let _ = stage.resolve_items(&reader, &items, out);
-        (t.elapsed(), pre)
+        let res = stage.resolve_items(&reader, &items, out);
+        let el = t.elapsed();
+        // Digest of the per-op results beyond the segment (output index, checks, derive
+        // errors, the GPU loads of dependent ops).
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for r in &res {
+            use std::hash::Hash;
+            r.out.hash(&mut h);
+            r.checks.hash(&mut h);
+            format!("{:?}", r.derive_error).hash(&mut h);
+            for g in &r.gpu_loads {
+                (g.address, g.bytes).hash(&mut h);
+            }
+        }
+        (el, pre, std::hash::Hasher::finish(&h))
     };
     // Warm until the state repeats (GPU-written set, heap state), then take the reference.
     stage.threads = 1;
     let mut reference = psvi_ir::resolved::ResolvedSegment::default();
     pass(stage, &mut reference);
     pass(stage, &mut reference);
-    pass(stage, &mut out);
+    let ref_digest = pass(stage, &mut out).2;
+    {
+        // The serial post-pass of earlier versions must give the same bytes and results.
+        let keep = stage.serial_post;
+        stage.serial_post = true;
+        let mut old = psvi_ir::resolved::ResolvedSegment::default();
+        let d = pass(stage, &mut old).2;
+        stage.serial_post = keep;
+        println!(
+            "  serial (reference) post-pass: output identical {}, per-op results identical {}",
+            old == reference,
+            d == ref_digest
+        );
+        all_same &= old == reference && d == ref_digest;
+    }
     println!(
         "  output per op: {:.0} spec bytes, {:.0} words, {:.1} accesses ({} B each), {:.1} stages ({} B each), {:.1} images ({} B each)",
         out.bytes.len() as f64 / idx.len().max(1) as f64,
@@ -1593,6 +1621,8 @@ fn scale(
             .unwrap_or(1usize)
             == n
             && std::env::var_os("PSVI_PERF_POST").is_none();
+        stage.post_hook_serial_only =
+            std::env::var("PSVI_PERF_POST").is_ok_and(|v| v == "serial");
         stage.post_pass_hook = (std::env::var_os("PSVI_PERF_POST").is_some()
             && std::env::var("PSVI_PERF_N")
                 .ok()
@@ -1604,11 +1634,11 @@ fn scale(
             if counted {
                 perf_ctl("enable");
             }
-            let (e, pre) = pass(stage, &mut out);
+            let (e, pre, d) = pass(stage, &mut out);
             if counted {
                 perf_ctl("disable");
             }
-            same &= out == reference;
+            same &= out == reference && d == ref_digest;
             all_same &= same;
             if e < best {
                 best = e;

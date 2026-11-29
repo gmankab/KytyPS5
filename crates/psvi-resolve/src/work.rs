@@ -85,6 +85,28 @@ pub struct Shared<'a> {
     pub skip_loads: bool,
     /// Which walker runs (`PSVI_WALK`).
     pub walk: WalkMode,
+    /// Post-pass facts computed per op in the parallel phase ([`PostFacts`]); `None`: the
+    /// post-pass computes everything itself (detail / legacy / diagnostic batches).
+    pub post: Option<PostFacts<'a>>,
+}
+
+/// Read-only state of the batch start that the per-op post-pass facts are computed from: the
+/// memory identity, the GPU-written set as of the batch start, the GPU-page filter and the
+/// CPU-only ranges (write clipping).
+#[derive(Clone, Copy)]
+pub struct PostFacts<'a> {
+    pub aliases: Option<&'a psvi_ir::alias::AliasMap>,
+    pub dirty: &'a crate::dirty::GpuDirty,
+    pub gpu_pages: Option<&'a rustc_hash::FxHashSet<u64>>,
+    pub cpu_only: &'a [(u64, u64)],
+}
+
+/// Load flags ([`Worker::load_flags`], one per load range).
+pub mod load_flag {
+    /// The load touches a page the GPU-page filter names (always set without a filter).
+    pub const IN_GPU_PAGES: u8 = 1;
+    /// The load overlaps the GPU-written set as of the batch start.
+    pub const DIRTY_AT_START: u8 = 2;
 }
 
 /// Detail of one stage (verification, timing jobs).
@@ -200,6 +222,16 @@ pub struct WorkOp {
     pub counters: OpCounters,
     /// Failed self-checks of the op ([`check`] bits, all stages and the linkage).
     pub checks: u32,
+    /// Post-pass facts ([`PostFacts`]): canonical pieces of the op's output accesses (worker
+    /// `canon`, access index relative to the op's first output access), canonical bases (worker
+    /// `bases`), the canonical clipped write pieces (worker `cwrites`), and whether a stage
+    /// writes through device addresses (`PageTable` write access).
+    pub canon: Span32,
+    pub bases: Span32,
+    pub cwrites: Span32,
+    pub pt_write: bool,
+    /// The facts were computed (an op that returned early has none and needs none).
+    pub facts: bool,
 }
 
 /// A live call-program link (serial only).
@@ -228,6 +260,13 @@ pub struct Worker {
     pub(crate) row_log: Vec<RowEntry>,
     pub(crate) hashes: Vec<(u64, Option<u64>)>,
     pub(crate) details: Vec<StageDetail>,
+    /// Post-pass facts ([`WorkOp::canon`] and the following fields; `load_flags` parallel to
+    /// `loads`).
+    pub(crate) canon: Vec<psvi_ir::resolved::CanonRange>,
+    pub(crate) bases: Vec<psvi_ir::resolved::CanonBase>,
+    pub(crate) cwrites: Vec<(u64, u64)>,
+    pub(crate) load_flags: Vec<u8>,
+    scratch_pieces: Vec<(u64, u64)>,
     /// Decoded image identity by descriptor content (a pure function of the words; textures
     /// recur thousands of times per frame while their tables move).
     images: FxHashMap<([u32; 8], u32), (ImageKey, ImageWindow, GuestRange)>,
@@ -249,6 +288,11 @@ impl Worker {
             row_log: Vec::new(),
             hashes: Vec::new(),
             details: Vec::new(),
+            canon: Vec::new(),
+            bases: Vec::new(),
+            cwrites: Vec::new(),
+            load_flags: Vec::new(),
+            scratch_pieces: Vec::new(),
             images: FxHashMap::default(),
             heap_ns: 0,
         })
@@ -265,6 +309,10 @@ impl Worker {
         self.row_log.clear();
         self.hashes.clear();
         self.details.clear();
+        self.canon.clear();
+        self.bases.clear();
+        self.cwrites.clear();
+        self.load_flags.clear();
     }
 }
 
@@ -377,7 +425,7 @@ pub fn image_key(t: &[u32; 8], dword_count: u32) -> (ImageKey, ImageWindow, Gues
 
 /// Arena state at the start of an op (for rollback when the op must be redone serially).
 struct Mark {
-    sizes: [usize; 16],
+    sizes: [usize; 19],
 }
 
 fn mark(w: &Worker) -> Mark {
@@ -400,6 +448,9 @@ fn mark(w: &Worker) -> Mark {
             w.heap_log.len(),
             w.row_log.len(),
             w.loads.len(),
+            w.canon.len(),
+            w.bases.len(),
+            w.cwrites.len(),
         ],
     }
 }
@@ -423,6 +474,9 @@ fn rollback(w: &mut Worker, m: &Mark) {
     w.heap_log.truncate(s[13]);
     w.row_log.truncate(s[14]);
     w.loads.truncate(s[15]);
+    w.canon.truncate(s[16]);
+    w.bases.truncate(s[17]);
+    w.cwrites.truncate(s[18]);
 }
 
 /// Appends the walk's load addresses as coalesced dword runs.
@@ -582,6 +636,10 @@ impl Shared<'_> {
                 w.arena.reasons.push(SafeReason::DeriveFailed);
                 op.reasons = Span32::since(&w.arena.reasons, op.reasons.start as usize);
                 op.derive_error = Some(e);
+                if let Some(pf) = &self.post {
+                    // (A draw's render targets are known before the derivation.)
+                    post_facts(pf, w, &mut op);
+                }
                 w.ops.push(op);
                 return;
             }
@@ -618,8 +676,13 @@ impl Shared<'_> {
             // Borrowed from the programs (no shared refcount traffic per stage); owned only for
             // a live call-program link.
             let linked_plan: Arc<Plan>;
-            let plan: &Arc<Plan> = match self.programs.plan(key_hash) {
-                Some(p) => p,
+            let want_fast = self.walk != WalkMode::C;
+            let mut fast = None;
+            let plan: &Arc<Plan> = match self.programs.plan_and_fast(key_hash, want_fast) {
+                Some((p, f)) => {
+                    fast = f;
+                    p
+                }
                 None => {
                     let linked = if sd.compute.is_some() {
                         match calls.as_deref_mut() {
@@ -700,10 +763,9 @@ impl Shared<'_> {
             let timed = self.detail.then(std::time::Instant::now);
             // PSVI_WALK=rust|verify: the compiled Rust walk program (live call programs and
             // uncovered plans keep the C walk).
-            let fast = match (self.walk, &function_code) {
-                (WalkMode::C, _) | (_, Some(_)) => None,
-                _ => self.programs.fast(key_hash),
-            };
+            if function_code.is_some() {
+                fast = None;
+            }
             let mut rust_out = None;
             if let Some(f) = fast {
                 w.rust.config.record_values = self.detail || self.walk == WalkMode::Verify;
@@ -812,13 +874,16 @@ impl Shared<'_> {
             // module is compiled live: its id includes the linked function code.
             let spec = out.specialization();
             let spec_hash = out.specialization_hash();
-            let module_id = match &function_code {
-                Some((_, code)) => key().module_id_with_code(sd.push_window.0, spec, code).ok(),
+            let (module_id, facts) = match &function_code {
+                Some((_, code)) => {
+                    let m = key().module_id_with_code(sd.push_window.0, spec, code).ok();
+                    (m, m.and_then(|m| self.programs.facts(m)))
+                }
                 None => self
                     .programs
-                    .module_for(key_hash, sd.stage, sd.push_window, spec_hash),
+                    .module_and_facts(key_hash, sd.stage, sd.push_window, spec_hash)
+                    .map_or((None, None), |(m, f)| (Some(m), f)),
             };
-            let facts = module_id.and_then(|m| self.programs.facts(m));
             let mut checks = 0u32;
             if let Some(f) = facts {
                 if f.stage != sd.stage {
@@ -1143,7 +1208,145 @@ impl Shared<'_> {
         op.rows = Span32::since(&w.row_log, op.rows.start as usize);
         op.reasons = Span32::since(&w.arena.reasons, op.reasons.start as usize);
         op.details = Span32::since(&w.details, op.details.start as usize);
+        if let Some(pf) = &self.post {
+            post_facts(pf, w, &mut op);
+        }
         w.ops.push(op);
+    }
+}
+
+/// Descriptors without a real size: their first 64 MiB (what consumers bind).
+#[inline]
+pub(crate) fn canon_bytes(bytes: u64) -> u64 {
+    if bytes >= 0xffff_ff00 {
+        bytes.min(64 << 20)
+    } else {
+        bytes
+    }
+}
+
+/// The op's post-pass facts (see [`WorkOp::canon`]): the canonical form of its output
+/// accesses and bases, its canonical clipped writes, and per load whether it lies in the
+/// GPU-page filter and overlaps the GPU-written set of the batch start.
+fn post_facts(pf: &PostFacts<'_>, w: &mut Worker, op: &mut WorkOp) {
+    op.facts = true;
+    let a = &w.arena;
+    // Accesses in output order: per stage mark, then the dispatch-argument access.
+    let canon_before = w.canon.len();
+    let bases_before = w.bases.len();
+    let marks = op.marks.get(&w.marks);
+    if let Some(m) = pf.aliases {
+        let mut rel = 0u32;
+        let scratch = &mut w.scratch_pieces;
+        let mut one = |g: &GuestAccess, rel: u32, canon: &mut Vec<psvi_ir::resolved::CanonRange>, bases: &mut Vec<psvi_ir::resolved::CanonBase>| {
+            let bytes = canon_bytes(g.range.bytes);
+            if !m.may_alias(g.range.address, bytes) {
+                return;
+            }
+            scratch.clear();
+            m.canonical(g.range.address, bytes, scratch);
+            if !(scratch.len() == 1 && scratch[0] == (g.range.address, g.range.bytes)) {
+                for &(address, bytes) in scratch.iter() {
+                    canon.push(psvi_ir::resolved::CanonRange {
+                        access: rel,
+                        range: GuestRange { address, bytes },
+                    });
+                }
+            }
+            if let Some((k, _)) = g.image {
+                let c = m.canonical_addr(k.address);
+                if c != k.address {
+                    bases.push(psvi_ir::resolved::CanonBase {
+                        address: k.address,
+                        canonical: c,
+                    });
+                }
+            }
+        };
+        for mk in marks {
+            for g in mk.accesses.get(&a.accesses) {
+                one(g, rel, &mut w.canon, &mut w.bases);
+                rel += 1;
+            }
+        }
+        if let Some(ai) = op.args_access {
+            one(&a.accesses[ai as usize], rel, &mut w.canon, &mut w.bases);
+        }
+        if let Some(t) = &op.targets {
+            let mut bases: [u64; 11] = [0; 11];
+            for (j, c) in t.color.iter().enumerate() {
+                if let Some(c) = c {
+                    bases[j] = c.image.address;
+                    if let Some((r, _)) = c.resolve {
+                        bases[8] = r.address;
+                    }
+                }
+            }
+            if let Some(d) = &t.depth {
+                bases[9] = d.image.address;
+                bases[10] = d.stencil_address;
+            }
+            for b in bases {
+                if b != 0 && m.may_alias(b, 1) {
+                    let c = m.canonical_addr(b);
+                    if c != b {
+                        w.bases.push(psvi_ir::resolved::CanonBase {
+                            address: b,
+                            canonical: c,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    op.canon = Span32::since(&w.canon, canon_before);
+    op.bases = Span32::since(&w.bases, bases_before);
+    // Writes (canonical, clipped against the CPU-only ranges) and the page-table store flag.
+    let cw_before = w.cwrites.len();
+    for mk in marks {
+        for r in mk.writes.get(&w.writes) {
+            crate::dirty::GpuDirty::clipped_pieces(
+                pf.aliases,
+                r.address,
+                r.bytes,
+                pf.cpu_only,
+                &mut w.cwrites,
+            );
+        }
+        if mk
+            .accesses
+            .get(&a.accesses)
+            .iter()
+            .any(|g| g.write && g.usage == AccessUsage::PageTable)
+        {
+            op.pt_write = true;
+        }
+    }
+    op.cwrites = Span32::since(&w.cwrites, cw_before);
+    // Loads: GPU-page filter and the GPU-written set of the batch start.
+    w.load_flags.resize(w.loads.len(), 0);
+    for mk in marks {
+        let s = mk.loads.start as usize;
+        for (i, r) in mk.loads.get(&w.loads).iter().enumerate() {
+            let in_pages = pf.gpu_pages.is_none_or(|p| {
+                let mut x = r.address & !0xfff;
+                while x < r.address + r.bytes {
+                    if p.contains(&x) {
+                        return true;
+                    }
+                    x += 0x1000;
+                }
+                false
+            });
+            let mut f = 0u8;
+            if in_pages {
+                f |= load_flag::IN_GPU_PAGES;
+                if pf.dirty.overlaps_with(r.address, r.bytes, &mut w.scratch_pieces) {
+                    f |= load_flag::DIRTY_AT_START;
+                }
+            }
+            w.load_flags[s + i] = f;
+        }
     }
 }
 

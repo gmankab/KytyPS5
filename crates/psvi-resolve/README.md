@@ -10,7 +10,14 @@ resource walk through the shader translator and the binding output, emitted as
 |---|---|---|
 | serial pre-pass | `ResolveStage::items` / `add_segment` / `register_shader` | snapshot store (register files built once per snapshot, freed by the segments' `RetireWatermark`), registrations, op identity |
 | parallel phase | `work::Shared::resolve` (`&self`, `Shared: Sync`, one `Worker` per thread) | derivation, program lookup (lock-free `Programs`), walk, binding output into the worker's flat-table arena |
-| serial post-pass | `ResolveStage::commit` / `finish` | zero-work decision of indirect dispatches, image-heap bookkeeping (`begin_draw`, ageing by `OpId::frame`, every acquisition replayed on the real `HeapState`), heap-row allocation, code-hash cache, live call-program links, GPU-written set, copy into the output in op order |
+| parallel phase, post-pass facts | `work::post_facts` | per op, from read-only batch-start state: canonical pieces of its output accesses and canonical bases (alias map read-only within a generation; two compares outside the aliased span), canonical write pieces clipped against `cpu_only`, per load the GPU-page filter and the GPU-written set of the batch start |
+| serial sweep | `ResolveStage::post_fast` / `sweep_one` / `note_emit` | only what depends on earlier ops in release order: zero-work decision of indirect dispatches (GPU-written set = batch start + writes of the ops emitted so far, fed on demand), image-heap bookkeeping (`begin_draw`, ageing by `OpId::frame`, every acquisition replayed on the real `HeapState`), heap-row allocation, serial redos and live call-program links, code-hash cache, CPU-owned pages, the list of emitted writes |
+| parallel output | `post::WriteIndex`, `post::gpu_dependence`, `post::emit_op` | first emitted writer per byte range (elementary segments + min segment tree), so `gpu_dependent` / `gpu_loads` of every op are decided independently; output into per-thread segments, rebased and appended in op order (calling thread below 512 emitted ops); the GPU-written set takes the union of the batch's writes |
+
+Detail / legacy / write-log batches and `PSVI_RESOLVE_SERIAL_POST=1` use the serial post-pass
+of earlier versions (`commit` / `finish`); the harness `--scale` passes compare its output and
+per-op results with the restructured one's, and every thread count with 1 thread (gated test
+`tests/determinism.rs`).
 
 Order-dependent walk inputs are read in the parallel phase from read-only state (latest image-heap
 answer per request, known heap-row roots, code hashes known so far) and replayed in the

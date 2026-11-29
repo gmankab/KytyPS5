@@ -47,6 +47,9 @@ pub fn lower_plan(plan: &Plan) -> Option<Fast> {
 pub struct Mem<'a>(pub &'a dyn crate::work::StageMemory);
 
 impl WalkMemory for Mem<'_> {
+    fn page(&self, page: u64) -> Option<&[u32; 1024]> {
+        crate::derive::GuestBytes::page(self.0, page)
+    }
     fn read_dword(&self, address: u64) -> Option<u32> {
         let mut v = [0u32];
         self.read_dwords(address, &mut v).then_some(v[0])

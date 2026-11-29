@@ -160,6 +160,10 @@ impl Programs {
     /// afterwards).
     pub fn plan(&self, key_hash: u64) -> Option<&Arc<Plan>> {
         let e = self.by_hash.get(&key_hash)?;
+        self.entry_plan(e)
+    }
+
+    fn entry_plan<'s>(&'s self, e: &'s Entry) -> Option<&'s Arc<Plan>> {
         e.plan
             .get_or_init(|| {
                 match e.src {
@@ -215,6 +219,47 @@ impl Programs {
             };
             start == expected
         })
+    }
+
+    /// [`Self::module_for`] with the selected module's facts (one facts lookup per candidate).
+    pub fn module_and_facts(
+        &self,
+        key_hash: u64,
+        stage: u32,
+        window: (u32, u32),
+        specialization_hash: u64,
+    ) -> Option<(u64, Option<ModuleFacts>)> {
+        let ids = self.modules.get(&(key_hash, specialization_hash))?;
+        ids.iter().find_map(|&id| {
+            let f = self.facts(id)?;
+            let (start, size) = (f.push_start, f.shader_data_dwords);
+            let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
+                u32::MAX
+            } else if stage == 2 {
+                window.1 - size
+            } else {
+                window.0
+            };
+            (start == expected).then_some((id, Some(f)))
+        })
+    }
+
+    /// The plan and (when `fast`) the compiled walk program of a program, one map lookup.
+    pub fn plan_and_fast(
+        &self,
+        key_hash: u64,
+        fast: bool,
+    ) -> Option<(&Arc<Plan>, Option<&Arc<psvi_walk::fast::Fast>>)> {
+        let e = self.by_hash.get(&key_hash)?;
+        let plan = self.entry_plan(e)?;
+        let f = if fast {
+            e.fast
+                .get_or_init(|| crate::rwalk::lower_plan(plan).map(Arc::new))
+                .as_ref()
+        } else {
+            None
+        };
+        Some((plan, f))
     }
 
     /// (push-data start, shader-data dwords) of a stored module.
