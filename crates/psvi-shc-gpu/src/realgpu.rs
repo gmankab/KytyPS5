@@ -142,7 +142,7 @@ impl Gpu {
     /// Reset copy, then the dispatch alone (optionally between timestamps). A dispatch slower
     /// than [`SLOW_DISPATCH`] is reported as `Err(Hang)` only past the submit timeout; the
     /// caller sees the wall time and decides (the reference's slow runs skip the Rust module).
-    pub fn real_dispatch(&mut self, what: &str, p: &psvi_vk::ComputePipeline, s: &RealSetup, ts: Option<&TimestampPool>) -> Result<Timed> {
+    pub fn real_dispatch(&mut self, what: &str, p: &psvi_vk::ComputePipeline, wave: Option<vk::Pipeline>, s: &RealSetup, ts: Option<&TimestampPool>) -> Result<Timed> {
         let mut rec = self.pool.begin_primary()?;
         rec.copy_buffer(&s.upload, 0, &s.work, 0, s.size)?;
         rec.memory_barrier(MemoryDependency {
@@ -156,8 +156,14 @@ impl Gpu {
         if let Some(t) = ts {
             t.reset(0, 2)?;
         }
+        let dev = self.ctx.raw_device().clone();
         let mut rec = self.pool.begin_primary()?;
         rec.bind_compute(p);
+        if let Some(w) = wave {
+            // SAFETY: recording command buffer of this device; `w` shares `p`'s layout and stays
+            // alive until the submit below has been waited for.
+            unsafe { dev.cmd_bind_pipeline(rec.raw(), vk::PipelineBindPoint::COMPUTE, w) };
+        }
         if !s.sets.is_empty() {
             let refs: Vec<&DescriptorSet> = s.sets.iter().collect();
             rec.bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, &s.layout, 0, &refs, &[])?;
@@ -228,14 +234,14 @@ impl Gpu {
     /// Runs `p` (the reference) on at most [`PROBE_GROUPS`] groups first, extrapolates its GPU
     /// time to the full group count and shrinks the setup's groups to the [`BUDGET_NS`] budget
     /// (a dispatch must never approach the kernel's ~2 s ring timeout). Returns the note.
-    pub fn probe_groups(&mut self, what: &str, p: &psvi_vk::ComputePipeline, s: &mut RealSetup) -> Result<std::result::Result<String, String>> {
+    pub fn probe_groups(&mut self, what: &str, p: &psvi_vk::ComputePipeline, wave: Option<vk::Pipeline>, s: &mut RealSetup) -> Result<std::result::Result<String, String>> {
         let full = s.groups;
         let total: u64 = full.iter().map(|&v| u64::from(v)).product();
         let small = shrink(full, PROBE_GROUPS);
         let ptotal: u64 = small.iter().map(|&v| u64::from(v)).product();
         let ts = TimestampPool::new(&self.ctx, "shc-gpu.real.probe", 2)?;
         s.groups = small;
-        let t = self.real_dispatch(&format!("{what} probe"), p, s, Some(&ts))?;
+        let t = self.real_dispatch(&format!("{what} probe"), p, wave, s, Some(&ts))?;
         let ns = t.gpu_ns.unwrap_or(t.wall.as_nanos() as f64);
         if ns > BUDGET_NS {
             return Ok(Err(format!("probe of {ptotal} groups took {:.1} ms", ns / 1e6)));

@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+ash = "0.38"
 psvi-vk = { path = "../psvi-vk" }
 psvi-shader = { path = "../psvi-shader" }
 psvi-shc = { path = "../psvi-shc" }

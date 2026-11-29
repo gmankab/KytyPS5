@@ -11,6 +11,7 @@ pub mod real;
 pub mod realgpu;
 pub mod reflect;
 pub mod run;
+pub mod wave;
 
 /// Errors of this crate.
 #[derive(Debug)]

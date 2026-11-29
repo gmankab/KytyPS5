@@ -1,6 +1,6 @@
 //! `shc-gpu-real <list|diff|time> --oracle <dir> --capture <dir> --ovr <dir> --modules <file>
 //!   --out <tsv> --log <presubmit.log> [--per-module N] [--cases <file>] [--repeat N] [--warmup N]
-//!   [--no-validation]`
+//!   [--no-validation] [--driver-wave]`
 //!
 //! Differential execution and timing with REAL op inputs: for every module of `--modules` that
 //! has an override `<ovr>/<id>.spv`, up to `--per-module` (default 3) executed dispatches of the
@@ -12,6 +12,10 @@
 //!   overlapping ranges shared as in the harness) compared byte for byte.
 //! - `time`: warm-up, then `--repeat` (default 41) alternating timed dispatches of both modules
 //!   (GPU timestamps around the dispatch alone); medians and the 10th/90th percentiles.
+//!
+//! Pipelines get the module's guest wave as REQUIRED subgroup size (as the reference renderer
+//! creates compute pipelines); `--driver-wave` leaves the driver's choice (RADV: wave32), as
+//! psvi-vk pipelines (and the harness) get it.
 //!
 //! Run every device invocation under the GPU lock (`flock <gpu lock> shc-gpu-real ...`); exit 3:
 //! a submit timed out or the device was lost (stop this class).
@@ -25,6 +29,7 @@ use psvi_shc_gpu::real::{self, Case, Prepared};
 use psvi_shc_gpu::realgpu::{RealSetup, compare, real_layout, slow};
 use psvi_shc_gpu::reflect::Reflection;
 use psvi_shc_gpu::run::{Gpu, RefFacts, Stats, compat, facts_of, reflect_pair};
+use psvi_shc_gpu::wave::{self, WavePipeline};
 use psvi_shc_gpu::{Error, Result};
 
 struct Args {
@@ -40,6 +45,7 @@ struct Args {
     repeat: usize,
     warmup: usize,
     validation: bool,
+    driver_wave: bool,
 }
 
 fn main() {
@@ -64,6 +70,7 @@ fn main() {
         repeat: arg("--repeat").and_then(|v| v.parse().ok()).unwrap_or(41).clamp(1, 1000),
         warmup: arg("--warmup").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(0, 100),
         validation: !a.iter().any(|x| x == "--no-validation"),
+        driver_wave: a.iter().any(|x| x == "--driver-wave"),
     };
     match run(&args) {
         Ok(()) => {}
@@ -82,13 +89,17 @@ fn hex(t: &str) -> Option<u64> {
     u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()
 }
 
+/// Layout, push bytes, both psvi-vk pipelines with their statistics, and (unless
+/// `--driver-wave`) both pipelines with the guest wave as required subgroup size.
+type Dev = (Arc<psvi_vk::Layout>, u32, psvi_vk::ComputePipeline, psvi_vk::ComputePipeline, Stats, Stats, Option<(WavePipeline, WavePipeline)>);
+
 /// Per module: reflections, facts, layout and both pipelines (created once).
 struct Pair {
     theirs: Vec<u32>,
     ours: Vec<u32>,
     rr: Reflection,
     facts: RefFacts,
-    dev: Option<(Arc<psvi_vk::Layout>, u32, psvi_vk::ComputePipeline, psvi_vk::ComputePipeline, Stats, Stats)>,
+    dev: Option<Dev>,
     refused: Option<String>,
 }
 
@@ -217,7 +228,16 @@ fn run(a: &Args) -> Result<()> {
                     let (layout, push) = real_layout(gpu, &pair.rr, &reflect_pair(&pair.theirs, &pair.ours).1, &pair.facts)?;
                     let (rp, rs) = gpu.compute(&format!("{:016x}.reference", c.module), &pair.theirs, &layout)?;
                     let (op, os) = gpu.compute(&format!("{:016x}.rust", c.module), &pair.ours, &layout)?;
-                    Ok((layout, push, rp, op, rs, os))
+                    let w = pair.facts.wave_size;
+                    let waves = if a.driver_wave || (rs.subgroup == w && os.subgroup == w) {
+                        None
+                    } else {
+                        gpu.note(&format!("create wave{w} pipelines {:016x}", c.module))?;
+                        let r = wave::create(&gpu.ctx, &layout, &format!("{:016x}.reference.wave{w}", c.module), &pair.theirs, w)?;
+                        let o = wave::create(&gpu.ctx, &layout, &format!("{:016x}.rust.wave{w}", c.module), &pair.ours, w)?;
+                        Some((r, o))
+                    };
+                    Ok((layout, push, rp, op, rs, os, waves))
                 })();
                 match r {
                     Ok(d) => pair.dev = Some(d),
@@ -229,7 +249,9 @@ fn run(a: &Args) -> Result<()> {
                 row(&mut tsv, &c, &groups, "refused", why)?;
                 continue;
             }
-            let Some((layout, push, rp, op, rs, os)) = pair.dev.as_ref() else { continue };
+            let Some((layout, push, rp, op, rs0, os0, waves)) = pair.dev.as_ref() else { continue };
+            let (rw, ow) = (waves.as_ref().map(|w| w.0.raw), waves.as_ref().map(|w| w.1.raw));
+            let (rs, os) = waves.as_ref().map_or((rs0, os0), |w| (&w.0.stats, &w.1.stats));
             let mut s = match gpu.real_setup(layout, *push, &pair.rr, &pair.facts, &p) {
                 Ok(s) => s,
                 Err(e @ Error::Hang(_)) => return Err(e),
@@ -238,7 +260,7 @@ fn run(a: &Args) -> Result<()> {
                     continue;
                 }
             };
-            let probe = match gpu.probe_groups(&format!("{:016x}@{} reference", c.module, c.ordinal), rp, &mut s) {
+            let probe = match gpu.probe_groups(&format!("{:016x}@{} reference", c.module, c.ordinal), rp, rw, &mut s) {
                 Ok(Ok(n)) => n,
                 Ok(Err(why)) => {
                     row(&mut tsv, &c, &groups, "ref-slow", &why)?;
@@ -254,12 +276,13 @@ fn run(a: &Args) -> Result<()> {
                 }
             };
             let groups = format!("{:?}\t{:?}", p.groups_real, s.groups);
-            let res = if a.mode == "diff" { diff(gpu, &c, rp, op, &s, &p) } else { time(gpu, &c, rp, op, &s, a, rs, os) };
+            let res = if a.mode == "diff" { diff(gpu, &c, (rp, rw), (op, ow), &s, &p) } else { time(gpu, &c, (rp, rw), (op, ow), &s, a, rs, os) };
             let sg = if rs.subgroup == pair.facts.wave_size && os.subgroup == pair.facts.wave_size {
                 String::new()
             } else {
                 format!("; SUBGROUP guest wave {} vs executable reference {} rust {}", pair.facts.wave_size, rs.subgroup, os.subgroup)
             };
+            let sg = if waves.is_some() { format!("{sg}; required subgroup size {}", pair.facts.wave_size) } else { sg };
             let res = res.map(|l| if probe.is_empty() { format!("{l}{sg}") } else { format!("{l}; {probe}{sg}") });
             match res {
                 Ok(line) => {
@@ -287,6 +310,9 @@ fn run(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// A psvi-vk pipeline and the raw required-subgroup-size pipeline bound over it.
+type Pipe<'a> = (&'a psvi_vk::ComputePipeline, Option<psvi_vk::vk::Pipeline>);
+
 fn load_pair(st: &psvi_shader::Store, ovr: &Path, id: u64) -> Result<Pair> {
     let m = st.find_module(id).and_then(|ix| st.load_module(ix)).map_err(|e| Error::Input(format!("{id:016x}: {e}")))?;
     let theirs = m.spirv().to_vec();
@@ -311,10 +337,10 @@ fn clean(s: &str) -> String {
 }
 
 /// result, validation errors, ref us, rust us, arena bytes, changed bytes, detail
-fn diff(gpu: &mut Gpu, c: &Case, rp: &psvi_vk::ComputePipeline, op: &psvi_vk::ComputePipeline, s: &RealSetup, p: &Prepared) -> Result<String> {
+fn diff(gpu: &mut Gpu, c: &Case, (rp, rw): Pipe<'_>, (op, ow): Pipe<'_>, s: &RealSetup, p: &Prepared) -> Result<String> {
     let id = format!("{:016x}@{}", c.module, c.ordinal);
     gpu.take_validation();
-    let t1 = gpu.real_dispatch(&format!("{id} reference #1"), rp, s, None)?;
+    let t1 = gpu.real_dispatch(&format!("{id} reference #1"), rp, rw, s, None)?;
     let r1 = gpu.real_readback(&id, s)?;
     let changed = r1.iter().zip(&p.arena).filter(|(x, y)| x != y).count();
     let base = |res: &str, rust_us: String, det: String, n: u64| {
@@ -323,7 +349,7 @@ fn diff(gpu: &mut Gpu, c: &Case, rp: &psvi_vk::ComputePipeline, op: &psvi_vk::Co
     if slow(&t1) {
         return Ok(base("ref-slow", String::new(), format!("reference took {} ms: Rust module not run", t1.wall.as_millis()), 0));
     }
-    let _t2 = gpu.real_dispatch(&format!("{id} reference #2"), rp, s, None)?;
+    let _t2 = gpu.real_dispatch(&format!("{id} reference #2"), rp, rw, s, None)?;
     let r2 = gpu.real_readback(&id, s)?;
     let ndr = compare(&r1, &r2);
     let sorted = |v: &[u8]| {
@@ -333,10 +359,10 @@ fn diff(gpu: &mut Gpu, c: &Case, rp: &psvi_vk::ComputePipeline, op: &psvi_vk::Co
     };
     let refs_multiset_equal = ndr.is_some() && sorted(&r1) == sorted(&r2);
     drop(r2);
-    let o1t = gpu.real_dispatch(&format!("{id} rust #1"), op, s, None)?;
+    let o1t = gpu.real_dispatch(&format!("{id} rust #1"), op, ow, s, None)?;
     let o1 = gpu.real_readback(&id, s)?;
     let d = compare(&r1, &o1);
-    gpu.real_dispatch(&format!("{id} rust #2"), op, s, None)?;
+    gpu.real_dispatch(&format!("{id} rust #2"), op, ow, s, None)?;
     let o2 = gpu.real_readback(&id, s)?;
     let ndo = compare(&o1, &o2);
     let (n, msgs) = gpu.take_validation();
@@ -389,8 +415,8 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
 fn time(
     gpu: &mut Gpu,
     c: &Case,
-    rp: &psvi_vk::ComputePipeline,
-    op: &psvi_vk::ComputePipeline,
+    (rp, rw): Pipe<'_>,
+    (op, ow): Pipe<'_>,
     s: &RealSetup,
     a: &Args,
     rs: &Stats,
@@ -398,21 +424,21 @@ fn time(
 ) -> Result<String> {
     let id = format!("{:016x}@{}", c.module, c.ordinal);
     let ts = psvi_vk::TimestampPool::new(&gpu.ctx, "shc-gpu.real.ts", 2)?;
-    let t = gpu.real_dispatch(&format!("{id} reference probe"), rp, s, Some(&ts))?;
+    let t = gpu.real_dispatch(&format!("{id} reference probe"), rp, rw, s, Some(&ts))?;
     if slow(&t) {
         return Ok(format!("ref-slow\t\t\t\t\t\t\t\t{}\t{}\t0\treference {} ms", rs.instructions, os.instructions, t.wall.as_millis()));
     }
     for k in 0..a.warmup {
-        gpu.real_dispatch(&format!("{id} reference warm-up {k}"), rp, s, Some(&ts))?;
-        gpu.real_dispatch(&format!("{id} rust warm-up {k}"), op, s, Some(&ts))?;
+        gpu.real_dispatch(&format!("{id} reference warm-up {k}"), rp, rw, s, Some(&ts))?;
+        gpu.real_dispatch(&format!("{id} rust warm-up {k}"), op, ow, s, Some(&ts))?;
     }
     let (mut tr, mut to) = (Vec::new(), Vec::new());
     for k in 0..a.repeat {
         // alternate which goes first
-        let order: [(bool, &psvi_vk::ComputePipeline); 2] = if k % 2 == 0 { [(true, rp), (false, op)] } else { [(false, op), (true, rp)] };
-        for (is_ref, p) in order {
+        let order: [(bool, Pipe<'_>); 2] = if k % 2 == 0 { [(true, (rp, rw)), (false, (op, ow))] } else { [(false, (op, ow)), (true, (rp, rw))] };
+        for (is_ref, (p, pw)) in order {
             let what = format!("{id} {} t{k}", if is_ref { "reference" } else { "rust" });
-            if let Some(ns) = gpu.real_dispatch(&what, p, s, Some(&ts))?.gpu_ns {
+            if let Some(ns) = gpu.real_dispatch(&what, p, pw, s, Some(&ts))?.gpu_ns {
                 if is_ref { tr.push(ns / 1000.0) } else { to.push(ns / 1000.0) }
             }
         }
