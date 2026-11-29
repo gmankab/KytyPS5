@@ -121,6 +121,25 @@ Budget that follows: <= 16 nodes, <= 10 loads in <= 3 ranges, <= 2 blocks, no in
 no content-dependent specialization: ~0.4k (setup) + 16 x 35 + 10 x 40 + 0.3k (outputs)
 ~= 1.7-2.5k instructions per walk with this executor, against 7.6k for the C walker on old plans.
 
+## Results (reference sets, frames 0+1; evidence in the session notes)
+- Coverage and parity: every stage of the five sets (114,557 stages: compute, mesh, pixel,
+  vertex) lowered and walked; outputs, load list and order, specialization bytes and reads,
+  indirect tables byte-identical to the C walker on all of them; compiled == reference executor
+  on all of them.
+- Cost per walk, single thread, perf instruction/cycle counters, same walks:
+
+  | walks | C walker | compiled executor |
+  |---|---|---|
+  | gold-1 f0, direct programs (14,375) | 7.6k instr / 13.7k cycles | 17.2k / 16.3k |
+  | bench-world f0, direct (12,867) | 8.9k / 17.1k | 19.9k / 17.3k |
+  | gold-1 f0, all (16,318) | 17.6k / 67.2k | 41.4k / 42.6k |
+  | bench-world f0, all (14,675) | 21.1k / 72.0k | 49.1k / 52.6k |
+
+  Direct walks are latency-bound on their dependent pointer-chain loads in both walkers; the
+  interpreter executes ~2.3x the instructions of the generated x86 code. Walks with indirect
+  roots (12-13%: 592 node evaluations, 314 block visits per walk) take half the cycles of the C
+  walker. psvi-resolve with `PSVI_WALK=rust`: identical oracle parity, 13-14% fewer cycles per op.
+
 ## Tools
 - `examples/walk_parity.rs`: drives psvi-resolve's stage over a capture and compares, per stage,
   the C walker with the Rust walkers (outputs, load list and order, specialization reads, indirect
