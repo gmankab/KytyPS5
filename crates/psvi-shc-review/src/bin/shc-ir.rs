@@ -57,6 +57,14 @@ fn main() {
         std::process::exit(1);
     };
     let o = OwnedRecipe::from_recipe(&r);
+    if a.iter().any(|x| x == "--asm") {
+        // decoded guest instructions (Debug), one per line
+        let prog = psvi_shc::decode::decode_program(&o.code).expect("decode");
+        for i in &prog.instructions {
+            println!("{i:?}");
+        }
+        return;
+    }
     if let Some(store) = arg("--walk") {
         walk(&o, &store);
         return;
