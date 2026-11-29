@@ -84,6 +84,8 @@ pub struct SlotBuffer {
 /// offline). Retired buffers are listed in the batch's [`Packet`].
 pub trait SlotStore: Send {
     fn create(&mut self, bytes: u64) -> Option<SlotBuffer>;
+    /// The GPU no longer reads `b` (called once the batch that retired it completed).
+    fn free(&mut self, _b: SlotBuffer) {}
 }
 
 /// Fake slot buffers: unique, non-overlapping addresses, nothing allocated (offline models).
@@ -273,9 +275,18 @@ struct Memory {
 /// Slot words to upload into one buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotUpload {
-    pub buffer: u32,
+    /// Device address of the view's slot words (its buffer's base).
+    pub address: u64,
     pub offset_words: u32,
     pub words: Vec<u32>,
+}
+
+/// An element to resolve and write into the bindless array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewElement {
+    pub index: u32,
+    pub key: ElementKey,
+    pub kind: u32,
 }
 
 /// What batch `batch` needs on the GPU before its first draw, in this order: the descriptor
@@ -285,7 +296,7 @@ pub struct SlotUpload {
 #[derive(Clone, Debug, Default)]
 pub struct Packet {
     pub batch: u64,
-    pub new_elements: Vec<u32>,
+    pub new_elements: Vec<NewElement>,
     pub uploads: Vec<SlotUpload>,
     pub released: Vec<u32>,
     pub retired: Vec<SlotBuffer>,
@@ -365,6 +376,7 @@ pub struct Mirror {
     pending: Vec<u32>,
     released: Vec<u32>,
     retired_buffers: Vec<SlotBuffer>,
+    retired_slots: std::collections::VecDeque<(u64, SlotBuffer)>,
     marked: Vec<u32>,
     next_view_id: u64,
     view_index: FxHashMap<u64, (usize, usize)>,
@@ -395,6 +407,7 @@ impl Mirror {
             pending: Vec::new(),
             released: Vec::new(),
             retired_buffers: Vec::new(),
+            retired_slots: Default::default(),
             marked: Vec::new(),
             next_view_id: 1,
             view_index: FxHashMap::default(),
@@ -426,7 +439,15 @@ impl Mirror {
 
     /// The GPU completed every batch up to `batch`: released elements become reusable.
     pub fn gpu_completed(&mut self, batch: u64) {
-        self.completed = Some(self.completed.map_or(batch, |c| c.max(batch)));
+        let c = self.completed.map_or(batch, |c| c.max(batch));
+        self.completed = Some(c);
+        while let Some(&(b, buf)) = self.retired_slots.front() {
+            if b > c {
+                break;
+            }
+            self.store.free(buf);
+            self.retired_slots.pop_front();
+        }
     }
 
     pub fn elements(&self) -> &[Element] {
@@ -1135,17 +1156,23 @@ impl Mirror {
                 let (a, b) = std::mem::take(&mut v.dirty);
                 if a < b {
                     p.uploads.push(SlotUpload {
-                        buffer: v.buffer.id,
+                        address: v.buffer.address,
                         offset_words: a as u32,
                         words: v.slots[a..b].to_vec(),
                     });
                 }
             }
         }
+        let elements = &self.elements;
         p.new_elements = self
             .pending
             .drain(..)
-            .filter(|&i| self.elements[i as usize].refs != 0)
+            .filter(|&i| elements[i as usize].refs != 0)
+            .map(|i| NewElement {
+                index: i,
+                key: elements[i as usize].key,
+                kind: elements[i as usize].kind,
+            })
             .collect();
         // Released elements: not yet reusable (earlier batches may select them).
         let released = std::mem::take(&mut self.released);
@@ -1156,7 +1183,18 @@ impl Mirror {
             }
         }
         p.retired = std::mem::take(&mut self.retired_buffers);
+        for &b in &p.retired {
+            self.retired_slots.push_back((self.batch, b));
+        }
         p
+    }
+
+    /// Whether `address` is the slot buffer of a resident view (answers for gone views must
+    /// not be republished).
+    pub fn slot_buffer_live(&self, address: u64) -> bool {
+        self.memories
+            .iter()
+            .any(|m| m.views.iter().any(|v| v.buffer.address == address))
     }
 
     /// Records what an element resolved to (guest range for invalidation events).

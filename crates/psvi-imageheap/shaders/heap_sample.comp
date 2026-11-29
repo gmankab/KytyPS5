@@ -1,0 +1,54 @@
+// Samples the image heap the way translated shaders do: a slot word read through the device
+// address of a view's slot words selects an element of the set-1 array (kind << 20 | element).
+// Test shader of psvi-imageheap (GPL-2.0-only).
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 64) in;
+
+layout(set = 1, binding = 0) uniform texture2D heap_f[];
+layout(set = 1, binding = 0) uniform utexture2D heap_u[];
+layout(set = 1, binding = 0) uniform itexture2D heap_i[];
+layout(set = 1, binding = 0) uniform texture2DArray heap_fa[];
+layout(set = 1, binding = 0) uniform texture3D heap_f3[];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Slots { uint w[]; };
+
+struct Test {
+    uint key;   // byte offset into the table (as the GPU computes it)
+    uint cls;   // 0 float 2D, 1 uint 2D, 2 sint 2D, 3 float 2D array, 4 float 3D, 5 slot word only
+    int x;
+    int y;
+    int z;      // layer / slice
+    uint lod;
+    uint pad0;
+    uint pad1;
+};
+layout(set = 0, binding = 0, std430) readonly buffer Tests { Test t[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Out { uvec4 o[]; };
+
+layout(push_constant) uniform P {
+    Slots slots;
+    uint n;
+    uint slot_count;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    Test t = t[i];
+    // Keys past the table select its trailing null slot (EmitImageHeapEntry).
+    uint w = p.slots.w[min(t.key >> 2, p.slot_count)];
+    uint e = w & 0xFFFFFu;
+    ivec2 c = ivec2(t.x, t.y);
+    int l = int(t.lod);
+    uvec4 r;
+    if (t.cls == 0u) r = floatBitsToUint(texelFetch(heap_f[nonuniformEXT(e)], c, l));
+    else if (t.cls == 1u) r = texelFetch(heap_u[nonuniformEXT(e)], c, l);
+    else if (t.cls == 2u) r = uvec4(texelFetch(heap_i[nonuniformEXT(e)], c, l));
+    else if (t.cls == 3u) r = floatBitsToUint(texelFetch(heap_fa[nonuniformEXT(e)], ivec3(c, t.z), l));
+    else if (t.cls == 4u) r = floatBitsToUint(texelFetch(heap_f3[nonuniformEXT(e)], ivec3(c, t.z), l));
+    else r = uvec4(w, e, w >> 20u, 0u);
+    o[i] = r;
+}

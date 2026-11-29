@@ -154,10 +154,9 @@ fn replaced_memory_gives_a_new_element_and_unmapped_reads_null() {
     let r = req(0x10000, 8);
     h.acquire(&r, &m).unwrap();
     let p = h.finish_batch();
-    for &e in &p.new_elements {
-        let key = h.elements()[e as usize].key;
-        let a = key.address();
-        h.set_texture(e, Some(TextureInfo { range: a..a + 0x100, bytes: 0x100 }));
+    for n in &p.new_elements {
+        let a = n.key.address();
+        h.set_texture(n.index, Some(TextureInfo { range: a..a + 0x100, bytes: 0x100 }));
     }
     let e0 = h.view_slots(&r).unwrap().0[0];
     // Same 32 bytes, new texels (K6 exception 3/4): explicit event.
@@ -166,7 +165,7 @@ fn replaced_memory_gives_a_new_element_and_unmapped_reads_null() {
     assert_ne!(e0, e0b);
     assert_eq!(h.elements()[(e0b & ELEMENT_MASK) as usize].state, State::Live);
     let p = h.finish_batch();
-    assert_eq!(p.new_elements, vec![e0b & ELEMENT_MASK]);
+    assert_eq!(p.new_elements.iter().map(|n| n.index).collect::<Vec<_>>(), vec![e0b & ELEMENT_MASK]);
     h.set_texture(e0b & ELEMENT_MASK, Some(TextureInfo { range: 0x10000..0x10100, bytes: 0x100 }));
     // Unmapped: buried, reads null until the descriptor changes.
     h.unmapped(0x20000..0x20100);
@@ -272,9 +271,9 @@ fn random_edits_keep_reference_semantics() {
             }
         }
         let p = h.finish_batch();
-        for &e in &p.new_elements {
-            let a = h.elements()[e as usize].key.address();
-            h.set_texture(e, Some(TextureInfo { range: a..a + 256, bytes: 256 }));
+        for n in &p.new_elements {
+            let a = n.key.address();
+            h.set_texture(n.index, Some(TextureInfo { range: a..a + 256, bytes: 256 }));
         }
         if batch > 2 {
             h.gpu_completed(batch - 2);
