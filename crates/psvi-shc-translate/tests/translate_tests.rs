@@ -92,3 +92,76 @@ fn translates_pixel_shader_export() {
             .any(|i| matches!(i.op, IrOp::ExportColor { target: 0, .. }))
     );
 }
+
+/// shc-d16-subword-loads: BUFFER_LOAD_UBYTE/SBYTE/SHORT_D16(_HI) merge the widened sub-dword
+/// value into the destination's selected 16-bit half and preserve the other half instead of
+/// writing the whole dword (the decoder's sdwa_sel 4/5 with the default sdwa_dst_unused=2
+/// merge, WriteRawU32 Translate.cpp:278-320).
+#[test]
+fn d16_subword_loads_merge_into_vgpr_half() {
+    let mubuf = |opcode: u32, vdata: u32| {
+        let w0 = (0x38u32 << 26) | (opcode << 18) | (1 << 12); // offen
+        let w1 = (128u32 << 24) | (3 << 16) | (vdata << 8);
+        [w0, w1]
+    };
+    let const_of = |ir: &psvi_shc_ir::IrProgram, v: psvi_shc_ir::ValueId| -> Option<u32> {
+        ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| (i.id == v).then(|| if let IrOp::ConstU32(x) = i.op { Some(x) } else { None }).flatten())
+    };
+    // (opcode, expected bit offset of the half insert)
+    for (opc, want_off) in [
+        (0x20u32, 0),  // buffer_load_ubyte_d16
+        (0x21, 16),    // buffer_load_ubyte_d16_hi
+        (0x22, 0),     // buffer_load_sbyte_d16
+        (0x23, 16),    // buffer_load_sbyte_d16_hi
+        (0x24, 0),     // buffer_load_short_d16
+        (0x25, 16),    // buffer_load_short_d16_hi
+    ] {
+        // v_mov_b32 v2, 1.0 first, so the half-merge has a real prior value to preserve,
+        // then buffer_store_dword v2 so the load chain survives dead-code elimination
+        let vmov = (0x3fu32 << 25) | (2 << 17) | (0x01 << 9) | 242;
+        let [w0, w1] = mubuf(opc, 2);
+        let st0 = (0x38u32 << 26) | (0x1c << 18) | (1 << 12);
+        let st1 = (128u32 << 24) | (3 << 16) | (2 << 8);
+        let decoded = decode_program(&[vmov, w0, w1, st0, st1, S_ENDPGM]).unwrap();
+        let ir = translate_program(
+            &decoded,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, ..TranslateConfig::default() },
+        )
+        .unwrap();
+        assert!(
+            !ir.gaps.iter().any(|g| g.contains("D16 sub-dword")),
+            "opcode {opc:#x} must not record the D16 sub-dword gap: {:?}",
+            ir.gaps
+        );
+        let inserts: Vec<_> = ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| {
+                if let IrOp::BitFieldInsert { offset, count, .. } = i.op { Some((offset, count)) } else { None }
+            })
+            .collect();
+        assert_eq!(inserts.len(), 1, "opcode {opc:#x}: one half-merge insert");
+        let (off, cnt) = inserts[0];
+        assert_eq!(const_of(&ir, cnt), Some(16), "opcode {opc:#x}: 16-bit field");
+        assert_eq!(const_of(&ir, off), Some(want_off), "opcode {opc:#x}: half offset");
+    }
+    // the plain forms keep writing the whole dword: no half-merge insert at all
+    for opc in [0x08u32, 0x09, 0x0a, 0x0b] {
+        let [w0, w1] = mubuf(opc, 2);
+        let st0 = (0x38u32 << 26) | (0x1c << 18) | (1 << 12);
+        let st1 = (128u32 << 24) | (3 << 16) | (2 << 8);
+        let decoded = decode_program(&[w0, w1, st0, st1, S_ENDPGM]).unwrap();
+        let ir = translate_program(
+            &decoded,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, ..TranslateConfig::default() },
+        )
+        .unwrap();
+        assert!(
+            !ir.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| matches!(i.op, IrOp::BitFieldInsert { .. })),
+            "opcode {opc:#x}: plain sub-dword loads must not merge halves"
+        );
+    }
+}
