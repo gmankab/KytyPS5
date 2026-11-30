@@ -9,7 +9,7 @@
 
 use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program, image_sample_flag};
 use psvi_shc_ir::{
-    AccessFlags, AtomicOp, BlockId, BranchCondition, ComputeMeta, DeviceAddressAccess, FailureKind,
+    AccessFlags, AtomicOp, BlockId, BranchCondition, ComputeMeta, DeviceAddressAccess, F64Cmp, F64Op, FailureKind,
     IrInst, IrOp, IrProgram, IrTerminator, IrType, ResourceSource, SafeReason, Stage, TerminatorKind,
     Uniformity, ValueId, build_graph, optimize, ExprOp, Graph, structurize,
 };
@@ -1201,6 +1201,35 @@ impl Translator<'_> {
     }
 
     /// A 64-bit scalar operand as two words (reference `ReadU32Pair`, Translate.cpp:468-500).
+    /// The (low, high) words of a double operand (reference ReadOperand F64, Translate.cpp:238-253):
+    /// a literal constant fills the high word, absolute value and negation act on it.
+    fn read_f64_words(&mut self, op: &Operand) -> [ValueId; 2] {
+        let mut pair = if op.kind == OperandKind::LiteralConstant {
+            [self.zero_u32, self.const_u32(op.value)]
+        } else {
+            self.read_pair(op)
+        };
+        if op.absolute {
+            let m = self.const_u32(0x7fff_ffff);
+            pair[1] = self.u32_op(IrOp::BitAnd(pair[1], m));
+        }
+        if op.negate {
+            let m = self.const_u32(0x8000_0000);
+            pair[1] = self.u32_op(IrOp::BitXor(pair[1], m));
+        }
+        pair
+    }
+
+    /// A double operation with a (low, high) word-pair result.
+    fn f64_alu(&mut self, op: F64Op, args: Vec<ValueId>) -> [ValueId; 2] {
+        let bb = self.cur_bb;
+        self.ir.resources.uses_float64 = true;
+        let v = self.ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::F64Alu { op, args });
+        let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: v, index: 0 });
+        let hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: v, index: 1 });
+        [lo, hi]
+    }
+
     fn read_pair(&mut self, op: &Operand) -> [ValueId; 2] {
         match op.kind {
             OperandKind::Sgpr => [self.read_sgpr(op.reg), self.read_sgpr(op.reg + 1)],
@@ -7110,6 +7139,132 @@ impl Translator<'_> {
                         );
                     }
                     _ => {}
+                }
+                Ok(())
+            }
+
+            // double-precision vector ALU and conversions (reference Vector.cpp:362-365, :469-505,
+            // Float.cpp:149-170, :124-132): operands are register pairs (a literal fills the high
+            // word, abs/neg act on it), results are written as pairs; F64 results take no
+            // omod/clamp
+            Opcode::VAddF64
+            | Opcode::VMulF64
+            | Opcode::VMinF64
+            | Opcode::VMaxF64
+            | Opcode::VFmaF64
+            | Opcode::VRcpF64
+            | Opcode::VFractF64
+            | Opcode::VTruncF64
+            | Opcode::VCeilF64
+            | Opcode::VFloorF64 => {
+                let (f64op, n) = match inst.opcode {
+                    Opcode::VAddF64 => (F64Op::Add, 2),
+                    Opcode::VMulF64 => (F64Op::Mul, 2),
+                    Opcode::VMinF64 => (F64Op::Min, 2),
+                    Opcode::VMaxF64 => (F64Op::Max, 2),
+                    Opcode::VFmaF64 => (F64Op::Fma, 3),
+                    Opcode::VRcpF64 => (F64Op::Rcp, 1),
+                    Opcode::VFractF64 => (F64Op::Fract, 1),
+                    Opcode::VTruncF64 => (F64Op::Trunc, 1),
+                    Opcode::VCeilF64 => (F64Op::Ceil, 1),
+                    _ => (F64Op::Floor, 1),
+                };
+                let mut args = Vec::with_capacity(2 * n);
+                for src in [&inst.src0, &inst.src1, &inst.src2].into_iter().take(n) {
+                    args.extend(self.read_f64_words(src));
+                }
+                let words = self.f64_alu(f64op, args);
+                self.write_pair(&inst.dst, words);
+                Ok(())
+            }
+            Opcode::VCvtF64I32 | Opcode::VCvtF64U32 => {
+                let a = self.read_u32(&inst.src0);
+                let op = if inst.opcode == Opcode::VCvtF64I32 { F64Op::FromI32 } else { F64Op::FromU32 };
+                let words = self.f64_alu(op, vec![a]);
+                self.write_pair(&inst.dst, words);
+                Ok(())
+            }
+            Opcode::VCvtF64F32 => {
+                let a = self.read_f32(&inst.src0);
+                let words = self.f64_alu(F64Op::FromF32, vec![a]);
+                self.write_pair(&inst.dst, words);
+                Ok(())
+            }
+            Opcode::VCvtF32F64 => {
+                let bb = self.cur_bb;
+                let args = self.read_f64_words(&inst.src0).to_vec();
+                self.ir.resources.uses_float64 = true;
+                let r = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::F64Alu { op: F64Op::ToF32, args });
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+            // double-precision vector compares (reference Vector.cpp:191-246, Compare.cpp:63-77): the
+            // predicate runs on the packed doubles; F/TRU are constants that read no source
+            // (EmitCompareConstant)
+            Opcode::VCmpEqF64
+            | Opcode::VCmpLeF64
+            | Opcode::VCmpGeF64
+            | Opcode::VCmpLtF64
+            | Opcode::VCmpGtF64
+            | Opcode::VCmpLgF64
+            | Opcode::VCmpNlgF64
+            | Opcode::VCmpNeqF64
+            | Opcode::VCmpNleF64
+            | Opcode::VCmpNltF64
+            | Opcode::VCmpNgeF64
+            | Opcode::VCmpNgtF64
+            | Opcode::VCmpOF64
+            | Opcode::VCmpUF64
+            | Opcode::VCmpFF64
+            | Opcode::VCmpTruF64
+            | Opcode::VCmpxEqF64
+            | Opcode::VCmpxLeF64
+            | Opcode::VCmpxGeF64
+            | Opcode::VCmpxLtF64
+            | Opcode::VCmpxGtF64
+            | Opcode::VCmpxLgF64
+            | Opcode::VCmpxNlgF64
+            | Opcode::VCmpxNeqF64
+            | Opcode::VCmpxNleF64
+            | Opcode::VCmpxNltF64
+            | Opcode::VCmpxNgeF64
+            | Opcode::VCmpxNgtF64
+            | Opcode::VCmpxOF64
+            | Opcode::VCmpxUF64
+            | Opcode::VCmpxFF64
+            | Opcode::VCmpxTruF64 => {
+                let cmpx = matches!(inst.opcode, Opcode::VCmpxEqF64 | Opcode::VCmpxLeF64 | Opcode::VCmpxGeF64 | Opcode::VCmpxLtF64 | Opcode::VCmpxGtF64 | Opcode::VCmpxLgF64 | Opcode::VCmpxNlgF64 | Opcode::VCmpxNeqF64 | Opcode::VCmpxNleF64 | Opcode::VCmpxNltF64 | Opcode::VCmpxNgeF64 | Opcode::VCmpxNgtF64 | Opcode::VCmpxOF64 | Opcode::VCmpxUF64 | Opcode::VCmpxFF64 | Opcode::VCmpxTruF64);
+                let c = match inst.opcode {
+                    Opcode::VCmpFF64 | Opcode::VCmpxFF64 => self.false_val,
+                    Opcode::VCmpTruF64 | Opcode::VCmpxTruF64 => self.true_val,
+                    _ => {
+                        let pred = match inst.opcode {
+                            Opcode::VCmpEqF64 | Opcode::VCmpxEqF64 => F64Cmp::OrdEq,
+                            Opcode::VCmpLeF64 | Opcode::VCmpxLeF64 => F64Cmp::OrdLe,
+                            Opcode::VCmpGeF64 | Opcode::VCmpxGeF64 => F64Cmp::OrdGe,
+                            Opcode::VCmpLtF64 | Opcode::VCmpxLtF64 => F64Cmp::OrdLt,
+                            Opcode::VCmpGtF64 | Opcode::VCmpxGtF64 => F64Cmp::OrdGt,
+                            Opcode::VCmpLgF64 | Opcode::VCmpxLgF64 => F64Cmp::OrdNe,
+                            Opcode::VCmpNlgF64 | Opcode::VCmpxNlgF64 => F64Cmp::UnordEq,
+                            Opcode::VCmpNeqF64 | Opcode::VCmpxNeqF64 => F64Cmp::UnordNe,
+                            Opcode::VCmpNleF64 | Opcode::VCmpxNleF64 => F64Cmp::UnordGt,
+                            Opcode::VCmpNltF64 | Opcode::VCmpxNltF64 => F64Cmp::UnordGe,
+                            Opcode::VCmpNgeF64 | Opcode::VCmpxNgeF64 => F64Cmp::UnordLt,
+                            Opcode::VCmpNgtF64 | Opcode::VCmpxNgtF64 => F64Cmp::UnordLe,
+                            Opcode::VCmpOF64 | Opcode::VCmpxOF64 => F64Cmp::Ordered,
+                            Opcode::VCmpUF64 | Opcode::VCmpxUF64 => F64Cmp::Unordered,
+                            _ => unreachable!(),
+                        };
+                        self.ir.resources.uses_float64 = true;
+                        let a = self.read_f64_words(&inst.src0);
+                        let b = self.read_f64_words(&inst.src1);
+                        self.emit_bool(IrOp::F64Compare { pred, a, b })
+                    }
+                };
+                if cmpx {
+                    self.write_cmpx(c);
+                } else {
+                    self.write_vector_mask(&inst.dst, c);
                 }
                 Ok(())
             }

@@ -705,3 +705,120 @@ fn ds_inc_dec_translate_to_shared_atomics() {
     assert_eq!(n(AtomicOp::Dec), 2);
     assert!(ir.resources.uses_shared_memory);
 }
+
+/// shc-float64-vector: the double-precision vector ops translate (they were UnsupportedOpcode):
+/// operands are register pairs with a literal in the high word and abs/neg on it, results are
+/// written as pairs, conversions and compares map to the reference predicates (Vector.cpp:191-246,
+/// :362-365, :469-505; Translate.cpp:238-253).
+#[test]
+fn float64_vector_ops_translate() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+    use psvi_shc_ir::{F64Cmp, F64Op};
+    let op = |kind: OperandKind, reg: u32| {
+        let mut o = Operand::default();
+        o.kind = kind;
+        o.reg = reg;
+        o
+    };
+    let vgpr = |r: u32| op(OperandKind::Vgpr, r);
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let run = |mut i: Instruction| {
+        i.pc = 0;
+        let program = Program { instructions: vec![i, end.clone()], ..Program::default() };
+        translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, run_optimizations: false, ..TranslateConfig::default() },
+        )
+        .expect("f64 opcodes must translate")
+    };
+    let insts = |ir: &psvi_shc_ir::IrProgram| ir.blocks.iter().flat_map(|b| b.insts.clone()).collect::<Vec<_>>();
+    let const_of = |ir: &psvi_shc_ir::IrProgram, v: psvi_shc_ir::ValueId| {
+        ir.blocks.iter().flat_map(|b| b.insts.iter()).find_map(|i| (i.id == v).then(|| if let IrOp::ConstU32(x) = i.op { Some(x) } else { None }).flatten())
+    };
+    let alu = |opcode: Opcode| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Vop3;
+        i.dst = vgpr(0);
+        i.src0 = vgpr(2);
+        i.src1 = vgpr(4);
+        i.src2 = vgpr(6);
+        i
+    };
+    // (opcode, op, words per call): operand count drives the argument list length
+    for (opcode, want, words) in [
+        (Opcode::VAddF64, F64Op::Add, 4),
+        (Opcode::VMulF64, F64Op::Mul, 4),
+        (Opcode::VMinF64, F64Op::Min, 4),
+        (Opcode::VMaxF64, F64Op::Max, 4),
+        (Opcode::VFmaF64, F64Op::Fma, 6),
+        (Opcode::VRcpF64, F64Op::Rcp, 2),
+        (Opcode::VFractF64, F64Op::Fract, 2),
+        (Opcode::VTruncF64, F64Op::Trunc, 2),
+        (Opcode::VCeilF64, F64Op::Ceil, 2),
+        (Opcode::VFloorF64, F64Op::Floor, 2),
+    ] {
+        let ir = run(alu(opcode));
+        let all = insts(&ir);
+        let (id, args) = all
+            .iter()
+            .find_map(|i| if let IrOp::F64Alu { op, args } = &i.op { (*op == want).then(|| (i.id, args.clone())) } else { None })
+            .unwrap_or_else(|| panic!("{opcode:?}: no F64Alu {want:?}"));
+        assert_eq!(args.len(), words, "{opcode:?}: argument words");
+        assert!(ir.resources.uses_float64, "{opcode:?}: uses_float64");
+        let extracts: Vec<u8> = all
+            .iter()
+            .filter_map(|i| if let IrOp::ExtractElement { composite, index } = i.op { (composite == id).then_some(index) } else { None })
+            .collect();
+        assert_eq!(extracts, vec![0, 1], "{opcode:?}: the pair result is written as two words");
+    }
+    // a literal source fills the high word only; abs and negate act on the high word
+    let mut i = alu(Opcode::VMulF64);
+    i.src1 = op(OperandKind::LiteralConstant, 0);
+    i.src1.value = 0x4000_0000;
+    i.src0.absolute = true;
+    let ir = run(i);
+    let all = insts(&ir);
+    let args = all.iter().find_map(|i| if let IrOp::F64Alu { args, .. } = &i.op { Some(args.clone()) } else { None }).unwrap();
+    assert_eq!(const_of(&ir, args[2]), Some(0), "literal low word is zero");
+    assert_eq!(const_of(&ir, args[3]), Some(0x4000_0000), "literal fills the high word");
+    assert!(
+        all.iter().any(|i| i.id == args[1] && matches!(i.op, IrOp::BitAnd(..))),
+        "abs masks the high word"
+    );
+    // conversions
+    for (opcode, want) in [(Opcode::VCvtF64I32, F64Op::FromI32), (Opcode::VCvtF64U32, F64Op::FromU32), (Opcode::VCvtF64F32, F64Op::FromF32)] {
+        let ir = run(alu(opcode));
+        assert!(insts(&ir).iter().any(|i| matches!(&i.op, IrOp::F64Alu { op, args } if *op == want && args.len() == 1)), "{opcode:?}");
+    }
+    let ir = run(alu(Opcode::VCvtF32F64));
+    assert!(
+        insts(&ir).iter().any(|i| matches!(&i.op, IrOp::F64Alu { op: F64Op::ToF32, args } if args.len() == 2) && i.ty == psvi_shc_ir::IrType::U32),
+        "F32 from F64 is a one-word result"
+    );
+    // compares: reference predicates, constants read no source
+    for (opcode, want) in [
+        (Opcode::VCmpEqF64, Some(F64Cmp::OrdEq)),
+        (Opcode::VCmpLgF64, Some(F64Cmp::OrdNe)),
+        (Opcode::VCmpNlgF64, Some(F64Cmp::UnordEq)),
+        (Opcode::VCmpNeqF64, Some(F64Cmp::UnordNe)),
+        (Opcode::VCmpNleF64, Some(F64Cmp::UnordGt)),
+        (Opcode::VCmpNltF64, Some(F64Cmp::UnordGe)),
+        (Opcode::VCmpNgeF64, Some(F64Cmp::UnordLt)),
+        (Opcode::VCmpNgtF64, Some(F64Cmp::UnordLe)),
+        (Opcode::VCmpxLtF64, Some(F64Cmp::OrdLt)),
+        (Opcode::VCmpxOF64, Some(F64Cmp::Ordered)),
+        (Opcode::VCmpUF64, Some(F64Cmp::Unordered)),
+        (Opcode::VCmpFF64, None),
+        (Opcode::VCmpxTruF64, None),
+    ] {
+        let mut i = alu(opcode);
+        i.family = psvi_shc_decode::Family::Vopc;
+        let ir = run(i);
+        let got = insts(&ir).iter().find_map(|i| if let IrOp::F64Compare { pred, .. } = i.op { Some(pred) } else { None });
+        assert_eq!(got, want, "{opcode:?}");
+    }
+}

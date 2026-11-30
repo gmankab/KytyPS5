@@ -1925,3 +1925,116 @@ fn lds_inc_dec_use_atomic_increment_decrement() {
     assert_eq!(inc[0].1.len(), 5, "result type, id, pointer, scope, semantics - no value");
     assert_eq!(dec[0].1.len(), 5);
 }
+
+/// shc-float64-vector: F64Alu/F64Compare lower through packed doubles — the Float64 capability and
+/// an `OpTypeFloat 64` are declared, each operand pair goes through PackDouble2x32 and each result
+/// through UnpackDouble2x32 (spirvEmitterAlu.cpp:16-37, :245-270, :339-370; Compare.cpp:63-77).
+#[test]
+fn float64_alu_and_compare_lower() {
+    use psvi_shc_ir::{F64Cmp, F64Op, IrOp, IrProgram, IrType, Uniformity};
+    const CAP_FLOAT64: u32 = 10;
+    let build = |f: &dyn Fn(&mut IrProgram, psvi_shc_ir::BlockId, &dyn Fn(&mut IrProgram, u32) -> psvi_shc_ir::ValueId)| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x80, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        ir.resources.uses_float64 = true;
+        let bb = ir.add_block();
+        let c = |ir: &mut IrProgram, v: u32| ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(v));
+        f(&mut ir, bb, &c);
+        let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+        verify_spirv_structure(&m.spirv).unwrap();
+        assert!(m.gaps.is_empty(), "no gaps: {:?}", m.gaps);
+        let is = insts(&m.spirv);
+        assert!(is.iter().any(|(op, a)| *op == 17 && a.first() == Some(&CAP_FLOAT64)), "Float64 capability");
+        assert!(is.iter().any(|(op, a)| *op == 22 && a.get(1) == Some(&64)), "OpTypeFloat 64");
+        is
+    };
+    let count_ext = |is: &[(u32, Vec<u32>)], inst: u32| is.iter().filter(|(op, a)| *op == 12 && a.get(3) == Some(&inst)).count();
+    let has = |is: &[(u32, Vec<u32>)], opc: u32| is.iter().any(|(op, _)| *op == opc);
+    // every ALU op: pairs in through PackDouble2x32 (59), result out through UnpackDouble2x32 (65)
+    for (f64op, words, extra) in [
+        (F64Op::Add, 4, 129),   // OpFAdd
+        (F64Op::Mul, 4, 133),   // OpFMul
+        (F64Op::Min, 4, 184),   // OpFOrdLessThan
+        (F64Op::Max, 4, 186),   // OpFOrdGreaterThan
+        (F64Op::Fma, 6, 0),
+        (F64Op::Rcp, 2, 136),   // OpFDiv
+        (F64Op::Fract, 2, 186), // below-one clamp
+        (F64Op::Trunc, 2, 0),
+        (F64Op::Ceil, 2, 0),
+        (F64Op::Floor, 2, 0),
+    ] {
+        let is = build(&|ir, bb, c| {
+            let args: Vec<_> = (0..words).map(|k| c(ir, 0x1000 + k as u32)).collect();
+            ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::F64Alu { op: f64op, args });
+        });
+        assert_eq!(count_ext(&is, 59), words / 2 + usize::from(f64op == F64Op::Min || f64op == F64Op::Max), "{f64op:?}: one pack per operand pair (min/max repack the merged bits)");
+        assert_eq!(count_ext(&is, 65), 1, "{f64op:?}: one unpack for the result");
+        if extra != 0 {
+            assert!(has(&is, extra), "{f64op:?}: expected SPIR-V opcode {extra}");
+        }
+    }
+    // min/max merge the bits of equal values (min or, max and) and select lhs for a NaN rhs
+    for (f64op, merge) in [(F64Op::Min, 197u32), (F64Op::Max, 199)] {
+        let is = build(&|ir, bb, c| {
+            let args: Vec<_> = (0..4).map(|k| c(ir, k)).collect();
+            ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::F64Alu { op: f64op, args });
+        });
+        assert!(has(&is, merge), "{f64op:?}: bit merge opcode {merge}");
+        assert!(has(&is, 156), "{f64op:?}: OpIsNan(rhs)");
+    }
+    // conversions
+    let is = build(&|ir, bb, c| {
+        let a = c(ir, 5);
+        ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::F64Alu { op: F64Op::FromI32, args: vec![a] });
+        ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::F64Alu { op: F64Op::FromU32, args: vec![a] });
+    });
+    assert!(has(&is, 111) && has(&is, 112), "OpConvertSToF / OpConvertUToF to f64");
+    // F32 -> F64 flushes a denormal input then widens
+    let is = build(&|ir, bb, c| {
+        let a = c(ir, 0x0000_0001);
+        let f = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::BitcastU32ToF32(a));
+        ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::F64Alu { op: F64Op::FromF32, args: vec![f] });
+    });
+    assert!(has(&is, 115), "OpFConvert f32 -> f64");
+    assert!(has(&is, 184), "denormal flush compares |a| < FLT_MIN");
+    // F64 -> F32 saturates overflow, flushes, and yields a plain u32 (no unpack)
+    let is = build(&|ir, bb, c| {
+        let (lo, hi) = (c(ir, 0), c(ir, 0x7ff0_0000));
+        ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::F64Alu { op: F64Op::ToF32, args: vec![lo, hi] });
+    });
+    assert_eq!(count_ext(&is, 65), 0, "a one-word result is not unpacked");
+    assert!(has(&is, 115), "OpFConvert f64 -> f32");
+    assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&0x47e0_0000)), "overflow threshold constant");
+    assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&0x7f7f_ffff)), "largest finite f32 clamp constant");
+    // compares: every predicate maps to its SPIR-V comparison
+    for (pred, opcode) in [
+        (F64Cmp::OrdEq, 180u32),
+        (F64Cmp::UnordEq, 181),
+        (F64Cmp::OrdNe, 182),
+        (F64Cmp::UnordNe, 183),
+        (F64Cmp::OrdLt, 184),
+        (F64Cmp::UnordLt, 185),
+        (F64Cmp::OrdGt, 186),
+        (F64Cmp::UnordGt, 187),
+        (F64Cmp::OrdLe, 188),
+        (F64Cmp::UnordLe, 189),
+        (F64Cmp::OrdGe, 190),
+        (F64Cmp::UnordGe, 191),
+    ] {
+        let is = build(&|ir, bb, c| {
+            let (a, b) = ([c(ir, 1), c(ir, 2)], [c(ir, 3), c(ir, 4)]);
+            ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::F64Compare { pred, a, b });
+        });
+        assert_eq!(count_ext(&is, 59), 2, "{pred:?}: both operands packed");
+        assert!(has(&is, opcode), "{pred:?}: expected SPIR-V opcode {opcode}");
+    }
+    for (pred, negated) in [(F64Cmp::Unordered, false), (F64Cmp::Ordered, true)] {
+        let is = build(&|ir, bb, c| {
+            let (a, b) = ([c(ir, 1), c(ir, 2)], [c(ir, 3), c(ir, 4)]);
+            ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::F64Compare { pred, a, b });
+        });
+        assert_eq!(is.iter().filter(|(op, _)| *op == 156).count(), 2, "{pred:?}: isnan of both operands");
+        assert!(has(&is, 166), "{pred:?}: OpLogicalOr");
+        assert_eq!(has(&is, 168), negated, "{pred:?}: ordered negates the unordered test");
+    }
+}

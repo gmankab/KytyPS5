@@ -95,6 +95,14 @@ pub mod op {
     pub const U_LESS_THAN_EQUAL: u16 = 178;
     pub const S_LESS_THAN_EQUAL: u16 = 179;
     pub const F_ORD_EQUAL: u16 = 180;
+    pub const F_UNORD_EQUAL: u16 = 181;
+    pub const F_UNORD_LESS_THAN: u16 = 185;
+    pub const F_UNORD_GREATER_THAN: u16 = 187;
+    pub const F_UNORD_LESS_THAN_EQUAL: u16 = 189;
+    pub const F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
+    pub const ORDERED: u16 = 162;
+    pub const UNORDERED: u16 = 163;
+    pub const F_CONVERT: u16 = 115;
     pub const F_UNORD_NOT_EQUAL: u16 = 183;
     pub const F_ORD_NOT_EQUAL: u16 = 182;
     pub const DOT: u16 = 148;
@@ -171,6 +179,8 @@ pub mod glsl {
     pub const N_CLAMP: u32 = 81;
     pub const FMA: u32 = 50;
     pub const PACK_HALF_2X16: u32 = 58;
+    pub const PACK_DOUBLE_2X32: u32 = 59;
+    pub const UNPACK_DOUBLE_2X32: u32 = 65;
     pub const UNPACK_SNORM_2X16: u32 = 60;
     pub const UNPACK_UNORM_2X16: u32 = 61;
     pub const UNPACK_HALF_2X16: u32 = 62;
@@ -182,6 +192,7 @@ pub mod glsl {
 pub mod cap {
     pub const SHADER: u32 = 1;
     pub const INT64: u32 = 11;
+    pub const FLOAT64: u32 = 10;
     pub const INT64_ATOMICS: u32 = 12;
     pub const WORKGROUP_MEMORY_EXPLICIT_LAYOUT_KHR: u32 = 4428;
     pub const IMAGE_QUERY: u32 = 50;
