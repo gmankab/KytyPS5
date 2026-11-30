@@ -146,6 +146,35 @@ pub struct Arena {
     full: bool,
     pub stats: ArenaStats,
     scratch: Vec<(u64, u64)>,
+    /// Undo record of the op being prepared ([`Self::begin_op`]).
+    journal: Option<Box<Journal>>,
+    /// Ranges [`Self::reserve_union`] left unmapped because the extent region had no room and
+    /// a transient extent would have filled the frame region past 7/8, and their bytes
+    /// (cumulative; the ops binding them map them, or are refused, on their own).
+    pub reserve_skipped: u64,
+    pub reserve_skipped_bytes: u64,
+    /// Changed bytes whose re-read [`Self::refresh`] left to a later frame because the frame
+    /// region had no room (cumulative).
+    pub refresh_deferred_bytes: u64,
+}
+
+/// What [`Arena::rollback_op`] restores: the state at [`Arena::begin_op`] (lengths of the
+/// append-only parts, the extent-region allocator, extents changed since, counters).
+#[derive(Debug)]
+struct Journal {
+    bytes: usize,
+    flushed: u64,
+    extents: usize,
+    pending: usize,
+    gpu_copies: usize,
+    retiring: usize,
+    pnext: u64,
+    full: bool,
+    stats: ArenaStats,
+    /// Extents that existed at the mark and changed since: their state at the mark.
+    touched: Vec<(u32, Extent)>,
+    /// The free list at the mark, taken at its first change.
+    free: Option<BTreeMap<u64, u64>>,
 }
 
 fn round_down(x: u64, g: u64) -> u64 {
@@ -266,6 +295,7 @@ impl Arena {
     /// mode: the other frame region is used, transient extents are dropped, space retired two
     /// frames ago is reused, class A ranges are re-read, and a region that ran full is emptied.
     pub fn reset(&mut self) {
+        self.journal = None;
         self.bytes.clear();
         self.flushed = 0;
         self.frame += 1;
@@ -364,9 +394,101 @@ impl Arena {
         (off, (w.len() as u64 * 4).max(16))
     }
 
+    // ---- undo of one op ----
+
+    /// Starts recording what the next guest bindings and frame-region writes change, so that
+    /// [`Self::rollback_op`] can take them back (an op refused after it was staged). Ends with
+    /// [`Self::commit_op`] or [`Self::rollback_op`]; a second call restarts the record.
+    pub fn begin_op(&mut self) {
+        self.journal = Some(Box::new(Journal {
+            bytes: self.bytes.len(),
+            flushed: self.flushed,
+            extents: self.extents.len(),
+            pending: self.pending.len(),
+            gpu_copies: self.gpu_copies.len(),
+            retiring: self.retiring.len(),
+            pnext: self.pnext,
+            full: self.full,
+            stats: self.stats,
+            touched: Vec::new(),
+            free: None,
+        }));
+    }
+
+    /// Keeps everything since [`Self::begin_op`].
+    pub fn commit_op(&mut self) {
+        self.journal = None;
+    }
+
+    /// Frame-region bytes written since [`Self::begin_op`] (0 without a record).
+    pub fn op_frame_bytes(&self) -> u64 {
+        self.journal
+            .as_ref()
+            .map_or(0, |j| (self.bytes.len() as u64).saturating_sub(j.bytes as u64))
+    }
+
+    /// Takes back everything since [`Self::begin_op`]: frame-region bytes, extents created
+    /// (transient ones in the frame region and new ones in the extent region, whose bytes were
+    /// not written yet), extents merged into them (live again at their old place), queued
+    /// copies and the extent-region allocator. Returns the frame-region bytes released. The
+    /// page table is rebuilt (generation bump). Without a record nothing changes.
+    pub fn rollback_op(&mut self) -> u64 {
+        let Some(j) = self.journal.take() else {
+            return 0;
+        };
+        let released = (self.bytes.len() as u64).saturating_sub(j.bytes as u64);
+        self.bytes.truncate(j.bytes);
+        self.flushed = j.flushed.min(self.bytes.len() as u64);
+        self.extents.truncate(j.extents);
+        for &(i, e) in j.touched.iter().rev() {
+            self.extents[i as usize] = e;
+        }
+        self.pending.truncate(j.pending);
+        self.gpu_copies.truncate(j.gpu_copies);
+        self.retiring.truncate(j.retiring);
+        self.pnext = j.pnext;
+        if let Some(f) = j.free {
+            self.free = f;
+        }
+        // An extent that did not fit the extent region still empties it at the next frame.
+        self.full = j.full || self.stats.overflow_bytes > j.stats.overflow_bytes;
+        let generation = self.generation;
+        self.stats = j.stats;
+        self.by_lo = self
+            .extents
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.live)
+            .map(|(i, e)| (e.lo, i as u32))
+            .collect();
+        self.rebuild_live();
+        self.generation = generation + 1;
+        released
+    }
+
+    /// Records extent `i`'s state before its first change in the open op.
+    fn journal_touch(&mut self, i: u32) {
+        if let Some(j) = self.journal.as_mut()
+            && (i as usize) < j.extents
+            && !j.touched.iter().any(|t| t.0 == i)
+        {
+            j.touched.push((i, self.extents[i as usize]));
+        }
+    }
+
+    /// Records the free list before its first change in the open op.
+    fn journal_free(&mut self) {
+        if let Some(j) = self.journal.as_mut()
+            && j.free.is_none()
+        {
+            j.free = Some(self.free.clone());
+        }
+    }
+
     // ---- extent region space ----
 
     fn free_space(&mut self, off: u64, len: u64) {
+        self.journal_free();
         let (mut o, mut n) = (off, len);
         if let Some((&po, &pn)) = self.free.range(..o).next_back()
             && po + pn == o
@@ -387,6 +509,7 @@ impl Arena {
     }
 
     fn alloc_extent_space(&mut self, len: u64) -> Option<u64> {
+        self.journal_free();
         // Large extents go to the top (room to grow upward in place); small ones first-fit.
         if len >= BIG && self.pnext + len <= self.persist_cap {
             let o = self.pnext;
@@ -433,6 +556,7 @@ impl Arena {
         if a >= b {
             return;
         }
+        self.journal_free();
         let pieces: Vec<(u64, u64)> = self
             .free
             .range(..b)
@@ -493,6 +617,7 @@ impl Arena {
     }
 
     fn retire(&mut self, i: u32, reuse: bool) {
+        self.journal_touch(i);
         let e = &mut self.extents[i as usize];
         if !e.live {
             return;
@@ -615,6 +740,7 @@ impl Arena {
             if in_place == Some(i) {
                 // Its space becomes part of the new extent (not freed).
                 covered.push((e.lo, e.hi));
+                self.journal_touch(i);
                 self.extents[i as usize].transient = true; // retire without freeing
                 self.retire(i, true);
                 self.stats.grown_in_place += 1;
@@ -817,6 +943,16 @@ impl Arena {
                 if b <= a {
                     continue;
                 }
+                // Staging that would fill the frame region past fifteen sixteenths waits for the
+                // next frame's region (the bytes reach the GPU a frame late, the unit does not
+                // fail at upload time).
+                if self.persistent()
+                    && self.bytes.len() as u64 + (b - a) > self.frame_cap - self.frame_cap / 16
+                {
+                    self.dirty.push((a, b));
+                    self.refresh_deferred_bytes += b - a;
+                    continue;
+                }
                 data.clear();
                 data.resize((b - a) as usize, 0);
                 if !read(a, &mut data) {
@@ -910,7 +1046,23 @@ impl Arena {
         }
         let (mut made, mut bytes) = (0, 0);
         for &(a, n) in &merged {
+            // A range the extent region has no room for would become a transient extent in the
+            // frame region: it is left to the ops that bind it (each refused on its own when it
+            // does not fit) unless the frame region keeps an eighth free with it.
+            let guarded = self.persistent() && self.journal.is_none();
+            if guarded {
+                self.begin_op();
+            }
             let (_, _, shared) = self.guest(a, n, &mut read);
+            if guarded {
+                if self.bytes.len() as u64 > self.frame_cap - self.frame_cap / 8 {
+                    self.rollback_op();
+                    self.reserve_skipped += 1;
+                    self.reserve_skipped_bytes += n;
+                    continue;
+                }
+                self.commit_op();
+            }
             if !shared {
                 made += 1;
                 bytes += n;
@@ -1144,5 +1296,71 @@ mod tests {
         a.guest(0x1_0000, 16, &mut mem);
         assert!(!a.would_retire(&[(0x1_0010, 16), (0x5_0000, 16)]));
         assert!(a.would_retire(&[(0x1_fff0, 0x20)]));
+    }
+
+    /// An op refused after staging takes back its frame-region bytes, the transient extent it
+    /// made (with the extent merged into it live again) and its new extent-region extent.
+    #[test]
+    fn rollback_op_restores_frame_bytes_and_extents() {
+        let mut a = Arena::with_regions(256, 4 * G, 8 << 20);
+        let (o0, _, _) = a.guest(0x10_0000, 16, &mut mem);
+        a.put(&[1; 100]);
+        let before = (a.bytes.len(), a.guest_copies().to_vec(), a.extent_high_water());
+        a.begin_op();
+        a.put(&[2; 5000]);
+        // A new extent in the extent region, then one that does not fit there (overflow into
+        // the frame region) and swallows the first extent.
+        a.guest(0x40_0000, 16, &mut mem);
+        a.guest(0x10_0000, 8 * G, &mut mem);
+        assert!(a.op_frame_bytes() >= 8 * G);
+        assert!(a.take_stats().overflow_bytes > 0);
+        let released = a.rollback_op();
+        assert!(released >= 8 * G);
+        assert_eq!(a.bytes.len(), before.0);
+        assert_eq!(a.guest_copies(), &before.1[..]);
+        assert_eq!(a.extent_high_water(), before.2);
+        assert!(a.take_gpu_copies().is_empty());
+        assert_eq!(a.find_guest(0x10_0000, 16), Some(o0));
+        assert_eq!(a.find_guest(0x40_0000, 16), None);
+        // A committed op keeps its bytes; without a record rollback changes nothing.
+        a.begin_op();
+        a.put(&[3; 10]);
+        a.commit_op();
+        let n = a.bytes.len();
+        assert_eq!(a.rollback_op(), 0);
+        assert_eq!(a.bytes.len(), n);
+    }
+
+    /// A reserved range the extent region has no room for is not put into a frame region it
+    /// would fill past 7/8; the region still empties at the next frame.
+    #[test]
+    fn reserve_union_leaves_overflow_that_fills_the_frame_region_to_the_ops() {
+        // Frame regions of 1 MiB (16 granules).
+        let mut a = Arena::with_regions(256, G, 16 * G);
+        let mut r = [(0x10_0000, 15 * G)];
+        let (k, _) = a.reserve_union(&mut r, |_, n| n, mem);
+        assert_eq!(k, 0);
+        assert_eq!((a.reserve_skipped, a.reserve_skipped_bytes), (1, 15 * G));
+        assert!(a.bytes.is_empty() && a.guest_copies().is_empty());
+        // A small one still fits.
+        let mut r = [(0x40_0000, G / 2)];
+        assert_eq!(a.reserve_union(&mut r, |_, n| n, mem).0, 1);
+        let e = a.persist_epoch;
+        a.reset();
+        assert_eq!(a.persist_epoch, e + 1, "the region that ran full is emptied");
+    }
+
+    /// Changed bytes that do not fit the frame region any more are re-read in a later frame.
+    #[test]
+    fn refresh_without_room_waits_for_the_next_frame() {
+        let mut a = Arena::with_regions(256, 64 * G, 16 * G);
+        a.guest(0x10_0000, 8 * G, &mut mem);
+        a.put(&vec![0u8; (10 * G) as usize]);
+        a.memory_changed(0x10_0000, 0x10_0000 + 8 * G);
+        assert_eq!(a.refresh(mem), 0);
+        assert_eq!(a.refresh_deferred_bytes, 8 * G);
+        assert!(a.has_dirty());
+        a.reset();
+        assert_eq!(a.refresh(mem), 8 * G);
     }
 }

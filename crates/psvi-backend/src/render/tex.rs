@@ -289,6 +289,20 @@ pub struct Textures {
     released: std::collections::HashSet<usize>,
 }
 
+/// A position of a [`Textures`] table ([`Textures::mark`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TexMark {
+    images: usize,
+    logs: (usize, usize),
+}
+
+impl TexMark {
+    /// Images the table held at the mark.
+    pub fn images(&self) -> usize {
+        self.images
+    }
+}
+
 /// Images and views a [`Textures::invalidate`] retired (indices into the table).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Retired {
@@ -817,6 +831,20 @@ impl Textures {
             return Err("over the heap residency budget".into());
         }
         Ok(HeapView { view: v, new_bytes })
+    }
+
+    /// The table's size now, for [`Self::rollback_to`].
+    pub fn mark(&self) -> TexMark {
+        TexMark {
+            images: self.images.len(),
+            logs: (self.image_log.len(), self.view_log.len()),
+        }
+    }
+
+    /// Removes the images (and their views) created since `m` (an op refused after it was
+    /// staged: their texels were in the arena bytes the op gave back).
+    pub fn rollback_to(&mut self, m: TexMark) {
+        self.drop_new_images(m.images, m.logs);
     }
 
     /// Removes images (and their views) created since `n0` (a refused element); `logs`: the

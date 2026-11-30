@@ -486,6 +486,17 @@ pub struct LowerStats {
     pub targets_retired: u64,
     pub textures: u64,
     pub arena_bytes_max: u64,
+    /// "frame region full" refusals: before staging (the region was 7/8 full) / after staging
+    /// (the op's own bytes would have overfilled it: they were given back), and the bytes
+    /// given back.
+    pub frame_full_before: u64,
+    pub frame_full_rolled_back: u64,
+    pub frame_full_rolled_back_bytes: u64,
+    /// The most frame-region bytes one op staged (refresh before it included).
+    pub op_frame_bytes_max: u64,
+    /// Ops logged for staging 16 MiB or more (the first 40 are).
+    pub large_ops: u64,
+
 }
 
 /// Settings of the CPU half.
@@ -2114,13 +2125,73 @@ impl Lowering {
                 self.arena.bytes.len() >> 20,
                 cap >> 20
             ));
+            self.stats.frame_full_before += 1;
             return Err(self.refuse(op, Some(&w), r));
         }
         // Lowering works on copies; on refusal the arena/texture growth is rolled back.
+        let before = self.arena.bytes.len() as u64;
         self.refresh_arena(mem);
         self.arena.unit_open = !self.preps.is_empty();
         let mark = (self.arena.bytes.len(), self.guard_slots);
-        let r = self.prepare(op, &w, mem, modules, pipelines, seeds);
+        let tex_mark = self.textures.mark();
+        let tex_bytes0 = self.textures.linear_bytes + self.textures.detiled_bytes;
+        let overflow0 = self.arena.stats.overflow_bytes;
+        self.arena.begin_op();
+        let mut r = self.prepare(op, &w, mem, modules, pipelines, seeds);
+        let grown = self.arena.bytes.len() as u64 - before;
+        // Diagnostics of a large op: texels of new frame-table textures, transient extents.
+        let why = |l: &Self| {
+            format!(
+                "{} new frame-table textures with {} MiB texels, {} MiB transient extents",
+                l.textures.images.len().saturating_sub(tex_mark.images()),
+                (l.textures.linear_bytes + l.textures.detiled_bytes - tex_bytes0) >> 20,
+                (l.arena.stats.overflow_bytes - overflow0) >> 20
+            )
+        };
+        self.stats.op_frame_bytes_max = self.stats.op_frame_bytes_max.max(grown);
+        // The op's own bytes (SRTs, shader data, texels, transient extents) would overfill the
+        // frame region: they are given back (with the extents and frame-table textures it made)
+        // and the op is refused, instead of the unit failing at upload time. A sixteenth stays
+        // free for what the unit adds when it is built.
+        if let Some(cap) = self.arena.frame_capacity()
+            && self.arena.bytes.len() as u64 > cap - cap / 16
+        {
+            let op_bytes = self.arena.op_frame_bytes();
+            let what = why(self);
+            let released = self.arena.rollback_op();
+            self.textures.rollback_to(tex_mark);
+            self.stats.frame_full_rolled_back += 1;
+            self.stats.frame_full_rolled_back_bytes += released;
+            if self.stats.frame_full_rolled_back <= 20 {
+                eprintln!(
+                    "[psvi-render] frame region full: op {} staged {} MiB ({} MiB with the refresh before it; {what}; ok={}), region {} of {} MiB: given back, op refused",
+                    op.tag,
+                    op_bytes >> 20,
+                    grown >> 20,
+                    r.is_ok(),
+                    (mark.0 as u64 + op_bytes) >> 20,
+                    cap >> 20
+                );
+            }
+            r = Err(Refusal::Lower(format!(
+                "frame region full ({} MiB staged by the op, {} of {} MiB)",
+                op_bytes >> 20,
+                (mark.0 as u64 + op_bytes) >> 20,
+                cap >> 20
+            )));
+        } else {
+            self.arena.commit_op();
+            if grown >= 16 << 20 && self.stats.large_ops < 40 {
+                self.stats.large_ops += 1;
+                eprintln!(
+                    "[psvi-render] op {} staged {} MiB in the frame region ({}; now {} MiB)",
+                    op.tag,
+                    grown >> 20,
+                    why(self),
+                    self.arena.bytes.len() >> 20
+                );
+            }
+        }
         // Copies the op's bindings caused (retired copies moved over) go before it either way.
         self.queue_arena_copies();
         match r {
@@ -6192,6 +6263,32 @@ mod tests {
         l.arena.put(&vec![0u8; 15 << 16]);
         let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
         assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("frame region full")), "{r:?}");
+    }
+
+    /// An op whose own staging would overfill the frame region (here: a buffer that does not
+    /// fit the extent region becomes a transient extent there) is refused as "frame region
+    /// full" and gives its bytes back.
+    #[test]
+    fn op_overfilling_the_frame_region_is_refused_and_rolled_back() {
+        let reqs = Reqs::default();
+        let mut l = Lowering::new(LowerConfig::default());
+        l.configure_arena(64 << 10, 1 << 20);
+        l.begin_frame(0);
+        let (mut s, op) = dispatch_segment(false, false);
+        s.buffers[0].vsharp[2] = 512 << 10;
+        s.buffers[0].range.bytes = 512 << 10;
+        l.arena.put(&vec![0u8; 512 << 10]);
+        let before = l.arena.bytes.len();
+        let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
+        assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("frame region full")), "{r:?}");
+        assert_eq!(l.arena.bytes.len(), before);
+        assert!(l.arena.guest_copies().is_empty());
+        assert_eq!(l.stats.frame_full_rolled_back, 1);
+        assert!(l.stats.frame_full_rolled_back_bytes >= 512 << 10);
+        // Its writes are tainted like any refused op's: a reader of them is upstream-missing.
+        let (s2, op2) = dispatch_segment(false, false);
+        let r = l.push(&op_in(&s2, &op2), &Mem, &Facts, &reqs, &super::super::NoSeeds);
+        assert!(matches!(r, Err(Refusal::Upstream(_))), "{r:?}");
     }
 
     /// Texture-cache images invalidated while a unit is open are handed to the unit after the

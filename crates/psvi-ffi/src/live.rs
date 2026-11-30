@@ -4337,8 +4337,9 @@ impl RenderSide for LiveRender<'_> {
             let a = &self.renderer.lower.arena;
             let f = &self.renderer.lower.arena_last;
             let m = |b: u64| b as f64 / 1048576.0;
+            let ls = &self.renderer.lower.stats;
             format!(
-                "{line} | arena extents={} ext_mib={:.0} hw_mib={:.0} last_frame: new={} read_mib={:.1} zero_mib={:.1} migr_mib={:.1} retired={} grown={} refresh_mib={:.1} frame_mib={:.1} split={} midunit={} overflow_mib={:.0} resets={} merge_flushes={} cpu_writes={} cpu_write_kib={}",
+                "{line} | arena extents={} ext_mib={:.0} hw_mib={:.0} last_frame: new={} read_mib={:.1} zero_mib={:.1} migr_mib={:.1} retired={} grown={} refresh_mib={:.1} frame_mib={:.1} split={} midunit={} overflow_mib={:.0} resets={} merge_flushes={} cpu_writes={} cpu_write_kib={} frame_max_mib={:.0} op_max_mib={:.0} frame_full(before={} rolled_back={} rolled_back_mib={:.0}) reserve_skipped={} reserve_skipped_mib={:.0} refresh_deferred_mib={:.0}",
                 a.guest_copies().len(),
                 m(a.extent_bytes()),
                 m(a.extent_high_water()),
@@ -4357,6 +4358,14 @@ impl RenderSide for LiveRender<'_> {
                 s.arena_merge_flushes,
                 s.cpu_write_ranges,
                 s.cpu_write_bytes >> 10,
+                m(ls.arena_bytes_max),
+                m(ls.op_frame_bytes_max),
+                ls.frame_full_before,
+                ls.frame_full_rolled_back,
+                m(ls.frame_full_rolled_back_bytes),
+                a.reserve_skipped,
+                m(a.reserve_skipped_bytes),
+                m(a.refresh_deferred_bytes),
             )
         };
         let line = self.taint_carry_report(line);
