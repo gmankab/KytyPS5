@@ -275,6 +275,28 @@ struct PipeState {
     handles: Vec<Handle<BuiltPipeline>>,
     /// Per key: requested as needed now (an up-front request of a skippable op is not).
     needed_now: Vec<bool>,
+    /// Per key: when it was first requested and whether that was up front (the wait lines
+    /// say how long a compile had been queued when an op had to wait for it).
+    first: Vec<(Instant, bool)>,
+    /// The tag of the op being lowered (the wait lines name it).
+    op_tag: u64,
+    /// Wait lines logged (`PSVI-RENDER: pipeline wait op`), at most [`WAIT_LINES`].
+    wait_lines: u32,
+    /// Shader work not requested up front, cumulative, by [`UpfrontSkip`].
+    upfront_skip: [u64; UpfrontSkip::COUNT],
+    /// Deferred (GPU-dependent) ops requested up front from their first walk, cumulative.
+    upfront_deferred: u64,
+    /// Per key: offered to the persisted list; requested only as a guess (a deferred op's first
+    /// walk); requested by a lowered op.
+    recorded: Vec<bool>,
+    guessed: Vec<bool>,
+    used: Vec<bool>,
+    /// The guessed key of each deferred op not lowered yet, and the op being lowered: at its
+    /// pipeline request the guess is scored (`guess_hits` / `guess_misses`).
+    guess_of: HashMap<psvi_ir::OpId, u64>,
+    op_id: Option<psvi_ir::OpId>,
+    guess_hits: u64,
+    guess_misses: u64,
     not_ready_at_lower: u64,
     failed_seen: HashSet<u64>,
     budget: WaitBudget,
@@ -288,13 +310,16 @@ struct PipeState {
 
 impl PipeState {
     /// The key of `req`, its compile requested (`now`: needed now, moving a pending up-front
-    /// request forward); new keys are counted up front unless `now`, and offered to `persist`.
+    /// request forward); new keys are counted up front unless `now`, and offered to `persist`
+    /// unless `guess` (requested from a deferred op's first walk: offered once an op lowered
+    /// with it, so the next run's prewarm never builds a guess no op used).
     fn intern(
         &mut self,
         service: &Service<StoreCompiler>,
         persist: Option<&Persist>,
         req: PipelineRequest,
         now: bool,
+        guess: bool,
     ) -> u64 {
         let prio = if now { Priority::NeededNow } else { Priority::Registered };
         match self.keys.get(&req) {
@@ -302,23 +327,40 @@ impl PipeState {
                 let i = k as usize;
                 if now && !self.needed_now[i] && !self.handles[i].is_ready() {
                     // Same handle (de-duplicated), higher priority.
-                    let _ = service.request(req, prio);
+                    let _ = service.request(req.clone(), prio);
                 }
                 self.needed_now[i] |= now;
+                if !guess && !self.recorded[i] {
+                    self.recorded[i] = true;
+                    if let Some(p) = persist {
+                        p.record(&req);
+                    }
+                }
                 k
             }
             None => {
-                if let Some(p) = persist {
+                if !guess && let Some(p) = persist {
                     p.record(&req);
                 }
                 let h = service.request(req.clone(), prio);
                 let k = self.handles.len() as u64;
                 self.handles.push(h);
                 self.needed_now.push(now);
+                self.first.push((Instant::now(), false));
+                self.recorded.push(!guess);
+                self.guessed.push(guess);
+                self.used.push(false);
                 self.keys.insert(req, k);
                 k
             }
         }
+    }
+
+    /// Pipelines requested from deferred ops' first walks: (all, not used by a lowered op yet).
+    fn guesses(&self) -> (u64, u64) {
+        let all = self.guessed.iter().filter(|&&g| g).count() as u64;
+        let unused = self.guessed.iter().zip(&self.used).filter(|&(&g, &u)| g && !u).count() as u64;
+        (all, unused)
     }
 
     /// Counts a wait's end, charges it to the frame's budget and notes the first of its kind.
@@ -339,10 +381,98 @@ impl PipeState {
         self.note_once(bit, line);
     }
 
+    /// One line per waiting op's pipeline wait that did not find it ready (at most
+    /// [`WAIT_LINES`] per run): the op, the pipeline, how long its compile had been requested
+    /// (up front or at lowering) and how the wait ended, with the needed-now jobs still queued.
+    fn note_wait_line(&mut self, key: u64, label: &str, e: WaitEnd, queued: usize) {
+        if self.wait_lines >= WAIT_LINES || matches!(e, WaitEnd::Ready) {
+            return;
+        }
+        self.wait_lines += 1;
+        let (at, upfront) = self.first.get(key as usize).copied().unwrap_or((Instant::now(), false));
+        let end = match e {
+            WaitEnd::Waited(d) => format!("ready after {:.1} ms", d.as_secs_f64() * 1e3),
+            WaitEnd::TimedOut(d) => format!("timed out after {:.1} ms", d.as_secs_f64() * 1e3),
+            WaitEnd::NoBudget => "not waited (frame budget spent)".into(),
+            WaitEnd::Ready => String::new(),
+        };
+        self.notes.push(format!(
+            "op {} {label}: {end}; requested {:.1} ms before ({}), frame wait {:.1} ms, needed-now jobs queued {queued}",
+            self.op_tag,
+            at.elapsed().as_secs_f64() * 1e3 - match e {
+                WaitEnd::Waited(d) | WaitEnd::TimedOut(d) => d.as_secs_f64() * 1e3,
+                _ => 0.0,
+            },
+            if upfront { "up front" } else { "at lowering" },
+            self.budget.used().as_secs_f64() * 1e3,
+        ));
+    }
+
     fn note_once(&mut self, bit: u8, line: String) {
         if self.logged & bit == 0 {
             self.logged |= bit;
             self.notes.push(line);
+        }
+    }
+}
+
+/// Why `request_upfront` left an op's pipeline to lowering (counted on the status line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpfrontSkip {
+    Safe,
+    GpuDependent,
+    CallProgram,
+    Module,
+    NoDesc,
+}
+
+impl UpfrontSkip {
+    const COUNT: usize = 5;
+}
+
+/// How `request_upfront` finds an op's modules before requesting its pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpfrontModules {
+    /// Live modules are served (emitted) as for lowering.
+    Serve,
+    /// A guess from a deferred op's first walk: only modules already known (store or served),
+    /// never one emitted for it.
+    KnownOnly,
+}
+
+/// Whether an op's pipeline is requested before lowering, and how its modules are found; `Err`:
+/// left to lowering. Deferred ops (GPU-dependent walks under defer) are lowered late in the
+/// frame, after their GPU-written inputs are read back and walked again: their first walk's
+/// modules are what the second walk finds unless the GPU changed what selects them, so the
+/// compile starts from the guess instead of at lowering (where each such op waited for its own
+/// compile in turn).
+fn upfront_plan(safe: bool, gpu_dependent: bool, defer: bool, call_program: bool) -> Result<UpfrontModules, UpfrontSkip> {
+    if safe {
+        return Err(UpfrontSkip::Safe);
+    }
+    if gpu_dependent && !defer {
+        // Refused at lowering.
+        return Err(UpfrontSkip::GpuDependent);
+    }
+    if call_program {
+        return Err(UpfrontSkip::CallProgram);
+    }
+    Ok(if gpu_dependent { UpfrontModules::KnownOnly } else { UpfrontModules::Serve })
+}
+
+/// Deferred ops whose guessed pipeline is remembered for scoring at most.
+const GUESS_OPS: usize = 1 << 16;
+
+/// Wait lines per run (`PipeState::note_wait_line`).
+const WAIT_LINES: u32 = 160;
+
+/// A pipeline request in a few words: the compute module or the graphics stage modules.
+fn request_label(req: &PipelineRequest) -> String {
+    match req {
+        PipelineRequest::Compute { module_id, .. } => format!("compute {module_id:016x}"),
+        PipelineRequest::Graphics { key, .. } => {
+            let ids: Vec<String> = key.stage_ids.iter().filter(|&&i| i != 0).map(|i| format!("{i:016x}")).collect();
+            format!("graphics [{}]", ids.join(" "))
         }
     }
 }
@@ -414,14 +544,19 @@ impl<'s> LivePipes<'s> {
     }
 
     /// Starts one op's lowering: `wait` says whether (until when) it waits for its pipeline.
-    fn begin_op(&self, wait: OpWait) {
+    fn begin_op(&self, wait: OpWait, tag: u64, id: psvi_ir::OpId) {
         self.unready.store(false, Relaxed);
-        self.lock().op_wait = wait;
+        let mut st = self.lock();
+        st.op_wait = wait;
+        st.op_tag = tag;
+        st.op_id = Some(id);
     }
 
     /// Ends the op's lowering (later requests outside an op never wait).
     fn end_op(&self) {
-        self.lock().op_wait = OpWait::No;
+        let mut st = self.lock();
+        st.op_wait = OpWait::No;
+        st.op_id = None;
     }
 
     fn op_unready(&self) -> bool {
@@ -451,12 +586,22 @@ impl<'s> LivePipes<'s> {
 
     /// Requests `d` before lowering (the segment was resolved): `now` for an op that will wait.
     /// Interned like a lowering request, so lowering finds the same compile.
-    fn request_upfront(&self, d: &PipelineDesc, now: bool) {
+    fn request_upfront(&self, d: &PipelineDesc, now: bool, guess: Option<psvi_ir::OpId>) {
         let req = request_of(d, &self.call_requests);
         let mut st = self.lock();
         let before = st.handles.len();
-        st.intern(self.service, self.persist, req, now);
+        let key = st.intern(self.service, self.persist, req, now, guess.is_some());
+        if let Some(id) = guess {
+            // Bounded: ops refused before lowering never take theirs out.
+            if st.guess_of.len() >= GUESS_OPS {
+                st.guess_of.clear();
+            }
+            st.guess_of.insert(id, key);
+        }
         if st.handles.len() > before {
+            if let Some(f) = st.first.last_mut() {
+                f.1 = true;
+            }
             st.waits.upfront += 1;
             st.note_once(8, "first pipeline requested up front (when its segment was resolved)".into());
         }
@@ -505,8 +650,17 @@ impl<'s> LivePipes<'s> {
 impl PipelineRequests for LivePipes<'_> {
     fn request(&self, d: &PipelineDesc) -> u64 {
         let req = request_of(d, &self.call_requests);
+        let label = request_label(&req);
         let mut st = self.lock();
-        let key = st.intern(self.service, self.persist, req, true);
+        let key = st.intern(self.service, self.persist, req, true, false);
+        st.used[key as usize] = true;
+        if let Some(g) = st.op_id.and_then(|id| st.guess_of.remove(&id)) {
+            if g == key {
+                st.guess_hits += 1;
+            } else {
+                st.guess_misses += 1;
+            }
+        }
         let h = st.handles[key as usize].clone();
         let ow = st.op_wait;
         let ready = match (h.try_get(), ow) {
@@ -519,12 +673,15 @@ impl PipelineRequests for LivePipes<'_> {
                 // The scan thread waits (later ops are not lowered meanwhile: none overtakes it).
                 drop(st);
                 let e = wait_until(&h, deadline);
+                let queued = self.service.waiting_at_least(Priority::NeededNow);
                 st = self.lock();
                 st.note_wait("pipeline", e);
+                st.note_wait_line(key, &label, e, queued);
                 matches!(h.try_get(), Some(Outcome::Ready(_)))
             }
             (None, OpWait::Spent) => {
                 st.note_wait("pipeline", WaitEnd::NoBudget);
+                st.note_wait_line(key, &label, WaitEnd::NoBudget, 0);
                 false
             }
             (None, OpWait::No) => false,
@@ -2937,7 +3094,7 @@ impl<'s> LiveRender<'s> {
         // thread lowers ops in stream order, so no later op overtakes a waiting one.
         let class = psvi_backend::render::producer::classify(seg, op, sop, regs.prim_type);
         let wait = self.pipes.op_wait(class, u64::from(op.id.frame));
-        self.pipes.begin_op(wait);
+        self.pipes.begin_op(wait, self.tag, op.id);
         // Live translation (resolve): modules resolve emitted for programs the store lacks or
         // for known programs under a new specialization are served to the store compiler by id
         // (like call programs); a failed module refuses the op, and a waiting op waits for a
@@ -2984,7 +3141,7 @@ impl<'s> LiveRender<'s> {
         {
             self.submit("pipeline wait");
             // The deadline counts from now (the submit may have waited for the GPU).
-            self.pipes.begin_op(self.pipes.op_wait(class, u64::from(op.id.frame)));
+            self.pipes.begin_op(self.pipes.op_wait(class, u64::from(op.id.frame)), self.tag, op.id);
         }
         self.recheck_ubos(rd, seg, &w);
         if self.trace_modules_left > 0
@@ -3443,22 +3600,39 @@ impl<'s> LiveRender<'s> {
     /// Requests the pipelines of every draw/dispatch of a resolved segment before any is
     /// lowered (any wait mode but off), so the compile threads build them in parallel and a
     /// waiting op waits for the longest compile, not for the sum. Ops that will wait are
-    /// requested as needed now, the others behind them. Ops lowering will refuse anyway
-    /// (resolve's safe lane, GPU-dependent walks, unsupported modules), call programs (their
-    /// request needs the emitted module) and ops whose description cannot be known yet (a
-    /// module still translating) are left to lowering.
+    /// requested as needed now, the others behind them. Deferred (GPU-dependent) ops are
+    /// requested from their first walk when its modules are known. Ops lowering will refuse
+    /// anyway (resolve's safe lane, GPU-dependent walks without defer, unsupported modules),
+    /// call programs (their request needs the emitted module) and ops whose description
+    /// cannot be known yet (a module still translating) are left to lowering.
     fn request_upfront(&mut self, scan: &SegmentOutput, seg: &ResolvedSegment) {
         use psvi_backend::render::producer::{classify, pipeline_desc};
         for op in &seg.ops {
             let Some(w) = op.kind.shader_work().copied() else { continue };
-            if op.safe.is_some() || w.gpu_dependent {
-                continue;
-            }
-            if w.stages.get(&seg.stages).iter().any(|sb| sb.call_link != 0) {
-                continue;
-            }
-            if self.unsupported_stage(seg, &w).is_some() || self.serve_live_modules(seg, &w).is_err() {
-                continue;
+            let skip = |s: &Self, why: UpfrontSkip| s.pipes.lock().upfront_skip[why as usize] += 1;
+            let call = w.stages.get(&seg.stages).iter().any(|sb| sb.call_link != 0);
+            match upfront_plan(op.safe.is_some(), w.gpu_dependent, self.cfg.defer, call) {
+                Err(why) => {
+                    skip(self, why);
+                    continue;
+                }
+                Ok(UpfrontModules::KnownOnly) => {
+                    // Every module known already (store or served live module): a request
+                    // whose module is missing would end in the safe lane for the real op too.
+                    let known = w.stages.get(&seg.stages).iter().all(|sb| {
+                        sb.module.module_id.is_some_and(|id| self.facts.facts(id).is_some())
+                    });
+                    if !known || self.unsupported_stage(seg, &w).is_some() {
+                        skip(self, UpfrontSkip::GpuDependent);
+                        continue;
+                    }
+                }
+                Ok(UpfrontModules::Serve) => {
+                    if self.unsupported_stage(seg, &w).is_some() || self.serve_live_modules(seg, &w).is_err() {
+                        skip(self, UpfrontSkip::Module);
+                        continue;
+                    }
+                }
             }
             let Some(sop) = scan.ops.get(op.id.op as usize) else { continue };
             let snapshot = match sop {
@@ -3469,7 +3643,12 @@ impl<'s> LiveRender<'s> {
             let prim = self.resolve.regs(snapshot).map_or(0, |f| f.uc(0x242) & 0x3f);
             let now = classify(seg, op, sop, prim).is_some_and(|c| self.pipes.mode.waits(c));
             if let Some(d) = pipeline_desc(seg, op, &self.facts) {
-                self.pipes.request_upfront(&d, now);
+                if w.gpu_dependent {
+                    self.pipes.lock().upfront_deferred += 1;
+                }
+                self.pipes.request_upfront(&d, now, w.gpu_dependent.then_some(op.id));
+            } else {
+                skip(self, UpfrontSkip::NoDesc);
             }
         }
         self.log_pipe_notes();
@@ -5381,7 +5560,7 @@ impl RenderSide for LiveRender<'_> {
         } else {
             // Producer waits in the interval (max: cumulative).
             let (w, l) = (&p.waits, &lp.waits);
-            format!(
+            let line = format!(
                 "{line} | pipe_wait mode={} upfront={} waited={} wait_ms={:.1} max_ms={:.1} timeouts={} no_budget={} ready={}",
                 self.pipes.mode.name(),
                 w.upfront - l.upfront,
@@ -5391,6 +5570,18 @@ impl RenderSide for LiveRender<'_> {
                 w.timeouts - l.timeouts,
                 w.no_budget - l.no_budget,
                 w.ready - l.ready,
+            );
+            let (k, deferred, (guesses, unused), hits, misses) = {
+                let st = self.pipes.lock();
+                (st.upfront_skip, st.upfront_deferred, st.guesses(), st.guess_hits, st.guess_misses)
+            };
+            format!(
+                "{line} upfront_deferred={deferred} guesses={guesses} guesses_unused={unused} guess_hits={hits} guess_misses={misses} upfront_skipped(safe={} gpu_dep={} call={} module={} no_desc={})",
+                k[UpfrontSkip::Safe as usize],
+                k[UpfrontSkip::GpuDependent as usize],
+                k[UpfrontSkip::CallProgram as usize],
+                k[UpfrontSkip::Module as usize],
+                k[UpfrontSkip::NoDesc as usize],
             )
         };
 
@@ -6060,6 +6251,35 @@ pub fn with_live<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upfront_plan_requests_deferred_ops_from_known_modules() {
+        // Deferred ops: from their first walk, modules never emitted for the guess.
+        assert_eq!(upfront_plan(false, true, true, false), Ok(UpfrontModules::KnownOnly));
+        // Without defer a GPU-dependent op is refused at lowering: nothing requested.
+        assert_eq!(upfront_plan(false, true, false, false), Err(UpfrontSkip::GpuDependent));
+        // Ordinary ops as before.
+        assert_eq!(upfront_plan(false, false, true, false), Ok(UpfrontModules::Serve));
+        assert_eq!(upfront_plan(false, false, false, false), Ok(UpfrontModules::Serve));
+        // Safe lane and call programs stay with lowering, deferred or not.
+        assert_eq!(upfront_plan(true, true, true, false), Err(UpfrontSkip::Safe));
+        assert_eq!(upfront_plan(true, false, true, false), Err(UpfrontSkip::Safe));
+        assert_eq!(upfront_plan(false, true, true, true), Err(UpfrontSkip::CallProgram));
+        assert_eq!(upfront_plan(false, false, true, true), Err(UpfrontSkip::CallProgram));
+    }
+
+    #[test]
+    fn guesses_count_until_an_op_uses_them() {
+        // Keys: a guess, an ordinary request, a guess a lowered op used.
+        let mut st = PipeState {
+            guessed: vec![true, false, true],
+            used: vec![false, true, true],
+            ..Default::default()
+        };
+        assert_eq!(st.guesses(), (2, 1));
+        st.used[0] = true;
+        assert_eq!(st.guesses(), (2, 0));
+    }
 
     mod display {
         use super::super::{display_target, is_display_buffer};
