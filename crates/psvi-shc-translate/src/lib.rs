@@ -3523,13 +3523,15 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, bits);
                 Ok(())
             }
-            // Sub-dword MUBUF loads (BufferLoadUshort/Sshort/Ubyte/Sbyte)
+            // Sub-dword MUBUF loads (BufferLoadUshort/Sshort/Ubyte/Sbyte and the D16 forms)
             Opcode::BufferLoadUbyte
             | Opcode::BufferLoadUbyteD16
             | Opcode::BufferLoadUbyteD16Hi
             | Opcode::BufferLoadSbyte
             | Opcode::BufferLoadSbyteD16
             | Opcode::BufferLoadSbyteD16Hi
+            | Opcode::BufferLoadShortD16
+            | Opcode::BufferLoadShortD16Hi
             | Opcode::BufferLoadUshort
             | Opcode::BufferLoadSshort => {
                 let source = self.resolve_resource_source(inst.src1.reg, 4);
@@ -3539,9 +3541,6 @@ impl Translator<'_> {
                     false,
                     false,
                 );
-                if !matches!(inst.opcode, Opcode::BufferLoadUbyte | Opcode::BufferLoadSbyte | Opcode::BufferLoadUshort | Opcode::BufferLoadSshort) {
-                    self.ir.gaps.insert("D16 sub-dword buffer load (register half not preserved)".into());
-                }
                 let byte = self.compute_mubuf_byte_address(inst, buf);
                 let two = self.const_u32(2);
                 let off = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte, two));
@@ -3561,7 +3560,13 @@ impl Translator<'_> {
                 let low = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(byte, three));
                 let shift = self.const_u32(3);
                 let bit = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Shl(low, shift));
-                let width = if matches!(inst.opcode, Opcode::BufferLoadUshort | Opcode::BufferLoadSshort) {
+                let width = if matches!(
+                    inst.opcode,
+                    Opcode::BufferLoadUshort
+                        | Opcode::BufferLoadSshort
+                        | Opcode::BufferLoadShortD16
+                        | Opcode::BufferLoadShortD16Hi
+                ) {
                     16u32
                 } else {
                     8u32
@@ -3592,7 +3597,33 @@ impl Translator<'_> {
                         }
                     },
                 );
-                self.set_vgpr(inst.dst.reg, val);
+                // the D16 forms write the widened value into the destination's selected 16-bit
+                // half and preserve the other half (the decoder sets sdwa_sel 4/5 and the
+                // default sdwa_dst_unused=2 merge, WriteRawU32 Translate.cpp:278-320)
+                let d16 = matches!(
+                    inst.opcode,
+                    Opcode::BufferLoadUbyteD16
+                        | Opcode::BufferLoadUbyteD16Hi
+                        | Opcode::BufferLoadSbyteD16
+                        | Opcode::BufferLoadSbyteD16Hi
+                        | Opcode::BufferLoadShortD16
+                        | Opcode::BufferLoadShortD16Hi
+                );
+                if d16 {
+                    let bit_off = if inst.dst.sdwa_sel == 5 { 16 } else { 0 };
+                    let off_v = self.const_u32(bit_off);
+                    let cnt_v = self.const_u32(16);
+                    let old = self.read_vgpr(inst.dst.reg);
+                    let merged = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldInsert {
+                        base: old,
+                        insert: val,
+                        offset: off_v,
+                        count: cnt_v,
+                    });
+                    self.set_vgpr(inst.dst.reg, merged);
+                } else {
+                    self.set_vgpr(inst.dst.reg, val);
+                }
                 Ok(())
             }
             // S_NAND_B64, S_NOR_B64 (S_ORN2_* already handled below)
