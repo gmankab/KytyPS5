@@ -1,25 +1,34 @@
 //! Class E (GPU-written, CPU-read): the minimal model.
 //!
-//! A range marked GPU-owned is made inaccessible (`PROT_NONE`). The first CPU access faults; the
-//! hook calls the host's blocking *fetch* callback (copy the GPU's bytes into guest memory
-//! through the fault-free backing alias), makes the range accessible again and lets the access
-//! retry. Concurrent faulting threads wait until the fetch finished. Fetched ranges are handed to
-//! the frame driver ([`GpuOwned::take_fetched`]), which moves them to class B tracking (the CPU
-//! may write them afterwards).
+//! A range marked GPU-owned is made inaccessible (`PROT_NONE` / `PAGE_NOACCESS`). The first CPU
+//! access faults; the hook calls the host's blocking *fetch* callback (copy the GPU's bytes into
+//! guest memory through the fault-free backing alias), makes the range accessible again and lets
+//! the access retry. Concurrent faulting threads wait until the fetch finished. Fetched ranges
+//! are handed to the frame driver ([`GpuOwned::take_fetched`]), which moves them to class B
+//! tracking (the CPU may write them afterwards).
 //!
-//! The callback runs **in signal context on the faulting thread**: it must be async-signal-safe
-//! in practice (post the request to a worker thread and wait on a futex/semaphore; no
-//! allocation, no locks a game thread may hold). The bytes are written through the alias
-//! because the guest view must stay inaccessible until they are complete, otherwise another
-//! thread could read stale bytes without faulting.
+//! The callback runs **in fault context on the faulting thread** (a SIGSEGV handler on unix, a
+//! vectored exception handler on Windows): it must be async-signal-safe in practice (post the
+//! request to a worker thread and wait on a futex/semaphore/event; no allocation, no locks a
+//! game thread may hold). A vectored handler is ordinary user code on the faulting thread, so
+//! Windows is not stricter than unix here, but the same deadlock rule applies: the faulting
+//! thread may hold the heap lock, the loader lock or any emulator lock. The bytes are written
+//! through the alias because the guest view must stay inaccessible until they are complete,
+//! otherwise another thread could read stale bytes without faulting.
 //!
-//! Cost: one signal + two `mprotect` + the fetch (GPU wait and copy) per fetched range; the known
-//! CPU readers (timer queries, a debug ring, one fog readback) make this a few events per frame
-//! at most. Measured by the `fetch_on_read` test (see the crate report).
+//! One code path for both OS families; the OS calls are [`crate::os::protect`] and
+//! [`crate::os::yield_cpu`]. On Windows the guest view must be mapped read/write (a section view
+//! mapped `PAGE_READWRITE`): `VirtualProtect` cannot raise a view above its maximum protection.
+//! A range spanning several separately mapped views is split at view boundaries.
+//!
+//! Cost: one fault + two protection changes + the fetch (GPU wait and copy) per fetched range;
+//! the known CPU readers (timer queries, a debug ring, one fog readback) make this a few events
+//! per frame at most. Measured by the `fetch_on_read` test (see the crate report).
 
-// OS interface module: unsafe allowed for mprotect(PROT_NONE / RW) and the fetch call in the fault hook; each block states its contract.
+// OS interface module: unsafe allowed for the protection changes and the fetch call in the fault hook; each block states its contract.
 #![allow(unsafe_code)]
 
+use crate::os;
 use crate::signal::{FaultAction, FaultHook};
 use crate::{Error, PAGE, Result};
 use std::ops::Range;
@@ -35,7 +44,7 @@ const FETCHING: u32 = 2;
 const FETCHED: u32 = 3;
 
 /// Host callback: fill `range` (guest addresses) by writing to `alias_start ..` (the same bytes
-/// through the fault-free alias). Blocking; called in signal context.
+/// through the fault-free alias). Blocking; called in fault context (see the module documentation).
 pub type FetchFn = dyn Fn(Range<u64>, u64) + Send + Sync;
 
 struct Slot {
@@ -75,14 +84,10 @@ impl FaultHook for GpuOwnedTable {
                     {
                         (self.fetch)(a..b, a.wrapping_add_signed(self.alias_offset));
                         // SAFETY: the range was marked by the owner of the memory; restoring
-                        // read/write access. async-signal-safe system call.
-                        unsafe {
-                            libc::mprotect(
-                                a as *mut libc::c_void,
-                                (b - a) as usize,
-                                libc::PROT_READ | libc::PROT_WRITE,
-                            )
-                        };
+                        // read/write access. Plain system calls, fault-context safe. Should
+                        // it fail the retried access faults again into the FETCHED arm and
+                        // the process sees the fault loop, as with a failing mprotect before.
+                        let _ = unsafe { os::protect(a..b, true) };
                         self.fetches.fetch_add(1, Ordering::Relaxed);
                         s.state.store(FETCHED, Ordering::Release);
                         return FaultAction::Handled;
@@ -90,7 +95,7 @@ impl FaultHook for GpuOwnedTable {
                     return self.wait(s);
                 }
                 FETCHING => return self.wait(s),
-                // Raced with the fetch's mprotect: just retry the access.
+                // Raced with the fetch's protection change: just retry the access.
                 _ => return FaultAction::Handled,
             }
         }
@@ -101,8 +106,7 @@ impl FaultHook for GpuOwnedTable {
 impl GpuOwnedTable {
     fn wait(&self, s: &Slot) -> FaultAction {
         while s.state.load(Ordering::Acquire) == FETCHING {
-            // SAFETY: sched_yield is async-signal-safe.
-            unsafe { libc::sched_yield() };
+            os::yield_cpu();
         }
         FaultAction::Handled
     }
@@ -161,19 +165,12 @@ impl GpuOwned {
         s.state.store(OWNED, Ordering::Release);
         // SAFETY: caller contract; the slot is published before the protection change, so any
         // fault finds it.
-        let rc = unsafe {
-            libc::mprotect(
-                range.start as *mut libc::c_void,
-                (range.end - range.start) as usize,
-                libc::PROT_NONE,
-            )
-        };
-        if rc != 0 {
+        if let Err(e) = unsafe { os::protect(range.clone(), false) } {
+            // Pieces already protected (Windows, several views) are given back first.
+            // SAFETY: same memory, restoring read/write.
+            let _ = unsafe { os::protect(range, true) };
             s.state.store(FREE, Ordering::Release);
-            return Err(Error::Os(
-                "mprotect(PROT_NONE)",
-                std::io::Error::last_os_error(),
-            ));
+            return Err(Error::Os("protect(no access)", e));
         }
         Ok(())
     }
@@ -189,15 +186,9 @@ impl GpuOwned {
                     .is_ok()
             {
                 // SAFETY: restoring access to memory the caller marked.
-                unsafe {
-                    libc::mprotect(
-                        range.start as *mut libc::c_void,
-                        (range.end - range.start) as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                    )
-                };
+                let r = unsafe { os::protect(range, true) };
                 s.state.store(FREE, Ordering::Release);
-                return Ok(());
+                return r.map_err(|e| Error::Os("protect(read/write)", e));
             }
         }
         Err(Error::Invalid(format!("{range:#x?} is not GPU-owned")))

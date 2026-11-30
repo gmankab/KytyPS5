@@ -461,6 +461,7 @@ dependencies = [
  "psvi-cache",
  "psvi-ir",
  "thiserror",
+ "windows-sys",
  "xxhash-rust",
 ]
 

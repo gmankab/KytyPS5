@@ -34,7 +34,7 @@
 #![allow(unsafe_code)]
 
 use crate::descriptor::{DescriptorTable, TableView};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::gpu_owned::GpuOwned;
 use crate::hash::HashTracker;
 use crate::ranges::{RangeSet, page_align};
@@ -404,7 +404,7 @@ pub struct FrameDriver {
     hooks: Vec<Arc<dyn crate::signal::FaultHook>>,
     hot_set: RangeSet,
     tables: Vec<DescriptorTable>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     gpu: Option<GpuOwned>,
     runs: Vec<Range<u64>>,
     coalesce_gap: u64,
@@ -453,7 +453,7 @@ impl FrameDriver {
             hooks,
             hot_set: RangeSet::new(),
             tables: Vec::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             gpu: None,
             runs: Vec::new(),
             coalesce_gap: cfg.coalesce_gap,
@@ -500,7 +500,7 @@ impl FrameDriver {
     pub fn fault_hooks(&self) -> Vec<Arc<dyn crate::signal::FaultHook>> {
         #[allow(unused_mut)]
         let mut v = self.hooks.clone();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(g) = &self.gpu {
             v.push(g.hook());
         }
@@ -513,7 +513,7 @@ impl FrameDriver {
 
     /// Enables class E with the host's fetch callback (see [`crate::gpu_owned`]). Call before
     /// [`Self::fault_hooks`].
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn enable_gpu_owned(&mut self, alias_offset: i64, fetch: Box<crate::gpu_owned::FetchFn>) {
         self.gpu = Some(GpuOwned::new(alias_offset, fetch));
     }
@@ -554,13 +554,13 @@ impl FrameDriver {
                 self.hot_set.insert(r.clone());
                 armed = r.end - r.start;
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             Class::E => {
                 return Err(Error::Unsupported(
                     "class E needs a fault handler port".into(),
                 ));
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Class::E => {
                 let g = self
                     .gpu
@@ -642,7 +642,7 @@ impl FrameDriver {
             ..Default::default()
         };
         // Class E ranges the CPU fetched become class B (stamped: CPU may write them now).
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(g) = &self.gpu {
             g.take_fetched(&mut rep.fetched);
         }
