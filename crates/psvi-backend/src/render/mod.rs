@@ -57,6 +57,8 @@ pub struct RenderStats {
     pub lower_ns: u64,
     pub build_ns: u64,
     pub setup_ns: u64,
+    /// Parts of `setup_ns` (`device::SETUP_PARTS`).
+    pub setup_parts_ns: [u64; device::SETUP_PARTS.len()],
     pub plan_ns: u64,
     pub record_ns: u64,
     /// User-space instructions of the calling thread per stage (with a meter).
@@ -414,6 +416,9 @@ impl<'c> Renderer<'c> {
                 self.stats.dispatches += r.dispatches;
                 self.stats.rejected += u64::from(r.rejected);
                 self.stats.setup_ns += r.setup_ns;
+                for (a, b) in self.stats.setup_parts_ns.iter_mut().zip(r.setup_parts_ns) {
+                    *a += b;
+                }
                 self.stats.plan_ns += r.plan_ns;
                 self.stats.record_ns += r.record_ns;
                 self.stats.setup_instr += r.setup_instr;

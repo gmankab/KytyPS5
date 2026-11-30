@@ -96,6 +96,13 @@ impl Default for DeviceConfig {
     }
 }
 
+/// The parts of a unit's setup timed on their own ([`UnitReport::setup_parts_ns`]): waits for
+/// earlier frames' GPU work (arena regions), arena uploads (persistent copies, the frame
+/// region, mesh blocks), the address page table, image-heap textures, frame textures (images,
+/// views, samplers), the texture cache's new images, the image-heap host's slot uploads, and
+/// the pre-submit log's trips to the disk inside the setup.
+pub const SETUP_PARTS: [&str; 8] = ["wait", "arena", "page_table", "heap", "frame_tex", "texcache", "heap_host", "log_sync"];
+
 /// What one unit did on the device.
 #[derive(Clone, Debug, Default)]
 pub struct UnitReport {
@@ -111,6 +118,8 @@ pub struct UnitReport {
     pub plan_ns: u64,
     pub record_ns: u64,
     pub setup_ns: u64,
+    /// Parts of `setup_ns` ([`SETUP_PARTS`]), ns.
+    pub setup_parts_ns: [u64; SETUP_PARTS.len()],
     pub setup_instr: u64,
     pub plan_instr: u64,
     pub record_instr: u64,
@@ -148,6 +157,8 @@ struct PageTable {
     fault_bytes: u64,
     entries: std::collections::BTreeMap<u64, u64>,
     copies_seen: usize,
+    /// Timeline value of the last submitted unit that bound the table.
+    last_use: u64,
 }
 
 struct TargetImage {
@@ -179,10 +190,15 @@ pub struct DeviceHalf<'c> {
     /// Persistent arena: last submitted value of the frame that used each frame region.
     half_value: [u64; 2],
     persist_epoch: u64,
+    /// Length of the pre-submit log at its last trip to the disk ([`Self::sync_log`]).
+    log_synced: std::sync::atomic::AtomicU64,
     /// The arena buffer is the persistent one (extents kept across frames).
     arena_persistent: bool,
     /// Arena generation the page table was built for.
     pt_generation: u64,
+    /// The arena's generation changed since the table was built: its entries are rebuilt
+    /// from every guest copy at the next unit that binds it ([`Self::update_page_table`]).
+    pt_stale: bool,
     page_table: Option<PageTable>,
     /// A unit bound the page table (and the fault bitmap) since the last fault scan.
     faults_pending: bool,
@@ -300,8 +316,10 @@ impl<'c> DeviceHalf<'c> {
             arena_frame: u64::MAX,
             half_value: [0; 2],
             persist_epoch: 0,
+            log_synced: std::sync::atomic::AtomicU64::new(u64::MAX),
             arena_persistent: false,
             pt_generation: 0,
+            pt_stale: false,
             page_table: None,
             faults_pending: false,
             targets: Vec::new(),
@@ -550,11 +568,19 @@ impl<'c> DeviceHalf<'c> {
     /// Puts the pre-submit log on disk (GPU rule 5): called before every submit of a unit's
     /// work, not per line (one `FlushFileBuffers` per line cost the live renderer about 15 % of
     /// its thread in a GTA VI scene with dozens of units and hundreds of lines per frame).
+    /// Nothing written since the last trip: no trip (the setup synced up to three times per
+    /// unit, each about a millisecond on the owner's disk, a few hundred units per world frame).
     fn sync_log(&self) {
+        use std::sync::atomic::Ordering;
         if let Some(f) = &self.log
             && let Ok(f) = f.lock()
         {
+            let len = f.metadata().map(|m| m.len()).ok();
+            if len.is_some() && len == Some(self.log_synced.load(Ordering::Relaxed)) {
+                return;
+            }
             let _ = f.sync_data();
+            self.log_synced.store(len.unwrap_or(u64::MAX), Ordering::Relaxed);
         }
     }
 
@@ -695,6 +721,7 @@ impl<'c> DeviceHalf<'c> {
         let instr = |m: &Option<super::InstrMeter>| m.as_ref().map_or(0, |f| f());
         let i0 = instr(&self.meter);
         let mut rep = UnitReport::default();
+        let part = |rep: &mut UnitReport, i: usize, t: Instant| rep.setup_parts_ns[i] += t.elapsed().as_nanos() as u64;
         let mut keep: Vec<Buffer> = Vec::new();
         // The present slot applies to this unit only, whatever happens below.
         let present_slot = self.present_slot.take();
@@ -723,6 +750,7 @@ impl<'c> DeviceHalf<'c> {
         // everything submitted completed.
         let persistent = low.arena.capacity();
         self.arena_persistent = persistent.is_some();
+        let tp = Instant::now();
         if self.arena_frame != frame {
             match persistent {
                 None => {
@@ -750,9 +778,10 @@ impl<'c> DeviceHalf<'c> {
                 self.arena = None;
             }
             if low.arena.generation != self.pt_generation {
-                self.page_table = None;
+                self.pt_stale = true;
             }
         }
+        part(&mut rep, 0, tp);
         self.pt_generation = low.arena.generation;
         let need = low.arena.end();
         if let Some(fc) = low.arena.frame_capacity()
@@ -794,6 +823,7 @@ impl<'c> DeviceHalf<'c> {
         }
         // New persistent guest copies (never in flight: written directly), then the frame
         // region's new bytes (the CPU half marks what was flushed).
+        let tp = Instant::now();
         for (off, data) in low.arena.take_pending() {
             arena.buf.write(off, &data)?;
         }
@@ -813,6 +843,7 @@ impl<'c> DeviceHalf<'c> {
                 .buf
                 .write(po + MESH_BLOCK_INDEX_ADDRESS as u64, &a.to_le_bytes())?;
         }
+        part(&mut rep, 1, tp);
         self.res.set_buffer(
             ARENA,
             BufferEntry {
@@ -824,7 +855,9 @@ impl<'c> DeviceHalf<'c> {
         );
         // ---- page table over the frame's arena copies ----
         if unit.needs.page_table {
+            let tp = Instant::now();
             self.update_page_table(low, arena_address)?;
+            part(&mut rep, 2, tp);
             if let Some(pt) = &self.page_table {
                 self.res.set_buffer(
                     PAGE_TABLE,
@@ -1073,11 +1106,14 @@ impl<'c> DeviceHalf<'c> {
             let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
             let log = &self.log;
             let note = |l: &str| note_to(log, l);
+            let tp = Instant::now();
             self.heap
                 .sync(self.ctx, h, m, &tgt, &note)
                 .map_err(DeviceError::Other)?;
+            part(&mut rep, 3, tp);
         }
         // ---- textures ----
+        let tp = Instant::now();
         for &id in &unit.needs.retired_images {
             self.res.remove(id);
         }
@@ -1088,9 +1124,18 @@ impl<'c> DeviceHalf<'c> {
             self.tex_vram_bytes = 0;
             self.tex_host_bytes = 0;
         }
-        let storage_imgs: Vec<bool> = (0..low.textures.images.len())
-            .map(|i| low.textures.views.iter().any(|v| v.image == i && v.storage))
-            .collect();
+        // Images some view uses as a storage image: one pass over the frame's views, only
+        // when the unit makes images (was a scan of every view per frame image in every unit:
+        // quadratic in the frame's texture table).
+        let mut storage_imgs: Vec<bool> = Vec::new();
+        if !unit.needs.new_images.is_empty() {
+            storage_imgs = vec![false; low.textures.images.len()];
+            for v in low.textures.views.iter().filter(|v| v.storage) {
+                if let Some(s) = storage_imgs.get_mut(v.image) {
+                    *s = true;
+                }
+            }
+        }
         for i in unit.needs.new_images.clone() {
             let t = &low.textures.images[i];
             if let TexSource::Target(ti) = t.source {
@@ -1133,7 +1178,7 @@ impl<'c> DeviceHalf<'c> {
                 continue;
             }
             let host = self.tex_vram_budget > 0 && self.tex_vram_bytes + t.bytes() > self.tex_vram_budget;
-            let im = Arc::new(texture_image_in(self.ctx, t, storage_imgs[i], host).map_err(|e| {
+            let im = Arc::new(texture_image_in(self.ctx, t, storage_imgs.get(i).copied().unwrap_or(false), host).map_err(|e| {
                 DeviceError::Other(format!("texture {i} ({:#x} {:?}): {e}", t.address, t.format))
             })?);
             if host {
@@ -1224,8 +1269,12 @@ impl<'c> DeviceHalf<'c> {
             self.res.set_sampler(si as u32, s.raw());
             self.samplers.push(s);
         }
+        part(&mut rep, 4, tp);
         // ---- texture cache: new images (uploaded outside the plan, read-only layouts) ----
+        let tp = Instant::now();
         self.sync_log();
+        part(&mut rep, 7, tp);
+        let tp = Instant::now();
         {
             let none = NoMem;
             let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
@@ -1250,19 +1299,22 @@ impl<'c> DeviceHalf<'c> {
                 }
             }
         }
+        part(&mut rep, 5, tp);
+        if self.heap_host.is_some() {
+            let tp = Instant::now();
+            self.sync_log();
+            part(&mut rep, 7, tp);
+        }
         if let Some(host) = self.heap_host.as_mut() {
+            let tp = Instant::now();
             let heap = &self.heap;
             let cpu = low.heap.as_ref();
             let views = |k: &super::heap::HeapKey| cpu.and_then(|c| heap.element(c, k));
             let log = &self.log;
             let note = |l: &str| note_to(log, l);
-            if let Some(f) = log
-                && let Ok(f) = f.lock()
-            {
-                let _ = f.sync_data();
-            }
             host.before_unit(self.ctx, &views, &note)
                 .map_err(DeviceError::Other)?;
+            part(&mut rep, 6, tp);
         }
         // ---- readbacks ----
         let mut readbacks: Vec<(u32, u8, u32, Buffer)> = Vec::new();
@@ -1397,6 +1449,10 @@ impl<'c> DeviceHalf<'c> {
         }
         if let Some(v) = rep.last_value() {
             self.half_value[(low.arena.frame_half() & 1) as usize] = v;
+            // Any unit may bind the table (the resource stays set): the newest counts.
+            if let Some(pt) = self.page_table.as_mut() {
+                pt.last_use = v;
+            }
         }
         drop(keep);
         if let (Some((b, n)), Some(v)) = (guard_buf, rep.last_value()) {
@@ -1434,12 +1490,24 @@ impl<'c> DeviceHalf<'c> {
         let page = 1u64 << PT.page_bits;
         let arena_size = self.arena.as_ref().map_or(0, |a| a.cap);
         let copies = low.arena.guest_copies();
-        let seen = self.page_table.as_ref().map_or(0, |p| p.copies_seen);
-        let mut entries = self
+        // A stale table (the arena's generation changed: extents retired, merged or rolled
+        // back) gets its entries again from every guest copy; they replace the old ones in its
+        // buffer once the GPU is done with it ([`Self::rebuild_page_table_in_place`]).
+        let stale = std::mem::take(&mut self.pt_stale) && self.page_table.is_some();
+        let seen = if stale { 0 } else { self.page_table.as_ref().map_or(0, |p| p.copies_seen) };
+        // The table's entries are updated in place (they were cloned in every unit: a map of
+        // every arena page, hundreds of thousands in a world frame); a failure below puts them
+        // back.
+        let old_entries = self
             .page_table
-            .as_ref()
-            .map(|p| p.entries.clone())
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.entries))
             .unwrap_or_default();
+        let (mut entries, old_entries) = if stale {
+            (std::collections::BTreeMap::new(), Some(old_entries))
+        } else {
+            (old_entries, None)
+        };
         let mut fresh = Vec::new();
         // Extents are granule aligned (whole page-table pages). Every guest address showing a
         // page (aliases of a canonical page) maps to its one place; a canonical page's entry
@@ -1483,36 +1551,65 @@ impl<'c> DeviceHalf<'c> {
             .range(..cap_pages)
             .next_back()
             .map_or(0, |(p, _)| *p);
-        let want_bytes = ((max + 1) * 8).next_multiple_of(64 << 10);
+        let need_bytes = ((max + 1) * 8).next_multiple_of(64 << 10);
+        if let Some(old) = old_entries {
+            let fits = self.page_table.as_ref().is_some_and(|p| p.table_bytes >= need_bytes);
+            if fits {
+                let r = self.rebuild_page_table_in_place(&old, &entries, cap_pages);
+                if let Some(pt) = self.page_table.as_mut() {
+                    pt.entries = entries;
+                    pt.copies_seen = copies.len();
+                }
+                if r.is_err() {
+                    // The buffer may hold a mix: a new table is made next time.
+                    self.page_table = None;
+                }
+                return r;
+            }
+            // Too small: a new table and fault bitmap, as for no table.
+            self.page_table = None;
+        }
         let grow = self
             .page_table
             .as_ref()
-            .is_none_or(|p| p.table_bytes < want_bytes);
+            .is_none_or(|p| p.table_bytes < need_bytes);
+        // A grown table is made zeroed and filled on the CPU (hundreds of MiB in a world
+        // frame, ~100 ms each): it grows by at least a quarter of its size, so that happens a
+        // few times instead of at every new highest page (64 KiB steps). Pages above the
+        // highest mapped one read zero (unmapped) either way.
+        let want_bytes = match &self.page_table {
+            Some(p) => need_bytes
+                .max((p.table_bytes + p.table_bytes / 4).next_multiple_of(64 << 10))
+                .min(self.cfg.page_table_max.next_multiple_of(64 << 10))
+                .max(need_bytes),
+            None => need_bytes,
+        };
         if grow {
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let mut table = self.buffer("page-table", want_bytes, usage, self.arena_class())?;
-            let zero = vec![0u8; 1 << 20];
-            let mut off = 0;
-            while off < want_bytes {
-                let n = (want_bytes - off).min(zero.len() as u64);
-                table.write(off, &zero[..n as usize])?;
-                off += n;
-            }
-            for (&p, &addr) in entries.range(..cap_pages) {
-                table.write(p * 8, &addr.to_le_bytes())?;
-            }
-            let (faults, fault_bytes) = match self.page_table.take() {
-                Some(old) => (old.faults, old.fault_bytes),
-                None => {
-                    let fb = PT.fault_bitmap_bytes();
-                    let mut f = self.buffer("page-faults", fb, usage, MemoryClass::Readback)?;
-                    let mut off = 0;
-                    while off < fb {
-                        let n = (fb - off).min(zero.len() as u64);
-                        f.write(off, &zero[..n as usize])?;
-                        off += n;
+            let tg = Instant::now();
+            let old_mib = self.page_table.as_ref().map_or(0, |p| p.table_bytes >> 20);
+            let n_entries = entries.len();
+            let note = move |me: &Self| {
+                me.note(&format!(
+                    "page table grown {old_mib} -> {} MiB ({n_entries} entries) in {:.1} ms",
+                    want_bytes >> 20,
+                    tg.elapsed().as_secs_f64() * 1e3
+                ));
+            };
+            let made = self.new_page_table(&entries, want_bytes, cap_pages);
+            let (table, fresh_faults) = match made {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(pt) = self.page_table.as_mut() {
+                        pt.entries = entries;
                     }
-                    (f, fb)
+                    return Err(e);
+                }
+            };
+            let (faults, fault_bytes) = match (self.page_table.take(), fresh_faults) {
+                (Some(old), _) => (old.faults, old.fault_bytes),
+                (None, Some(f)) => f,
+                (None, None) => {
+                    return Err(DeviceError::Other("page table made without its fault bitmap".into()));
                 }
             };
             self.page_table = Some(PageTable {
@@ -1522,15 +1619,96 @@ impl<'c> DeviceHalf<'c> {
                 fault_bytes,
                 entries,
                 copies_seen: copies.len(),
+                last_use: 0,
             });
+            note(self);
         } else if let Some(pt) = self.page_table.as_mut() {
             for p in fresh.into_iter().filter(|p| *p < cap_pages) {
-                pt.table.write(p * 8, &entries[&p].to_le_bytes())?;
+                if let Err(e) = pt.table.write(p * 8, &entries[&p].to_le_bytes()) {
+                    pt.entries = entries;
+                    return Err(e.into());
+                }
             }
             pt.entries = entries;
             pt.copies_seen = copies.len();
         }
         Ok(())
+    }
+
+    /// Rebuilds the table in its own buffer: what a new table holding `new` (below
+    /// `cap_pages`) and a new zeroed fault bitmap would hold, written as the difference to
+    /// `old` (the entries the buffer holds) after the last unit that bound it completed. A
+    /// generation change used to make a new table, zeroed and filled on the CPU: about 500 MiB
+    /// and 100-150 ms in a world frame, after every unit that retired or merged an extent.
+    fn rebuild_page_table_in_place(
+        &mut self,
+        old: &std::collections::BTreeMap<u64, u64>,
+        new: &std::collections::BTreeMap<u64, u64>,
+        cap_pages: u64,
+    ) -> Result<(), DeviceError> {
+        let Some(pt) = self.page_table.as_mut() else {
+            return Ok(());
+        };
+        if pt.last_use > 0 {
+            self.ctx.queue().wait(pt.last_use, Some(Duration::from_secs(20)))?;
+        }
+        // The fault bitmap starts empty (as a new one did); bits the GPU set in it and no scan
+        // took are dropped, as they were with the old bitmap.
+        let zero = vec![0u8; 1 << 20];
+        let mut off = 0;
+        while off < pt.fault_bytes {
+            let n = (pt.fault_bytes - off).min(zero.len() as u64);
+            pt.faults.write(off, &zero[..n as usize])?;
+            off += n;
+        }
+        for &p in old.range(..cap_pages).map(|(p, _)| p) {
+            if !new.contains_key(&p) {
+                pt.table.write(p * 8, &0u64.to_le_bytes())?;
+            }
+        }
+        for (&p, &v) in new.range(..cap_pages) {
+            if old.get(&p) != Some(&v) {
+                pt.table.write(p * 8, &v.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A zeroed page table of `bytes` holding `entries` below `cap_pages`, and, when there is
+    /// no table yet, a zeroed fault bitmap (buffer, bytes).
+    #[allow(clippy::type_complexity)]
+    fn new_page_table(
+        &mut self,
+        entries: &std::collections::BTreeMap<u64, u64>,
+        bytes: u64,
+        cap_pages: u64,
+    ) -> Result<(Buffer, Option<(Buffer, u64)>), DeviceError> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut table = self.buffer("page-table", bytes, usage, self.arena_class())?;
+        let zero = vec![0u8; 1 << 20];
+        let mut off = 0;
+        while off < bytes {
+            let n = (bytes - off).min(zero.len() as u64);
+            table.write(off, &zero[..n as usize])?;
+            off += n;
+        }
+        for (&p, &addr) in entries.range(..cap_pages) {
+            table.write(p * 8, &addr.to_le_bytes())?;
+        }
+        let faults = if self.page_table.is_none() {
+            let fb = PT.fault_bitmap_bytes();
+            let mut f = self.buffer("page-faults", fb, usage, MemoryClass::Readback)?;
+            let mut off = 0;
+            while off < fb {
+                let n = (fb - off).min(zero.len() as u64);
+                f.write(off, &zero[..n as usize])?;
+                off += n;
+            }
+            Some((f, fb))
+        } else {
+            None
+        };
+        Ok((table, faults))
     }
 
     /// The open frame's device arena (`None`: no arena of `frame` yet).
