@@ -1,12 +1,40 @@
 // GPL-2.0-only. Unit tests for psvi-shc-ir.
 
-use psvi_shc_decode::decode_program;
+use psvi_shc_decode::{Family, Instruction, Opcode, Program, decode_program};
 use psvi_shc_ir::{
     AccessFlags, FailureKind, IrOp, IrProgram, IrType, ResourceSource, Stage, TerminatorKind,
     Uniformity, build_graph, optimize,
 };
 
 const S_ENDPGM: u32 = 0xbf81_0000;
+
+#[test]
+fn bvh_intersections_do_not_consume_reference_plan_entries() {
+    use psvi_shc_ir::refplan::{RefMemoryEntry, kind, pair_entries};
+
+    let mimg = |pc, opcode| Instruction {
+        pc,
+        family: Family::Mimg,
+        opcode,
+        word_count: 2,
+        ..Instruction::default()
+    };
+    let program = Program {
+        instructions: vec![
+            mimg(0, Opcode::ImageLoad),
+            mimg(8, Opcode::ImageBvhIntersectRay),
+            mimg(16, Opcode::ImageBvh8IntersectRay),
+            mimg(24, Opcode::ImageLoad),
+            Instruction { pc: 32, family: Family::Sopp, opcode: Opcode::SEndpgm, ..Instruction::default() },
+        ],
+        decoded_words: 9,
+        ..Program::default()
+    };
+    let image = RefMemoryEntry { kind: kind::IMAGE, data_bits: 32, ..RefMemoryEntry::default() };
+
+    let pairs = pair_entries(&program, &[image.clone(), image], false).unwrap();
+    assert_eq!(pairs, [(0, 0), (24, 1)].into());
+}
 
 #[test]
 fn cfg_builds_if_else_and_loop() {
