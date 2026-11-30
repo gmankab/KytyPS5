@@ -12,7 +12,7 @@
 // addresses. Control flow must be wave-uniform (the translator branches on votes and SCC); a
 // divergent branch traps.
 
-use psvi_shc_ir::{AtomicOp, BlockId, IrOp, IrProgram, IrTerminator, ResourceSource, ValueId};
+use psvi_shc_ir::{AtomicOp, BlockId, IrOp, IrProgram, IrTerminator, ResourceSource, Stage, ValueId};
 use std::collections::{BTreeMap, HashMap};
 
 /// One lane's value.
@@ -217,6 +217,23 @@ impl<'a> Wave<'a> {
 
     fn lane_active(&self, l: usize) -> bool {
         self.env.launched >> l & 1 != 0
+    }
+
+    /// Declared LDS length in dwords, as the emitter sizes it (LdsDwordCount,
+    /// spirvEmitterMemoryHelpers.cpp:306-317), capped by the host allocation.
+    fn lds_len(&self) -> usize {
+        let declared = if let Some(m) = self.ir.mesh.as_ref() {
+            m.lds_size_dwords.max(1)
+        } else if self.ir.stage == Stage::Compute {
+            (self.ir.resources.shared_memory_bytes / 4).max(256)
+        } else if self.ir.stage == Stage::Pixel {
+            self.ir.pixel.as_ref().map_or(1024, |p| p.lds_size_dwords.max(1))
+        } else if self.ir.stage == Stage::Vertex {
+            self.ir.vertex.as_ref().map_or(1024, |v| v.lds_size_dwords.max(1))
+        } else {
+            1024
+        };
+        (declared as usize).min(self.env.lds.len())
     }
 
     /// Runs the program from block 0 to a Return.
@@ -957,17 +974,14 @@ impl<'a> Wave<'a> {
             IrOp::SharedLoad { byte_offset } => {
                 let o = self.get(byte_offset)?.clone();
                 let mut out = Vec::with_capacity(lanes);
-                for (l, x) in o.iter().enumerate() {
+                for x in &o {
                     out.push(match x.u() {
-                        Ok(b) => match self.env.lds.get((b >> 2) as usize) {
-                            Some(&v) => Val::U(v),
-                            None => {
-                                if self.lane_active(l) {
-                                    self.faults.push(format!("lane {l}: LDS load out of range (byte {b:#x})"));
-                                }
-                                Val::X("LDS load out of range")
-                            }
-                        },
+                        // PrepareMemoryResourceAccess / EmitMemoryElementInBounds
+                        // (spirvEmitterMemoryHelpers.cpp:441-467): out of range reads zero.
+                        Ok(b) => {
+                            let idx = (b >> 2) as usize;
+                            if idx < self.lds_len() { Val::U(self.env.lds[idx]) } else { Val::U(0) }
+                        }
                         Err(r) => Val::X(r),
                     });
                 }
@@ -981,12 +995,12 @@ impl<'a> Wave<'a> {
                     }
                     let b = o[l].u().map_err(|r| Trap(format!("LDS store at an undefined address ({r})")))?;
                     let x = v[l].u().unwrap_or(0xdead_dead);
-                    match self.env.lds.get_mut((b >> 2) as usize) {
-                        Some(slot) => {
-                            *slot = x;
-                            self.writes.push(Write { space: Space::Lds, lane: l, addr: u64::from(b & !3), value: x });
-                        }
-                        None => self.faults.push(format!("lane {l}: LDS store out of range (byte {b:#x})")),
+                    // Out of range the store is dropped (EmitMemoryElementInBounds,
+                    // spirvEmitterMemoryHelpers.cpp:449-467).
+                    let idx = (b >> 2) as usize;
+                    if idx < self.lds_len() {
+                        self.env.lds[idx] = x;
+                        self.writes.push(Write { space: Space::Lds, lane: l, addr: u64::from(b & !3), value: x });
                     }
                 }
                 return Ok(None);
@@ -1003,12 +1017,13 @@ impl<'a> Wave<'a> {
                         continue;
                     }
                     let b = o[l].u().map_err(|r| Trap(format!("LDS atomic at an undefined address ({r})")))?;
-                    let idx = (b >> 2) as usize;
-                    let Some(&old) = self.env.lds.get(idx) else {
-                        self.faults.push(format!("lane {l}: LDS atomic out of range (byte {b:#x})"));
-                        out[l] = Val::X("LDS atomic out of range");
+                    // DS atomics first truncate into the 64-KiB region, then the bounds gate
+                    // drops the atomic and reads zero (spirvEmitterMemory.cpp:860-870).
+                    let idx = ((b >> 2) & 0x3fff) as usize;
+                    if idx >= self.lds_len() {
                         continue;
-                    };
+                    }
+                    let old = self.env.lds[idx];
                     let new = Self::atomic(aop, old, v[l].u().unwrap_or(0), cmp.as_ref().and_then(|c| c[l].u().ok()));
                     self.env.lds[idx] = new;
                     self.writes.push(Write { space: Space::Lds, lane: l, addr: u64::from(b & !3), value: new });
@@ -1035,13 +1050,13 @@ impl<'a> Wave<'a> {
                     let b = o[l].u().map_err(|r| Trap(format!("LDS atomic64 at an undefined address ({r})")))?;
                     // emitter: index = (byte_address & 0xfff8) >> 3 qwords
                     // (spirvEmitterMemory.cpp:2086-2089); qword q is dwords 2q, 2q+1
-                    let i0 = ((b & 0xfff8) >> 2) as usize;
-                    let i1 = i0 + 1;
-                    let (Some(&old_lo), Some(&old_hi)) = (self.env.lds.get(i0), self.env.lds.get(i1)) else {
-                        self.faults.push(format!("lane {l}: LDS atomic64 out of range (byte {b:#x})"));
-                        out[l] = Val::X("LDS atomic64 out of range");
+                    let q = ((b & 0xfff8) >> 3) as usize;
+                    if q >= self.lds_len() / 2 {
                         continue;
-                    };
+                    }
+                    let i0 = q * 2;
+                    let i1 = i0 + 1;
+                    let (old_lo, old_hi) = (self.env.lds[i0], self.env.lds[i1]);
                     let (new_lo, new_hi) = (vlo[l].u().unwrap_or(0), vhi[l].u().unwrap_or(0));
                     let (update, new_lo, new_hi) = match atomic_op {
                         AtomicOp::CmpSwap => {
