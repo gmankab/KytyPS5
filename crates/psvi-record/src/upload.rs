@@ -875,7 +875,8 @@ impl Arena {
     }
 
     /// The arena pieces of guest `[address, address + len)` in guest order: (offset, bytes).
-    /// `None` when some byte is in no extent.
+    /// A range over several adjacent extents (extents that touch are not merged) comes back
+    /// in one piece per extent. `None` when some byte is in no extent.
     pub fn locate(&self, address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
         let mut pieces = Vec::new();
         match &self.aliases {
@@ -884,11 +885,42 @@ impl Arena {
         }
         let mut out = Vec::with_capacity(pieces.len());
         for (c, n) in pieces {
-            let i = self.containing(c, n)?;
-            let e = &self.extents[i as usize];
-            out.push((e.off + (c - e.lo), n));
+            if let Some(i) = self.containing(c, n) {
+                let e = &self.extents[i as usize];
+                out.push((e.off + (c - e.lo), n));
+                continue;
+            }
+            let end = c.checked_add(n)?;
+            let mut x = c;
+            while x < end {
+                let e = &self.extents[self.containing(x, 1)? as usize];
+                let k = e.hi.min(end) - x;
+                out.push((e.off + (x - e.lo), k));
+                x += k;
+            }
         }
         Some(out)
+    }
+
+    /// Bytes of guest `[address, address + len)` that live extents hold (diagnostics: why
+    /// [`Self::locate`] found no place for a range).
+    pub fn covered(&self, address: u64, len: u64) -> u64 {
+        let mut pieces = Vec::new();
+        match &self.aliases {
+            Some(m) if m.may_alias(address, len) => m.canonical(address, len, &mut pieces),
+            _ => pieces.push((address, len)),
+        }
+        let mut ov = Vec::new();
+        let mut n = 0;
+        for (c, k) in pieces {
+            let end = c.saturating_add(k);
+            self.overlapping(c, end, &mut ov);
+            for &i in &ov {
+                let e = &self.extents[i as usize];
+                n += e.hi.min(end).saturating_sub(e.lo.max(c));
+            }
+        }
+        n
     }
 
     /// Guest memory `[lo, hi)` was written by the CPU: extents over it are read again at the
@@ -1243,6 +1275,20 @@ mod tests {
         assert!(s);
         assert_eq!(o1, o2);
         assert_eq!(a.locate(0x2000_0100, 0x10), Some(vec![(o1, 0x10)]));
+    }
+
+    /// Extents that only touch are not merged: a range over the seam is found in two pieces,
+    /// and a range past the last extent is not found (only partly covered).
+    #[test]
+    fn locate_spans_adjacent_extents() {
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        let mut m = mem;
+        let (o1, _, _) = a.guest(0x10_0000, G, &mut m);
+        let (o2, _, _) = a.guest(0x10_0000 + G, G, &mut m);
+        assert_eq!(a.locate(0x10_0000 + G - 8, 16), Some(vec![(o1 + G - 8, 8), (o2, 8)]));
+        assert_eq!(a.locate(0x10_0000 + 2 * G - 8, 16), None);
+        assert_eq!(a.covered(0x10_0000 + 2 * G - 8, 16), 8);
+        assert_eq!(a.covered(0x50_0000, 16), 0);
     }
 
     #[test]

@@ -3303,11 +3303,16 @@ impl<'s> LiveRender<'s> {
                 .flatten()
                 .and_then(|c| pick_copy(vec![c], ok.then_some(&cur[..])))
             else {
+                // How much of the piece live extents hold: none (never entered, or a transient
+                // extent of an earlier frame that was dropped) or part of it.
+                let some = self.renderer.lower.arena.covered(a, n) > 0;
                 fail(
                     self,
-                    match src {
-                        Source::Earlier => "not in the arena (written in an earlier frame)",
-                        _ => "not in the arena (written in this frame)",
+                    match (src, some) {
+                        (Source::Earlier, false) => "not in the arena (written in an earlier frame; no byte in an extent)",
+                        (Source::Earlier, true) => "not in the arena (written in an earlier frame; partly in extents)",
+                        (_, false) => "not in the arena (written in this frame; no byte in an extent)",
+                        (_, true) => "not in the arena (written in this frame; partly in extents)",
                     },
                 );
                 continue;
