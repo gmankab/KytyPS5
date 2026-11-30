@@ -996,7 +996,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 continue;
                             }
                             Some(t) => {
-                                let bit = 1u8 << t.min(7);
+                                // MrtOutputType / the target masks are indexed by the raw export
+                                // index, not the shader-mask-mapped render target
+                                // (spirvEmitterAnalysis.cpp:35-40, spirvEmitterFlow.cpp:628-630)
+                                let bit = 1u8 << target.min(7);
                                 let ty = if p.target_packed_unorm_mask & bit != 0 {
                                     ty_v4u32 // packed UNorm stores its encoded bits (spirvEmitterFlow.cpp:632-646)
                                 } else if p.target_sint_mask & bit != 0 {
@@ -3965,8 +3968,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     // primary are written nowhere (spirvEmitterFlow.cpp:534-538)
                     if alpha_src == 0 || *target == 0 {
                     let packed_unorm = ir.pixel.and_then(|p| {
-                        let rt = p.export_target(*target)?;
-                        (p.target_packed_unorm_mask & (1u8 << rt.min(7)) != 0).then_some(p)
+                        (p.target_packed_unorm_mask & (1u8 << (*target).min(7)) != 0).then_some(p)
                     });
                     if let Some(p) = packed_unorm {
                         let idx = *target as usize;
@@ -4062,26 +4064,111 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, out]);
                         }
                         }
-                    } else if let Some(&(var, ty)) = var_out_colors.get(target).filter(|v| v.0 != 0) {
-                        // the reference swizzles every MRT export through target_export_mapping
-                        // and packs compressed/partial-mask exports (spirvEmitterFlow.cpp:300-370,
-                        // 617-625); only the packed-UNorm path lowers them
-                        if let Some(p) = ir.pixel {
-                            let idx = *target as usize;
-                            let mapping = p.target_export_mapping.get(idx).copied().unwrap_or(0xe4);
-                            if !PixelInputInfo::mapping_is_identity(mapping) {
-                                gaps.insert("color component mapping not lowered".into());
+                    } else if let Some(&(var, ty)) = var_out_colors.get(target).filter(|v| v.0 != 0).filter(|_| *en != 0) {
+                        // ExportVector (spirvEmitterFlow.cpp:297-374): the guest's export values
+                        // carry raw bits in f32 lanes; the enable mask fills the rest with
+                        // 0/0/0/1 and compressed exports unpack or extract 16-bit fields.
+                        let integer_output = ty != ty_v4f32;
+                        let raw: Vec<u32> = values
+                            .iter()
+                            .map(|v| {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, id, get(*v, &val_map)]);
+                                id
+                            })
+                            .collect();
+                        let v4 = if *compr && !integer_output {
+                            // float compressed export: each pair of lanes is a 2x16 packed dword,
+                            // unpacked per the output mode (5 unorm, 6 snorm, else half)
+                            let mode = ir.pixel.and_then(|p| p.target_output_mode.get(*target as usize).copied()).unwrap_or(0);
+                            let unpack = match mode {
+                                5 => glsl::UNPACK_UNORM_2X16,
+                                6 => glsl::UNPACK_SNORM_2X16,
+                                _ => glsl::UNPACK_HALF_2X16,
+                            };
+                            let mut f32s = [c_f0, c_f0, c_f0, c_f1];
+                            for pair in 0..2u32 {
+                                if en & (3 << (pair * 2)) == 0 {
+                                    continue;
+                                }
+                                let unpacked = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::EXT_INST,
+                                    &[ty_v2f32, unpacked, glsl_ext, unpack, raw[pair as usize]],
+                                );
+                                for lane in 0..2u32 {
+                                    let component = pair * 2 + lane;
+                                    if (en >> component) & 1 == 0 {
+                                        continue;
+                                    }
+                                    let lane_val = b.alloc_id();
+                                    SpirvBuilder::emit_into(
+                                        &mut b.functions,
+                                        op::COMPOSITE_EXTRACT,
+                                        &[ty_f32, lane_val, unpacked, lane],
+                                    );
+                                    f32s[component as usize] = lane_val;
+                                }
                             }
-                            if *compr || *en != 0xf {
-                                gaps.insert("export compression or partial component mask not lowered".into());
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::COMPOSITE_CONSTRUCT,
+                                &[ty_v4f32, v, f32s[0], f32s[1], f32s[2], f32s[3]],
+                            );
+                            v
+                        } else {
+                            let c_alpha = if integer_output {
+                                get_const_u32(&mut b, &mut u32_consts, 1)
+                            } else {
+                                get_const_u32(&mut b, &mut u32_consts, 0x3f80_0000)
+                            };
+                            let mut rawout = [c0, c0, c0, c_alpha];
+                            if *compr {
+                                // integer compressed export: 16-bit fields, signedness of the target
+                                let extract = if ty == ty_v4u32 { op::BIT_FIELD_U_EXTRACT } else { op::BIT_FIELD_S_EXTRACT };
+                                for pair in 0..2u32 {
+                                    if en & (3 << (pair * 2)) == 0 {
+                                        continue;
+                                    }
+                                    for lane in 0..2u32 {
+                                        let component = pair * 2 + lane;
+                                        if (en >> component) & 1 == 0 {
+                                            continue;
+                                        }
+                                        let off = get_const_u32(&mut b, &mut u32_consts, lane * 16);
+                                        let width = get_const_u32(&mut b, &mut u32_consts, 16);
+                                        let field = b.alloc_id();
+                                        SpirvBuilder::emit_into(
+                                            &mut b.functions,
+                                            extract,
+                                            &[ty_u32, field, raw[pair as usize], off, width],
+                                        );
+                                        rawout[component as usize] = field;
+                                    }
+                                }
+                            } else {
+                                for component in 0..4usize {
+                                    if (en >> component) & 1 != 0 {
+                                        rawout[component] = raw[component];
+                                    }
+                                }
                             }
-                        }
-                        let v4 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
-                        );
+                            let data = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::COMPOSITE_CONSTRUCT,
+                                &[ty_v4u32, data, rawout[0], rawout[1], rawout[2], rawout[3]],
+                            );
+                            if ty == ty_v4u32 {
+                                data
+                            } else {
+                                let v = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty, v, data]);
+                                v
+                            }
+                        };
                         // broadcast logical alpha before the primary store: replicate the alpha
                         // lane across all components, overwrite the lane the export mapping
                         // routes alpha through with the blend factor, store to the index-1
@@ -4116,6 +4203,31 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[blend_var, alpha]);
                             }
                         }
+                        // the component swizzle through target_export_mapping applies to every
+                        // pixel MRT export after the broadcast (spirvEmitterFlow.cpp:616-625)
+                        let v4 = match ir.pixel {
+                            Some(p) if (*target as usize) < p.target_export_mapping.len() => {
+                                let mapping = p.target_export_mapping[*target as usize];
+                                if PixelInputInfo::mapping_is_identity(mapping) {
+                                    v4
+                                } else {
+                                    let mapped = b.alloc_id();
+                                    SpirvBuilder::emit_into(
+                                        &mut b.functions,
+                                        op::VECTOR_SHUFFLE,
+                                        &[
+                                            ty, mapped, v4, v4,
+                                            PixelInputInfo::map_component(mapping, 0),
+                                            PixelInputInfo::map_component(mapping, 1),
+                                            PixelInputInfo::map_component(mapping, 2),
+                                            PixelInputInfo::map_component(mapping, 3),
+                                        ],
+                                    );
+                                    mapped
+                                }
+                            }
+                            _ => v4,
+                        };
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
                     }
                     }

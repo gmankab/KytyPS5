@@ -1375,3 +1375,81 @@ fn per_vertex_pixel_inputs_interpolate_from_barycoords() {
     assert!(!list.iter().any(|(o, a)| *o == 17 && a.first() == Some(&5284)), "barycentric capability without per-vertex inputs");
     assert!(!list.iter().any(|(o, a)| *o == 71 && a.get(1) == Some(&5285)), "PerVertexKHR without per-vertex inputs");
 }
+#[test]
+fn export_mapping_and_compression() {
+    use psvi_shc_ir::pixel::PixelInputInfo;
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+
+    let pixel_info = |mapping: u8, uint_mask: u8| {
+        let mut b = vec![0u8; 232];
+        b[168..172].copy_from_slice(&0xfu32.to_le_bytes()); // target_shader_mask: target 0
+        b[172] = mapping;
+        b[181] = uint_mask;
+        PixelInputInfo::parse(&b).unwrap()
+    };
+    let prog = |mapping: u8, uint_mask: u8, en: u32, compr: bool| {
+        let mut ir = IrProgram::new(Stage::Pixel, 0x79, 64);
+        ir.pixel = Some(pixel_info(mapping, uint_mask));
+        let bb = ir.add_block();
+        let vals: Vec<_> = [0.25f32, 0.5, 1.0, 0.0]
+            .iter()
+            .map(|&v| ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(v.to_bits())))
+            .collect();
+        ir.emit(
+            bb,
+            IrType::Void,
+            Uniformity::Varying,
+            IrOp::ExportColor { target: 0, values: [vals[0], vals[1], vals[2], vals[3]], en, compr },
+        );
+        ir
+    };
+    let count_op = |spirv: &[u32], opcode: u16| -> usize {
+        let mut n = 0;
+        let mut i = 5;
+        while i < spirv.len() {
+            let word = spirv[i];
+            let wc = (word >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if word as u16 == opcode {
+                n += 1;
+            }
+            i += wc;
+        }
+        n
+    };
+    const OP_STORE: u16 = 62;
+    const OP_VECTOR_SHUFFLE: u16 = 79;
+    const OP_EXT_INST: u16 = 12;
+    const OP_BITFIELD_S_EXTRACT: u16 = 202;
+
+    // non-identity mapping: exactly one swizzle, no mapping gap
+    let m = emit_spirv(&prog(0xe1, 0, 0xf, false), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_VECTOR_SHUFFLE), 1);
+    assert!(!m.gaps.iter().any(|g| g.contains("mapping") || g.contains("compression")), "{:?}", m.gaps);
+
+    // identity mapping: no swizzle
+    let m = emit_spirv(&prog(0xe4, 0, 0xf, false), &HostProfile::default()).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_VECTOR_SHUFFLE), 0);
+
+    // compressed float export: unpack ext inst emitted
+    let m = emit_spirv(&prog(0xe4, 0, 0xf, true), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(count_op(&m.spirv, OP_EXT_INST) >= 2, "two unpack pairs expected");
+
+    // compressed integer export: bitfield extracts, no unpack
+    let m = emit_spirv(&prog(0xe4, 1, 0xf, true), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(count_op(&m.spirv, OP_BITFIELD_S_EXTRACT) == 0, "uint output uses unsigned extract");
+
+    // en == 0: nothing stored
+    let m = emit_spirv(&prog(0xe4, 0, 0, false), &HostProfile::default()).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_STORE), 0);
+
+    // partial mask is lowered, no gap
+    let m = emit_spirv(&prog(0xe4, 0, 0x5, false), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("compression") || g.contains("partial")), "{:?}", m.gaps);
+}
