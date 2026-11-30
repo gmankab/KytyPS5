@@ -6152,6 +6152,29 @@ impl Translator<'_> {
                 Ok(())
             }
 
+            // V_MSAD_U8 (Integer.cpp:299-315): per-byte absolute differences of src0/src1,
+            // zeroed where the src1 reference byte is zero, accumulated onto src2.
+            Opcode::VMsadU8 => {
+                let lhs = self.read_u32(&inst.src0);
+                let rhs = self.read_u32(&inst.src1);
+                let mut result = self.read_u32(&inst.src2);
+                for offset in [0u32, 8, 16, 24] {
+                    let off = self.const_u32(offset);
+                    let eight = self.const_u32(8);
+                    let lb = self.u32_op(IrOp::BitFieldExtractU { base: lhs, offset: off, count: eight });
+                    let rb = self.u32_op(IrOp::BitFieldExtractU { base: rhs, offset: off, count: eight });
+                    let diff = self.u32_op(IrOp::ISub(lb, rb));
+                    // abs(diff): the values fit in 8 bits, so max(d, -d) cannot overflow
+                    let neg = self.u32_op(IrOp::ISub(self.zero_u32, diff));
+                    let abs = self.u32_op(IrOp::SMax(diff, neg));
+                    let nonzero = self.bool_u(IrOp::CmpNe(rb, self.zero_u32));
+                    let masked = self.u32_op(IrOp::Select { cond: nonzero, if_true: abs, if_false: self.zero_u32 });
+                    result = self.u32_op(IrOp::IAdd(result, masked));
+                }
+                self.write_operand(&inst.dst, result);
+                Ok(())
+            }
+
             // SMEM: scalar constant buffer loads & SRT pointer/descriptor loads
             Opcode::SBufferLoadDword
             | Opcode::SBufferLoadDwordx2
