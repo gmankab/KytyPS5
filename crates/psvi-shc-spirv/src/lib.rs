@@ -2089,7 +2089,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                     SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_u32, x, w, sh, cb]);
                                     x
                                 };
-                                normalize_format_component(&mut b, &mut u32_consts, &info, bits, raw, ty_u32, ty_i32, ty_f32, glsl_ext, &get_const_u32)
+                                normalize_format_component(&mut b, &mut u32_consts, &info, bits, raw, ty_u32, ty_i32, ty_f32, ty_v2f32, ty_bool, glsl_ext, &get_const_u32)
                             }
                             other => constant(&mut b, &mut u32_consts, other),
                         };
@@ -2127,9 +2127,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let mut info = fmt.and_then(format_info).filter(|i| {
                         i.bits[..i.count as usize].iter().all(|&x| {
                             if i.packed {
-                                i.kind <= 5
+                                // packed bitfields: integer and float kinds (11/10-bit floats)
+                                true
                             } else {
-                                (x == 32 && i.raw32()) || ((x == 8 || x == 16) && i.kind <= 5)
+                                (x == 32 && i.raw32())
+                                    || ((x == 8 || x == 16) && i.kind <= 5)
+                                    || (x == 16 && i.kind == 6)
                             }
                         })
                     });
@@ -2184,6 +2187,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             ty_u32,
                             ty_i32,
                             ty_f32,
+                            ty_v2f32,
                             ty_bool,
                             glsl_ext,
                             &get_const_u32,
@@ -3903,8 +3907,8 @@ enum FmtSource {
     One,
 }
 
-/// Prospero::BufferFormat (gpu_defs.h:300-390) -> layout; `None` for formats whose components
-/// need a float conversion the emitter does not do (16-bit / packed floats) or unknown ones.
+/// Prospero::BufferFormat (gpu_defs.h:300-390, also the `(nfmt << 4) | dfmt` typed-format
+/// encoding of DecodeTBufferFormat, BufferFormat.h:51-54) -> layout; `None` for unknown ones.
 fn format_info(f: u32) -> Option<FmtInfo> {
     // (base value of the 6-format group: unorm snorm uscaled sscaled uint sint [float])
     let six = |base: u32| (f >= base && f < base + 6).then(|| [2u8, 3, 4, 5, 0, 1][(f - base) as usize]);
@@ -3912,20 +3916,102 @@ fn format_info(f: u32) -> Option<FmtInfo> {
     match f {
         1..=6 => mk(six(1)?, 1, 1, [8, 0, 0, 0], [0; 4], false),
         7..=12 => mk(six(7)?, 1, 2, [16, 0, 0, 0], [0; 4], false),
+        13 => mk(6, 1, 2, [16, 0, 0, 0], [0; 4], false), // k16Float
         14..=19 => mk(six(14)?, 2, 2, [8, 8, 0, 0], [0, 8, 0, 0], false),
         20..=22 => mk([0u8, 1, 6][(f - 20) as usize], 1, 4, [32, 0, 0, 0], [0; 4], false),
         23..=28 => mk(six(23)?, 2, 4, [16, 16, 0, 0], [0, 16, 0, 0], false),
+        29 => mk(6, 2, 4, [16, 16, 0, 0], [0, 16, 0, 0], false), // k16_16Float
         30..=35 => mk(six(30)?, 3, 4, [11, 11, 10, 0], [0, 11, 22, 0], true),
+        36 => mk(6, 3, 4, [11, 11, 10, 0], [0, 11, 22, 0], true),  // k11_11_10Float
         37..=42 => mk(six(37)?, 3, 4, [10, 11, 11, 0], [0, 10, 21, 0], true),
+        43 => mk(6, 3, 4, [10, 11, 11, 0], [0, 10, 21, 0], true),  // k10_11_11Float
         44..=49 => mk(six(44)?, 4, 4, [2, 10, 10, 10], [0, 2, 12, 22], true),
         50..=55 => mk(six(50)?, 4, 4, [10, 10, 10, 2], [0, 10, 20, 30], true),
         56..=61 => mk(six(56)?, 4, 4, [8, 8, 8, 8], [0, 8, 16, 24], false),
         62..=64 => mk([0u8, 1, 6][(f - 62) as usize], 2, 8, [32, 32, 0, 0], [0, 32, 0, 0], false),
         65..=70 => mk(six(65)?, 4, 8, [16, 16, 16, 16], [0, 16, 32, 48], false),
+        71 => mk(6, 4, 8, [16, 16, 16, 16], [0, 16, 32, 48], false), // k16_16_16_16Float
         72..=74 => mk([0u8, 1, 6][(f - 72) as usize], 3, 12, [32, 32, 32, 0], [0, 32, 64, 0], false),
         75..=77 => mk([0u8, 1, 6][(f - 75) as usize], 4, 16, [32, 32, 32, 32], [0, 32, 64, 96], false),
         _ => None,
     }
+}
+
+/// EmitF16BitsToF32 (spirvEmitterAluHelpers.cpp:193-199): GLSL UnpackHalf2x16, lane 0.
+#[allow(clippy::too_many_arguments)]
+fn f16_bits_to_f32(
+    b: &mut SpirvBuilder,
+    bits: u32,
+    ty_v2f32: u32,
+    ty_f32: u32,
+    ty_u32: u32,
+    glsl_ext: u32,
+) -> u32 {
+    let v2 = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_v2f32, v2, glsl_ext, glsl::UNPACK_HALF_2X16, bits]);
+    let f = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_f32, f, v2, 0]);
+    let id = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, id, f]);
+    id
+}
+
+/// EmitUFloatToF32Bits (spirvEmitterMemoryHelpers.cpp:569-596): an unsigned 11/10-bit float is
+/// an f16-biased mini-float — 5 exponent bits plus 6/5 mantissa bits, subnormal and infinity
+/// handling included.
+#[allow(clippy::too_many_arguments)]
+fn ufloat_to_f32_bits(
+    b: &mut SpirvBuilder,
+    consts: &mut HashMap<u32, u32>,
+    raw: u32,
+    bits: u32,
+    ty_u32: u32,
+    ty_f32: u32,
+    ty_bool: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    let un = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x]);
+        id
+    };
+    let bin = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x, y]);
+        id
+    };
+    let mantissa_bits = if bits == 11 { 6u32 } else { 5u32 };
+    let k_mask = get_const_u32(b, consts, (1 << mantissa_bits) - 1);
+    let k_mb = get_const_u32(b, consts, mantissa_bits);
+    let k_1f = get_const_u32(b, consts, 0x1f);
+    let k_112 = get_const_u32(b, consts, 127 - 15);
+    let k_23 = get_const_u32(b, consts, 23);
+    let k_mant_sh = get_const_u32(b, consts, 23 - mantissa_bits);
+    let k_inf = get_const_u32(b, consts, 0x7f80_0000);
+    let k_scale = get_const_u32(b, consts, f32::powi(2.0, 1 - 15 - mantissa_bits as i32).to_bits());
+    let k0 = get_const_u32(b, consts, 0);
+    let k31 = get_const_u32(b, consts, 31);
+    let mantissa = bin(b, op::BITWISE_AND, ty_u32, raw, k_mask);
+    let shifted = bin(b, op::SHIFT_RIGHT_LOGICAL, ty_u32, raw, k_mb);
+    let exponent = bin(b, op::BITWISE_AND, ty_u32, shifted, k_1f);
+    let exponent_32 = bin(b, op::I_ADD, ty_u32, exponent, k_112);
+    let exponent_bits = bin(b, op::SHIFT_LEFT_LOGICAL, ty_u32, exponent_32, k_23);
+    let mantissa_bits_32 = bin(b, op::SHIFT_LEFT_LOGICAL, ty_u32, mantissa, k_mant_sh);
+    let normal_bits = bin(b, op::BITWISE_OR, ty_u32, exponent_bits, mantissa_bits_32);
+    let normal = un(b, op::BITCAST, ty_f32, normal_bits);
+    let special_bits = bin(b, op::BITWISE_OR, ty_u32, k_inf, mantissa_bits_32);
+    let special = un(b, op::BITCAST, ty_f32, special_bits);
+    let mantissa_f32 = un(b, op::CONVERT_U_TO_F, ty_f32, mantissa);
+    // ldexp(1.0, 1 - 15 - mantissa_bits)
+    let scale_f = un(b, op::BITCAST, ty_f32, k_scale);
+    let subnormal = bin(b, op::F_MUL, ty_f32, mantissa_f32, scale_f);
+    let zero_exp = bin(b, op::I_EQUAL, ty_bool, exponent, k0);
+    let finite = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_f32, finite, zero_exp, subnormal, normal]);
+    let special_exp = bin(b, op::I_EQUAL, ty_bool, exponent, k31);
+    let result = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_f32, result, special_exp, special, finite]);
+    un(b, op::BITCAST, ty_u32, result)
 }
 
 /// A raw format component as its guest dword (NormalizeFormatComponent,
@@ -3940,6 +4026,8 @@ fn normalize_format_component(
     ty_u32: u32,
     ty_i32: u32,
     ty_f32: u32,
+    ty_v2f32: u32,
+    ty_bool: u32,
     glsl_ext: u32,
     get_const_u32: &ConstFn<'_>,
 ) -> u32 {
@@ -3980,8 +4068,97 @@ fn normalize_format_component(
             };
             un(b, op::BITCAST, ty_u32, fv)
         }
+        6 => {
+            // Float (spirvEmitterMemoryHelpers.cpp:644-652): 32 bits pass through, 16 bits are
+            // an f16, narrower packed components are the unsigned mini-floats
+            if bits == 32 {
+                raw
+            } else if bits == 16 {
+                f16_bits_to_f32(b, raw, ty_v2f32, ty_f32, ty_u32, glsl_ext)
+            } else {
+                ufloat_to_f32_bits(b, consts, raw, bits, ty_u32, ty_f32, ty_bool, get_const_u32)
+            }
+        }
         _ => raw,
     }
+}
+
+/// EmitF32BitsToF16RtzBits (spirvEmitterAlu.cpp:83-124): compact integer f32->f16 with
+/// round-toward-zero, half subnormals, finite-overflow saturation and quiet NaN.
+#[allow(clippy::too_many_arguments)]
+fn f32_bits_to_f16_rtz(
+    b: &mut SpirvBuilder,
+    consts: &mut HashMap<u32, u32>,
+    data: u32,
+    ty_u32: u32,
+    ty_bool: u32,
+    glsl_ext: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    let c = |b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, v: u32| get_const_u32(b, consts, v);
+    let bin = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x, y]);
+        id
+    };
+    let ext = |b: &mut SpirvBuilder, num: u32, ty: u32, xs: &[u32]| {
+        let id = b.alloc_id();
+        let mut args = vec![ty, id, glsl_ext, num];
+        args.extend_from_slice(xs);
+        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &args);
+        id
+    };
+    let sel = |b: &mut SpirvBuilder, cond: u32, a: u32, z: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, cond, a, z]);
+        id
+    };
+    let cmp = |b: &mut SpirvBuilder, opc: u16, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_bool, id, x, y]);
+        id
+    };
+    let k_abs_mask = c(b, consts, 0x7fff_ffff);
+    let k_16 = c(b, consts, 16);
+    let k_sign = c(b, consts, 0x8000);
+    let k_23 = c(b, consts, 23);
+    let k_mant_mask = c(b, consts, 0x007f_ffff);
+    let k_126 = c(b, consts, 126);
+    let k_31 = c(b, consts, 31);
+    let k_hidden = c(b, consts, 0x0080_0000);
+    let k_13 = c(b, consts, 13);
+    let k_1c000 = c(b, consts, 0x1c000);
+    let k_7bff = c(b, consts, 0x7bff);
+    let k_small = c(b, consts, 0x3880_0000);
+    let k_low10 = c(b, consts, 0x03ff);
+    let k_7e00 = c(b, consts, 0x7e00);
+    let k_inf16 = c(b, consts, 0x7c00);
+    let k_big32 = c(b, consts, 0x7f80_0000);
+    let k_zero = c(b, consts, 0);
+    let abs = bin(b, op::BITWISE_AND, ty_u32, data, k_abs_mask);
+    // (data >> 16) & 0x8000 keeps the sign in the half's top bit
+    let shr16 = bin(b, op::SHIFT_RIGHT_LOGICAL, ty_u32, data, k_16);
+    let sign = bin(b, op::BITWISE_AND, ty_u32, shr16, k_sign);
+    let exp = bin(b, op::SHIFT_RIGHT_LOGICAL, ty_u32, abs, k_23);
+    let mant = bin(b, op::BITWISE_AND, ty_u32, abs, k_mant_mask);
+    // align the hidden bit to the half subnormal mantissa; the wrap keeps the shift < 32
+    let e126 = bin(b, op::I_SUB, ty_u32, k_126, exp);
+    let shift = ext(b, glsl::U_MIN, ty_u32, &[e126, k_31]);
+    let hidden_or = bin(b, op::BITWISE_OR, ty_u32, mant, k_hidden);
+    let sub = bin(b, op::SHIFT_RIGHT_LOGICAL, ty_u32, hidden_or, shift);
+    // drop 13 mantissa bits and rebias; finite overflow saturates to the largest half
+    let truncated = bin(b, op::SHIFT_RIGHT_LOGICAL, ty_u32, abs, k_13);
+    let t_minus = bin(b, op::I_SUB, ty_u32, truncated, k_1c000);
+    let normal = ext(b, glsl::U_MIN, ty_u32, &[t_minus, k_7bff]);
+    let lt_small = cmp(b, op::U_LESS_THAN, abs, k_small);
+    let finite = sel(b, lt_small, sub, normal);
+    let low10 = bin(b, op::BITWISE_AND, ty_u32, truncated, k_low10);
+    let nan = bin(b, op::BITWISE_OR, ty_u32, low10, k_7e00);
+    let mant_zero = cmp(b, op::I_EQUAL, mant, k_zero);
+    let special = sel(b, mant_zero, k_inf16, nan);
+    let ge_big = cmp(b, op::U_GREATER_THAN_EQUAL, abs, k_big32);
+    let magnitude = sel(b, ge_big, special, finite);
+    bin(b, op::BITWISE_OR, ty_u32, sign, magnitude)
 }
 
 /// EncodeFormattedStoreComponent (spirvEmitterMemoryHelpers.cpp:670-739) for stores whose data is
@@ -3998,6 +4175,7 @@ fn encode_store_component(
     ty_u32: u32,
     ty_i32: u32,
     ty_f32: u32,
+    ty_v2f32: u32,
     ty_bool: u32,
     glsl_ext: u32,
     get_const_u32: &ConstFn<'_>,
@@ -4025,6 +4203,41 @@ fn encode_store_component(
         let u = get_const_u32(b, consts, v.to_bits());
         un(b, op::BITCAST, ty_f32, u)
     };
+    if kind == 6 {
+        if bits < 16 {
+            // packed 11/10-bit float: truncate to f16 (RTZ), drop mantissa bits; negatives
+            // and NaN, whose f16 bits lie above +inf, store zero
+            // (spirvEmitterMemoryHelpers.cpp:675-684)
+            let half = f32_bits_to_f16_rtz(b, consts, data, ty_u32, ty_bool, glsl_ext, get_const_u32);
+            let k_inf16 = get_const_u32(b, consts, 0x7c00);
+            let big = b.alloc_id();
+            SpirvBuilder::emit_into(
+                &mut b.functions,
+                op::U_GREATER_THAN,
+                &[ty_bool, big, half, k_inf16],
+            );
+            let sh_c = get_const_u32(b, consts, 15 - bits);
+            let shifted = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, shifted, half, sh_c]);
+            let k_zero = get_const_u32(b, consts, 0);
+            let id = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, big, k_zero, shifted]);
+            return id;
+        }
+        if bits == 16 {
+            // k16Float formats: the driver's PackHalf2x16 of (value, +0.0), low half
+            // (spirvEmitterMemoryHelpers.cpp:731-737); KYTY_F16_STORE_CLAMP is opt-in and
+            // not ported (default off)
+            let fv = un(b, op::BITCAST, ty_f32, data);
+            let zero = f32c(b, consts, 0.0);
+            let pair = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, pair, fv, zero]);
+            let id = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::PACK_HALF_2X16, pair]);
+            return id;
+        }
+        return data;
+    }
     if kind == 1 && bits < 32 {
         // signed integer: clamp to [-2^(bits-1), 2^(bits-1)-1], then mask (spirvEmitterMemoryHelpers.cpp:690-696)
         let maximum = (1u32 << (bits - 1)) - 1;
