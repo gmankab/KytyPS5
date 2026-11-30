@@ -1386,16 +1386,17 @@ fn export_mapping_and_compression() {
     use psvi_shc_ir::pixel::PixelInputInfo;
     use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
 
-    let pixel_info = |mapping: u8, uint_mask: u8| {
+    let pixel_info = |mapping: u8, uint_mask: u8, output_mode: u8| {
         let mut b = vec![0u8; 232];
+        b[160] = output_mode;
         b[168..172].copy_from_slice(&0xfu32.to_le_bytes()); // target_shader_mask: target 0
         b[172] = mapping;
         b[181] = uint_mask;
         PixelInputInfo::parse(&b).unwrap()
     };
-    let prog = |mapping: u8, uint_mask: u8, en: u32, compr: bool| {
+    let prog = |info: PixelInputInfo, en: u32, compr: bool| {
         let mut ir = IrProgram::new(Stage::Pixel, 0x79, 64);
-        ir.pixel = Some(pixel_info(mapping, uint_mask));
+        ir.pixel = Some(info);
         let bb = ir.add_block();
         let vals: Vec<_> = [0.25f32, 0.5, 1.0, 0.0]
             .iter()
@@ -1425,37 +1426,55 @@ fn export_mapping_and_compression() {
         }
         n
     };
+    let has_ext_inst = |spirv: &[u32], inst: u32| {
+        insts(spirv).iter().any(|(op, a)| *op == 12 && a.get(3) == Some(&inst))
+    };
     const OP_STORE: u16 = 62;
     const OP_VECTOR_SHUFFLE: u16 = 79;
     const OP_EXT_INST: u16 = 12;
     const OP_BITFIELD_S_EXTRACT: u16 = 202;
+    const OP_BITFIELD_U_EXTRACT: u16 = 203;
+    const GLSL_UNPACK_SNORM_2X16: u32 = 60;
+    const GLSL_UNPACK_UNORM_2X16: u32 = 61;
+    const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
-    // non-identity mapping: exactly one swizzle, no mapping gap
-    let m = emit_spirv(&prog(0xe1, 0, 0xf, false), &HostProfile::default()).unwrap();
+    // non-identity mapping: exactly one swizzle with the mapping's component order, no gap
+    let m = emit_spirv(&prog(pixel_info(0xc6, 0, 0), 0xf, false), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
     assert_eq!(count_op(&m.spirv, OP_VECTOR_SHUFFLE), 1);
+    let shuffles: Vec<_> = insts(&m.spirv).into_iter().filter(|(op, _)| *op == 79).collect();
+    assert!(
+        shuffles.iter().any(|(_, a)| a.len() >= 8 && a[4] == 2 && a[5] == 1 && a[6] == 0 && a[7] == 3),
+        "missing mapped component order: {shuffles:?}"
+    );
     assert!(!m.gaps.iter().any(|g| g.contains("mapping") || g.contains("compression")), "{:?}", m.gaps);
 
     // identity mapping: no swizzle
-    let m = emit_spirv(&prog(0xe4, 0, 0xf, false), &HostProfile::default()).unwrap();
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0xf, false), &HostProfile::default()).unwrap();
     assert_eq!(count_op(&m.spirv, OP_VECTOR_SHUFFLE), 0);
 
-    // compressed float export: unpack ext inst emitted
-    let m = emit_spirv(&prog(0xe4, 0, 0xf, true), &HostProfile::default()).unwrap();
+    // compressed float export: half unpack by default, unorm/snorm for modes 5/6
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0xf, true), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
     assert!(count_op(&m.spirv, OP_EXT_INST) >= 2, "two unpack pairs expected");
+    assert!(has_ext_inst(&m.spirv, GLSL_UNPACK_HALF_2X16), "no half unpack");
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 5), 0xf, true), &HostProfile::default()).unwrap();
+    assert!(has_ext_inst(&m.spirv, GLSL_UNPACK_UNORM_2X16), "no unorm unpack");
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 6), 0xf, true), &HostProfile::default()).unwrap();
+    assert!(has_ext_inst(&m.spirv, GLSL_UNPACK_SNORM_2X16), "no snorm unpack");
 
-    // compressed integer export: bitfield extracts, no unpack
-    let m = emit_spirv(&prog(0xe4, 1, 0xf, true), &HostProfile::default()).unwrap();
+    // compressed integer export: unsigned bitfield extracts, no signed extract or unpack
+    let m = emit_spirv(&prog(pixel_info(0xe4, 1, 0), 0xf, true), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
-    assert!(count_op(&m.spirv, OP_BITFIELD_S_EXTRACT) == 0, "uint output uses unsigned extract");
+    assert!(count_op(&m.spirv, OP_BITFIELD_U_EXTRACT) > 0, "uint output uses unsigned extract");
+    assert_eq!(count_op(&m.spirv, OP_BITFIELD_S_EXTRACT), 0, "uint output must not use signed extract");
 
     // en == 0: nothing stored
-    let m = emit_spirv(&prog(0xe4, 0, 0, false), &HostProfile::default()).unwrap();
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0, false), &HostProfile::default()).unwrap();
     assert_eq!(count_op(&m.spirv, OP_STORE), 0);
 
     // partial mask is lowered, no gap
-    let m = emit_spirv(&prog(0xe4, 0, 0x5, false), &HostProfile::default()).unwrap();
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0x5, false), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
     assert!(!m.gaps.iter().any(|g| g.contains("compression") || g.contains("partial")), "{:?}", m.gaps);
 }
