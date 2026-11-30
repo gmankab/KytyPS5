@@ -94,6 +94,9 @@ pub struct HeapStats {
     pub readmit_images: u64,
     pub readmit_kept: u64,
     pub readmit_shared: u64,
+    /// Of `readmit_kept`: why the new resolution was not the target (the error's category, or
+    /// "not a target").
+    pub readmit_kept_why: BTreeMap<String, u64>,
 }
 
 /// CPU half: residency decisions and the persistent heap texture table.
@@ -130,7 +133,7 @@ pub struct HeapCpu {
     /// Fill [`Self::admitted_guest`] (set by the lowering from its `record_sampled_guest`).
     pub record_admitted: bool,
     /// Re-admit elements built from guest memory when a render target of their surface
-    /// appears ([`Self::readmit`]; default on, `PSVI_RENDER_HEAP_READMIT=0` off).
+    /// appears ([`Self::readmit`]; default off, `PSVI_RENDER_HEAP_READMIT=1` on).
     pub readmit_targets: bool,
     /// Render target surfaces (address, width, height) of the last [`Self::readmit`], sorted.
     target_surfaces: Vec<(u64, u32, u32)>,
@@ -177,7 +180,7 @@ impl HeapCpu {
             shared_skipped: BTreeMap::new(),
             admitted_guest: Vec::new(),
             record_admitted: false,
-            readmit_targets: true,
+            readmit_targets: false,
             target_surfaces: Vec::new(),
             readmitted: Vec::new(),
         }
@@ -190,9 +193,13 @@ impl HeapCpu {
     /// surface: the elements whose binding a target holds ([`super::tex::target_holds`]) are
     /// resolved again after the surface's guest images leave the identity maps (retired, not
     /// released: descriptors of the old elements may still show them, and their bytes stay
-    /// counted in `used`); an element whose new resolution is not the target keeps its guest
-    /// image. Surfaces whose heap texture is shared with storage bindings are left alone. The
-    /// changed keys go to [`Self::readmitted`].
+    /// counted in `used`). Only a target result is taken, outside the budget: a target's image
+    /// is the renderer's, not a heap texture (`HeapDevice::sync_table` takes it from the
+    /// renderer, `HeapDevice::retire` does not count it), and the budget is spent at load
+    /// (hra-on2: every re-resolution was refused on it). An element whose new resolution is not
+    /// the target keeps its guest image (retired already or not) and is tried again when the
+    /// target next appears. Surfaces whose heap texture is shared with storage bindings are left
+    /// alone. The changed keys go to [`Self::readmitted`].
     pub fn readmit(&mut self, mem: &dyn GuestRead, targets: &[TargetRef], seeds: &dyn Seeds) {
         if !self.use_targets || !self.readmit_targets {
             return;
@@ -220,7 +227,8 @@ impl HeapCpu {
         let mut by_surface: HashMap<(u64, u32, u32), Vec<usize>> = HashMap::new();
         for (i, t) in self.tex.images.iter().enumerate() {
             let s = (t.address, t.extent[0], t.extent[1]);
-            if t.source == TexSource::Guest && !self.tex.is_retired(i) && new.contains(&s) {
+            // Retired ones too: elements kept on them by an earlier try are candidates again.
+            if t.source == TexSource::Guest && new.contains(&s) {
                 by_surface.entry(s).or_default().push(i);
             }
         }
@@ -260,32 +268,25 @@ impl HeapCpu {
         }
         for (k, _) in keys {
             let mark = self.tex.mark();
-            let r = self.tex.heap_element(
-                &k,
-                &mut self.scratch,
-                mem,
-                targets,
-                seeds,
-                self.budget.saturating_sub(self.used),
-            );
-            match r {
+            let r = self.tex.heap_element(&k, &mut self.scratch, mem, targets, seeds, u64::MAX);
+            let why = match r {
                 Ok(h) if matches!(
                     self.tex.images[self.tex.views[h.view].image].source,
                     TexSource::Target(_)
                 ) =>
                 {
-                    self.used += h.new_bytes;
-                    self.stats.new_bytes += h.new_bytes;
                     self.stats.on_target += 1;
                     self.stats.readmit_keys += 1;
                     self.elements.insert(k, Ok(h.view));
                     self.readmitted.push(k);
+                    continue;
                 }
-                _ => {
-                    self.tex.rollback_to(mark);
-                    self.stats.readmit_kept += 1;
-                }
-            }
+                Ok(_) => "not a target".to_string(),
+                Err(e) => e.split(':').next().unwrap_or("").chars().take(80).collect(),
+            };
+            self.tex.rollback_to(mark);
+            self.stats.readmit_kept += 1;
+            *self.stats.readmit_kept_why.entry(why).or_default() += 1;
         }
         self.scratch.reset();
     }

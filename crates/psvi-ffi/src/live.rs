@@ -1670,10 +1670,10 @@ impl<'s> LiveRender<'s> {
             (!dry).then_some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
-        // PSVI_RENDER_HEAP_READMIT=0: heap elements built from guest memory keep that image when
-        // a render target of their surface appears later (default: they take the target).
+        // PSVI_RENDER_HEAP_READMIT=1: heap elements built from guest memory take a render target
+        // of their surface that appears later (default off: they keep the guest image).
         if let Some(h) = renderer.lower.heap.as_mut() {
-            h.readmit_targets = std::env::var("PSVI_RENDER_HEAP_READMIT").as_deref() != Ok("0");
+            h.readmit_targets = std::env::var("PSVI_RENDER_HEAP_READMIT").as_deref() == Ok("1");
         }
         // Per-unit budgets of the guarded indirect records: PSVI_RENDER_GUARD_MESH_GROUPS,
         // PSVI_RENDER_GUARD_DRAW_ELEMENTS, PSVI_RENDER_GUARD_DISPATCH_GROUPS (defaults:
@@ -5017,23 +5017,33 @@ impl RenderSide for LiveRender<'_> {
                 self.log.line(&crate::tex_sources::TexSources::example_line(&e, target(e.g.address)));
             }
             // Heap elements built from guest memory that a render target holds by now (any
-            // extent / the same extent).
-            let (mut any, mut same) = (0u64, 0u64);
+            // extent / the same extent); of the same-extent ones: the target found by its
+            // canonical address only (heap targets match the address), and T#s of more than one
+            // level (a target holds level 0 only).
+            let (mut any, mut same, mut canon_only, mut multi_level) = (0u64, 0u64, 0u64, 0u64);
             for g in &t.heap_neither {
                 if let Some((w, h, _)) = lower.target_at(g.address) {
                     any += 1;
-                    same += u64::from(w == g.width && h == g.height);
+                    if w == g.width && h == g.height {
+                        same += 1;
+                        canon_only += u64::from(!lower.target_at_address(g.address));
+                        multi_level += u64::from(g.levels > 1);
+                    }
                 }
             }
             // Heap elements re-admitted under a render target that appeared after them, and the
             // ones still built from guest memory under a same-extent target now.
             let readmit = lower.heap.as_ref().map(|h| {
                 let (now, shared) = lower.heap_guest_under_targets();
+                let why: Vec<String> =
+                    h.stats.readmit_kept_why.iter().map(|(k, v)| format!("{k:?}={v}")).collect();
                 format!(
-                    " heap_readmit(keys={} images={} kept={} shared={} mirror_moved={}) guest_under_target_now={now} (shared {shared})",
+                    " same_extent(canon_only={canon_only} multi_level={multi_level}) heap_readmit(on={} keys={} images={} kept={} [{}] shared={} mirror_moved={}) guest_under_target_now={now} (shared {shared})",
+                    h.readmit_targets,
                     h.stats.readmit_keys,
                     h.stats.readmit_images,
                     h.stats.readmit_kept,
+                    why.join(" "),
                     h.stats.readmit_shared,
                     self.heap_readmit_moved
                 )

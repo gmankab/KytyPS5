@@ -1616,6 +1616,12 @@ impl Lowering {
             .map(|t| (t.width, t.height, t.format))
     }
 
+    /// Whether a live render target has `address` as its own address (not only as its canonical
+    /// one): the match heap elements and textures use.
+    pub fn target_at_address(&self, address: u64) -> bool {
+        self.targets.iter().any(|t| t.alive && t.address == address)
+    }
+
     /// Image-heap elements the host's mirror created: resolved (residency) in rank order under
     /// the budget. Directly bound texture addresses can be hinted with [`Self::heap_hint_direct`].
     pub fn heap_admit(
