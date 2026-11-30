@@ -7391,23 +7391,43 @@ impl Translator<'_> {
                     .device_address_access
                     .merge(DeviceAddressAccess::ReadOnly);
                 let base_v = inst.src0.reg;
-                let node_ptr_lo = self.read_vgpr(base_v);
-                let node_ptr_hi = self.read_vgpr(base_v + 1);
-                let ray_extent = self.read_vgpr(base_v + 2);
+                let is_bvh8 = inst.opcode == Opcode::ImageBvh8IntersectRay;
+                // Address dword i: NSA byte i-1 when encoded, else vaddr + i (MakeImageAddress,
+                // Memory.cpp:277-299). The node pointer takes `components - 10` words (1 for
+                // op 0xe6, 2 for 0xe7; Memory.cpp:952-955); a 1-word node is zero-extended and
+                // the ray follows the node words (spirvEmitterBvh.cpp:358-373). BVH8 keeps the
+                // earlier fixed layout (its own translation is not modelled here).
+                let nsa = (inst.image_nsa_dwords as usize * 4).min(inst.image_nsa_addr.len());
+                let addr = |i: u32| -> u32 {
+                    if !is_bvh8 && i != 0 && (i as usize - 1) < nsa {
+                        inst.image_nsa_addr[i as usize - 1]
+                    } else {
+                        base_v + i
+                    }
+                };
+                let node_words = if is_bvh8 { 2 } else { inst.image_address_components.saturating_sub(10).clamp(1, 2) };
+                let node_ptr_lo = self.read_vgpr(addr(0));
+                let node_ptr_hi = if node_words == 2 {
+                    self.read_vgpr(addr(1))
+                } else {
+                    self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0))
+                };
+                let r = node_words;
+                let ray_extent = self.read_vgpr(addr(r));
                 let ray_origin = [
-                    self.read_vgpr(base_v + 3),
-                    self.read_vgpr(base_v + 4),
-                    self.read_vgpr(base_v + 5),
+                    self.read_vgpr(addr(r + 1)),
+                    self.read_vgpr(addr(r + 2)),
+                    self.read_vgpr(addr(r + 3)),
                 ];
                 let ray_dir = [
-                    self.read_vgpr(base_v + 6),
-                    self.read_vgpr(base_v + 7),
-                    self.read_vgpr(base_v + 8),
+                    self.read_vgpr(addr(r + 4)),
+                    self.read_vgpr(addr(r + 5)),
+                    self.read_vgpr(addr(r + 6)),
                 ];
                 let ray_inv_dir = [
-                    self.read_vgpr(base_v + 9),
-                    self.read_vgpr(base_v + 10),
-                    self.read_vgpr(base_v + 11),
+                    self.read_vgpr(addr(r + 7)),
+                    self.read_vgpr(addr(r + 8)),
+                    self.read_vgpr(addr(r + 9)),
                 ];
                 let res = self.ir.emit(
                     bb,
@@ -7420,7 +7440,7 @@ impl Translator<'_> {
                         ray_origin,
                         ray_dir,
                         ray_inv_dir,
-                        is_bvh8: inst.opcode == Opcode::ImageBvh8IntersectRay,
+                        is_bvh8,
                     },
                 );
                 for ch in 0..4u8 {

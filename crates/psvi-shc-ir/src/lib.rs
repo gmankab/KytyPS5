@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bvh_walk; // BVH walk recognition (perf-hw-raytracing step 1)
 pub mod cfg;
 pub mod descriptor; // SHC5: descriptor equivalence and runtime validity
 pub mod indirect; // SHC7: heap / descriptor-table facts for the emitter

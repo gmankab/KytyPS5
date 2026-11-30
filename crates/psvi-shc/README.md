@@ -87,6 +87,11 @@ cargo run --release -p psvi-shc-review --bin shc-meter -- \
 # 3. Per-module override files of READY modules (+ <id>.iface.txt sidecars, report.tsv, replaces.tsv)
 cargo run --release -p psvi-shc-review --bin shc-override -- --recipes R --store S --modules all --out D
 
+# 3b. BVH walk report (psvi_shc_ir::bvh_walk): per intersect, its walk loop or why none. Reads the
+#     code and variant records of a .recipes2/.recipes file itself (no reference library needed);
+#     --programs lists programs by hash, so keep that output outside git.
+cargo run --release -p psvi-shc-review --bin shc-bvh-walks -- --recipes "$PSVI_SHADER_STORE/<title>.recipes2" [--programs]
+
 # 4. Lint and layer checks
 cargo clippy -p psvi-shc-decode -p psvi-shc-ir -p psvi-shc-translate -p psvi-shc-plan -p psvi-shc-spirv -p psvi-shc -p psvi-shc-review --all-targets -- -D warnings
 cargo test -p psvi-xtask --test deps

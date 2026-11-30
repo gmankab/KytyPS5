@@ -163,3 +163,89 @@ fn d16_image_data_packs_and_unpacks() {
     let IrOp::ImageStore { values, .. } = store else { unreachable!() };
     assert_eq!(values.len(), 4, "one widened value per texel component");
 }
+
+// IMAGE_BVH_INTERSECT_RAY (op 0xe6, 32-bit node pointer) and IMAGE_BVH64_INTERSECT_RAY (0xe7,
+// 64-bit node pointer). Reference: the address has `image_address_components` dwords (11 / 12,
+// ImageOps.cpp DecodeMimgAddressComponents), the node pointer takes `components - 10` of them
+// (Memory.cpp:952-955), and the emitter reads extent, origin, direction and inverse direction
+// after the node words (spirvEmitterBvh.cpp:358-373); a 1-word node is zero-extended (OpUConvert).
+// NSA addresses: address i > 0 comes from the i-1th NSA byte (MakeImageAddress, Memory.cpp:277-299).
+
+/// MIMG BVH intersect, R128, dmask 0xf, T# at s[8:11]: `opcode` is the 8-bit op (bit 7 -> OPM).
+/// `nsa` lists the NSA address registers (address 1..), packed four per dword.
+fn mimg_bvh(opcode: u32, vaddr: u32, vdata: u32, nsa: &[u32]) -> Vec<u32> {
+    let nsa_dwords = nsa.len().div_ceil(4) as u32;
+    let w0 = (0x3c << 26) | ((opcode & 0x7f) << 18) | (1 << 15) | (0xf << 8) | (nsa_dwords << 1) | (opcode >> 7);
+    let w1 = (2 << 16) | (vdata << 8) | vaddr;
+    let mut out = vec![w0, w1];
+    for chunk in nsa.chunks(4) {
+        out.push(chunk.iter().enumerate().fold(0u32, |w, (i, &r)| w | (r << (8 * i))));
+    }
+    out
+}
+
+/// (node_lo, node_hi, extent, origin, dir, inv_dir) literals of the program's BVH intersect.
+#[allow(clippy::type_complexity)]
+fn bvh_operands(ir: &IrProgram) -> (Option<u32>, Option<u32>, Option<u32>, Vec<Option<u32>>, Vec<Option<u32>>, Vec<Option<u32>>) {
+    let IrOp::BvhIntersectRay { node_ptr_lo, node_ptr_hi, ray_extent, ray_origin, ray_dir, ray_inv_dir, .. } =
+        find(ir, |op| matches!(op, IrOp::BvhIntersectRay { .. }))
+    else {
+        unreachable!()
+    };
+    let l = |v: ValueId| literal(ir, v);
+    (
+        l(node_ptr_lo),
+        l(node_ptr_hi),
+        l(ray_extent),
+        ray_origin.iter().map(|&v| l(v)).collect(),
+        ray_dir.iter().map(|&v| l(v)).collect(),
+        ray_inv_dir.iter().map(|&v| l(v)).collect(),
+    )
+}
+
+#[test]
+fn bvh_intersect_32bit_node_layout() {
+    // v10: node, v11: extent, v12-14 origin, v15-17 dir, v18-20 inv dir
+    let mut code = setup(10, 11);
+    code.extend(mimg_bvh(0xe6, 10, 40, &[]));
+    let ir = translate(&code);
+    let (lo, hi, extent, origin, dir, inv) = bvh_operands(&ir);
+    assert_eq!(lo, Some(0x100));
+    assert_eq!(hi, Some(0), "1-word node pointer is zero-extended");
+    assert_eq!(extent, Some(0x200));
+    assert_eq!(origin, vec![Some(0x300), Some(0x400), Some(0x500)]);
+    assert_eq!(dir, vec![Some(0x600), Some(0x700), Some(0x800)]);
+    assert_eq!(inv, vec![Some(0x900), Some(0xa00), Some(0xb00)]);
+}
+
+#[test]
+fn bvh_intersect_64bit_node_layout() {
+    // v10-11: node, v12: extent, v13-15 origin, v16-18 dir, v19-21 inv dir
+    let mut code = setup(10, 12);
+    code.extend(mimg_bvh(0xe7, 10, 40, &[]));
+    let ir = translate(&code);
+    let (lo, hi, extent, origin, dir, inv) = bvh_operands(&ir);
+    assert_eq!((lo, hi), (Some(0x100), Some(0x200)));
+    assert_eq!(extent, Some(0x300));
+    assert_eq!(origin, vec![Some(0x400), Some(0x500), Some(0x600)]);
+    assert_eq!(dir, vec![Some(0x700), Some(0x800), Some(0x900)]);
+    assert_eq!(inv, vec![Some(0xa00), Some(0xb00), Some(0xc00)]);
+}
+
+#[test]
+fn bvh_intersect_nsa_addresses() {
+    // 32-bit node in v10, the other ten address dwords in scattered registers through NSA.
+    let regs = [60u32, 50, 51, 52, 70, 71, 72, 80, 81, 82];
+    let mut code = setup(10, 1);
+    for (i, &r) in regs.iter().enumerate() {
+        code.extend(vmov(r, 0x1000 * (i as u32 + 1)));
+    }
+    code.extend(mimg_bvh(0xe6, 10, 40, &regs));
+    let ir = translate(&code);
+    let (lo, hi, extent, origin, dir, inv) = bvh_operands(&ir);
+    assert_eq!((lo, hi), (Some(0x100), Some(0)));
+    assert_eq!(extent, Some(0x1000));
+    assert_eq!(origin, vec![Some(0x2000), Some(0x3000), Some(0x4000)]);
+    assert_eq!(dir, vec![Some(0x5000), Some(0x6000), Some(0x7000)]);
+    assert_eq!(inv, vec![Some(0x8000), Some(0x9000), Some(0xa000)]);
+}
