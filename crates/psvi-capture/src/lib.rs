@@ -237,6 +237,43 @@ pub struct Capture {
     chunk_cache: Lru,
     blob_cache: Lru,
     report: OpenReport,
+    /// Snapshot bytes the recording missed, restored from `snapshot-restore.bin` in the capture
+    /// directory ([`RESTORE_FILE`]): (guest address, bytes), sorted, not overlapping.
+    restored: Vec<(u64, Vec<u8>)>,
+}
+
+/// Optional file in a capture directory: snapshot bytes the recorder stored wrong (for example
+/// registered shader code it recorded as zero pages), restored from another source. Records:
+/// guest address (u64 LE), length (u32 LE), bytes; after the 8-byte magic [`RESTORE_MAGIC`].
+/// They replace the snapshot (baseline) bytes only; memory records of the capture still win.
+pub const RESTORE_FILE: &str = "snapshot-restore.bin";
+pub const RESTORE_MAGIC: &[u8; 8] = b"PSVIRST1";
+
+fn read_restore(path: &Path) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::Io(path.to_path_buf(), e)),
+    };
+    let bad = |why: &str| Error::Format(format!("{}: {why}", path.display()));
+    if bytes.get(..8) != Some(&RESTORE_MAGIC[..]) {
+        return Err(bad("no PSVIRST1 magic"));
+    }
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut p = 8usize;
+    while p < bytes.len() {
+        let head = bytes.get(p..p + 12).ok_or_else(|| bad("truncated record"))?;
+        let addr = u64::from_le_bytes(head[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(head[8..].try_into().unwrap()) as usize;
+        let data = bytes.get(p + 12..p + 12 + len).ok_or_else(|| bad("truncated bytes"))?;
+        out.push((addr, data.to_vec()));
+        p += 12 + len;
+    }
+    out.sort_by_key(|r| r.0);
+    if out.windows(2).any(|w| w[0].0 + w[0].1.len() as u64 > w[1].0) {
+        return Err(bad("overlapping records"));
+    }
+    Ok(out)
 }
 
 #[allow(unsafe_code)]
@@ -346,6 +383,15 @@ impl Capture {
                 (c, b) => (c, b),
             }
         };
+        let restored = read_restore(&dir.join(RESTORE_FILE))?;
+        if !restored.is_empty() {
+            eprintln!(
+                "capture {}: {RESTORE_FILE} restores {} snapshot bytes in {} ranges",
+                dir.display(),
+                restored.iter().map(|r| r.1.len()).sum::<usize>(),
+                restored.len()
+            );
+        }
         let report = OpenReport {
             source,
             index_path,
@@ -366,7 +412,13 @@ impl Capture {
             chunk_cache: Lru::named("snapshot chunk", chunk_budget),
             blob_cache: Lru::named("memory record", blob_budget),
             report,
+            restored,
         })
+    }
+
+    /// Bytes restored over the snapshot by [`RESTORE_FILE`].
+    pub fn restored_bytes(&self) -> u64 {
+        self.restored.iter().map(|r| r.1.len() as u64).sum()
     }
 
     pub fn dir(&self) -> &Path {
@@ -537,6 +589,22 @@ impl Capture {
             }
             done += n;
         }
+        // Restored bytes (RESTORE_FILE) over [addr, addr + len).
+        if !self.restored.is_empty() {
+            let end = addr + dst.len() as u64;
+            let first = self.restored.partition_point(|r| r.0 + r.1.len() as u64 <= addr);
+            for (ra, rb) in &self.restored[first..] {
+                if *ra >= end {
+                    break;
+                }
+                let s = (*ra).max(addr);
+                let e = (ra + rb.len() as u64).min(end);
+                if s < e {
+                    dst[(s - addr) as usize..(e - addr) as usize]
+                        .copy_from_slice(&rb[(s - ra) as usize..(e - ra) as usize]);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -619,6 +687,38 @@ mod tests {
         assert!((200 * MIB..230 * MIB).contains(&ours), "{ours}");
         assert_eq!(lean_blob_cache_bytes(1_000_000, b, Some(16 * GIB)), b);
         assert_eq!(lean_blob_cache_bytes(u64::MAX, b, Some(GIB)), 256 * MIB);
+    }
+
+    #[test]
+    fn restore_file_parsing() {
+        let dir = std::env::temp_dir().join(format!("psvi-restore-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RESTORE_FILE);
+        let _ = std::fs::remove_file(&path);
+        assert!(read_restore(&path).unwrap().is_empty(), "a missing file restores nothing");
+        let record = |a: u64, b: &[u8]| {
+            let mut v = a.to_le_bytes().to_vec();
+            v.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            v.extend_from_slice(b);
+            v
+        };
+        let mut f = RESTORE_MAGIC.to_vec();
+        f.extend(record(0x2000, &[3, 4]));
+        f.extend(record(0x1000, &[1, 2]));
+        std::fs::write(&path, &f).unwrap();
+        assert_eq!(
+            read_restore(&path).unwrap(),
+            vec![(0x1000, vec![1, 2]), (0x2000, vec![3, 4])],
+            "records come back sorted"
+        );
+        f.extend(record(0x1001, &[9]));
+        std::fs::write(&path, &f).unwrap();
+        assert!(read_restore(&path).is_err(), "overlapping records are refused");
+        std::fs::write(&path, b"PSVIRST1\x00\x10").unwrap();
+        assert!(read_restore(&path).is_err(), "a truncated record is refused");
+        std::fs::write(&path, b"NOTMAGIC").unwrap();
+        assert!(read_restore(&path).is_err(), "a file without the magic is refused");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
