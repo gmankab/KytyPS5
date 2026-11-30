@@ -159,6 +159,11 @@ pub struct OpIn<'a> {
     pub fill: Option<(u64, u64, u32)>,
 }
 
+/// Diagnostics (`PSVI_DIAG_PTW`, off by default): when on, every refusal's text is kept in
+/// [`DIAG_LAST_REFUSAL`] so a host can name why an op it sees refused was refused.
+pub static DIAG_LAST_REFUSAL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DIAG_LAST_REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// Why an op was not rendered (each counted; ops after it that read what it writes are
 /// refused as upstream-missing).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -1453,6 +1458,11 @@ impl Lowering {
     }
 
     fn refuse(&mut self, op: &OpIn<'_>, w: Option<&ShaderWork>, r: Refusal) -> Refusal {
+        if DIAG_LAST_REFUSAL_ON.load(std::sync::atomic::Ordering::Relaxed)
+            && let Ok(mut g) = DIAG_LAST_REFUSAL.lock()
+        {
+            *g = format!("op {}: {r}", op.tag);
+        }
         *self.stats.refused.entry(r.category()).or_default() += 1;
         if self.stats.examples.len() < 40 {
             self.stats.examples.push(format!("op {}: {r}", op.tag));

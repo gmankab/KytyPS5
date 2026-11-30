@@ -2015,6 +2015,7 @@ impl<'s> LiveRender<'s> {
         // deferred to the device, new texture-cache images), as the render replay passes it.
         let mem = Arc::clone(&self.mem);
         let rd = LiveRead { mem: &mem, seq: self.seq() };
+        crate::diag::phase(crate::diag::FLUSH);
         let r = self.renderer.flush_mem(&NoSeeds, self.pipes, label, Some(&rd));
         // A present slot is for this flush's unit only (taken by it, or dropped here).
         if let Some(d) = self.renderer.device.as_mut() {
@@ -2757,6 +2758,28 @@ impl<'s> LiveRender<'s> {
             self.rendered_seq
                 .extend(std::iter::repeat_n(self.write_seq, n));
         } else if op_writes(seg, w, &mut self.unrendered) {
+            // PSVI_DIAG_PTW=1: the frame's first page-table writer that did not render, and why
+            // (from then on every GPU-written piece of the frame is refused under defer).
+            if !self.unrendered_all
+                && psvi_backend::render::lower::DIAG_LAST_REFUSAL_ON.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let why = psvi_backend::render::lower::DIAG_LAST_REFUSAL
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let mods: Vec<String> = w
+                    .stages
+                    .get(&seg.stages)
+                    .iter()
+                    .map(|sb| format!("stage {} module {:016x?}", sb.stage, sb.module.module_id))
+                    .collect();
+                self.log.line(&format!(
+                    "DIAG-PTW frame {:?}: first page-table writer not rendered ({}, {}); last refusal: {why}",
+                    self.frame,
+                    if matches!(op.kind, ResolvedKind::Draw(_)) { "draw" } else { "dispatch" },
+                    mods.join(", ")
+                ));
+            }
             self.unrendered_all = true;
         }
     }
@@ -3456,6 +3479,7 @@ impl RenderSide for LiveRender<'_> {
         let mem = Arc::clone(&self.mem);
         let rd = LiveRead { mem: &mem, seq };
         if !barrier_only {
+            crate::diag::phase(crate::diag::CPU_WRITES);
             self.apply_cpu_writes(seq);
         }
         let mut resolved = std::mem::take(&mut self.resolved);
@@ -3477,7 +3501,9 @@ impl RenderSide for LiveRender<'_> {
                 self.seg_late = false;
                 self.stats.defer.pre_clone_ns += t.elapsed().as_nanos() as u64;
             }
+            crate::diag::phase(crate::diag::RESOLVE);
             let res = self.resolve.run(&rd, scan, self.op_index, &mut resolved);
+            crate::diag::phase(crate::diag::SEGMENT);
             self.heap_end(&rd);
             self.op_index = self.op_index.wrapping_add(res.len() as u32);
             self.stats.resolve_ns += t.elapsed().as_nanos() as u64;
@@ -3559,6 +3585,7 @@ impl RenderSide for LiveRender<'_> {
                         Op::Dispatch(d) => d.snapshot,
                         _ => continue,
                     };
+                    crate::diag::phase(crate::diag::FRAME_CHANGE);
                     if self.frame != Some(op.id.frame) {
                         if self.renderer.pending() > 0 {
                             let label = format!("frame change to {}", op.id.frame);
@@ -3584,6 +3611,7 @@ impl RenderSide for LiveRender<'_> {
                         self.cp_log.drain(..cl.min(self.cp_log.len()));
                         self.cp_mark = (0, 0);
                     }
+                    crate::diag::phase(crate::diag::RESERVE);
                     if !reserved {
                         // The segment's buffer ranges mapped into the arena's extents before
                         // its first op (one GPU place per guest byte). Where that merges or
@@ -3610,6 +3638,7 @@ impl RenderSide for LiveRender<'_> {
                         }
                         self.renderer.lower.reserve_ranges(&mut ranges, &rd);
                     }
+                    crate::diag::phase(crate::diag::OP);
                     let s = op.id.op;
                     // Deferred resolve: the op's walk is judged at its turn against the
                     // GPU-written set of this point of the stream. A walk resolve left
@@ -3750,6 +3779,7 @@ impl RenderSide for LiveRender<'_> {
                 ResolvedKind::Flip(f) => {
                     out.flush = true;
                     if !barrier_only {
+                        crate::diag::phase(crate::diag::FLIP);
                         self.flip(&f);
                     }
                 }
@@ -3868,6 +3898,7 @@ impl RenderSide for LiveRender<'_> {
         self.seg_changed.clear();
         self.seg_late = false;
         self.stats.lower_ns += t.elapsed().as_nanos() as u64;
+        crate::diag::phase(crate::diag::IDLE);
         self.resolved = resolved;
         out
     }
@@ -4360,6 +4391,12 @@ pub fn with_live<R>(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(4);
     programs.set_live_background(bg_threads);
+    // Opt-in diagnostics (PSVI_DIAG_STALL, PSVI_DIAG_PROFILE, PSVI_DIAG_PTW); this is the
+    // render thread.
+    crate::diag::start();
+    if std::env::var("PSVI_DIAG_PTW").is_ok_and(|v| v == "1") {
+        psvi_backend::render::lower::DIAG_LAST_REFUSAL_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     log.line(&format!(
         "PSVI-RENDER: live translation {}, background translator threads {}",
         if programs.live_translate { "on" } else { "off" },

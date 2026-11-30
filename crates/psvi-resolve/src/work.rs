@@ -1026,7 +1026,11 @@ impl Shared<'_> {
                     image_heap: Some(&hp),
                     heap_rows: Some(&rw),
                 };
+                let t_walk = slow_walk_ms().map(|_| std::time::Instant::now());
                 let r = w.rust.walk_fast(f, &rin, &rwalk::Mem(mem), false);
+                if let (Some(t), Some(lim)) = (t_walk, slow_walk_ms()) {
+                    log_slow_walk("rust", t, lim, it.index, sd.code_hash, key_hash, r.is_ok());
+                }
                 match r {
                     Err(psvi_walk::WalkError::Uncovered(_) | psvi_walk::WalkError::TooDeep) => {
                         op.counters.rust_fallback += 1;
@@ -1058,10 +1062,14 @@ impl Shared<'_> {
                         self.programs.plan(key_hash)
                     }
                 };
+                let t_walk = slow_walk_ms().map(|_| std::time::Instant::now());
                 let c = match p {
                     Some(p) => w.scratch.walk(p, &input),
                     None => Err(psvi_shader::Error::Argument("no plan".into())),
                 };
+                if let (Some(t), Some(lim)) = (t_walk, slow_walk_ms()) {
+                    log_slow_walk("c", t, lim, it.index, sd.code_hash, key_hash, c.is_ok());
+                }
                 if let Some(r) = &rust_out {
                     op.counters.verify_compared += 1;
                     if let Some(what) = rwalk::same(&c, r) {
@@ -1799,5 +1807,24 @@ mod tests {
         assert!(!relog_failed_walk(false, true, true));
         // The flag the parallel walks pass is the C interface's speculative walk.
         assert_eq!(psvi_shader::WALK_SPECULATIVE, 1 << 2);
+    }
+}
+
+/// `PSVI_DIAG_SLOW_WALK_MS=<ms>` (opt-in): walks that take longer are logged (`DIAG-WALK`).
+fn slow_walk_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("PSVI_DIAG_SLOW_WALK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&v: &u64| v > 0)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_slow_walk(kind: &str, t: std::time::Instant, lim: u64, index: u32, code: u64, key: u64, ok: bool) {
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    if ms > lim as f64 {
+        eprintln!("DIAG-WALK {kind} {ms:.0} ms op {index} code {code:016x} key {key:016x} ok={ok}");
     }
 }

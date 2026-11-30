@@ -36,6 +36,8 @@ pub mod affinity;
 #[cfg(any(target_os = "linux", windows))]
 pub mod coh_audit;
 mod cputime;
+#[cfg(feature = "render")]
+pub mod diag;
 pub mod drive;
 pub mod drive_run;
 pub mod render;
