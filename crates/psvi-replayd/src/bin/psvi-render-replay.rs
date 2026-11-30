@@ -60,7 +60,7 @@ use psvi_replayd::gpu_resolve::{self, RunWords};
 use psvi_trace::Trace;
 use psvi_trace::gold::{Aspect, DataStatus, GoldenTarget, ImageQuery, PassKind, Role};
 
-const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--compare-buffers 49,122] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--gold-buffers-before] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE] [--dump-before OP --dump-ranges ADDR:LEN,..] [--page-faults] [--fault-pages FILE]";
+const USAGE: &str = "usage: psvi-render-replay --trace <dir> --oracle <dir> [--capture <dir>] (--frame F [--last N] | --pass N) [--compare 1,4,5] [--no-compare-buffers] [--compare-buffers 49,122] [--unit pass|frame] [--out <dir>] [--no-gpu] [--no-validation] [--op-refusals] [--repeat N] [--no-texture-cache] [--per-frame-arena] [--heap-target-reads] [--whole-arena-reads] [--from-capture 15,.. --gpu-memory-call C] [--unit-ops 64] [--no-srt-strict] [--reserve-batch-mib 256] [--pictures DIR] [--no-srt-judge] [--omit-srt-refused] [--op-info a,b] [--window-end-memory] [--late-changes P] [--omit-ops a-b,c] [--isolate] [--gold-buffers-before] [--append-list ADDR:RECORD_BYTES]... [--gpu-resolve FILE] [--dump-before OP --dump-ranges ADDR:LEN,..] [--page-faults] [--fault-pages FILE] [--zero-start ADDR:LEN,..]";
 
 /// Whether the environment variable `k` is `1`.
 fn env_on(k: &str) -> bool {
@@ -104,6 +104,9 @@ struct FcMem<'a, 'c> {
     /// `--isolate`: golden bytes of GPU-written buffer ranges of earlier passes (start, end,
     /// bytes of exactly that span), sorted and disjoint; they win over every other source.
     gold: RefCell<Vec<(u64, u64, &'a [u8])>>,
+    /// `--zero-start ADDR:LEN,..` (diagnostic): these ranges read as zeros (the capture's CPU
+    /// memory of a GPU-only buffer is stale; the reference's GPU copy may hold zeros there).
+    zero: Vec<(u64, u64)>,
 }
 impl<'a> FcMem<'a, '_> {
     /// `--isolate`: `[lo, lo + data.len())` reads `data` from now on (the newest record wins:
@@ -176,6 +179,11 @@ impl GuestRead for FcMem<'_, '_> {
             }
         }
         let end = addr.saturating_add(out.len() as u64);
+        for &(a, b) in self.zero.iter().filter(|r| r.0 < end && addr < r.1) {
+            let (lo, hi) = (a.max(addr), b.min(end));
+            let o = (lo - addr) as usize;
+            out[o..o + (hi - lo) as usize].fill(0);
+        }
         if let Some(late) = &self.late {
             let v = self.ranges.borrow();
             let i = v.partition_point(|r| r.1 <= addr);
@@ -2389,6 +2397,16 @@ fn main() -> ExitCode {
         versions: as_of_op.then_some(&driven.versions),
         cur: std::cell::Cell::new(ops_range.start),
         gold: RefCell::new(Vec::new()),
+        zero: arg("--zero-start")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|x| {
+                let (a, n) = x.split_once(':')?;
+                let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
+                let a = hex(a)?;
+                Some((a, a.saturating_add(hex(n)?)))
+            })
+            .collect(),
     };
     // `--isolate`: every pass runs on the reference's inputs: after each pass the GPU-written
     // buffer ranges the capture recorded for it (golden/buffers) replace the arena's bytes and
