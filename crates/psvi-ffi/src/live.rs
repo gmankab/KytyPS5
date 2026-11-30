@@ -3025,7 +3025,7 @@ impl<'s> LiveRender<'s> {
         let cause = match (self.defer_cause.take(), last) {
             (Some(c), _) => c,
             (None, Some(Refusal::Upstream(t))) => Cause::Tag(t),
-            (None, Some(Refusal::Carried(_))) => Cause::Own("upstream-carried (an earlier frame's refused op)".into()),
+            (None, Some(Refusal::Carried(t))) => Cause::Carried(t, "upstream-carried"),
             (None, Some(r)) => Cause::Own(reason_key(&r.to_string())),
             (None, None) => Cause::Own("refused (reason not recorded)".into()),
         };
@@ -3296,7 +3296,13 @@ impl<'s> LiveRender<'s> {
                 .flatten()
                 .and_then(|c| pick_copy(vec![c], ok.then_some(&cur[..])))
             else {
-                fail(self, "not in the arena");
+                fail(
+                    self,
+                    match src {
+                        Source::Earlier => "not in the arena (written in an earlier frame)",
+                        _ => "not in the arena (written in this frame)",
+                    },
+                );
                 continue;
             };
             self.stats.defer.readback_ranges += 1;
@@ -3960,7 +3966,7 @@ impl RenderSide for LiveRender<'_> {
                             self.tag += 1;
                             let piece_range = self.defer_piece.take();
                             if self.roots.is_some() {
-                                use crate::defer_deps::{NOT_RENDERED, PAGE_TABLE_WRITER};
+                                use crate::defer_deps::{EARLIER_TAINTED, NOT_RENDERED, PAGE_TABLE_WRITER};
                                 use crate::diag_roots::Cause;
                                 self.defer_cause = Some(match (why, piece_range) {
                                     (PAGE_TABLE_WRITER, _) => Cause::AllMemory,
@@ -3976,6 +3982,13 @@ impl RenderSide for LiveRender<'_> {
                                             }
                                         }
                                     }
+                                    // A consequence of an earlier frame's refusal: its
+                                    // producer through the (carried) taint over the piece.
+                                    (EARLIER_TAINTED, Some((a, b))) => match self.renderer.lower.tainted(a, b) {
+                                        Some(t) => Cause::Carried(t, "deferred: earlier producer"),
+                                        None => Cause::Untraced("deferred: earlier producer"),
+                                    },
+                                    (EARLIER_TAINTED, None) => Cause::Untraced("deferred: earlier producer"),
                                     _ => Cause::Own(format!("deferred: {why}")),
                                 });
                             }
@@ -4400,6 +4413,15 @@ impl RenderSide for LiveRender<'_> {
                 p.no_module,
                 p.no_facts,
                 p.address_writes,
+            )
+        };
+        let line = {
+            // The loop budget (cumulative): ops refused / indirect group caps lowered / ops over
+            // half the budget rendered at the end of their unit.
+            let lw = &self.renderer.lower;
+            format!(
+                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={}",
+                lw.loop_budget, lw.loop_ceiling, lw.loop_budget_refused, lw.loop_budget_capped, lw.loop_budget_alone
             )
         };
         let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));
