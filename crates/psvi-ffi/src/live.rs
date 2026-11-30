@@ -1683,7 +1683,7 @@ impl<'s> LiveRender<'s> {
             refused_dirty: Vec::new(),
             refused_forget,
             prev_rendered: Vec::new(),
-            slow_modules: HashSet::new(),
+            slow_modules: deny_modules(),
             slow_guard: std::env::var("PSVI_RENDER_SLOW_MODULE_GUARD").as_deref() != Ok("0"),
             trace_modules: trace_module_ids.0,
             trace_modules_left: trace_module_ids.1,
@@ -5842,5 +5842,23 @@ mod tests {
         assert!(f1.contains("previous frame's roots in this frame: op 1 next=1"), "{f1}");
         let tot = roots.summary(4);
         assert!(tot.contains("frames=2 original_roots=1 chained=2 untraced=[] unattributed=0"), "{tot}");
+    }
+}
+
+/// Modules refused from the start, like the slow-module guard's (`PSVI_RENDER_DENY_MODULES`:
+/// comma-separated hex module ids, `none` for no list; unset = the default list). The default
+/// holds the mesh-stage modules of the indirect mesh draws that hung the GPU twice on
+/// 2026-11-30 (21:25 and 21:46, full MODE1 resets, tags ~3118-3142 of the gold-1b frame) once
+/// the dispatches producing their inputs were no longer refused; they stay refused until it is
+/// known why they run endlessly.
+fn deny_modules() -> HashSet<u64> {
+    const DEFAULT: [u64; 4] = [0x6f71f019d7556004, 0x3c15a32defc848af, 0xf58e272fda2b1dab, 0x71bc4509f5eedcbe];
+    match std::env::var("PSVI_RENDER_DENY_MODULES") {
+        Ok(v) if v.trim() == "none" => HashSet::new(),
+        Ok(v) => v
+            .split(',')
+            .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+            .collect(),
+        Err(_) => DEFAULT.into_iter().collect(),
     }
 }
