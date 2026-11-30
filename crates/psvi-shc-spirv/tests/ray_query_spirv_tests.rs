@@ -92,6 +92,7 @@ fn emit_lowered_direct_bvh_walk_to_ray_query_spirv() {
     assert!(ops.iter().any(|(o, args)| *o == op::CAPABILITY && args == &[cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES]));
     assert!(ops.iter().any(|(o, _)| *o == op::TYPE_RAY_QUERY_KHR));
     assert!(ops.iter().any(|(o, _)| *o == op::TYPE_ACCELERATION_STRUCTURE_KHR));
+    assert_eq!(ops.iter().filter(|(o, _)| *o == op::LOOP_MERGE).count(), 1);
     assert!(ops.iter().any(|(o, _)| *o == op::RAY_QUERY_INITIALIZE_KHR));
     assert!(ops.iter().any(|(o, _)| *o == op::RAY_QUERY_PROCEED_KHR));
     assert!(ops.iter().any(|(o, _)| *o == op::RAY_QUERY_GET_INTERSECTION_T_KHR));
