@@ -215,6 +215,14 @@ pub enum LayoutVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HostProfile {
     pub maintenance8: bool,
+    /// `VK_EXT_robustness2`: `robustBufferAccess` + `robustBufferAccess2` + `nullDescriptor` with
+    /// `robustStorageBufferAccessSizeAlignment <= 4` (1, 2, or 4) and unformatted buffer ranges
+    /// truncated to multiples of 4 bytes (`(size + adj) & !3`, null when `< 4`; see
+    /// `psvi-record::bind::BindOptions::hw_buffer_bounds`). When `true`, raw 32-bit loads and
+    /// stores on unformatted buffer slots omit explicit bounds branches and rely on hardware
+    /// robustness (with 32-bit byte-offset wrap clamping where needed; reference
+    /// `EmitStorageElementInBounds` `spirvEmitterMemoryHelpers.cpp:498-506`,
+    /// `SpirvEmitter.h:44`). Default `false`: emit explicit bounds checks.
     pub robust_buffer_access: bool,
     pub relaxed_float: bool,
     pub ray_query: bool,
@@ -233,13 +241,19 @@ pub struct HostProfile {
     /// (the reference's `EmitterState::profile.relaxed_float` also skips the emulation,
     /// spirvEmitterAluHelpers.cpp:163-175). Default `false`: keep the emulation.
     pub denorm_flush_to_zero: bool,
+    /// Reference `KYTY_RO_BUFFERS` (`ShaderIR.h:294-305`, `spirvEmitterModule.cpp:362-393`):
+    /// storage-buffer descriptor slots that no access of the program writes or performs atomics on
+    /// are read through a `NonWritable` variable on the same binding, exposing read-only semantics
+    /// to the driver compiler without changing the pipeline layout. Default `false`.
+    #[serde(default)]
+    pub read_only_buffers: bool,
 }
 
 impl Default for HostProfile {
     fn default() -> Self {
         Self {
             maintenance8: true,
-            robust_buffer_access: true,
+            robust_buffer_access: false,
             relaxed_float: false,
             ray_query: false,
             compute_derivative_quads: false,
@@ -250,6 +264,7 @@ impl Default for HostProfile {
             r8_srgb_views: false,
             r8g8_srgb_views: false,
             denorm_flush_to_zero: false,
+            read_only_buffers: false,
         }
     }
 }

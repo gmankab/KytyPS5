@@ -51,6 +51,23 @@ pub fn device_info(ctx: &Context, heap_capacity: u32) -> DeviceInfo {
     }
 }
 
+/// Whether `ctx` satisfies every Vulkan precondition for eliding explicit 32-bit storage-buffer
+/// bounds checks on unformatted buffers in favor of hardware `robustBufferAccess2`:
+/// `robustBufferAccess2`, `nullDescriptor`, and `robustStorageBufferAccessSizeAlignment` a power
+/// of two dividing 4 (1, 2, or 4 — covering both NVIDIA alignment 1 and RADV alignment 4 when
+/// unformatted descriptor ranges are bound as `(size + adj) & !3` via
+/// [`crate::bind::BindOptions::hw_buffer_bounds`]; cf. reference `vulkanWindow.cpp:263, 689-691`).
+#[must_use]
+pub fn supports_hw_buffer_bounds(ctx: &Context) -> bool {
+    let c = ctx.caps();
+    let align = c.limits.robust_storage_buffer_access_size_alignment;
+    c.enabled.robust_buffer_access2
+        && c.enabled.null_descriptor
+        && align > 0
+        && align <= 4
+        && align.is_power_of_two()
+}
+
 /// Required-subgroup-size support as the reference derives it (vulkanWindow.cpp: stages from
 /// `requiredSubgroupSizeStages` when `subgroupSizeControl` is supported; compute when its stage
 /// bit is set and 64 lies in [min, max]; fragment additionally when its bit is set). psvi-vk
