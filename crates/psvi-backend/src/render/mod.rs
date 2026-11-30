@@ -204,6 +204,13 @@ impl<'c> Renderer<'c> {
     /// plug-in: its check runs before each op, GPU-dependent ops are rendered only when it vouches
     /// for late memory, and with atomic groups a group with a refused op is dropped as a whole
     /// (every op's side effects taint later readers) and its targets get the assist's contents.
+    ///
+    /// The loop budget ends a unit here too: once the open unit is full
+    /// ([`Lowering::loop_budget_full`]) the rest of `ops` is left alone and
+    /// [`GroupOutcome::ops`] is smaller than `ops.len()`; the host flushes and pushes the rest
+    /// (at least one op is taken per call). A host that cannot split a group sets
+    /// `Lowering::loop_budget_hard`: nothing is left over then, and an op over the budget is
+    /// refused.
     #[allow(clippy::too_many_arguments)]
     pub fn push_group(
         &mut self,
@@ -227,6 +234,13 @@ impl<'c> Renderer<'c> {
         };
         let atomic = assist.atomic_groups();
         for op in ops {
+            if out.ops > 0
+                && !self.lower.loop_budget_hard
+                && self.lower.pending() > 0
+                && self.lower.loop_budget_full()
+            {
+                break;
+            }
             out.ops += 1;
             let r = match assist.check(op) {
                 Some(why) => {
@@ -246,7 +260,7 @@ impl<'c> Renderer<'c> {
         self.lower.cfg.gpu_dependent = policy;
         if atomic && out.refused > 0 {
             self.lower.rollback(mark);
-            for op in ops {
+            for op in &ops[..out.ops as usize] {
                 let _ = self.lower.refuse_host(op, format!("group {group} not rendered"));
             }
             out.skipped = true;

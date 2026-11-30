@@ -2044,9 +2044,17 @@ fn main() -> ExitCode {
             }
         }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
-    // Units are whole chunks of passes here: an op that would bring one over the loop budget
-    // is refused (the live host flushes instead).
-    r.lower.loop_budget_hard = true;
+        // The loop budget ends a unit like `--unit-ops` does (the chunk loop below flushes and
+        // pushes the rest, as the live host flushes). `--unit frame` keeps a frame in one unit:
+        // there an op that would bring it over the budget is refused.
+        r.lower.loop_budget_hard = per_frame;
+        // The budget is off here unless PSVI_RENDER_LOOP_BUDGET is set: its default is an
+        // estimate, and this frame's real compute ops are over it by their static bound (run-06
+        // frame 0: 262,144 invocations x 1,179,648 iterations for one op), so the default would
+        // refuse a frame that renders. The loop cap still ends every loop.
+        if std::env::var_os("PSVI_RENDER_LOOP_BUDGET").is_none() {
+            r.lower.loop_budget = 0;
+        }
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
         // PSVI_RENDER_MESH_DRY=1 (diagnostics, as in the live path): one [mesh-dry] line per
         // guarded indirect mesh record (the record as guest memory holds it, its groups).
@@ -2663,13 +2671,19 @@ fn main() -> ExitCode {
             }
             let known = pass_inputs.iter().any(|op| assist.refuse.contains_key(&op.tag));
             let chunk = if known || per_frame { pass_inputs.len().max(1) } else { unit_ops };
+            // A pass that is dropped as a whole must not be split by the loop budget either
+            // (its first part would reach the GPU).
+            r.lower.loop_budget_hard = per_frame || (known && assist.atomic_groups());
             let mut o = psvi_backend::render::GroupOutcome::default();
             let n_chunks = pass_inputs.len().div_ceil(chunk).max(1);
-            for (k, part) in pass_inputs.chunks(chunk).enumerate() {
+            // A unit ends after `chunk` ops, or earlier when the loop budget is full (push_group
+            // then takes fewer ops than offered; the rest starts the next unit).
+            let (mut at, mut k) = (0usize, 0usize);
+            while at < pass_inputs.len() {
+                let part = &pass_inputs[at..(at + chunk).min(pass_inputs.len())];
                 if as_of_op && it == 0 && let Some(first) = part.first() {
                     let to = first.tag;
-                    let (mut n, mut intra) = (0u64, 0u64);
-                    let last_tag = part.last().map_or(to, |p| p.tag);
+                    let mut n = 0u64;
                     while ev_next < mem_events.len() && mem_events[ev_next].0 <= to {
                         let pg = mem_events[ev_next].1;
                         r.lower.memory_changed(pg, pg + 4096);
@@ -2681,7 +2695,6 @@ fn main() -> ExitCode {
                         n += 1;
                         ev_next += 1;
                     }
-                    intra += mem_events[ev_next..].iter().take_while(|e| e.0 <= last_tag).count() as u64;
                     // CPU changes on pages GPU ops write: the changed words only.
                     while gev_next < gpu_events.len() && gpu_events[gev_next].0 <= to {
                         let (ord, pg, k) = gpu_events[gev_next];
@@ -2702,7 +2715,6 @@ fn main() -> ExitCode {
                     }
                     mem.cur.set(to);
                     mem_changed_pages += n;
-                    mem_intra_unit += intra;
                 }
                 let p = if o.skipped {
                     r.push_group(
@@ -2724,11 +2736,21 @@ fn main() -> ExitCode {
                     o.first = p.first;
                 }
                 o.skipped |= p.skipped;
-                if k + 1 < n_chunks && r.pending() > 0 {
+                // What the unit took: all of `part`, or less when the loop budget ended it.
+                let used = (p.ops as usize).clamp(1, part.len());
+                let by_budget = used < part.len();
+                let part = &part[..used];
+                at += used;
+                k += 1;
+                if as_of_op && it == 0 && let Some(z) = part.last() {
+                    mem_intra_unit += mem_events[ev_next..].iter().take_while(|e| e.0 <= z.tag).count() as u64;
+                }
+                if at < pass_inputs.len() && r.pending() > 0 {
                     let label = format!(
-                        "pass {} (chain {ci}) unit {} of {n_chunks} ({} ops)",
+                        "pass {} (chain {ci}) unit {k} of {}{} ({} ops)",
                         c.pass,
-                        k + 1,
+                        n_chunks.max(k + 1),
+                        if by_budget { ", ended by the loop budget" } else { "" },
                         part.len()
                     );
                     r.flush_mem(&seeds, &pipes, &label, Some(&mem))
