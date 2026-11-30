@@ -969,6 +969,91 @@ mod tests {
         assert!(staging_size(8100 * 1024, bink) <= STAGING_KEEP);
     }
 
+    use super::super::tex::tests::{Zeros, req};
+    use super::super::tex::NoSeeds;
+
+    /// A heap key of the linear RGBA8 64x64 one-level T# at `address` (`dimension` 1: 2D, 5:
+    /// 2D array).
+    fn key(address: u64, w: u32, h: u32, dimension: u8) -> HeapKey {
+        HeapKey {
+            dwords: req(address, w, h).tsharp,
+            dimension,
+            r128: false,
+            depth_view: false,
+        }
+    }
+
+    fn target(address: u64, w: u32, h: u32) -> TargetRef {
+        TargetRef {
+            address,
+            width: w,
+            height: h,
+            format: vk::Format::R8G8B8A8_UNORM,
+            aspect: aspect::COLOR,
+            layers: 1,
+        }
+    }
+
+    fn source(h: &HeapCpu, k: &HeapKey) -> Option<TexSource> {
+        let v = *h.elements.get(k)?.as_ref().ok()?;
+        Some(h.tex.images[h.tex.views[v].image].source.clone())
+    }
+
+    /// An element built from guest memory before its render target existed takes the target
+    /// once a target of its address and extent appears (the next admission), as an element
+    /// admitted with the target present does; a later key of the same surface takes it too.
+    #[test]
+    fn guest_element_takes_a_later_same_extent_target() {
+        let k = key(0x40_0000, 64, 64, 1);
+        let mut h = HeapCpu::new(1 << 30);
+        h.admit(&[k], &Zeros, &[], &NoSeeds);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest));
+        let used = h.used;
+
+        let t = [target(0x40_0000, 64, 64)];
+        h.admit(&[], &Zeros, &t, &NoSeeds);
+        assert_eq!(source(&h, &k), Some(TexSource::Target(0)), "kept the guest image");
+        assert_eq!(h.used, used, "the old image's bytes stay counted (not destroyed)");
+
+        // Same as an element admitted with the target present.
+        let mut fresh = HeapCpu::new(1 << 30);
+        fresh.admit(&[k], &Zeros, &t, &NoSeeds);
+        let (a, b) = (h.elements[&k].clone().unwrap(), fresh.elements[&k].clone().unwrap());
+        let (ia, ib) = (&h.tex.images[h.tex.views[a].image], &fresh.tex.images[fresh.tex.views[b].image]);
+        assert_eq!((ia.source.clone(), ia.extent, ia.format, ia.levels), (ib.source.clone(), ib.extent, ib.format, ib.levels));
+
+        // Another key of the surface admitted after the target: the guest image is not reused.
+        let k2 = key(0x40_0000, 64, 64, 5);
+        h.admit(&[k2], &Zeros, &t, &NoSeeds);
+        assert_eq!(source(&h, &k2), Some(TexSource::Target(0)));
+    }
+
+    /// A target of another address or extent changes nothing.
+    #[test]
+    fn other_targets_leave_guest_elements_alone() {
+        let k = key(0x40_0000, 64, 64, 1);
+        let mut h = HeapCpu::new(1 << 30);
+        h.admit(&[k], &Zeros, &[], &NoSeeds);
+        let before = (h.elements[&k].clone(), h.tex.images.len(), h.tex.views.len(), h.used);
+        h.admit(&[], &Zeros, &[target(0x80_0000, 64, 64), target(0x40_0000, 32, 64)], &NoSeeds);
+        assert_eq!((h.elements[&k].clone(), h.tex.images.len(), h.tex.views.len(), h.used), before);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest));
+    }
+
+    /// A surface whose heap texture is shared with storage bindings keeps it.
+    #[test]
+    fn shared_heap_textures_are_not_readmitted() {
+        let k = key(0x40_0000, 64, 64, 1);
+        let mut h = HeapCpu::new(1 << 30);
+        h.storage_hint.insert((0x40_0000, 64, 64));
+        h.admit(&[k], &Zeros, &[], &NoSeeds);
+        assert_eq!(h.shared.len(), 1);
+        let before = (h.elements[&k].clone(), h.tex.images.len());
+        h.admit(&[], &Zeros, &[target(0x40_0000, 64, 64)], &NoSeeds);
+        assert_eq!((h.elements[&k].clone(), h.tex.images.len()), before);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest));
+    }
+
     #[test]
     fn upload_times_difference() {
         let a = UploadTimes { upload_ns: 10, fill_ns: 4, uploaded_images: 3, ..Default::default() };
