@@ -262,6 +262,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             b.extension("SPV_KHR_workgroup_memory_explicit_layout");
         }
     }
+    let uses_clock = ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| matches!(i.op, IrOp::RealtimeClock)));
+    if uses_clock {
+        // ReadRealtimeClock (spirvEmitterFlow.cpp:1059-1075): OpReadClockKHR needs the clock
+        // extension and Int64 for the u64 result.
+        b.capability(cap::INT64);
+        b.capability(cap::SHADER_CLOCK_KHR);
+        b.extension("SPV_KHR_shader_clock");
+    }
     let uses_v1_bda = profile.layout == LayoutVersion::V1
         && ir.resources.device_address_access != DeviceAddressAccess::None;
     let has_heap = ir
@@ -323,7 +331,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FUNCTION, &[ty_fn_void, ty_void]);
 
     // Optional 64-bit integer & PhysicalStorageBuffer pointer types for Layout v1 BDA / image heap
-    let (ty_u64, ty_ptr_psb_u32) = if uses_v1_bda {
+    let (ty_u64, ty_ptr_psb_u32) = if uses_clock && !uses_v1_bda {
+        let u64_id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
+        (u64_id, 0)
+    } else if uses_v1_bda {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
         let psb_struct = b.alloc_id();
@@ -1601,6 +1613,23 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     } else {
                         c0
                     }
+                }
+                IrOp::RealtimeClock => {
+                    // OpReadClockKHR(5056) at device scope; low word by truncation, high by a
+                    // 32-bit shift (ReadRealtimeClock, spirvEmitterFlow.cpp:1059-1075)
+                    let clk = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, 5056, &[ty_u64, clk, c1]);
+                    let c32u64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_u64, c32u64, 32, 0]);
+                    let shifted = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u64, shifted, clk, c32u64]);
+                    let lo = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, lo, clk]);
+                    let hi = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, hi, shifted]);
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, id, lo, hi]);
+                    id
                 }
                 IrOp::GetInstanceId => {
                     if let Some(var) = var_instance_id {

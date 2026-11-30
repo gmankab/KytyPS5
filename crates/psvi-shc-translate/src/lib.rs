@@ -4341,6 +4341,29 @@ impl Translator<'_> {
             }
             // S_CMOV_B64 (ScalarSelect64, Control.cpp:255-262): per-word select on SCC, the
             // false source being the destination pair itself.
+            // S_MEMREALTIME (Memory.cpp:972-973): the device clock as a scalar u32 pair.
+            Opcode::SMemrealtime => {
+                let clk = self.ir.emit(bb, IrType::Vec2U32, Uniformity::Uniform, IrOp::RealtimeClock);
+                let lo = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ExtractElement { composite: clk, index: 0 });
+                let hi = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ExtractElement { composite: clk, index: 1 });
+                self.write_operand(&inst.dst, lo);
+                if inst.dst.kind == OperandKind::Sgpr {
+                    self.sgpr.insert(inst.dst.reg + 1, hi);
+                }
+                Ok(())
+            }
+            // S_GETREG_B32 (Scalar.cpp:23-32): only the compute HW_ID2 selectors — queue id 6
+            // for 0x1818, zero for 0x0a18; anything else is unsupported.
+            Opcode::SGetregB32 if self.cfg.stage == Stage::Compute && inst.src0.value == 0x1818 => {
+                let v = self.const_u32(6);
+                self.write_operand(&inst.dst, v);
+                Ok(())
+            }
+            Opcode::SGetregB32 if self.cfg.stage == Stage::Compute && inst.src0.value == 0x0a18 => {
+                let v = self.const_u32(0);
+                self.write_operand(&inst.dst, v);
+                Ok(())
+            }
             Opcode::SCmovB64 => {
                 let lhs = self.read_pair(&inst.src0);
                 let rhs = self.read_pair(&inst.dst);

@@ -192,6 +192,7 @@ pub mod glsl {
 pub mod cap {
     pub const SHADER: u32 = 1;
     pub const INT64: u32 = 11;
+    pub const SHADER_CLOCK_KHR: u32 = 60;
     pub const FLOAT64: u32 = 10;
     pub const INT64_ATOMICS: u32 = 12;
     pub const WORKGROUP_MEMORY_EXPLICIT_LAYOUT_KHR: u32 = 4428;
