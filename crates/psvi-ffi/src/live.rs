@@ -1280,8 +1280,9 @@ fn dims_source_gpu() -> bool {
     dims_source_gpu_from(std::env::var("PSVI_RENDER_THREAD_DIMS").ok().as_deref())
 }
 
-/// Indirect thread-dimension dispatches read the GPU's argument words unless switched off.
-const DIMS_FROM_GPU_DEFAULT: bool = false;
+/// Indirect thread-dimension dispatches read the GPU's argument words unless switched off
+/// (on since the mesh-output clamp: gold-1b frame 0 ran whole on the GPU with it, no hang).
+const DIMS_FROM_GPU_DEFAULT: bool = true;
 
 fn dims_source_gpu_from(v: Option<&str>) -> bool {
     match v {
@@ -6267,6 +6268,16 @@ mod tests {
         assert!(!dims_source_gpu_from(Some("guest")));
         assert_eq!(dims_source_gpu_from(None), DIMS_FROM_GPU_DEFAULT);
         assert_eq!(dims_source_gpu_from(Some("x")), DIMS_FROM_GPU_DEFAULT);
+        assert!(dims_source_gpu_from(None));
+    }
+
+    #[test]
+    fn deny_modules_switch() {
+        assert!(deny_modules_from(None).is_empty());
+        assert!(deny_modules_from(Some("none")).is_empty());
+        let ids = deny_modules_from(Some("0x6f71f019d7556004, 3c15a32defc848af"));
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&0x6f71f019d7556004) && ids.contains(&0x3c15a32defc848af));
     }
 
     #[test]
@@ -6436,19 +6447,22 @@ mod tests {
 }
 
 /// Modules refused from the start, like the slow-module guard's (`PSVI_RENDER_DENY_MODULES`:
-/// comma-separated hex module ids, `none` for no list; unset = the default list). The default
-/// holds the mesh-stage modules of the indirect mesh draws that hung the GPU twice on
-/// 2026-11-30 (21:25 and 21:46, full MODE1 resets, tags ~3118-3142 of the gold-1b frame) once
-/// the dispatches producing their inputs were no longer refused; they stay refused until it is
-/// known why they run endlessly.
+/// comma-separated hex module ids; `none` or unset: no list). It used to default to the
+/// mesh-stage modules of the indirect mesh draws that hung the GPU twice on 2026-11-30 (21:25
+/// and 21:46, full MODE1 resets, gold-1b frame 0 tags ~3079-3142); their mesh output counts
+/// are now clamped to the declared maxima (psvi-pipeline `mesh_outputs`) and the frame ran
+/// whole on the GPU with them allowed, so the default is empty.
 fn deny_modules() -> HashSet<u64> {
-    const DEFAULT: [u64; 4] = [0x6f71f019d7556004, 0x3c15a32defc848af, 0xf58e272fda2b1dab, 0x71bc4509f5eedcbe];
-    match std::env::var("PSVI_RENDER_DENY_MODULES") {
-        Ok(v) if v.trim() == "none" => HashSet::new(),
-        Ok(v) => v
+    deny_modules_from(std::env::var("PSVI_RENDER_DENY_MODULES").ok().as_deref())
+}
+
+fn deny_modules_from(v: Option<&str>) -> HashSet<u64> {
+    match v {
+        None => HashSet::new(),
+        Some(v) if v.trim() == "none" => HashSet::new(),
+        Some(v) => v
             .split(',')
             .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
             .collect(),
-        Err(_) => DEFAULT.into_iter().collect(),
     }
 }
