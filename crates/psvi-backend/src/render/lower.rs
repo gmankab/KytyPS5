@@ -6123,6 +6123,10 @@ mod tests {
             });
             let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
             assert_eq!(r.is_ok(), ok, "{x} {y} {z}: {r:?}");
+            if r.is_ok() {
+                let mut u = Unit::default();
+                l.build_unit(&super::super::NoSeeds, &mut u);
+            }
             l.begin_frame(l.frame.unwrap_or(0) + 1);
         }
         // Indirect: the guard job carries the caps.
