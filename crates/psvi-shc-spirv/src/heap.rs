@@ -45,6 +45,7 @@ pub fn candidate_slot(c: &IndirectCandidate) -> Option<ImageSlot> {
         mip_dynamic: false,
         conversion_format: 0,
         shader_swizzle: 0,
+        srgb_decode: 0,
     })
 }
 

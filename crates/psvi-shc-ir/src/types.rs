@@ -223,6 +223,10 @@ pub struct HostProfile {
     pub lds_lane_sync: bool,
     pub image_heap_capacity: u32,
     pub layout: LayoutVersion,
+    /// the device exposes R8 sRGB image views ( SpirvEmitter.h:46 )
+    pub r8_srgb_views: bool,
+    /// the device exposes R8G8 sRGB image views ( SpirvEmitter.h:47 )
+    pub r8g8_srgb_views: bool,
 }
 
 impl Default for HostProfile {
@@ -237,6 +241,8 @@ impl Default for HostProfile {
             lds_lane_sync: true,
             image_heap_capacity: 262_144,
             layout: LayoutVersion::V0,
+            r8_srgb_views: false,
+            r8g8_srgb_views: false,
         }
     }
 }

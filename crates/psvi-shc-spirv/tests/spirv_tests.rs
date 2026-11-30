@@ -925,3 +925,39 @@ fn packed_unorm_render_target_export() {
     let m = emit_spirv(&prog(9, 0, false), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
 }
+
+/// 8 and 8_8 sRGB decode where the device has no sRGB view (DecodeSrgb,
+/// spirvEmitterImage.cpp:401-432): the pow curve constants appear only when the host lacks the
+/// view; the module no longer carries the conversion gap for sRGB.
+#[test]
+fn image_srgb_decode_pow_curve() {
+    use psvi_shc_ir::spec::{ImageSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let prog = |srgb: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x56, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+        let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+        ir.specialization = Some(Specialization {
+            images: vec![ImageSpec { numeric_class: 1, dimension: 3, srgb_decode: srgb, ..ImageSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // no native view (default profile): the decode curve constants are emitted, no gap
+    let m = emit_spirv(&prog(128), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(m.spirv.contains(&2.4f32.to_bits()), "missing the pow exponent");
+    assert!(m.spirv.contains(&0.04045f32.to_bits()), "missing the segment threshold");
+    assert!(!m.gaps.iter().any(|g| g.contains("conversion") || g.contains("sRGB")), "srgb gapped: {:?}", m.gaps);
+    // a host with r8 sRGB views decodes in the view: no curve math
+    let p = HostProfile { r8_srgb_views: true, ..HostProfile::default() };
+    let m = emit_spirv(&prog(128), &p).unwrap();
+    assert!(!m.spirv.contains(&2.4f32.to_bits()), "curve emitted despite native views");
+    // 8_8 sRGB follows the r8g8 view bit
+    let m = emit_spirv(&prog(129), &HostProfile { r8_srgb_views: true, ..HostProfile::default() }).unwrap();
+    assert!(m.spirv.contains(&2.4f32.to_bits()), "8_8 decode missing without r8g8 views");
+}

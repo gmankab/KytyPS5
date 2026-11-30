@@ -585,12 +585,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut imgs = images::ImageDecls::declare(
         &mut b,
         ir,
-        images::Base { ty_u32, ty_i32, ty_f32, ty_v4f32, ty_v4u32 },
+        images::Base { ty_u32, ty_i32, ty_f32, ty_v4f32, ty_v4u32, ty_bool, glsl: glsl_ext },
         img_types,
         &mut u32_consts,
         &mut descriptor_counts,
         &mut descriptor_mask,
     );
+    imgs.r8_srgb_views = profile.r8_srgb_views;
+    imgs.r8g8_srgb_views = profile.r8g8_srgb_views;
     for g in imgs.gaps(ir) {
         gaps.insert(g.into());
     }

@@ -17,6 +17,7 @@
 //   module's specialization (ApplyResourceSpecialization, ResourceMaterialization.cpp:2338-2367).
 
 use crate::builder::{SpirvBuilder, deco, op, storage};
+use crate::builder::glsl;
 use psvi_shc_ir::{IrProgram, Stage};
 use std::collections::{BTreeMap, HashMap};
 
@@ -163,6 +164,8 @@ pub struct ImageSlot {
     pub conversion_format: u32,
     /// specialization shader swizzle, 3 bits per component (0 or 0xfac: identity)
     pub shader_swizzle: u32,
+    /// specialization sRGB decode format (0: none): 128 = k8Srgb, 129 = k8_8Srgb
+    pub srgb_decode: u32,
 }
 
 /// Why an image has no slot (its operations give zero; recorded as a gap).
@@ -218,6 +221,7 @@ pub fn plan(ir: &IrProgram) -> (Vec<Result<ImageSlot, NoSlot>>, BTreeMap<u32, u3
             mip_dynamic: img.mip_dynamic,
             conversion_format: s.map_or(0, |s| s.conversion_format),
             shader_swizzle: s.map_or(0, |s| s.shader_swizzle),
+            srgb_decode: s.map_or(0, |s| s.srgb_decode),
         }));
     }
     (out, counts)
@@ -274,6 +278,9 @@ pub struct Base {
     pub ty_f32: u32,
     pub ty_v4f32: u32,
     pub ty_v4u32: u32,
+    pub ty_bool: u32,
+    /// GLSL.std.450 extended instruction set import
+    pub glsl: u32,
 }
 
 /// One declared kind array.
@@ -296,6 +303,10 @@ pub struct ImageDecls {
     pub types: TypeCache,
     /// capabilities the operations need (added once by the emitter)
     pub caps: std::collections::BTreeSet<u32>,
+    /// host exposes R8 sRGB views (no decode math needed for k8Srgb)
+    pub r8_srgb_views: bool,
+    /// host exposes R8G8 sRGB views (no decode math needed for k8_8Srgb)
+    pub r8g8_srgb_views: bool,
 }
 
 pub fn native_binding(stage: Stage, kind: u32) -> u32 {
@@ -379,7 +390,7 @@ impl ImageDecls {
             *descriptor_mask |= 1u64 << crate::KIND_SAMPLERS;
             sampler_var = Some(var);
         }
-        Self { slots, kinds, sampler_var, ty_sampler, ty_ptr_sampler, base, types, caps }
+        Self { slots, kinds, sampler_var, ty_sampler, ty_ptr_sampler, base, types, caps, r8_srgb_views: false, r8g8_srgb_views: false }
     }
 
     /// Gap classes of the declared images (operations the module does not compute as the
@@ -412,15 +423,14 @@ impl ImageDecls {
             s.images.iter().take(ir.resources.images.len()).any(|i| {
                 // non-packed uscaled conversions lower (texel_to_bits); packed formats, other
                 // component types and sRGB decode do not
-                let unlowered = match crate::format_info(i.conversion_format) {
+                match crate::format_info(i.conversion_format) {
                     Some(info) if i.conversion_format != 0 => info.kind != 4 || info.packed,
                     None => i.conversion_format != 0,
                     _ => false,
-                };
-                unlowered || i.srgb_decode != 0
+                }
             })
         }) {
-            g.push("image format conversion (packed/non-uscaled) / sRGB decode not lowered");
+            g.push("image format conversion (packed/non-uscaled) not lowered");
         }
         g
     }
@@ -496,6 +506,9 @@ impl ImageDecls {
             if let Some(info) = crate::format_info(s.conversion_format).filter(|i| i.kind == 4 && !i.packed) {
                 return self.convert_uscaled_texel(b, f32c, s, texel, &info);
             }
+            if s.srgb_decode != 0 && !(if s.srgb_decode == 128 { self.r8_srgb_views } else { self.r8g8_srgb_views }) {
+                return self.decode_srgb(b, f32c, texel);
+            }
             return texel;
         }
         let id = b.alloc_id();
@@ -542,6 +555,42 @@ impl ImageDecls {
         }
         let id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[self.base.ty_v4f32, id, selected[0], selected[1], selected[2], selected[3]]);
+        id
+    }
+
+    /// 8 and 8_8 sRGB decode after filtering where the device has no sRGB view of them
+    /// (DecodeSrgb, spirvEmitterImage.cpp:401-432): the linear segment below 0.04045, the
+    /// pow((x + 0.055) / 1.055, 2.4) curve above. Correctly rounded multiplies keep 0 and 1.
+    fn decode_srgb(&mut self, b: &mut SpirvBuilder, f32c: &mut HashMap<u32, u32>, value: u32) -> u32 {
+        let ty = self.base.ty_v4f32;
+        let glsl = self.base.glsl;
+        // scalar constants, the bool vector type and the splat composites first: after them no
+        // ImageDecls state is needed inside the emission closures
+        let scalars: Vec<u32> = [0.055f32, 1.0 / 1.055, 2.4, 0.04045, 1.0 / 12.92].into_iter().map(|x| self.cf(b, f32c, x)).collect();
+        let ty_bv4 = self.types.get(b, op::TYPE_VECTOR, &[self.base.ty_bool, 4]);
+        let splats: Vec<u32> = scalars
+            .into_iter()
+            .map(|s| {
+                let id = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_COMPOSITE, &[ty, id, s, s, s, s]);
+                id
+            })
+            .collect();
+        let [c0055, c1055, c24, cth, clin] = splats.try_into().unwrap();
+        let bin = |b: &mut SpirvBuilder, opc: u16, x: u32, y: u32| {
+            let id = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x, y]);
+            id
+        };
+        let sum = bin(b, op::F_ADD, value, c0055);
+        let scaled = bin(b, op::F_MUL, sum, c1055);
+        let curve = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty, curve, glsl, glsl::POW, scaled, c24]);
+        let low = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_LESS_THAN_EQUAL, &[ty_bv4, low, value, cth]);
+        let linear = bin(b, op::F_MUL, value, clin);
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty, id, low, linear, curve]);
         id
     }
 
