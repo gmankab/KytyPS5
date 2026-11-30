@@ -1,6 +1,6 @@
-# Precook progress window and the settings we use
+# Precook progress window
 
-`precook-window.py` is a read-only GTK4 + libadwaita window. It follows a `kyty_precache` run live: overall percentage, the current step (small shaders, then large shaders), queued and finished modules and pipelines, throughput, in-flight compilations, RAM, and memory pauses. It closes 10 s after the tracked process exits. It is Linux only. Coworkers on Windows can read the same numbers in the logs.
+`precook-window.py` is a read-only GTK4 + libadwaita window. It follows a `kyty --precompile-shaders` run live: overall percentage, finished/total modules and pipelines, throughput, ETA, RAM and CPU use. It closes 10 s after the tracked process exits. It is Linux only. It compiles nothing itself and never writes to the run's folder: closing the window does not stop the precompilation.
 
 ## Requirements
 - Python 3.10 or newer, PyGObject, GTK 4, libadwaita 1 (Debian/Ubuntu: `sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`).
@@ -8,27 +8,24 @@
 
 ## Launch
 ```
-python3 precook-window.py <work dir> <pid of the precook driver> [<status file>]
-python3 precook-window.py --demo <finished work dir> --speed 30
+kyty --precompile-shaders --game <app0> > precompile.log 2>&1 &
+python3 precook-window.py <log folder> <pid of kyty> [<status file>]
+python3 precook-window.py --demo <log folder> --speed 30
 ```
-- `<work dir>` is the folder the precook writes into. The window reads three files there:
-  - `precache-small.log` and `precache-big.log`: the stderr of `kyty_precache` for each pass. These lines come from `tools/precache/Precache.cpp` in the repo:
-    - the progress line `kyty_precache: <s> s, modules en file <n> (dont calculs <n>), pipelines en file <n>, en cours <n>, scan <n>, modules faits <n>, pipelines faits <n>` ;
-    - `Pipeline manifest: <done>/<total> modules, <done>/<total> pipelines` ;
-    - `kyty_precache: manifest workers=<n>, large module workers=<n>`.
-  - `pauses.log` (optional): lines `HH:MM:SS <event>` written by the driver script (pass start, memory cap, crash, retry).
-- `<pid>`: the window closes when this process is gone.
-- `<status file>` (optional): the driver writes its exit code there.
+- `<log folder>` is the folder containing the `precompile.log` of the run. The window parses the lines `PipelineCache::Precompile` prints (`src/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp`):
+  - the start line `Shader precompile: <n> modules to translate, <n> modules in the store, <n> pipelines known, <n> threads`;
+  - the progress line every 5 s, `Shader precompile: <s> s: modules <done>/<total>, pipelines <done>/<total>`;
+  - `Vulkan pipeline cache: saved <n> MB` once per interval and at the end;
+  - `Shader precompile: translation failed: ...` and the final `done in <s> s ...` summary, whose graphics/compute pipeline split the window reports.
+  - `pauses.log` (optional): lines `HH:MM:SS <event>` in the same folder are reported as memory pauses, for drivers that suspend the run.
+- `<pid>`: the window closes when this process is gone. It also scans `/proc` for the `kyty --precompile-shaders` process to show its RSS, CPU and busy pipeline threads.
+- `<status file>` (optional): a file holding the run's exit code decides between a success and a failure banner; without it the window goes by the log and the process.
 - The window never steals focus. You can open it next to a running game.
 
-## Precook settings we use (Linux, 16 GB GPU, 60 GB RAM)
-- **Same driver key as the game**: run the precook with `DISPLAY` and `XAUTHORITY` unset, as the game launcher does. On NVIDIA the pipeline cache UUID changes with `DISPLAY`, so a cache built with a different key is useless in game.
-- **Two passes**:
-  1. modules of at most 50,000 SPIR-V words, with dynamic concurrency;
-  2. everything else, the large modules.
-- **Concurrency**: `kyty_precache` admits each compilation according to free RAM, which is cgroup aware, and free CPUs. The cap is `KYTY_PRECACHE_WORKERS`, and it reserves 4 cores.
-- **Memory cap**: each pass runs in `systemd-run --user --scope -p MemoryMax=<cap> -p MemorySwapMax=0`. The default is 12G. That allows only about one large compute module at a time, roughly 5 per minute, so with 60 GB of RAM we now use **28G**. Pick about half of your RAM.
-- **Memory pause**: the driver suspends the precook (SIGSTOP) below 12 GiB of `MemAvailable` and resumes it above 14 GiB. It also suspends it while the game runs.
-- **Crash tolerance**: each pass runs under `gdb -batch`. If the GPU driver crashes on one compute shader, that shader is dropped from the manifest and the run resumes. The Vulkan cache, the SPIR-V store and the compute binaries are all kept. There are up to 20 rounds (`PRECOOK_ROUNDS`). A shader that was recorded in game is never dropped automatically.
-- **Other environment**: `KYTY_RT_STATS=0`, `KYTY_RT_EMULATION=0`. Lower priority (`nice -n 10` and `taskset` within the machine slot).
-- **Clean stop**: send SIGTERM to the driver. `kyty_precache` admits nothing new, finishes what is in flight, and saves its cache. Running it again resumes where it stopped.
+## Demo mode
+`--demo <folder>` replays a finished `precompile.log` at `--speed` times real time (default 30), `--demo-pause` simulates a memory pause in the middle, `--screenshot out.png` saves a capture (with `--screenshot-after <s>` and `--screenshot-exit`).
+
+## Notes
+- A clean stop is SIGTERM or SIGINT: `kyty --precompile-shaders` saves what is done, and the window shows the interrupted state instead of a success.
+- What the upstream output does not carry, the window cannot show: there is no per-stage (compute/graphics) split or in-flight count during the run — only the final summary breaks pipelines down into graphics and compute.
+- The Vulkan pipeline cache key depends on the driver environment: precompile with the same `DISPLAY`/`XAUTHORITY` setup as the game launcher, or the cache built will not be the one the game reads.

@@ -24,17 +24,22 @@ WINDOW_RATE = 600
 CHART_SPAN = 1800
 CLOSE_DELAY = 10
 
-TICK_RE = re.compile(
-    r"kyty_precache: (\d+) s, modules en file (\d+) \(dont calculs (\d+)\), pipelines en file (\d+), "
-    r"en cours (\d+), scan (\d+), modules faits (\d+), pipelines faits (\d+)")
-MANIFEST_RE = re.compile(r"Pipeline manifest: (\d+)/(\d+) modules, (\d+)/(\d+) pipelines")
-WORKERS_RE = re.compile(r"kyty_precache: manifest workers=(\d+), large module workers=(\d+)")
-IDLE_RE = re.compile(r"Pipeline manifest: idle at ([\d.]+) s: (\d+) modules compiled \((\d+) ms\)")
+# kyty --precompile-shaders output (PipelineCache::Precompile, pipelineSerialization.cpp):
+# a start line, a progress line every 5 s, cache saves, then one final summary.
+TICK_RE = re.compile(r"Shader precompile: (\d+) s: modules (\d+)/(\d+), pipelines (\d+)/(\d+)")
+START_RE = re.compile(
+    r"Shader precompile: (\d+) modules to translate, (\d+) modules in the store, "
+    r"(\d+) pipelines known, (\d+) threads")
+FINAL_RE = re.compile(
+    r"Shader precompile: (done|interrupted) in ([\d.]+) s \(([\d.]+) s translating\): (\d+) modules "
+    r"translated \((\d+) got a new id\), (\d+) failed to translate, (\d+) modules were stored before; "
+    r"(\d+) pipelines created of (\d+) graphics and (\d+) compute, (\d+) failed, (\d+) recipe")
+INTERRUPT_RE = re.compile(r"Shader precompile: interrupted; saving")
+FAILED_RE = re.compile(r"Shader precompile: translation failed: (.*)")
 SAVED_RE = re.compile(r"Vulkan pipeline cache: saved ([\d.]+) MB")
-RESTORED_RE = re.compile(r"Shader cache: restored (\d+) modules, (\d+) pipeline handles")
 PAUSE_LINE_RE = re.compile(r"^(\d\d):(\d\d):(\d\d) (.*)$")
 
-STEP_TITLES = {"small": "Step 1/2 · small shaders", "big": "Step 2/2 · large shaders"}
+STEP_TITLES = {"small": "precompile", "big": "kyty --precompile-shaders"}
 
 
 def fint(n):
@@ -126,7 +131,7 @@ def find_precache_pid(work):
                 args = f.read().split(b"\0")
         except OSError:
             continue
-        if args and os.path.basename(args[0]) == b"kyty_precache" and len(args) > 1 and os.path.realpath(args[1]) == work:
+        if args and os.path.basename(args[0]).startswith(b"kyty") and b"--precompile-shaders" in args:
             return int(name)
     return None
 
@@ -146,37 +151,58 @@ class Pass:
         self.graphics_done = 0
         self.events = collections.deque(maxlen=80)
         self.seen = False
+        self.interrupted = False
 
     def feed(self, line):
         self.seen = True
+        # The upstream progress line carries the totals: modules/pipelines done of a total.
+        # It is folded into the legacy sample shape (queue lengths decrease as work completes);
+        # the per-stage split and in-flight count the old driver printed do not exist upstream.
         m = TICK_RE.search(line)
         if m:
-            s = tuple(int(x) for x in m.groups())
+            t, md, mt, pd, pt = (int(x) for x in m.groups())
+            s = (t, max(0, mt - md), 0, max(0, pt - pd), 0, 0, md, pd)
+            self.totals = (md, mt, pd, pt)
             if self.samples:
                 self.event_from(self.samples[-1], s)
             self.samples.append(s)
-            self.max_compute = max(self.max_compute, s[2])
-            self.max_graphics = max(self.max_graphics, s[1] - s[2])
-            self.compute_done = max(self.compute_done, self.max_compute - s[2])
-            self.graphics_done = max(self.graphics_done, self.max_graphics - (s[1] - s[2]))
             return
-        m = MANIFEST_RE.search(line)
+        m = START_RE.search(line)
         if m:
-            self.totals = tuple(int(x) for x in m.groups())
+            modules, stored, pipelines, threads = (int(x) for x in m.groups())
+            self.totals = (0, modules, 0, pipelines)
+            self.workers = (threads, threads)
+            self.restored = (stored, 0)
+            if stored:
+                self.events.append((0, "disk", f"{fint(stored)} modules already in the store"))
             return
-        if "kyty_precache: done" in line:
-            self.done = True
-            return
-        m = WORKERS_RE.search(line)
-        if m:
-            self.workers = (int(m.group(1)), int(m.group(2)))
-            return
-        m = IDLE_RE.search(line)
+        m = FINAL_RE.search(line)
         if m:
             if self.summary:
                 return
-            self.summary = (float(m.group(1)), int(m.group(2)), int(m.group(3)))
-            self.events.append((float(m.group(1)), "end", f"Pass finished: {fint(int(m.group(2)))} modules compiled"))
+            state, secs, translating, modules, _new, failed_t, stored, created, gfx, comp, failed_p, _lack = m.groups()
+            self.done = True
+            self.interrupted = state == "interrupted" or int(failed_t) > 0 or int(failed_p) > 0
+            self.summary = (float(secs), int(modules), 0)
+            note = f" ({state})" if state == "interrupted" else ""
+            self.events.append((float(secs), "end",
+                                f"Finished{note}: {fint(int(modules))} modules, {fint(int(created))} pipelines "
+                                f"({fint(int(gfx))} graphics, {fint(int(comp))} compute) in {fdur(float(secs))}"))
+            if int(failed_t) or int(failed_p):
+                self.events.append((float(secs), "warn",
+                                    f"{failed_t} module(s) failed to translate, {failed_p} pipeline(s) failed"))
+            return
+        m = INTERRUPT_RE.search(line)
+        if m:
+            self.done = True
+            self.interrupted = True
+            t = self.samples[-1][0] if self.samples else 0
+            self.events.append((t, "warn", "Interrupted: saving what is done"))
+            return
+        m = FAILED_RE.search(line)
+        if m:
+            t = self.samples[-1][0] if self.samples else 0
+            self.events.append((t, "warn", f"Translation failed: {m.group(1).strip()[:80]}"))
             return
         m = SAVED_RE.search(line)
         if m:
@@ -184,10 +210,6 @@ class Pass:
             t = self.samples[-1][0] if self.samples else 0
             self.events.append((t, "disk", f"Vulkan cache saved: {fdec(float(m.group(1)))} MB"))
             return
-        m = RESTORED_RE.search(line)
-        if m:
-            self.restored = (int(m.group(1)), int(m.group(2)))
-            self.events.append((0, "disk", f"{fint(int(m.group(1)))} modules already cached, {fint(int(m.group(2)))} pipelines to resolve"))
 
     def event_from(self, prev, cur):
         dm = cur[6] - prev[6]
@@ -283,18 +305,12 @@ def compute_metrics(passes, step, small_done):
     pdone_series = [(s[0], s[7]) for s in p.samples]
     pr = done_rate(pdone_series)
 
-    comp = Category("compute", "Compute shaders")
-    comp.done = p.compute_done
-    comp.total = p.compute_done + compute_q
-    comp.queued = compute_q
-    comp.rate = cr
-    comp.eta = 0 if compute_q == 0 else (compute_q / cr if cr else None)
-    gfx = Category("graphics", "Graphics shaders")
-    gfx.done = p.graphics_done
-    gfx.total = p.graphics_done + graphics_q
-    gfx.queued = graphics_q
+    gfx = Category("graphics", "Shader modules")
+    gfx.done = mod_done
+    gfx.total = mod_total
+    gfx.queued = max(0, mod_total - mod_done)
     gfx.rate = gr
-    gfx.eta = 0 if graphics_q == 0 else (graphics_q / gr if gr else None)
+    gfx.eta = 0 if gfx.queued == 0 else (gfx.queued / gr if gr else None)
     pip = Category("pipelines", "Pipelines")
     pip.total = pipe_total
     pip.done = min(pipe_done, pipe_total)
@@ -302,14 +318,13 @@ def compute_metrics(passes, step, small_done):
     left = max(0, pipe_total - pipe_done)
     pip.rate = pr
     pip.eta = 0 if left == 0 else (left / pr if pr else None)
-    m.cats = [comp, gfx, pip]
+    m.cats = [gfx, pip]
     m.pipelines_left = left
-    modules_eta_missing = any(c.queued and c.eta is None for c in (comp, gfx))
-    modules_eta = sum(c.eta for c in (comp, gfx) if c.eta)
+    modules_eta_missing = bool(gfx.queued) and gfx.eta is None
     if modules_eta_missing:
         m.eta = None
     else:
-        m.eta = modules_eta if (comp.queued or gfx.queued) else pip.eta
+        m.eta = gfx.eta if gfx.queued else pip.eta
     if p.done:
         m.eta = 0
     m.mod_done, m.mod_total, m.pipe_done, m.pipe_total = mod_done, mod_total, pipe_done, pipe_total
@@ -321,12 +336,10 @@ def compute_metrics(passes, step, small_done):
     both = [(s[0], s[6] + s[7]) for s in p.samples]
     m.rate_items = done_rate(both, 300)
     frac = (m.finished / m.total) if m.total else 0.0
-    if step == "small":
-        m.pct = 0.4 * min(1.0, frac)
-    else:
-        m.pct = min(1.0, frac)
-    if p.done:
-        m.pct = 1.0 if step == "big" else 0.4
+    m.pct = min(1.0, frac)
+    if p.done and not p.interrupted:
+        m.pct = 1.0
+    m.running = None  # the upstream output does not count the compiles in flight
     return m
 
 
@@ -396,8 +409,7 @@ class LiveSource:
         self.work = work
         start = proc_start_time(pid)
         floor = None if start is None else start - 5
-        self.tails = {"small": LogTail(os.path.join(work, "precache-small.log"), floor),
-                      "big": LogTail(os.path.join(work, "precache-big.log"), floor)}
+        self.tails = {"big": LogTail(os.path.join(work, "precompile.log"), floor)}
         self.speed = 1.0
 
     def poll(self):
@@ -417,8 +429,8 @@ class DemoSource:
         self.speed = speed
         self.queue = []
         offset = 0.0
-        for part in ("small", "big"):
-            path = os.path.join(work, f"precache-{part}.log")
+        for part in ("big",):
+            path = os.path.join(work, "precompile.log")
             try:
                 with open(path, "rb") as f:
                     lines = f.read().decode("utf-8", "replace").splitlines()
@@ -524,7 +536,8 @@ MILESTONES_STATIC = [
 
 def milestone_defs(m):
     defs = []
-    for c, label in zip(m.cats, ("compute shaders", "graphics shaders", "pipelines")):
+    for c in m.cats:
+        label = c.title.lower()
         if c.total >= 20:
             defs.append((f"{m.step}-{c.key}-50", f"Half of the {label} done", c.fraction >= 0.5, f"{fint(max(0, c.total // 2 - c.done))} more for half"))
             defs.append((f"{m.step}-{c.key}-90", f"90% of the {label} done", c.fraction >= 0.9, f"{fint(max(0, math.ceil(c.total * 0.9) - c.done))} more for 90%"))
@@ -759,7 +772,7 @@ class ChartArea(Gtk.DrawingArea):
                 cr.line_to(x, Y(lower(d)))
             cr.close_path()
 
-        for key, lo, up in (("compute", lambda d: 0, lambda d: d[1]), ("graphics", lambda d: d[1], lambda d: d[1] + d[2])):
+        for key, lo, up in (("graphics", lambda d: d[1], lambda d: d[1] + d[2]),):
             col = pal[key]
             area_path(lo, up)
             cr.set_source_rgba(col[0], col[1], col[2], 0.42)
@@ -791,7 +804,7 @@ class ChartArea(Gtk.DrawingArea):
         cr.set_dash([])
         cr.restore()
         lx = left + 8
-        for key, name in (("compute", "compute"), ("graphics", "graphics"), ("pipelines", "pipelines")):
+        for key, name in (("graphics", "modules"), ("pipelines", "pipelines")):
             col = pal[key]
             cr.set_source_rgba(*col, 1.0)
             cr.rectangle(lx, 8, 10, 10)
@@ -1033,7 +1046,7 @@ class PrecookWindow(Adw.ApplicationWindow):
         cats = card(10)
         cats.append(label("BY CATEGORY", "pc-section"))
         self.cat_rows = {}
-        for key, title in (("compute", "Compute shaders"), ("graphics", "Graphics shaders"), ("pipelines", "Pipelines")):
+        for key, title in (("graphics", "Shader modules"), ("pipelines", "Pipelines")):
             r = CategoryRow(key, title)
             self.cat_rows[key] = r
             cats.append(r)
@@ -1273,16 +1286,16 @@ class PrecookWindow(Adw.ApplicationWindow):
             self.mem_l1.remove_css_class("pc-bad")
             if gib < PAUSE_BELOW_GIB:
                 self.mem_l1.add_css_class("pc-bad")
-            pre = f"precook {fdec(rss / 2 ** 30)} GiB" if self.rss_now else "precook n/a"
+            pre = f"kyty {fdec(rss / 2 ** 30)} GiB" if self.rss_now else "kyty n/a"
             self.mem_l1.set_text(f"RAM {fdec(gib)} GiB free · {pre}")
-            self.mem_gauge.set_tooltip_text(f"Grey: other programs · blue: precook · colour: available. Line: the precook pauses below {PAUSE_BELOW_GIB} GiB available (resumes above {RESUME_ABOVE_GIB}).")
+            self.mem_gauge.set_tooltip_text("Grey: other programs · blue: kyty · colour: available.")
         cores = os.cpu_count() or 1
         if self.cpu_system is not None:
             busy = self.cpu_system * cores
             pre = self.cpu_precook if self.cpu_precook is not None else 0.0
             self.cpu_gauge.state = (cores, busy, pre)
             self.cpu_gauge.queue_draw()
-            mine = f"precook {fdec(self.cpu_precook)} cores" if self.cpu_precook is not None else "precook n/a"
+            mine = f"kyty {fdec(self.cpu_precook)} cores" if self.cpu_precook is not None else "kyty n/a"
             self.cpu_l1.set_text(f"CPU {int(round(self.cpu_system * 100))}% of {cores} threads · {mine}")
         step = self.current_step()
         if self.passes[step].samples:
@@ -1363,6 +1376,9 @@ class PrecookWindow(Adw.ApplicationWindow):
                 self.set_final("ok")
             return
         alive = pid_alive(self.pid)
+        if big_done and self.passes["big"].interrupted and not self.final:
+            self.set_final("stopped")
+            return
         if big_done and not self.final and (self.passes["big"].summary or True):
             status = read_status(self.args.status)
             if status == "":
@@ -1495,10 +1511,10 @@ class PrecookApp(Adw.Application):
 
 def main():
     parser = argparse.ArgumentParser(description="Precook progress window (GTK4 + libadwaita), read-only.")
-    parser.add_argument("work", nargs="?", help="precache/<stamp> folder")
+    parser.add_argument("work", nargs="?", help="folder with the precompile.log of a kyty --precompile-shaders run")
     parser.add_argument("pid", nargs="?", type=int, help="tracked PID: the window closes when it disappears")
     parser.add_argument("status", nargs="?", help="status file (exit code of the precook)")
-    parser.add_argument("--demo", metavar="DOSSIER", help="replay the finished logs of a precache/<stamp> folder")
+    parser.add_argument("--demo", metavar="DOSSIER", help="replay the precompile.log of a finished run")
     parser.add_argument("--speed", type=float, default=30.0, help="replay speed-up (default 30)")
     parser.add_argument("--demo-pause", action="store_true", help="simulate a memory pause during the replay")
     parser.add_argument("--screenshot", metavar="PNG", help="save a screenshot of the window")
@@ -1506,7 +1522,7 @@ def main():
     parser.add_argument("--screenshot-exit", action="store_true")
     args = parser.parse_args()
     if not args.demo and (not args.work or args.pid is None):
-        parser.error("usage: precook-window.py <precache/stamp folder> <tracked pid> [status file]  or  --demo <folder>")
+        parser.error("usage: precook-window.py <log folder> <tracked pid> [status file]  or  --demo <folder>")
     app = PrecookApp(args)
     return app.run([sys.argv[0]])
 
