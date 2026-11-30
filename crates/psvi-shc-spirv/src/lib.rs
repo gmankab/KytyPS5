@@ -3415,10 +3415,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                         ac.push(idx);
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
-                        if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax) {
+                        if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax | AtomicOp::MaskedOr) {
                             // SHC7: DS_MIN_F32 / DS_MAX_F32 as a compare-exchange loop over the
                             // reference's float order (EmitSharedFloatAtomic spirvEmitterMemory.cpp
-                            // :2141-2149, EmitDsFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:890-927)
+                            // :2141-2149, EmitDsFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:890-927);
+                            // DS_MSKOR_B32 loops the same way with (old & ~mask) | value
+                            // (EmitSharedAtomicMaskedOr32 spirvEmitterMemory.cpp:2382-2389)
                             begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
                             let pre = cur_label;
                             let init = b.alloc_id();
@@ -3432,7 +3434,19 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
                             SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
                             let k = |b: &mut SpirvBuilder, c: &mut HashMap<u32, u32>, v: u32| get_const_u32(b, c, v);
-                            let new = ds_float_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, old_v, get(*value, &val_map), *atomic_op == AtomicOp::FMax);
+                            let new = if *atomic_op == AtomicOp::MaskedOr {
+                                // keep = NOT mask (the compare slot), then (old & keep) | value
+                                let mask = compare.map_or(c0, |c| get(c, &val_map));
+                                let keep = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::NOT, &[ty_u32, keep, mask]);
+                                let kept = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, kept, old_v, keep]);
+                                let merged = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, merged, kept, get(*value, &val_map)]);
+                                merged
+                            } else {
+                                ds_float_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, old_v, get(*value, &val_map), *atomic_op == AtomicOp::FMax)
+                            };
                             SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, res, ptr, c2, c0, c0, new, old_v]);
                             let done = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, done, res, old_v]);

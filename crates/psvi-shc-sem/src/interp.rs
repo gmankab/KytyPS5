@@ -402,6 +402,7 @@ impl<'a> Wave<'a> {
             AtomicOp::And => old & v,
             AtomicOp::Or => old | v,
             AtomicOp::Xor => old ^ v,
+            AtomicOp::MaskedOr => (old & !cmp.unwrap_or(0)) | v,
             AtomicOp::Inc => old.wrapping_add(1),
             AtomicOp::Dec => old.wrapping_sub(1),
             // only LDS float min/max are translated (DS_MIN_F32 / DS_MAX_F32)

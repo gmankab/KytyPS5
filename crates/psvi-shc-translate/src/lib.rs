@@ -3561,6 +3561,23 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
+            // DS_MSKOR_B32 (Memory.cpp:1117, SharedAtomicMaskedOr32): src1 is the mask, src2
+            // the value bits; the emitter computes (old & ~mask) | value in a CAS loop.
+            Opcode::DsMskorB32 => {
+                self.ir.resources.uses_shared_memory = true;
+                let addr = self.read_u32(&inst.src0);
+                let off = self.const_u32(inst.offset);
+                let byte_offset = self.u32_op(IrOp::IAdd(addr, off));
+                let mask = self.read_u32(&inst.src1);
+                let value = self.read_u32(&inst.src2);
+                self.ir.emit(
+                    bb,
+                    IrType::U32,
+                    Uniformity::Varying,
+                    IrOp::SharedAtomic { byte_offset, op: AtomicOp::MaskedOr, value, compare: Some(mask) },
+                );
+                Ok(())
+            }
             Opcode::DsCmpstRtnB64 => {
                 // SHC7: 64-bit LDS compare-and-swap through the u64 LDS view
                 // (SharedAtomicCmpSwap64, Memory.cpp:1102; EmitSharedAtomic64
