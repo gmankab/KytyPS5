@@ -38,6 +38,10 @@ fn main() {
         "libkyty_shader_bundle.a"
     };
     let archive = lib_dir.as_ref().map(|d| d.join(archive_name));
+    if let Some(archive) = &archive {
+        // Watch the path even before the bundle is built so Cargo can replace a cached stub.
+        println!("cargo:rerun-if-changed={}", archive.display());
+    }
     let have_lib = archive.as_ref().is_some_and(|a| a.is_file());
 
     if let Some(inc) = env::var_os("KYTY_SHADER_INCLUDE_DIR").map(PathBuf::from) {
@@ -97,7 +101,6 @@ fn main() {
 
     if have_lib {
         let dir = lib_dir.unwrap();
-        println!("cargo:rerun-if-changed={}", archive.unwrap().display());
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static=kyty_shader_bundle");
         let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
