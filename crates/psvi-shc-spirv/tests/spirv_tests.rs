@@ -2905,3 +2905,138 @@ fn bvh8_translated_walk_loop_emits() {
         assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 30 && a.len() == 6), "BVH8 result struct");
     }
 }
+
+/// IMAGE_BVH_INTERSECT_RAY / IMAGE_BVH64_INTERSECT_RAY: the reference's intersection
+/// (DefineBvhIntersect, spirvEmitterBvh.cpp:245-353) is emitted inline, with no BVH gap, under
+/// both layouts: the node fetch through the device address of `base + (node >> 3) * 64`, the
+/// validity tests (:293-306, three OpIsInf on the origin), the triangle test with every float
+/// operation NoContraction (EmitBvhTriangle :69-73: 9 relative, 18 projected, 9 edge, 3
+/// weighted, 5 numerator, 2 denominator = 46), the half-box decode (12 UnpackHalf2x16, :160-165),
+/// four box slabs (8 FMin + 8 FMax, :202-205) and the EXEC selection with a zero result outside
+/// it (EmitBvhIntersect :374-380).
+#[test]
+fn bvh_intersect_lowered_as_reference() {
+    use psvi_shc_ir::{AccessFlags, DeviceAddressAccess, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x6b4, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.device_address_access = DeviceAddressAccess::ReadOnly;
+    let bb = ir.add_block();
+    let out = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, AccessFlags::WRITE, false, false);
+    let descriptor = [0, 1, 2, 3].map(|i| ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(i)));
+    let tid = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+    let hi = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(4));
+    let f = |ir: &mut IrProgram, x: f32| ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(x.to_bits()));
+    let extent = f(&mut ir, 100.0);
+    let origin = [f(&mut ir, 0.25), f(&mut ir, 0.5), f(&mut ir, -5.0)];
+    let dir = [f(&mut ir, 0.0), f(&mut ir, 0.0), f(&mut ir, 1.0)];
+    let inv = [f(&mut ir, f32::INFINITY), f(&mut ir, f32::INFINITY), f(&mut ir, 1.0)];
+    let sixteen = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(16));
+    let exec = ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpLtU(tid, sixteen));
+    let x = ir.emit(
+        bb,
+        IrType::Vec4U32,
+        Uniformity::Varying,
+        IrOp::BvhIntersectRay {
+            descriptor,
+            node_ptr_lo: tid,
+            node_ptr_hi: hi,
+            ray_extent: extent,
+            ray_origin: origin,
+            ray_dir: dir,
+            ray_inv_dir: inv,
+            exec,
+        },
+    );
+    let values: Vec<_> = (0..4u8).map(|i| ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: x, index: i })).collect();
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: out, dword_offset: tid, values });
+    for (tag, p) in [("v0", HostProfile::default()), ("v1", HostProfile { layout: LayoutVersion::V1, ..HostProfile::default() })] {
+        let m = emit_spirv(&ir, &p).unwrap();
+        verify_spirv_structure(&m.spirv).unwrap();
+        verify_cfg(&m.spirv, tag);
+        run_spirv_val(&m.spirv, &format!("bvh4_{tag}"));
+        assert!(!m.gaps.iter().any(|g| g.contains("BVH")), "{tag}: {:?}", m.gaps);
+        let is = insts(&m.spirv);
+        let count = |opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
+        let glsl = |inst: u32| is.iter().filter(|(op, a)| *op == 12 && a[3] == inst).count();
+        assert_eq!(is.iter().filter(|(op, a)| *op == 71 && a[1] == 42).count(), 46, "{tag}: NoContraction decorations");
+        assert_eq!(count(157), 3, "{tag}: OpIsInf on the origin");
+        assert_eq!(count(156), 3 * 3 + 1 + 1, "{tag}: OpIsNan: extent, origin/dir/inverse, numerator");
+        assert_eq!(glsl(62), 12, "{tag}: UnpackHalf2x16");
+        assert_eq!(glsl(37), 8, "{tag}: FMin");
+        assert_eq!(glsl(40), 8, "{tag}: FMax");
+        assert_eq!(count(57), 0, "{tag}: no OpFunctionCall");
+        // node dword loads through device addresses: 9 vertex + 1 flag dwords, 12 half + 24
+        // full bound dwords, 4 child indices
+        assert_eq!(count(120), 50, "{tag}: OpConvertUToPtr");
+        let consts: std::collections::HashSet<u32> = is.iter().filter(|(op, _)| *op == 43).map(|(_, a)| a[2]).collect();
+        for c in [0x7f80_0000, 0x3f80_0000, 0x0100_0000, 0x8000_0000, u32::MAX] {
+            assert!(consts.contains(&c), "{tag}: constant {c:#x}");
+        }
+        // 2^48 as a 64-bit constant (:300)
+        assert!(is.iter().any(|(op, a)| *op == 43 && a.len() == 4 && a[2] == 0 && a[3] == 0x1_0000), "{tag}: 2^48");
+        // lanes outside EXEC: OpConstantNull uvec4 into the result phi
+        let uint = is.iter().find(|(op, a)| *op == 21 && a[1] == 32 && a[2] == 0).map(|(_, a)| a[0]).unwrap();
+        let uvec4 = is.iter().find(|(op, a)| *op == 23 && a[1] == uint && a[2] == 4).map(|(_, a)| a[0]).unwrap();
+        let null = is.iter().find(|(op, a)| *op == 46 && a[0] == uvec4).map(|(_, a)| a[1]).expect("null uvec4");
+        assert!(is.iter().any(|(op, a)| *op == 245 && a[0] == uvec4 && a[2..].chunks(2).any(|p| p[0] == null)), "{tag}: EXEC phi");
+    }
+}
+
+/// A translated IMAGE_BVH_INTERSECT_RAY walk loop (op 0xe6 in the loop header; the intersection's
+/// selections open the loop body) emits a valid module under both layouts with no gap.
+#[test]
+fn bvh_intersect_translated_walk_loop_emits() {
+    // s_mov_b32 s[8:11]; v_mov_b32 v10..v20; L: image_bvh_intersect_ray v[40:43], v[10:20], s[8:11];
+    // v_mov_b32 v10, v40; v_cmp_ne_u32 vcc, -1, v40; s_cbranch_vccnz L
+    let tsharp = [0x1000u32, 0, 0x100, 8 << 28];
+    let mut code: Vec<u32> = (0..4u32).flat_map(|i| [0xbe80_0300 | ((8 + i) << 16) | 0xff, tsharp[i as usize]]).collect();
+    for i in 0..11u32 {
+        code.extend([(0x3f << 25) | ((10 + i) << 17) | (1 << 9) | 255, 0x100 * (i + 1)]);
+    }
+    code.extend([(0x3c << 26) | ((0xe6 & 0x7f) << 18) | (1 << 15) | (0xf << 8) | (0xe6 >> 7), (2 << 16) | (40 << 8) | 10]);
+    code.push((0x3f << 25) | (10 << 17) | (1 << 9) | (256 + 40));
+    code.push((0x3e << 25) | (0xc5 << 17) | (40 << 9) | 0xc1);
+    code.push(0xbf87_0000 | 0xfffb);
+    code.push(S_ENDPGM);
+    let decoded = decode_program(&code).unwrap();
+    let ir = translate_program(&decoded, &TranslateConfig { stage: Stage::Compute, shader_hash: 0x6b5, ..TranslateConfig::default() }).unwrap();
+    for p in [HostProfile::default(), HostProfile { layout: LayoutVersion::V1, ..HostProfile::default() }] {
+        let m = emit_spirv(&ir, &p).unwrap();
+        verify_spirv_structure(&m.spirv).unwrap();
+        verify_cfg(&m.spirv, "bvh4 loop");
+        run_spirv_val(&m.spirv, "bvh4_loop");
+        assert!(m.gaps.is_empty(), "{:?}", m.gaps);
+        assert_eq!(insts(&m.spirv).iter().filter(|(op, a)| *op == 71 && a[1] == 42).count(), 46);
+    }
+}
+
+/// A module with the 4-wide intersect and the DS BVH stack op keeps the gap for the stack op.
+#[test]
+fn bvh_stack_op_keeps_its_gap() {
+    use psvi_shc_ir::{DeviceAddressAccess, IrOp, IrProgram, IrType, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x6b6, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.device_address_access = DeviceAddressAccess::ReadOnly;
+    ir.resources.uses_shared_memory = true;
+    let bb = ir.add_block();
+    let z = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let t = ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
+    ir.emit(
+        bb,
+        IrType::Vec4U32,
+        Uniformity::Varying,
+        IrOp::BvhIntersectRay {
+            descriptor: [z; 4],
+            node_ptr_lo: z,
+            node_ptr_hi: z,
+            ray_extent: z,
+            ray_origin: [z; 3],
+            ray_dir: [z; 3],
+            ray_inv_dir: [z; 3],
+            exec: t,
+        },
+    );
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::DsBvhStackPushPop { addr: z, data0: z, data1: z, offset: 0 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    assert_eq!(m.gaps, vec!["BVH operation".to_string()]);
+}

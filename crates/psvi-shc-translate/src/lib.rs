@@ -7550,11 +7550,17 @@ impl Translator<'_> {
                     self.read_vgpr(addr(r + 8)),
                     self.read_vgpr(addr(r + 9)),
                 ];
+                // TEST-COMMIT SKELETON: the T# and EXEC are not wired yet
+                let zero = self.const_u32(0);
+                let descriptor = [zero; 4];
+                let exec = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
                 let res = self.ir.emit(
                     bb,
                     IrType::Vec4U32,
                     Uniformity::Varying,
                     IrOp::BvhIntersectRay {
+                        descriptor,
+                        exec,
                         node_ptr_lo,
                         node_ptr_hi,
                         ray_extent,
