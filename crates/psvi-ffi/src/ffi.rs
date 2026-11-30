@@ -530,7 +530,7 @@ pub unsafe extern "C" fn psvi_ffi_fatal(
 /// `ctx` null or live; `ring` valid for `64 + 64 * capacity` bytes for the process lifetime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psvi_ffi_lock_ring(ctx: *const PsviFfi, ring: *const u8, capacity: u32) -> i32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         // SAFETY: caller contract.
         if let Some(c) = unsafe { ctx_ref(ctx) }
@@ -542,7 +542,7 @@ pub unsafe extern "C" fn psvi_ffi_lock_ring(ctx: *const PsviFfi, ring: *const u8
             return status::OK;
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (ctx, ring, capacity);
     status::BAD_ARG
 }
@@ -563,7 +563,7 @@ pub unsafe extern "C" fn psvi_ffi_mem_region(
     name: *const u8,
     name_len: usize,
 ) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     // SAFETY: caller contract.
     if let Some(c) = unsafe { ctx_ref(ctx) }
         && let Some(coh) = c.rt.coh.as_ref()
@@ -585,16 +585,17 @@ pub unsafe extern "C" fn psvi_ffi_mem_region(
             }))
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (ctx, addr, len, prot, type_kind, name, name_len);
 }
 
-/// Interface v4: called first by the emulator's fault handler (signal context, faulting
-/// thread). Returns 1 when PSVI resolved the fault (a class-E range was fetched and made
-/// accessible again: retry the access), 0 when the address is not PSVI's. Async-signal-safe:
-/// atomics, `clock_gettime`, `mprotect` and the fetch; no allocation, no lock. Windows (vectored
-/// exception handler): a write to a page the CPU-write source protected; atomics and
-/// `VirtualProtect` only.
+/// Interface v4: called first by the emulator's fault handler (SIGSEGV handler on Linux,
+/// vectored exception handler on Windows; faulting thread). Returns 1 when PSVI resolved the
+/// fault (retry the access, i.e. `EXCEPTION_CONTINUE_EXECUTION` on Windows), 0 when the address
+/// is not PSVI's. Resolved faults: a class-E range fetched and made accessible again (Linux and
+/// Windows), and on Windows a write to a page the CPU-write source protected. Async-signal-safe:
+/// atomics, the monotonic clock, `mprotect` / `VirtualProtect` and the fetch; no allocation, no
+/// lock.
 ///
 /// # Safety
 /// `ctx` null or live.
@@ -606,6 +607,16 @@ pub unsafe extern "C" fn psvi_ffi_fault(ctx: *const PsviFfi, addr: u64, write: i
         && let Some(coh) = c.rt.coh.as_ref()
     {
         return i32::from(coh.shared.fault(addr, write != 0));
+    }
+    // Windows: class E first, then the CPU-write source. Each claims only its own pages (class E
+    // ranges are inaccessible, the write source's read-only); a range must not be in both.
+    #[cfg(windows)]
+    // SAFETY: caller contract.
+    if let Some(c) = unsafe { ctx_ref(ctx) }
+        && let Some(coh) = c.rt.coh.as_ref()
+        && coh.shared.fault(addr, write != 0)
+    {
+        return 1;
     }
     #[cfg(windows)]
     // SAFETY: caller contract.

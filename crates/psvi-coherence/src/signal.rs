@@ -1,22 +1,25 @@
-//! SIGSEGV routing for the protection-based mechanisms (write tracking by `mprotect`, class E
-//! GPU-owned ranges).
+//! Fault routing for the protection-based mechanisms (write tracking by `mprotect`, class E
+//! GPU-owned ranges): a SIGSEGV handler on unix, a vectored exception handler on Windows.
 //!
-//! **Integration note.** Inside the emulator process the old emulator already owns the SIGSEGV
+//! **Integration note.** Inside the emulator process the old emulator already owns the fault
 //! handler (`sigaction` on Linux, a vectored exception handler on Windows). There this module
 //! is not installed: the host's handler calls [`FaultHook::on_fault`] of PSVI's hooks before
 //! its own page tracker. This router exists for the benchmark, the tests and stand-alone hosts.
 //!
-//! Signal dispositions are process-global, so the router needs exactly one process-global
+//! Fault dispositions are process-global, so the router needs exactly one process-global
 //! pointer ([`install`]); it is the only static of the crate, documented as the unavoidable
 //! exception to the no-global-state rule. The router itself is leaked (one small allocation per
-//! process); hooks are added and removed at run time.
+//! process; on Windows also its handler registration); hooks are added and removed at run time.
 //!
 //! Handler work: one atomic increment, a scan of at most [`SLOTS`] hook pointers, the hooks'
-//! own async-signal-safe work (an atomic bit and one `mprotect`), one atomic decrement. Faults
-//! no hook claims are passed to the previously installed handler (the Rust runtime's stack
-//! overflow handler in tests), or re-raised with the default action.
+//! own async-signal-safe work (an atomic bit and one protection change), one atomic decrement.
+//! Unix: faults no hook claims are passed to the previously installed handler (the Rust
+//! runtime's stack overflow handler in tests), or re-raised with the default action. Windows:
+//! the router is registered first in the vectored handler list and only looks at
+//! `EXCEPTION_ACCESS_VIOLATION`; a claimed fault continues execution (the access is retried),
+//! anything else continues the search (the next vectored handler, then SEH).
 
-// OS interface module: unsafe allowed for sigaction and the signal handler itself; each block states its contract.
+// OS interface module: unsafe allowed for sigaction / AddVectoredExceptionHandler and the handlers themselves; each block states its contract.
 #![allow(unsafe_code)]
 
 use crate::{Error, Result};
@@ -32,8 +35,9 @@ pub enum FaultAction {
     NotMine,
 }
 
-/// Called from signal context on the faulting thread: must be async-signal-safe (atomics and
-/// raw system calls only; no allocation, no locks, no panics).
+/// Called from fault context on the faulting thread (signal handler / vectored exception
+/// handler): must be async-signal-safe (atomics and raw system calls only; no allocation, no
+/// locks, no panics).
 pub trait FaultHook: Send + Sync {
     fn on_fault(&self, addr: u64, write: bool) -> FaultAction;
 }
@@ -61,7 +65,7 @@ pub struct FaultRouter {
 pub struct HookId(usize);
 
 /// The one process-global pointer (see the module documentation).
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 static ROUTER: AtomicPtr<Router> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Installs the process SIGSEGV router once and returns it (idempotent).
@@ -113,10 +117,51 @@ pub fn install() -> Result<FaultRouter> {
     }
 }
 
-#[cfg(not(unix))]
+/// Installs the process vectored-exception-handler router once and returns it (idempotent).
+#[cfg(windows)]
+pub fn install() -> Result<FaultRouter> {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    let cur = ROUTER.load(Ordering::Acquire);
+    if !cur.is_null() {
+        // SAFETY: published routers are leaked and never freed.
+        return Ok(FaultRouter {
+            r: unsafe { &*cur },
+        });
+    }
+    let r = Box::into_raw(Box::new(Router {
+        hooks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        active: AtomicUsize::new(0),
+    }));
+    match ROUTER.compare_exchange(std::ptr::null_mut(), r, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            // SAFETY: `veh` has the PVECTORED_EXCEPTION_HANDLER signature; first = 1 puts it
+            // ahead of the handlers already registered. Never removed: the router lives for
+            // the process.
+            let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
+            if h.is_null() {
+                // The published router stays (no handler reads it); report the error.
+                return Err(Error::Os(
+                    "AddVectoredExceptionHandler",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            // SAFETY: just published, leaked for the process lifetime.
+            Ok(FaultRouter { r: unsafe { &*r } })
+        }
+        Err(existing) => {
+            // SAFETY: `r` was never published; reclaim it.
+            drop(unsafe { Box::from_raw(r) });
+            Ok(FaultRouter {
+                r: unsafe { &*existing },
+            })
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn install() -> Result<FaultRouter> {
     Err(Error::Unsupported(
-        "signal router (use the host's exception handler)".into(),
+        "fault router (use the host's exception handler)".into(),
     ))
 }
 
@@ -150,6 +195,57 @@ impl FaultRouter {
     }
 }
 
+impl Router {
+    /// Offers the fault to every hook; true when one resolved it.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    fn dispatch(&self, addr: u64, write: bool) -> bool {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let mut handled = false;
+        for s in &self.hooks {
+            let p = s.load(Ordering::SeqCst);
+            if p.is_null() {
+                continue;
+            }
+            // SAFETY: a published hook stays alive while `active` is nonzero (see `remove`).
+            if unsafe { (*p).on_fault(addr, write) } == FaultAction::Handled {
+                handled = true;
+                break;
+            }
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        handled
+    }
+}
+
+/// The vectored exception handler: access violations go to the hooks.
+#[cfg(windows)]
+unsafe extern "system" fn veh(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    };
+    let r = ROUTER.load(Ordering::Acquire);
+    // SAFETY: the system passes valid EXCEPTION_POINTERS to a vectored handler.
+    if r.is_null() || info.is_null() || unsafe { (*info).ExceptionRecord.is_null() } {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: checked non-null above; published routers are never freed.
+    let (rec, r) = unsafe { (&*(*info).ExceptionRecord, &*r) };
+    if rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec.NumberParameters < 2 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // ExceptionInformation[0]: 0 read, 1 write, 8 execute (DEP); [1]: the inaccessible address.
+    let write = rec.ExceptionInformation[0] == 1;
+    let addr = rec.ExceptionInformation[1] as u64;
+    if r.dispatch(addr, write) {
+        EXCEPTION_CONTINUE_EXECUTION
+    } else {
+        EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
 /// Fault address and write flag from the signal context.
 #[cfg(unix)]
 fn fault_info(info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) -> (u64, bool) {
@@ -177,19 +273,9 @@ extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut li
     // SAFETY: published routers are never freed.
     let r = unsafe { &*r };
     let (addr, write) = fault_info(info, ctx);
-    r.active.fetch_add(1, Ordering::SeqCst);
-    for s in &r.hooks {
-        let p = s.load(Ordering::SeqCst);
-        if p.is_null() {
-            continue;
-        }
-        // SAFETY: a published hook stays alive while `active` is nonzero (see `remove`).
-        if unsafe { (*p).on_fault(addr, write) } == FaultAction::Handled {
-            r.active.fetch_sub(1, Ordering::SeqCst);
-            return;
-        }
+    if r.dispatch(addr, write) {
+        return;
     }
-    r.active.fetch_sub(1, Ordering::SeqCst);
     // Chain to the previous handler.
     let old = &r.old;
     let h = old.sa_sigaction;

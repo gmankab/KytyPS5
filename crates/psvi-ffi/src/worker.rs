@@ -48,7 +48,7 @@ pub struct Worker {
     pub published: Arc<Mutex<Published>>,
     /// Drive mode: the emulator's callbacks.
     pub drive: Option<Arc<crate::drive::DriveHost>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub coh: Option<Arc<crate::coh_audit::CohAudit>>,
     /// Drive mode with `PSVI_RENDER=1`: the live renderer's settings and its device.
     #[cfg(feature = "render")]
@@ -570,13 +570,13 @@ impl Worker {
                 r.affinity.on = value != 0;
                 self.place(r);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             "coherence" => {
                 if let Some(c) = &self.coh {
                     c.send(crate::coh_audit::CohMsg::Mode(value.clamp(0, 4) as u8));
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             "coh_e" => {
                 if let Some(c) = &self.coh {
                     c.send(crate::coh_audit::CohMsg::ClassE(value != 0));
@@ -594,7 +594,7 @@ impl Worker {
     }
 
     /// The title's command-chunk pool (base, bytes) from its globals, once set.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn read_pool(&self) -> Option<(u64, u64)> {
         use psvi_title::{POOL_GLOBALS as G, guest};
         let rd = |a: u64, n: usize| {
@@ -872,7 +872,7 @@ impl Worker {
     /// Runs one batch through the pipeline (see the module comment for batching rules).
     /// A guest memory event from the ordered stream (interface v4): to the coherence thread.
     fn mem_event(&self, r: &mut Run, ev: &IntakeEvent) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(c) = &self.coh {
             c.send(crate::coh_audit::CohMsg::Mem(
                 u32::from(ev.queue),
@@ -973,7 +973,7 @@ impl Worker {
                 d.push_suspend();
             }
             d.pump(self.intake.pending() == 0, false);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if let Some(c) = &self.coh {
                 for (e, _) in batch.iter() {
                     if e.event_kind() == EventKind::ShaderRegistration {
@@ -1222,7 +1222,7 @@ impl Worker {
         if r.affinity.on {
             self.place(r);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(c) = &self.coh {
             let t = c.take();
             self.log.line(&t.line(now_s));

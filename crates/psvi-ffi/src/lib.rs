@@ -33,7 +33,7 @@
 
 pub mod abi;
 pub mod affinity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod coh_audit;
 mod cputime;
 pub mod drive;
@@ -215,8 +215,9 @@ pub struct Runtime {
     intake: Arc<Intake>,
     /// Drive mode: the emulator's side (window attach, host counters).
     pub drive: Option<Arc<drive::DriveHost>>,
-    /// Drive mode, Linux: the coherence audit thread.
-    #[cfg(target_os = "linux")]
+    /// Drive mode, Linux and Windows: the coherence audit thread (on Windows only class E and
+    /// the lock ring: its class B trackers need Linux).
+    #[cfg(any(target_os = "linux", windows))]
     pub coh: Option<Arc<coh_audit::CohAudit>>,
     /// Drive mode with live rendering, Windows: the CPU-write source (page protection).
     #[cfg(windows)]
@@ -303,14 +304,15 @@ impl Runtime {
             // The window presenter (attached later) presents from this device.
             let _ = d.render_ctx.set(Arc::clone(ctx));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let coh = drive
             .is_some()
             .then(|| coh_audit::CohAudit::start(cfg.coherence, drive.clone()).map(Arc::new))
             .flatten();
         // Live CPU-write detection (coherence modes 2-4) feeds the renderer's arena, texture
         // cache and resolve's GPU-written set, unless the host brought its own source (a trace
-        // replay's page versions).
+        // replay's page versions). Linux only: on Windows the audit has no class B tracker, so
+        // an empty write list would claim "nothing changed".
         #[cfg(target_os = "linux")]
         if let Some(c) = &coh
             && cfg.coherence >= 2
@@ -358,7 +360,7 @@ impl Runtime {
             log,
             published: published.clone(),
             drive: drive.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             coh: coh.clone(),
             #[cfg(feature = "render")]
             render: render_on,
@@ -389,7 +391,7 @@ impl Runtime {
         Ok(Self {
             intake,
             drive,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             coh,
             #[cfg(windows)]
             win_writes,

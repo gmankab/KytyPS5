@@ -21,6 +21,12 @@
 //! result PSVI wrote is made inaccessible each frame; the CPU's read faults into PSVI's hook
 //! (through the emulator's fault handler, `psvi_ffi_fault`), which "fetches" it (copies the page
 //! through the backing alias) and gives it back.
+//!
+//! Platforms: Linux has everything. Windows builds the same module so that class E, the
+//! lock ring and `psvi_ffi_fault` work there (the emulator's vectored exception handler calls
+//! `psvi_ffi_fault` first; the hook uses `VirtualProtect`); modes 1-4 need the Linux class B
+//! tracker (asynchronous userfaultfd) and `/proc/self/maps`: on Windows `FrameDriver::new`
+//! refuses that mechanism, the mode counts one error and stays without a driver.
 
 #![allow(unsafe_code)]
 
@@ -954,6 +960,101 @@ mod tests {
     /// The audit arms every `KytyDirectMemory` mapping of the process: one test at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
 
+    /// Shared memory mapped twice: the guest view at `base` (memfd named like the emulator's
+    /// direct memory on Linux; a pagefile-backed section view on Windows, as the emulator maps
+    /// it) and an alias elsewhere. Returns the alias, `None` if `base` is taken.
+    #[cfg(target_os = "linux")]
+    fn map_twice(base: u64, len: usize) -> Option<u64> {
+        // SAFETY: a fresh memfd mapped at an unused fixed address (NOREPLACE) and once more.
+        unsafe {
+            let fd = libc::memfd_create(c"KytyDirectMemory".as_ptr(), 0);
+            assert_eq!(libc::ftruncate(fd, len as i64), 0);
+            let rw = libc::PROT_READ | libc::PROT_WRITE;
+            let p = libc::mmap(base as *mut _, len, rw, libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE, fd, 0);
+            let a = libc::mmap(std::ptr::null_mut(), len, rw, libc::MAP_SHARED, fd, 0);
+            libc::close(fd);
+            (p as u64 == base).then_some(a as u64)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unmap_twice(base: u64, alias: u64, len: usize) {
+        // SAFETY: both mapped by `map_twice`; nothing uses them any more.
+        unsafe {
+            libc::munmap(base as *mut _, len);
+            libc::munmap(alias as *mut _, len);
+        }
+    }
+
+    #[cfg(windows)]
+    fn map_twice(base: u64, len: usize) -> Option<u64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, MapViewOfFile3, PAGE_READWRITE,
+            SEC_COMMIT,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a fresh section; views at a free address (MapViewOfFile3 fails if taken) and
+        // wherever the system puts the alias. The views keep the section alive.
+        unsafe {
+            let s = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                len as u32,
+                std::ptr::null(),
+            );
+            assert!(!s.is_null());
+            let p = MapViewOfFile3(
+                s,
+                GetCurrentProcess(),
+                base as *const _,
+                0,
+                len,
+                0,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            let a = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, len);
+            CloseHandle(s);
+            assert!(!a.Value.is_null());
+            (p.Value as u64 == base).then_some(a.Value as u64)
+        }
+    }
+
+    #[cfg(windows)]
+    fn unmap_twice(base: u64, alias: u64, _len: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        // SAFETY: both mapped by `map_twice`; nothing uses them any more.
+        unsafe {
+            for v in [base, alias] {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: v as *mut _,
+                });
+            }
+        }
+    }
+
+    /// Windows: the class B modes need the Linux tracker; the mode is taken, one error is
+    /// counted, no driver runs (class E stays available, see `class_e_fetch_on_read`).
+    #[cfg(windows)]
+    #[test]
+    fn modes_without_linux_tracker_count_an_error() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let a = CohAudit::start(3, None).unwrap();
+        a.send(CohMsg::Pool(0x3c_0000_0000, 8 * 4096));
+        a.send(CohMsg::Tick);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let t = a.take();
+        a.stop();
+        assert_eq!(t.mode, 3);
+        assert_eq!(t.errors, 1, "{t:?}");
+        assert_eq!(t.frames, 0);
+    }
+
+    #[cfg(target_os = "linux")]
     fn memfd_at(base: u64, len: usize) -> bool {
         // SAFETY: a fresh memfd mapped at an unused fixed address (NOREPLACE).
         unsafe {
@@ -973,6 +1074,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn settle(a: &CohAudit) -> CohTotals {
         std::thread::sleep(std::time::Duration::from_millis(60));
         a.take()
@@ -980,6 +1082,7 @@ mod tests {
 
     /// A memfd named like the emulator's direct memory, mapped shared inside the window:
     /// mode 2 tracks it (minus the pool), writes show up as dirty pages per tick.
+    #[cfg(target_os = "linux")]
     #[test]
     fn memfd_mapping_is_tracked_and_pool_excluded() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1036,19 +1139,9 @@ mod tests {
         }
         let base: u64 = 0x3d_0000_0000;
         let len: usize = 4 * 4096;
-        // SAFETY: a fresh memfd mapped twice: the guest view at `base` and an alias elsewhere.
-        let alias = unsafe {
-            let fd = libc::memfd_create(c"KytyDirectMemory".as_ptr(), 0);
-            assert_eq!(libc::ftruncate(fd, len as i64), 0);
-            let rw = libc::PROT_READ | libc::PROT_WRITE;
-            let p = libc::mmap(base as *mut _, len, rw, libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE, fd, 0);
-            let a = libc::mmap(std::ptr::null_mut(), len, rw, libc::MAP_SHARED, fd, 0);
-            libc::close(fd);
-            if p as u64 != base {
-                eprintln!("SKIP: cannot map the test range");
-                return;
-            }
-            a as u64
+        let Some(alias) = map_twice(base, len) else {
+            eprintln!("SKIP: cannot map the test range");
+            return;
         };
         let a = CohAudit::start(0, None).unwrap();
         let router = psvi_coherence::signal::install().unwrap();
@@ -1067,11 +1160,7 @@ mod tests {
         let t = a.take();
         router.remove(id);
         a.stop();
-        // SAFETY: mapped above.
-        unsafe {
-            libc::munmap(base as *mut _, len);
-            libc::munmap(alias as *mut _, len);
-        }
+        unmap_twice(base, alias, len);
         eprintln!("{t:?}");
         assert_eq!(seen, vec![42, 42, 42]);
         assert_eq!(t.e_marks, 3);
@@ -1082,6 +1171,7 @@ mod tests {
 
     /// Production + audit (mode 4): descriptor-pool slot changes, a lock ring entry, an AMPR
     /// event, a CPU-only mapping and an unexplained write are classified as such.
+    #[cfg(target_os = "linux")]
     #[test]
     fn production_and_audit_classify() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

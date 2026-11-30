@@ -9,8 +9,10 @@
 //!   ([`uffd`] chosen for class B on Linux, [`mprotect`] as fallback for mappings userfaultfd
 //!   refuses, [`hash`] for small hot ranges, [`softdirty`] measured and rejected; on Windows
 //!   `vprotect`, the page-protection tracker the live path uses, and `writewatch`, sketched).
-//! - [`signal`]: SIGSEGV routing for the protection-based paths (stand-alone hosts and tests;
-//!   inside the emulator the host's handler calls [`signal::FaultHook::on_fault`]).
+//! - [`signal`]: fault routing for the protection-based paths (SIGSEGV on unix, a vectored
+//!   exception handler on Windows; stand-alone hosts and tests: inside the emulator the host's
+//!   handler calls [`signal::FaultHook::on_fault`]).
+//! - [`os`]: the page-protection and yield helpers class E uses.
 //! - `workload` + the `psvi-coherence-bench` binary: the measurement that chose the mechanism.
 //!
 //! ## Mechanism per data class (from the benchmark, see the crate report)
@@ -41,13 +43,15 @@
 //! pagemap, signal handlers, reading guest memory that other threads write); each block states
 //! its contract. Every Linux-only mechanism is behind `cfg(target_os = "linux")`; other targets
 //! get the portable hashing tracker and, on Windows, the page-protection tracker (`vprotect`)
-//! and the write-watch sketch.
+//! and the write-watch sketch. Class E ([`gpu_owned`]) works on unix and Windows
+//! (`VirtualProtect` + a vectored exception handler).
 
 #![deny(unsafe_code)]
 
 pub mod descriptor;
 pub mod hash;
 pub mod oracle;
+pub mod os;
 pub mod ranges;
 pub mod registry;
 pub mod signal;
@@ -58,7 +62,7 @@ pub mod workload;
 
 #[cfg(feature = "cache")]
 pub mod cache_adapter;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod gpu_owned;
 #[cfg(target_os = "linux")]
 pub mod mprotect;
