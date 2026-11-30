@@ -333,6 +333,37 @@ fn held(k: &HeapKey, targets: &[TargetRef]) -> Option<String> {
 
 /// Bytes per staging chunk of the deferred uploads.
 const UPLOAD_CHUNK: u64 = 256 << 20;
+/// Smallest staging buffer the uploads allocate.
+const STAGING_MIN: u64 = 16 << 20;
+/// Largest staging buffer kept across [`HeapDevice::upload`] calls (larger ones, a load's
+/// chunks, are released when the call returns: the staging memory is host-visible VRAM with
+/// ReBAR).
+const STAGING_KEEP: u64 = 64 << 20;
+
+/// Staging bytes for a chunk whose next image needs `need` bytes, with about `left` bytes of
+/// deferred uploads left in the call: `left` capped at [`UPLOAD_CHUNK`], at least `need`,
+/// rounded up to a power of two, at least [`STAGING_MIN`] (an image over the chunk size gets
+/// exactly its bytes).
+fn staging_size(need: u64, left: u64) -> u64 {
+    let s = left.min(UPLOAD_CHUNK).max(need);
+    if s > UPLOAD_CHUNK {
+        s
+    } else {
+        s.next_power_of_two().clamp(STAGING_MIN, UPLOAD_CHUNK)
+    }
+}
+
+/// Approximate staging bytes of a deferred image (the chunk sizing estimate).
+fn deferred_bytes(t: &TexImage) -> u64 {
+    match &t.deferred {
+        None => 0,
+        Some(Deferred::Linear(l)) => (l.len() as u64).next_multiple_of(256) + 16,
+        Some(Deferred::Bytes(b)) => {
+            b.iter().map(|(_, x)| x.len() as u64).sum::<u64>().next_multiple_of(256) + 16 * b.len() as u64
+        }
+        Some(Deferred::Guest { .. }) => t.bytes().next_multiple_of(256) + 16,
+    }
+}
 
 /// Device half: heap images and views.
 #[derive(Default)]
@@ -360,6 +391,12 @@ pub struct HeapDevice {
     pub(crate) host_resident: HashSet<usize>,
     /// Images destroyed by [`Self::retire`] (cumulative).
     pub retired_images: u64,
+    /// The upload staging buffer kept across [`Self::upload`] calls (at most [`STAGING_KEEP`]
+    /// bytes) and whether it is in system RAM. Idle between calls: every chunk's submit is
+    /// waited before the call returns, and an error drops it (deferred destruction).
+    pub(crate) staging: Option<(Buffer, bool)>,
+    /// The upload command pool (its buffers are recycled against the timeline).
+    pub(crate) upload_pool: Option<psvi_vk::CommandPool>,
 }
 
 impl HeapDevice {
@@ -510,7 +547,9 @@ impl HeapDevice {
     }
 
     /// Uploads deferred images `first..` through a staging buffer of at most [`UPLOAD_CHUNK`]
-    /// bytes per submit (waited), leaving each in its read-only layout.
+    /// bytes per submit (waited), leaving each in its read-only layout. The staging buffer
+    /// ([`staging_size`]: power of two, grown, kept up to [`STAGING_KEEP`]) and the command pool
+    /// are reused across calls.
     fn upload(
         &mut self,
         ctx: &Context,
@@ -522,12 +561,40 @@ impl HeapDevice {
         use psvi_detile::Detiler;
         let e = |w: &str, x: String| format!("heap upload {w}: {x}");
         let mut pending: Vec<(usize, Vec<vk::BufferImageCopy>)> = Vec::new();
-        let mut staging: Option<Buffer> = None;
+        let texs = &table.images;
+        // Nothing to upload: the kept staging buffer and pool stay as they are.
+        if !texs
+            .iter()
+            .enumerate()
+            .skip(first)
+            .any(|(i, t)| t.deferred.is_some() && self.images.get(i).is_some_and(Option::is_some))
+        {
+            return Ok(());
+        }
+        let sys = self.staging_system_ram;
+        // The kept staging buffer is idle (see the field); one of the other memory class is
+        // released.
+        let mut staging: Option<Buffer> = self
+            .staging
+            .take()
+            .filter(|(_, s)| *s == sys)
+            .map(|(b, _)| b);
+        let mut pool = match self.upload_pool.take() {
+            Some(p) => p,
+            None => psvi_vk::CommandPool::new(ctx, "heap-upload")
+                .map_err(|x| e("pool", x.to_string()))?,
+        };
+        let mut left: u64 = texs
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(i, _)| self.images.get(*i).is_some_and(Option::is_some))
+            .map(|(_, t)| deferred_bytes(t))
+            .sum();
         let mut fill = 0u64;
         let images = &self.images;
-        let texs = &table.images;
         let mut chunks = 0u64;
-        let staging_class = if self.staging_system_ram {
+        let staging_class = if sys {
             MemoryClass::UploadSystem
         } else {
             MemoryClass::Upload
@@ -542,8 +609,6 @@ impl HeapDevice {
             if pending.is_empty() {
                 return Ok(());
             }
-            let mut pool = psvi_vk::CommandPool::new(ctx, "heap-upload")
-                .map_err(|x| e("pool", x.to_string()))?;
             let mut r = pool
                 .begin_primary()
                 .map_err(|x| e("begin", x.to_string()))?;
@@ -699,15 +764,22 @@ impl HeapDevice {
                 continue;
             }
             let need = total.next_multiple_of(256) + 16 * parts.len() as u64;
+            left = left.saturating_sub(deferred_bytes(t));
             if fill + need > staging.as_ref().map_or(0, Buffer::size) {
                 flush(&staging, &mut pending, &mut fill)?;
-                if staging.as_ref().is_none_or(|s| s.size() < need) {
+            }
+            if fill == 0 {
+                // A new chunk (the staging buffer is idle: every earlier chunk was waited):
+                // grow the buffer to this image plus the uploads left, never shrink it here.
+                let size = staging_size(need, left + need);
+                if staging.as_ref().is_none_or(|s| s.size() < size) {
+                    drop(staging.take());
                     staging = Some(
                         Buffer::new(
                             ctx,
                             &BufferDesc {
                                 name: "heap-staging",
-                                size: need.max(UPLOAD_CHUNK),
+                                size,
                                 usage: vk::BufferUsageFlags::TRANSFER_SRC,
                                 class: staging_class,
                             },
@@ -743,6 +815,10 @@ impl HeapDevice {
             pending.push((i, regions));
         }
         flush(&staging, &mut pending, &mut fill)?;
+        drop(flush);
+        // Every chunk was waited: the staging buffer is idle and may be reused by the next call.
+        self.staging = staging.filter(|s| s.size() <= STAGING_KEEP).map(|s| (s, sys));
+        self.upload_pool = Some(pool);
         self.uploaded_bytes += bytes_total;
         self.upload_chunks += chunks;
         for (i, a, why) in failed {
@@ -775,3 +851,27 @@ fn region(t: &TexImage, src: u64, g: &Region) -> vk::BufferImageCopy {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_is_right_sized() {
+        const MIB: u64 = 1 << 20;
+        // One Bink frame (Y 3840x2160 + 2 x 1920x1080 R8 planes): 16 MiB, not a 256 MiB chunk.
+        let bink = 12150 * 1024 + 3 * 16;
+        assert_eq!(staging_size(8100 * 1024, bink), 16 * MIB);
+        assert_eq!(staging_size(4 * 1024, 4 * 1024), STAGING_MIN);
+        assert_eq!(staging_size(17 * MIB, 17 * MIB), 32 * MIB);
+        // A load: capped at the chunk size; an image over it gets exactly its bytes.
+        assert_eq!(staging_size(MIB, 3 << 30), UPLOAD_CHUNK);
+        assert_eq!(staging_size(300 * MIB, 3 << 30), 300 * MIB);
+        // Never below the next image.
+        for need in [1, 255, 16 * MIB + 1, 200 * MIB, 256 * MIB] {
+            assert!(staging_size(need, 0) >= need);
+        }
+        // A 16 MiB steady-state buffer is kept.
+        assert!(staging_size(8100 * 1024, bink) <= STAGING_KEEP);
+    }
+}
