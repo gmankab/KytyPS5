@@ -307,10 +307,15 @@ mod tests {
 
     #[test]
     fn preflight_lists_what_is_missing() {
+        // An output directory below a regular file cannot be created on any system (a path
+        // under /proc can be created on Windows, where it is just D:\proc).
+        let file = std::env::temp_dir().join(format!("psvi-preflight-{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let out = file.join("out");
         let RenderSwitch::On(mut c) = parse(env(&[
             ("PSVI_RENDER", "1"),
             ("PSVI_SHADER_STORE", "/nonexistent"),
-            ("PSVI_RENDER_OUT", "/proc/psvi-no-such-dir"),
+            ("PSVI_RENDER_OUT", out.to_str().unwrap()),
         ]))
         .unwrap() else {
             panic!()
@@ -318,6 +323,7 @@ mod tests {
         c.unit_ops = 1;
         let e = preflight(&c).unwrap_err();
         assert!(e.iter().any(|l| l.contains("PSVI_SHADER_STORE")));
+        let _ = std::fs::remove_file(&file);
         assert!(e.iter().any(|l| l.contains("PSVI_RENDER_OUT")));
     }
 }
