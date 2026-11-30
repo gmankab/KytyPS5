@@ -448,9 +448,25 @@ fn cpu_supply<'a>(
 /// 2111.. compute appear as a change seen by op 2789). Entering them would replace the run's
 /// results with the reference's. A changed word inside a golden GPU-written range (`outputs`:
 /// start, end, writer ops) that one of its writers wrote between the previous version (`from`,
-/// inclusive) and this one (`to`, exclusive) is such a write-back and is left out. `runs`: the
+/// inclusive) and this one (`to`, exclusive) is such a write-back and is left out, unless a
+/// command-processor write of CPU-known bytes (`cp`: (first op that sees it, start, end), from
+/// the drive's [`psvi_firstpix::drive::Driven::cp_written`]) explains the change: that is a
+/// write in the stream (gold-1d pass 34: the WRITE_DATA of 0xe0 bytes at 0x10a469bfc8 seen by
+/// op 2669 puts the SRT pointers ops 2730.. load inside op 2375's golden range). `runs`: the
 /// changed byte runs (offsets into page `pg`, word aligned); returns the runs that remain.
-fn without_writebacks(outputs: &[(u64, u64, Vec<u64>)], pg: u64, runs: &[(usize, usize)], from: u64, to: u64) -> Vec<(usize, usize)> {
+fn without_writebacks(
+    outputs: &[(u64, u64, Vec<u64>)],
+    cp: &[(u64, u64, u64)],
+    pg: u64,
+    runs: &[(usize, usize)],
+    from: u64,
+    to: u64,
+) -> Vec<(usize, usize)> {
+    let cp_hit: Vec<(u64, u64)> = cp
+        .iter()
+        .filter(|(o, a, b)| from < *o && *o <= to && *a < pg + 4096 && pg < *b)
+        .map(|(_, a, b)| (*a, *b))
+        .collect();
     let hit: Vec<(u64, u64)> = outputs
         .iter()
         .filter(|(a, b, w)| *a < pg + 4096 && pg < *b && w.iter().any(|&o| from <= o && o < to))
@@ -465,7 +481,7 @@ fn without_writebacks(outputs: &[(u64, u64, Vec<u64>)], pg: u64, runs: &[(usize,
         while i < e {
             let j = (i + 4).min(e);
             let addr = pg + i as u64;
-            if !hit.iter().any(|&(a, b)| a <= addr && addr < b) {
+            if !hit.iter().any(|&(a, b)| a <= addr && addr < b) || cp_hit.iter().any(|&(a, b)| a <= addr && addr < b) {
                 match out.last_mut() {
                     Some(l) if l.1 == i => l.1 = j,
                     _ => out.push((i, j)),
@@ -1948,6 +1964,41 @@ fn main() -> ExitCode {
         );
     }
     let gpu_versions = gpu_versions;
+    // `PSVI_RR_TRACE_WORD=ADDR` (diagnostics): the versions of that word the window's memory
+    // records (first op that sees each version, value).
+    let trace_word: Option<u64> = std::env::var("PSVI_RR_TRACE_WORD")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+        .map(|a| a & !3);
+    // Command-processor writes of CPU-known bytes in the window: (first op that sees it, start,
+    // end). Never taken for the reference's GPU results written back (`without_writebacks`).
+    let cp_known: Vec<(u64, u64, u64)> = driven
+        .cp_written
+        .iter()
+        .filter(|w| !w.from_shader)
+        .map(|w| (w.ordinal, w.address, w.address.saturating_add(w.bytes)))
+        .collect();
+    if let Some(a) = trace_word {
+        for w in driven.cp_written.iter().filter(|w| w.address <= a && a < w.address.saturating_add(w.bytes)) {
+            println!(
+                "trace word {a:#x}: command-processor write {:#x}+{:#x} seen by op {}{}",
+                w.address,
+                w.bytes,
+                w.ordinal,
+                if w.from_shader { " (a copy of shader-written bytes)" } else { "" }
+            );
+        }
+        let (pg, o) = (a & !4095, (a & 4095) as usize);
+        for (what, v) in [("CPU-only", &driven.versions), ("GPU-written", &gpu_versions)] {
+            if let Some(l) = v.get(&pg) {
+                let s: Vec<String> = l
+                    .iter()
+                    .map(|(ord, b)| format!("op {ord}: {:08x}", u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])))
+                    .collect();
+                println!("trace word {a:#x}: {what} page, {} versions: {}", l.len(), s.join(", "));
+            }
+        }
+    }
     // (first op that sees the change, page, version index), in order.
     let mut gpu_events: Vec<(u64, u64, usize)> = gpu_versions
         .iter()
@@ -3215,7 +3266,19 @@ fn main() -> ExitCode {
                         let list = &gpu_versions[&pg];
                         let runs = cpu_delta_words(&list[k - 1].1[..], &list[k].1[..]);
                         let n0: usize = runs.iter().map(|r| r.1 - r.0).sum();
-                        let runs = without_writebacks(&gpu_outputs, pg, &runs, list[k - 1].0, ord);
+                        let kept = without_writebacks(&gpu_outputs, &cp_known, pg, &runs, list[k - 1].0, ord);
+                        if let Some(a) = trace_word.filter(|a| a & !4095 == pg) {
+                            let o = (a - pg) as usize;
+                            let has = |rs: &[(usize, usize)]| rs.iter().any(|r| r.0 <= o && o < r.1);
+                            if has(&runs) {
+                                println!(
+                                    "trace word {a:#x}: change seen by op {ord} (previous version op {}): {} before op {to}",
+                                    list[k - 1].0,
+                                    if has(&kept) { "entered" } else { "left out as a write-back" }
+                                );
+                            }
+                        }
+                        let runs = kept;
                         writeback_bytes += (n0 - runs.iter().map(|r| r.1 - r.0).sum::<usize>()) as u64;
                         for (s, e) in runs {
                             cpu_supply(&mem, &amap, &mut r.lower, pg + s as u64, &list[k].1[s..e]);
@@ -3719,7 +3782,7 @@ fn main() -> ExitCode {
                                         *h.entry(u32::from_le_bytes([w[0], w[1], w[2], w[3]])).or_default() += 1;
                                     }
                                     let mut top: Vec<(u32, u64)> = h.into_iter().collect();
-                                    top.sort_by(|x, y| y.1.cmp(&x.1));
+                                    top.sort_by_key(|x| std::cmp::Reverse(x.1));
                                     top.truncate(6);
                                     println!("    guest {a:#x}+{n:#x} after pass {p}: top dwords {top:x?}");
                                 }
@@ -4288,11 +4351,27 @@ mod tests {
         // Range 0x1100..0x1200 written by op 50: a change seen by op 60 (previous version 40)
         // is its write-back there; the bytes outside the range stay.
         let outputs = vec![(0x1100u64, 0x1200u64, vec![50u64])];
-        assert_eq!(without_writebacks(&outputs, 0x1000, &[(0xf8, 0x210)], 40, 60), vec![(0xf8, 0x100), (0x200, 0x210)]);
+        assert_eq!(without_writebacks(&outputs, &[], 0x1000, &[(0xf8, 0x210)], 40, 60), vec![(0xf8, 0x100), (0x200, 0x210)]);
         // The writer ran before the previous version: a real CPU change, entered whole.
-        assert_eq!(without_writebacks(&outputs, 0x1000, &[(0xf8, 0x210)], 51, 60), vec![(0xf8, 0x210)]);
+        assert_eq!(without_writebacks(&outputs, &[], 0x1000, &[(0xf8, 0x210)], 51, 60), vec![(0xf8, 0x210)]);
         // The writer runs after the change: entered (the CPU prepared the memory it reads).
-        assert_eq!(without_writebacks(&outputs, 0x1000, &[(0x100, 0x108)], 0, 50), vec![(0x100, 0x108)]);
+        assert_eq!(without_writebacks(&outputs, &[], 0x1000, &[(0x100, 0x108)], 0, 50), vec![(0x100, 0x108)]);
+    }
+
+    #[test]
+    fn command_processor_writes_are_not_writebacks() {
+        // Op 50 writes 0x1100..0x1200 (golden); a WRITE_DATA seen by op 60 puts 0x1110..0x1120
+        // there: those words are a write in the stream and are entered, the rest of the change
+        // stays a write-back.
+        let outputs = vec![(0x1100u64, 0x1200u64, vec![50u64])];
+        let cp = [(60u64, 0x1110u64, 0x1120u64)];
+        assert_eq!(
+            without_writebacks(&outputs, &cp, 0x1000, &[(0x100, 0x130)], 40, 60),
+            vec![(0x110, 0x120)]
+        );
+        // A CP write of another version (seen by op 40, the previous one) explains nothing here.
+        let cp = [(40u64, 0x1110u64, 0x1120u64)];
+        assert!(without_writebacks(&outputs, &cp, 0x1000, &[(0x100, 0x130)], 40, 60).is_empty());
     }
 
     #[test]

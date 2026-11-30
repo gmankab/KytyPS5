@@ -292,6 +292,22 @@ pub struct Driven<'c> {
     /// (ordinal 0) and after each change ((oracle ordinal of the first op that sees it,
     /// contents)). `map` holds the last version.
     pub versions: MemVersions,
+    /// The command processor's memory writes (WRITE_DATA, RELEASE_MEM data, DMA_DATA) recorded
+    /// in [`Self::versions`], in stream order. A version change they explain is a write in the
+    /// stream, not the reference's GPU output written back to guest memory.
+    pub cp_written: Vec<CpWritten>,
+}
+
+/// One command-processor write of [`Driven::cp_written`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpWritten {
+    /// Oracle ordinal of the first op that sees it (the version's ordinal).
+    pub ordinal: u64,
+    pub address: u64,
+    pub bytes: u64,
+    /// A copy whose source a shader wrote: the versioned bytes are the CPU-known source, not
+    /// what the GPU copied.
+    pub from_shader: bool,
 }
 
 /// Page -> versions (see [`Driven::versions`]).
@@ -795,6 +811,7 @@ fn drive_late_in<'c, 's, 'e>(
     let mut live_translated = 0u64;
     let mut versions: MemVersions = HashMap::new();
     let mut versions_bytes = 0u64;
+    let mut cp_written: Vec<CpWritten> = Vec::new();
     let indirect_proof = std::env::var_os("PSVI_FP_INDIRECT_PROOF").is_some();
     for (i, op) in ops.iter().enumerate().take(last + 1) {
         while next_seg < segs.len() && segs[next_seg].0 <= i {
@@ -900,6 +917,9 @@ fn drive_late_in<'c, 's, 'e>(
                         }
                         _ => false,
                     };
+                    if let Some(ord) = record_ord {
+                        cp_written.push(CpWritten { ordinal: ord, address: a, bytes: n, from_shader });
+                    }
                     if from_shader {
                         iv_insert(&mut shader_written, a, a.saturating_add(n));
                     } else {
@@ -1780,5 +1800,6 @@ fn drive_late_in<'c, 's, 'e>(
         notes,
         heap_packets,
         versions,
+        cp_written,
     })
 }
