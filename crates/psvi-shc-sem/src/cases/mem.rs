@@ -148,6 +148,39 @@ pub fn cases() -> Vec<Case> {
     }
     // atomics
     let dsa = "frontend/translate/Memory.cpp (DS atomics: one atomic per EXEC lane, RTN returns the old value)";
+    // LDS bounds (PrepareMemoryResourceAccess / EmitMemoryElementInBounds,
+    // backend/spirv/spirvEmitterMemoryHelpers.cpp:441-467): plain loads read zero outside the
+    // declared array; DS atomics first truncate into the 64-KiB region, then read zero and do
+    // not run when the truncated index is out of range (spirvEmitterMemory.cpp:860-870).
+    {
+        let zeros = vec![0; LANES];
+        v.push(
+            Case::new("ds_read_b32 out of range reads zero", Class::Lds, "DsReadB32", "backend/spirv/spirvEmitterMemoryHelpers.cpp:441-467")
+                .asm(&["ds_read_b32 v10, v2 offset:16"])
+                .vin(2, lanes(&[0x7ff0]))
+                .want(Expect::Vgpr(10, zeros.clone(), Cmp::Exact)),
+        );
+        v.push(
+            Case::new("ds atomic out of range reads zero", Class::Lds, "DsAddRtnU32", "backend/spirv/spirvEmitterMemory.cpp:860-870")
+                .asm(&["ds_add_rtn_u32 v10, v2, v1"])
+                .vin(1, lanes(&[7]))
+                .vin(2, lanes(&[0x8000]))
+                .exec(1)
+                .want(Expect::Vgpr(10, zeros, Cmp::Exact)),
+        );
+        let mut old = vec![0; LANES];
+        old[0] = 1000;
+        v.push(
+            Case::new("ds atomic truncates before the bounds check", Class::Lds, "DsAddRtnU32", "backend/spirv/spirvEmitterMemory.cpp:860-870")
+                .asm(&["ds_add_rtn_u32 v10, v2, v1"])
+                .vin(1, lanes(&[7]))
+                .vin(2, lanes(&[0x10040]))
+                .exec(1)
+                .lds(64, 1000)
+                .want(Expect::Vgpr(10, old, Cmp::Exact))
+                .want(Expect::Lds(64, 1007)),
+        );
+    }
     v.push(
         Case::new("ds_add_u32 same address", Class::Lds, "DsAddU32", dsa)
             .asm(&["ds_add_u32 v2, v1"])
