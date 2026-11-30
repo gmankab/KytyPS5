@@ -44,6 +44,7 @@ pub mod op {
     pub const MEMBER_DECORATE: u16 = 72;
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
     pub const COMPOSITE_EXTRACT: u16 = 81;
+    pub const COMPOSITE_INSERT: u16 = 82;
     pub const VECTOR_SHUFFLE: u16 = 79;
     pub const SAMPLED_IMAGE: u16 = 86;
     pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
@@ -214,6 +215,7 @@ pub mod deco {
     pub const ALIASED: u32 = 20;
     pub const NO_CONTRACTION: u32 = 42;
     pub const LOCATION: u32 = 30;
+    pub const INDEX: u32 = 32;
     pub const FLAT: u32 = 14;
     pub const NO_PERSPECTIVE: u32 = 13;
     pub const BINDING: u32 = 33;

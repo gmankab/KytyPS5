@@ -958,23 +958,36 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 } else {
                                     ty_v4f32
                                 };
-                                if p.dual_source_blending || p.alpha_blend_source != 0 {
-                                    gaps.insert("dual-source / alpha-source blending exports not lowered".into());
-                                }
                                 (t, ty)
                             }
                         },
                         None => (target, ty_v4f32),
                     };
-                    // exports that reach one render target share its variable
-                    if let Some(&(v, t)) = var_out_colors.values().find(|&&(v, _)| v != 0 && color_locations.get(&v) == Some(&location)) {
-                        var_out_colors.insert(target, (v, t));
-                        continue;
+                    let dual_source = ir.pixel.is_some_and(|p| p.dual_source_blending);
+                    // the reference exits on dual-source outputs beyond index 1
+                    // (spirvEmitterModule.cpp:796-799)
+                    if dual_source && target > 1 {
+                        return Err(SafeReason::SpirvEmit(format!(
+                            "dual-source export target {target} beyond index 1 not implemented"
+                        )));
                     }
+                    // dual source: both outputs at location 0 with their own Decoration Index
+                    // (spirvEmitterModule.cpp:796-804); they never share a variable
+                    if !dual_source {
+                        // exports that reach one render target share its variable
+                        if let Some(&(v, t)) = var_out_colors.values().find(|&&(v, _)| v != 0 && color_locations.get(&v) == Some(&location)) {
+                            var_out_colors.insert(target, (v, t));
+                            continue;
+                        }
+                    }
+                    let location = if dual_source { 0 } else { location };
                     let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::OUTPUT, ty]);
                     let v = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::OUTPUT]);
                     b.decorate(v, deco::LOCATION, &[location]);
+                    if dual_source {
+                        b.decorate(v, deco::INDEX, &[target]);
+                    }
                     interfaces.push(v);
                     color_locations.insert(v, location);
                     var_out_colors.insert(target, (v, ty));
@@ -3788,6 +3801,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     // k11_11_10UNorm bitfield and stored as uvec4 (spirvEmitterFlow.cpp:617-646).
                     // The reference refuses the module when the export is compressed, the
                     // output mode is not 9, or the mapped enable mask misses rgb (:627-631).
+                    let alpha_src = ir.pixel.map_or(0, |p| p.alpha_blend_source);
+                    // dormant color export: with a logical alpha output, exports beyond the
+                    // primary are written nowhere (spirvEmitterFlow.cpp:534-538)
+                    if alpha_src == 0 || *target == 0 {
                     let packed_unorm = ir.pixel.and_then(|p| {
                         let rt = p.export_target(*target)?;
                         (p.target_packed_unorm_mask & (1u8 << rt.min(7)) != 0).then_some(p)
@@ -3906,7 +3923,42 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             op::COMPOSITE_CONSTRUCT,
                             &[ty, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
                         );
+                        // broadcast logical alpha before the primary store: replicate the alpha
+                        // lane across all components, overwrite the lane the export mapping
+                        // routes alpha through with the blend factor, store to the index-1
+                        // output (spirvEmitterFlow.cpp:585-611)
+                        if alpha_src != 0 && *target == 0 && ty == ty_v4f32 {
+                            if let Some(&(blend_var, _)) = var_out_colors.get(&1u32).filter(|v| v.0 != 0) {
+                                let mut alpha = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::VECTOR_SHUFFLE,
+                                    &[ty_v4f32, alpha, v4, v4, 3, 3, 3, 3],
+                                );
+                                // ShaderAlphaBlendSource: None, SourceAlpha, SourceAlphaOne, SourceAlphaZero
+                                let factor = match alpha_src {
+                                    2 => Some(1.0f32),
+                                    3 => Some(0.0f32),
+                                    _ => None,
+                                };
+                                if let Some(f) = factor {
+                                    let mapping = ir.pixel.and_then(|p| p.target_export_mapping.first().copied()).unwrap_or(0xe4);
+                                    if let Some(comp) = (0u32..4).find(|&c| PixelInputInfo::map_component(mapping, c) == 3) {
+                                        let fc = get_f32_const(&mut b, &mut f32_consts, f.to_bits());
+                                        let inserted = b.alloc_id();
+                                        SpirvBuilder::emit_into(
+                                            &mut b.functions,
+                                            op::COMPOSITE_INSERT,
+                                            &[ty_v4f32, inserted, fc, alpha, comp],
+                                        );
+                                        alpha = inserted;
+                                    }
+                                }
+                                SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[blend_var, alpha]);
+                            }
+                        }
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
+                    }
                     }
                     0
                 }
