@@ -101,7 +101,12 @@ impl TexImage {
             && let Ok(d) = psvi_cache::textures::surface_of(key)
             && let Ok(l) = psvi_detile::surface_layout(&d)
         {
-            return l.linear().size;
+            let total = l.linear().size;
+            if self.levels >= key.levels {
+                return total;
+            }
+            // Top levels dropped ([`Textures::drop_top_mips`]): the kept regions' bytes.
+            return kept_region_bytes(&self.regions, total);
         }
         let tb = u64::from(texel_bytes(self.format).unwrap_or(4));
         let mut n = 0u64;
@@ -114,6 +119,44 @@ impl TexImage {
         n * u64::from(self.layers.max(1))
     }
 }
+
+/// Image `t` becomes its levels `d..`: extent and level count shrink, upload regions of the
+/// dropped levels go and the rest are renumbered, levels below `d` need not be read.
+fn apply_mip_drop(t: &mut TexImage, d: u32, floor: u32) {
+    let shrink = |e: u32| (e >> d).max(1);
+    t.extent = [
+        shrink(t.extent[0]),
+        shrink(t.extent[1]),
+        if t.volume { shrink(t.extent[2]) } else { t.extent[2] },
+    ];
+    t.levels -= d;
+    t.regions.retain(|r| r.mip >= d);
+    for r in &mut t.regions {
+        r.mip -= d;
+    }
+    if let Some(Deferred::Guest { floor: f, .. }) = &mut t.deferred {
+        *f = floor.max(d);
+    }
+}
+
+/// Bytes of `regions` (offsets into a linear layout of `total` bytes): each region runs to the
+/// next region's offset, the last to `total`.
+fn kept_region_bytes(regions: &[Region], total: u64) -> u64 {
+    let mut offs: Vec<u64> = regions.iter().map(|r| r.arena_offset).collect();
+    offs.sort_unstable();
+    offs.dedup();
+    let end = |o: u64| offs.iter().copied().find(|&n| n > o).unwrap_or(total).min(total);
+    let mut seen = std::collections::HashSet::new();
+    regions
+        .iter()
+        .filter(|r| seen.insert(r.arena_offset))
+        .map(|r| end(r.arena_offset).saturating_sub(r.arena_offset))
+        .sum()
+}
+
+/// Most mip levels a heap element over the residency budget may lose (each level a quarter of a
+/// 2D texture's bytes) before it reads null instead.
+pub const HEAP_MAX_MIP_DROP: u32 = 4;
 
 /// What a heap element resolved to in the heap texture table.
 #[derive(Clone, Copy, Debug)]
@@ -337,6 +380,10 @@ pub struct Textures {
     /// Heap images that a wider T# would have grown after their device creation (a new image
     /// was made instead).
     pub grow_blocked: u64,
+    /// Heap elements made resident at lower detail ([`Self::drop_top_mips`]) and the levels
+    /// they lost in all.
+    pub mip_dropped: u64,
+    pub mip_dropped_levels: u64,
     pub frozen_storage: Vec<bool>,
     /// (address, width, height) of every image key inserted (`has_surface`).
     surfaces: std::collections::HashSet<(u64, u32, u32)>,
@@ -831,6 +878,7 @@ impl Textures {
         targets: &[TargetRef],
         seeds: &dyn Seeds,
         budget_left: u64,
+        (min_drop, max_drop): (u32, u32),
     ) -> Result<HeapView, String> {
         let td = TextureDescriptor::decode(&key.dwords, if key.r128 { 4 } else { 8 });
         if td.is_null() {
@@ -923,11 +971,67 @@ impl Textures {
             }
         }
         let new_bytes: u64 = self.images[n0..].iter().map(TexImage::bytes).sum();
-        if new_bytes > budget_left {
-            self.drop_new_images(n0, logs);
-            return Err("over the heap residency budget".into());
+        if new_bytes > budget_left || (min_drop > 0 && self.images.len() == n0 + 1 && ii == n0) {
+            // Lower detail instead of null: a texture read from guest memory, new for this
+            // element, loses its top mip levels (at least `min_drop`, its share) until it fits
+            // (the element's views shift down).
+            if self.images.len() == n0 + 1
+                && ii == n0
+                && let Some(d) = self.drop_top_mips(ii, budget_left, min_drop.min(max_drop), max_drop)
+            {
+                self.mip_dropped += 1;
+                self.mip_dropped_levels += u64::from(d);
+                return Ok(HeapView { view: v, new_bytes: self.images[ii].bytes() });
+            }
+            if new_bytes > budget_left {
+                self.drop_new_images(n0, logs);
+                return Err("over the heap residency budget".into());
+            }
         }
         Ok(HeapView { view: v, new_bytes })
+    }
+
+    /// Drops the fewest top mip levels (at least `min_drop`, at most `max_drop`, keeping one)
+    /// of image `ii`, a deferred guest texture, that bring its bytes under `budget`: the image
+    /// becomes the guest surface's levels `d..`, its upload regions skip the dropped levels
+    /// (their linear offsets stay: the device half detiles the whole surface) and its views'
+    /// levels shift down by `d`. Shaders see a texture `2^d` times smaller (normalized sampling
+    /// unchanged; texel fetches and size queries see the smaller image). `None`: not such a
+    /// texture, or still too big.
+    pub fn drop_top_mips(&mut self, ii: usize, budget: u64, min_drop: u32, max_drop: u32) -> Option<u32> {
+        let t = &self.images[ii];
+        let Some(Deferred::Guest { floor, .. }) = &t.deferred else {
+            return None;
+        };
+        if !matches!(t.source, TexSource::Guest) || t.levels < 2 {
+            return None;
+        }
+        let floor = *floor;
+        let d = (min_drop.max(1)..=max_drop.min(t.levels - 1)).find(|&d| {
+            let mut c = t.clone();
+            apply_mip_drop(&mut c, d, floor);
+            c.bytes() <= budget
+        })?;
+        apply_mip_drop(&mut self.images[ii], d, floor);
+        let levels = self.images[ii].levels;
+        for v in self.views.iter_mut().filter(|v| v.image == ii) {
+            let top = v.base_level + v.level_count;
+            v.base_level = v.base_level.saturating_sub(d).min(levels - 1);
+            v.level_count = top.saturating_sub(d).saturating_sub(v.base_level).clamp(1, levels - v.base_level);
+        }
+        Some(d)
+    }
+
+    /// Device bytes a heap element's texture would take at full detail, from its descriptor
+    /// alone (no memory read; `None`: not a plain guest surface). For planning only.
+    pub fn heap_element_bytes(key: &super::heap::HeapKey) -> Option<u64> {
+        let td = TextureDescriptor::decode(&key.dwords, if key.r128 { 4 } else { 8 });
+        if td.is_null() {
+            return None;
+        }
+        let b = td.binding(TextureUsage::default()).ok()?;
+        let desc = psvi_cache::textures::surface_of(&b.image).ok()?;
+        Some(psvi_detile::surface_layout(&desc).ok()?.linear().size)
     }
 
     /// The table's size now, for [`Self::rollback_to`].

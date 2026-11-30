@@ -743,6 +743,12 @@ impl<'c> DeviceHalf<'c> {
                 self.res.remove_view(super::lower::CACHE_VIEW0 + v as u32);
             }
         }
+        // ---- image heap: evicted textures (elements the mirror released), as the cache's ----
+        if (!unit.needs.heap_retired_images.is_empty() || !unit.needs.heap_retired_views.is_empty())
+            && let Some(h) = low.heap.as_ref()
+        {
+            self.heap.retire(&h.tex, &unit.needs.heap_retired_images, &unit.needs.heap_retired_views);
+        }
         // ---- frame resources ----
         // Per-frame arena: one buffer per frame. Persistent arena (class B guest copies kept
         // across frames): one buffer; the frame region of this frame's parity is rewritten only

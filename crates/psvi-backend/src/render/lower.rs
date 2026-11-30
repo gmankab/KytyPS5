@@ -439,6 +439,10 @@ pub struct UnitNeeds {
     /// the deferred destruction).
     pub cache_retired_images: Vec<usize>,
     pub cache_retired_views: Vec<usize>,
+    /// Heap-table images / views evicted while an earlier unit was open (their elements were
+    /// released by the mirror): destroyed by the device half like the cache's.
+    pub heap_retired_images: Vec<usize>,
+    pub heap_retired_views: Vec<usize>,
     /// Guard slots used by the unit and their jobs (device addresses filled at device time).
     pub guard: Vec<GuardUse>,
     /// First arena word of the guard's source binding (job source words are relative to it).
@@ -960,6 +964,8 @@ pub struct Lowering {
     cache_retire_open: super::tex::Retired,
     /// Cache images invalidated while the last built unit was open: destroyed at the next unit.
     cache_retire_ready: super::tex::Retired,
+    /// Heap evictions handed over one unit late, as the cache's.
+    heap_retire_ready: super::tex::Retired,
     /// Guest buffers written by rendered ops of the frame: address -> (unit, max bytes) (DCC
     /// metadata writers).
     written: HashMap<u64, (u64, u64)>,
@@ -1393,6 +1399,7 @@ impl Lowering {
             cache_evict_blocked: None,
             cache_retire_open: Default::default(),
             cache_retire_ready: Default::default(),
+            heap_retire_ready: Default::default(),
             written: HashMap::new(),
             target_dcc: HashMap::new(),
             target_writes: Vec::new(),
@@ -3655,6 +3662,16 @@ impl Lowering {
             }
         }
         needs.cache_retired_views = ready.views;
+        // Heap textures evicted while the previous unit was open, the same way.
+        if let Some(h) = self.heap.as_mut() {
+            let ready = std::mem::replace(&mut self.heap_retire_ready, std::mem::take(&mut h.retire_open));
+            for i in ready.images {
+                if h.tex.release(i) {
+                    needs.heap_retired_images.push(i);
+                }
+            }
+            needs.heap_retired_views = ready.views;
+        }
         // Over the budget: least recently bound images go (two units late, as above).
         self.evict_cache();
         // Targets unused for too long (slots stay; their ids are freed for later targets).
