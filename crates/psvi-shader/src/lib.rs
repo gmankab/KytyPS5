@@ -889,6 +889,17 @@ pub mod output_kind {
 }
 
 impl Module {
+    /// The flattened-SRT slot pairs (low, high) holding the guest TLAS header address of each
+    /// ray-query context, in context order (`program.info.ray_query_tlases`,
+    /// RayQueryTraversal.cpp:1486-1493); empty unless the profile enabled ray queries and a walk
+    /// was lowered.
+    pub fn ray_query_tlases(&self) -> Vec<(u32, u32)> {
+        let mut n = 0u32;
+        // SAFETY: pointer lives as long as the module; copied before returning.
+        let p = unsafe { sys::kyty_shader_module_ray_query_tlases(self.0, &mut n) };
+        module_slice(p, 2 * n as usize).chunks_exact(2).map(|c| (c[0], c[1])).collect()
+    }
+
     pub fn spirv(&self) -> &[u32] {
         let mut n = 0usize;
         // SAFETY: pointer lives as long as the module; the returned slice borrows self.
