@@ -761,4 +761,74 @@ fn image_uscaled_conversion_scales_and_swizzles() {
     // format 32 = packed 11_11_10 uscaled: still a gap, no conversion scaling
     let m = emit_spirv(&prog(32, 0xfac), &HostProfile::default()).unwrap();
     assert!(m.gaps.iter().any(|g| g.contains("conversion")), "packed conversion not gapped: {:?}", m.gaps);
+
+/// shc-float-image-atomic: IMAGE_ATOMIC_FMIN/FMAX order f32 bit patterns like the reference's
+/// EmitFloatAtomicReplacement (spirvEmitterMemoryHelpers.cpp:866-887): a sign-magnitude key,
+/// NaN never replaces, and +0/-0 are unordered. Evaluated on the value each
+/// OpAtomicCompareExchange would store, with the texel's old bits as memory.
+#[test]
+fn float_image_atomic_orders_floats() {
+    use psvi_shc_ir::spec::{ImageSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, AtomicOp, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    use psvi_shc_spirv::images::{dim, numeric};
+    // one program: an FMin then an FMax image atomic on the same atomic image
+    let module = |src_bits: u32| -> Vec<u32> {
+        let mut ir = IrProgram::new(Stage::Compute, 0x67, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        // atomic images bind the raw R32 UInt view whatever the numeric class
+        // (ResourceMaterialization.cpp: "Atomics bind a raw R32/R64 UInt view")
+        let img = ir.resources.get_or_insert_image(
+            ResourceSource::UserData { start_sgpr: 0, dwords: 8 },
+            AccessFlags::ATOMIC,
+            psvi_shc_ir::ImageDimension::Dim2D,
+            false,
+            false,
+            false,
+            false,
+        );
+        let mut spec = Specialization::default();
+        spec.images.push(ImageSpec { numeric_class: numeric::UINT, dimension: dim::D2, mip_count: 1, ..ImageSpec::default() });
+        ir.specialization = Some(spec);
+        let c = |v: u32, ir: &mut IrProgram| ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(v));
+        let coords = vec![c(0, &mut ir), c(0, &mut ir), c(0, &mut ir), c(0, &mut ir)];
+        let src = c(src_bits, &mut ir);
+        for op in [AtomicOp::FMin, AtomicOp::FMax] {
+            ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ImageAtomic { image: img, coords: coords.clone(), op, value: src, compare: None });
+        }
+        let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+        verify_spirv_structure(&m.spirv).unwrap();
+        assert!(!m.gaps.iter().any(|g| g.contains("float image atomic")), "{:?}", m.gaps);
+        m.spirv
+    };
+    let cas_next = |spirv: &[u32], old: u32, which: usize| -> u32 {
+        let is = insts(spirv);
+        let cas: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 230).map(|(_, a)| a).collect();
+        assert_eq!(cas.len(), 2, "one CAS loop per float atomic");
+        let mut ev = Eval::new(spirv, old);
+        ev.v(cas[which][6]) // OpAtomicCompareExchange desired value
+    };
+    let f = |x: f32| x.to_bits();
+    let nan = f32::NAN.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    // (old, src, want_fmin, want_fmax): unordered pairs keep the old texel
+    let cases: &[(u32, u32, u32, u32)] = &[
+        (f(1.0), f(2.0), f(1.0), f(2.0)),
+        (f(2.0), f(1.0), f(1.0), f(2.0)),
+        (f(-1.0), f(1.0), f(-1.0), f(1.0)),
+        (f(1.0), f(-1.0), f(-1.0), f(1.0)),
+        (f(1.0), nan, f(1.0), f(1.0)),  // NaN source: unordered, keep old
+        (nan, f(1.0), nan, nan),        // NaN old: unordered, keep old
+        (f(-0.0), f(0.0), f(-0.0), f(-0.0)), // zeros: unordered, keep old
+        (f(0.0), f(-0.0), f(0.0), f(0.0)),
+        (f(1.0), 0x0000_0001, 0x0000_0001, f(1.0)), // min denormal below 1.0
+        (0x8000_0001, 0x0000_0001, 0x8000_0001, 0x0000_0001), // -denormal < +denormal
+        (inf, f(1.0), f(1.0), inf),
+        (f32::NEG_INFINITY.to_bits(), f(-1.0), f32::NEG_INFINITY.to_bits(), f(-1.0)),
+    ];
+    for &(old, src, want_min, want_max) in cases {
+        let spirv = module(src);
+        assert_eq!(cas_next(&spirv, old, 0), want_min, "FMin old={old:#x} src={src:#x}");
+        assert_eq!(cas_next(&spirv, old, 1), want_max, "FMax old={old:#x} src={src:#x}");
+    }
 }

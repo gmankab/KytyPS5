@@ -198,6 +198,57 @@ fn images_are_per_kind_arrays_with_reference_types() {
     }
 }
 
+/// shc-float-image-atomic: IMAGE_ATOMIC_FMIN/FMAX lower to an OpAtomicCompareExchange loop over
+/// the image texel pointer with the reference's float ordering (EmitFloatAtomicReplacement,
+/// spirvEmitterMemoryHelpers.cpp:866-887; AtomicUpdate spirvEmitterInternal.h:736-776), not to
+/// the integer UMin/UMax ops.
+#[test]
+fn float_image_atomic_min_max() {
+    let mut ir = IrProgram::new(Stage::Compute, 0x53, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    // atomic images bind the raw R32 UInt view whatever the numeric class
+    // (ResourceMaterialization.cpp: "Atomics bind a raw R32/R64 UInt view")
+    let img = ir.resources.get_or_insert_image(
+        ResourceSource::UserData { start_sgpr: 0, dwords: 8 },
+        AccessFlags::ATOMIC,
+        D::Dim2D,
+        false,
+        false,
+        false,
+        false,
+    );
+    let mut spec = Specialization::default();
+    spec.images.push(ImageSpec { numeric_class: numeric::UINT, dimension: dim::D2, mip_count: 1, ..ImageSpec::default() });
+    ir.specialization = Some(spec);
+    let c = |v: u32, ir: &mut IrProgram| ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(v));
+    let coords = vec![c(0, &mut ir), c(0, &mut ir), c(0, &mut ir), c(0, &mut ir)];
+    let src = c(0x3f80_0000, &mut ir); // 1.0f
+    for op in [AtomicOp::FMin, AtomicOp::FMax] {
+        ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ImageAtomic { image: img, coords: coords.clone(), op, value: src, compare: None });
+    }
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    spirv_val(&m.spirv, "float-atomic");
+    // the translate gap "float image atomic min/max (integer used)" is gone; the generic
+    // "image operation: atomic" note every image atomic carries remains
+    assert!(!m.gaps.iter().any(|g| g.contains("float image atomic")), "{:?}", m.gaps);
+    // one compare-exchange loop per atomic; no integer min/max atomic op
+    let mut ops = Vec::new();
+    let mut i = 5;
+    while i < m.spirv.len() {
+        let n = (m.spirv[i] >> 16) as usize;
+        if n == 0 || i + n > m.spirv.len() {
+            break;
+        }
+        ops.push(m.spirv[i] & 0xffff);
+        i += n;
+    }
+    assert_eq!(ops.iter().filter(|&&op| op == 230).count(), 2, "one OpAtomicCompareExchange per float atomic");
+    // OpAtomicU/SMin/Max are 236-239: float atomics must not lower to them
+    assert!(!ops.iter().any(|&op| (236..=239).contains(&op)), "no integer atomic min/max: {ops:?}");
+}
+
 #[test]
 fn heap_images_get_no_set0_declaration() {
     let mut ir = program(Stage::Compute);
