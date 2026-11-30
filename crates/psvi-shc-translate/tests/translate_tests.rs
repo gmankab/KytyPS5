@@ -864,3 +864,49 @@ fn constant_compares_emit_const_masks() {
     let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
     assert!(!ops.iter().any(|o| matches!(o, IrOp::CmpEq(_, _) | IrOp::CmpLtU(_, _) | IrOp::CmpLtS(_, _))), "constant compares read nothing");
 }
+
+/// shc-ds-64bit-atomics: DS_ADD/OR_U64 and DS_MAX_RTN_U64 become u64-view shared atomics;
+/// only the RTN form writes the old pair back.
+#[test]
+fn ds_64bit_atomics_translate_with_op() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    use psvi_shc_ir::AtomicOp;
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Ds;
+        i.dst = vgpr(10);
+        i.src0 = vgpr(1);
+        i.src1 = vgpr(2);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::DsAddU64, 0),
+            inst(Opcode::DsOrB64, 8),
+            inst(Opcode::DsMaxRtnU64, 16),
+            end,
+        ],
+        decoded_words: 8,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0xd64, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    let n = |want: AtomicOp| ops.iter().filter(|o| matches!(o, IrOp::SharedAtomic64 { op, .. } if *op == want)).count();
+    assert_eq!(n(AtomicOp::Add), 1, "add64");
+    assert_eq!(n(AtomicOp::Or), 1, "or64");
+    assert_eq!(n(AtomicOp::UMax), 1, "umax64");
+    assert!(ir.resources.uses_int64_atomics, "int64 atomics capability flagged");
+}
