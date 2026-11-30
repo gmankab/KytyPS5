@@ -553,7 +553,7 @@ struct Pipes {
     /// Translate requests of the modules emitted live (call programs), by module id.
     live: HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>,
     reqs: Mutex<Vec<PipelineRequest>>,
-    compiler: Option<Mutex<StoreCompiler>>,
+    compiler: Option<StoreCompiler>,
     built: Mutex<HashMap<u64, Arc<BuiltPipeline>>>,
     failed: Mutex<Vec<String>>,
 }
@@ -597,10 +597,9 @@ impl PipelineSource for Pipes {
         let Some(c) = &self.compiler else {
             return (Slot::SafeLane, None);
         };
-        let r = c.lock().map_err(|_| "poisoned".to_string()).and_then(|c| {
-            c.compile(&req, BuildMode::Optimized)
-                .map_err(|e| format!("{e:?}"))
-        });
+        // No lock around the driver compile: the record stage resolves a unit's pipelines on
+        // several threads at once (psvi_record::stage), and a compile takes seconds.
+        let r = c.compile(&req, BuildMode::Optimized).map_err(|e| format!("{e:?}"));
         match r {
             Ok(b) => {
                 let b = Arc::new(b);
@@ -1871,11 +1870,11 @@ fn main() -> ExitCode {
                 for m in driven.ops.iter().flat_map(|po| po.live.iter()) {
                     lt.add(m);
                 }
-                Some(Mutex::new(
+                Some(
                     StoreCompiler::new(Arc::clone(d), store, DriverCacheConfig::default())
                         .map_err(|e| format!("store compiler: {e}"))?
                         .with_translator(Box::new(lt)),
-                ))
+                )
             }
             None => None,
         };

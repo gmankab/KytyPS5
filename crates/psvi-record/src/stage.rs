@@ -252,6 +252,30 @@ impl<'c> RecordStage<'c> {
             }
         }
         let pipelines = PipelineTable::new(&f.input.pipelines);
+        // First-use driver compiles take seconds each: resolve the unit's pipelines on every
+        // core before recording instead of one by one as the recorder meets them
+        // (`PSVI_COMPILE_THREADS`, 1 = off; a source that is already compiled returns at once).
+        let threads = std::env::var("PSVI_COMPILE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)))
+            .min(f.input.pipelines.len());
+        if threads > 1 {
+            let next = std::sync::atomic::AtomicU32::new(0);
+            let n = f.input.pipelines.len() as u32;
+            let (table, src) = (&pipelines, f.source);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        table.get(i, src);
+                    });
+                }
+            });
+        }
         let gpu_writes = crate::check::GpuWrites::from_plan_input(f.plan_input);
         let sets = crate::sets::SetPools::new(self.ctx.raw_device());
         let refs = FrameRefs {

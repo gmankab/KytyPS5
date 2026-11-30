@@ -302,8 +302,21 @@ impl Compiler for StoreCompiler {
                     return Err(SafeLaneReason::Unsupported("not a compute module".into()));
                 }
                 let l = self.layout(&[&m.facts])?;
+                // A driver compile that never returns must be attributable: the module is named
+                // before the call, the time after it when it was slow.
+                let log = std::env::var_os("PSVI_COMPILE_LOG").is_some_and(|v| v != "0");
+                if log {
+                    eprintln!("psvi-compile: compute module {module_id:016x}: driver compile starts");
+                }
+                let t0 = std::time::Instant::now();
                 let (p, t) = create_compute(&self.dev, &l, &m, self.cache.raw(), optimize)
                     .map_err(map_err)?;
+                if log || t0.elapsed().as_secs() >= 2 {
+                    eprintln!(
+                        "psvi-compile: compute module {module_id:016x}: driver compile took {:.1} s",
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
                 Ok(BuiltPipeline {
                     pipeline: p,
                     modules: vec![m],
