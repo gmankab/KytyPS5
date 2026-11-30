@@ -892,6 +892,7 @@ dependencies = [
  "psvi-shc",
  "psvi-trace",
  "psvi-walk",
+ "zstd",
 ]
 
 [[package]]
