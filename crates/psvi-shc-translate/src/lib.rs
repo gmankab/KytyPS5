@@ -2641,6 +2641,8 @@ impl Translator<'_> {
             | Opcode::SCbranchCdbgsysAndUser
             | Opcode::SSubvectorLoopBegin
             | Opcode::SSubvectorLoopEnd => Ok(()),
+            // S_TTRACEDATA: Void trace-data op, no GPR/SCC/EXEC write (Control.cpp:195, ValueOpcodes.inc:370, spirvEmitterInstructions.h:214) -> no IR
+            Opcode::STtracedata => Ok(()),
 
             // S_BFM_B32: D.u = ((1u << (S0 & 31)) - 1u) << (S1 & 31) (RDNA2 §8.2 / ScalarAluOps.cpp)
             Opcode::SBfmB32 => {
