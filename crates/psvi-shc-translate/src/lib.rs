@@ -1397,6 +1397,52 @@ impl Translator<'_> {
         }
     }
 
+    /// The operand's selected 16-bit lane as 32 bits, sign- or zero-extended (reference
+    /// `ReadU16AsU32`/`ReadU16LaneAsU32`, Translate.cpp:363-400): byte lanes for SDWA
+    /// selectors 0-3, the high word for selector 5 or an OP_SEL source, else the low word.
+    fn read_u16_lane(&mut self, op: &Operand, sign: bool) -> ValueId {
+        let raw = self.read_u32(op);
+        let bb = self.cur_bb;
+        let (off, width) = if op.sdwa_sel <= 3 {
+            (op.sdwa_sel * 8, 8)
+        } else if op.sdwa_sel == 5 || (op.sdwa_sel == 6 && op.op_sel) {
+            (16, 16)
+        } else {
+            (0, 16)
+        };
+        let offset = self.const_u32(off);
+        let count = self.const_u32(width);
+        if sign {
+            self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldExtractS { base: raw, offset, count })
+        } else {
+            self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldExtractU { base: raw, offset, count })
+        }
+    }
+
+    /// A 16-bit result write (reference `Write16Bits`, Translate.cpp:437-450): the destination's
+    /// selected half is replaced and the other preserved; an explicit full-dword SDWA selector
+    /// zero-extends instead.
+    fn write16_bits(&mut self, dst: &Operand, val: ValueId) {
+        let bb = self.cur_bb;
+        if dst.explicit_sdwa_dst && dst.sdwa_sel == 6 {
+            let m = self.const_u32(0xffff);
+            let z = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(val, m));
+            self.set_vgpr(dst.reg, z);
+            return;
+        }
+        let bit_off = if dst.sdwa_sel == 5 { 16 } else { 0 };
+        let off_v = self.const_u32(bit_off);
+        let cnt_v = self.const_u32(16);
+        let old = self.read_vgpr(dst.reg);
+        let merged = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldInsert {
+            base: old,
+            insert: val,
+            offset: off_v,
+            count: cnt_v,
+        });
+        self.set_vgpr(dst.reg, merged);
+    }
+
     /// `select(mask, 1, 0)` (reference `ConditionBit`, Translate.cpp:621-623).
     fn condition_bit(&mut self, op: &Operand) -> ValueId {
         let m = self.read_mask(op);
@@ -3121,15 +3167,6 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, packed);
                 Ok(())
             }
-            Opcode::VSubNcI16 => {
-                let a = self.read_u32(&inst.src0);
-                let b = self.read_u32(&inst.src1);
-                let m16 = self.const_u32(0xffff);
-                let diff = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ISub(a, b));
-                let r = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(diff, m16));
-                self.write_operand(&inst.dst, r);
-                Ok(())
-            }
             // SHCWAVE (GPU finding F7): 64-bit VALU shifts, count & 63, through `shift64` (was:
             // V_LSHRREV_B64 only, count & 31 and `hi << (32 - count)`, an undefined SPIR-V shift
             // by 32 for count 0; V_LSHLREV_B64 / V_ASHRREV_I64 were untranslated). Reference
@@ -3281,7 +3318,7 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, packed);
                 Ok(())
             }
-            // 64-bit / 16-bit vector compares (VCmp*U64, VCmpx*U64, VCmpx*I16/U16)
+            // 64-bit vector compares (VCmp*U64, VCmpx*U64)
             Opcode::VCmpEqU64
             | Opcode::VCmpNeU64
             | Opcode::VCmpLtU64
@@ -3292,31 +3329,16 @@ impl Translator<'_> {
             | Opcode::VCmpxGtU64
             | Opcode::VCmpxGeU64
             | Opcode::VCmpxFU64
-            | Opcode::VCmpxTU64
-            | Opcode::VCmpxLtI16
-            | Opcode::VCmpxEqI16
-            | Opcode::VCmpxLeI16
-            | Opcode::VCmpxGtI16
-            | Opcode::VCmpxNeI16
-            | Opcode::VCmpxGeI16
-            | Opcode::VCmpxLtU16
-            | Opcode::VCmpxEqU16
-            | Opcode::VCmpxLeU16
-            | Opcode::VCmpxGtU16
-            | Opcode::VCmpxNeU16
-            | Opcode::VCmpxGeU16 => {
+            | Opcode::VCmpxTU64 => {
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
                 let op = match inst.opcode {
-                    Opcode::VCmpEqU64 | Opcode::VCmpxEqU64 | Opcode::VCmpxEqI16 | Opcode::VCmpxEqU16 => IrOp::CmpEq(a, b),
-                    Opcode::VCmpNeU64 | Opcode::VCmpxNeU64 | Opcode::VCmpxNeI16 | Opcode::VCmpxNeU16 => IrOp::CmpNe(a, b),
-                    Opcode::VCmpLtU64 | Opcode::VCmpxLtU64 | Opcode::VCmpxLtU16 => IrOp::CmpLtU(a, b),
-                    Opcode::VCmpxLeU64 | Opcode::VCmpxLeU16 => IrOp::CmpLeU(a, b),
-                    Opcode::VCmpxGtU64 | Opcode::VCmpxGtU16 => IrOp::CmpGtU(a, b),
-                    Opcode::VCmpxGeU64 | Opcode::VCmpxGeU16 => IrOp::CmpGeU(a, b),
-                    Opcode::VCmpxLtI16 => IrOp::CmpLtS(a, b),
-                    Opcode::VCmpxLeI16 => IrOp::CmpLeS(a, b),
-                    Opcode::VCmpxGtI16 => IrOp::CmpGtS(a, b),
+                    Opcode::VCmpEqU64 | Opcode::VCmpxEqU64 => IrOp::CmpEq(a, b),
+                    Opcode::VCmpNeU64 | Opcode::VCmpxNeU64 => IrOp::CmpNe(a, b),
+                    Opcode::VCmpLtU64 | Opcode::VCmpxLtU64 => IrOp::CmpLtU(a, b),
+                    Opcode::VCmpxLeU64 => IrOp::CmpLeU(a, b),
+                    Opcode::VCmpxGtU64 => IrOp::CmpGtU(a, b),
+                    Opcode::VCmpxGeU64 => IrOp::CmpGeU(a, b),
                     _ => IrOp::CmpGeS(a, b),
                 };
                 let c = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, op);
@@ -5646,6 +5668,157 @@ impl Translator<'_> {
                 } else {
                     self.write_cmpx(c);
                 }
+                Ok(())
+            }
+
+            // ---- 16-bit integer vector ALU ops (Vector.cpp:134-410, Integer.cpp:15-51): the
+            // operands' selected 16-bit lanes are sign/zero extended, the math runs in 32 bits,
+            // the result writes the destination's half preserving the other ----
+            Opcode::VCmpLtI16
+            | Opcode::VCmpEqI16
+            | Opcode::VCmpLeI16
+            | Opcode::VCmpGtI16
+            | Opcode::VCmpNeI16
+            | Opcode::VCmpGeI16
+            | Opcode::VCmpLtU16
+            | Opcode::VCmpEqU16
+            | Opcode::VCmpLeU16
+            | Opcode::VCmpGtU16
+            | Opcode::VCmpNeU16
+            | Opcode::VCmpGeU16
+            | Opcode::VCmpxLtI16
+            | Opcode::VCmpxEqI16
+            | Opcode::VCmpxLeI16
+            | Opcode::VCmpxGtI16
+            | Opcode::VCmpxNeI16
+            | Opcode::VCmpxGeI16
+            | Opcode::VCmpxLtU16
+            | Opcode::VCmpxEqU16
+            | Opcode::VCmpxLeU16
+            | Opcode::VCmpxGtU16
+            | Opcode::VCmpxNeU16
+            | Opcode::VCmpxGeU16 => {
+                use Opcode as O;
+                let signed = matches!(
+                    inst.opcode,
+                    O::VCmpLtI16 | O::VCmpEqI16 | O::VCmpLeI16 | O::VCmpGtI16 | O::VCmpNeI16 | O::VCmpGeI16
+                        | O::VCmpxLtI16 | O::VCmpxEqI16 | O::VCmpxLeI16 | O::VCmpxGtI16 | O::VCmpxNeI16 | O::VCmpxGeI16
+                );
+                let a = self.read_u16_lane(&inst.src0, signed);
+                let b = self.read_u16_lane(&inst.src1, signed);
+                let lt = matches!(inst.opcode, O::VCmpLtI16 | O::VCmpLtU16 | O::VCmpxLtI16 | O::VCmpxLtU16);
+                let le = matches!(inst.opcode, O::VCmpLeI16 | O::VCmpLeU16 | O::VCmpxLeI16 | O::VCmpxLeU16);
+                let gt = matches!(inst.opcode, O::VCmpGtI16 | O::VCmpGtU16 | O::VCmpxGtI16 | O::VCmpxGtU16);
+                let ge = matches!(inst.opcode, O::VCmpGeI16 | O::VCmpGeU16 | O::VCmpxGeI16 | O::VCmpxGeU16);
+                let eq = matches!(inst.opcode, O::VCmpEqI16 | O::VCmpEqU16 | O::VCmpxEqI16 | O::VCmpxEqU16);
+                let ne = matches!(inst.opcode, O::VCmpNeI16 | O::VCmpNeU16 | O::VCmpxNeI16 | O::VCmpxNeU16);
+                let c = if eq {
+                    self.bool_u(IrOp::CmpEq(a, b))
+                } else if ne {
+                    self.bool_u(IrOp::CmpNe(a, b))
+                } else if lt {
+                    self.bool_u(if signed { IrOp::CmpLtS(a, b) } else { IrOp::CmpLtU(a, b) })
+                } else if le {
+                    self.bool_u(if signed { IrOp::CmpLeS(a, b) } else { IrOp::CmpLeU(a, b) })
+                } else if gt {
+                    self.bool_u(if signed { IrOp::CmpGtS(a, b) } else { IrOp::CmpGtU(a, b) })
+                } else if ge {
+                    self.bool_u(if signed { IrOp::CmpGeS(a, b) } else { IrOp::CmpGeU(a, b) })
+                } else {
+                    unreachable!()
+                };
+                if matches!(
+                    inst.opcode,
+                    O::VCmpxLtI16 | O::VCmpxEqI16 | O::VCmpxLeI16 | O::VCmpxGtI16 | O::VCmpxNeI16 | O::VCmpxGeI16
+                        | O::VCmpxLtU16 | O::VCmpxEqU16 | O::VCmpxLeU16 | O::VCmpxGtU16 | O::VCmpxNeU16 | O::VCmpxGeU16
+                ) {
+                    self.write_cmpx(c);
+                } else {
+                    self.write_vector_mask(&inst.dst, c);
+                }
+                Ok(())
+            }
+            Opcode::VMinI16
+            | Opcode::VMaxI16
+            | Opcode::VMinU16
+            | Opcode::VMaxU16
+            | Opcode::VAddNcU16
+            | Opcode::VAddNcI16
+            | Opcode::VSubNcU16
+            | Opcode::VSubNcI16 => {
+                use Opcode as O;
+                let signed = matches!(inst.opcode, O::VMinI16 | O::VMaxI16);
+                let a = self.read_u16_lane(&inst.src0, signed);
+                let b = self.read_u16_lane(&inst.src1, signed);
+                let r = match inst.opcode {
+                    O::VMinI16 => self.u32_op(IrOp::SMin(a, b)),
+                    O::VMaxI16 => self.u32_op(IrOp::SMax(a, b)),
+                    O::VMinU16 => self.u32_op(IrOp::UMin(a, b)),
+                    O::VMaxU16 => self.u32_op(IrOp::UMax(a, b)),
+                    O::VAddNcU16 | O::VAddNcI16 => self.u32_op(IrOp::IAdd(a, b)),
+                    _ => self.u32_op(IrOp::ISub(a, b)),
+                };
+                self.write16_bits(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::VMadI16 | Opcode::VMadU16 => {
+                let signed = inst.opcode == Opcode::VMadI16;
+                let a = self.read_u16_lane(&inst.src0, signed);
+                let b = self.read_u16_lane(&inst.src1, signed);
+                let c = self.read_u16_lane(&inst.src2, signed);
+                let prod = self.u32_op(IrOp::IMul(a, b));
+                let r = self.u32_op(IrOp::IAdd(prod, c));
+                self.write16_bits(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::VMin3I16
+            | Opcode::VMin3U16
+            | Opcode::VMax3I16
+            | Opcode::VMax3U16
+            | Opcode::VMed3I16
+            | Opcode::VMed3U16 => {
+                use Opcode as O;
+                let signed = matches!(inst.opcode, O::VMin3I16 | O::VMax3I16 | O::VMed3I16);
+                let a = self.read_u16_lane(&inst.src0, signed);
+                let b = self.read_u16_lane(&inst.src1, signed);
+                let c = self.read_u16_lane(&inst.src2, signed);
+                let r = match inst.opcode {
+                    O::VMin3I16 | O::VMin3U16 => {
+                        let ab = if signed { self.u32_op(IrOp::SMin(a, b)) } else { self.u32_op(IrOp::UMin(a, b)) };
+                        if signed { self.u32_op(IrOp::SMin(ab, c)) } else { self.u32_op(IrOp::UMin(ab, c)) }
+                    }
+                    O::VMax3I16 | O::VMax3U16 => {
+                        let ab = if signed { self.u32_op(IrOp::SMax(a, b)) } else { self.u32_op(IrOp::UMax(a, b)) };
+                        if signed { self.u32_op(IrOp::SMax(ab, c)) } else { self.u32_op(IrOp::UMax(ab, c)) }
+                    }
+                    _ => {
+                        // med3 = max(min(a, b), min(max(a, b), c))
+                        let (lo, hi) = if signed {
+                            (self.u32_op(IrOp::SMin(a, b)), self.u32_op(IrOp::SMax(a, b)))
+                        } else {
+                            (self.u32_op(IrOp::UMin(a, b)), self.u32_op(IrOp::UMax(a, b)))
+                        };
+                        let hi_c = if signed { self.u32_op(IrOp::SMin(hi, c)) } else { self.u32_op(IrOp::UMin(hi, c)) };
+                        if signed { self.u32_op(IrOp::SMax(lo, hi_c)) } else { self.u32_op(IrOp::UMax(lo, hi_c)) }
+                    }
+                };
+                self.write16_bits(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::VLshlrevB16 | Opcode::VLshrrevB16 | Opcode::VAshrrevI16 => {
+                use Opcode as O;
+                let arithmetic = inst.opcode == O::VAshrrevI16;
+                // rev forms: src0 is the shift count (& 15), src1 the value (Vector.cpp:390-395)
+                let value = self.read_u16_lane(&inst.src1, arithmetic);
+                let raw_count = self.read_u16_lane(&inst.src0, false);
+                let c15 = self.const_u32(15);
+                let count = self.u32_op(IrOp::BitAnd(raw_count, c15));
+                let r = match inst.opcode {
+                    O::VLshlrevB16 => self.u32_op(IrOp::Shl(value, count)),
+                    O::VLshrrevB16 => self.u32_op(IrOp::LShr(value, count)),
+                    _ => self.u32_op(IrOp::AShr(value, count)),
+                };
+                self.write16_bits(&inst.dst, r);
                 Ok(())
             }
 
