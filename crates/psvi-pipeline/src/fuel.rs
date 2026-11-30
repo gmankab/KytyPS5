@@ -1120,6 +1120,45 @@ pub fn iteration_bound(w: &[u32], cap: u32) -> Result<u64, FuelError> {
         .unwrap_or(0))
 }
 
+/// Threads of one work group of a compute module (`OpExecutionMode LocalSize`); 0 when the
+/// module declares none.
+#[must_use]
+pub fn local_size(w: &[u32]) -> u32 {
+    let mut at = 5;
+    while at < w.len() {
+        let n = (w[at] >> 16) as usize;
+        if n == 0 || at + n > w.len() {
+            break;
+        }
+        match w[at] & 0xffff {
+            // OpExecutionMode <entry> LocalSize x y z
+            16 if n == 6 && w[at + 2] == 17 => {
+                return w[at + 3]
+                    .saturating_mul(w[at + 4])
+                    .saturating_mul(w[at + 5]);
+            }
+            op::FUNCTION => break,
+            _ => {}
+        }
+        at += n;
+    }
+    0
+}
+
+/// The loop iterations one invocation of the module can make at most as it reaches a driver
+/// in this process ([`apply`]: the cap of [`FuelConfig::from_env`]): 0 without loops,
+/// `u64::MAX` when the pass is switched off or cannot bound the module.
+#[must_use]
+pub fn invocation_bound(w: &[u32]) -> u64 {
+    if !has_loops(w) {
+        return 0;
+    }
+    match FuelConfig::from_env() {
+        Some(cap) => iteration_bound(w, cap).unwrap_or(u64::MAX),
+        None => u64::MAX,
+    }
+}
+
 /// What the pass did in this process ([`apply`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FuelTotals {

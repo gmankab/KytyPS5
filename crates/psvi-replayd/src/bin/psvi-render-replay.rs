@@ -1750,6 +1750,9 @@ fn main() -> ExitCode {
             r.lower.set_aliases(Some(Arc::clone(&amap)));
         }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
+    // Units are whole chunks of passes here: an op that would bring one over the loop budget
+    // is refused (the live host flushes instead).
+    r.lower.loop_budget_hard = true;
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
         // PSVI_RENDER_MESH_DRY=1 (diagnostics, as in the live path): one [mesh-dry] line per
         // guarded indirect mesh record (the record as guest memory holds it, its groups).

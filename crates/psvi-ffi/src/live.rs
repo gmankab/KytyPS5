@@ -2363,6 +2363,10 @@ impl<'s> LiveRender<'s> {
                 }
             }
         }
+        if pushed.is_ok() && self.renderer.pending() > 0 && self.renderer.lower.loop_budget_full() {
+            // The unit's compute loops can cost half the loop budget: it ends here.
+            self.submit("loop budget");
+        }
         if pushed.is_ok() && self.renderer.pending() >= self.cfg.unit_ops.max(1) {
             // Units stay at most PSVI_RENDER_UNIT_OPS ops inside a segment too (the drive loop
             // splits only between segments): with PSVI_RENDER_SUBMIT_WAIT a hang names its

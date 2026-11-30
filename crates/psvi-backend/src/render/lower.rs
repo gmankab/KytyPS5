@@ -56,6 +56,25 @@ pub trait ModuleSource {
     fn facts(&self, module_id: u64) -> Option<Arc<BindFacts>>;
 }
 
+/// Environment: the loop budget of one unit in loop iterations (`0` = off).
+pub const LOOP_BUDGET_ENV: &str = "PSVI_RENDER_LOOP_BUDGET";
+
+/// Default loop budget of one unit. An estimate, not a measurement: a card that makes on the
+/// order of 1e9 simple loop iterations a second stays well under a second per unit, far from
+/// the 2 s after which Windows resets the card. To be calibrated on the bench.
+pub const DEFAULT_LOOP_BUDGET: u64 = 400_000_000;
+
+/// The loop bound taken for a module whose facts do not carry one: the worst module of the
+/// run-01 store at the default cap (80 loops x 65,536).
+pub const UNKNOWN_LOOP_BOUND: u64 = 80 * 65_536;
+
+fn loop_budget_from_env() -> u64 {
+    std::env::var(LOOP_BUDGET_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_LOOP_BUDGET)
+}
+
 /// What a pipeline is built from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PipelineDesc {
@@ -264,6 +283,9 @@ struct Prep {
     mesh: Option<MeshPush>,
     mesh_params: Option<u64>,
     guard: Option<GuardUse>,
+    /// Loop iterations the op can make at most (invocations x the modules' loop bound); 0 for
+    /// ops the loop budget does not cover.
+    cost: u64,
     /// The mesh module reads its draw parameters from a task payload (`mesh_task`): the
     /// pipeline's task stage forwards the guard slot of the draw's record.
     task: bool,
@@ -670,6 +692,18 @@ pub struct Lowering {
     /// Cap of every guarded indirect record (vertices/indices per draw and over its instances,
     /// work groups / mesh groups in total); `None`: the global caps only.
     pub indirect_cap: Option<u32>,
+    /// Loop budget of one unit ([`LOOP_BUDGET_ENV`]; 0 = off): the loop iterations its compute
+    /// ops can make at most, invocations x `BindFacts::loop_bound` summed. One op may take half
+    /// of it (a direct dispatch over that is refused, a guarded indirect one gets its group
+    /// cap lowered to it); the host flushes once [`Self::loop_budget_full`], so no unit
+    /// exceeds the budget. Draws are not covered.
+    pub loop_budget: u64,
+    /// The host does not flush on [`Self::loop_budget_full`] (it submits whole groups): an op
+    /// that would bring the open unit over the budget is refused instead.
+    pub loop_budget_hard: bool,
+    /// Ops the loop budget refused / indirect dispatches whose group cap it lowered.
+    pub loop_budget_refused: u64,
+    pub loop_budget_capped: u64,
     /// Diagnostics: every guarded indirect mesh record is printed (`[mesh-dry]`) with the
     /// groups the guard launches from the record's CPU-visible words, with the group step
     /// before and after d63b0b4, against the device limits.
@@ -950,6 +984,10 @@ impl Lowering {
             thread_dims_from_memory: false,
             descriptor_guard: true,
             indirect_cap: None,
+            loop_budget: loop_budget_from_env(),
+            loop_budget_hard: false,
+            loop_budget_refused: 0,
+            loop_budget_capped: 0,
             mesh_dump: false,
             guard_caps: psvi_record::guard::UnitCaps::default(),
             storage_align: bind::STORAGE_OFFSET_ALIGN,
@@ -1215,6 +1253,17 @@ impl Lowering {
     /// Ops prepared for the open unit.
     pub fn pending(&self) -> usize {
         self.preps.len()
+    }
+
+    /// Loop iterations the open unit's compute ops can make at most.
+    pub fn pending_cost(&self) -> u64 {
+        self.preps.iter().fold(0u64, |a, p| a.saturating_add(p.cost))
+    }
+
+    /// The open unit reached half the loop budget: the host flushes it before the next op
+    /// (one op takes at most half, so no unit exceeds the budget).
+    pub fn loop_budget_full(&self) -> bool {
+        self.loop_budget != 0 && self.pending_cost() >= self.loop_budget / 2
     }
 
     /// Starts frame `frame` when it differs from the current one: the arena and the texture
@@ -1656,6 +1705,7 @@ impl Lowering {
             },
             _ => None,
         };
+        let (mut loop_bound, mut local_size) = (0u64, 0u32);
         let mut vs_facts: Option<Arc<BindFacts>> = None;
         let mut vs_user: &[u32] = &[];
         let mut vs_vertex: &[[u32; 4]] = &[];
@@ -1665,6 +1715,8 @@ impl Lowering {
             };
             stage_ids[usize::from(sb.slot.min(3))] = mid;
             let m = modules.facts(mid).ok_or(Refusal::NoFacts(mid))?;
+            loop_bound = loop_bound.max(m.loop_bound.unwrap_or(UNKNOWN_LOOP_BOUND));
+            local_size = local_size.max(m.local_size);
             let view = StageView::of(seg, sb);
             if m.is_mesh() && w.state.and_then(|s| s.mesh_launch).is_none() {
                 return Err(Refusal::NoMeshLaunch);
@@ -1831,6 +1883,7 @@ impl Lowering {
             }
         }
         let mut p = Prep {
+            cost: 0,
             tag: op.tag,
             pipeline: 0,
             descs,
@@ -1972,6 +2025,56 @@ impl Lowering {
                 J::Mesh { max_total, .. } | J::Dispatch { max_total, .. } => {
                     *max_total = (*max_total).min(cap);
                 }
+            }
+        }
+        // The loop budget (compute): what the op's loops can cost at most.
+        if self.loop_budget != 0 && compute && loop_bound != 0 {
+            let per_op = self.loop_budget / 2;
+            // Threads per group: the module's, or the largest a module may declare.
+            let group = u64::from(if local_size == 0 { 1024 } else { local_size });
+            let over = |what: String| {
+                Refusal::Lower(format!(
+                    "loop budget: {what} x {loop_bound} loop iterations per invocation is over {per_op} per op ({LOOP_BUDGET_ENV}={})",
+                    self.loop_budget
+                ))
+            };
+            if let Some(g) = p.guard.as_mut() {
+                if let psvi_record::guard::GuardJob::Dispatch { max_total, .. } = &mut g.job {
+                    let allow = per_op / loop_bound.saturating_mul(group);
+                    if allow == 0 {
+                        self.loop_budget_refused += 1;
+                        return Err(over(format!("one group of {group} threads")));
+                    }
+                    if u64::from(*max_total) > allow {
+                        *max_total = allow as u32;
+                        self.loop_budget_capped += 1;
+                    }
+                    p.cost = u64::from(*max_total)
+                        .saturating_mul(group)
+                        .saturating_mul(loop_bound);
+                }
+            } else if let Some(d) = p.dispatch {
+                let n = d.iter().fold(1u64, |a, &x| a.saturating_mul(u64::from(x)));
+                // Thread counts cover whole groups; group counts times the group's threads.
+                let invocations = if thread_dims.is_some() {
+                    n.div_ceil(group).saturating_mul(group)
+                } else {
+                    n.saturating_mul(group)
+                };
+                p.cost = invocations.saturating_mul(loop_bound);
+                if p.cost > per_op {
+                    self.loop_budget_refused += 1;
+                    return Err(over(format!("{invocations} invocations")));
+                }
+            }
+            if self.loop_budget_hard && self.pending_cost().saturating_add(p.cost) > self.loop_budget {
+                self.loop_budget_refused += 1;
+                return Err(Refusal::Lower(format!(
+                    "loop budget: the open unit is full ({} + {} over {}; {LOOP_BUDGET_ENV}); the host does not split units",
+                    self.pending_cost(),
+                    p.cost,
+                    self.loop_budget
+                )));
             }
         }
         Ok(p)
@@ -3805,6 +3908,7 @@ mod tests {
             counts[KIND_SHADER_DATA as usize] = 1;
             Some(Arc::new(BindFacts {
                 module_id: id,
+                loop_bound: Some(0),
                 stage: Stage::Compute.raw(),
                 descriptor_counts: counts,
                 descriptor_mask: (1 << KIND_BUFFERS) | (1 << KIND_SHADER_DATA),
@@ -4153,6 +4257,88 @@ mod tests {
         fn read(&self, addr: u64, out: &mut [u8]) -> bool {
             out.fill(1);
             (0x1000..self.0).contains(&addr)
+        }
+    }
+
+    /// The test module with one capped loop and 256 threads a group (the hung module's shape).
+    struct LoopFacts;
+    impl ModuleSource for LoopFacts {
+        fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+            let mut f = (*Facts.facts(id)?).clone();
+            f.loop_bound = Some(65_536);
+            f.local_size = 256;
+            Some(Arc::new(f))
+        }
+    }
+
+    /// The loop budget: one op takes at most half of it, the unit is full at half (so no unit
+    /// exceeds it), an indirect dispatch gets its group cap lowered, a host that cannot split
+    /// gets the op refused, and a module without loops costs nothing.
+    #[test]
+    fn loop_budget_bounds_ops_and_units() {
+        let reqs = Reqs::default();
+        let (s, _) = dispatch_segment(false, false);
+        let direct = |x: u32| {
+            Op::Dispatch(DispatchRecord {
+                packet: 0x10,
+                kind: DispatchKind::Direct { x, y: 1, z: 1 },
+                initiator: 0,
+                snapshot: SnapshotId(1),
+                user_data: Default::default(),
+            })
+        };
+        let new = |budget: u64| {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.loop_budget = budget;
+            l.begin_frame(0);
+            l
+        };
+        // 8 groups x 256 threads x 65,536 iterations = 134,217,728 <= 200,000,000 per op.
+        let one = 8 * 256 * 65_536u64;
+        let mut l = new(400_000_000);
+        l.push(&op_in(&s, &direct(8)), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds).unwrap();
+        assert_eq!(l.pending_cost(), one);
+        assert!(!l.loop_budget_full());
+        l.push(&op_in(&s, &direct(8)), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds).unwrap();
+        assert_eq!(l.pending_cost(), 2 * one);
+        assert!(l.loop_budget_full(), "the host flushes here");
+        assert!(l.pending_cost() <= l.loop_budget);
+        // The unit built: the next one starts empty.
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        assert_eq!(l.pending_cost(), 0);
+        // One op over half the budget is refused, with the numbers.
+        let r = l.push(&op_in(&s, &direct(16)), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds);
+        let why = format!("{r:?}");
+        assert!(r.is_err() && why.contains("loop budget") && why.contains("4096 invocations"), "{why}");
+        assert_eq!((l.loop_budget_refused, l.pending()), (1, 0));
+        // The same op without loops, and with the budget off (new lowerings: the refused op
+        // tainted what it writes).
+        let mut l = new(400_000_000);
+        l.push(&op_in(&s, &direct(16)), &Mem, &Facts, &reqs, &super::super::NoSeeds).unwrap();
+        assert_eq!(l.pending_cost(), 0);
+        let mut l = new(0);
+        l.push(&op_in(&s, &direct(16)), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds).unwrap();
+        // A host that cannot split: the op that would bring the unit over the budget is refused.
+        let mut l = new(400_000_000);
+        l.loop_budget_hard = true;
+        for _ in 0..2 {
+            l.push(&op_in(&s, &direct(8)), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds).unwrap();
+        }
+        let r = l.push(&op_in(&s, &direct(8)), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds);
+        assert!(format!("{r:?}").contains("the open unit is full"), "{r:?}");
+        assert_eq!(l.pending(), 2);
+        // Indirect: the guard's total group cap is lowered to what half the budget allows.
+        let mut l = new(400_000_000);
+        let (s, op) = dispatch_segment(false, true);
+        l.push(&op_in(&s, &op), &Mem, &LoopFacts, &reqs, &super::super::NoSeeds).unwrap();
+        assert_eq!(l.loop_budget_capped, 1);
+        assert_eq!(l.pending_cost(), 11 * 256 * 65_536);
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        match u.needs.guard.first().map(|g| g.job).expect("guard job") {
+            psvi_record::guard::GuardJob::Dispatch { max_total, .. } => assert_eq!(max_total, 11),
+            j => panic!("{j:?}"),
         }
     }
 

@@ -27,6 +27,9 @@ pub struct ModFacts {
     pub user_data_registers: Vec<u32>,
     /// (input location, output location, flat) for rect lists.
     pub rect: Vec<(u32, u32, bool)>,
+    /// `psvi_compile::facts::ModuleResources::loop_bound` / `local_size`.
+    pub loop_bound: Option<u64>,
+    pub local_size: u32,
 }
 
 pub(crate) fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
@@ -44,6 +47,8 @@ pub(crate) fn facts(id: u64, m: &Module) -> Result<ModFacts, Error> {
         samplers: r.samplers,
         user_data_registers: r.user_data_registers,
         rect: r.rect,
+        loop_bound: r.loop_bound,
+        local_size: r.local_size,
     })
 }
 
@@ -61,6 +66,8 @@ impl ModFacts {
                 samplers: self.samplers.clone(),
                 user_data_registers: self.user_data_registers.clone(),
                 rect: self.rect.clone(),
+                loop_bound: self.loop_bound,
+                local_size: self.local_size,
             },
         )
     }
