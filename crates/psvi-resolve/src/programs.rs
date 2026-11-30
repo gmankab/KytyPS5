@@ -49,7 +49,7 @@ pub struct Programs {
     /// The persistent walk-program cache (`None`: absent, stale or `PSVI_WALK_CACHE=0`).
     walk_cache: Option<Arc<crate::walkcache::WalkCache>>,
     /// Builds / extends the walk cache from the plans loaded live ([`Self::start_walk_cache_build`]).
-    walk_build: Option<crate::walkcache::LiveBuild>,
+    walk_build: Option<Arc<crate::walkcache::LiveBuild>>,
     /// The store file and its cache stamp (building a cache).
     pub store_file: std::path::PathBuf,
     pub store_stamp: Option<u64>,
@@ -492,9 +492,10 @@ impl Programs {
         })
     }
 
-    /// Starts building the walk cache in the background from the plans loaded from now on
-    /// (`crate::walkcache::LiveBuild`; off with `PSVI_WALK_CACHE=0` or `PSVI_WALK_CACHE_BUILD=0`,
-    /// or without a store stamp). Returns the cache file it writes.
+    /// Starts building the walk cache in the background from the plans loaded from now on and
+    /// those of the programs translated live from now on (`crate::walkcache::LiveBuild`; off with
+    /// `PSVI_WALK_CACHE=0` or `PSVI_WALK_CACHE_BUILD=0`, or without a store stamp). Returns the
+    /// cache file it writes.
     pub fn start_walk_cache_build(&mut self) -> Option<std::path::PathBuf> {
         let off = |v: &str| std::env::var(v).as_deref() == Ok("0");
         if off("PSVI_WALK_CACHE") || off("PSVI_WALK_CACHE_BUILD") {
@@ -503,7 +504,11 @@ impl Programs {
         let stamp = self.store_stamp?;
         let path = crate::walkcache::cache_path(&self.store_file, stamp);
         match crate::walkcache::LiveBuild::start(path.clone(), stamp, self.walk_cache.clone()) {
-            Ok(b) => self.walk_build = Some(b),
+            Ok(b) => {
+                let b = Arc::new(b);
+                self.live.set_walk_sink(Some(Arc::clone(&b)));
+                self.walk_build = Some(b);
+            }
             Err(e) => {
                 eprintln!("psvi-resolve: walk cache {} not built: {e}", path.display());
                 return None;

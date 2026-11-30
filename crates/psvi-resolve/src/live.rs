@@ -350,6 +350,8 @@ pub struct Live {
     store_sink: Option<Arc<crate::storewrite::LiveStore>>,
     /// Background mode: resolving-thread time for jobs that are not ready (`None`: off).
     inline: Option<InlineBudget>,
+    /// Lowers the plan of every program translated here into the walk cache (`None`: off).
+    walk_sink: Option<Arc<crate::walkcache::LiveBuild>>,
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -406,6 +408,15 @@ impl Live {
     /// 0, the key formula's id) to the shader store through `sink` (`None`: off, the default).
     pub fn set_store_sink(&mut self, sink: Option<Arc<crate::storewrite::LiveStore>>) {
         self.store_sink = sink;
+    }
+
+    /// Offers the plan of every program of the default translation (translate flags 0) translated
+    /// from now on to the walk-cache builder `sink`, under its program key hash: the module the
+    /// store writer appends carries the same plan, so the next run, which loads the program from
+    /// the store, finds its lowered walk in the cache instead of loading the C plan on its first
+    /// sight (`None`: off, the default). A key the next run's store lacks is never looked up.
+    pub fn set_walk_sink(&mut self, sink: Option<Arc<crate::walkcache::LiveBuild>>) {
+        self.walk_sink = sink;
     }
 
     /// The store writer of [`Self::set_store_sink`].
@@ -506,8 +517,14 @@ impl Live {
             let mut input = Some(input);
             if let Some(()) = self.try_inline(|| {
                 if let Some(i) = input.take() {
-                    lp.kind
-                        .get_or_init(|| classify_counted(&self.counters, &lp.key, i, profile));
+                    let mut classified = false;
+                    let kind = lp.kind.get_or_init(|| {
+                        classified = true;
+                        classify_counted(&self.counters, &lp.key, i, profile)
+                    });
+                    if classified && flags == 0 {
+                        offer_walk(self.walk_sink.as_deref(), key_hash, kind);
+                    }
                 }
             }) && lp.kind.get().is_some()
             {
@@ -519,10 +536,12 @@ impl Live {
             if !lp.queued.swap(true, Ordering::AcqRel) {
                 let inp = input();
                 let (job_lp, c) = (Arc::clone(&lp), Arc::clone(&self.counters));
+                let walk = self.walk_sink.clone().filter(|_| flags == 0);
                 let queued = self.spawn(Box::new(move || {
-                    job_lp
+                    let kind = job_lp
                         .kind
                         .get_or_init(|| classify_counted(&c, &job_lp.key, || inp, profile));
+                    offer_walk(walk.as_deref(), key_hash, kind);
                     c.finished.fetch_add(1, Ordering::Relaxed);
                 }));
                 if !queued {
@@ -536,8 +555,14 @@ impl Live {
             }
             return lp;
         }
-        lp.kind
-            .get_or_init(|| classify_counted(&self.counters, &lp.key, input, profile));
+        let mut classified = false;
+        let kind = lp.kind.get_or_init(|| {
+            classified = true;
+            classify_counted(&self.counters, &lp.key, input, profile)
+        });
+        if classified && flags == 0 {
+            offer_walk(self.walk_sink.as_deref(), key_hash, kind);
+        }
         lp
     }
 
@@ -748,6 +773,13 @@ impl Live {
             inline_ns: l(&c.inline_ns),
             inline_refused: l(&c.inline_refused),
         }
+    }
+}
+
+/// Offers a translated program's plan to the walk-cache builder.
+fn offer_walk(sink: Option<&crate::walkcache::LiveBuild>, key_hash: u64, kind: &LiveKind) {
+    if let (Some(s), LiveKind::Program { plan, .. }) = (sink, kind) {
+        s.offer(key_hash, plan);
     }
 }
 
