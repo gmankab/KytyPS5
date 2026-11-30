@@ -922,6 +922,17 @@ pub struct Lowering {
     pub(crate) cache_images_made: usize,
     pub(crate) cache_views_made: usize,
     pub cache_stats: CacheStats,
+    /// Per cache image (index): the last frame an op bound it and its device bytes (counted in
+    /// `cache_live_bytes` until it is retired).
+    cache_meta: Vec<(u32, u64)>,
+    /// Device bytes of the cache images not retired (VRAM and host memory).
+    pub cache_live_bytes: u64,
+    /// Cap of `cache_live_bytes` (0: none; the host sets it from the device's VRAM budget):
+    /// above it each built unit retires the least recently bound images that no op of the
+    /// current frame binds (the reference's texture-cache garbage collector, LRU by tick).
+    pub cache_budget: u64,
+    /// The frame in which nothing more could be evicted (no rescan until the next frame).
+    cache_evict_blocked: Option<u32>,
     /// Cache images invalidated while the open unit is being prepared (its ops may bind them):
     /// destroyed at the unit after the next built one.
     cache_retire_open: super::tex::Retired,
@@ -1267,6 +1278,11 @@ pub struct CacheStats {
     pub invalidated: u64,
     /// Invalidated images handed to a unit for destruction ([`UnitNeeds::cache_retired_images`]).
     pub retired: u64,
+    /// Images retired by the budget (least recently bound first) and their bytes.
+    pub evicted: u64,
+    pub evicted_bytes: u64,
+    /// Frames in which the images bound by the frame alone exceeded the budget.
+    pub over_budget_frames: u64,
 }
 
 /// A position in the open unit ([`Lowering::mark`]).
@@ -1335,6 +1351,14 @@ impl Lowering {
             cache_images_made: 0,
             cache_views_made: 0,
             cache_stats: CacheStats::default(),
+            cache_meta: Vec::new(),
+            cache_live_bytes: 0,
+            // Offline replays: PSVI_RENDER_TEXCACHE_MIB (the live host sets it before every submit).
+            cache_budget: std::env::var("PSVI_RENDER_TEXCACHE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(0, |m| m << 20),
+            cache_evict_blocked: None,
             cache_retire_open: Default::default(),
             cache_retire_ready: Default::default(),
             written: HashMap::new(),
@@ -1732,6 +1756,85 @@ impl Lowering {
     fn invalidate_cache(&mut self, lo: u64, hi: u64) {
         let mut r = self.cache.invalidate(lo, hi);
         self.cache_stats.invalidated += r.images.len() as u64;
+        self.cache_unlive(&r.images);
+        self.cache_retire_open.append(&mut r);
+    }
+
+    /// Cache view `v` is bound by an op of the current frame: its image is recently used (new
+    /// images are counted in `cache_live_bytes` here).
+    pub fn cache_touch(&mut self, v: usize) {
+        let frame = self.frame.unwrap_or(0);
+        while self.cache_meta.len() < self.cache.images.len() {
+            let i = self.cache_meta.len();
+            let t = &self.cache.images[i];
+            let b = match &t.deferred {
+                _ if self.cache.is_retired(i) => 0,
+                // The detiled bytes (BC formats: their block size, not 4 bytes a texel).
+                Some(super::tex::Deferred::Linear(l)) => l.len() as u64,
+                _ => t.bytes(),
+            };
+            self.cache_live_bytes += b;
+            self.cache_meta.push((frame, b));
+        }
+        if let Some(m) = self.cache.views.get(v).and_then(|tv| self.cache_meta.get_mut(tv.image)) {
+            m.0 = frame;
+        }
+    }
+
+    /// Retired cache images leave `cache_live_bytes`.
+    fn cache_unlive(&mut self, images: &[usize]) {
+        for &i in images {
+            if let Some(m) = self.cache_meta.get_mut(i) {
+                self.cache_live_bytes = self.cache_live_bytes.saturating_sub(m.1);
+                m.1 = 0;
+            }
+        }
+    }
+
+    /// Above `cache_budget`: retires the least recently bound cache images that no op of the
+    /// current frame bound (those may be bound by the open unit) until the rest fits. They
+    /// are destroyed like invalidated ones (two units late, after the GPU work that used them).
+    fn evict_cache(&mut self) {
+        if self.cache_budget == 0 || self.cache_live_bytes <= self.cache_budget {
+            return;
+        }
+        let frame = self.frame.unwrap_or(0);
+        if self.cache_evict_blocked == Some(frame) {
+            return;
+        }
+        let mut c: Vec<(u32, usize, u64)> = self
+            .cache_meta
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| {
+                m.0 < frame
+                    && m.1 > 0
+                    && !self.cache.is_retired(i)
+                    && matches!(self.cache.images[i].source, TexSource::Guest | TexSource::Null)
+            })
+            .map(|(i, m)| (m.0, i, m.1))
+            .collect();
+        c.sort_unstable();
+        let mut left = self.cache_live_bytes;
+        let mut pick = Vec::new();
+        for (_, i, b) in c {
+            if left <= self.cache_budget {
+                break;
+            }
+            left -= b;
+            pick.push(i);
+        }
+        if left > self.cache_budget {
+            self.cache_evict_blocked = Some(frame);
+            self.cache_stats.over_budget_frames += 1;
+        }
+        if pick.is_empty() {
+            return;
+        }
+        let mut r = self.cache.retire_images(&pick);
+        self.cache_stats.evicted += r.images.len() as u64;
+        self.cache_stats.evicted_bytes += self.cache_live_bytes.saturating_sub(left);
+        self.cache_unlive(&r.images);
         self.cache_retire_open.append(&mut r);
     }
 
@@ -2657,6 +2760,7 @@ impl Lowering {
                         .image(ir, &mut self.arena, mem, &[], &[], &super::NoSeeds)
                         .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
                     self.cache_stats.created += (self.cache.images.len() - n) as u64;
+                    self.cache_touch(v);
                     let depth = self.cache.images[self.cache.views[v].image].aspect != aspect::COLOR;
                     if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {
                         let tv = &self.cache.views[v];
@@ -3467,6 +3571,8 @@ impl Lowering {
             }
         }
         needs.cache_retired_views = ready.views;
+        // Over the budget: least recently bound images go (two units late, as above).
+        self.evict_cache();
         // Targets unused for too long (slots stay; their ids are freed for later targets).
         // A target still sampled by this frame's textures or the image heap stays alive.
         let frame = self.frame.unwrap_or(0);
@@ -6866,6 +6972,55 @@ mod tests {
         // GPU bytes read back over the texture invalidate the same way (nothing cached now).
         l.gpu_bytes_in_guest(0x10_0000, 0x10_0040);
         assert_eq!(l.cache_stats.invalidated, 2);
+    }
+
+    /// Over the cache budget, a built unit retires the least recently bound images that the
+    /// current frame did not bind; they reach the device two units later like invalidated
+    /// ones. Images of the current frame stay even over the budget (counted once per frame).
+    #[test]
+    fn cache_budget_evicts_least_recently_bound_images() {
+        use super::super::tex::tests::{Zeros, req};
+        let n = &super::super::NoSeeds;
+        let mut l = Lowering::new(LowerConfig::default());
+        let bind = |l: &mut Lowering, a: u64| {
+            let v = l.cache.image(&req(a, 64, 64), &mut l.arena, &Zeros, &[], &[], n).unwrap();
+            l.cache_touch(v);
+            l.cache.views[v].image
+        };
+        let mut u = Unit::default();
+        // 16 KiB each (64x64 RGBA8).
+        l.begin_frame(0);
+        let i0 = bind(&mut l, 0x10_0000);
+        let i1 = bind(&mut l, 0x20_0000);
+        l.build_unit(n, &mut u);
+        l.begin_frame(1);
+        let i2 = bind(&mut l, 0x30_0000);
+        assert_eq!(bind(&mut l, 0x10_0000), i0, "hit: i0 bound again in frame 1");
+        assert_eq!(l.cache_live_bytes, 3 * 16384);
+        l.cache_budget = 2 * 16384;
+        l.build_unit(n, &mut u);
+        assert_eq!((l.cache_stats.evicted, l.cache_stats.evicted_bytes), (1, 16384));
+        assert!(l.cache.is_retired(i1) && !l.cache.is_retired(i0) && !l.cache.is_retired(i2));
+        assert_eq!(l.cache_live_bytes, 2 * 16384);
+        assert!(u.needs.cache_retired_images.is_empty());
+        l.build_unit(n, &mut u);
+        l.build_unit(n, &mut u);
+        assert_eq!(u.needs.cache_retired_images, vec![i1]);
+        // Rebinding the evicted surface makes a new image; the frame's images exceed a tiny
+        // budget and nothing of this frame is evicted.
+        let i3 = bind(&mut l, 0x20_0000);
+        assert_ne!(i3, i1);
+        l.cache_budget = 1;
+        l.build_unit(n, &mut u);
+        assert_eq!(l.cache_stats.evicted, 1);
+        assert_eq!(l.cache_stats.over_budget_frames, 1);
+        l.build_unit(n, &mut u);
+        assert_eq!(l.cache_stats.over_budget_frames, 1, "no rescan in the same frame");
+        // Next frame: everything of frame 1 may go.
+        l.begin_frame(2);
+        l.build_unit(n, &mut u);
+        assert_eq!(l.cache_stats.evicted, 4);
+        assert_eq!(l.cache_live_bytes, 0);
     }
 
     /// A fast-cleared colour target sampled before it is bound as a colour target again: the

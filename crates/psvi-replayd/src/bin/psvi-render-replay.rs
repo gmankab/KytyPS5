@@ -4391,6 +4391,25 @@ fn main() -> ExitCode {
         );
         let last = r.lower.arena.take_stats();
         print_arena(&last, repeat);
+        {
+            let c = &r.lower.cache_stats;
+            let d = r.device.as_ref();
+            println!(
+                "texture cache: {} lookups, {} created, {} invalidated, {} retired, {} evicted ({:.1} MiB), {} images alive, {:.1} MiB live (budget {:.0} MiB, PSVI_RENDER_TEXCACHE_MIB), {} frames over budget; device {:.1} MiB VRAM + {:.1} MiB host",
+                c.lookups,
+                c.created,
+                c.invalidated,
+                c.retired,
+                c.evicted,
+                c.evicted_bytes as f64 / 1048576.0,
+                r.lower.cache_images_alive(),
+                r.lower.cache_live_bytes as f64 / 1048576.0,
+                r.lower.cache_budget as f64 / 1048576.0,
+                c.over_budget_frames,
+                d.map_or(0.0, |d| d.cache.vram_bytes as f64 / 1048576.0),
+                d.map_or(0.0, |d| d.cache.host_bytes as f64 / 1048576.0),
+            );
+        }
         println!(
             "arena: frame region {} KiB in use; {} live extents, {:.1} MiB, extent region high water {:.1} MiB (mode {}); {} alias-split bindings, {} extents retired mid-unit",
             r.lower.arena.end().saturating_sub(r.lower.arena.frame_base()) / 1024,

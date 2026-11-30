@@ -684,6 +684,21 @@ impl Textures {
             })
             .map(|(i, _)| i)
             .collect();
+        self.retire_set(hit)
+    }
+
+    /// Retires the given images as [`Self::invalidate`] does (budget eviction of the persistent
+    /// texture cache): no lookup returns them again; images retired already are skipped.
+    pub fn retire_images(&mut self, images: &[usize]) -> Retired {
+        let hit: std::collections::HashSet<usize> = images
+            .iter()
+            .copied()
+            .filter(|i| *i < self.images.len() && !self.retired.contains(i))
+            .collect();
+        self.retire_set(hit)
+    }
+
+    fn retire_set(&mut self, hit: std::collections::HashSet<usize>) -> Retired {
         if hit.is_empty() {
             return Retired::default();
         }
@@ -1630,6 +1645,23 @@ pub(crate) mod tests {
         assert_eq!(r2.images, vec![ia2]);
         assert_eq!(r2.views, vec![va2]);
         assert_eq!(t.images.len(), 3, "tombstones keep their slots");
+    }
+
+    /// Budget eviction retires named images like an invalidation: once, with their views,
+    /// skipping images retired already; the next binding makes a new image.
+    #[test]
+    fn retire_images_evicts_once() {
+        let (mut t, mut a) = cache();
+        let (ra, rb) = (req(0x10_0000, 40, 10), req(0x20_0000, 40, 10));
+        let va = bind(&mut t, &mut a, &ra);
+        let vb = bind(&mut t, &mut a, &rb);
+        let ia = t.views[va].image;
+        let r = t.retire_images(&[ia, 99]);
+        assert_eq!((r.images, r.views), (vec![ia], vec![va]));
+        assert!(t.retire_images(&[ia]).is_empty(), "retired once");
+        assert!(t.invalidate(0x10_0000, 0x10_1000).is_empty(), "not reported again");
+        assert_ne!(bind(&mut t, &mut a, &ra), va);
+        assert_eq!(bind(&mut t, &mut a, &rb), vb);
     }
 
     /// Guest bytes: a function of the address.

@@ -1366,6 +1366,27 @@ fn heap_vram_cap(heap_vram: u64, usage: u64, room: u64, frac: f64, fixed: Option
     heap_vram.saturating_add(allowed.saturating_sub(usage)).max(1)
 }
 
+/// Device memory by class for the status line (bytes).
+#[derive(Default)]
+struct VramBy {
+    heap: u64,
+    cache: u64,
+    cache_host: u64,
+    frame_tex: u64,
+    by: psvi_backend::render::device::MemoryByClass,
+}
+
+/// Bytes the texture cache's images may hold together before the least recently bound ones
+/// are evicted (`Lowering::cache_budget`): `fixed` (`PSVI_RENDER_TEXCACHE_MIB`, 0 = no cap),
+/// else a tenth of the VRAM `room`, at least 256 MiB (nothing known yet: no cap).
+fn texcache_budget(room: u64, fixed: Option<u64>) -> u64 {
+    match fixed {
+        Some(f) => f,
+        None if room == 0 => 0,
+        None => (room / 10).max(256 << 20),
+    }
+}
+
 /// Checks in a row the VRAM headroom condition must hold before rendering stops. The check runs
 /// once per submit (a unit of at most `PSVI_RENDER_UNIT_OPS`, 64 ops by default, or a frame
 /// change), so 3 is two submits after the first reading over the fraction.
@@ -2274,6 +2295,29 @@ impl<'s> LiveRender<'s> {
                     .map(|m| m << 20);
                 d.heap.vram_budget = heap_vram_cap(d.heap.vram_bytes, usage, room, hf, fixed);
             }
+            // The texture cache: device-local while the usage stays under
+            // PSVI_RENDER_TEXCACHE_VRAM_FRACTION (0.6) of the room, later images in host
+            // memory (PSVI_RENDER_TEXCACHE_VRAM_MIB fixes it); its images all together are
+            // held under PSVI_RENDER_TEXCACHE_MIB (default a tenth of the room, at least
+            // 256 MiB; 0 = no cap) by evicting the least recently bound ones. Run l2_cohlive2
+            // (no cap) reached 3,120 cache images / 1.6 GiB and the headroom stop.
+            if let Some(d) = self.renderer.device.as_mut() {
+                let cf = std::env::var("PSVI_RENDER_TEXCACHE_VRAM_FRACTION")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|f| (0.0..=frac).contains(f))
+                    .unwrap_or(0.6_f64.min(frac));
+                let fixed = std::env::var("PSVI_RENDER_TEXCACHE_VRAM_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|m| m << 20);
+                d.cache.vram_budget = heap_vram_cap(d.cache.vram_bytes, usage, room, cf, fixed);
+            }
+            let fixed = std::env::var("PSVI_RENDER_TEXCACHE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|m| m << 20);
+            self.renderer.lower.cache_budget = texcache_budget(room, fixed);
             match self.vram_headroom.check(over) {
                 HeadroomVerdict::Under | HeadroomVerdict::Over => {}
                 HeadroomVerdict::Dip(run) => {
@@ -4815,13 +4859,21 @@ impl RenderSide for LiveRender<'_> {
         let no_module = refused.get("no-module").copied().unwrap_or(0)
             - lref.get("no-module").copied().unwrap_or(0);
         let store_modules = self.resolve.programs().store().info().map_or(0, |i| i.module_count);
+        let vb = self.renderer.device.as_ref().map_or_else(VramBy::default, |d| VramBy {
+            heap: d.heap.vram_bytes,
+            cache: d.cache.vram_bytes,
+            cache_host: d.cache.host_bytes,
+            frame_tex: d.tex_vram_bytes,
+            by: d.memory_by_class(),
+        });
         let line = format!(
             "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] no_module={no_module}{} not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
              | units={} submits={} cmdbufs={} passes={} draws={} disp={} rec_rejected={} \
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
              | guard zeroed={} clamped={} oor={} max_launch={} mesh_groups={} \
              | flip_readback={} presented={} not_rendered={} stale={} incomplete={} partial_shown={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
-             | texcache alive={} created={} retired={} mib={} \
+             | texcache alive={} created={} retired={} mib={} invalidated={} evicted={} evicted_mib={} live_mib={} budget_mib={} vram_cap_mib={} host_mib={} host_images={} over_budget_frames={} \
+             | vram_by heap={} cache={} cache_host={} frame_tex={} targets={} arena_buf={} page_table={} staging={} \
              | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} vram_budget_mib={} stopped={}",
             s.flips - ls.flips,
             s.ops_released - ls.ops_released,
@@ -4871,6 +4923,23 @@ impl RenderSide for LiveRender<'_> {
                 .device
                 .as_ref()
                 .map_or(0, |d| (d.cache.vram_bytes + d.cache.host_bytes) >> 20),
+            self.renderer.lower.cache_stats.invalidated,
+            self.renderer.lower.cache_stats.evicted,
+            self.renderer.lower.cache_stats.evicted_bytes >> 20,
+            self.renderer.lower.cache_live_bytes >> 20,
+            self.renderer.lower.cache_budget >> 20,
+            self.renderer.device.as_ref().map_or(0, |d| d.cache.vram_budget >> 20),
+            self.renderer.device.as_ref().map_or(0, |d| d.cache.host_bytes >> 20),
+            self.renderer.device.as_ref().map_or(0, |d| d.cache.host_images),
+            self.renderer.lower.cache_stats.over_budget_frames,
+            vb.heap >> 20,
+            vb.cache >> 20,
+            vb.cache_host >> 20,
+            vb.frame_tex >> 20,
+            vb.by.targets >> 20,
+            vb.by.arena >> 20,
+            vb.by.page_table >> 20,
+            vb.by.staging >> 20,
             (s.resolve_ns - ls.resolve_ns) as f64 / 1e6 / flips,
             (s.lower_ns - ls.lower_ns) as f64 / 1e6 / flips,
             (s.flush_ns - ls.flush_ns) as f64 / 1e6 / flips,
@@ -5814,6 +5883,16 @@ mod tests {
         // An explicit cap wins; 0 still means "everything new in host memory".
         assert_eq!(heap_vram_cap(G, 0, 16 * G, 0.6, Some(512 << 20)), 512 << 20);
         assert_eq!(heap_vram_cap(G, 0, 16 * G, 0.6, Some(0)), 1);
+    }
+
+    #[test]
+    fn texcache_budget_from_the_room() {
+        const M: u64 = 1 << 20;
+        assert_eq!(texcache_budget(15_537 * M, None), 15_537 * M / 10);
+        assert_eq!(texcache_budget(1_000 * M, None), 256 * M);
+        assert_eq!(texcache_budget(0, None), 0);
+        assert_eq!(texcache_budget(15_537 * M, Some(0)), 0);
+        assert_eq!(texcache_budget(15_537 * M, Some(512 * M)), 512 * M);
     }
 
     #[test]

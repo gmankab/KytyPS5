@@ -156,6 +156,15 @@ struct TargetImage {
     _views: Vec<ImageView>,
 }
 
+/// [`DeviceHalf::memory_by_class`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoryByClass {
+    pub targets: u64,
+    pub arena: u64,
+    pub page_table: u64,
+    pub staging: u64,
+}
+
 /// The device half.
 pub struct DeviceHalf<'c> {
     ctx: &'c Context,
@@ -336,6 +345,25 @@ impl<'c> DeviceHalf<'c> {
 
     /// Drops a present slot no unit took (the flush ran nothing): a later unit must not write
     /// into a slot its flip no longer owns.
+    /// Device memory by class (bytes, for the live VRAM breakdown): render targets, the arena
+    /// buffer, the page table and fault bitmap, the kept upload staging buffers.
+    pub fn memory_by_class(&self) -> MemoryByClass {
+        MemoryByClass {
+            targets: self
+                .targets
+                .iter()
+                .flatten()
+                .map(|t| t.image.memory_bytes())
+                .sum(),
+            arena: self.arena.as_ref().map_or(0, |a| a.buf.size()),
+            page_table: self
+                .page_table
+                .as_ref()
+                .map_or(0, |p| p.table_bytes + p.fault_bytes),
+            staging: self.heap.staging_bytes() + self.cache.staging_bytes(),
+        }
+    }
+
     pub fn clear_present_slot(&mut self) {
         self.present_slot = None;
     }
