@@ -92,7 +92,8 @@ pub fn check_draw(a: &DrawArgs) -> Result<(), LowerError> {
 
 /// CPU caps of a direct dispatch.
 pub fn check_dispatch(g: &[u32; 3]) -> Result<(), LowerError> {
-    let total = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
+    // Guest-derived counts (thread dimensions read from memory): no overflow panic.
+    let total = u64::from(g[0]).saturating_mul(u64::from(g[1])).saturating_mul(u64::from(g[2]));
     if g[0] > MAX_GROUPS_X || g[1] > MAX_GROUPS || g[2] > MAX_GROUPS || total > MAX_TOTAL_GROUPS {
         return Err(cap(format!("dispatch {g:?} over the cap")));
     }
@@ -737,6 +738,7 @@ mod tests {
         );
         assert!(check_dispatch(&[1, 1, 1]).is_ok());
         assert!(check_dispatch(&[MAX_GROUPS_X, 2, 1]).is_err());
+        assert!(check_dispatch(&[u32::MAX, u32::MAX, u32::MAX]).is_err(), "no overflow");
         assert!(
             check_draw(&DrawArgs::Mesh {
                 x: 1 << 12,
