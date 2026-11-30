@@ -1002,7 +1002,7 @@ pub struct LiveRender<'s> {
     /// This frame: canonical write ranges of ops that did not render (refused, not compiled,
     /// upstream-missing), whether one of them wrote through the page table, write ranges of
     /// rendered ops, command-processor writes.
-    unrendered: Vec<(u64, u64)>,
+    unrendered: crate::defer_deps::WriteList,
     unrendered_all: bool,
     /// write_back is writing bytes read back from the arena (no arena refresh).
     from_gpu: bool,
@@ -1012,11 +1012,11 @@ pub struct LiveRender<'s> {
     writes_seq: u64,
     /// PSVI_RENDER_CPU_WRITES=0: the memory's CPU-write source is ignored (diagnostics).
     cpu_writes_off: bool,
-    rendered_writes: Vec<(u64, u64)>,
+    rendered_writes: crate::defer_deps::WriteList,
     /// Stream position (write sequence number) of each `rendered_writes` entry.
     rendered_seq: Vec<u64>,
     write_seq: u64,
-    cp_frame: Vec<(u64, u64)>,
+    cp_frame: crate::defer_deps::WriteList,
     /// This frame's command-processor writes in stream order with what they store (`None`:
     /// not known on the CPU: GPU clock, GDS).
     cp_log: Vec<CpWrite>,
@@ -1132,6 +1132,9 @@ pub struct LiveRender<'s> {
     /// Indirect thread-dimension dispatches take their arguments from the GPU's bytes
     /// ([`Self::thread_dims_from_gpu`]); `PSVI_RENDER_THREAD_DIMS=guest` reads guest memory.
     dims_from_gpu: bool,
+    /// Indirect thread-dimension ops whose argument words lie in no arena extent: guest memory
+    /// is read without the submit and wait (the readback would find nothing either).
+    dims_no_extent: u64,
     /// The next submitted unit holds a traced op: its submit-to-completion wait is logged.
     trace_time_next: bool,
     /// Small uniform buffers outside the CPU-write cover, re-read when their bytes changed
@@ -1824,16 +1827,16 @@ impl<'s> LiveRender<'s> {
             last_upload: Default::default(),
             guard_seq,
             cfg,
-            unrendered: Vec::new(),
+            unrendered: crate::defer_deps::WriteList::new(),
             unrendered_all: false,
             from_gpu: false,
             submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() != Ok("0"),
             writes_seq: 0,
             cpu_writes_off: std::env::var("PSVI_RENDER_CPU_WRITES").as_deref() == Ok("0"),
-            rendered_writes: Vec::new(),
+            rendered_writes: crate::defer_deps::WriteList::new(),
             rendered_seq: Vec::new(),
             write_seq: 0,
-            cp_frame: Vec::new(),
+            cp_frame: crate::defer_deps::WriteList::new(),
             cp_log: Vec::new(),
             calls,
             shader_maps: HashMap::new(),
@@ -1901,6 +1904,7 @@ impl<'s> LiveRender<'s> {
             trace_modules: trace_module_ids.0,
             trace_modules_left: trace_module_ids.1,
             dims_from_gpu: dims_cpu && !dry && dims_source_gpu(),
+            dims_no_extent: 0,
             trace_time_next: false,
             ubo_recheck,
         })
@@ -3523,12 +3527,20 @@ impl<'s> LiveRender<'s> {
             }
         }
         if rendered {
-            op_writes(seg, w, &mut self.rendered_writes);
+            let mut v = Vec::new();
+            op_writes(seg, w, &mut v);
+            self.rendered_writes.extend(v);
             self.write_seq += 1;
             let n = self.rendered_writes.len() - self.rendered_seq.len();
             self.rendered_seq
                 .extend(std::iter::repeat_n(self.write_seq, n));
-        } else if op_writes(seg, w, &mut self.unrendered) && self.renderer.lower.writes_anywhere(seg, w) {
+        } else if {
+            let mut v = Vec::new();
+            let all = op_writes(seg, w, &mut v);
+            self.unrendered.extend(v);
+            all
+        } && self.renderer.lower.writes_anywhere(seg, w)
+        {
             // PSVI_DIAG_PTW=1: the frame's first page-table writer that did not render, and why
             // (from then on every GPU-written piece of the frame is refused under defer).
             if !self.unrendered_all
@@ -3810,6 +3822,12 @@ impl<'s> LiveRender<'s> {
             psvi_ir::DispatchKind::Direct { .. } => return None,
         };
         if a % 4 != 0 {
+            return None;
+        }
+        // No extent holds the words: the readback after the wait would find none either (a
+        // submit makes no extents), so the round trip is skipped.
+        if self.renderer.lower.arena.locate(a, 12).is_none() {
+            self.dims_no_extent += 1;
             return None;
         }
         self.submit("thread dims readback");
@@ -4408,13 +4426,13 @@ impl<'s> LiveRender<'s> {
     /// (The writes of the ops still to be lowered are not in the set yet.)
     fn frame_write_back(&mut self, rd: &LiveRead<'_>) {
         let t = Instant::now();
-        let ranges = merged(std::mem::take(&mut self.rendered_writes));
+        let ranges = merged(self.rendered_writes.take());
         if ranges.is_empty() || self.wait_idle().is_err() {
             return;
         }
         let mut pieces = Vec::new();
         for (a, b) in ranges {
-            if self.unrendered_all || hits(&self.unrendered, a, b) || b - a > (64 << 20) {
+            if self.unrendered_all || self.unrendered.hits(a, b) || b - a > (64 << 20) {
                 continue;
             }
             pieces.clear();
@@ -4647,12 +4665,12 @@ impl RenderSide for LiveRender<'_> {
                         self.unrendered_all = false;
                         self.assist_frame.clear();
                         self.writer_log.clear();
-                        self.prev_rendered = merged(std::mem::take(&mut self.rendered_writes));
+                        self.prev_rendered = merged(self.rendered_writes.take());
                         self.rendered_seq.clear();
                         // Command-processor writes after the last draw/dispatch of the frame
                         // that ended stay known: they come before this frame's first op.
                         let (cf, cl) = self.cp_mark;
-                        self.cp_frame.drain(..cf.min(self.cp_frame.len()));
+                        self.cp_frame.drain_front(cf);
                         self.cp_log.drain(..cl.min(self.cp_log.len()));
                         self.cp_mark = (0, 0);
                     }
@@ -4735,7 +4753,7 @@ impl RenderSide for LiveRender<'_> {
                                     (NOT_RENDERED, Some((a, b))) => {
                                         // Unrendered writes over the piece, else the taint
                                         // over what rendered ops wrote there.
-                                        if hits(&self.unrendered, a, b) {
+                                        if self.unrendered.hits(a, b) {
                                             Cause::Range(a, b)
                                         } else {
                                             match self.renderer.lower.tainted(a, b) {
@@ -5285,7 +5303,7 @@ impl RenderSide for LiveRender<'_> {
             // half the budget rendered at the end of their unit.
             let lw = &self.renderer.lower;
             format!(
-                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} srt_bounded={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={}",
+                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} srt_bounded={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={} no_extent={}",
                 lw.loop_budget,
                 lw.loop_ceiling,
                 lw.loop_budget_refused,
@@ -5295,7 +5313,8 @@ impl RenderSide for LiveRender<'_> {
                 lw.stats.dims_over_cap,
                 lw.stats.dims_over_cap_upstream,
                 lw.stats.dims_from_gpu,
-                lw.stats.dims_from_gpu_differ
+                lw.stats.dims_from_gpu_differ,
+                self.dims_no_extent
             )
         };
         let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));
@@ -5544,6 +5563,15 @@ impl RenderSide for LiveRender<'_> {
                 self.renderer.lower.cache.linear_bytes >> 20,
                 self.renderer.lower.cache.detiled_bytes >> 20,
             )
+        };
+        // The setup's parts (device::SETUP_PARTS), ms per flip.
+        let line = {
+            let parts: Vec<String> = psvi_backend::render::device::SETUP_PARTS
+                .iter()
+                .zip(rs.setup_parts_ns.iter().zip(lr.setup_parts_ns))
+                .map(|(n, (a, b))| format!("{n}={:.2}", a.saturating_sub(b) as f64 / 1e6 / flips))
+                .collect();
+            format!("{line} | setup_parts ms/flip {}", parts.join(" "))
         };
         self.last_upload = up;
         self.last = (

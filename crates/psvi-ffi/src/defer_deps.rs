@@ -66,6 +66,115 @@ pub fn merged(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
+/// A frame's write ranges `[start, end)` in the order they were made (the list, read as a
+/// slice), with their union kept as a coalesced interval set beside them, so "does any write
+/// cover a byte of `[a, b)`" and the union's edges inside a piece cost a lookup instead of a
+/// scan of every write of the frame ([`classify`] ran such scans per piece and per run: about
+/// half of the live worker thread's time in a world frame of tens of thousands of writes).
+#[derive(Clone, Debug, Default)]
+pub struct WriteList {
+    list: Vec<(u64, u64)>,
+    /// Disjoint, non-touching ranges by start: the union of `list`.
+    set: std::collections::BTreeMap<u64, u64>,
+}
+
+impl std::ops::Deref for WriteList {
+    type Target = [(u64, u64)];
+    fn deref(&self) -> &[(u64, u64)] {
+        &self.list
+    }
+}
+
+impl From<Vec<(u64, u64)>> for WriteList {
+    fn from(v: Vec<(u64, u64)>) -> Self {
+        let mut w = WriteList::default();
+        w.extend(v);
+        w
+    }
+}
+
+impl WriteList {
+    pub const fn new() -> Self {
+        WriteList {
+            list: Vec::new(),
+            set: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, a: u64, b: u64) {
+        if a >= b {
+            return;
+        }
+        let (mut lo, mut hi) = (a, b);
+        // Every range that overlaps or touches [a, b): starts at or before b, ends at or after a.
+        let mut gone = Vec::new();
+        for (&x, &y) in self.set.range(..=b).rev() {
+            if y < a {
+                break;
+            }
+            lo = lo.min(x);
+            hi = hi.max(y);
+            gone.push(x);
+        }
+        for x in gone {
+            self.set.remove(&x);
+        }
+        self.set.insert(lo, hi);
+    }
+
+    pub fn push(&mut self, r: (u64, u64)) {
+        self.list.push(r);
+        self.insert(r.0, r.1);
+    }
+
+    pub fn extend(&mut self, it: impl IntoIterator<Item = (u64, u64)>) {
+        for r in it {
+            self.push(r);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.set.clear();
+    }
+
+    /// The list, leaving this empty.
+    pub fn take(&mut self) -> Vec<(u64, u64)> {
+        self.set.clear();
+        std::mem::take(&mut self.list)
+    }
+
+    /// Drops the first `n` entries.
+    pub fn drain_front(&mut self, n: usize) {
+        let n = n.min(self.list.len());
+        if n == 0 {
+            return;
+        }
+        let rest = self.list.split_off(n);
+        self.clear();
+        self.extend(rest);
+    }
+
+    /// Some write covers a byte of non-empty `[lo, hi)` (as [`hits`] over the list).
+    pub fn hits(&self, lo: u64, hi: u64) -> bool {
+        self.set.range(..hi).next_back().is_some_and(|(_, &y)| y > lo)
+    }
+
+    /// The union's ranges that overlap `[lo, hi)`, ascending.
+    pub fn overlapping(&self, lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let first = self
+            .set
+            .range(..=lo)
+            .next_back()
+            .filter(|&(_, &y)| y > lo)
+            .map_or(lo, |(&x, _)| x);
+        self.set
+            .range(first..hi.max(first))
+            .map(|(&x, &y)| (x, y))
+            .filter(move |&(x, y)| x < hi && lo < y)
+    }
+}
+
 impl SegWriters {
     pub fn clear(&mut self) {
         self.ops.clear();
@@ -90,9 +199,11 @@ impl SegWriters {
 
     /// Some op in `from..to` writes a byte of `[a, b)`.
     pub fn written_in(&self, from: u32, to: u32, a: u64, b: u64) -> bool {
-        self.ops
+        // Ops are ascending: only the ones in `from..to` are looked at.
+        let i = self.ops.partition_point(|(o, _)| *o < from);
+        self.ops[i..]
             .iter()
-            .filter(|(o, _)| (from..to).contains(o))
+            .take_while(|(o, _)| *o < to)
             .any(|(_, r)| r.iter().any(|&(x, y)| overlap(a, b, x, y).is_some()))
     }
 }
@@ -211,16 +322,29 @@ pub enum Source {
 }
 
 /// The writes of the frame so far, by who made them (canonical `[start, end)` ranges).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FrameWrites<'a> {
     /// An op that writes through the page table (anywhere) did not render.
     pub unrendered_all: bool,
     /// Shader writes of ops that did not render.
-    pub unrendered: &'a [(u64, u64)],
+    pub unrendered: &'a WriteList,
     /// Command-processor writes (they land in guest memory at completion).
-    pub cp: &'a [(u64, u64)],
+    pub cp: &'a WriteList,
     /// Shader writes of rendered ops.
-    pub rendered: &'a [(u64, u64)],
+    pub rendered: &'a WriteList,
+}
+
+static NO_WRITES: WriteList = WriteList::new();
+
+impl Default for FrameWrites<'_> {
+    fn default() -> Self {
+        FrameWrites {
+            unrendered_all: false,
+            unrendered: &NO_WRITES,
+            cp: &NO_WRITES,
+            rendered: &NO_WRITES,
+        }
+    }
 }
 
 pub const PAGE_TABLE_WRITER: &str = "a page-table writer did not render";
@@ -247,24 +371,24 @@ pub fn classify(
     if f.unrendered_all {
         return Err(PAGE_TABLE_WRITER);
     }
-    if hits(f.unrendered, a, b) {
+    if f.unrendered.hits(a, b) {
         return Err(NOT_RENDERED);
     }
-    // Cut at every edge of a rendered or command-processor write inside the piece: each run
-    // between two cuts is wholly inside or outside each of the two unions.
+    // Cut at every edge of the rendered and the command-processor union inside the piece:
+    // each run between two cuts is wholly inside or outside each of the two unions. (Cutting
+    // at the edges of every single write as well gives the same answer: runs of one class
+    // are merged below, and a refusal of any part of a class's run is the refusal of all.)
     let mut cuts = vec![a, b];
-    for &(x, y) in f.rendered.iter().chain(f.cp) {
-        if x < b && a < y {
-            cuts.push(x.clamp(a, b));
-            cuts.push(y.clamp(a, b));
-        }
+    for (x, y) in f.rendered.overlapping(a, b).chain(f.cp.overlapping(a, b)) {
+        cuts.push(x.clamp(a, b));
+        cuts.push(y.clamp(a, b));
     }
     cuts.sort_unstable();
     cuts.dedup();
     let first = out.len();
     for w in cuts.windows(2) {
         let (x, y) = (w[0], w[1]);
-        let src = match (hits(f.rendered, x, y), hits(f.cp, x, y)) {
+        let src = match (f.rendered.hits(x, y), f.cp.hits(x, y)) {
             // The arena's bytes are the GPU's only where no refused write covers them (the
             // lowering's own taint; a rendered writer heals carried taint over its ranges).
             (true, _) if tainted(x, y) => {
@@ -460,7 +584,8 @@ mod tests {
         // No op of the frame wrote it and nothing taints it: the old rule took it for an
         // earlier frame's bytes, and the arena has no such place ("not in the arena").
         let mut runs = Vec::new();
-        let f = FrameWrites { rendered: &[TABLE, TABLE2], ..Default::default() };
+        let rendered = WriteList::from(vec![TABLE, TABLE2]);
+        let f = FrameWrites { rendered: &rendered, ..Default::default() };
         assert_eq!(classify(0xd3000002ec, 0xd30000030c, &f, true, |_, _| false, &mut runs), Ok(()));
         assert_eq!(runs, vec![(0xd3000002ec, 0xd30000030c, Source::Earlier)]);
     }
@@ -487,7 +612,8 @@ mod tests {
             ]
         );
         assert!(!j.stale);
-        let f = FrameWrites { rendered: &[TABLE, TABLE2], ..Default::default() };
+        let rendered = WriteList::from(vec![TABLE, TABLE2]);
+        let f = FrameWrites { rendered: &rendered, ..Default::default() };
         let mut runs = Vec::new();
         for &(a, b) in &j.pending {
             classify(a, b, &f, true, |_, _| false, &mut runs).unwrap();
@@ -539,14 +665,15 @@ mod tests {
     /// page-table writer that did not render.
     #[test]
     fn unrendered_producers_refuse() {
-        let unrendered = GHOST;
-        let f = FrameWrites { unrendered: &unrendered, rendered: &[TABLE], ..Default::default() };
+        let unrendered = WriteList::from(GHOST.to_vec());
+        let table = WriteList::from(vec![TABLE]);
+        let f = FrameWrites { unrendered: &unrendered, rendered: &table, ..Default::default() };
         let mut runs = Vec::new();
         assert_eq!(classify(0xd300000364, 0xd300000384, &f, true, |_, _| false, &mut runs), Err(NOT_RENDERED));
         assert!(runs.is_empty());
         // The table itself is not touched by those writes.
         assert_eq!(classify(TABLE.0 + 0xb0, TABLE.0 + 0xd0, &f, true, |_, _| false, &mut runs), Ok(()));
-        let all = FrameWrites { unrendered_all: true, rendered: &[TABLE], ..Default::default() };
+        let all = FrameWrites { unrendered_all: true, rendered: &table, ..Default::default() };
         assert_eq!(
             classify(TABLE.0 + 0xb0, TABLE.0 + 0xd0, &all, true, |_, _| false, &mut runs),
             Err(PAGE_TABLE_WRITER)
@@ -571,8 +698,8 @@ mod tests {
     /// refused a piece only partly written by this frame's rendered ops.)
     #[test]
     fn pieces_split_by_producer() {
-        let rendered = [(0x1000, 0x1040), (0x1020, 0x1080)];
-        let cp = [(0x1070, 0x10a0), (0x10c0, 0x10d0)];
+        let rendered = WriteList::from(vec![(0x1000, 0x1040), (0x1020, 0x1080)]);
+        let cp = WriteList::from(vec![(0x1070, 0x10a0), (0x10c0, 0x10d0)]);
         let f = FrameWrites { rendered: &rendered, cp: &cp, ..Default::default() };
         let mut runs = Vec::new();
         // Taint only over the last 16 bytes.
@@ -665,5 +792,108 @@ mod tests {
         }
         let j = judge(&[gr(0x1004, 4), gr(0x2180, 8)], 0, &now, &Changed::default());
         assert_eq!(j.pending, vec![(0x2180, 0x2188)], "the rendered write stays GPU-written");
+    }
+
+    /// The classification over the interval sets equals the one over the plain write lists
+    /// (every write's edges as cuts, every run checked against every write), on random
+    /// frames; [`WriteList::hits`] equals [`hits`] over the list. (Empty writes differ: the
+    /// plain scan counted `(x, x)` as covering a piece around `x`; the set ignores them.)
+    #[test]
+    fn write_list_classify_equals_the_plain_lists() {
+        fn classify_plain(
+            a: u64,
+            b: u64,
+            lists: [&[(u64, u64)]; 3],
+            tainted: impl Fn(u64, u64) -> bool,
+            out: &mut Vec<(u64, u64, Source)>,
+        ) -> Result<(), &'static str> {
+            let [unrendered, rendered, cp] = lists;
+            if a >= b {
+                return Ok(());
+            }
+            if hits(unrendered, a, b) {
+                return Err(NOT_RENDERED);
+            }
+            let mut cuts = vec![a, b];
+            for &(x, y) in rendered.iter().chain(cp) {
+                if x < b && a < y {
+                    cuts.push(x.clamp(a, b));
+                    cuts.push(y.clamp(a, b));
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let first = out.len();
+            for w in cuts.windows(2) {
+                let (x, y) = (w[0], w[1]);
+                let src = match (hits(rendered, x, y), hits(cp, x, y)) {
+                    (true, _) if tainted(x, y) => {
+                        out.truncate(first);
+                        return Err(NOT_RENDERED);
+                    }
+                    (true, false) => Source::Rendered,
+                    (true, true) => Source::RenderedCp,
+                    (false, true) => Source::Cp,
+                    (false, false) => {
+                        if tainted(x, y) {
+                            out.truncate(first);
+                            return Err(EARLIER_TAINTED);
+                        }
+                        Source::Earlier
+                    }
+                };
+                let n = out.len();
+                match out.last_mut() {
+                    Some(l) if n > first && l.1 == x && l.2 == src => l.1 = y,
+                    _ => out.push((x, y, src)),
+                }
+            }
+            Ok(())
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for _ in 0..300 {
+            let mut lists: [Vec<(u64, u64)>; 4] = Default::default();
+            for l in &mut lists {
+                for _ in 0..rnd(12) {
+                    let a = rnd(0x400);
+                    l.push((a, a + 1 + rnd(0x60)));
+                }
+            }
+            let [unrendered, rendered, cp, taint] = lists;
+            let sets = (
+                WriteList::from(unrendered.clone()),
+                WriteList::from(rendered.clone()),
+                WriteList::from(cp.clone()),
+            );
+            let f = FrameWrites {
+                unrendered_all: false,
+                unrendered: &sets.0,
+                rendered: &sets.1,
+                cp: &sets.2,
+            };
+            let tainted = |x: u64, y: u64| hits(&taint, x, y);
+            for _ in 0..20 {
+                let a = rnd(0x480);
+                let b = a + 1 + rnd(0x80);
+                assert_eq!(sets.1.hits(a, b), hits(&rendered, a, b), "{a:#x}..{b:#x} {rendered:x?}");
+                let (mut x, mut y) = (vec![(1, 2, Source::Cp)], vec![(1, 2, Source::Cp)]);
+                let r1 = classify(a, b, &f, true, tainted, &mut x);
+                let r2 = classify_plain(a, b, [&unrendered, &rendered, &cp], tainted, &mut y);
+                assert_eq!((r1, &x), (r2, &y), "{a:#x}..{b:#x}");
+            }
+        }
+        // Dropping the front keeps the union of the rest.
+        let mut w = WriteList::from(vec![(0, 0x10), (0x20, 0x30), (0x8, 0x28)]);
+        assert!(w.hits(0x18, 0x19));
+        w.drain_front(1);
+        assert!(!w.hits(0, 8) && w.hits(0x8, 0x9) && w.hits(0x2f, 0x40));
+        assert_eq!(w.take(), vec![(0x20, 0x30), (0x8, 0x28)]);
+        assert!(!w.hits(0, u64::MAX));
     }
 }
