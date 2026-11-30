@@ -1489,3 +1489,28 @@ fn partial_wave_halves_emit_without_gap() {
     verify_spirv_structure(&m.spirv).unwrap();
     assert!(!m.gaps.iter().any(|g| g.contains("partial wave")), "gapped: {:?}", m.gaps);
 }
+#[test]
+fn flattened_srt_read_binds_and_loads() {
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+    // a flattened-SRT slot read without any image heap still binds the table and loads
+    let mut ir = IrProgram::new(Stage::Compute, 0x7a, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::SrtRead { slot: 2 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("SRT") || g.contains("srt")), "gaps: {:?}", m.gaps);
+    // binding 55 (flattened SRT) present among the decorations
+    let mut found = false;
+    let mut i = 5;
+    while i < m.spirv.len() {
+        let word = m.spirv[i];
+        let wc = (word >> 16) as usize;
+        if wc == 0 { break; }
+        if word as u16 == 71 && wc >= 4 && m.spirv[i + 2] == 33 && m.spirv[i + 3] == 55 {
+            found = true; // OpDecorate x Binding 55
+        }
+        i += wc;
+    }
+    assert!(found, "flattened SRT binding 55 missing");
+}
