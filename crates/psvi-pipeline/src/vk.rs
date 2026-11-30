@@ -165,6 +165,9 @@ impl ShaderModule {
         // No translated module reaches a driver with a loop that can run without end: every
         // loop gets an iteration cap; a module that cannot be capped is refused here.
         let (spirv, fuel) = crate::fuel::apply_stage(spirv, facts.stage.binding_group())?;
+        // Nor a mesh module that announces more vertices or primitives than it declares
+        // (counts computed from inputs that are not the guest's hang the GPU without a loop).
+        let (spirv, _) = crate::mesh_outputs::clamp(&spirv)?;
         let ci = vk::ShaderModuleCreateInfo::default().code(&spirv);
         // SAFETY: valid device; SPIR-V has the right magic and size; content is checked by the
         // driver / validation layer.

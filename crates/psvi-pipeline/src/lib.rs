@@ -11,6 +11,8 @@
 //! - [`device`]: [`device::PipelineDevice`], a device that only creates layouts, modules and
 //!   pipelines (no queue is ever retrieved, nothing can be submitted); a compile-only device of
 //!   our own with the feature set the translated SPIR-V needs, or an adopted one.
+//! - [`fuel`], [`mesh_outputs`] (pure SPIR-V passes every module meets before a driver gets
+//!   it): loop iteration caps; mesh output counts clamped to the declared maxima.
 //! - [`task`] (pure data): PSVI's task stage for `mesh_task` modules (built from
 //!   `shaders/mesh_task.task`).
 //! - [`vk`]: Vulkan creation (descriptor set layouts, pipeline layouts, shader modules, compute
@@ -25,6 +27,7 @@ pub mod device;
 pub mod fuel;
 pub mod key;
 pub mod layout;
+pub mod mesh_outputs;
 pub mod rect_list;
 pub mod task;
 pub mod vk;
@@ -50,6 +53,8 @@ pub enum Error {
     BadSpirv,
     #[error("loop fuel: {0}")]
     Fuel(#[from] fuel::FuelError),
+    #[error("mesh output clamp: {0}")]
+    MeshClamp(#[from] mesh_outputs::ClampError),
     #[error("driver returned no pipeline")]
     NoPipeline,
     #[error("lock poisoned")]
