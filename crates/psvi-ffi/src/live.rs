@@ -1452,26 +1452,6 @@ fn hits(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
 }
 
 /// `PSVI_RENDER_TRACE_MODULE`: `<hex id>,<hex id>..[:N]` -> (ids, N; default 2, at most 16).
-/// `PSVI_RENDER_THREAD_DIMS`: where indirect thread-dimension dispatches read their arguments
-/// (with the direct variant the reference's store holds): `arena` the GPU's bytes read back
-/// ([`LiveRender::thread_dims_from_gpu`]), `guest` guest memory; unset: [`DIMS_FROM_GPU_DEFAULT`].
-/// (`gpu` keeps them indirect, see `LiveRender::new`.)
-fn dims_source_gpu() -> bool {
-    dims_source_gpu_from(std::env::var("PSVI_RENDER_THREAD_DIMS").ok().as_deref())
-}
-
-/// Indirect thread-dimension dispatches read the GPU's argument words unless switched off
-/// (on since the mesh-output clamp: gold-1b frame 0 ran whole on the GPU with it, no hang).
-const DIMS_FROM_GPU_DEFAULT: bool = true;
-
-fn dims_source_gpu_from(v: Option<&str>) -> bool {
-    match v {
-        Some("arena") => true,
-        Some("guest") => false,
-        _ => DIMS_FROM_GPU_DEFAULT,
-    }
-}
-
 fn parse_trace_modules(v: &str) -> (HashSet<u64>, u32) {
     let (ids, n) = match v.rsplit_once(':') {
         Some((ids, n)) => (ids, n.trim().parse::<u32>().unwrap_or(2)),
@@ -1770,8 +1750,11 @@ impl<'s> LiveRender<'s> {
         // processor reads the arguments and dispatches directly; only that direct variant
         // exists in the store): resolve reads the arguments (GPU-written ones make the walk
         // GPU-dependent: deferred), the renderer dispatches directly.
-        // PSVI_RENDER_THREAD_DIMS=gpu keeps them indirect (their variant needs a live translation).
-        let dims_cpu = std::env::var("PSVI_RENDER_THREAD_DIMS").as_deref() != Ok("gpu");
+        // PSVI_RENDER_THREAD_DIMS=gpu keeps them indirect (their variant needs a live translation);
+        // `arena` (the default) reads the GPU's words back first, `guest` guest memory
+        // (psvi_backend::render::ThreadDimsSource, shared with the offline replay).
+        let dims_src = psvi_backend::render::ThreadDimsSource::from_env();
+        let dims_cpu = dims_src.direct();
         let dry = std::env::var("PSVI_RENDER_DRY").as_deref() == Ok("1");
         let dry_render = dry && std::env::var("PSVI_RENDER_DRY_GPU_DEP").as_deref() == Ok("render");
         let mut cfg = cfg;
@@ -2083,7 +2066,7 @@ impl<'s> LiveRender<'s> {
             slow_guard: std::env::var("PSVI_RENDER_SLOW_MODULE_GUARD").as_deref() != Ok("0"),
             trace_modules: trace_module_ids.0,
             trace_modules_left: trace_module_ids.1,
-            dims_from_gpu: dims_cpu && !dry && dims_source_gpu(),
+            dims_from_gpu: dims_src.reads_arena() && !dry,
             dims_no_extent: 0,
             trace_time_next: false,
             ubo_recheck,
@@ -4084,29 +4067,16 @@ impl<'s> LiveRender<'s> {
         if !self.dims_from_gpu {
             return None;
         }
-        let Op::Dispatch(d) = sop else { return None };
-        if d.initiator & (1 << 5) == 0 {
-            return None;
-        }
-        let a = match d.kind {
-            psvi_ir::DispatchKind::Indirect { base, offset } => base.wrapping_add(u64::from(offset)),
-            psvi_ir::DispatchKind::IndirectAddress { address } => address,
-            psvi_ir::DispatchKind::Direct { .. } => return None,
-        };
-        if a % 4 != 0 {
-            return None;
-        }
+        let a = psvi_backend::render::indirect_thread_dims_address(sop)?;
         // No extent holds the words: the readback after the wait would find none either (a
         // submit makes no extents), so the round trip is skipped.
-        if self.renderer.lower.arena.locate(a, 12).is_none() {
+        if !self.renderer.thread_dims_in_arena(a) {
             self.dims_no_extent += 1;
             return None;
         }
         self.submit("thread dims readback");
         self.wait_idle().ok()?;
-        let b = self.renderer.read_back_guest(a, 12)?.into_iter().next()?;
-        let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-        (b.len() == 12).then(|| (a, [w(0), w(1), w(2)]))
+        Some((a, self.renderer.read_back_thread_dims(a)?))
     }
 
     fn wait_idle(&mut self) -> Result<(), &'static str> {
@@ -6700,15 +6670,6 @@ mod tests {
         assert_eq!((m[1].va, m[1].len, m[1].phys), (0x10_5000_0000, 0x10_0000, 0x40_0000));
         let a = psvi_ir::alias::AliasMap::from_mappings(m);
         assert_eq!(a.canonical_addr(0x10_5000_0010), 0x10_0000_0010);
-    }
-
-    #[test]
-    fn thread_dims_source_switch() {
-        assert!(dims_source_gpu_from(Some("arena")));
-        assert!(!dims_source_gpu_from(Some("guest")));
-        assert_eq!(dims_source_gpu_from(None), DIMS_FROM_GPU_DEFAULT);
-        assert_eq!(dims_source_gpu_from(Some("x")), DIMS_FROM_GPU_DEFAULT);
-        assert!(dims_source_gpu_from(None));
     }
 
     #[test]

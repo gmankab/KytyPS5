@@ -32,7 +32,7 @@ pub use device::{DeviceConfig, DeviceError, DeviceHalf, UnitReport, z16_stencil_
 pub use lower::{
     CarriedFrame, CarryStats, GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn,
     PageTableWrites, PipelineDesc, PipelineRequests, PtUnbounded, PtwStats, Refusal, RegFacts,
-    TaintCarry, Unit, page_table_writes_with,
+    TaintCarry, ThreadDimsSource, Unit, indirect_thread_dims_address, page_table_writes_with,
 };
 pub use producer::{WaitBudget, WaitClass, WaitEnd, WaitMode, WaitStats};
 pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};
@@ -297,6 +297,23 @@ impl<'c> Renderer<'c> {
         let mut acc = self.device.as_mut()?.arena_access(frame)?;
         let parts = lower::ArenaAccess::read_many(&mut acc, &pieces)?;
         Some(vec![parts.concat()])
+    }
+
+    /// Whether the upload arena holds the three argument words of an indirect thread-dimension
+    /// dispatch at `a`: without an extent the readback after a submit and wait would find
+    /// nothing either (a submit makes no extents), so the host skips the round trip.
+    pub fn thread_dims_in_arena(&self, a: u64) -> bool {
+        self.lower.arena.locate(a, 12).is_some()
+    }
+
+    /// The three argument words at `a` as the GPU holds them, read back from the upload arena
+    /// ([`ThreadDimsSource::Arena`]). The caller has submitted every op before the dispatch and
+    /// waited for them (the GPU's writes of the words, often through the address page table,
+    /// are not in guest memory yet). The result goes into [`Lowering::dims_from_gpu`] right
+    /// before the op is pushed. `None`: no extent, no device, or a short read.
+    pub fn read_back_thread_dims(&mut self, a: u64) -> Option<[u32; 3]> {
+        let b = self.read_back_guest(a, 12)?.into_iter().next()?;
+        lower::dims_words(&b)
     }
 
     /// [`Self::read_back_guest`] for many guest ranges in one GPU copy and one wait (the

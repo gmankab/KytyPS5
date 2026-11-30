@@ -369,6 +369,15 @@ fn unit_len<'r>(
     n
 }
 
+/// Arena thread dimensions (`PSVI_RENDER_THREAD_DIMS=arena`): how many of the next ops go into
+/// one unit, `dims[i]` telling whether op `i` is an indirect thread-dimension dispatch. Such an
+/// op starts a unit: the host submits every earlier op, waits for it and reads the op's
+/// argument words back from the arena before pushing it (only the first op of a push takes
+/// them, as in the live host). At least one op.
+fn dims_unit_len(dims: &[bool]) -> usize {
+    dims.iter().skip(1).position(|&d| d).map_or(dims.len(), |p| p + 1).max(1)
+}
+
 /// `--isolate`: how the golden bytes `w` of one recorded GPU-written range become the run's
 /// memory, per 64 KiB canonical granule: (canonical start, end, offset into `w`, same). `canon`
 /// is the range's canonical split (pieces in range order). `same` granules hold what the run
@@ -3072,6 +3081,31 @@ fn main() -> ExitCode {
                 direct_scans.len()
             );
         }
+        // `PSVI_RENDER_THREAD_DIMS` as in the live host (psvi_backend::render::ThreadDimsSource,
+        // default `arena`): `arena` and `guest` dispatch the indirect thread-dimension ops
+        // directly with read arguments; `arena` first submits every earlier op, waits and reads
+        // the three words back from the upload arena (the GPU's bytes, which the capture's
+        // memory as of the op does not hold yet). `gpu` keeps them indirect (this tool's
+        // behaviour before; the drive resolved the direct variant, so no invocation ran).
+        let dims_src = psvi_backend::render::ThreadDimsSource::from_env();
+        if dims_src.direct() {
+            r.lower.thread_dims_from_memory = true;
+        }
+        let dims_arena = dims_src.reads_arena() && ctx.is_some() && !per_frame;
+        // Arena readbacks: (read back, no extent holds the words, readback failed).
+        let mut dims_readbacks = (0u64, 0u64, 0u64);
+        println!(
+            "thread-dimension dispatches: {}={} ({}), {} indirect ones in the window",
+            psvi_backend::render::lower::THREAD_DIMS_ENV,
+            dims_src.name(),
+            match dims_src {
+                _ if !dims_src.direct() && run_words.is_none() => "kept indirect",
+                _ if dims_arena => "direct, arguments read back from the arena before each",
+                psvi_backend::render::ThreadDimsSource::Arena => "direct, arguments from guest memory (no device or --unit frame: no readback)",
+                _ => "direct, arguments from guest memory",
+            },
+            driven.ops.iter().filter(|po| psvi_backend::render::indirect_thread_dims_address(&po.op).is_some()).count()
+        );
         let deferral = run_words.as_ref().map(|rw| {
             let io: Vec<gpu_resolve::OpIo<'_>> = pass_ops
                 .iter()
@@ -3428,6 +3462,15 @@ fn main() -> ExitCode {
                         part = &part[..n];
                     }
                 }
+                // Arena thread dimensions: such an op starts a unit (its words are read back
+                // after every earlier op completed, below).
+                if dims_arena && !known && !o.skipped {
+                    let dims: Vec<bool> = part
+                        .iter()
+                        .map(|op| psvi_backend::render::indirect_thread_dims_address(op.scan).is_some())
+                        .collect();
+                    part = &part[..dims_unit_len(&dims)];
+                }
                 if as_of_op && it == 0 && let Some(first) = part.first() {
                     let to = first.tag;
                     let mut n = 0u64;
@@ -3506,6 +3549,35 @@ fn main() -> ExitCode {
                     mem.cur.set(to);
                     mem_changed_pages += n;
                 }
+                let dims_at = part
+                    .first()
+                    .filter(|_| dims_arena && !known && !o.skipped)
+                    .and_then(|op| Some((op.tag, psvi_backend::render::indirect_thread_dims_address(op.scan)?)));
+                if let (Some((tag, a)), Some(vk)) = (dims_at, &ctx) {
+                    if r.thread_dims_in_arena(a) {
+                        let label = format!("pass {} (chain {ci}) before thread-dimension op {tag}", c.pass);
+                        if r.pending() > 0 {
+                            r.flush_mem(&seeds, &pipes, &label, Some(&mem)).map_err(|e| e.to_string())?;
+                        }
+                        let v = vk.queue().timeline().last_submitted();
+                        vk.queue()
+                            .wait(v, Some(std::time::Duration::from_secs(10)))
+                            .map_err(|e| format!("unit wait {label}: {e}"))?;
+                        let h = psvi_firstpix::safety::kernel_hits();
+                        if !h.is_empty() {
+                            return Err(format!("kernel log reports GPU trouble {label}: {h:?}"));
+                        }
+                        match r.read_back_thread_dims(a) {
+                            Some(words) => {
+                                dims_readbacks.0 += 1;
+                                r.lower.dims_from_gpu = Some((a, words));
+                            }
+                            None => dims_readbacks.2 += 1,
+                        }
+                    } else {
+                        dims_readbacks.1 += 1;
+                    }
+                }
                 let p = if o.skipped {
                     r.push_group(
                         ci as u64,
@@ -3526,6 +3598,8 @@ fn main() -> ExitCode {
                     o.first = p.first;
                 }
                 o.skipped |= p.skipped;
+                // Words not taken (the op was refused before it was lowered) are no later op's.
+                r.lower.dims_from_gpu = None;
                 // What the unit took: all of `part`, or less when the loop budget ended it.
                 let used = (p.ops as usize).clamp(1, part.len());
                 let by_budget = used < part.len();
@@ -4460,6 +4534,17 @@ fn main() -> ExitCode {
             last.mid_unit_retires
         );
         println!("skipped passes (harness rule): {skipped_passes}");
+        if dims_arena {
+            println!(
+                "thread dims (arena): {} read back ({} taken by their op, {} differing from guest memory), {} in no arena extent (guest memory), {} readbacks failed; over the cap {}",
+                dims_readbacks.0,
+                r.lower.stats.dims_from_gpu,
+                r.lower.stats.dims_from_gpu_differ,
+                dims_readbacks.1,
+                dims_readbacks.2,
+                r.lower.stats.dims_over_cap
+            );
+        }
         if as_of_op {
             println!(
                 "memory as of op: {mem_changed_pages} page changes reported between units; {mem_intra_unit} (counted once per unit) fall inside a unit (its ops read the unit's first op's memory); {units_cut} units ended early before an op reading a page changed inside them"
@@ -4588,7 +4673,21 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{as_of_version, cp_word, gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit, without_writebacks};
+    use super::{
+        as_of_version, cp_word, dims_unit_len, gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit,
+        without_writebacks,
+    };
+
+    /// Arena thread dimensions: an indirect thread-dimension op starts a unit (its words are
+    /// read back after every earlier op completed); one at the front stays in the unit.
+    #[test]
+    fn thread_dims_ops_start_a_unit() {
+        assert_eq!(dims_unit_len(&[false, false, true, false]), 2);
+        assert_eq!(dims_unit_len(&[true, false, false]), 3);
+        assert_eq!(dims_unit_len(&[true, true]), 1);
+        assert_eq!(dims_unit_len(&[false, false]), 2);
+        assert_eq!(dims_unit_len(&[]), 1);
+    }
 
     #[test]
     fn as_of_version_reads_the_page_as_the_op_saw_it() {

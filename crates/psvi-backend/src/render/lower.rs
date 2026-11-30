@@ -1299,13 +1299,91 @@ fn fixed_function_upstream_in(t: &Taint, seg: &ResolvedSegment, scan: &Op) -> Op
     None
 }
 
+/// The switch that picks where indirect thread-dimension dispatches read their arguments (the
+/// live host and the offline replay read the same variable).
+pub const THREAD_DIMS_ENV: &str = "PSVI_RENDER_THREAD_DIMS";
+
+/// Where an indirect thread-dimension dispatch (DISPATCH_INITIATOR bit 5) takes its three
+/// argument words from. The reference's command processor reads them on the CPU and dispatches
+/// directly; only that direct variant is in the reference's store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadDimsSource {
+    /// Dispatched directly with the words as the GPU holds them: the host submits, waits for
+    /// every submitted unit and reads them back from the upload arena
+    /// ([`super::Renderer::read_back_thread_dims`]); guest memory when no extent holds them.
+    Arena,
+    /// Dispatched directly with the words read from guest memory.
+    Guest,
+    /// Kept indirect (group counts through the indirect guard; their variant needs a live
+    /// translation).
+    Gpu,
+}
+
+impl ThreadDimsSource {
+    /// On since the mesh-output clamp (gold-1b frame 0 ran whole on the GPU with it, no hang).
+    pub const DEFAULT: Self = Self::Arena;
+
+    /// `arena`, `guest`, `gpu`; anything else (or unset): [`Self::DEFAULT`].
+    pub fn from_value(v: Option<&str>) -> Self {
+        match v {
+            Some("arena") => Self::Arena,
+            Some("guest") => Self::Guest,
+            Some("gpu") => Self::Gpu,
+            _ => Self::DEFAULT,
+        }
+    }
+
+    /// [`THREAD_DIMS_ENV`].
+    pub fn from_env() -> Self {
+        Self::from_value(std::env::var(THREAD_DIMS_ENV).ok().as_deref())
+    }
+
+    /// [`Lowering::thread_dims_from_memory`]: dispatched directly with read arguments.
+    pub fn direct(self) -> bool {
+        self != Self::Gpu
+    }
+
+    /// The host reads the GPU's words back before such an op ([`Lowering::dims_from_gpu`]).
+    pub fn reads_arena(self) -> bool {
+        self == Self::Arena
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Arena => "arena",
+            Self::Guest => "guest",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+/// The argument address of an indirect thread-dimension dispatch (initiator bit 5, dword
+/// aligned); `None` for any other op.
+pub fn indirect_thread_dims_address(op: &Op) -> Option<u64> {
+    let Op::Dispatch(d) = op else { return None };
+    if d.initiator & (1 << 5) == 0 {
+        return None;
+    }
+    let a = match d.kind {
+        DispatchKind::Indirect { base, offset } => base.wrapping_add(u64::from(offset)),
+        DispatchKind::IndirectAddress { address } => address,
+        DispatchKind::Direct { .. } => return None,
+    };
+    (a % 4 == 0).then_some(a)
+}
+
+/// Three little-endian dwords (exactly 12 bytes).
+pub fn dims_words(b: &[u8]) -> Option<[u32; 3]> {
+    (b.len() == 12).then(|| [0, 1, 2].map(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])))
+}
+
 /// Three dispatch argument dwords at `a` (guest memory).
 fn read_dims(mem: &dyn GuestRead, a: u64) -> Result<[u32; 3], Refusal> {
     let mut b = [0u8; 12];
     if a % 4 != 0 || !mem.read(a, &mut b) {
         return Err(Refusal::Lower(format!("thread-dimension arguments at {a:#x} unreadable")));
     }
-    Ok([0, 1, 2].map(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])))
+    Ok(dims_words(&b).unwrap_or_default())
 }
 
 /// Texture-cache counters.
@@ -7043,6 +7121,39 @@ mod tests {
                 assert_eq!(l.stats.dims_over_cap_upstream, 1);
             }
         }
+    }
+
+    /// `PSVI_RENDER_THREAD_DIMS` (live host and offline replay): arena by default; `gpu` keeps
+    /// the ops indirect; the argument address only of indirect ops with initiator bit 5.
+    #[test]
+    fn thread_dims_source_and_address() {
+        use super::{ThreadDimsSource as S, dims_words, indirect_thread_dims_address as addr};
+        assert_eq!(S::from_value(None), S::Arena);
+        assert_eq!(S::from_value(Some("x")), S::DEFAULT);
+        assert_eq!(S::from_value(Some("guest")), S::Guest);
+        assert_eq!(S::from_value(Some("gpu")), S::Gpu);
+        assert!(S::Arena.direct() && S::Arena.reads_arena());
+        assert!(S::Guest.direct() && !S::Guest.reads_arena());
+        assert!(!S::Gpu.direct() && !S::Gpu.reads_arena());
+        for s in [S::Arena, S::Guest, S::Gpu] {
+            assert_eq!(S::from_value(Some(s.name())), s);
+        }
+        let d = |kind, initiator| {
+            Op::Dispatch(DispatchRecord {
+                packet: 0x10,
+                kind,
+                initiator,
+                snapshot: SnapshotId(1),
+                user_data: Default::default(),
+            })
+        };
+        assert_eq!(addr(&d(DispatchKind::Indirect { base: 0x3000, offset: 0x40 }, 1 << 5)), Some(0x3040));
+        assert_eq!(addr(&d(DispatchKind::IndirectAddress { address: 0x5000 }, 1 << 5 | 1)), Some(0x5000));
+        assert_eq!(addr(&d(DispatchKind::IndirectAddress { address: 0x5002 }, 1 << 5)), None, "unaligned");
+        assert_eq!(addr(&d(DispatchKind::Indirect { base: 0x3000, offset: 0x40 }, 1)), None, "group counts");
+        assert_eq!(addr(&d(DispatchKind::Direct { x: 1, y: 1, z: 1 }, 1 << 5)), None);
+        assert_eq!(dims_words(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 1]), Some([1, 2, 0x0100_0003]));
+        assert_eq!(dims_words(&[0; 8]), None);
     }
 
     /// The GPU's argument words (`dims_from_gpu`, the host's arena readback) replace the guest
