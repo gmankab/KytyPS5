@@ -3573,7 +3573,14 @@ impl RenderSide for LiveRender<'_> {
                         // readers must not see the merged extent before the bytes moved over.
                         reserved = true;
                         let mut ranges = Vec::new();
+                        // Ops refused before they bind anything get no arena place (deferred
+                        // resolve re-resolves GPU-dependent walks and reserves the new walk's
+                        // ranges at its turn, so there they keep their place).
+                        let defer = self.cfg.defer;
                         for o in &resolved.ops {
+                            if !defer && self.renderer.lower.refused_up_front(o) {
+                                continue;
+                            }
                             if let Some(w) = o.kind.shader_work() {
                                 psvi_backend::render::Lowering::bound_ranges(&resolved, w, &mut ranges);
                             }

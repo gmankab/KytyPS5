@@ -1123,6 +1123,23 @@ impl Lowering {
         self.arena.set_transient_ranges(ranges);
     }
 
+    /// Is `op` refused by [`Self::push`] before anything of it is bound, whatever the state
+    /// of the unit (a safe-lane reason of resolve; a GPU-dependent walk under
+    /// [`GpuDependentPolicy::Refuse`])? Hosts leave such ops out of [`Self::reserve_ranges`]:
+    /// their buffer ranges were read from memory the CPU side does not hold (stale descriptors
+    /// can name gigabytes) and nothing binds them.
+    pub fn refused_up_front(&self, op: &ResolvedOp) -> bool {
+        let Some(w) = op.kind.shader_work() else {
+            return false;
+        };
+        let refuse_dependent = self.cfg.gpu_dependent == GpuDependentPolicy::Refuse;
+        match op.safe {
+            Some(r) if r != psvi_ir::SafeReason::WalkReadsGpuMemory => true,
+            Some(_) => refuse_dependent,
+            None => w.gpu_dependent && refuse_dependent,
+        }
+    }
+
     /// Guest buffer ranges an op binds (V# range clipped to the binding cap): what
     /// [`Self::reserve_ranges`] takes.
     pub fn bound_ranges(seg: &ResolvedSegment, w: &ShaderWork, out: &mut Vec<(u64, u64)>) {
@@ -4629,6 +4646,36 @@ mod tests {
             u.needs.guard.first().map(|g| g.job),
             Some(psvi_record::guard::GuardJob::Dispatch { max_total: 1000, .. })
         ));
+    }
+
+    /// `refused_up_front` (hosts leave such ops out of the arena reservation) names exactly the
+    /// ops `push` refuses for resolve's safe-lane reasons or the GPU-dependent policy.
+    #[test]
+    fn refused_up_front_matches_push() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let mut safe: Vec<Option<psvi_ir::SafeReason>> = vec![None];
+        safe.extend(psvi_ir::SafeReason::ALL.iter().copied().map(Some));
+        for policy in [GpuDependentPolicy::Refuse, GpuDependentPolicy::Render] {
+            for &reason in &safe {
+                for dependent in [false, true] {
+                    let mut l = Lowering::new(LowerConfig {
+                        gpu_dependent: policy,
+                        ..LowerConfig::default()
+                    });
+                    l.begin_frame(0);
+                    let (mut s, op) = dispatch_segment(dependent, false);
+                    s.ops[0].safe = reason;
+                    let up_front = l.refused_up_front(&s.ops[0]);
+                    let got = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n);
+                    let early = matches!(got, Err(Refusal::GpuDependent | Refusal::Resolve(_)));
+                    assert_eq!(
+                        up_front, early,
+                        "policy {policy:?} safe {reason:?} gpu_dependent {dependent}: push gave {got:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// An indirect record a refused op should have written refuses the indirect op, even when
