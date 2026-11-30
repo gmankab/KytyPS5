@@ -2525,6 +2525,99 @@ impl<'s> LiveRender<'s> {
         }
     }
 
+    /// The emission inputs of an op's call-program stages `need` (slot, module id): the per-op
+    /// resolve over the same memory (description, program key, walk), then each stage linked
+    /// again ([`crate::callprog::prepare`], which checks the id against resolve's).
+    fn prepare_calls(
+        &mut self,
+        rd: &LiveRead<'_>,
+        scan: &SegmentOutput,
+        sop: &Op,
+        snapshot: psvi_ir::SnapshotId,
+        need: &[(u8, u64)],
+    ) -> Vec<(u64, Result<crate::callprog::EmitJob, String>)> {
+        let t = Instant::now();
+        let ud = match sop {
+            Op::Draw(d) => d.user_data,
+            Op::Dispatch(d) => d.user_data,
+            _ => return need.iter().map(|&(_, id)| (id, Err("not a draw/dispatch".into()))).collect(),
+        };
+        let s = ud.start as usize;
+        let words = scan.user_data.get(s..s + ud.total() as usize).unwrap_or(&[]);
+        self.heap_begin();
+        let outcome = self.resolve.resolve_op(
+            rd,
+            &psvi_resolve::stage::OpInput {
+                index: 0,
+                queue: scan.segment.queue,
+                op: sop,
+                snapshot,
+                user_data: words,
+                counts: ud.counts,
+            },
+        );
+        self.heap_end(rd);
+        let out = need
+            .iter()
+            .map(|&(slot, id)| {
+                let job = outcome
+                    .stages
+                    .iter()
+                    .find(|st| st.desc.slot == slot && st.live_call)
+                    .ok_or_else(|| "per-op resolve has no live call stage".to_string())
+                    .and_then(|st| {
+                        crate::callprog::prepare(
+                            st,
+                            id,
+                            self.shader_maps.get(&st.desc.code_addr),
+                            rd,
+                            rd,
+                            self.profile,
+                        )
+                    });
+                (id, job)
+            })
+            .collect();
+        self.calls.stats.prepare_ns += t.elapsed().as_nanos() as u64;
+        out
+    }
+
+    /// Right after the segment is resolved, before any op is refused or deferred: every
+    /// call-program module of its draws/dispatches that was never requested is requested now
+    /// (live priority). Before, the emission started only when an op reached lowering, so the
+    /// modules of ops refused or deferred first were never emitted and their page-table writes
+    /// stayed unbounded (`no_facts`) in every run; emitted, their facts reach the renderer
+    /// through [`Self::learn_module_facts`] and the side file keeps them for the next run.
+    fn request_calls_early(&mut self, rd: &LiveRead<'_>, scan: &SegmentOutput, seg: &ResolvedSegment) {
+        if !cfg!(feature = "call-link-emit") || !self.cfg.call_programs {
+            return;
+        }
+        for op in &seg.ops {
+            let Some(w) = op.kind.shader_work() else { continue };
+            let need = self.calls.unseen(
+                w.stages
+                    .get(&seg.stages)
+                    .iter()
+                    .filter(|sb| sb.call_link != 0)
+                    .filter_map(|sb| sb.module.module_id.map(|id| (sb.slot, id))),
+            );
+            if need.is_empty() {
+                continue;
+            }
+            let Some(sop) = scan.ops.get(op.id.op as usize) else { continue };
+            let snapshot = match sop {
+                Op::Draw(d) => d.snapshot,
+                Op::Dispatch(d) => d.snapshot,
+                _ => continue,
+            };
+            let for_refused = w.gpu_dependent || op.safe.is_some() || self.renderer.lower.refused_up_front(op);
+            self.calls.stats.first_sights += 1;
+            for (id, job) in self.prepare_calls(rd, scan, sop, snapshot, &need) {
+                self.calls.request_early(id, job, for_refused);
+            }
+        }
+    }
+
     /// Whether every call-program module of the op is emitted; on first sight queues the
     /// emissions (Err while pending or after a failure, with the reason). An op that waits
     /// ([`OpWait::Until`]) waits for pending emissions, its first sight's included: the first
@@ -2587,44 +2680,8 @@ impl<'s> LiveRender<'s> {
                 );
             }
             // First sight: the stage inputs through the per-op resolve over the same memory.
-            let t = Instant::now();
             self.calls.stats.first_sights += 1;
-            let ud = match sop {
-                Op::Draw(d) => d.user_data,
-                Op::Dispatch(d) => d.user_data,
-                _ => return Err("not a draw/dispatch".into()),
-            };
-            let s = ud.start as usize;
-            let words = scan.user_data.get(s..s + ud.total() as usize).unwrap_or(&[]);
-            self.heap_begin();
-            let outcome = self.resolve.resolve_op(
-                rd,
-                &psvi_resolve::stage::OpInput {
-                    index: 0,
-                    queue: scan.segment.queue,
-                    op: sop,
-                    snapshot,
-                    user_data: words,
-                    counts: ud.counts,
-                },
-            );
-            self.heap_end(rd);
-            for (slot, id) in need {
-                let job = outcome
-                    .stages
-                    .iter()
-                    .find(|st| st.desc.slot == slot && st.live_call)
-                    .ok_or_else(|| "per-op resolve has no live call stage".to_string())
-                    .and_then(|st| {
-                        crate::callprog::prepare(
-                            st,
-                            id,
-                            self.shader_maps.get(&st.desc.code_addr),
-                            rd,
-                            rd,
-                            self.profile,
-                        )
-                    });
+            for (id, job) in self.prepare_calls(rd, scan, sop, snapshot, &need) {
                 match job {
                     Ok(j) => self.calls.submit(j),
                     Err(e) => {
@@ -2635,7 +2692,6 @@ impl<'s> LiveRender<'s> {
                     }
                 }
             }
-            self.calls.stats.prepare_ns += t.elapsed().as_nanos() as u64;
         }
         match wait {
             OpWait::Until(deadline) => {
@@ -3693,6 +3749,10 @@ impl RenderSide for LiveRender<'_> {
         } else {
             resolved.begin(scan);
         }
+        if !barrier_only {
+            // Call programs of every op, refused/deferred ones included, emit from now on.
+            self.request_calls_early(&rd, scan, &resolved);
+        }
         if !barrier_only && self.pipes.mode != WaitMode::Off {
             // Every pipeline of the segment compiles from now on, in parallel.
             self.request_upfront(scan, &resolved);
@@ -4353,14 +4413,17 @@ impl RenderSide for LiveRender<'_> {
             // Cumulative: call programs across runs (side file beside the store).
             let c = &self.calls.stats;
             format!(
-                "{line} | callprog loaded={} rejected={} prewarmed={} prewarm_failed={} emitted_live={} persisted={} failed={}",
+                "{line} | callprog loaded={} rejected={} prewarmed={} prewarm_failed={} emitted_live={} persisted={} failed={} requested_early={} requested_for_refused={} early_failed={}",
                 c.loaded,
                 c.load_rejected,
                 c.prewarmed,
                 c.prewarm_failed,
                 c.emitted_live,
                 self.calls.persisted(),
-                c.failed
+                c.failed,
+                c.requested_early,
+                c.requested_for_refused,
+                c.early_failed
             )
         };
         let line = match self.pipes.persist {
