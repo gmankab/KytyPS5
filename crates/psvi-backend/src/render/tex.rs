@@ -199,6 +199,18 @@ impl Seeds for NoSeeds {}
 type ImageIdentity = (u64, i32, u32, u32, u32, u32, BufferFormat, TileMode, u32);
 type ViewIdentity = (usize, i32, u32, u32, u32, u32, [u8; 4], bool, i32);
 
+/// The identity an image is stored under: its key with the lowest mip it actually holds. A
+/// guest image read from guest memory holds the levels from its floor up; a seed, heap-shared
+/// or target image holds them all (floor 0), whatever floor the binding that made it asked for.
+fn stored_key(mut key: ImageIdentity, image: &TexImage) -> ImageIdentity {
+    key.8 = match (&image.source, &image.deferred) {
+        (_, Some(Deferred::Guest { floor, .. })) => *floor,
+        (TexSource::Guest, _) => key.8,
+        _ => 0,
+    };
+    key
+}
+
 /// All textures/samplers of the frame (deduplicated). Samplers persist across frames.
 #[derive(Default)]
 pub struct Textures {
@@ -837,7 +849,17 @@ impl Textures {
             floor,
         );
         let want = texel_bytes(vk::Format::from_raw(b.view.format));
-        if let Some(&i) = self.image_by_key.get(&ikey)
+        // The lowest mip only matters for a guest image whose levels below it were not read
+        // (`read_resident`): an image of a LOWER floor holds every level this binding samples.
+        // Seeds and heap images hold all levels and are stored under floor 0 (`stored_floor`),
+        // so one surface is one image as in the reference (whose image identity has no
+        // MIN_LOD: imageInfo.h `min_lod` is a view field, imageView.cpp:315).
+        let hit = (0..=floor).find_map(|f| {
+            let mut kf = ikey;
+            kf.8 = f;
+            self.image_by_key.get(&kf).copied()
+        });
+        if let Some(i) = hit
             && !(storage
                 && matches!(self.images[i].source, TexSource::Target(_))
                 && self.images[i].aspect != aspect::COLOR)
@@ -867,6 +889,7 @@ impl Textures {
             };
             let i = self.images.len();
             self.images.push(img);
+            let ikey = stored_key(ikey, &self.images[i]);
             self.image_by_key.insert(ikey, i);
             self.surfaces.insert((ikey.0, ikey.2, ikey.3));
             self.image_log.push((ikey, i));
@@ -926,6 +949,7 @@ impl Textures {
                 && key.layers >= k.layers
                 && key.levels >= k.levels
             {
+                let ikey = stored_key(ikey, &self.images[i]);
                 self.image_by_key.insert(ikey, i);
         self.surfaces.insert((ikey.0, ikey.2, ikey.3));
         self.image_log.push((ikey, i));
@@ -1092,6 +1116,7 @@ impl Textures {
         }
         let i = self.images.len();
         self.images.push(ti);
+        let ikey = stored_key(ikey, &self.images[i]);
         self.image_by_key.insert(ikey, i);
         self.surfaces.insert((ikey.0, ikey.2, ikey.3));
         self.image_log.push((ikey, i));
@@ -1512,7 +1537,7 @@ pub(crate) mod tests {
         let r0 = req(0x10_0000, 40, 10);
 
         // R8G8B8A8_UNORM (56) and R8G8B8A8_UINT (60): same texel size, one address.
-        let mut r1 = r0.clone();
+        let mut r1 = r0;
         r1.tsharp[1] = (r1.tsharp[1] & !(0x1FF << 20)) | (60 << 20);
         let v0 = bind(&mut t, &mut a, &r0);
         let v1 = bind(&mut t, &mut a, &r1);
@@ -1524,7 +1549,7 @@ pub(crate) mod tests {
         assert_eq!(bind(&mut t, &mut a, &r1), v1, "repeat format hits");
 
         // Linear and 256B-tiled views of one address.
-        let mut r2 = r0.clone();
+        let mut r2 = r0;
         r2.tsharp[3] = (r2.tsharp[3] & !(0x1F << 20)) | (1 << 20);
         let v2 = bind(&mut t, &mut a, &r2);
         assert_ne!(
@@ -1532,14 +1557,29 @@ pub(crate) mod tests {
             "two tile modes at one address share an image"
         );
 
-        // The same T# with MIN_LOD selecting mip 0 or mip 1.
+        // The same T# with MIN_LOD selecting mip 1, then mip 0: the floor-1 image did not read
+        // level 0, so the floor-0 binding gets an image of its own.
+        let m0 = mip_req(0x20_0000, 0);
+        let m1 = mip_req(0x20_0000, 256);
+        let vm1 = bind(&mut t, &mut a, &m1);
+        let vm0 = bind(&mut t, &mut a, &m0);
+        assert_ne!(
+            t.views[vm0].image, t.views[vm1].image,
+            "a floor-0 binding reused an image that holds levels from 1 up only"
+        );
+    }
+
+    /// An image read from mip 0 holds every level: a binding whose MIN_LOD starts at mip 1 is
+    /// the same surface and reuses it (the reference's image identity has no MIN_LOD; a
+    /// duplicate per MIN_LOD doubled the seeded textures of gold-1b frame 0).
+    #[test]
+    fn a_higher_lowest_mip_reuses_the_image_that_holds_all_levels() {
+        let (mut t, mut a) = cache();
         let m0 = mip_req(0x20_0000, 0);
         let m1 = mip_req(0x20_0000, 256);
         let vm0 = bind(&mut t, &mut a, &m0);
         let vm1 = bind(&mut t, &mut a, &m1);
-        assert_ne!(
-            t.views[vm0].image, t.views[vm1].image,
-            "two lowest mips at one address share an image"
-        );
+        assert_eq!(t.views[vm0].image, t.views[vm1].image, "one surface, one image");
+        assert_eq!(t.images.len(), 1);
     }
 }
