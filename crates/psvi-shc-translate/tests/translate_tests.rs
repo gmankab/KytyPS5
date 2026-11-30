@@ -499,3 +499,61 @@ fn scalar_64bit_ops_lower_per_reference() {
     let sels = ops.iter().filter(|o| matches!(o, IrOp::Select { .. })).count();
     assert!(sels >= 2, "per-word selects missing: {sels}");
 }
+
+/// shc-read-pair-float-inline: a float inline constant in a 64-bit operand read is its double
+/// conversion split into words (ReadU32Pair, Translate.cpp:477-483); 1/(2pi) carries the
+/// precise double 0x3fc45f306dc9c882 rather than the widened float.
+#[test]
+fn read_pair_float_inline_is_double_bits() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+
+    let vgpr = |r: u32| {
+        let mut o = Operand::default();
+        o.kind = OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let finline = |v: u32| {
+        let mut o = Operand::default();
+        o.kind = OperandKind::FloatInlineConstant;
+        o.value = v;
+        o
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    // (inline bits, want low word, want high word): 1.0f -> double 1.0 = 0x3ff0000000000000;
+    // 1/(2pi) bits 0x3e22f983 -> the precise double
+    for (inline, want_lo, want_hi) in [
+        (1.0f32.to_bits(), 0u32, 0x3ff0_0000),
+        (0x3e22_f983, 0x6dc9_c882, 0x3fc4_5f30),
+    ] {
+        let mut i = Instruction::default();
+        i.opcode = Opcode::VCmpEqU64;
+        i.family = psvi_shc_decode::Family::Vopc;
+        i.dst = vgpr(0);
+        i.src0 = vgpr(2);
+        i.src1 = finline(inline);
+        i.pc = 0;
+        let program = Program { instructions: vec![i, end.clone()], ..Program::default() };
+        let ir = translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, run_optimizations: false, ..TranslateConfig::default() },
+        )
+        .unwrap();
+        for (want, what) in [(want_lo, "low"), (want_hi, "high")] {
+            let const_ids: std::collections::HashSet<_> = ir.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter_map(|x| matches!(x.op, IrOp::ConstU32(v) if v == want).then_some(x.id))
+                .collect();
+            let feeds = ir.blocks.iter().flat_map(|b| b.insts.iter()).any(|x| {
+                let mut hit = false;
+                x.op.for_each_operand(|v| hit |= const_ids.contains(&v));
+                hit && matches!(x.op, IrOp::CmpEq(..))
+            });
+            assert!(feeds, "inline {inline:#x}: the double's {what} word {want:#x} must feed the compare");
+        }
+    }
+}

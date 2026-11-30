@@ -1210,9 +1210,18 @@ impl Translator<'_> {
                 let hi = if (op.value as i32) < 0 { u32::MAX } else { 0 };
                 [self.const_u32(op.value), self.const_u32(hi)]
             }
-            OperandKind::LiteralConstant | OperandKind::FloatInlineConstant => {
-                [self.const_u32(op.value), self.zero_u32]
+            OperandKind::FloatInlineConstant => {
+                // a float inline constant in a 64-bit integer context is its double conversion,
+                // split into words (ReadU32Pair, Translate.cpp:477-483); 1/(2pi) carries the
+                // precise double rather than the widened float
+                let bits = if op.value == 0x3e22_f983 {
+                    0x3fc4_5f30_6dc9_c882u64
+                } else {
+                    (f32::from_bits(op.value) as f64).to_bits()
+                };
+                [self.const_u32(bits as u32), self.const_u32((bits >> 32) as u32)]
             }
+            OperandKind::LiteralConstant => [self.const_u32(op.value), self.zero_u32],
             _ => [self.read_u32(op), self.zero_u32],
         }
     }
