@@ -25,6 +25,10 @@
 //! - SRT guard (on; `--no-srt-strict` off): an op whose flattened SRT differs from the
 //!   reference's in a pointer-like word (`psvi_firstpix::srt`) is refused.
 //! - Units of at most `--unit-ops` (default 64) ops, each waited for, so a hang names its unit.
+//! - `PSVI_RENDER_THREAD_DIMS` as in the live host (default `arena`): indirect thread-dimension
+//!   dispatches are dispatched directly; with `arena` each starts a unit and its argument words
+//!   are read back from the upload arena after every earlier op completed; `guest` reads guest
+//!   memory as of the op; `gpu` keeps them indirect (the behaviour before).
 //!
 //! `--gpu-resolve FILE` (opt-in, iterations; [`psvi_replayd::gpu_resolve`]): ops whose walks
 //! load words an earlier op of the window writes resolve on the words earlier runs read back
@@ -3094,8 +3098,17 @@ fn main() -> ExitCode {
         let dims_arena = dims_src.reads_arena() && ctx.is_some() && !per_frame;
         // Arena readbacks: (read back, no extent holds the words, readback failed).
         let mut dims_readbacks = (0u64, 0u64, 0u64);
+        // Per golden pass: (pass, indirect thread-dimension ops).
+        let dims_per_pass: Vec<(u32, usize)> = pass_ops
+            .iter()
+            .enumerate()
+            .map(|(ci, v)| {
+                (chain[ci].pass, v.iter().filter(|&&k| psvi_backend::render::indirect_thread_dims_address(&driven.ops[k].op).is_some()).count())
+            })
+            .filter(|x| x.1 > 0)
+            .collect();
         println!(
-            "thread-dimension dispatches: {}={} ({}), {} indirect ones in the window",
+            "thread-dimension dispatches: {}={} ({}), {} indirect ones in the window; per pass {dims_per_pass:?}",
             psvi_backend::render::lower::THREAD_DIMS_ENV,
             dims_src.name(),
             match dims_src {
