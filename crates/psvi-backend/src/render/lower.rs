@@ -801,6 +801,11 @@ pub struct Lowering {
     /// Guest buffers written by rendered ops of the frame: address -> (unit, max bytes) (DCC
     /// metadata writers).
     written: HashMap<u64, (u64, u64)>,
+    /// The DCC metadata address and clear words of each colour target (target index ->
+    /// (metadata address, clear words)), as the draws binding it reported them. A target
+    /// fast-cleared and then sampled before it is bound again materialises its clear at the
+    /// first texture use through this table.
+    target_dcc: HashMap<u32, (u64, u64)>,
     /// Buffer writes of rendered ops of the frame in queue order: (guest lo, hi, unit). A
     /// render target whose whole memory a later write covers is reloaded before its next use.
     target_writes: Vec<(u64, u64, u64)>,
@@ -1133,6 +1138,7 @@ impl Lowering {
             cache_retire_open: Default::default(),
             cache_retire_ready: Default::default(),
             written: HashMap::new(),
+            target_dcc: HashMap::new(),
             target_writes: Vec::new(),
             target_write_tags: Vec::new(),
             target_reload: std::env::var_os("PSVI_TARGET_RELOAD").is_none_or(|v| v != "0"),
@@ -3663,10 +3669,31 @@ impl Lowering {
                 let e = self.written.entry(b.guest).or_insert((unit_no, 0));
                 *e = (unit_no, e.1.max(b.bytes));
             }
-            if !p.compute
-                && let Some(acc) = arena_access.as_deref_mut()
-            {
-                for &(cslot, d, words) in &p.dcc {
+            // DCC fast clears materialise at the first use of the target: a draw binding it
+            // with DCC (the reference expands the keys at binding time), or any op sampling it
+            // as a texture before it is bound again. The metadata write is consumed either way
+            // (the harness's rule: written in an earlier unit, keys expanded once).
+            if let Some(acc) = arena_access.as_deref_mut() {
+                let mut uses: Vec<(u32, u64, u64)> = Vec::new();
+                if !p.compute {
+                    for &(cslot, d, words) in &p.dcc {
+                        if let Some(ti) = p.targets.color[usize::from(cslot & 7)] {
+                            self.target_dcc.insert(ti, (d, words));
+                            uses.push((ti, d, words));
+                        }
+                    }
+                }
+                for &(v, _) in &p.views {
+                    if let Some(tv) = self.textures.views.get(v)
+                        && let Some(&TexSource::Target(ti)) = self.textures.images.get(tv.image).map(|i| &i.source)
+                        && let Some(&(d, words)) = self.target_dcc.get(&ti)
+                    {
+                        uses.push((ti, d, words));
+                    }
+                }
+                uses.sort_unstable();
+                uses.dedup();
+                for (ti, d, words) in uses {
                     let Some(&(wu, n)) = self.written.get(&d) else {
                         continue;
                     };
@@ -3684,9 +3711,6 @@ impl Lowering {
                     };
                     self.dcc_checked += 1;
                     let code = keys.first().copied().unwrap_or(0xff);
-                    let Some(ti) = p.targets.color[usize::from(cslot & 7)] else {
-                        continue;
-                    };
                     let Some(t) = self.targets.get(ti as usize) else {
                         continue;
                     };
@@ -5604,5 +5628,79 @@ mod tests {
         // GPU bytes read back over the texture invalidate the same way (nothing cached now).
         l.gpu_bytes_in_guest(0x10_0000, 0x10_0040);
         assert_eq!(l.cache_stats.invalidated, 2);
+    }
+
+    /// A fast-cleared colour target sampled before it is bound as a colour target again: the
+    /// clear materialises at the first texture use (textureCache.cpp MaterializeColorClear is
+    /// on the binding path of textures too), once, and not when the metadata write is of the
+    /// same unit.
+    #[test]
+    fn fast_cleared_target_clear_materialises_when_sampled() {
+        use super::super::tex::tests::req;
+        const META: u64 = 0x3_0000;
+        const TADDR: u64 = 0x10_0000;
+        struct Keys;
+        impl ArenaAccess for Keys {
+            fn read(&mut self, _offset: u64, bytes: u64) -> Option<Vec<u8>> {
+                Some(vec![0; usize::try_from(bytes).unwrap()])
+            }
+            fn fill(&mut self, _offset: u64, _bytes: u64, _value: u8) {}
+        }
+        let n = &super::super::NoSeeds;
+        let reqs = Reqs::default();
+        let f = vk::Format::R8G8B8A8_UNORM;
+        // A compute dispatch writing the metadata keys at META.
+        let writer = |address: u64| {
+            let (mut s, op) = dispatch_segment(false, false);
+            s.buffers[0].vsharp[0] = address as u32;
+            s.buffers[0].range.address = address;
+            s.accesses[0].range.address = address;
+            (s, op)
+        };
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let ti = l.target(TADDR, TADDR, 64, 64, f, true).unwrap();
+        l.target_dcc.insert(ti, (META, 0));
+        let mut acc = Keys;
+        let mut u = Unit::default();
+        // Unit 1: the keys write.
+        let (s, op) = writer(META);
+        assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_ok());
+        l.build_unit_with(n, &mut u, Some(&mut acc));
+        assert_eq!(l.dcc_cleared, 0, "nothing uses the target yet");
+        // A texture sampling the target.
+        let trefs = [TargetRef {
+            address: TADDR,
+            width: 64,
+            height: 64,
+            format: f,
+            aspect: aspect::COLOR,
+        }];
+        let v = l
+            .textures
+            .image(&req(TADDR, 64, 64), &mut l.arena, &Mem, &trefs, &[], n)
+            .expect("texture of the target");
+        let ti_img = l.textures.views[v].image;
+        assert_eq!(l.textures.images[ti_img].source, TexSource::Target(ti));
+        // Unit 2: an op sampling it materialises the clear.
+        let sample = |l: &mut Lowering, v: usize| {
+            let (s, op) = writer(0x2000);
+            assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_ok());
+            l.preps.last_mut().unwrap().views.push((v, 0));
+        };
+        sample(&mut l, v);
+        l.build_unit_with(n, &mut u, Some(&mut acc));
+        assert_eq!(l.dcc_cleared, 1, "clear materialised at the first texture use");
+        let want = crate::render::clear::dcc_clear(f, 0, 0).unwrap();
+        let res = l.targets[ti as usize].id;
+        assert!(
+            u.ri.ops.iter().any(|op| matches!(op, RecOp::Clear(c) if c.res == res && c.value == want)),
+            "the clear op of the target: {:?}",
+            u.ri.ops
+        );
+        // Unit 3: the metadata write was consumed, no second clear.
+        sample(&mut l, v);
+        l.build_unit_with(n, &mut u, Some(&mut acc));
+        assert_eq!(l.dcc_cleared, 1, "keys expanded once");
     }
 }
