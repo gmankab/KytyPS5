@@ -3523,25 +3523,35 @@ fn main() -> ExitCode {
                 for t in psvi_firstpix::gold::targets(c) {
                     let color = t.role == Role::Color;
                     let fmt = vk::Format::from_raw(t.view_format as i32);
+                    // The golden image is one layer of the reference's image: the target of
+                    // that layer (a layer above 0 a draw rendered lives at its own address).
+                    let layer = t.layout.base_layer;
                     let ti = if color {
                         r.lower
-                            .find_target(
+                            .find_target_layer(
                                 t.guest_address,
                                 t.layout.width,
                                 t.layout.height,
                                 Some(fmt),
+                                layer,
                             )
                             .or_else(|| {
-                                r.lower.find_target(
+                                r.lower.find_target_layer(
                                     t.guest_address,
                                     t.layout.width,
                                     t.layout.height,
                                     Some(vk::Format::from_raw(t.format as i32)),
+                                    layer,
                                 )
                             })
                     } else {
-                        r.lower
-                            .find_target(t.guest_address, t.layout.width, t.layout.height, None)
+                        r.lower.find_target_layer(
+                            t.guest_address,
+                            t.layout.width,
+                            t.layout.height,
+                            None,
+                            layer,
+                        )
                     };
                     match ti {
                         Some(ti) => {
