@@ -994,7 +994,6 @@ fn image_packed_conversion_fetch_extracts_components() {
     assert!(m.spirv.contains(&2047.0f32.to_bits()), "missing the 2047.0 unorm divisor");
 }
 
-
 /// A direct 2D sample_lz of a k11_11_10UNorm conversion image is bilinear-filtered by hand:
 /// one gather, fractional weights from the image size, dot products per component
 /// (SamplePackedUnormLz, spirvEmitterImage.cpp:538-607).
@@ -1029,4 +1028,50 @@ fn image_packed_unorm_sample_filters_by_hand() {
     let m = emit_spirv(&prog(0, false), &HostProfile::default()).unwrap();
     let ops: Vec<u32> = insts(&m.spirv).iter().map(|(opc, _)| *opc).collect();
     assert!(!ops.contains(&148), "dot product without a conversion format");
+}
+
+/// A storage image that is also sampled registers two resources, as the reference keys the
+/// resource class on the access (AddImage, ResourceTracking.cpp:5638-5676; stores and atomics
+/// are storage images, loads/samples/gathers sampled ones, ValueOpcodes.cpp:231-262): the
+/// store binds the storage array element, the sample a real sampled read of the sampled array
+/// element, and both survive resource merging. Regression for the stale README gap line
+/// "a storage image that is also sampled returns zero".
+#[test]
+fn storage_image_also_sampled_binds_two_resources() {
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x99, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let src = ResourceSource::UserData { start_sgpr: 0, dwords: 8 };
+    let img_w = ir.resources.get_or_insert_image(src.clone(), AccessFlags::WRITE, ImageDimension::Dim2D, false, false, false, false);
+    let img_r = ir.resources.get_or_insert_image(src, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+    assert_ne!(img_w, img_r, "one resource for both classes");
+    assert_eq!(ir.resources.images.len(), 2);
+    let (w, r) = (&ir.resources.images[img_w.0 as usize], &ir.resources.images[img_r.0 as usize]);
+    assert!(w.storage && !r.storage, "classes follow the access");
+    // 2D float: storage binding kind 29 + 2, sampled 1 + 2 (images.rs:6)
+    assert_eq!((w.binding_kind, r.binding_kind), (31, 3));
+    let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
+    let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(0x3f80_0000));
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::ImageStore { image: img_w, coords: vec![c, c], lod: None, values: vec![one, one, one, one] });
+    let rd = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img_r, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::ImageStore { image: img_w, coords: vec![c, c], lod: None, values: vec![rd] });
+    psvi_shc_ir::merge_equivalent_resources(&mut ir);
+    psvi_shc_ir::compact_resources(&mut ir);
+    assert_eq!(ir.resources.images.len(), 2, "merge collapses the classes");
+    let m = emit_spirv(&ir, &HostProfile::default()).expect("emit");
+    verify_spirv_structure(&m.spirv).unwrap();
+    let count = |opc: u32| {
+        let (mut n, mut i) = (0, 5);
+        while i < m.spirv.len() {
+            let wc = (m.spirv[i] >> 16) as usize;
+            if wc == 0 { break; }
+            n += usize::from(m.spirv[i] & 0xffff == opc);
+            i += wc;
+        }
+        n
+    };
+    assert_eq!(count(88), 1, "the sample is a real OpImageSampleExplicitLod, not a zero");
+    assert_eq!(count(99), 2, "both stores emit OpImageWrite");
 }
