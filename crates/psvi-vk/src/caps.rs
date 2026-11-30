@@ -443,6 +443,26 @@ pub struct Limits {
     /// Graphics pipeline library: fast linking without link-time optimisation is fast.
     pub gpl_fast_linking: bool,
     pub gpl_independent_interpolation_decoration: bool,
+    pub max_compute_shared_memory_size: u32,
+    pub max_viewport_dimensions: [u32; 2],
+    /// `maxFramebufferWidth`, `maxFramebufferHeight`.
+    pub max_framebuffer_extent: [u32; 2],
+    /// VK_EXT_mesh_shader limits (all zero without the extension).
+    pub mesh: MeshLimits,
+}
+
+/// The `VkPhysicalDeviceMeshShaderPropertiesEXT` limits the reference's mesh path reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshLimits {
+    pub max_mesh_work_group_invocations: u32,
+    pub max_mesh_work_group_size: [u32; 3],
+    pub max_mesh_shared_memory_size: u32,
+    pub max_mesh_payload_and_shared_memory_size: u32,
+    pub max_mesh_output_vertices: u32,
+    pub max_mesh_output_primitives: u32,
+    pub max_mesh_work_group_count: [u32; 3],
+    pub max_mesh_work_group_total_count: u32,
 }
 
 /// One memory heap.
@@ -462,6 +482,9 @@ pub struct Capabilities {
     pub is_cpu: bool,
     pub vendor_id: u32,
     pub device_id: u32,
+    /// `VkDriverId` (raw).
+    #[serde(default)]
+    pub driver_id: i32,
     pub driver_name: String,
     pub driver_info: String,
     pub api_version: [u32; 3],
@@ -553,6 +576,7 @@ pub(crate) const EXT_DEVICE_FAULT: &CStr = c"VK_EXT_device_fault";
 pub(crate) const EXT_ROBUSTNESS2: &CStr = c"VK_EXT_robustness2";
 pub(crate) const EXT_PIPELINE_EXEC: &CStr = c"VK_KHR_pipeline_executable_properties";
 pub(crate) const EXT_SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
+pub(crate) const EXT_MESH_SHADER: &CStr = c"VK_EXT_mesh_shader";
 
 /// Raw probe result of one physical device.
 pub(crate) struct Probe {
@@ -599,11 +623,15 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
         let mut pv11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut p_rob2 = vk::PhysicalDeviceRobustness2PropertiesEXT::default();
         let mut p_gpl = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let mut p_mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut p12)
             .push_next(&mut p13)
             .push_next(&mut p11)
             .push_next(&mut pv11);
+        if has(EXT_MESH_SHADER) {
+            p2 = p2.push_next(&mut p_mesh);
+        }
         if has(EXT_PUSH_DESCRIPTOR) {
             p2 = p2.push_next(&mut p_push);
         }
@@ -771,6 +799,7 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
             is_cpu: props.device_type == vk::PhysicalDeviceType::CPU,
             vendor_id: props.vendor_id,
             device_id: props.device_id,
+            driver_id: p12.driver_id.as_raw(),
             driver_name: cstr_field(p12.driver_name_as_c_str()),
             driver_info: cstr_field(p12.driver_info_as_c_str()),
             api_version: [
@@ -834,6 +863,20 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
                 gpl_independent_interpolation_decoration: p_gpl
                     .graphics_pipeline_library_independent_interpolation_decoration
                     == vk::TRUE,
+                max_compute_shared_memory_size: lim.max_compute_shared_memory_size,
+                max_viewport_dimensions: lim.max_viewport_dimensions,
+                max_framebuffer_extent: [lim.max_framebuffer_width, lim.max_framebuffer_height],
+                mesh: MeshLimits {
+                    max_mesh_work_group_invocations: p_mesh.max_mesh_work_group_invocations,
+                    max_mesh_work_group_size: p_mesh.max_mesh_work_group_size,
+                    max_mesh_shared_memory_size: p_mesh.max_mesh_shared_memory_size,
+                    max_mesh_payload_and_shared_memory_size: p_mesh
+                        .max_mesh_payload_and_shared_memory_size,
+                    max_mesh_output_vertices: p_mesh.max_mesh_output_vertices,
+                    max_mesh_output_primitives: p_mesh.max_mesh_output_primitives,
+                    max_mesh_work_group_count: p_mesh.max_mesh_work_group_count,
+                    max_mesh_work_group_total_count: p_mesh.max_mesh_work_group_total_count,
+                },
             },
             pipeline_cache_uuid: props.pipeline_cache_uuid,
             heaps,

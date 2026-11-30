@@ -655,7 +655,11 @@ impl Shared<'_> {
                     d.kind,
                     DrawKind::Indirect { .. } | DrawKind::IndexIndirect { .. }
                 );
-                op.targets = crate::targets::render_targets(regs, self.host.z16_stencil_format);
+                op.targets = crate::targets::render_targets(
+                    regs,
+                    self.host.z16_stencil_format,
+                    self.host.r4g4b4a4_render_targets,
+                );
                 OpKind::Draw { indirect, offsets }
             }
             _ => {

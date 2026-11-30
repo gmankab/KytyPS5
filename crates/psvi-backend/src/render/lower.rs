@@ -2178,7 +2178,25 @@ impl Lowering {
             needs.retired_images.push(id);
         }
         // Targets unused for too long (slots stay; their ids are freed for later targets).
+        // A target still sampled by this frame's textures or the image heap stays alive.
         let frame = self.frame.unwrap_or(0);
+        for t in &self.textures.images {
+            if let TexSource::Target(ti) | TexSource::TargetCopy(ti) = t.source
+                && let Some(slot) = self.targets.get_mut(ti as usize)
+                && slot.alive
+            {
+                slot.last_frame = frame;
+            }
+        }
+        if let Some(h) = &self.heap {
+            for (ti, _) in h.target_images() {
+                if let Some(slot) = self.targets.get_mut(ti as usize)
+                    && slot.alive
+                {
+                    slot.last_frame = frame;
+                }
+            }
+        }
         let max_age = self.cfg.target_max_age;
         for t in self.targets.iter_mut() {
             if t.alive && t.defined && frame.saturating_sub(t.last_frame) > max_age {

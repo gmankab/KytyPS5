@@ -406,7 +406,7 @@ pub fn draw_state(
         if t.base == 0 || mask == 0 {
             continue;
         }
-        let fmt = t.format(true);
+        let fmt = t.format(host.r4g4b4a4_render_targets);
         let mapping = fmt.map_or(0xe4, |(h, _)| h.host_to_storage.0);
         let mut write_mask = apply_mask(mapping, mask);
         if fmt.is_some_and(|(_, g)| g == BufferFormat::F11_11_10_UNORM) {
@@ -544,7 +544,7 @@ pub fn draw_state(
 
     // ---- dynamic state ----
     let extent = if cols.is_empty() && depth.is_none() {
-        (16384, 16384)
+        (host.max_framebuffer_extent[0], host.max_framebuffer_extent[1])
     } else {
         let mut e = (u32::MAX, u32::MAX);
         for c in &cols {

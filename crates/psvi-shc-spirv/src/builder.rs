@@ -132,6 +132,7 @@ pub mod op {
     pub const LABEL: u16 = 248;
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
+    pub const SWITCH: u16 = 251;
     pub const KILL: u16 = 252;
     pub const RETURN: u16 = 253;
     pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
@@ -177,6 +178,9 @@ pub mod cap {
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+    pub const SHADER_NON_UNIFORM: u32 = 5301;
+    pub const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5304;
+    pub const STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5305;
     pub const PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 }
 
@@ -208,7 +212,7 @@ pub mod deco {
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
-    pub const NON_UNIFORM: u32 = 5631;
+    pub const NON_UNIFORM: u32 = 5300;
 }
 
 /// SPIR-V built-in IDs.
@@ -296,6 +300,18 @@ impl SpirvBuilder {
 
     pub fn extension(&mut self, name: &str) {
         let words = Self::emit_string_words(name);
+        let header = ((1 + words.len()) as u32) << 16 | u32::from(op::EXTENSION);
+        let mut i = 0;
+        while i < self.extensions.len() {
+            let wc = (self.extensions[i] >> 16) as usize;
+            if wc == 0 || i + wc > self.extensions.len() {
+                break;
+            }
+            if self.extensions[i] == header && self.extensions[i + 1..i + wc] == words[..] {
+                return;
+            }
+            i += wc;
+        }
         Self::emit_into(&mut self.extensions, op::EXTENSION, &words);
     }
 
