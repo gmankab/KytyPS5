@@ -961,3 +961,76 @@ fn image_srgb_decode_pow_curve() {
     let m = emit_spirv(&prog(129), &HostProfile { r8_srgb_views: true, ..HostProfile::default() }).unwrap();
     assert!(m.spirv.contains(&2.4f32.to_bits()), "8_8 decode missing without r8g8 views");
 }
+
+#[test]
+fn dual_source_blending_exports() {
+    use psvi_shc_ir::pixel::PixelInputInfo;
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+
+    let pixel_info = |alpha: u8, dual: bool| {
+        let mut b = vec![0u8; 232];
+        b[168..172].copy_from_slice(&0xffu32.to_le_bytes()); // target_shader_mask: targets 0 and 1
+        b[172] = 0xe4; // target_export_mapping[0]: identity
+        b[173] = 0xe4;
+        if dual {
+            b[205] = 1;
+        }
+        b[207] = alpha;
+        PixelInputInfo::parse(&b).unwrap()
+    };
+    let prog = |alpha: u8, dual: bool, targets: &[u32]| {
+        let mut ir = IrProgram::new(Stage::Pixel, 0x78, 64);
+        ir.pixel = Some(pixel_info(alpha, dual));
+        let bb = ir.add_block();
+        let vals: Vec<_> = [0.25f32, 0.5, 1.0, 0.0]
+            .iter()
+            .map(|&v| ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(v.to_bits())))
+            .collect();
+        for &t in targets {
+            ir.emit(
+                bb,
+                IrType::Void,
+                Uniformity::Varying,
+                IrOp::ExportColor { target: t, values: [vals[0], vals[1], vals[2], vals[3]], en: 0xf, compr: false },
+            );
+        }
+        ir
+    };
+    // count instructions by opcode in the module words
+    let count_op = |spirv: &[u32], opcode: u16| -> usize {
+        let mut n = 0;
+        let mut i = 5;
+        while i < spirv.len() {
+            let word = spirv[i];
+            let wc = (word >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if word as u16 == opcode {
+                n += 1;
+            }
+            i += wc;
+        }
+        n
+    };
+    const OP_STORE: u16 = 62;
+    const OP_COMPOSITE_INSERT: u16 = 82;
+
+    // SourceAlphaOne (2): the index-1 export is dormant, the alpha broadcast writes the blend
+    // output once; index-0 stores its primary -> exactly 2 stores, one CompositeInsert
+    let m = emit_spirv(&prog(2, true, &[0, 1]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("dual-source")), "{:?}", m.gaps);
+    assert_eq!(count_op(&m.spirv, OP_STORE), 2, "primary store + alpha broadcast only");
+    assert_eq!(count_op(&m.spirv, OP_COMPOSITE_INSERT), 1, "alpha factor insert");
+
+    // alpha source None: both exports store normally, no broadcast
+    let m = emit_spirv(&prog(0, true, &[0, 1]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_STORE), 2);
+    assert_eq!(count_op(&m.spirv, OP_COMPOSITE_INSERT), 0);
+
+    // dual-source outputs beyond index 1 are refused (spirvEmitterModule.cpp:796-799)
+    let r = emit_spirv(&prog(0, true, &[2]), &HostProfile::default());
+    assert!(matches!(&r, Err(e) if format!("{e:?}").contains("dual-source")), "{r:?}");
+}
