@@ -211,6 +211,17 @@ pub struct SubmitQueue {
     shared: Arc<DeviceShared>,
     pub(crate) inner: Arc<Mutex<QueueInner>>,
     timeline: Arc<Timeline>,
+    /// CPU time [`Self::submit`] spent destroying completed garbage and releasing deferred pins
+    /// (ns), and the garbage objects it destroyed.
+    collect_ns: AtomicU64,
+    collected: AtomicU64,
+}
+
+/// Cleanup done inside [`SubmitQueue::submit`] (cumulative).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollectStats {
+    pub ns: u64,
+    pub objects: u64,
 }
 
 impl SubmitQueue {
@@ -224,6 +235,8 @@ impl SubmitQueue {
             shared,
             inner: Arc::new(Mutex::new(QueueInner { raw, next: 0 })),
             timeline,
+            collect_ns: AtomicU64::new(0),
+            collected: AtomicU64::new(0),
         })
     }
 
@@ -231,6 +244,15 @@ impl SubmitQueue {
     #[must_use]
     pub fn timeline(&self) -> &Arc<Timeline> {
         &self.timeline
+    }
+
+    /// Cleanup done inside [`Self::submit`] so far.
+    #[must_use]
+    pub fn collect_stats(&self) -> CollectStats {
+        CollectStats {
+            ns: self.collect_ns.load(Ordering::Relaxed),
+            objects: self.collected.load(Ordering::Relaxed),
+        }
     }
 
     /// Submits the batch and returns the timeline value it signals. Command lists go back to their
@@ -313,13 +335,17 @@ impl SubmitQueue {
         let deferred = self.timeline.has_deferred();
         let garbage = self.shared.has_garbage();
         if deferred || garbage {
+            let t0 = std::time::Instant::now();
             let done = self.timeline.completed()?;
             if deferred {
                 self.timeline.collect_at(done);
             }
             if garbage {
-                self.shared.collect_garbage(done);
+                let n = self.shared.collect_garbage(done);
+                self.collected.fetch_add(n as u64, Ordering::Relaxed);
             }
+            self.collect_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         result
     }

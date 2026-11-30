@@ -397,9 +397,74 @@ pub struct HeapDevice {
     pub(crate) staging: Option<(Buffer, bool)>,
     /// The upload command pool (its buffers are recycled against the timeline).
     pub(crate) upload_pool: Option<psvi_vk::CommandPool>,
+    /// CPU ns of [`Self::sync_table`]'s parts (cumulative; `upload_ns` is the whole call):
+    /// image and view creation, staging buffer allocation, staging fill (guest read, detile,
+    /// copy into the mapping), recording + submit + wait of the upload chunks.
+    pub create_ns: u64,
+    pub staging_ns: u64,
+    pub fill_ns: u64,
+    pub submit_ns: u64,
+    /// Staging buffers allocated (cumulative).
+    pub staging_allocs: u64,
+    /// Images that got bytes uploaded (cumulative).
+    pub uploaded_images: u64,
+}
+
+/// Upload counters of a [`HeapDevice`] (cumulative; see its fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UploadTimes {
+    pub upload_ns: u64,
+    pub create_ns: u64,
+    pub staging_ns: u64,
+    pub fill_ns: u64,
+    pub submit_ns: u64,
+    pub staging_allocs: u64,
+    pub uploaded_images: u64,
+    pub uploaded_bytes: u64,
+    pub upload_chunks: u64,
+    pub retired_images: u64,
+}
+
+impl UploadTimes {
+    /// `self - earlier` per counter.
+    pub fn since(&self, e: &Self) -> Self {
+        Self {
+            upload_ns: self.upload_ns.saturating_sub(e.upload_ns),
+            create_ns: self.create_ns.saturating_sub(e.create_ns),
+            staging_ns: self.staging_ns.saturating_sub(e.staging_ns),
+            fill_ns: self.fill_ns.saturating_sub(e.fill_ns),
+            submit_ns: self.submit_ns.saturating_sub(e.submit_ns),
+            staging_allocs: self.staging_allocs.saturating_sub(e.staging_allocs),
+            uploaded_images: self.uploaded_images.saturating_sub(e.uploaded_images),
+            uploaded_bytes: self.uploaded_bytes.saturating_sub(e.uploaded_bytes),
+            upload_chunks: self.upload_chunks.saturating_sub(e.upload_chunks),
+            retired_images: self.retired_images.saturating_sub(e.retired_images),
+        }
+    }
 }
 
 impl HeapDevice {
+    /// The upload counters.
+    pub fn times(&self) -> UploadTimes {
+        UploadTimes {
+            upload_ns: self.upload_ns,
+            create_ns: self.create_ns,
+            staging_ns: self.staging_ns,
+            fill_ns: self.fill_ns,
+            submit_ns: self.submit_ns,
+            staging_allocs: self.staging_allocs,
+            uploaded_images: self.uploaded_images,
+            uploaded_bytes: self.uploaded_bytes,
+            upload_chunks: self.upload_chunks,
+            retired_images: self.retired_images,
+        }
+    }
+
+    /// Bytes of the staging buffer kept across uploads (0: none).
+    pub fn staging_bytes(&self) -> u64 {
+        self.staging.as_ref().map_or(0, |(b, _)| b.size())
+    }
+
     /// The element view of `key` (`None`: null).
     pub fn element(&self, cpu: &HeapCpu, key: &HeapKey) -> Option<HeapElementView> {
         let v = *cpu.elements.get(key)?.as_ref().ok()?;
@@ -520,6 +585,7 @@ impl HeapDevice {
             self.images.push(img);
         }
         *images_made = tex.images.len();
+        self.create_ns += t0.elapsed().as_nanos() as u64;
         self.upload(ctx, tex, first, mem, note)?;
         for t in tex.images.iter_mut().skip(first) {
             // Uploaded host bytes are dropped (seed images kept ~2.1 GiB of RSS on gold-1b
@@ -530,6 +596,7 @@ impl HeapDevice {
             }
         }
         let first_view = *views_made;
+        let tv = Instant::now();
         for vi in *views_made..tex.views.len() {
             let v = &tex.views[vi];
             let t = &tex.images[v.image];
@@ -542,6 +609,7 @@ impl HeapDevice {
             self.views.push(view);
         }
         *views_made = tex.views.len();
+        self.create_ns += tv.elapsed().as_nanos() as u64;
         self.upload_ns += t0.elapsed().as_nanos() as u64;
         Ok(first_view)
     }
@@ -594,6 +662,8 @@ impl HeapDevice {
         let mut fill = 0u64;
         let images = &self.images;
         let mut chunks = 0u64;
+        let mut submit_ns = 0u64;
+        let (mut staging_ns, mut fill_ns, mut staging_allocs, mut uploaded_images) = (0u64, 0u64, 0u64, 0u64);
         let staging_class = if sys {
             MemoryClass::UploadSystem
         } else {
@@ -609,6 +679,7 @@ impl HeapDevice {
             if pending.is_empty() {
                 return Ok(());
             }
+            let ts = Instant::now();
             let mut r = pool
                 .begin_primary()
                 .map_err(|x| e("begin", x.to_string()))?;
@@ -686,6 +757,7 @@ impl HeapDevice {
             ctx.queue()
                 .wait(v, Some(Duration::from_secs(60)))
                 .map_err(|x| e("wait", x.to_string()))?;
+            submit_ns += ts.elapsed().as_nanos() as u64;
             chunks += 1;
             pending.clear();
             *fill = 0;
@@ -698,6 +770,7 @@ impl HeapDevice {
             if images.get(i).is_none_or(Option::is_none) {
                 continue;
             }
+            let tf = Instant::now();
             let mut parts: Vec<(Vec<u8>, Region)> = Vec::new();
             let mut linear_first = false;
             match d {
@@ -758,6 +831,7 @@ impl HeapDevice {
                 }
             }
             let total: u64 = parts.iter().map(|(b, _)| b.len() as u64).sum();
+            fill_ns += tf.elapsed().as_nanos() as u64;
             if total == 0 || failed.last().is_some_and(|f| f.0 == i) {
                 // Transitioned only (the element reads null).
                 pending.push((i, Vec::new()));
@@ -773,6 +847,7 @@ impl HeapDevice {
                 // grow the buffer to this image plus the uploads left, never shrink it here.
                 let size = staging_size(need, left + need);
                 if staging.as_ref().is_none_or(|s| s.size() < size) {
+                    let ta = Instant::now();
                     drop(staging.take());
                     staging = Some(
                         Buffer::new(
@@ -786,8 +861,11 @@ impl HeapDevice {
                         )
                         .map_err(|x| e("staging", x.to_string()))?,
                     );
+                    staging_ns += ta.elapsed().as_nanos() as u64;
+                    staging_allocs += 1;
                 }
             }
+            let tw = Instant::now();
             let st = staging.as_mut().expect("staging");
             let mut regions = Vec::new();
             let mut off = fill;
@@ -811,6 +889,8 @@ impl HeapDevice {
                 off += total;
             }
             fill = off.next_multiple_of(256);
+            fill_ns += tw.elapsed().as_nanos() as u64;
+            uploaded_images += 1;
             bytes_total += total;
             pending.push((i, regions));
         }
@@ -819,6 +899,11 @@ impl HeapDevice {
         // Every chunk was waited: the staging buffer is idle and may be reused by the next call.
         self.staging = staging.filter(|s| s.size() <= STAGING_KEEP).map(|s| (s, sys));
         self.upload_pool = Some(pool);
+        self.submit_ns += submit_ns;
+        self.staging_ns += staging_ns;
+        self.fill_ns += fill_ns;
+        self.staging_allocs += staging_allocs;
+        self.uploaded_images += uploaded_images;
         self.uploaded_bytes += bytes_total;
         self.upload_chunks += chunks;
         for (i, a, why) in failed {
@@ -873,5 +958,16 @@ mod tests {
         }
         // A 16 MiB steady-state buffer is kept.
         assert!(staging_size(8100 * 1024, bink) <= STAGING_KEEP);
+    }
+
+    #[test]
+    fn upload_times_difference() {
+        let a = UploadTimes { upload_ns: 10, fill_ns: 4, uploaded_images: 3, ..Default::default() };
+        let b = UploadTimes { upload_ns: 25, fill_ns: 4, uploaded_images: 6, staging_allocs: 1, ..Default::default() };
+        let d = b.since(&a);
+        assert_eq!((d.upload_ns, d.fill_ns, d.uploaded_images, d.staging_allocs), (15, 0, 3, 1));
+        assert_eq!(a.since(&b).upload_ns, 0);
+        let h = HeapDevice { submit_ns: 7, uploaded_bytes: 9, ..Default::default() };
+        assert_eq!((h.times().submit_ns, h.times().uploaded_bytes, h.staging_bytes()), (7, 9, 0));
     }
 }
