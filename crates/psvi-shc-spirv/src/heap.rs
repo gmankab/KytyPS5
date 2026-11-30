@@ -43,6 +43,8 @@ pub fn candidate_slot(c: &IndirectCandidate) -> Option<ImageSlot> {
         cube: c.cube,
         mip_count: c.mip_count.max(1),
         mip_dynamic: false,
+        conversion_format: 0,
+        shader_swizzle: 0,
     })
 }
 
