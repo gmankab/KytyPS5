@@ -1123,7 +1123,17 @@ impl Programs {
                             cell.program.get_or_init(|| None);
                         }
                     }
-                    if cell.program.get().is_none() {
+                    // Not ready: translated here while the inline budget allows (the pool job
+                    // then finds it done).
+                    if cell.program.get().is_none()
+                        && self
+                            .live
+                            .try_inline(|| {
+                                cell.program
+                                    .get_or_init(|| translate_recipe(rc, *i, self.profile));
+                            })
+                            .is_none()
+                    {
                         self.live.note_not_ready();
                         return None;
                     }

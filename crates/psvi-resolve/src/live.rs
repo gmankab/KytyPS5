@@ -23,6 +23,16 @@
 //! watchdog ends the process after about 30 s without GPU progress. Without it (offline tools)
 //! every translation runs on the calling thread, as the reference does.
 //!
+//! Inline budget (background mode, [`Live::set_inline_budget`]): a lookup that would answer "not
+//! ready" runs the translation or emission on the resolving thread instead while a leaky bucket
+//! of resolving-thread time allows it (default: bursts of 2 s, refilled at a quarter of wall
+//! time). A known pixel program under a new specialization (the title's full-screen passes:
+//! about 1,400 specializations of one program in the recipes, 4-60 ms each) is then ready in the
+//! frame that first draws it; in background mode alone, the backlog of a new area (hundreds of
+//! jobs) left it "no module" for several frames, and every op after a refused page-table writer
+//! with it. The bucket keeps the watchdog's bound: the resolving thread spends at most the burst
+//! plus a quarter of the time since.
+//!
 //! Store writing ([`Live::set_store_sink`], the live renderer): every module emitted here that the
 //! reference would store (translate flags 0, the key formula's id) is also offered to
 //! [`crate::storewrite::LiveStore`], which appends it to the shader store in the background, so the
@@ -168,6 +178,11 @@ pub struct LiveStats {
     /// Longest single translation / emission.
     pub translate_max_ns: u64,
     pub emit_max_ns: u64,
+    /// Background mode: jobs run on the resolving thread under the inline budget, their time,
+    /// and not-ready lookups the empty budget left to the pool.
+    pub inline_runs: u64,
+    pub inline_ns: u64,
+    pub inline_refused: u64,
 }
 
 impl Counters {
@@ -196,6 +211,52 @@ pub(crate) struct Counters {
     emit_ns: AtomicU64,
     serial_emits: AtomicU64,
     store_probes: AtomicU64,
+    inline_runs: AtomicU64,
+    inline_ns: AtomicU64,
+    inline_refused: AtomicU64,
+}
+
+/// Environment: the burst of the inline budget in ms (`0`: off; background mode only).
+pub const INLINE_MS_ENV: &str = "PSVI_RESOLVE_LIVE_INLINE_MS";
+/// Environment: the share of wall time that refills the inline budget (0..=1).
+pub const INLINE_SHARE_ENV: &str = "PSVI_RESOLVE_LIVE_INLINE_SHARE";
+pub const DEFAULT_INLINE_MS: u64 = 2000;
+pub const DEFAULT_INLINE_SHARE: f64 = 0.25;
+
+/// Leaky bucket of resolving-thread time for translations that would otherwise answer "not
+/// ready" ([`Live::set_inline_budget`]).
+struct InlineBudget {
+    burst_ns: i64,
+    share: f64,
+    /// (tokens in ns, last refill).
+    state: Mutex<(i64, std::time::Instant)>,
+}
+
+impl InlineBudget {
+    fn new(burst_ns: u64, share: f64, now: std::time::Instant) -> Self {
+        let burst_ns = i64::try_from(burst_ns).unwrap_or(i64::MAX);
+        Self {
+            burst_ns,
+            share: share.clamp(0.0, 1.0),
+            state: Mutex::new((burst_ns, now)),
+        }
+    }
+
+    /// Whether a run may start now (tokens left after the refill up to `now`).
+    fn allows(&self, now: std::time::Instant) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dt = now.saturating_duration_since(g.1).as_nanos() as f64;
+        let refill = (dt * self.share).min(self.burst_ns as f64) as i64;
+        g.0 = g.0.saturating_add(refill).min(self.burst_ns);
+        g.1 = now;
+        g.0 > 0
+    }
+
+    /// Charges a finished run.
+    fn charge(&self, ns: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = g.0.saturating_sub(i64::try_from(ns).unwrap_or(i64::MAX));
+    }
 }
 
 type EmitKey = (u64, u32, u64, u32, u32);
@@ -278,6 +339,8 @@ pub struct Live {
     pool: Option<Pool>,
     /// Appends the modules emitted here to the shader store (`None`: kept in memory only).
     store_sink: Option<Arc<crate::storewrite::LiveStore>>,
+    /// Background mode: resolving-thread time for jobs that are not ready (`None`: off).
+    inline: Option<InlineBudget>,
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -290,8 +353,44 @@ fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 impl Live {
     /// Background mode: translations and emissions run on `threads` translator threads, and
     /// lookups answer "not ready" until they are done (0: off, on the calling thread).
+    /// The inline budget starts from [`INLINE_MS_ENV`] / [`INLINE_SHARE_ENV`] (defaults
+    /// [`DEFAULT_INLINE_MS`], [`DEFAULT_INLINE_SHARE`]).
     pub fn set_background(&mut self, threads: usize) {
         self.pool = (threads > 0).then(|| Pool::start(threads)).flatten();
+        let ms = std::env::var(INLINE_MS_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_INLINE_MS);
+        let share = std::env::var(INLINE_SHARE_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_INLINE_SHARE);
+        self.set_inline_budget(ms, share);
+    }
+
+    /// Background mode: a lookup that is not ready runs the job on the resolving thread while
+    /// the bucket (burst `burst_ms`, refilled at `share` of wall time) has time left (`0`: off).
+    pub fn set_inline_budget(&mut self, burst_ms: u64, share: f64) {
+        self.inline = (burst_ms > 0 && self.pool.is_some()).then(|| {
+            InlineBudget::new(burst_ms.saturating_mul(1_000_000), share, std::time::Instant::now())
+        });
+    }
+
+    /// Runs `f` on the calling thread when the inline budget allows it (`None`: no budget left
+    /// or off; counted as refused when on). The time is charged after the run.
+    pub(crate) fn try_inline<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let b = self.inline.as_ref()?;
+        let t = std::time::Instant::now();
+        if !b.allows(t) {
+            self.counters.inline_refused.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let r = f();
+        let ns = t.elapsed().as_nanos() as u64;
+        b.charge(ns);
+        self.counters.inline_runs.fetch_add(1, Ordering::Relaxed);
+        self.counters.inline_ns.fetch_add(ns, Ordering::Relaxed);
+        Some(r)
     }
 
     /// Appends every module emitted from now on that the reference would store (translate flags
@@ -393,6 +492,21 @@ impl Live {
             return lp;
         }
         if self.pool.is_some() {
+            // Not ready: classified here while the inline budget allows (the pool job, if
+            // queued already, then finds it done).
+            let mut input = Some(input);
+            if let Some(()) = self.try_inline(|| {
+                if let Some(i) = input.take() {
+                    lp.kind
+                        .get_or_init(|| classify_counted(&self.counters, &lp.key, i, profile));
+                }
+            }) && lp.kind.get().is_some()
+            {
+                return lp;
+            }
+            let Some(input) = input else {
+                return lp;
+            };
             if !lp.queued.swap(true, Ordering::AcqRel) {
                 let inp = input();
                 let (job_lp, c) = (Arc::clone(&lp), Arc::clone(&self.counters));
@@ -506,13 +620,31 @@ impl Live {
                     return *cell.id.get_or_init(|| None);
                 }
             }
-            return match cell.id.get() {
-                Some(id) => *id,
-                None => {
-                    self.note_not_ready();
-                    None
-                }
-            };
+            if let Some(id) = cell.id.get() {
+                return *id;
+            }
+            // Not ready (queued behind other jobs): emitted here while the inline budget allows
+            // (the pool job then finds it done; one being emitted on a pool thread is waited for).
+            if let Some(id) = self.try_inline(|| {
+                *cell.id.get_or_init(|| {
+                    emit_counted(
+                        &self.counters,
+                        &self.modules,
+                        self.store_sink.as_deref(),
+                        key,
+                        program,
+                        input,
+                        specialization,
+                        window,
+                        profile,
+                        serial,
+                    )
+                })
+            }) {
+                return id;
+            }
+            self.note_not_ready();
+            return None;
         }
         *cell.id.get_or_init(|| {
             emit_counted(
@@ -603,6 +735,9 @@ impl Live {
             not_ready: l(&c.not_ready),
             translate_max_ns: l(&c.translate_max_ns),
             emit_max_ns: l(&c.emit_max_ns),
+            inline_runs: l(&c.inline_runs),
+            inline_ns: l(&c.inline_ns),
+            inline_refused: l(&c.inline_refused),
         }
     }
 }
@@ -751,6 +886,41 @@ fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The bucket starts full, a charged run over the burst empties it, and a quarter of the
+    /// wall time since refills it (never past the burst).
+    #[test]
+    fn inline_budget_bursts_then_refills_at_its_share() {
+        let t0 = Instant::now();
+        let b = InlineBudget::new(2_000_000_000, 0.25, t0);
+        assert!(b.allows(t0));
+        b.charge(2_500_000_000);
+        assert!(!b.allows(t0), "0.5 s over the burst");
+        // 1 s later: +0.25 s, still 0.25 s short.
+        assert!(!b.allows(t0 + Duration::from_secs(1)));
+        // 2 s more: +0.5 s, 0.25 s left.
+        assert!(b.allows(t0 + Duration::from_secs(3)));
+        // A long idle refills to the burst only.
+        let late = t0 + Duration::from_secs(1000);
+        assert!(b.allows(late));
+        b.charge(2_000_000_001);
+        assert!(!b.allows(late));
+    }
+
+    /// Off without a pool (the calling thread translates anyway) and with a zero burst.
+    #[test]
+    fn inline_budget_only_in_background_mode() {
+        let mut live = Live::default();
+        live.set_inline_budget(2000, 0.25);
+        assert!(live.try_inline(|| 1).is_none(), "no pool: off");
+        live.set_background(1);
+        live.set_inline_budget(2000, 0.25);
+        assert_eq!(live.try_inline(|| 7), Some(7));
+        assert_eq!(live.stats().inline_runs, 1);
+        live.set_inline_budget(0, 0.25);
+        assert!(live.try_inline(|| 1).is_none());
+    }
 
     /// A key marked as a call program (side file) is answered as one at once: no translation
     /// input is built and nothing is queued; a known key is left as it is.
