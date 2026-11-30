@@ -9,8 +9,9 @@
 use std::collections::HashMap;
 
 use ash::vk;
+use psvi_desc::format::BufferFormat;
 use psvi_desc::sampler::{SamplerDescriptor, SamplerUsage};
-use psvi_desc::texture::{TextureDescriptor, TextureUsage, ViewDesc};
+use psvi_desc::texture::{TileMode, TextureDescriptor, TextureUsage, ViewDesc};
 use psvi_desc::vkmap::{Conversion, texture_host_format};
 use psvi_detile::Detiler;
 use psvi_pipeline::bind_facts::{image_flags, sampler_flags};
@@ -184,7 +185,12 @@ pub trait Seeds {
 pub struct NoSeeds;
 impl Seeds for NoSeeds {}
 
-type ImageIdentity = (u64, i32, u32, u32, u32, u32);
+/// (address, compare, width, height, levels, layers, guest format, tile mode, lowest mip).
+/// The last three change the guest layout and host format of the image: FindImage reuses one
+/// only when tile mode and pixel format match (textureCache.cpp:193, :200-204) and its mip
+/// layout agrees (:1337-1340). Render targets come from the target table, so a target image's
+/// format/tile/mip fields are neutral.
+type ImageIdentity = (u64, i32, u32, u32, u32, u32, BufferFormat, TileMode, u32);
 type ViewIdentity = (usize, i32, u32, u32, u32, u32, [u8; 4], bool, i32);
 
 /// All textures/samplers of the frame (deduplicated). Samplers persist across frames.
@@ -794,7 +800,18 @@ impl Textures {
         // `compare`: a depth-compare binding; a texture of its own is a separate image in the
         // depth format (the reference's texture key carries the sampled pixel format, which
         // SampledDepthCompareFormat makes a depth format: descriptors.cpp:527).
-        let ikey = (k.address, if compare { 2 } else { 0 }, k.width, k.height, k.levels, k.layers);
+        let floor = (b.view.base_level + b.view.min_lod / 256).min(k.levels.saturating_sub(1));
+        let ikey = (
+            k.address,
+            if compare { 2 } else { 0 },
+            k.width,
+            k.height,
+            k.levels,
+            k.layers,
+            k.format,
+            k.tile_mode,
+            floor,
+        );
         let want = texel_bytes(vk::Format::from_raw(b.view.format));
         if let Some(&i) = self.image_by_key.get(&ikey)
             && !(storage
@@ -915,7 +932,17 @@ impl Textures {
             if storage && !self.target_storage.contains(&(ti as u32)) {
                 self.target_storage.push(ti as u32);
             }
-            let ikey2 = (k.address, i32::from(same_op), k.width, k.height, 1, 1);
+            let ikey2 = (
+                k.address,
+                i32::from(same_op),
+                k.width,
+                k.height,
+                1,
+                1,
+                BufferFormat::INVALID,
+                TileMode::LINEAR,
+                0,
+            );
             if let Some(&i) = self.image_by_key.get(&ikey2) {
                 return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
             }
@@ -1096,7 +1123,17 @@ impl Textures {
         };
         // Storage nulls get an image of their own (created with storage usage; a sampled null
         // image may exist on the device already).
-        let key = (0u64, format.as_raw(), 1, 1, dim, u32::from(req.storage));
+        let key = (
+            0u64,
+            format.as_raw(),
+            1,
+            1,
+            dim,
+            u32::from(req.storage),
+            BufferFormat::INVALID,
+            TileMode::LINEAR,
+            0,
+        );
         let image = match self.image_by_key.get(&key) {
             Some(&i) => i,
             None => {
@@ -1431,5 +1468,54 @@ pub(crate) mod tests {
         assert!(t.is_released(i));
         assert!(t.images[i].deferred.is_none() && t.images[i].regions.is_empty());
         assert_eq!(t.released_count(), 1);
+    }
+
+    /// A 64x64 two-level linear RGBA8 T#; `min_lod` (4.8) selects the lowest sampled mip.
+    fn mip_req(address: u64, min_lod: u32) -> ImageReq {
+        let mut r = req(address, 64, 64);
+        r.tsharp[1] |= min_lod << 8;
+        r.tsharp[3] |= 1 << 16; // LAST_LEVEL = 1
+        r.tsharp[5] = 1 << 4;  // MAX_MIP = 1
+        r
+    }
+
+    /// Two views of one address with a different guest format, tile mode or lowest mip are
+    /// different surfaces: FindImage reuses an image only when its pixel format and tile mode
+    /// match (textureCache.cpp:193, :200-204) and its mip layout agrees (:1337-1340).
+    #[test]
+    fn image_identity_includes_format_tile_mode_and_lowest_mip() {
+        let (mut t, mut a) = cache();
+        let r0 = req(0x10_0000, 40, 10);
+
+        // R8G8B8A8_UNORM (56) and R8G8B8A8_UINT (60): same texel size, one address.
+        let mut r1 = r0.clone();
+        r1.tsharp[1] = (r1.tsharp[1] & !(0x1FF << 20)) | (60 << 20);
+        let v0 = bind(&mut t, &mut a, &r0);
+        let v1 = bind(&mut t, &mut a, &r1);
+        assert_ne!(
+            t.views[v0].image, t.views[v1].image,
+            "two formats at one address share an image"
+        );
+        assert_eq!(bind(&mut t, &mut a, &r0), v0, "repeat format hits");
+        assert_eq!(bind(&mut t, &mut a, &r1), v1, "repeat format hits");
+
+        // Linear and 256B-tiled views of one address.
+        let mut r2 = r0.clone();
+        r2.tsharp[3] = (r2.tsharp[3] & !(0x1F << 20)) | (1 << 20);
+        let v2 = bind(&mut t, &mut a, &r2);
+        assert_ne!(
+            t.views[v0].image, t.views[v2].image,
+            "two tile modes at one address share an image"
+        );
+
+        // The same T# with MIN_LOD selecting mip 0 or mip 1.
+        let m0 = mip_req(0x20_0000, 0);
+        let m1 = mip_req(0x20_0000, 256);
+        let vm0 = bind(&mut t, &mut a, &m0);
+        let vm1 = bind(&mut t, &mut a, &m1);
+        assert_ne!(
+            t.views[vm0].image, t.views[vm1].image,
+            "two lowest mips at one address share an image"
+        );
     }
 }
