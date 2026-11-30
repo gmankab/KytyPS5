@@ -73,6 +73,19 @@ pub const DEFAULT_LOOP_BUDGET: u64 = 400_000_000;
 /// run-01 store at the default cap (80 loops x 65,536).
 pub const UNKNOWN_LOOP_BOUND: u64 = 80 * 65_536;
 
+/// The loop iterations one invocation is charged with in the budget. `BindFacts::loop_bound`
+/// is `fuel::iteration_bound`: a cap for every loop and every call site of a loop-containing
+/// function, which grows with the module's shape even when no cap ever fires. The reference
+/// charges one counter to the whole invocation (all its counted loops together,
+/// `SpirvEmitter.h`: "all its loops together"; `spirvEmitterProgram.cpp` `EmitLoopFuelGuard`:
+/// one `loop_fuel_variable` advanced by every counted loop). So the cap is a per-invocation
+/// trip count, and that is what the cost estimate uses. A smaller bound in the facts (a module
+/// with no loops, or a host that knows the trip counts) is kept.
+fn loop_budget_bound(facts: &BindFacts) -> u64 {
+    let cap = psvi_pipeline::fuel::FuelConfig::from_env().map_or(u64::MAX, u64::from);
+    facts.loop_bound.unwrap_or(UNKNOWN_LOOP_BOUND).min(cap)
+}
+
 fn loop_budget_from_env() -> u64 {
     std::env::var(LOOP_BUDGET_ENV)
         .ok()
@@ -306,8 +319,8 @@ struct Prep {
     mesh: Option<MeshPush>,
     mesh_params: Option<u64>,
     guard: Option<GuardUse>,
-    /// Loop iterations the op can make at most (invocations x the modules' loop bound); 0 for
-    /// ops the loop budget does not cover.
+    /// Loop iterations the op can make at most (invocations x the modules' per-invocation loop
+    /// bound, [`loop_budget_bound`]); 0 for ops the loop budget does not cover.
     cost: u64,
     /// The mesh module reads its draw parameters from a task payload (`mesh_task`): the
     /// pipeline's task stage forwards the guard slot of the draw's record.
@@ -864,7 +877,8 @@ pub struct Lowering {
     /// work groups / mesh groups in total); `None`: the global caps only.
     pub indirect_cap: Option<u32>,
     /// Loop budget of one unit ([`LOOP_BUDGET_ENV`]; 0 = off): the loop iterations its compute
-    /// ops can make at most, invocations x `BindFacts::loop_bound` summed. One op may take half
+    /// ops can make at most, invocations x one loop cap per invocation ([`loop_budget_bound`])
+    /// summed. One op may take half
     /// of it (a direct dispatch over that is refused, a guarded indirect one gets its group
     /// cap lowered to it); the host flushes once [`Self::loop_budget_full`], so no unit
     /// exceeds the budget. Draws are not covered.
@@ -2067,7 +2081,7 @@ impl Lowering {
             },
             _ => None,
         };
-        let (mut loop_bound, mut local_size) = (0u64, 0u32);
+        let (mut loop_bound, mut budget_bound, mut local_size) = (0u64, 0u64, 0u32);
         let mut vs_facts: Option<Arc<BindFacts>> = None;
         let mut vs_user: &[u32] = &[];
         let mut vs_vertex: &[[u32; 4]] = &[];
@@ -2078,6 +2092,7 @@ impl Lowering {
             stage_ids[usize::from(sb.slot.min(3))] = mid;
             let m = modules.facts(mid).ok_or(Refusal::NoFacts(mid))?;
             loop_bound = loop_bound.max(m.loop_bound.unwrap_or(UNKNOWN_LOOP_BOUND));
+            budget_bound = budget_bound.max(loop_budget_bound(&m));
             local_size = local_size.max(m.local_size);
             let view = StageView::of(seg, sb);
             if m.is_mesh() && w.state.and_then(|s| s.mesh_launch).is_none() {
@@ -2445,20 +2460,22 @@ impl Lowering {
                 }
             }
         }
-        // The loop budget (compute): what the op's loops can cost at most.
-        if self.loop_budget != 0 && compute && loop_bound != 0 {
+        // The loop budget (compute): what the op's loops can cost at most. `budget_bound` is
+        // one cap per invocation, not the facts' cap x loop count x call sites (see
+        // `loop_budget_bound`); `loop_bound` still says whether the module has loops at all.
+        if self.loop_budget != 0 && compute && budget_bound != 0 {
             let per_op = self.loop_budget / 2;
             // Threads per group: the module's, or the largest a module may declare.
             let group = u64::from(if local_size == 0 { 1024 } else { local_size });
             let over = |what: String| {
                 Refusal::Lower(format!(
-                    "loop budget: {what} x {loop_bound} loop iterations per invocation is over {per_op} per op ({LOOP_BUDGET_ENV}={})",
+                    "loop budget: {what} x {budget_bound} loop iterations per invocation is over {per_op} per op ({LOOP_BUDGET_ENV}={})",
                     self.loop_budget
                 ))
             };
             if let Some(g) = p.guard.as_mut() {
                 if let psvi_record::guard::GuardJob::Dispatch { max_total, .. } = &mut g.job {
-                    let allow = per_op / loop_bound.saturating_mul(group);
+                    let allow = per_op / budget_bound.saturating_mul(group);
                     if allow == 0 {
                         self.loop_budget_refused += 1;
                         return Err(over(format!("one group of {group} threads")));
@@ -2469,7 +2486,7 @@ impl Lowering {
                     }
                     p.cost = u64::from(*max_total)
                         .saturating_mul(group)
-                        .saturating_mul(loop_bound);
+                        .saturating_mul(budget_bound);
                 }
             } else if let Some(d) = p.dispatch {
                 let n = d.iter().fold(1u64, |a, &x| a.saturating_mul(u64::from(x)));
@@ -2479,7 +2496,7 @@ impl Lowering {
                 } else {
                     n.saturating_mul(group)
                 };
-                p.cost = invocations.saturating_mul(loop_bound);
+                p.cost = invocations.saturating_mul(budget_bound);
                 if p.cost > per_op {
                     self.loop_budget_refused += 1;
                     return Err(over(format!("{invocations} invocations")));
@@ -5205,6 +5222,49 @@ mod tests {
             psvi_record::guard::GuardJob::Dispatch { max_total, .. } => assert_eq!(max_total, 11),
             j => panic!("{j:?}"),
         }
+    }
+
+    /// A module whose facts carry the inflated per-loop worst case (18 x the cap), as the two
+    /// dispatches of the report do; their loop reports say no cap fired.
+    struct WalkLoopFacts;
+    impl ModuleSource for WalkLoopFacts {
+        fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+            let mut f = (*Facts.facts(id)?).clone();
+            f.loop_bound = Some(18 * 65_536);
+            f.local_size = 256;
+            Some(Arc::new(f))
+        }
+    }
+
+    /// The per-invocation loop bound is one cap, not the facts' cap x loop count: the two
+    /// dispatches refused by the loop budget even at 100x must run with the budget on.
+    #[test]
+    fn loop_budget_counts_one_cap_per_invocation() {
+        let reqs = Reqs::default();
+        let (s, _) = dispatch_segment(false, false);
+        let direct = |x: u32| {
+            Op::Dispatch(DispatchRecord {
+                packet: 0x10,
+                kind: DispatchKind::Direct { x, y: 1, z: 1 },
+                initiator: 0,
+                snapshot: SnapshotId(1),
+                user_data: Default::default(),
+            })
+        };
+        let run = |x: u32| {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.loop_budget = 100 * DEFAULT_LOOP_BUDGET;
+            l.begin_frame(0);
+            let r = l.push(&op_in(&s, &direct(x)), &Mem, &WalkLoopFacts, &reqs, &super::super::NoSeeds);
+            assert!(r.is_ok(), "{x}: {r:?}");
+            assert_eq!(l.pending_cost(), u64::from(x) * 256 * 65_536);
+            assert!(!l.loop_budget_full());
+            assert_eq!(l.loop_budget_refused, 0);
+        };
+        // 1024 groups x 256 threads and 512 groups x 256 threads (the reported dispatches):
+        // 262,144 and 131,072 invocations, one cap of 65,536 loop iterations each.
+        run(1024);
+        run(512);
     }
 
     /// The loop report: every stage of an op binds the unit's report buffer at the stage's
