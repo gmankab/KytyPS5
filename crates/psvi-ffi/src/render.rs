@@ -19,7 +19,10 @@
 //!   re-resolve, oracle module checks, trace seeds) do not exist here.
 //! - `PSVI_RENDER_HEAP=1`: the image heap through a live heap slot (set 1, slot arena, mirror
 //!   batches per resolve call, residency in the renderer); off: heap ops are refused.
-//!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures.
+//!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures. Device-local heap
+//!   textures stay under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.6) of the VRAM room (driver budget,
+//!   checked before every submit); later ones go to host memory (`PSVI_RENDER_HEAP_VRAM_MIB`
+//!   fixes the device-local cap).
 //! - `PSVI_RENDER_CALL_PROGRAMS=1` (library built with feature `call-link-emit`): call programs
 //!   emitted live; off: refused. SUSPECT: the offline run that reset the GPU ring (LIVE3 d10)
 //!   had two call-program modules running for the first time in its last units.

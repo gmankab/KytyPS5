@@ -1247,6 +1247,21 @@ fn vram_room(usage: u64, budget: u64, size: u64) -> u64 {
     if budget >= usage { budget } else { size }
 }
 
+/// Device-local bytes the image heap's textures may take (`HeapDevice::vram_budget`; textures
+/// created beyond it go to host memory, as in the render replay): the heap textures already
+/// device-local (`heap_vram`) plus what is left of `frac` of the process's VRAM `room` at its
+/// `usage` (`frac` below the headroom stop's fraction, so heap growth alone never trips it);
+/// `fixed` (`PSVI_RENDER_HEAP_VRAM_MIB` in bytes) replaces the derived value. Never 0 (0 means
+/// "no limit" to the heap): no room left gives 1 byte, every new texture in host memory.
+/// The l2_ghost1 run (heap on, every heap texture device-local) reached 10.1 GiB of 16.
+fn heap_vram_cap(heap_vram: u64, usage: u64, room: u64, frac: f64, fixed: Option<u64>) -> u64 {
+    if let Some(f) = fixed {
+        return f.max(1);
+    }
+    let allowed = (room as f64 * frac) as u64;
+    heap_vram.saturating_add(allowed.saturating_sub(usage)).max(1)
+}
+
 /// Checks in a row the VRAM headroom condition must hold before rendering stops. The check runs
 /// once per submit (a unit of at most `PSVI_RENDER_UNIT_OPS`, 64 ops by default, or a frame
 /// change), so 3 is two submits after the first reading over the fraction.
@@ -2118,6 +2133,22 @@ impl<'s> LiveRender<'s> {
                     b.device_local_size() >> 20
                 )
             };
+            // The image heap's device-local textures stay under PSVI_RENDER_HEAP_VRAM_FRACTION
+            // (0.6) of the room; later ones go to host memory (PSVI_RENDER_HEAP_VRAM_MIB fixes it).
+            if self.heap.is_some()
+                && let Some(d) = self.renderer.device.as_mut()
+            {
+                let hf = std::env::var("PSVI_RENDER_HEAP_VRAM_FRACTION")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|f| (0.0..=frac).contains(f))
+                    .unwrap_or(0.6_f64.min(frac));
+                let fixed = std::env::var("PSVI_RENDER_HEAP_VRAM_MIB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|m| m << 20);
+                d.heap.vram_budget = heap_vram_cap(d.heap.vram_bytes, usage, room, hf, fixed);
+            }
             match self.vram_headroom.check(over) {
                 HeadroomVerdict::Under | HeadroomVerdict::Over => {}
                 HeadroomVerdict::Dip(run) => {
@@ -4546,8 +4577,12 @@ impl RenderSide for LiveRender<'_> {
         let line = match self.renderer.device.as_ref() {
             // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
             Some(d) if self.cfg.heap => format!(
-                "{line} | heap_tex uploaded_mib={:.1} failed={} elements={} null={} used_mib={} grow_blocked={} first_failure={:?}",
+                "{line} | heap_tex uploaded_mib={:.1} vram_mib={} vram_cap_mib={} host_mib={} host_images={} failed={} elements={} null={} used_mib={} grow_blocked={} first_failure={:?}",
                 d.heap.uploaded_bytes as f64 / 1048576.0,
+                d.heap.vram_bytes >> 20,
+                d.heap.vram_budget >> 20,
+                d.heap.host_bytes >> 20,
+                d.heap.host_images,
                 d.heap.failed.len(),
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.elements.len()),
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.stats.refused.values().sum::<u64>()),
@@ -5364,6 +5399,20 @@ mod tests {
 
     /// The VRAM headroom stop's room: the budget while it covers the process's usage, else the
     /// heaps' size.
+    #[test]
+    fn heap_vram_cap_leaves_the_headroom_stop_untouched() {
+        const G: u64 = 1 << 30;
+        // 16 GiB room, 6 GiB used, heap holds 1 GiB: may grow by 0.6 * 16 - 6 GiB.
+        let c = heap_vram_cap(G, 6 * G, 16 * G, 0.6, None);
+        assert_eq!(c, G + ((16 * G) as f64 * 0.6) as u64 - 6 * G);
+        // Usage already above the fraction: no growth, never 0 (0 = unlimited).
+        assert_eq!(heap_vram_cap(0, 12 * G, 16 * G, 0.6, None), 1);
+        assert_eq!(heap_vram_cap(2 * G, 12 * G, 16 * G, 0.6, None), 2 * G);
+        // An explicit cap wins; 0 still means "everything new in host memory".
+        assert_eq!(heap_vram_cap(G, 0, 16 * G, 0.6, Some(512 << 20)), 512 << 20);
+        assert_eq!(heap_vram_cap(G, 0, 16 * G, 0.6, Some(0)), 1);
+    }
+
     #[test]
     fn vram_room_ignores_a_budget_below_the_usage() {
         const M: u64 = 1 << 20;
