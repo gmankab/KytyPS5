@@ -4454,7 +4454,19 @@ pub fn with_live<R>(
         let compiler = StoreCompiler::new(Arc::clone(pdev), store, DriverCacheConfig::default())
             .map_err(|e| format!("store compiler: {e}"))?
             .with_translator(Box::new(translator.clone()));
-        let mut calls = crate::callprog::CallPrograms::new(2, translator);
+        // Emission workers translate call programs and live modules and run their spirv-val
+        // checks (#140). Two were too few once many live modules arrive in one frame (3 to 8 s
+        // per flip of waiting in the title's world, under 0.12 s with cores - 4; issue 144).
+        // PSVI_RENDER_EMIT_THREADS overrides (1..=16).
+        let emit_threads = std::env::var("PSVI_RENDER_EMIT_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .unwrap_or_else(|| {
+                let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+                cores.saturating_sub(4).clamp(2, 8)
+            });
+        let mut calls = crate::callprog::CallPrograms::new(emit_threads, translator);
         calls.dump = Some(rc.out.join("callprog"));
         let service = Service::new(
             compiler,
