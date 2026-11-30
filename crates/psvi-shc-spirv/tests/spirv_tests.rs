@@ -186,6 +186,75 @@ fn wave64_on_32_lane_host_runs_two_halves() {
     assert!(!two.gaps.iter().any(|g| g.contains("wave-level")), "{:?}", two.gaps);
 }
 
+/// f16 -> f32 for the store/load format tests (IEEE binary16).
+fn f16_to_f32_bits(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = (h >> 10) & 0x1f;
+    let m = f32::from(h & 0x3ff);
+    sign
+        * match e {
+            0 => m * 2f32.powi(-24),
+            31 => {
+                if m == 0.0 {
+                    f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            }
+            _ => (1.0 + m / 1024.0) * 2f32.powi(e as i32 - 15),
+        }
+}
+
+/// f32 -> f16 bits, round-to-nearest-even (what PackHalf2x16 does on the drivers we target).
+fn f32_to_f16_bits(x: f32) -> u16 {
+    if x.is_nan() {
+        return 0x7e00;
+    }
+    let sign = if x.is_sign_negative() { 0x8000u16 } else { 0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return sign;
+    }
+    if ax > 65504.0 {
+        return sign | 0x7c00; // finite overflow -> infinity (round-up boundary is 65520)
+    }
+    let b = ax.to_bits();
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x7f_ffff;
+    let mut e = exp - 127 + 15;
+    if e <= 0 {
+        // subnormal or zero: value = mantissa * 2^-24
+        if e < -10 {
+            return sign;
+        }
+        let shift = (14 - e) as u32; // drop hidden bit + mantissa low bits
+        let m = (mant | 0x80_0000) >> shift;
+        let rem = (mant | 0x80_0000) & ((1 << shift) - 1);
+        let half = 1 << (shift - 1);
+        let mut r = m + u32::from(rem > half || (rem == half && m & 1 == 1));
+        // rounding can carry into the min normal exponent
+        if r & 0x400 != 0 {
+            r = 0x400;
+        }
+        return sign | (r as u16 & 0x3ff);
+    }
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    let mut m = mant >> 13;
+    let rem = mant & 0x1fff;
+    m += u32::from(rem > 0x1000 || (rem == 0x1000 && m & 1 == 1));
+    if m & 0x400 != 0 {
+        // mantissa carried into the exponent
+        m = 0;
+        e += 1;
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | ((e as u16) << 10) | (m as u16 & 0x3ff)
+}
+
 /// Evaluates u32-bit dataflow in emitted SPIR-V for the store-merge tests: shader-data loads
 /// are zero, every CAS-loop phi and OpAtomicLoad is the given old memory word, everything else is
 /// computed. Float instructions operate on their f32 bit pattern.
@@ -202,8 +271,8 @@ impl Eval {
         let mut consts = std::collections::HashMap::new();
         // opcodes that produce a value and that the store-merge tests may evaluate
         const VALUE_OPS: &[u32] = &[
-            61, 109, 110, 111, 112, 113, 124, 128, 130, 132, 133, 134, 136, 137, 156, 165, 166, 167, 168, 169, 170, 171, 172, 174, 176, 178, 194,
-            196, 197, 198, 199, 200, 201, 202, 203, 12, 227, 245,
+            61, 81, 109, 110, 111, 112, 113, 124, 128, 130, 132, 133, 134, 136, 137, 156, 165, 166, 167, 168, 169, 170, 171, 172, 174, 176, 178, 194,
+            196, 197, 198, 199, 200, 201, 202, 203, 12, 80, 227, 245,
         ];
         for (op, a) in insts(words) {
             if a.len() < 2 {
@@ -270,6 +339,19 @@ impl Eval {
                 let mask = (1u32 << w) - 1;
                 (base & !(mask << off)) | ((ins & mask) << off)
             }
+            80 => self.v(a[2]), // OpCompositeConstruct: model lane 0 (consumers read lanes via 81)
+            81 => {
+                // OpCompositeExtract: composite, literal lane — only lane 0 of a vector is
+                // modeled; a construct's lane is read from its operands
+                let comp = a[2];
+                let lane = a[3] as usize;
+                if let Some((80, cargs)) = self.ops.get(&comp).cloned() {
+                    self.v(cargs[2 + lane])
+                } else {
+                    assert_eq!(lane, 0, "only lane 0 of ext-produced vectors is modeled");
+                    self.v(comp)
+                }
+            }
             12 => {
                 // OpExtInst GLSLstd450: a = [ty, id, set, num, operands...]
                 let num = a[3];
@@ -286,6 +368,19 @@ impl Eval {
                     42 => ((self.v(a[4]) as i32).max(self.v(a[5]) as i32)) as u32,
                     38 => self.v(a[4]).min(self.v(a[5])),
                     41 => self.v(a[4]).max(self.v(a[5])),
+                    58 => {
+                        // PackHalf2x16: operand is a v2f32 construct; read its two f32 lanes
+                        let Some((80, cargs)) = self.ops.get(&a[4]).cloned() else {
+                            panic!("pack operand is not a composite construct")
+                        };
+                        let lo = f32::from_bits(self.v(cargs[2]));
+                        let hi = f32::from_bits(self.v(cargs[3]));
+                        (f32_to_f16_bits(lo) as u32) | ((f32_to_f16_bits(hi) as u32) << 16)
+                    }
+                    62 => {
+                        // UnpackHalf2x16: model lane 0 only (the emitter extracts lane 0)
+                        f16_to_f32_bits((self.v(a[4]) & 0xffff) as u16).to_bits()
+                    }
                     other => panic!("ext inst {other} not evaluated"),
                 }
             }
@@ -442,4 +537,152 @@ fn packed_formatted_store_assembles_one_dword() {
     // 0x7ff is 11 bits -> masked to 0x7ff; 0x123 fits; 0x2ab is 10 bits -> masked to 0x2ab
     let want = 0x7ffu32 | (0x123 << 11) | (0x2ab << 22);
     assert_eq!(ev.v(stores[0][1]), want, "packed 11_11_10 dword");
+}
+
+/// shc-float-formats: 16-bit and packed float buffer formats (13 k16Float, 29 k16_16Float,
+/// 36 k11_11_10Float, 43 k10_11_11Float, 71 k16_16_16_16Float) must encode through the
+/// reference's f16/mini-float chains on stores and decode them on loads
+/// (NormalizeFormatComponent spirvEmitterMemoryHelpers.cpp:644-652, EmitUFloatToF32Bits
+/// :569-596; EncodeFormattedStoreComponent :675-684, :731-737).
+#[test]
+fn float_formats_store_and_load() {
+    use psvi_shc_ir::{AccessFlags, BlockId, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let f32v = |ir: &mut IrProgram, bb: BlockId, v: f32| ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(v.to_bits()));
+    // -- stores: each CAS merge's "next" must carry the encoded component --
+    // 13 = k16Float: one f16 per store, merged into the low half of its dword
+    let mut ir = IrProgram::new(Stage::Compute, 0x60, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let v = f32v(&mut ir, bb, 1.5);
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreFormat { buffer: b0, byte_address: addr, values: vec![v], typed_format: 13 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer store")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let cas: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 230).map(|(_, a)| a).collect();
+    assert_eq!(cas.len(), 1, "one f16 merge: {cas:?}");
+    // the guest dword offset comes from the shader-data buffer offset (Eval's old_mem),
+    // so keep it 4-aligned for a shift-0 merge
+    let mut ev = Eval::new(&m.spirv, 0xdead_beec);
+    // 1.5 -> f16 0x3e00, merged into bits [0,16)
+    assert_eq!(ev.v(cas[0][6]), (0xdead_beec & !0xffff) | 0x3e00, "k16Float store");
+    // 29 = k16_16Float: two halves at byte offsets 0 and 2 (bit shifts 0 and 16)
+    let mut ir = IrProgram::new(Stage::Compute, 0x61, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let vals = vec![f32v(&mut ir, bb, 1.5), f32v(&mut ir, bb, -2.0)];
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreFormat { buffer: b0, byte_address: addr, values: vals, typed_format: 29 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer store")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let cas: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 230).map(|(_, a)| a).collect();
+    assert_eq!(cas.len(), 2);
+    let old = 0x1234_5678u32;
+    // 1.5 -> 0x3e00 at shift 0; -2.0 -> 0xc000 at shift 16
+    for (k, want) in [0x3e00u32, 0xc000].iter().enumerate() {
+        let mut ev = Eval::new(&m.spirv, old);
+        let next = ev.v(cas[k][6]);
+        let mask = 0xffffu32 << (16 * k as u32);
+        assert_eq!(next, (old & !mask) | (want << (16 * k as u32)), "k16_16Float comp {k}");
+    }
+    // 36 = k11_11_10Float (packed): positive values truncate f16->mini-float, negatives store 0
+    let mut ir = IrProgram::new(Stage::Compute, 0x62, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let vals = vec![f32v(&mut ir, bb, 1.0), f32v(&mut ir, bb, 2.0), f32v(&mut ir, bb, -1.0)];
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreFormat { buffer: b0, byte_address: addr, values: vals, typed_format: 36 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer store")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let stores: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 62).map(|(_, a)| a).collect();
+    assert_eq!(stores.len(), 1, "packed float stores one dword");
+    let mut ev = Eval::new(&m.spirv, 0);
+    // 1.0 -> f16 0x3c00 >> 4 = 0x3c0 (11b); 2.0 -> 0x4000 >> 4 = 0x400 (11b @11);
+    // -1.0 -> f16 0xbc00 > 0x7c00 -> 0 (10b @22)
+    let want = 0x3c0u32 | (0x400 << 11);
+    assert_eq!(ev.v(stores[0][1]), want, "k11_11_10Float packed store");
+    // 43 = k10_11_11Float (packed): 10/11/11-bit fields at offsets 0/10/21
+    let mut ir = IrProgram::new(Stage::Compute, 0x63, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let vals = vec![f32v(&mut ir, bb, 1.0), f32v(&mut ir, bb, 2.0), f32v(&mut ir, bb, 4.0)];
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreFormat { buffer: b0, byte_address: addr, values: vals, typed_format: 43 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer store")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let stores: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 62).map(|(_, a)| a).collect();
+    assert_eq!(stores.len(), 1);
+    let mut ev = Eval::new(&m.spirv, 0);
+    // 1.0 -> 0x3c00 >> 5 = 0x1e0 (10b); 2.0 -> 0x4000 >> 4 = 0x400 (11b @10);
+    // 4.0 -> 0x4400 >> 4 = 0x440 (11b @21)
+    let want = 0x1e0u32 | (0x400 << 10) | (0x440 << 21);
+    assert_eq!(ev.v(stores[0][1]), want, "k10_11_11Float packed store");
+    // 71 = k16_16_16_16Float: four halves over two dwords, four CAS merges
+    let mut ir = IrProgram::new(Stage::Compute, 0x64, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::WRITE, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let vals = vec![
+        f32v(&mut ir, bb, 0.5),
+        f32v(&mut ir, bb, 1.5),
+        f32v(&mut ir, bb, -2.0),
+        f32v(&mut ir, bb, 4.0),
+    ];
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreFormat { buffer: b0, byte_address: addr, values: vals, typed_format: 71 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer store")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let cas: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 230).map(|(_, a)| a).collect();
+    assert_eq!(cas.len(), 4, "one merge per half: {cas:?}");
+    // f16 bits: 0.5->0x3800, 1.5->0x3e00, -2.0->0xc000, 4.0->0x4400; comps 2,3 live in dword 1
+    for (k, want) in [0x3800u32, 0x3e00, 0xc000, 0x4400].iter().enumerate() {
+        let old = if k < 2 { 0xaaaa_aaaa } else { 0xbbbb_bbbb };
+        let mut ev = Eval::new(&m.spirv, old);
+        let next = ev.v(cas[k][6]);
+        let shift = 16 * (k % 2) as u32;
+        let mask = 0xffffu32 << shift;
+        assert_eq!(next, (old & !mask) | (want << shift), "k16_16_16_16Float comp {k}");
+    }
+    // -- loads: the in-bounds phi input is the decoded component --
+    // 13 = k16Float: memory half 0x3e00 decodes to 1.5
+    let mut ir = IrProgram::new(Stage::Compute, 0x65, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::READ, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferLoadFormat { buffer: b0, byte_address: addr, components: 1, typed_format: 13 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer access")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let phi = is.iter().find(|(op, _)| *op == 245).map(|(_, a)| a).expect("result phi");
+    let mut ev = Eval::new(&m.spirv, 0x0000_3e00);
+    assert_eq!(ev.v(phi[2]), 1.5f32.to_bits(), "k16Float load decodes f16 0x3e00");
+    // 36 = k11_11_10Float: comp0 raw 0x3c0 (exp 15, mant 0) decodes to 1.0
+    let mut ir = IrProgram::new(Stage::Compute, 0x66, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::READ, false, true);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferLoadFormat { buffer: b0, byte_address: addr, components: 1, typed_format: 36 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("formatted buffer access")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let phi = is.iter().find(|(op, _)| *op == 245).map(|(_, a)| a).expect("result phi");
+    let mut ev = Eval::new(&m.spirv, 0x0000_03c0);
+    assert_eq!(ev.v(phi[2]), 1.0f32.to_bits(), "k11_11_10Float load decodes mini-float 0x3c0");
 }
