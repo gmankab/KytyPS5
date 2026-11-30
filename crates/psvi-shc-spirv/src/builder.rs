@@ -174,6 +174,8 @@ pub mod glsl {
 pub mod cap {
     pub const SHADER: u32 = 1;
     pub const INT64: u32 = 11;
+    pub const INT64_ATOMICS: u32 = 12;
+    pub const WORKGROUP_MEMORY_EXPLICIT_LAYOUT_KHR: u32 = 4428;
     pub const IMAGE_QUERY: u32 = 50;
     pub const CLIP_DISTANCE: u32 = 32;
     pub const GROUP_NON_UNIFORM: u32 = 61;
@@ -206,6 +208,7 @@ pub mod deco {
     pub const BUILT_IN: u32 = 11;
     pub const NON_WRITABLE: u32 = 24;
     pub const RESTRICT: u32 = 19;
+    pub const ALIASED: u32 = 20;
     pub const NO_CONTRACTION: u32 = 42;
     pub const LOCATION: u32 = 30;
     pub const FLAT: u32 = 14;

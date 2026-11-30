@@ -144,6 +144,48 @@ fn memory_ordering_follows_reference() {
     assert!(mem.contains(&(Some(1), Some(0x48))), "buffer atomic fence: {mem:?}");
 }
 
+/// SHC7: ds_cmpst_rtn_b64 lowers to a 64-bit compare-exchange over a second, u64 view of the
+/// workgroup array (SharedAtomicCmpSwap64, Memory.cpp:1102; EnsureLdsStorage
+/// spirvEmitterMemoryHelpers.cpp:325-343): both views are explicit-layout Blocks decorated
+/// Aliased under SPV_KHR_workgroup_memory_explicit_layout, and the old qword comes back as a
+/// v2u32 composite for the two destination dwords.
+#[test]
+fn lds_cmpst_b64_uses_u64_view() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x65, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_shared_memory = true;
+    ir.resources.shared_memory_bytes = 256;
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    let two = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(2));
+    let old = ir.emit(
+        bb,
+        IrType::Vec2U32,
+        Uniformity::Varying,
+        IrOp::SharedAtomic64 { byte_offset: off, value_lo: one, value_hi: two, compare_lo: off, compare_hi: one },
+    );
+    let lo = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
+    let hi = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 1 });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: off, values: vec![lo, hi] });
+    // a plain u32 LDS access keeps working through the Block member index
+    let v = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedLoad { byte_offset: off });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: one, values: vec![v] });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    let caps: Vec<u32> = is.iter().filter(|(op, _)| *op == 17).map(|(_, a)| a[0]).collect();
+    assert!(caps.contains(&11) && caps.contains(&12) && caps.contains(&4428), "Int64, Int64Atomics, WorkgroupMemoryExplicitLayoutKHR: {caps:?}");
+    // one 64-bit OpAtomicCompareExchange and the v2u32 composite split
+    assert!(is.iter().any(|(op, _)| *op == 230), "OpAtomicCompareExchange for the qword CAS");
+    assert!(is.iter().any(|(op, _)| *op == 80), "OpCompositeConstruct for the old pair");
+    assert!(is.iter().any(|(op, _)| *op == 81), "OpCompositeExtract for the destination dwords");
+    let aliased = is.iter().filter(|(op, a)| *op == 71 && a.get(1) == Some(&20)).count();
+    assert!(aliased >= 2, "both LDS views decorated Aliased: {aliased}");
+}
+
 /// SHC7: a wave64 compute program on a 32-lane host subgroup runs as two 32-lane halves per host
 /// invocation (SpirvEmitter.cpp:45-48): half the local size (spirvEmitterModule.cpp:925-931), every
 /// instruction twice, a 64-lane ballot from two 32-lane ballots (spirvEmitterProgram.cpp:521-543),

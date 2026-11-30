@@ -915,6 +915,48 @@ impl<'a> Wave<'a> {
                 }
                 out
             }
+            IrOp::SharedAtomic64 { byte_offset, value_lo, value_hi, compare_lo, compare_hi } => {
+                // SharedAtomicCmpSwap64 (Memory.cpp:1102): the qword at the 8-byte-aligned
+                // address is compared against the compare pair; on a match the value pair is
+                // stored. The result is the old pair as Val::V(2, ..) for ExtractElement.
+                let (o, vlo, vhi, clo, chi) = (
+                    self.get(byte_offset)?.clone(),
+                    self.get(value_lo)?.clone(),
+                    self.get(value_hi)?.clone(),
+                    self.get(compare_lo)?.clone(),
+                    self.get(compare_hi)?.clone(),
+                );
+                let mut out = vec![Val::V(2, [0, 0, 0, 0]); lanes];
+                for l in 0..lanes {
+                    if !active(l) || !self.lane_active(l) {
+                        continue;
+                    }
+                    let b = o[l].u().map_err(|r| Trap(format!("LDS atomic64 at an undefined address ({r})")))?;
+                    // emitter: index = (byte_address & 0xfff8) >> 3 qwords
+                    // (spirvEmitterMemory.cpp:2086-2089); qword q is dwords 2q, 2q+1
+                    let i0 = ((b & 0xfff8) >> 2) as usize;
+                    let i1 = i0 + 1;
+                    let (Some(&old_lo), Some(&old_hi)) = (self.env.lds.get(i0), self.env.lds.get(i1)) else {
+                        self.faults.push(format!("lane {l}: LDS atomic64 out of range (byte {b:#x})"));
+                        out[l] = Val::X("LDS atomic64 out of range");
+                        continue;
+                    };
+                    let (new_lo, new_hi) = (vlo[l].u().unwrap_or(0), vhi[l].u().unwrap_or(0));
+                    let matched = match (clo[l].u(), chi[l].u()) {
+                        (Ok(c0), Ok(c1)) => old_lo == c0 && old_hi == c1,
+                        _ => false,
+                    };
+                    if matched {
+                        self.env.lds[i0] = new_lo;
+                        self.env.lds[i1] = new_hi;
+                        let base = u64::from(b & !7);
+                        self.writes.push(Write { space: Space::Lds, lane: l, addr: base, value: new_lo });
+                        self.writes.push(Write { space: Space::Lds, lane: l, addr: base + 4, value: new_hi });
+                    }
+                    out[l] = Val::V(2, [old_lo, old_hi, 0, 0]);
+                }
+                out
+            }
             IrOp::Barrier { .. } => return Ok(None),
             // images: deterministic stand-ins (a pure function of the coordinates); stores logged
             IrOp::ImageLoad { image, coords, .. }

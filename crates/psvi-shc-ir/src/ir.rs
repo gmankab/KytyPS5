@@ -484,6 +484,17 @@ pub enum IrOp {
     SharedLoad { byte_offset: ValueId },
     SharedStore { byte_offset: ValueId, value: ValueId },
     SharedAtomic { byte_offset: ValueId, op: AtomicOp, value: ValueId, compare: Option<ValueId> },
+    /// 64-bit LDS compare-and-swap (ds_cmpst_rtn_b64, SharedAtomicCmpSwap64,
+    /// Memory.cpp:1102): the qword at byte_offset is compared against
+    /// (compare_lo, compare_hi); on a match (value_lo, value_hi) is stored. The
+    /// result is the old pair as a Vec2U32 (index 0 = low dword).
+    SharedAtomic64 {
+        byte_offset: ValueId,
+        value_lo: ValueId,
+        value_hi: ValueId,
+        compare_lo: ValueId,
+        compare_hi: ValueId,
+    },
     /// `workgroup: true`: S_BARRIER. SHCWAVE: `{ workgroup: false, memory: true }` = store
     /// completion (S_WAITCNT_VSCNT null, 0), `{ workgroup: false, memory: false }` = vector data
     /// cache invalidate (BUFFER_GL0_INV / BUFFER_GL1_INV).
@@ -698,6 +709,7 @@ impl IrOp {
                 | Self::DeviceAddrStore { .. }
                 | Self::SharedStore { .. }
                 | Self::SharedAtomic { .. }
+                | Self::SharedAtomic64 { .. }
                 | Self::DsBvhStackPushPop { .. }
                 | Self::Barrier { .. }
                 | Self::ImageStore { .. }
@@ -873,6 +885,19 @@ impl IrOp {
                 if let Some(c) = *compare {
                     f(c);
                 }
+            }
+            Self::SharedAtomic64 {
+                byte_offset,
+                value_lo,
+                value_hi,
+                compare_lo,
+                compare_hi,
+            } => {
+                f(*byte_offset);
+                f(*value_lo);
+                f(*value_hi);
+                f(*compare_lo);
+                f(*compare_hi);
             }
             Self::ImageLoad { coords, lod, .. } => {
                 for &c in coords {

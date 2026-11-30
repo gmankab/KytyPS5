@@ -207,6 +207,52 @@ pub fn cases() -> Vec<Case> {
             .want(Expect::Lds(0, data[0]))
             .want(Expect::Lds(4, lds_init[1])),
     ));
+    // SHC7: ds_cmpst_rtn_b64 compare/swaps a whole qword through the u64 LDS view
+    // (SharedAtomicCmpSwap64, Memory.cpp:1102; EmitSharedAtomic64
+    // spirvEmitterMemory.cpp:2080-2121). src1 is the compare pair, src2 the swap pair
+    // (DS_ATOMIC Memory.cpp:549-556; the emitter stores Arg2, compares Arg1,
+    // spirvEmitterMemory.cpp:2116-2119). Lane l addresses qword l; lanes 32+ compare a
+    // value that cannot match and leave the qword alone. The instruction word is a
+    // .dwords raw line (no llvm-mc on this machine): opcode 0x70, offset 0,
+    // vdst=10, data1=5, data0=3, addr=2. The fifth input vector (v6) is read from the
+    // unused vin slot at IN_BASE+1024 by a raw ds_read_b32 (offset 0x4400).
+    {
+        let addr8: Vec<u32> = (0..LANES as u32).map(|l| l * 8).collect();
+        let mut cmp_lo: Vec<u32> = (0..LANES as u32).map(|l| lds_init[2 * l as usize]).collect();
+        let cmp_hi: Vec<u32> = (0..LANES as u32).map(|l| lds_init[2 * l as usize + 1]).collect();
+        for x in cmp_lo.iter_mut().skip(32) {
+            *x ^= 1;
+        }
+        let val_lo: Vec<u32> = (0..LANES as u32).map(|l| 0x1111_0000 | l).collect();
+        let val_hi: Vec<u32> = (0..LANES as u32).map(|l| 0x2222_0000 | l).collect();
+        let old_lo: Vec<u32> = (0..LANES as u32).map(|l| lds_init[2 * l as usize]).collect();
+        let old_hi: Vec<u32> = (0..LANES as u32).map(|l| lds_init[2 * l as usize + 1]).collect();
+        let mut c = with_lds(
+            Case::new("ds_cmpst_rtn_b64", Class::Lds, "DsCmpstRtnB64", "frontend/translate/Memory.cpp:1101-1102")
+                .asm(&[
+                    ".dwords 0xd8d84400 0x060000fa",
+                    ".dwords 0xd9c00000 0x0a050302",
+                ])
+                .vin(4, cmp_hi)
+                .vin(5, val_lo.clone())
+                .vin(2, addr8)
+                .vin(3, cmp_lo),
+        );
+        for (l, &v) in val_hi.iter().enumerate() {
+            c = c.lds(0x4400 + 4 * l as u32, v);
+        }
+        let c = c
+            .want(Expect::Vgpr(10, old_lo, Cmp::Exact))
+            .want(Expect::Vgpr(11, old_hi, Cmp::Exact));
+        let mut c = c;
+        for l in 0..32usize {
+            c = c.want(Expect::Lds(8 * l as u32, val_lo[l])).want(Expect::Lds(8 * l as u32 + 4, val_hi[l]));
+        }
+        for l in 32..LANES {
+            c = c.want(Expect::Lds(8 * l as u32, lds_init[2 * l])).want(Expect::Lds(8 * l as u32 + 4, lds_init[2 * l + 1]));
+        }
+        v.push(c);
+    }
     // ADDTID (frontend/translate/Memory.cpp:848-860: (M0 & 0xffff) + offset + lane*4)
     v.push(with_lds(
         Case::new("ds_read_addtid_b32", Class::Lds, "DsReadAddtidB32", "frontend/translate/Memory.cpp:848-860")

@@ -1739,19 +1739,22 @@ impl Translator<'_> {
                     | IrOp::DeviceAddrStore { .. }
                     | IrOp::SharedStore { .. }
                     | IrOp::SharedAtomic { .. }
+                    | IrOp::SharedAtomic64 { .. }
                     | IrOp::ImageStore { .. }
                     | IrOp::ImageAtomic { .. }
                     | IrOp::DsBvhStackPushPop { .. }
             )
         };
+        // Vec2U32: the 64-bit LDS compare-swap result (SharedAtomic64) is a memory write too
+        let predicable = |ty: IrType| matches!(ty, IrType::Void | IrType::U32 | IrType::I32 | IrType::F32 | IrType::Vec2U32);
         let blk = &self.ir.blocks[bi];
-        if !blk.insts[first..].iter().any(|i| needs(&i.op) && matches!(i.ty, IrType::Void | IrType::U32 | IrType::I32 | IrType::F32)) {
+        if !blk.insts[first..].iter().any(|i| needs(&i.op) && predicable(i.ty)) {
             return;
         }
         let tail: Vec<IrInst> = self.ir.blocks[bi].insts.drain(first..).collect();
         let bb = self.cur_bb;
         for inst in tail {
-            let wrap = needs(&inst.op) && matches!(inst.ty, IrType::Void | IrType::U32 | IrType::I32 | IrType::F32);
+            let wrap = needs(&inst.op) && predicable(inst.ty);
             if wrap {
                 self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::PredBegin(exec));
             }
@@ -3407,14 +3410,47 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
-            Opcode::DsCmpstRtnB32 | Opcode::DsCmpstRtnB64 | Opcode::DsMinF32 | Opcode::DsMaxF32 => {
+            Opcode::DsCmpstRtnB64 => {
+                // SHC7: 64-bit LDS compare-and-swap through the u64 LDS view
+                // (SharedAtomicCmpSwap64, Memory.cpp:1102; EmitSharedAtomic64
+                // spirvEmitterMemory.cpp:2080-2121). DS_ATOMIC reads src1 as the
+                // value and src2 as the comparator slot (Memory.cpp:549-556); the
+                // emitter stores Arg2 and compares Arg1 because RDNA2 DS compares
+                // DATA and stores DATA2, opposite to BUFFER atomics
+                // (spirvEmitterMemory.cpp:2116-2119). Each operand is a VGPR pair.
                 self.ir.resources.uses_shared_memory = true;
-                if inst.opcode == Opcode::DsCmpstRtnB64 {
-                    // SHC7: the reference compares and swaps 64 bits through its u64 LDS view
-                    // (SharedAtomicCmpSwap64, Memory.cpp:1101-1102; spirvEmitterMemory.cpp
-                    // :2096-2121); ours is the low dword only
-                    self.ir.gaps.insert("64-bit LDS compare-swap (low dword only)".into());
-                }
+                self.ir.resources.uses_int64_atomics = true;
+                let addr = self.read_u32(&inst.src0);
+                let off = self.const_u32(inst.offset);
+                let byte_offset = self
+                    .ir
+                    .emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(addr, off));
+                let pair = |t: &mut Self, op: &Operand| {
+                    let hi = Operand { reg: op.reg + 1, ..*op };
+                    (t.read_u32(op), t.read_u32(&hi))
+                };
+                let (compare_lo, compare_hi) = pair(self, &inst.src1);
+                let (value_lo, value_hi) = pair(self, &inst.src2);
+                let old = self.ir.emit(
+                    bb,
+                    IrType::Vec2U32,
+                    Uniformity::Varying,
+                    IrOp::SharedAtomic64 {
+                        byte_offset,
+                        value_lo,
+                        value_hi,
+                        compare_lo,
+                        compare_hi,
+                    },
+                );
+                let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
+                let hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 1 });
+                self.write_operand(&inst.dst, lo);
+                self.write_operand(&Operand { reg: inst.dst.reg + 1, ..inst.dst }, hi);
+                Ok(())
+            }
+            Opcode::DsCmpstRtnB32 | Opcode::DsMinF32 | Opcode::DsMaxF32 => {
+                self.ir.resources.uses_shared_memory = true;
                 let addr = self.read_u32(&inst.src0);
                 let off = self.const_u32(inst.offset);
                 let byte_offset = self
@@ -3444,7 +3480,7 @@ impl Translator<'_> {
                         },
                     },
                 );
-                if matches!(inst.opcode, Opcode::DsCmpstRtnB32 | Opcode::DsCmpstRtnB64) {
+                if inst.opcode == Opcode::DsCmpstRtnB32 {
                     self.write_operand(&inst.dst, old);
                 }
                 Ok(())
