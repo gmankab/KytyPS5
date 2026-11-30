@@ -1169,11 +1169,7 @@ fn op_writes(seg: &ResolvedSegment, w: &ShaderWork, out: &mut Vec<(u64, u64)>) -
         match a.usage {
             U::PageTable => all = true,
             U::ImageHeap => {}
-            _ => {
-                for r in seg.canonical_ranges(first + i) {
-                    out.push((r.address, r.address.saturating_add(r.bytes.max(1))));
-                }
-            }
+            _ => psvi_backend::render::lower::access_pieces(seg, w, first + i, a, |lo, hi| out.push((lo, hi))),
         }
     }
     all

@@ -1000,6 +1000,45 @@ pub fn descriptor_insane(v: &[u32; 4], range: &psvi_ir::resolved::GuestRange, me
     None
 }
 
+/// The binding cap of access `a` of `w` when it is a buffer access through one of the op's
+/// V#s ([`psvi_record::bind::buffer_cap`]: unbounded V#s are clamped to 256 MiB, as the
+/// reference does, bounded ones bound below 1 GiB); `u64::MAX` for every other access.
+fn access_cap(seg: &ResolvedSegment, w: &ShaderWork, a: &psvi_ir::resolved::GuestAccess) -> u64 {
+    use psvi_ir::resolved::AccessUsage as U;
+    if !matches!(a.usage, U::StorageBuffer | U::UniformBuffer) {
+        return u64::MAX;
+    }
+    w.stages
+        .get(&seg.stages)
+        .iter()
+        .flat_map(|sb| sb.buffers.get(&seg.buffers))
+        .find(|bb| bb.range == a.range)
+        .map_or(u64::MAX, |bb| psvi_record::bind::buffer_cap(&bb.vsharp))
+}
+
+/// The canonical pieces `[lo, hi)` of access `index` (`a`, an access of `w`) cut at the
+/// access's binding cap ([`access_cap`]): what the op can reach through that binding, rendered
+/// (its binding is cut the same way) or not. A refused op taints, a reader is judged by, and a
+/// rendered writer heals these bytes; an unbounded V# (4 GiB by its record count) no longer
+/// taints 4 GiB for as long as nothing writes all of it.
+pub fn access_pieces(
+    seg: &ResolvedSegment,
+    w: &ShaderWork,
+    index: usize,
+    a: &psvi_ir::resolved::GuestAccess,
+    mut f: impl FnMut(u64, u64),
+) {
+    let mut left = access_cap(seg, w, a);
+    for r in seg.canonical_ranges(index) {
+        if left == 0 {
+            break;
+        }
+        let n = r.bytes.max(1).min(left);
+        left -= n;
+        f(r.address, r.address.saturating_add(n));
+    }
+}
+
 /// The refused op whose tainted writes an op's contract reads reach (`t`: the frame's or the
 /// carried taint). `wildcards`: page-table reads (any guest memory) and image-heap reads (any
 /// image) count too; else only reads with exact ranges.
@@ -1035,10 +1074,14 @@ fn upstream_in(t: &Taint, seg: &ResolvedSegment, w: &ShaderWork, wildcards: bool
                 }
             }
             _ => {
-                for r in seg.canonical_ranges(first + i) {
-                    if let Some(op) = t.hit_range(r.address, r.address.saturating_add(r.bytes.max(1))) {
-                        return Some(op);
+                let mut hit = None;
+                access_pieces(seg, w, first + i, a, |lo, hi| {
+                    if hit.is_none() {
+                        hit = t.hit_range(lo, hi);
                     }
+                });
+                if hit.is_some() {
+                    return hit;
                 }
             }
         }
@@ -1743,13 +1786,13 @@ impl Lowering {
                                 self.carried.images.insert(base, op.tag);
                             }
                         }
-                        for r in op.seg.canonical_ranges(first + i) {
-                            let hi = r.address.saturating_add(r.bytes.max(1));
-                            self.taint.insert(r.address, hi, op.tag);
+                        let (taint, carried) = (&mut self.taint, &mut self.carried);
+                        access_pieces(op.seg, w, first + i, a, |lo, hi| {
+                            taint.insert(lo, hi, op.tag);
                             if carry {
-                                self.carried.insert(r.address, hi, op.tag);
+                                carried.insert(lo, hi, op.tag);
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -1779,10 +1822,10 @@ impl Lowering {
                     {
                         self.carry_stats.healed_images += 1;
                     }
-                    for r in seg.canonical_ranges(first + i) {
-                        self.carry_stats.healed_bytes +=
-                            self.carried.remove_range(r.address, r.address.saturating_add(r.bytes.max(1)));
-                    }
+                    let (carried, stats) = (&mut self.carried, &mut self.carry_stats);
+                    access_pieces(seg, w, first + i, a, |lo, hi| {
+                        stats.healed_bytes += carried.remove_range(lo, hi);
+                    });
                 }
             }
         }
@@ -5731,6 +5774,47 @@ mod tests {
         s.accesses[0].range = GuestRange { address: lo, bytes: n };
         s.accesses[0].write = false;
         (s, op)
+    }
+
+    /// An unbounded V# (record count all ones: 4 GiB by its range) is bound clamped to 256 MiB:
+    /// a refused writer through it taints, and its rendered writes heal, those 256 MiB only;
+    /// a reader past them is not refused for it.
+    #[test]
+    fn unbounded_vsharp_taint_is_its_binding_cap() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let base = 0x10_0000_0000u64;
+        let cap = psvi_record::bind::MAX_UNBOUNDED;
+        let unbounded = |gpu_dependent: bool| {
+            let (mut s, op) = dispatch_segment(gpu_dependent, false);
+            let range = GuestRange { address: base, bytes: u64::from(u32::MAX) };
+            s.buffers[0].vsharp = [base as u32, (base >> 32) as u32, u32::MAX, 0];
+            s.buffers[0].range = range;
+            s.accesses[0].range = range;
+            s.accesses[0].read = gpu_dependent;
+            (s, op)
+        };
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Refuse;
+        l.begin_frame(0);
+        let (s, op) = unbounded(true);
+        assert_eq!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n), Err(Refusal::GpuDependent));
+        assert_eq!(l.tainted(base + cap - 1, base + cap), Some(1));
+        assert_eq!(l.tainted(base + cap, base + 2 * cap), None);
+        let (far, fop) = reader_segment(base + cap + 0x1000, 0x10);
+        let got = l.push(&op_in(&far, &fop), &Mem, &Facts, &reqs, n);
+        assert!(got.is_ok(), "{got:?}");
+        l.preps.clear();
+        let (near, nop) = reader_segment(base + 0x1000, 0x10);
+        assert_eq!(l.push(&op_in(&near, &nop), &Mem, &Facts, &reqs, n), Err(Refusal::Upstream(1)));
+        // Carried into the next frame: 256 MiB, healed whole by a rendered writer through it.
+        l.begin_frame(1);
+        assert_eq!(l.carry_last.bytes, cap);
+        let (w, wop) = unbounded(false);
+        let got = l.push(&op_in(&w, &wop), &Mem, &Facts, &reqs, n);
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(l.carry_stats.healed_bytes, cap);
+        assert_eq!(l.tainted(base, base + cap), None);
     }
 
     /// Carried taint: a refused op's writes stay tainted across frame starts until a rendered op
