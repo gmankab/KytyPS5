@@ -201,7 +201,9 @@ spirvEmitterAlu.cpp:207-220; was a fused FMA); FMA results carry NoContraction.
   binding.
 - **Buffers** (spirvEmitterMemory.cpp:72-133, 314-342, 510-520, 2202-2237): MUBUF byte address
   `index * stride + offset + soffset + imm` (stride: the specialization's static stride, or the
-  run-time one from shader data; swizzle/ADD_TID are gaps), plus the binding offset with a wrap
+  run-time one from shader data; ADD_TID adds the guest lane to the index, the swizzle spreads
+  the element index over stride-sized rows of `1 << (index_stride + 3)` dwords with the soffset
+  outside), plus the binding offset with a wrap
   guard; every element is checked against the bound size (0 / no store / no atomic past it);
   scalar buffer reads add the offset per dword. Formatted loads/stores (`BufferLoadFormat` /
   `BufferStoreFormat`) decode the descriptor's (or TBUFFER's) format: uint/sint/unorm/snorm/
