@@ -31,7 +31,8 @@ use psvi_record::pipelines::PipelineSource;
 pub use device::{DeviceConfig, DeviceError, DeviceHalf, UnitReport, z16_stencil_format};
 pub use lower::{
     CarriedFrame, CarryStats, GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn,
-    PipelineDesc, PipelineRequests, Refusal, RegFacts, TaintCarry, Unit,
+    PageTableWrites, PipelineDesc, PipelineRequests, PtUnbounded, PtwStats, Refusal, RegFacts,
+    TaintCarry, Unit, page_table_writes_with,
 };
 pub use producer::{WaitBudget, WaitClass, WaitEnd, WaitMode, WaitStats};
 pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};

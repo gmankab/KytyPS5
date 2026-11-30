@@ -489,6 +489,105 @@ impl Default for LowerConfig {
     }
 }
 
+/// Why the page-table writes of an op cannot be bounded: a refused one taints all guest memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtUnbounded {
+    /// A written buffer whose V# the walk could not place (an implausible descriptor; resolve
+    /// records it as a page-table write with no range).
+    StrayDescriptor,
+    /// A stage that may write through the page table has no compiled module (its translation
+    /// is pending): whether and where it writes is not known.
+    NoModule,
+    /// The stage's module facts are not known to the lowering yet.
+    NoFacts,
+    /// The module writes through device addresses (ranges no walk names).
+    AddressWrites,
+}
+
+/// What an op may write through the page table (device addresses), beyond its bound buffers
+/// and images ([`Lowering::page_table_writes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTableWrites {
+    /// No page-table write access.
+    None,
+    /// Resolve marked page-table writes for want of facts (module not compiled at walk time,
+    /// call program), and every such stage's module is known not to write through device
+    /// addresses: the op's writes are its bound ranges.
+    Excluded,
+    Unbounded(PtUnbounded),
+}
+
+/// Refused ops with page-table write accesses by bound (cumulative): bounded ones tainted only
+/// their bound ranges, unbounded ones all guest memory (the old rule).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PtwStats {
+    pub bounded: u64,
+    pub stray: u64,
+    pub no_module: u64,
+    pub no_facts: u64,
+    pub address_writes: u64,
+}
+
+impl PtwStats {
+    pub fn unbounded(&self) -> u64 {
+        self.stray + self.no_module + self.no_facts + self.address_writes
+    }
+    fn count(&mut self, p: PageTableWrites) {
+        match p {
+            PageTableWrites::None => {}
+            PageTableWrites::Excluded => self.bounded += 1,
+            PageTableWrites::Unbounded(PtUnbounded::StrayDescriptor) => self.stray += 1,
+            PageTableWrites::Unbounded(PtUnbounded::NoModule) => self.no_module += 1,
+            PageTableWrites::Unbounded(PtUnbounded::NoFacts) => self.no_facts += 1,
+            PageTableWrites::Unbounded(PtUnbounded::AddressWrites) => self.address_writes += 1,
+        }
+    }
+}
+
+/// [`Lowering::page_table_writes`] with the facts lookup `addr_writes` (module id ->
+/// `has_address_writes`, `None`: unknown).
+///
+/// Resolve adds one range-less page-table access per stage whose page-table use is
+/// `ReadWrite`/`Unknown` (written for those) and one per written buffer whose V# it could not
+/// place. The latter writes somewhere no fact bounds, so more written page-table accesses than
+/// such stages means unbounded. Otherwise each such stage's module decides: compiled, known,
+/// and without address writes, the stage's writes are its bound buffers and images (the access
+/// list the program's plan classified, as for every rendered op).
+pub fn page_table_writes_with(
+    seg: &ResolvedSegment,
+    w: &ShaderWork,
+    addr_writes: impl Fn(u64) -> Option<bool>,
+) -> PageTableWrites {
+    use psvi_ir::resolved::{AccessUsage, PageTableUse};
+    let pt = seg
+        .op_accesses(w)
+        .iter()
+        .filter(|a| a.write && a.usage == AccessUsage::PageTable)
+        .count();
+    if pt == 0 {
+        return PageTableWrites::None;
+    }
+    let stages = w.stages.get(&seg.stages);
+    let writing: Vec<_> = stages
+        .iter()
+        .filter(|sb| matches!(sb.page_table, PageTableUse::ReadWrite | PageTableUse::Unknown))
+        .collect();
+    if pt > writing.len() {
+        return PageTableWrites::Unbounded(PtUnbounded::StrayDescriptor);
+    }
+    for sb in writing {
+        let Some(mid) = sb.module.module_id else {
+            return PageTableWrites::Unbounded(PtUnbounded::NoModule);
+        };
+        match addr_writes(mid) {
+            None => return PageTableWrites::Unbounded(PtUnbounded::NoFacts),
+            Some(true) => return PageTableWrites::Unbounded(PtUnbounded::AddressWrites),
+            Some(false) => {}
+        }
+    }
+    PageTableWrites::Excluded
+}
+
 /// Taint of refused ops (upstream-missing, transitive). The frame's taint is reset per frame;
 /// the carried taint ([`TaintCarry`]) uses the same sets across frames.
 #[derive(Default)]
@@ -671,6 +770,13 @@ pub struct Lowering {
     pub carry_stats: CarryStats,
     /// The carried taint at the last frame start.
     pub carry_last: CarriedFrame,
+    /// Refused page-table writers are bounded by their modules' facts
+    /// ([`Self::writes_anywhere`]; off, `PSVI_RENDER_PTW_BOUND=0` in the live entry: every one
+    /// taints all memory, the old rule; the counters classify either way).
+    pub ptw_bound: bool,
+    pub ptw_stats: PtwStats,
+    /// `has_address_writes` of the modules seen by [`Self::push`] (facts are immutable per id).
+    addr_writes: HashMap<u64, bool>,
     /// HTile addresses and depth/stencil planes seen at draws (persistent).
     metas: HashSet<u64>,
     planes: BTreeSet<(u64, u8)>,
@@ -1006,6 +1112,9 @@ impl Lowering {
             taint_carry: TaintCarry::Off,
             carry_stats: CarryStats::default(),
             carry_last: CarriedFrame::default(),
+            ptw_bound: true,
+            ptw_stats: PtwStats::default(),
+            addr_writes: HashMap::new(),
             metas: HashSet::new(),
             planes: BTreeSet::new(),
             meta_pending: HashSet::new(),
@@ -1457,6 +1566,43 @@ impl Lowering {
         true
     }
 
+    /// What op `w` of `seg` may write through the page table, from the module facts seen so
+    /// far ([`page_table_writes_with`]).
+    pub fn page_table_writes(&self, seg: &ResolvedSegment, w: &ShaderWork) -> PageTableWrites {
+        page_table_writes_with(seg, w, |m| self.addr_writes.get(&m).copied())
+    }
+
+    /// A refused op `w` of `seg` taints all guest memory: it has page-table write accesses and
+    /// they are unbounded (or [`Self::ptw_bound`] is off: the old rule).
+    pub fn writes_anywhere(&self, seg: &ResolvedSegment, w: &ShaderWork) -> bool {
+        match self.page_table_writes(seg, w) {
+            PageTableWrites::None => false,
+            PageTableWrites::Excluded => !self.ptw_bound,
+            PageTableWrites::Unbounded(_) => true,
+        }
+    }
+
+    /// Takes note of the address-write facts of the op's modules (only for ops with page-table
+    /// write accesses: the others need none). A module whose facts are missing is not noted
+    /// (they may arrive later).
+    fn note_addr_writes(&mut self, seg: &ResolvedSegment, w: &ShaderWork, modules: &dyn ModuleSource) {
+        let pt = seg
+            .op_accesses(w)
+            .iter()
+            .any(|a| a.write && a.usage == psvi_ir::resolved::AccessUsage::PageTable);
+        if !pt {
+            return;
+        }
+        for sb in w.stages.get(&seg.stages) {
+            if let Some(mid) = sb.module.module_id
+                && !self.addr_writes.contains_key(&mid)
+                && let Some(f) = modules.facts(mid)
+            {
+                self.addr_writes.insert(mid, f.has_address_writes);
+            }
+        }
+    }
+
     fn refuse(&mut self, op: &OpIn<'_>, w: Option<&ShaderWork>, r: Refusal) -> Refusal {
         if DIAG_LAST_REFUSAL_ON.load(std::sync::atomic::Ordering::Relaxed)
             && let Ok(mut g) = DIAG_LAST_REFUSAL.lock()
@@ -1472,8 +1618,12 @@ impl Lowering {
         // Identity is canonical (aliased guest memory: one physical page under several
         // addresses): taint by canonical pieces and canonical image bases.
         // The carried taint takes the same writes (page-table writes only when strict).
+        // Page-table writes taint all memory only when they are unbounded: a stage whose module
+        // is known not to write through device addresses writes only its bound ranges.
         if let Some(w) = w {
             let carry = self.taint_carry != TaintCarry::Off;
+            self.ptw_stats.count(self.page_table_writes(op.seg, w));
+            let anywhere = self.writes_anywhere(op.seg, w);
             let first = w.accesses.start as usize;
             for (i, a) in op.seg.op_accesses(w).iter().enumerate() {
                 if !a.write {
@@ -1481,6 +1631,9 @@ impl Lowering {
                 }
                 match a.usage {
                     psvi_ir::resolved::AccessUsage::PageTable => {
+                        if !anywhere {
+                            continue;
+                        }
                         self.taint.all = Some(op.tag);
                         if self.taint_carry == TaintCarry::Strict {
                             self.carried.all = Some(op.tag);
@@ -1695,6 +1848,7 @@ impl Lowering {
         let Some(w) = op.op.kind.shader_work().copied() else {
             return Err(Refusal::NotShaderWork);
         };
+        self.note_addr_writes(op.seg, &w, modules);
         if let Some(r) = op.op.safe {
             // A GPU-dependent walk is governed by the gpu_dependent policy below; every other
             // safe-lane reason of resolve refuses the op.
@@ -5253,6 +5407,137 @@ mod tests {
             assert_eq!(l.carry_last.all, mode == TaintCarry::Strict);
             assert_eq!(l.carry_stats.page_table_dropped, u64::from(mode != TaintCarry::Strict));
         }
+    }
+
+    /// [`Facts`] with address writes.
+    struct AddrFacts;
+    impl ModuleSource for AddrFacts {
+        fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+            let mut f = Arc::unwrap_or_clone(Facts.facts(id)?);
+            f.has_address_writes = true;
+            Some(Arc::new(f))
+        }
+    }
+
+    /// A refused (GPU-dependent) dispatch writing 0x2000..0x2100 through its V# whose stage
+    /// resolve marked as a page-table writer (`page_table`; the stage-level range-less access).
+    fn pt_writer_segment(module: Option<u64>, page_table: PageTableUse) -> (ResolvedSegment, Op) {
+        let (mut s, op) = dispatch_segment(true, false);
+        s.stages[0].page_table = page_table;
+        s.stages[0].module.module_id = module;
+        s.accesses.push(GuestAccess {
+            range: GuestRange::default(),
+            read: true,
+            write: true,
+            usage: psvi_ir::resolved::AccessUsage::PageTable,
+            stages: shader::COMPUTE,
+            host_only: false,
+            image: None,
+        });
+        if let ResolvedKind::Dispatch(w) = &mut s.ops[0].kind {
+            w.accesses = Span32::new(0, 2);
+        }
+        (s, op)
+    }
+
+    /// (a) A refused page-table writer whose module is known not to write through device
+    /// addresses taints only its bound range: a reader of other memory renders; (b) a reader
+    /// of the tainted range is refused.
+    #[test]
+    fn bounded_page_table_writer_taints_its_ranges_only() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (other, oop) = reader_segment(0x9000, 0x10);
+        let (hit, hop) = reader_segment(0x20f0, 0x20);
+        for pt in [PageTableUse::Unknown, PageTableUse::ReadWrite] {
+            let (s, op) = pt_writer_segment(Some(9), pt);
+            let mut l = Lowering::new(LowerConfig::default());
+            l.begin_frame(0);
+            assert_eq!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n), Err(Refusal::GpuDependent));
+            assert_eq!(l.ptw_stats, PtwStats { bounded: 1, ..Default::default() });
+            assert_eq!(l.page_table_writes(&s, s.ops[0].kind.shader_work().unwrap()), PageTableWrites::Excluded);
+            assert_eq!(l.tainted(0x9000, 0x9010), None);
+            assert_eq!(l.tainted(0x2000, 0x2001), Some(1));
+            let got = l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n);
+            assert!(got.is_ok(), "{got:?}");
+            l.preps.clear();
+            assert_eq!(l.push(&op_in(&hit, &hop), &Mem, &Facts, &reqs, n), Err(Refusal::Upstream(1)));
+        }
+    }
+
+    /// (c) Unbounded page-table writes keep the old rule (all memory tainted) and are counted
+    /// by cause: address writes, no module, no facts, a stray descriptor; with the bound off a
+    /// bounded writer taints all memory too (and is still counted as bounded).
+    #[test]
+    fn unbounded_page_table_writer_taints_all_memory() {
+        struct NoFacts;
+        impl ModuleSource for NoFacts {
+            fn facts(&self, _: u64) -> Option<Arc<BindFacts>> {
+                None
+            }
+        }
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (other, oop) = reader_segment(0x9000, 0x10);
+        let (addr, aop) = pt_writer_segment(Some(9), PageTableUse::ReadWrite);
+        let (nomod, nop) = pt_writer_segment(None, PageTableUse::Unknown);
+        let (nofacts, fop) = pt_writer_segment(Some(9), PageTableUse::Unknown);
+        // A range-less written access beside a stage without page-table writes: a V# the walk
+        // could not place.
+        let (stray, sop) = pt_writer_segment(Some(9), PageTableUse::None);
+        let cases: [(&ResolvedSegment, &Op, &dyn ModuleSource, PtwStats); 4] = [
+            (&addr, &aop, &AddrFacts, PtwStats { address_writes: 1, ..Default::default() }),
+            (&nomod, &nop, &Facts, PtwStats { no_module: 1, ..Default::default() }),
+            (&nofacts, &fop, &NoFacts, PtwStats { no_facts: 1, ..Default::default() }),
+            (&stray, &sop, &Facts, PtwStats { stray: 1, ..Default::default() }),
+        ];
+        for (s, op, facts, stats) in cases {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.begin_frame(0);
+            assert!(l.push(&op_in(s, op), &Mem, facts, &reqs, n).is_err());
+            assert_eq!(l.ptw_stats, stats);
+            assert_eq!(l.ptw_stats.unbounded(), 1);
+            assert_eq!(l.tainted(0x9000, 0x9010), Some(1));
+            assert_eq!(l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n), Err(Refusal::Upstream(1)));
+        }
+        let (s, op) = pt_writer_segment(Some(9), PageTableUse::Unknown);
+        let mut l = Lowering::new(LowerConfig::default());
+        l.ptw_bound = false;
+        l.begin_frame(0);
+        assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+        assert_eq!(l.ptw_stats.bounded, 1);
+        assert_eq!(l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n), Err(Refusal::Upstream(1)));
+    }
+
+    /// (d) Carried taint respects the same bound: a bounded refused page-table writer carries
+    /// only its ranges (even under `strict`), an unbounded one carries all memory under
+    /// `strict` as before.
+    #[test]
+    fn carried_taint_respects_the_page_table_bound() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (other, oop) = reader_segment(0x9000, 0x10);
+        let (hit, hop) = reader_segment(0x2000, 0x10);
+        let (s, op) = pt_writer_segment(Some(9), PageTableUse::Unknown);
+        for mode in [TaintCarry::Refuse, TaintCarry::Strict] {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.taint_carry = mode;
+            l.begin_frame(0);
+            assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
+            l.begin_frame(1);
+            assert_eq!(l.carry_last, CarriedFrame { ranges: 1, bytes: 0x100, images: 0, all: false });
+            let got = l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n);
+            assert!(got.is_ok(), "{mode:?}: {got:?}");
+            l.preps.clear();
+            assert_eq!(l.push(&op_in(&hit, &hop), &Mem, &Facts, &reqs, n), Err(Refusal::Carried(1)));
+        }
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Strict;
+        l.begin_frame(0);
+        assert!(l.push(&op_in(&s, &op), &Mem, &AddrFacts, &reqs, n).is_err());
+        l.begin_frame(1);
+        assert!(l.carry_last.all);
+        assert_eq!(l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n), Err(Refusal::Carried(1)));
     }
 
     #[test]

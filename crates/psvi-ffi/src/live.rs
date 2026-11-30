@@ -1326,6 +1326,9 @@ impl<'s> LiveRender<'s> {
         // (PSVI_RENDER_TAINT_CARRY: 1 default, 0 observe only, strict, off = per frame).
         renderer.lower.taint_carry =
             psvi_backend::render::TaintCarry::parse(std::env::var("PSVI_RENDER_TAINT_CARRY").ok().as_deref())?;
+        // A refused op with page-table write accesses taints all memory only when its modules
+        // may write through device addresses (or are not known); `0`: always (the old rule).
+        renderer.lower.ptw_bound = std::env::var("PSVI_RENDER_PTW_BOUND").map_or(true, |v| v.trim() != "0");
         // PSVI_RENDER_INDIRECT_CAP (default 2^22, 0 = global caps only): every guarded indirect
         // record (draw elements, groups) is clamped to it while scenes are new.
         renderer.lower.indirect_cap = match std::env::var("PSVI_RENDER_INDIRECT_CAP").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -2708,7 +2711,7 @@ impl<'s> LiveRender<'s> {
         };
         if !rendered && self.capture_assist.is_some() {
             let mut ranges = Vec::new();
-            let all = op_writes(seg, w, &mut ranges);
+            let all = op_writes(seg, w, &mut ranges) && self.renderer.lower.writes_anywhere(seg, w);
             let mut kept = Vec::new();
             for (a, b) in ranges {
                 if b - a > (32 << 20) || !self.assist_provide(a, b) {
@@ -2757,7 +2760,7 @@ impl<'s> LiveRender<'s> {
             let n = self.rendered_writes.len() - self.rendered_seq.len();
             self.rendered_seq
                 .extend(std::iter::repeat_n(self.write_seq, n));
-        } else if op_writes(seg, w, &mut self.unrendered) {
+        } else if op_writes(seg, w, &mut self.unrendered) && self.renderer.lower.writes_anywhere(seg, w) {
             // PSVI_DIAG_PTW=1: the frame's first page-table writer that did not render, and why
             // (from then on every GPU-written piece of the frame is refused under defer).
             if !self.unrendered_all
@@ -3558,7 +3561,7 @@ impl RenderSide for LiveRender<'_> {
             for o in &resolved.ops {
                 if let Some(w) = o.kind.shader_work() {
                     let mut r = Vec::new();
-                    let all = op_writes(&resolved, w, &mut r);
+                    let all = op_writes(&resolved, w, &mut r) && self.renderer.lower.writes_anywhere(&resolved, w);
                     self.seg_writers.push(o.id.op, r, all);
                 }
             }
@@ -4068,6 +4071,22 @@ impl RenderSide for LiveRender<'_> {
             )
         };
         let line = self.taint_carry_report(line);
+        let line = {
+            // Refused ops with page-table write accesses (cumulative): bounded by their modules'
+            // facts (only their bound ranges tainted) / unbounded (all memory tainted) by cause.
+            let lw = &self.renderer.lower;
+            let p = &lw.ptw_stats;
+            format!(
+                "{line} | ptw_refused bound={} bounded={} unbounded={} stray={} no_module={} no_facts={} addr_writes={}",
+                if lw.ptw_bound { "on" } else { "off" },
+                p.bounded,
+                p.unbounded(),
+                p.stray,
+                p.no_module,
+                p.no_facts,
+                p.address_writes,
+            )
+        };
         let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));
         let line = if self.pipes.mode == WaitMode::Off {
             line
