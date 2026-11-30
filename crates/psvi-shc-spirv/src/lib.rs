@@ -3252,10 +3252,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 AtomicOp::Or => op::ATOMIC_OR,
                                 AtomicOp::Xor => op::ATOMIC_XOR,
                                 AtomicOp::CmpSwap => op::ATOMIC_COMPARE_EXCHANGE,
+                                AtomicOp::Inc => op::ATOMIC_I_INCREMENT,
+                                AtomicOp::Dec => op::ATOMIC_I_DECREMENT,
                                 other => return Err(SafeReason::SpirvEmit(format!("LDS atomic {other:?} has no lowering"))),
                             };
                         let id = b.alloc_id();
-                        if spv_op == op::ATOMIC_COMPARE_EXCHANGE {
+                        if spv_op == op::ATOMIC_I_INCREMENT || spv_op == op::ATOMIC_I_DECREMENT {
+                            SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, ptr, c2, c0]);
+                        } else if spv_op == op::ATOMIC_COMPARE_EXCHANGE {
                             // SHCWAVE: DS_CMPST (was emitted as OpAtomicIAdd): Value = new data,
                             // Comparator = compare (reference Memory.cpp:1099-1102)
                             let cmp = compare.map_or(c0, |c| get(c, &val_map));

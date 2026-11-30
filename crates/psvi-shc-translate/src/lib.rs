@@ -6543,7 +6543,11 @@ impl Translator<'_> {
             | Opcode::DsOrB32
             | Opcode::DsOrRtnB32
             | Opcode::DsXorB32
-            | Opcode::DsXorRtnB32 => {
+            | Opcode::DsXorRtnB32
+            | Opcode::DsIncU32
+            | Opcode::DsIncRtnU32
+            | Opcode::DsDecU32
+            | Opcode::DsDecRtnU32 => {
                 self.ir.resources.uses_shared_memory = true;
                 let addr = self.read_u32(&inst.src0);
                 let off = self.const_u32(inst.offset);
@@ -6560,6 +6564,8 @@ impl Translator<'_> {
                     Opcode::DsMaxI32 | Opcode::DsMaxRtnI32 => AtomicOp::SMax,
                     Opcode::DsAndB32 | Opcode::DsAndRtnB32 => AtomicOp::And,
                     Opcode::DsOrB32 | Opcode::DsOrRtnB32 => AtomicOp::Or,
+                    Opcode::DsIncU32 | Opcode::DsIncRtnU32 => AtomicOp::Inc,
+                    Opcode::DsDecU32 | Opcode::DsDecRtnU32 => AtomicOp::Dec,
                     _ => AtomicOp::Xor,
                 };
                 let old = self.ir.emit(
@@ -6584,6 +6590,8 @@ impl Translator<'_> {
                         | Opcode::DsAndRtnB32
                         | Opcode::DsOrRtnB32
                         | Opcode::DsXorRtnB32
+                        | Opcode::DsIncRtnU32
+                        | Opcode::DsDecRtnU32
                 ) {
                     self.write_operand(&inst.dst, old);
                 }

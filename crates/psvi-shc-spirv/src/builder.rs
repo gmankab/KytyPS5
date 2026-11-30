@@ -121,6 +121,8 @@ pub mod op {
     pub const BIT_FIELD_INSERT: u16 = 201;
     pub const U_MUL_EXTENDED: u16 = 151;
     pub const S_MUL_EXTENDED: u16 = 152;
+    pub const ATOMIC_I_INCREMENT: u16 = 232;
+    pub const ATOMIC_I_DECREMENT: u16 = 233;
     pub const ATOMIC_I_ADD: u16 = 234;
     pub const ATOMIC_I_SUB: u16 = 235;
     pub const ATOMIC_S_MIN: u16 = 236;

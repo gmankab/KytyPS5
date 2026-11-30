@@ -24,6 +24,10 @@ pub enum AtomicOp {
     Xor,
     FMin,
     FMax,
+    /// OpAtomicIIncrement (SharedAtomicInc32, spirvEmitterMemory.cpp:2376-2380): takes no value.
+    Inc,
+    /// OpAtomicIDecrement.
+    Dec,
 }
 
 /// How a shader resource descriptor is obtained from guest user data / SRT.

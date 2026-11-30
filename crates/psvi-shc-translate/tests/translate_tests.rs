@@ -660,3 +660,48 @@ fn f16_convert_fma_and_dot2_lower_per_reference() {
     let inserts = ops.iter().filter(|o| matches!(o, IrOp::BitFieldInsert { .. })).count();
     assert_eq!(inserts, 7, "half-preserving writes: 2 cvt->f16, 2 cvt->int, 3 fma");
 }
+
+/// shc-ds-inc-dec: DS_INC/DEC_U32 (and RTN) become shared Inc/Dec atomics; only RTN writes a result.
+#[test]
+fn ds_inc_dec_translate_to_shared_atomics() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    use psvi_shc_ir::AtomicOp;
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Ds;
+        i.dst = vgpr(10);
+        i.src0 = vgpr(1);
+        i.src1 = vgpr(2);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::DsIncU32, 0),
+            inst(Opcode::DsIncRtnU32, 8),
+            inst(Opcode::DsDecU32, 16),
+            inst(Opcode::DsDecRtnU32, 24),
+            end,
+        ],
+        decoded_words: 8,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0xd5, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    let n = |want: AtomicOp| ops.iter().filter(|o| matches!(o, IrOp::SharedAtomic { op, .. } if *op == want)).count();
+    assert_eq!(n(AtomicOp::Inc), 2);
+    assert_eq!(n(AtomicOp::Dec), 2);
+    assert!(ir.resources.uses_shared_memory);
+}

@@ -1900,3 +1900,28 @@ fn subword_raw_store_cas_merges() {
     assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&0xff)), "the byte mask constant 0xff is materialized");
     assert!(is.iter().any(|(op, _)| *op == 194), "the mask shifts by the in-dword position");
 }
+
+/// DS_INC_U32 / DS_DEC_U32 lower to OpAtomicIIncrement / OpAtomicIDecrement at workgroup scope
+/// (SharedAtomicInc32/Dec32, spirvEmitterMemory.cpp:2376-2380), which carry no value operand.
+#[test]
+fn lds_inc_dec_use_atomic_increment_decrement() {
+    use psvi_shc_ir::{AtomicOp, IrOp, IrProgram, IrType, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x54, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_shared_memory = true;
+    ir.resources.shared_memory_bytes = 256;
+    let bb = ir.add_block();
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset: off, op: AtomicOp::Inc, value: one, compare: None });
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset: off, op: AtomicOp::Dec, value: one, compare: None });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    let inc: Vec<_> = is.iter().filter(|(op, _)| *op == 232).collect();
+    let dec: Vec<_> = is.iter().filter(|(op, _)| *op == 233).collect();
+    assert_eq!(inc.len(), 1, "one OpAtomicIIncrement");
+    assert_eq!(dec.len(), 1, "one OpAtomicIDecrement");
+    assert_eq!(inc[0].1.len(), 5, "result type, id, pointer, scope, semantics - no value");
+    assert_eq!(dec[0].1.len(), 5);
+}
