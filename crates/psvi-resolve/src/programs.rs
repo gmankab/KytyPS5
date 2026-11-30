@@ -1023,9 +1023,22 @@ impl Programs {
                 .and_then(|m| module_facts(&m))
         };
         match self.layouts.get(&module_id) {
-            Some(cell) => *cell.get_or_init(load),
+            // A recipe lists the id but the store may lack the module: then the live emission
+            // has it (the cached store answer stays `None`, the store read does not change).
+            Some(cell) => cell.get_or_init(load).or_else(|| self.live.facts(module_id)),
             None => self.live.facts(module_id).or_else(load),
         }
+    }
+
+    /// Where module `module_id` is known from (diagnostics for modules without facts): listed
+    /// by a recipe, present in the store, emitted live.
+    pub fn facts_origin(&self, module_id: u64) -> String {
+        format!(
+            "recipe-listed={} in-store={} live-emitted={}",
+            self.layouts.contains_key(&module_id),
+            self.store.find_module(module_id).is_ok(),
+            self.live.facts(module_id).is_some()
+        )
     }
 
     /// The live program of a key neither store nor recipes know (translated on first use by

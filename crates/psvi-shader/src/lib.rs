@@ -203,6 +203,26 @@ pub fn init(ballot_guards_default: bool, quiet_log: bool) -> Result<()> {
     check(unsafe { sys::kyty_shader_init(&o) }, None)
 }
 
+/// The emulator's memory-walk loop limit (`Spirv::EmulatorWalkLoopIterationLimit`).
+pub const EMULATOR_WALK_LOOP_LIMIT: u32 = sys::walk_limit::EMULATOR;
+
+/// Sets the translator's memory-walk loop limit default as the emulator does at device creation
+/// ([`EMULATOR_WALK_LOOP_LIMIT`]; the library's own default is 0, and `KYTY_SHADER_WALK_LIMIT`
+/// still overrides both). A process translating for the emulator's shader store must call it
+/// before the first translation: the limit is a constant in modules with a walk loop and part of
+/// the store's keyed stamp. `Err(Unsupported)` when the bundle has no such setter.
+pub fn set_walk_loop_limit_default(limit: u32) -> Result<()> {
+    need_lib()?;
+    if !sys::walk_limit::AVAILABLE {
+        return Err(Error::Library {
+            status: Status::Unsupported,
+            message: "the translator bundle has no SetWalkLoopIterationLimitDefault".into(),
+        });
+    }
+    sys::walk_limit::set_default(limit);
+    Ok(())
+}
+
 /// The translator's default host profile.
 pub fn default_profile() -> HostProfile {
     // SAFETY: no arguments, returns by value, thread-safe.

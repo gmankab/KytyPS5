@@ -78,7 +78,7 @@ use psvi_resolve::derive::ShaderMapping;
 use psvi_resolve::programs::Programs;
 use psvi_resolve::stage::ResolveStage;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -266,7 +266,7 @@ struct PipeState {
     /// Per key: requested as needed now (an up-front request of a skippable op is not).
     needed_now: Vec<bool>,
     not_ready_at_lower: u64,
-    failed_seen: std::collections::HashSet<u64>,
+    failed_seen: HashSet<u64>,
     budget: WaitBudget,
     /// The op being lowered.
     op_wait: OpWait,
@@ -939,6 +939,9 @@ pub struct LiveRender<'s> {
     intake: Arc<Intake>,
     mem: Arc<LiveMemory>,
     log: HostLog,
+    /// Module ids of page-table writing stages whose facts were unknown, logged once each
+    /// (capped; the `no_facts` refusals' modules).
+    facts_unknown_logged: HashSet<u64>,
     cfg: RenderConfig,
     resolve: ResolveStage<'s>,
     renderer: Renderer<'s>,
@@ -1442,6 +1445,7 @@ impl<'s> LiveRender<'s> {
             intake,
             mem,
             log,
+            facts_unknown_logged: HashSet::new(),
             resolve,
             renderer,
             facts: StoreFacts {
@@ -2712,12 +2716,27 @@ impl<'s> LiveRender<'s> {
         }
         let extra = &self.facts.extra;
         let programs = self.resolve.programs();
+        let unknown = RefCell::new(Vec::new());
         self.renderer.lower.note_module_facts(seg, w, |id| {
             if let Some(f) = extra.borrow().get(&id) {
                 return Some(f.has_address_writes);
             }
-            programs.facts(id).map(|f| f.address_writes)
+            let f = programs.facts(id).map(|f| f.address_writes);
+            if f.is_none() {
+                unknown.borrow_mut().push(id);
+            }
+            f
         });
+        // The first unknown ids (the `no_facts` page-table writers' modules) with where they
+        // are known from.
+        for id in unknown.into_inner() {
+            if self.facts_unknown_logged.len() < 24 && self.facts_unknown_logged.insert(id) {
+                self.log.line(&format!(
+                    "PSVI-RENDER: no facts for module {id:#018x}: {}",
+                    self.resolve.programs().facts_origin(id)
+                ));
+            }
+        }
     }
 
     /// Serves the op's live-translated modules to the store compiler (idempotent); Err (the
@@ -4618,6 +4637,10 @@ pub fn with_live<R>(
     // Ballot guards in live translations as the reference sets them for this driver.
     let ballot_guards = crate::hostfacts::ballot_guards_default(ctx);
     psvi_shader::init(ballot_guards, true).map_err(|e| format!("translator init: {e:?}"))?;
+    // The memory-walk guard as the emulator sets it at device creation: PSVI's copy of the
+    // translator otherwise keeps the library default (0), so its live modules lack the guard and
+    // its keyed stamp differs from the store's (live translations were never written back).
+    let walk_limit = psvi_shader::set_walk_loop_limit_default(psvi_shader::EMULATOR_WALK_LOOP_LIMIT);
     let mut programs = Programs::open(&rc.store).map_err(|e| format!("shader store: {e}"))?;
     // Live translations off the resolving thread: the title cannot wait for them (its GPU
     // watchdog ends it after about 30 s without GPU progress); a stage whose program or module
@@ -4639,6 +4662,15 @@ pub fn with_live<R>(
         if programs.live_translate { "on" } else { "off" },
         programs.live().background_threads()
     ));
+    log.line(&match walk_limit {
+        Ok(()) => format!(
+            "PSVI-RENDER: translator walk-loop limit default {} (as the emulator's)",
+            psvi_shader::EMULATOR_WALK_LOOP_LIMIT
+        ),
+        Err(e) => format!(
+            "PSVI-RENDER: WARNING: translator walk-loop limit not set ({e}): live modules differ from the emulator's"
+        ),
+    });
     // The walk cache (lowered walk programs; first sights without the C plan load) is built
     // from the plans loaded live and written beside the store (PSVI_WALK_CACHE_BUILD=0: off).
     programs.start_walk_cache_build();
