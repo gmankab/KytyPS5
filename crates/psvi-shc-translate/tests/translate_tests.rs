@@ -1246,3 +1246,41 @@ fn buffer_atomic64_x2_translate() {
         assert!(extracts >= 2, "{opcode:?}: the result pair is extracted, got {extracts}");
     }
 }
+
+/// BUFFER_ATOMIC_FMIN/FMAX translate to float min/max buffer atomics
+/// (BufferAtomicFMin32/FMax32, Memory.cpp:1056-1059), glc writes the old dword back.
+#[test]
+fn buffer_atomic_fminmax_translate() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+    use psvi_shc_ir::AtomicOp;
+    let op = |kind: OperandKind, reg: u32| {
+        let mut o = Operand::default();
+        o.kind = kind;
+        o.reg = reg;
+        o
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    for (opcode, want) in [(Opcode::BufferAtomicFmin, AtomicOp::FMin), (Opcode::BufferAtomicFmax, AtomicOp::FMax)] {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.dst = op(OperandKind::Vgpr, 4);
+        i.src1 = op(OperandKind::Sgpr, 8);
+        i.glc = true;
+        let program = Program { instructions: vec![i, end.clone()], ..Program::default() };
+        let ir = translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabce, run_optimizations: false, ..TranslateConfig::default() },
+        )
+        .unwrap_or_else(|e| panic!("{opcode:?} translates: {e:?}"));
+        let atomics: Vec<AtomicOp> = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|x| if let IrOp::BufferAtomic { op, .. } = x.op { Some(op) } else { None })
+            .collect();
+        assert_eq!(atomics, vec![want], "{opcode:?}");
+    }
+}

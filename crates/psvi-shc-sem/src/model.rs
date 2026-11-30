@@ -32,6 +32,23 @@ pub fn fminmax(lhs: u32, rhs: u32, max: bool) -> u32 {
     if keep { lhs } else { rhs }
 }
 
+/// BUFFER_ATOMIC_FMIN / FMAX and IMAGE_ATOMIC_FMIN / FMAX: the value stored over `old`
+/// (EmitFloatAtomicReplacement, spirvEmitterMemoryHelpers.cpp:866-888; FloatOrderKey :854-862;
+/// EmitClassifyF32Bits spirvEmitterAluHelpers.cpp:19-24): a NaN on either side or two zeros keep
+/// `old`, otherwise the sign-magnitude key decides.
+pub fn float_atomic_fminmax(old: u32, src: u32, max: bool) -> u32 {
+    let class = |bits: u32| {
+        let abs = bits & 0x7fff_ffff;
+        let key = if bits & 0x8000_0000 != 0 { !bits } else { bits ^ 0x8000_0000 };
+        (abs > 0x7f80_0000, abs == 0, key)
+    };
+    let (o_nan, o_zero, o_key) = class(old);
+    let (s_nan, s_zero, s_key) = class(src);
+    let unordered = s_nan || o_nan || (s_zero && o_zero);
+    let take = if max { s_key > o_key } else { s_key < o_key };
+    if !unordered && take { src } else { old }
+}
+
 /// DS_MIN_F32 / DS_MAX_F32: the value stored over `old` (EmitDsFloatAtomicReplacement,
 /// spirvEmitterMemoryHelpers.cpp:890-927; FloatOrderKey :854-862).
 pub fn ds_fminmax(old: u32, src: u32, max: bool) -> u32 {

@@ -385,6 +385,46 @@ pub fn cases() -> Vec<Case> {
         .want(Expect::Mem(BUF, data[0]))
         .want(Expect::Mem(BUF + 4, bufd[1])));
 
+    // BUFFER_ATOMIC_FMIN / FMAX (BufferAtomicFMin32/FMax32, Memory.cpp:1056-1059): a
+    // compare-exchange loop storing EmitFloatAtomicReplacement (spirvEmitterMemoryHelpers.cpp:866-888):
+    // a NaN on either side or +0/-0 against +-0 keep the old dword; otherwise the
+    // sign-magnitude key (FloatOrderKey :854-862) orders, so a positive denormal is above +0.
+    // Lane l updates dword l with pair l % 8; expected values are written out per pair.
+    {
+        let fa = "frontend/translate/Memory.cpp:1056-1059, backend/spirv/spirvEmitterMemory.cpp:2134-2141";
+        let (nan, pz, nz, den, pinf, ninf) = (0x7fc0_0000u32, 0u32, 0x8000_0000u32, 1u32, 0x7f80_0000u32, 0xff80_0000u32);
+        let f = |x: f32| x.to_bits();
+        // (old, src, min result, max result)
+        let pairs: [(u32, u32, u32, u32); 8] = [
+            (f(2.0), f(-1.0), f(-1.0), f(2.0)),
+            (f(-3.0), f(-0.5), f(-3.0), f(-0.5)),
+            (f(1.0), nan, f(1.0), f(1.0)),
+            (nan, f(1.0), nan, nan),
+            (pz, nz, pz, pz),
+            (nz, pz, nz, nz),
+            (den, pz, pz, den),
+            (ninf, pinf, ninf, pinf),
+        ];
+        for (n, op, max) in [("buffer_atomic_fmin", "BufferAtomicFmin", false), ("buffer_atomic_fmax", "BufferAtomicFmax", true)] {
+            let olds: Vec<u32> = (0..256).map(|i| pairs[i % 8].0).collect();
+            let srcs: Vec<u32> = (0..LANES).map(|l| pairs[l % 8].1).collect();
+            let mut c = with_vsharp(
+                Case::new(format!("{n} glc returns old"), Class::Buffer, op, fa)
+                    .mem(BUF, olds.clone())
+                    .asm_s(vec![format!("{n} v1, v2, s[4:7], 0 offen glc")])
+                    .vin(1, srcs)
+                    .vin(2, addr4.clone()),
+                4,
+                vs,
+            )
+            .want(Expect::Vgpr(1, olds[..LANES].to_vec(), Cmp::Exact));
+            for (l, p) in pairs.iter().enumerate() {
+                c = c.want(Expect::Mem(BUF + 4 * l as u64, if max { p.3 } else { p.2 }));
+            }
+            v.push(c);
+        }
+    }
+
     // ---- global / flat ----
     let gl = "frontend/translate/Memory.cpp (FLAT/GLOBAL: 64-bit address in v[n:n+1] (or saddr + v offset) + signed imm offset)";
     let lo: Vec<u32> = (0..LANES as u64).map(|l| (BUF + l * 4) as u32).collect();
