@@ -771,73 +771,57 @@ impl HeapDevice {
                 continue;
             }
             let tf = Instant::now();
-            let mut parts: Vec<(Vec<u8>, Region)> = Vec::new();
-            let mut linear_first = false;
+            // The bytes to stage: borrowed from the image (no copy), or a guest surface read
+            // now and detiled straight into the staging mapping below.
+            let mut parts: Vec<(&[u8], Region)> = Vec::new();
+            let mut guest: Option<(psvi_detile::SurfaceLayout, Vec<u8>)> = None;
+            let whole = Region {
+                arena_offset: 0,
+                mip: 0,
+                layer: 0,
+                layers: 0,
+                extent: [0; 3],
+            };
             match d {
                 Deferred::Guest { key, floor } => {
-                    let r = (|| -> Result<Vec<u8>, String> {
+                    let r = (|| -> Result<(psvi_detile::SurfaceLayout, Vec<u8>), String> {
                         let desc =
                             psvi_cache::textures::surface_of(key).map_err(|x| x.to_string())?;
                         let layout =
                             psvi_detile::surface_layout(&desc).map_err(|x| x.to_string())?;
-                        let (guest, _) = psvi_cache::textures::read_resident(
+                        let (bytes, _) = psvi_cache::textures::read_resident(
                             &layout,
                             key.address,
                             *floor,
                             |a, o| mem.read(a, o),
                         )?;
-                        let mut linear = vec![0u8; layout.linear().size as usize];
-                        psvi_detile::CpuDetiler::default()
-                            .detile(&layout, &guest, &mut linear)
-                            .map_err(|x| x.to_string())?;
-                        Ok(linear)
+                        Ok((layout, bytes))
                     })();
                     match r {
-                        Ok(l) => {
-                            linear_first = true;
-                            parts.push((
-                                l,
-                                Region {
-                                    arena_offset: 0,
-                                    mip: 0,
-                                    layer: 0,
-                                    layers: 0,
-                                    extent: [0; 3],
-                                },
-                            ));
-                        }
-                        Err(why) => {
-                            failed.push((i, t.address, why));
-                        }
+                        Ok(g) => guest = Some(g),
+                        Err(why) => failed.push((i, t.address, why)),
                     }
                 }
                 Deferred::Bytes(blobs) => {
                     for (g, b) in blobs {
-                        parts.push((b.clone(), *g));
+                        parts.push((&b[..], *g));
                     }
                 }
-                Deferred::Linear(l) => {
-                    linear_first = true;
-                    parts.push((
-                        l.clone(),
-                        Region {
-                            arena_offset: 0,
-                            mip: 0,
-                            layer: 0,
-                            layers: 0,
-                            extent: [0; 3],
-                        },
-                    ));
-                }
+                Deferred::Linear(l) => parts.push((&l[..], whole)),
             }
-            let total: u64 = parts.iter().map(|(b, _)| b.len() as u64).sum();
+            let linear_first = guest.is_some() || matches!(d, Deferred::Linear(_));
+            let total: u64 = match &guest {
+                Some((layout, _)) => layout.linear().size,
+                None => parts.iter().map(|(b, _)| b.len() as u64).sum(),
+            };
+            let nparts = if guest.is_some() { 1 } else { parts.len() as u64 };
             fill_ns += tf.elapsed().as_nanos() as u64;
             if total == 0 || failed.last().is_some_and(|f| f.0 == i) {
                 // Transitioned only (the element reads null).
                 pending.push((i, Vec::new()));
                 continue;
             }
-            let need = total.next_multiple_of(256) + 16 * parts.len() as u64;
+            let need = total.next_multiple_of(256) + 16 * nparts;
             left = left.saturating_sub(deferred_bytes(t));
             if fill + need > staging.as_ref().map_or(0, Buffer::size) {
                 flush(&staging, &mut pending, &mut fill)?;
@@ -869,14 +853,21 @@ impl HeapDevice {
             let st = staging.as_mut().expect("staging");
             let mut regions = Vec::new();
             let mut off = fill;
-            if linear_first {
-                let (b, _) = &parts[0];
-                st.write(off, b)
-                    .map_err(|x| e("staging write", x.to_string()))?;
-                let base = off;
-                for g in &t.regions {
-                    regions.push(region(t, base + g.arena_offset, g));
+            if let Some((layout, bytes)) = &guest {
+                let dst = st
+                    .mapped_mut(off, total)
+                    .map_err(|x| e("staging mapping", x.to_string()))?;
+                if let Err(x) = psvi_detile::CpuDetiler::default().detile(layout, bytes, dst) {
+                    failed.push((i, t.address, x.to_string()));
+                    pending.push((i, Vec::new()));
+                    fill_ns += tw.elapsed().as_nanos() as u64;
+                    continue;
                 }
+                st.flush_range(off, total)
+                    .map_err(|x| e("staging flush", x.to_string()))?;
+            } else if linear_first {
+                st.write(off, parts[0].0)
+                    .map_err(|x| e("staging write", x.to_string()))?;
             } else {
                 for (b, g) in &parts {
                     st.write(off, b)
@@ -886,6 +877,9 @@ impl HeapDevice {
                 }
             }
             if linear_first {
+                for g in &t.regions {
+                    regions.push(region(t, off + g.arena_offset, g));
+                }
                 off += total;
             }
             fill = off.next_multiple_of(256);

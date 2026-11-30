@@ -4164,7 +4164,7 @@ impl RenderSide for LiveRender<'_> {
             let lg = self.last_upload.1;
             let ms = |ns: u64| ns as f64 / 1e6 / flips;
             format!(
-                "{line} | texcache_upload ms/flip setup={:.2} sync={:.2} create={:.2} alloc={:.2} fill={:.2} submit={:.2} submit_gc={:.2} gc_objects={} images={} kib={} chunks={} staging_allocs={} staging_mib={}",
+                "{line} | texcache_upload ms/flip setup={:.2} sync={:.2} create={:.2} alloc={:.2} fill={:.2} submit={:.2} submit_gc={:.2} gc_objects={} images={} kib={} chunks={} staging_allocs={} staging_mib={} guest_mib(identity={} linear={} detiled={})",
                 ms(rs.setup_ns - lr.setup_ns),
                 ms(u.upload_ns),
                 ms(u.create_ns),
@@ -4178,6 +4178,9 @@ impl RenderSide for LiveRender<'_> {
                 u.upload_chunks,
                 u.staging_allocs,
                 self.renderer.device.as_ref().map_or(0, |d| d.cache.staging_bytes() >> 20),
+                self.renderer.lower.cache.identity_bytes >> 20,
+                self.renderer.lower.cache.linear_bytes >> 20,
+                self.renderer.lower.cache.detiled_bytes >> 20,
             )
         };
         self.last_upload = up;
@@ -4211,6 +4214,11 @@ impl RenderSide for LiveRender<'_> {
                 "vram_bytes": d.cache.vram_bytes,
                 "host_bytes": d.cache.host_bytes,
             })),
+            "texture_cache_guest_bytes": {
+                "identity": self.renderer.lower.cache.identity_bytes,
+                "linear": self.renderer.lower.cache.linear_bytes,
+                "detiled": self.renderer.lower.cache.detiled_bytes,
+            },
             "heap_upload": self.renderer.device.as_ref().map(|d| d.heap.times()),
             "submit_cleanup": {
                 "ns": self.ctx.queue().collect_stats().ns,
