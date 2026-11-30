@@ -623,6 +623,7 @@ pub fn translate_program_with_state(
                         | IrOp::BufferLoadFormat { .. }
                         | IrOp::BufferStoreFormat { .. }
                         | IrOp::BufferStride { .. }
+                        | IrOp::BufferAddress { .. }
                         | IrOp::ImageLoad { .. }
                         | IrOp::ImageStore { .. }
                         | IrOp::ImageAtomic { .. }
@@ -6869,27 +6870,29 @@ impl Translator<'_> {
     /// ReadBufferAddress, Memory.cpp, and CalculateBufferAddress / BufferByteAddress,
     /// spirvEmitterMemory.cpp:72-133): `index * stride + offset + soffset + imm`, where the
     /// index is the first address VGPR with `idxen`, the offset the next one with `offen`.
-    /// Swizzled and ADD_TID addressing are left to the emitter's gap check on the stride.
+    /// The decomposition is one IR op so the emitter applies the stride's swizzled and
+    /// ADD_TID addressing of the specialization.
     fn compute_mubuf_byte_address(&mut self, inst: &Instruction, buf: psvi_shc_ir::BufferId) -> ValueId {
         let bb = self.cur_bb;
         let mut vreg = inst.src0.reg;
-        let mut byte = self.const_u32(inst.offset);
-        if inst.idxen {
-            let index = self.read_vgpr(vreg);
+        let index = if inst.idxen {
+            let i = self.read_vgpr(vreg);
             vreg += 1;
-            let stride = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::BufferStride { buffer: buf });
-            let scaled = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IMul(index, stride));
-            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(scaled, byte));
-        }
+            Some(i)
+        } else {
+            None
+        };
+        let mut offset = self.const_u32(inst.offset);
         if inst.offen {
             let off = self.read_vgpr(vreg);
-            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte, off));
+            offset = if inst.offset == 0 {
+                off
+            } else {
+                self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(offset, off))
+            };
         }
-        if inst.src2.kind != OperandKind::Null {
-            let s = self.read_u32(&inst.src2);
-            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte, s));
-        }
-        byte
+        let soffset = (inst.src2.kind != OperandKind::Null).then(|| self.read_u32(&inst.src2));
+        self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferAddress { buffer: buf, index, offset, soffset })
     }
 
     /// The dword offset of a MUBUF access: its byte address `>> 2` (the emitter recognises the

@@ -390,7 +390,7 @@ impl Eval {
             }
             80 => self.v(a[2]), // OpCompositeConstruct: model lane 0 (consumers read lanes via 81)
             81 => {
-                // OpCompositeExtract: composite, literal lane — only lane 0 of a vector is
+                // OpCompositeExtract: composite, literal lane â€” only lane 0 of a vector is
                 // modeled; a construct's lane is read from its operands
                 let comp = a[2];
                 let lane = a[3] as usize;
@@ -536,7 +536,7 @@ fn subword_formatted_store_merges_into_dwords() {
 
 /// shc-subword-stores: a packed bitfield format (11_11_10 / 2_10_10_10 / 10_10_10_2 families)
 /// assembles every component into the single format dword with OpBitFieldInsert and stores it
-/// whole — no per-component atomic merge (spirvEmitterMemory.cpp:1050-1072).
+/// whole â€” no per-component atomic merge (spirvEmitterMemory.cpp:1050-1072).
 #[test]
 fn packed_formatted_store_assembles_one_dword() {
     use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
@@ -1085,7 +1085,7 @@ fn storage_image_also_sampled_binds_two_resources() {
 
 /// shc-d16-formatted: D16 formatted buffer stores split packed VGPR dwords into 16-bit
 /// components (widening f16 lanes to f32 for non-integer kinds) and D16 loads decode each
-/// 16-bit component and repack pairs into output dwords — integer kinds mask/or, float kinds
+/// 16-bit component and repack pairs into output dwords â€” integer kinds mask/or, float kinds
 /// PackHalf2x16 (LoadFormattedPrepared/StoreFormattedPrepared, spirvEmitterMemory.cpp:978-1117;
 /// EncodeFormattedStoreComponent's data_bits=16 prelude, spirvEmitterMemoryHelpers.cpp:606-668).
 #[test]
@@ -1116,7 +1116,7 @@ fn d16_formatted_store_and_load() {
         let mask = 0xffffu32 << shift;
         assert_eq!(next, (0xdead_beef & !mask) | (want << shift), "k16_16_16_16Float D16 comp {k}");
     }
-    // -- store, integer: 27 = k16_16UInt — no f16 decode, the lanes pass through raw --
+    // -- store, integer: 27 = k16_16UInt â€” no f16 decode, the lanes pass through raw --
     let mut ir = IrProgram::new(Stage::Compute, 0x71, 64);
     ir.compute.workgroup_size = [64, 1, 1];
     let bb = ir.add_block();
@@ -1135,7 +1135,7 @@ fn d16_formatted_store_and_load() {
         let mask = 0xffffu32 << (16 * k as u32);
         assert_eq!(next, (0x5555_5555 & !mask) | (want << (16 * k as u32)), "k16_16UInt D16 comp {k}");
     }
-    // -- store, signed integer: 28 = k16_16Sint — lanes sign-extend before clamping, so
+    // -- store, signed integer: 28 = k16_16Sint â€” lanes sign-extend before clamping, so
     // negative int16 values survive the encode instead of clamping to +32767 --
     let mut ir = IrProgram::new(Stage::Compute, 0x75, 64);
     ir.compute.workgroup_size = [64, 1, 1];
@@ -1216,7 +1216,7 @@ fn d16_formatted_store_and_load() {
     assert_eq!(hi_op, 124);
     let mut ev = Eval::new(&m.spirv, 0);
     assert_eq!(ev.v(pair[3]), 0.0f32.to_bits(), "missing comp packs +0.0");
-    // -- load, integer: 27 = k16_16UInt — mask/or repack, raw component decode --
+    // -- load, integer: 27 = k16_16UInt â€” mask/or repack, raw component decode --
     let mut ir = IrProgram::new(Stage::Compute, 0x74, 64);
     ir.compute.workgroup_size = [64, 1, 1];
     let bb = ir.add_block();
@@ -1374,4 +1374,54 @@ fn per_vertex_pixel_inputs_interpolate_from_barycoords() {
     let list = insts(&m.spirv);
     assert!(!list.iter().any(|(o, a)| *o == 17 && a.first() == Some(&5284)), "barycentric capability without per-vertex inputs");
     assert!(!list.iter().any(|(o, a)| *o == 71 && a.get(1) == Some(&5285)), "PerVertexKHR without per-vertex inputs");
+}
+
+/// shc-buffer-swizzle: a buffer whose packed stride carries the swizzle or ADD_TID bits no
+/// longer gaps: the address emission is the reference's CalculateBufferAddress
+/// (spirvEmitterMemory.cpp:72-133) — ADD_TID adds the lane before scaling, the swizzle
+/// spreads the element index over stride-sized rows of `1 << (index_stride + 3)` dwords.
+#[test]
+fn buffer_address_lowers_swizzle_and_add_tid() {
+    use psvi_shc_ir::spec::{BufferSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let module = |packed_stride: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x71, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let buf = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            false,
+        );
+        let index = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(3));
+        let offset = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(12));
+        let addr = ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferAddress { buffer: buf, index: Some(index), offset, soffset: None },
+        );
+        let two = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(2));
+        let dword = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(addr, two));
+        ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferLoad { buffer: buf, dword_offset: dword, count: 1, unchecked_bounds: false });
+        ir.specialization = Some(Specialization {
+            buffers: vec![BufferSpec { packed_stride, ..BufferSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // swizzled, index_stride 0, static stride 16: no gap, valid SPIR-V, the rows constant 8
+    let m = emit_spirv(&module(16 | (1 << 14)), &HostProfile::default()).expect("emit swizzled");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+    assert!(m.spirv.contains(&8), "the swizzle rows constant 1 << (0 + 3) missing");
+    // ADD_TID, static stride 8: no gap, valid, reads the lane built-in
+    let m = emit_spirv(&module(8 | (1 << 20)), &HostProfile::default()).expect("emit add_tid");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+    // a plain stride composes the plain product (no swizzle rows constant, no gap)
+    let m = emit_spirv(&module(16), &HostProfile::default()).expect("emit plain");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
 }
