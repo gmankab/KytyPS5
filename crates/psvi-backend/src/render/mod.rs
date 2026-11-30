@@ -37,7 +37,7 @@ pub use lower::{
 pub use producer::{WaitBudget, WaitClass, WaitEnd, WaitMode, WaitStats};
 pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};
 pub use heap::{HeapElementView, HeapHost, HeapKey};
-pub use tex::{NoSeeds, SeedImage, Seeds};
+pub use tex::{GuestSample, NoSeeds, SeedImage, Seeds};
 
 /// Counters of the renderer (CPU ns per stage, GPU work submitted).
 #[derive(Clone, Debug, Default)]

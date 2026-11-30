@@ -1076,6 +1076,12 @@ pub struct LiveRender<'s> {
     defer_piece: Option<(u64, u64)>,
     /// `PSVI_DIAG_ROOTS=1`: roots of the frame's refusal chains ([`crate::diag_roots`]).
     roots: Option<crate::diag_roots::Roots>,
+    /// `PSVI_RENDER_TEX_SOURCES=1`: sampled textures per frame that neither a seed nor PSVI's
+    /// rendering supply ([`crate::tex_sources`]).
+    tex_sources: Option<crate::tex_sources::TexSources>,
+    /// With [`Self::tex_sources`]: the last op whose resolved write accesses covered each range
+    /// (start -> (end, usage, frame, rendered, tag)).
+    tex_writers: BTreeMap<u64, (u64, &'static str, u32, bool, u64)>,
     /// The cause of the deferral refusal being recorded (for [`Self::roots`]).
     defer_cause: Option<crate::diag_roots::Cause>,
     /// Frame lines of [`Self::roots`] logged so far (at most 600).
@@ -1585,6 +1591,8 @@ impl<'s> LiveRender<'s> {
         // PSVI_DIAG_ROOTS=1: the roots of the frame's refusal chains (diagnostics).
         let diag_roots = std::env::var("PSVI_DIAG_ROOTS").is_ok_and(|v| v == "1");
         renderer.lower.keep_last_refusal = diag_roots;
+        let tex_sources = std::env::var("PSVI_RENDER_TEX_SOURCES").is_ok_and(|v| v == "1");
+        renderer.lower.record_sampled_guest = tex_sources;
         // PSVI_RENDER_INDIRECT_CAP (default 2^22, 0 = global caps only): every guarded indirect
         // record (draw elements, groups) is clamped to it while scenes are new.
         renderer.lower.indirect_cap = match std::env::var("PSVI_RENDER_INDIRECT_CAP").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -1699,6 +1707,8 @@ impl<'s> LiveRender<'s> {
                 .unwrap_or_default(),
             defer_piece: None,
             roots: diag_roots.then(Default::default),
+            tex_sources: tex_sources.then(Default::default),
+            tex_writers: BTreeMap::new(),
             defer_cause: None,
             roots_lines: 0,
             last_noted: None,
@@ -2475,6 +2485,7 @@ impl<'s> LiveRender<'s> {
             .collect();
         if !keys.is_empty() {
             self.renderer.lower.heap_admit(&keys, rd, &NoSeeds);
+            self.note_heap_sources(rd);
         }
         if !pk.is_empty() {
             h.borrow_mut().packets.push_back(pk);
@@ -2750,6 +2761,9 @@ impl<'s> LiveRender<'s> {
             // splits only between segments): with PSVI_RENDER_SUBMIT_WAIT a hang names its
             // small op range in the pre-submit log.
             self.submit("unit size");
+        }
+        if pushed.is_ok() {
+            self.note_tex_sources(rd, op.id.frame);
         }
         if pushed.is_ok() {
             self.stats.ops_lowered += 1;
@@ -3162,6 +3176,9 @@ impl<'s> LiveRender<'s> {
     /// deferred resolve.
     fn note_writes(&mut self, seg: &ResolvedSegment, op: &ResolvedOp, rendered: bool) {
         self.last_noted = Some(rendered);
+        if self.tex_sources.is_some() {
+            self.note_tex_writer(seg, op, rendered);
+        }
         let Some(w) = op.kind.shader_work() else {
             return;
         };
@@ -3533,6 +3550,102 @@ impl<'s> LiveRender<'s> {
                 Err("device error")
             }
         }
+    }
+
+    /// [`crate::tex_sources`]: the write accesses of an op (rendered or not), by usage.
+    fn note_tex_writer(&mut self, seg: &ResolvedSegment, op: &ResolvedOp, rendered: bool) {
+        use psvi_ir::resolved::AccessUsage as U;
+        let Some(w) = op.kind.shader_work() else {
+            return;
+        };
+        let frame = op.id.frame;
+        let tag = self.tag;
+        let first = w.accesses.start as usize;
+        if self.tex_writers.len() > 500_000 {
+            self.tex_writers.clear();
+        }
+        for (i, a) in seg.op_accesses(w).iter().enumerate() {
+            if !a.write {
+                continue;
+            }
+            let kind = match a.usage {
+                U::StorageBuffer => "storage-buffer",
+                U::StorageImage => "storage-image",
+                U::PageTable | U::ImageHeap => continue,
+                _ => "other",
+            };
+            let map = &mut self.tex_writers;
+            psvi_backend::render::lower::access_pieces(seg, w, first + i, a, |lo, hi| {
+                map.insert(lo, (hi, kind, frame, rendered, tag));
+            });
+        }
+    }
+
+    /// [`crate::tex_sources`]: what the host knows of a sampled surface (guest bytes all zero,
+    /// its last writer).
+    fn tex_facts(&self, rd: &LiveRead<'_>, g: &psvi_backend::render::GuestSample) -> crate::tex_sources::Facts {
+        // The first MiB (heap elements are many; a surface written at all is rarely zero there).
+        let n = g.bytes.clamp(1, 1 << 20) as usize;
+        let mut buf = vec![0u8; n];
+        let zero = rd.bytes(g.address, &mut buf).then(|| buf.iter().all(|&b| b == 0));
+        let end = g.address + g.bytes.max(1);
+        let writer = self
+            .tex_writers
+            .range(..end)
+            .rev()
+            .take(64)
+            .find(|(_, v)| v.0 > g.address)
+            .map(|(_, v)| (v.1, v.2, v.3, v.4));
+        crate::tex_sources::Facts { zero, writer }
+    }
+
+    /// [`crate::tex_sources`]: the sampled surfaces the op just lowered bound from guest memory,
+    /// judged against the GPU-written set as of the op.
+    fn note_tex_sources(&mut self, rd: &LiveRead<'_>, frame: u32) {
+        let Some(mut t) = self.tex_sources.take() else {
+            return;
+        };
+        let samples = std::mem::take(&mut self.renderer.lower.sampled_guest);
+        if let Some(line) = t.start(frame) {
+            self.log.line(&line);
+        }
+        for g in &samples {
+            let gpu = self.gpu_written().overlaps(g.address, g.bytes.max(1));
+            let c = crate::tex_sources::Class::of(g, gpu);
+            let facts = if c.neither() && t.is_new(frame, g, c) {
+                self.tex_facts(rd, g)
+            } else {
+                crate::tex_sources::Facts::default()
+            };
+            t.note(frame, g, c, facts);
+        }
+        self.tex_sources = Some(t);
+    }
+
+    /// [`crate::tex_sources`]: heap elements admitted from guest memory.
+    fn note_heap_sources(&mut self, rd: &LiveRead<'_>) {
+        // Taken whether the diagnostic is on or not (the list would grow).
+        let admitted = self
+            .renderer
+            .lower
+            .heap
+            .as_mut()
+            .map(|h| std::mem::take(&mut h.admitted_guest))
+            .unwrap_or_default();
+        let Some(mut t) = self.tex_sources.take() else {
+            return;
+        };
+        for g in &admitted {
+            let gpu = self.gpu_written().overlaps(g.address, g.bytes.max(1));
+            let c = crate::tex_sources::Class::of(g, gpu);
+            let facts = if c.neither() {
+                self.tex_facts(rd, g)
+            } else {
+                crate::tex_sources::Facts::default()
+            };
+            t.note_heap(g, c, facts);
+        }
+        self.tex_sources = Some(t);
     }
 
     /// The GPU-written set as of the op being lowered (resolve's own outside a segment).
@@ -4653,6 +4766,34 @@ impl RenderSide for LiveRender<'_> {
         if let Some(r) = &self.roots {
             let (exact, wild) = self.renderer.lower.upstream_split;
             self.log.line(&format!("{} | upstream exact={exact} wildcard_only={wild}", r.summary(10)));
+        }
+        if let Some(t) = &mut self.tex_sources {
+            let lower = &self.renderer.lower;
+            let target = |a: u64| lower.target_at(a).map(|(w, h, f)| (w, h, format!("{f:?}")));
+            for e in std::mem::take(&mut t.examples) {
+                self.log.line(&crate::tex_sources::TexSources::example_line(&e, target(e.g.address)));
+            }
+            // Heap elements built from guest memory that a render target holds by now (any
+            // extent / the same extent).
+            let (mut any, mut same) = (0u64, 0u64);
+            for g in &t.heap_neither {
+                if let Some((w, h, _)) = lower.target_at(g.address) {
+                    any += 1;
+                    same += u64::from(w == g.width && h == g.height);
+                }
+            }
+            // Heap elements that read as null (no contents at all), by reason.
+            let null_by: Vec<String> = lower
+                .heap
+                .as_ref()
+                .map(|h| h.stats.refused.iter().map(|(k, v)| format!("{k:?}={v}")).collect())
+                .unwrap_or_default();
+            self.log.line(&format!(
+                "PSVI-RENDER t={now_s:.1} {} heap_neither_kept={} with_target_now(any={any} same_extent={same}) heap_null[{}]",
+                t.summary(),
+                t.heap_neither.len(),
+                null_by.join(" ")
+            ));
         }
         let s = &self.stats;
         let (ls, lref, lr, lp) = &self.last;

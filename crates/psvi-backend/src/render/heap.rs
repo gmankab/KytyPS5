@@ -116,6 +116,11 @@ pub struct HeapCpu {
     pub(crate) shared_defined: Vec<bool>,
     /// Storage-written surfaces whose heap texture could not be shared, per reason.
     pub shared_skipped: BTreeMap<String, u64>,
+    /// Elements admitted with contents from guest memory ([`TexSource::Guest`]) since the
+    /// host last took them (the live host's pre-start texture count).
+    pub admitted_guest: Vec<super::tex::GuestSample>,
+    /// Fill [`Self::admitted_guest`] (set by the lowering from its `record_sampled_guest`).
+    pub record_admitted: bool,
 }
 
 /// Most shared heap textures (plan resource ids `HEAP_SHARED_ID0 ..`).
@@ -153,6 +158,8 @@ impl HeapCpu {
             shared: Vec::new(),
             shared_defined: Vec::new(),
             shared_skipped: BTreeMap::new(),
+            admitted_guest: Vec::new(),
+            record_admitted: false,
         }
     }
 
@@ -279,6 +286,14 @@ impl HeapCpu {
                         self.stats.on_target += 1;
                     } else {
                         self.stats.on_texture += 1;
+                    }
+                    if self.record_admitted
+                        && self.tex.images[self.tex.views[h.view].image].source == TexSource::Guest
+                        && let Some(g) =
+                            super::tex::GuestSample::of(&k.dwords, if k.r128 { 4 } else { 8 })
+                                .map(|g| g.with_targets(targets))
+                    {
+                        self.admitted_guest.push(g);
                     }
                 }
                 Err(e) => {

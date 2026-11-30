@@ -58,6 +58,8 @@ pub mod oracle_guard;
 pub mod heap;
 #[cfg(feature = "render")]
 pub mod ubo_recheck;
+#[cfg(feature = "render")]
+pub mod tex_sources;
 pub mod engine;
 mod ffi;
 pub mod hist;

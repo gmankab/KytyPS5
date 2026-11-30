@@ -948,6 +948,11 @@ pub struct Lowering {
     pub target_reload_skipped: u64,
     /// Seed availability per surface (seeds are static per frame).
     seeded: HashMap<(u64, u32, u32), bool>,
+    /// Sampled surfaces the last [`Self::push`] bound with contents from guest memory (no
+    /// target, seed or heap image): the host judges whether guest memory holds them.
+    pub sampled_guest: Vec<super::tex::GuestSample>,
+    /// Fill [`Self::sampled_guest`] (the host's `PSVI_RENDER_TEX_SOURCES` diagnostic).
+    pub record_sampled_guest: bool,
     pub dcc_cleared: u64,
     pub dcc_checked: u64,
     pub stats: LowerStats,
@@ -1340,6 +1345,8 @@ impl Lowering {
             target_reloads: 0,
             target_reload_skipped: 0,
             seeded: HashMap::new(),
+            sampled_guest: Vec::new(),
+            record_sampled_guest: false,
             dcc_cleared: 0,
             dcc_checked: 0,
             stats: LowerStats::default(),
@@ -1554,6 +1561,15 @@ impl Lowering {
         }
     }
 
+    /// The live render target at `address` (any extent): (width, height, format), for
+    /// diagnostics.
+    pub fn target_at(&self, address: u64) -> Option<(u32, u32, vk::Format)> {
+        self.targets
+            .iter()
+            .find(|t| t.alive && (t.address == address || t.canon == address))
+            .map(|t| (t.width, t.height, t.format))
+    }
+
     /// Image-heap elements the host's mirror created: resolved (residency) in rank order under
     /// the budget. Directly bound texture addresses can be hinted with [`Self::heap_hint_direct`].
     pub fn heap_admit(
@@ -1567,6 +1583,7 @@ impl Lowering {
             // The heap table's images up to the device watermark exist on the device: they
             // must not grow in the CPU table (tex.rs materialise).
             h.tex.frozen = h.tex.frozen.max(h.images_made);
+            h.record_admitted = self.record_sampled_guest;
             h.admit(keys, mem, &trefs, seeds);
             self.textures.heap_shared = h.shared_shapes();
         }
@@ -2292,6 +2309,7 @@ impl Lowering {
         seeds: &dyn Seeds,
     ) -> Result<(), Refusal> {
         self.stats.pushed += 1;
+        self.sampled_guest.clear();
         let Some(w) = op.op.kind.shader_work().copied() else {
             return Err(Refusal::NotShaderWork);
         };
@@ -2625,6 +2643,13 @@ impl Lowering {
                                 .or_insert_with(|| seeds.has_texture(a, w, h))
                     });
                 if cached {
+                    if self.record_sampled_guest
+                        && let Some(mut g) = super::tex::GuestSample::of(&ir.tsharp, ir.dword_count)
+                            .map(|g| g.with_targets(&trefs))
+                    {
+                        g.cached = true;
+                        self.sampled_guest.push(g);
+                    }
                     self.cache_stats.lookups += 1;
                     let n = self.cache.images.len();
                     let v = self
@@ -2666,6 +2691,16 @@ impl Lowering {
                     .map_err(|e| Refusal::Texture(format!("slot {}: {e}", sb.slot)))?;
                 let depth =
                     self.textures.images[self.textures.views[v].image].aspect != aspect::COLOR;
+                if self.record_sampled_guest
+                    && !ir.storage
+                    && self.textures.images[self.textures.views[v].image].source == TexSource::Guest
+                    && let Some(mut g) = super::tex::GuestSample::of(&ir.tsharp, ir.dword_count)
+                        .map(|g| g.with_targets(&trefs))
+                {
+                    let img = self.textures.views[v].image;
+                    g.psvi_written = self.textures.views.iter().any(|tv| tv.image == img && tv.storage);
+                    self.sampled_guest.push(g);
+                }
                 // Diagnostic `PSVI_RENDER_DESC_LOG=1`: each direct image binding (op, binding,
                 // the module's resource facts, the T#, the view and image it resolved to).
                 if std::env::var_os("PSVI_RENDER_DESC_LOG").is_some() {

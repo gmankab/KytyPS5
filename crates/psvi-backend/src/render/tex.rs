@@ -191,6 +191,76 @@ pub trait Seeds {
 pub struct NoSeeds;
 impl Seeds for NoSeeds {}
 
+/// A sampled surface whose contents a binding took from guest memory: no render target of the
+/// renderer, no seed and no shared heap image holds it ([`TexSource::Guest`]). The live host
+/// counts the ones whose bytes guest memory does not hold (GPU-written, or in a layout only
+/// the GPU writes) per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GuestSample {
+    pub address: u64,
+    /// Guest bytes of the surface (all levels and layers).
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Raw guest tile mode (SW_MODE).
+    pub tile: u8,
+    /// Raw guest format.
+    pub format: u16,
+    /// Mip levels of the T#'s surface.
+    pub levels: u32,
+    /// A render target of the renderer at the address with the same extent existed at the
+    /// binding (it was not taken: e.g. a T# of several levels; materialise step 0).
+    pub target_same_extent: bool,
+    /// Bound through the persistent texture cache (else the frame table).
+    pub cached: bool,
+    /// A frame-table image some op of this frame binds as a storage image: PSVI writes it, so
+    /// its contents are PSVI's, not guest memory's.
+    pub psvi_written: bool,
+}
+
+impl GuestSample {
+    /// The surface a T# shows (`None`: null, undecodable, or no guest layout).
+    pub fn of(tsharp: &[u32; 8], dword_count: u32) -> Option<Self> {
+        let d = TextureDescriptor::decode(tsharp, dword_count);
+        if d.is_null() {
+            return None;
+        }
+        let k = d.binding(TextureUsage::default()).ok()?.image;
+        let bytes = psvi_cache::textures::surface_of(&k)
+            .ok()
+            .and_then(|s| psvi_detile::surface_layout(&s).ok())
+            .map_or(0, |l| l.total_size);
+        Some(Self {
+            address: k.address,
+            bytes,
+            width: k.width,
+            height: k.height,
+            tile: k.tile_mode.0,
+            format: k.format.0,
+            levels: k.levels,
+            target_same_extent: false,
+            cached: false,
+            psvi_written: false,
+        })
+    }
+
+    /// Sets [`Self::target_same_extent`] from the renderer's targets.
+    #[must_use]
+    pub fn with_targets(mut self, targets: &[TargetRef]) -> Self {
+        self.target_same_extent = targets
+            .iter()
+            .any(|t| t.address == self.address && t.width == self.width && t.height == self.height);
+        self
+    }
+
+    /// A tile mode only GPU writes produce: the 64 KiB render-target (`SW_64KB_R_X`, 0x1b) and
+    /// depth (`SW_64KB_Z_X`, 0x18) swizzles (psvi-detile `Mode::from_raw`); the title's CPU
+    /// writes and streamed textures use the standard / PRT / linear layouts.
+    pub fn gpu_layout(&self) -> bool {
+        matches!(self.tile, 0x18 | 0x1b)
+    }
+}
+
 /// (address, compare, width, height, levels, layers, guest format, tile mode, lowest mip).
 /// The last three change the guest layout and host format of the image: FindImage reuses one
 /// only when tile mode and pixel format match (textureCache.cpp:193, :200-204) and its mip

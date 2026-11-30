@@ -66,6 +66,9 @@
 //! - `PSVI_RENDER_STAGING_SYSTEM_RAM=1`: staging buffers (seed/target starts, heap and cache
 //!   uploads) in system RAM; `PSVI_RENDER_ARENA_SYSTEM_RAM=1`: the upload arena and the page
 //!   table in system RAM. For NVIDIA with Resizable BAR, where upload memory is VRAM.
+//! - `PSVI_RENDER_TEX_SOURCES=1`: per frame, the sampled textures neither a seed nor PSVI's
+//!   rendering supply (bound from guest memory over GPU-written bytes or in a GPU-only tile
+//!   layout), whether their guest bytes are zero and who wrote them (`crate::tex_sources`).
 //! - `PSVI_ALLOW_REAL_GPU=1` and `PSVI_SHADER_STORE` (the translator's store) are required.
 
 /// Settings of the live renderer.
