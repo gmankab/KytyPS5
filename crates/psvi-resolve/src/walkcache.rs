@@ -344,8 +344,11 @@ type Offer = (u64, std::sync::Arc<psvi_shader::Plan>);
 /// Builds and extends the cache while the title runs: every plan loaded on a first sight that
 /// the cache does not have is offered (the `Arc` of the resident plan, no copy); one background
 /// thread lowers it, streams the entry to a side file (memory: 32 bytes of index per entry), and
-/// rewrites the cache file (old entries + new ones, temp file + rename) once offers have been
-/// idle for a few seconds and the last write is [`LiveBuild::WRITE_EVERY`] old, and on drop.
+/// rewrites the cache file (old entries + new ones, temp file + rename): at a quiet moment (no
+/// offer for a few seconds) once the last write is [`LiveBuild::WRITE_EVERY`] old or
+/// [`LiveBuild::PENDING_WRITE`] entries are unwritten, while busy once that many are unwritten
+/// and the last write is [`LiveBuild::BUSY_GAP`] old, and on drop (the emulator usually exits
+/// without dropping it, so the periodic writes are what persists).
 pub struct LiveBuild {
     tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Offer>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -355,6 +358,8 @@ pub struct LiveBuild {
 
 impl LiveBuild {
     pub const WRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+    pub const PENDING_WRITE: usize = 200;
+    pub const BUSY_GAP: std::time::Duration = std::time::Duration::from_secs(20);
     const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// Starts the builder thread for the cache at `path` (stamp `stamp`), extending `base` (the
@@ -435,8 +440,8 @@ impl SideFile {
         use std::sync::atomic::Ordering::Relaxed;
         use std::sync::mpsc::RecvTimeoutError;
         let mut seen = rustc_hash::FxHashSet::default();
-        let (mut last_write, mut dirty) = (std::time::Instant::now(), false);
-        let write = |s: &mut Self, dirty: &mut bool| {
+        let (mut last_write, mut pending) = (std::time::Instant::now(), 0usize);
+        let write = |s: &mut Self, pending: &mut usize, last: &mut std::time::Instant| {
             match s.write_cache(out, stamp, base) {
                 Ok(n) => {
                     st.writes.fetch_add(1, Relaxed);
@@ -450,7 +455,8 @@ impl SideFile {
                     );
                 }
             }
-            *dirty = false;
+            *pending = 0;
+            *last = std::time::Instant::now();
         };
         loop {
             match rx.recv_timeout(LiveBuild::IDLE) {
@@ -463,7 +469,12 @@ impl SideFile {
                     match e.map(|e| self.add(k, &e)) {
                         Some(Ok(())) => {
                             st.added.fetch_add(1, Relaxed);
-                            dirty = true;
+                            pending += 1;
+                            if pending >= LiveBuild::PENDING_WRITE
+                                && last_write.elapsed() >= LiveBuild::BUSY_GAP
+                            {
+                                write(self, &mut pending, &mut last_write);
+                            }
                         }
                         Some(Err(_)) => {
                             st.write_errors.fetch_add(1, Relaxed);
@@ -474,14 +485,15 @@ impl SideFile {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if dirty && last_write.elapsed() >= LiveBuild::WRITE_EVERY {
-                        write(self, &mut dirty);
-                        last_write = std::time::Instant::now();
+                    if pending >= LiveBuild::PENDING_WRITE
+                        || (pending > 0 && last_write.elapsed() >= LiveBuild::WRITE_EVERY)
+                    {
+                        write(self, &mut pending, &mut last_write);
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    if dirty {
-                        write(self, &mut dirty);
+                    if pending > 0 {
+                        write(self, &mut pending, &mut last_write);
                     }
                     return;
                 }
