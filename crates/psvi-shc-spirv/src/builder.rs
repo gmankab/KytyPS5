@@ -174,6 +174,7 @@ pub mod glsl {
 pub mod cap {
     pub const SHADER: u32 = 1;
     pub const INT64: u32 = 11;
+    pub const INT64_ATOMICS: u32 = 12;
     pub const IMAGE_QUERY: u32 = 50;
     pub const CLIP_DISTANCE: u32 = 32;
     pub const GROUP_NON_UNIFORM: u32 = 61;
@@ -183,6 +184,8 @@ pub mod cap {
     pub const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5304;
     pub const STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5305;
     pub const PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+    pub const STORAGE_BUFFER_16_BIT_ACCESS: u32 = 4433;
+    pub const STORAGE_BUFFER_8_BIT_ACCESS: u32 = 4448;
 }
 
 /// SPIR-V storage classes.
@@ -206,6 +209,7 @@ pub mod deco {
     pub const BUILT_IN: u32 = 11;
     pub const NON_WRITABLE: u32 = 24;
     pub const RESTRICT: u32 = 19;
+    pub const ALIASED: u32 = 20;
     pub const NO_CONTRACTION: u32 = 42;
     pub const LOCATION: u32 = 30;
     pub const FLAT: u32 = 14;
