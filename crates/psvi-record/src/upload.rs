@@ -948,6 +948,13 @@ impl Arena {
         !self.dirty.is_empty()
     }
 
+    /// A changed range waiting for [`Self::refresh`] overlaps canonical `[lo, hi)`
+    /// (diagnostics).
+    #[must_use]
+    pub fn dirty_overlaps(&self, lo: u64, hi: u64) -> bool {
+        self.dirty.iter().any(|&(a, b)| a < hi && lo < b)
+    }
+
     /// Reads the changed parts of every live extent again (staged in the frame region, copied
     /// into the extent in queue order: [`Self::take_gpu_copies`]). Returns the bytes re-read.
     pub fn refresh(&mut self, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> u64 {

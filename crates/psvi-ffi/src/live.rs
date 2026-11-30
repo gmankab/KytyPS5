@@ -1086,6 +1086,16 @@ pub struct LiveRender<'s> {
     /// default on, `0` off): ops using them are refused from then on.
     slow_modules: HashSet<u64>,
     slow_guard: bool,
+    /// `PSVI_RENDER_TRACE_MODULE=<hex module ids>[:N]`: the first N (default 2) ops using one of
+    /// them log their small buffer reads (guest memory, the arena's copy, write cover, pending
+    /// refresh, GPU-written set) before they are lowered ([`Self::trace_module_inputs`]).
+    trace_modules: HashSet<u64>,
+    trace_modules_left: u32,
+    /// The next submitted unit holds a traced op: its submit-to-completion wait is logged.
+    trace_time_next: bool,
+    /// Small uniform buffers outside the CPU-write cover, re-read when their bytes changed
+    /// ([`crate::ubo_recheck`]; `None`: off, or the arena is per frame).
+    ubo_recheck: Option<crate::ubo_recheck::UboRecheck>,
 }
 
 /// Golden per-pass GPU-written buffer ranges (offline ground truth).
@@ -1196,6 +1206,27 @@ fn op_writes(seg: &ResolvedSegment, w: &ShaderWork, out: &mut Vec<(u64, u64)>) -
 
 fn hits(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     list.iter().any(|&(a, b)| a < hi && lo < b)
+}
+
+/// `PSVI_RENDER_TRACE_MODULE`: `<hex id>,<hex id>..[:N]` -> (ids, N; default 2, at most 16).
+fn parse_trace_modules(v: &str) -> (HashSet<u64>, u32) {
+    let (ids, n) = match v.rsplit_once(':') {
+        Some((ids, n)) => (ids, n.trim().parse::<u32>().unwrap_or(2)),
+        None => (v, 2),
+    };
+    let set: HashSet<u64> = ids
+        .split(',')
+        .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+        .collect();
+    (set, n.min(16))
+}
+
+/// Little-endian dwords as hex (diagnostics).
+fn hex_words(v: &[u8]) -> String {
+    v.chunks_exact(4)
+        .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `[lo, hi)` lies inside the union of `list`.
@@ -1470,6 +1501,12 @@ impl<'s> LiveRender<'s> {
         // never wrote were running; it needs an offline run first.
         let chain_expire = std::env::var("PSVI_RENDER_CHAIN_EXPIRE").as_deref() == Ok("1");
         renderer.lower.consequence_age = chain_expire;
+        // Only a persistent arena keeps bytes across frames (per frame, every binding is read
+        // again anyway).
+        let ubo_recheck = crate::ubo_recheck::UboRecheck::from_env().filter(|_| cfg.arena_persist_mib > 0);
+        let trace_module_ids = std::env::var("PSVI_RENDER_TRACE_MODULE")
+            .map(|v| parse_trace_modules(&v))
+            .unwrap_or_default();
         // A refused op with page-table write accesses taints all memory only when its modules
         // may write through device addresses (or are not known); `0`: always (the old rule).
         renderer.lower.ptw_bound = std::env::var("PSVI_RENDER_PTW_BOUND").map_or(true, |v| v.trim() != "0");
@@ -1597,6 +1634,10 @@ impl<'s> LiveRender<'s> {
             chain_expire,
             slow_modules: HashSet::new(),
             slow_guard: std::env::var("PSVI_RENDER_SLOW_MODULE_GUARD").as_deref() != Ok("0"),
+            trace_modules: trace_module_ids.0,
+            trace_modules_left: trace_module_ids.1,
+            trace_time_next: false,
+            ubo_recheck,
         })
     }
 
@@ -2250,6 +2291,12 @@ impl<'s> LiveRender<'s> {
                             r = self.ctx.queue().wait(v, Some(Duration::from_secs(10) - probe));
                         }
                         self.stats.submit_wait_ns += tw.elapsed().as_nanos() as u64;
+                        if std::mem::take(&mut self.trace_time_next) {
+                            self.log.line(&format!(
+                                "[trace-module] the unit with the traced op ({label}) completed {:.2} ms after its submit ({r:?})",
+                                tw.elapsed().as_secs_f64() * 1e3
+                            ));
+                        }
                         if let Err(e) = r {
                             if let Some(d) = self.renderer.device.as_mut() {
                                 d.hang_report(&format!("wait failed: {e}"));
@@ -2529,6 +2576,19 @@ impl<'s> LiveRender<'s> {
             self.submit("pipeline wait");
             // The deadline counts from now (the submit may have waited for the GPU).
             self.pipes.begin_op(self.pipes.op_wait(class, u64::from(op.id.frame)));
+        }
+        self.recheck_ubos(rd, seg, &w);
+        if self.trace_modules_left > 0
+            && w
+                .stages
+                .get(&seg.stages)
+                .iter()
+                .filter_map(|sb| sb.module.module_id)
+                .any(|m| self.trace_modules.contains(&m))
+        {
+            self.trace_modules_left -= 1;
+            self.trace_module_inputs(rd, seg, &w);
+            self.trace_time_next = true;
         }
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
         self.pipes.end_op();
@@ -3276,6 +3336,79 @@ impl<'s> LiveRender<'s> {
     }
 
     /// Waits until every submitted unit completed.
+    /// Read-only uniform buffers of the op the CPU-write source does not cover and no GPU op
+    /// wrote: those whose guest bytes are new to [`Self::ubo_recheck`] or changed are marked
+    /// changed in the arena (re-read before the op: `Lowering::push` refreshes first). The
+    /// op's taint is not touched (a CPU write the check sees heals nothing it would not see).
+    fn recheck_ubos(&mut self, rd: &LiveRead<'_>, seg: &ResolvedSegment, w: &ShaderWork) {
+        use psvi_ir::resolved::AccessUsage as U;
+        if self.ubo_recheck.is_none() {
+            return;
+        }
+        let mut buf = Vec::new();
+        for a in seg.op_accesses(w) {
+            let (lo, n) = (a.range.address, a.range.bytes);
+            if !a.read
+                || a.write
+                || a.usage != U::UniformBuffer
+                || !self.ubo_recheck.as_ref().is_some_and(|u| u.eligible(n))
+                || (self.mem.writes_covered(lo, lo + n) && !self.ubo_recheck.as_ref().is_some_and(|u| u.include_covered))
+                || self.gpu_written().overlaps(lo, n)
+            {
+                continue;
+            }
+            buf.clear();
+            buf.resize(n as usize, 0);
+            if !rd.bytes(lo, &mut buf) {
+                continue;
+            }
+            if self.ubo_recheck.as_mut().is_some_and(|u| u.stale(lo, &buf)) {
+                self.renderer.lower.arena.memory_changed(lo, lo + n);
+            }
+        }
+    }
+
+    /// `PSVI_RENDER_TRACE_MODULE` (diagnostics): the open unit is submitted and waited for,
+    /// then every buffer read of the op (first 64 bytes) is logged as guest memory has it and
+    /// as the arena holds it, with whether the CPU-write source covers it, a refresh of it is
+    /// pending and resolve's GPU-written set overlaps it. Bounded: [`Self::trace_modules_left`].
+    fn trace_module_inputs(&mut self, rd: &LiveRead<'_>, seg: &ResolvedSegment, w: &ShaderWork) {
+        use psvi_ir::resolved::AccessUsage as U;
+        self.submit("trace module");
+        let ok = self.wait_idle();
+        let mods: Vec<String> = w
+            .stages
+            .get(&seg.stages)
+            .iter()
+            .map(|sb| format!("{:016x?}", sb.module.module_id))
+            .collect();
+        self.log.line(&format!(
+            "[trace-module] tag {} frame {:?} modules {mods:?} wait {ok:?} gpu_dependent {}",
+            self.tag, self.frame, w.gpu_dependent
+        ));
+        for (i, a) in seg.op_accesses(w).iter().enumerate() {
+            if !a.read || !matches!(a.usage, U::UniformBuffer | U::StorageBuffer) {
+                continue;
+            }
+            let (lo, n) = (a.range.address, a.range.bytes.min(64));
+            let mut g = vec![0u8; n as usize];
+            let gok = rd.bytes(lo, &mut g);
+            let covered = self.mem.writes_covered(lo, lo + n);
+            let dirty = self.renderer.lower.arena.dirty_overlaps(lo, lo + n);
+            let gpu = self.gpu_written().overlaps(lo, n);
+            let arena = match self.renderer.read_back_guest(lo, n) {
+                Some(c) => c.iter().map(|v| hex_words(v)).collect::<Vec<_>>().join(" | "),
+                None => "not in the arena".into(),
+            };
+            self.log.line(&format!(
+                "[trace-module]   access {i} {:?} {lo:#x}+{:#x} write {} host_only {} cover {covered} refresh_pending {dirty} gpu_written {gpu}",
+                a.usage, a.range.bytes, a.write, a.host_only
+            ));
+            self.log.line(&format!("[trace-module]     guest({gok}) {}", hex_words(&g)));
+            self.log.line(&format!("[trace-module]     arena {arena}"));
+        }
+    }
+
     fn wait_idle(&mut self) -> Result<(), &'static str> {
         if self.stopped.is_some() {
             return Err("rendering stopped");
@@ -4530,6 +4663,13 @@ impl RenderSide for LiveRender<'_> {
             )
         };
         let line = self.taint_carry_report(line);
+        let line = match self.ubo_recheck.as_ref() {
+            Some(u) => format!(
+                "{line} | ubo_recheck checked={} stale={} changed={} resets={}",
+                u.checked, u.stale, u.changed, u.resets
+            ),
+            None => format!("{line} | ubo_recheck off"),
+        };
         let line = {
             // Refused ops with page-table write accesses (cumulative): bounded by their modules'
             // facts (only their bound ranges tainted) / unbounded (all memory tainted) by cause.

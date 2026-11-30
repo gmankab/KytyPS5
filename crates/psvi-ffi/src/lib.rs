@@ -56,6 +56,8 @@ pub mod callprog;
 pub mod oracle_guard;
 #[cfg(feature = "render")]
 pub mod heap;
+#[cfg(feature = "render")]
+pub mod ubo_recheck;
 pub mod engine;
 mod ffi;
 pub mod hist;
