@@ -149,6 +149,8 @@ pub struct ShaderModule {
     dev: Arc<PipelineDevice>,
     raw: vk::ShaderModule,
     pub facts: ModuleFacts,
+    /// What the loop-fuel pass did to the module (`fueled` loops carry the cap).
+    pub fuel: crate::fuel::FuelStats,
 }
 
 impl ShaderModule {
@@ -160,7 +162,10 @@ impl ShaderModule {
         if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
             return Err(Error::BadSpirv);
         }
-        let ci = vk::ShaderModuleCreateInfo::default().code(spirv);
+        // No translated module reaches a driver with a loop that can run without end: every
+        // loop gets an iteration cap; a module that cannot be capped is refused here.
+        let (spirv, fuel) = crate::fuel::apply(spirv)?;
+        let ci = vk::ShaderModuleCreateInfo::default().code(&spirv);
         // SAFETY: valid device; SPIR-V has the right magic and size; content is checked by the
         // driver / validation layer.
         let raw = unsafe { dev.raw.create_shader_module(&ci, None) }
@@ -169,6 +174,7 @@ impl ShaderModule {
             dev: Arc::clone(dev),
             raw,
             facts,
+            fuel,
         })
     }
     #[must_use]
