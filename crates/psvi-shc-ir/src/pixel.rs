@@ -12,6 +12,12 @@ pub struct PixelInputInfo {
     pub input_num: u32,
     pub custom_interpolation_mask: u32,
     pub target_shader_mask: u32,
+    /// CB_COLORx_CB_SHADER_CONTROL target output mode per MRT index (shader.h:205)
+    pub target_output_mode: [u8; 8],
+    /// Per-MRT color component swizzle (ColorComponentMapping, gpu_defs.h:108-140; shader.h:207)
+    pub target_export_mapping: [u8; 8],
+    /// CB round mode per converted export: zero adds half an LSB, one truncates (shader.h:213)
+    pub target_round_mode: u8,
     pub target_packed_unorm_mask: u8,
     pub target_uint_mask: u8,
     pub target_sint_mask: u8,
@@ -52,6 +58,11 @@ impl PixelInputInfo {
         }
         s.custom_interpolation_mask = u(144);
         s.target_shader_mask = u(168);
+        s.target_output_mode = [b[160], b[161], b[162], b[163], b[164], b[165], b[166], b[167]];
+        s.target_export_mapping = [
+            b[172], b[173], b[174], b[175], b[176], b[177], b[178], b[179],
+        ];
+        s.target_round_mode = b[183];
         s.target_packed_unorm_mask = b[180];
         s.target_uint_mask = b[181];
         s.target_sint_mask = b[182];
@@ -127,6 +138,29 @@ impl PixelInputInfo {
             let same_mode = self.is_flat(input) == self.is_flat(alias);
             self.mapped_location(input) == self.mapped_location(alias) && (self.parameter_mode != 2 || same_mode) && !same_mode
         })
+    }
+
+    /// `ColorComponentMapping::Map` (gpu_defs.h:113-115): component -> logical source.
+    pub fn map_component(packed: u8, component: u32) -> u32 {
+        if component < 4 {
+            u32::from((packed >> (component * 2)) & 3)
+        } else {
+            component
+        }
+    }
+
+    /// `ColorComponentMapping::ApplyMask` (gpu_defs.h:117-123).
+    pub fn apply_mask(packed: u8, logical_mask: u32) -> u32 {
+        let mut mapped = 0;
+        for physical in 0..4u32 {
+            mapped |= ((logical_mask >> Self::map_component(packed, physical)) & 1) << physical;
+        }
+        mapped
+    }
+
+    /// `ColorComponentMapping::IsIdentity` (gpu_defs.h:134).
+    pub fn mapping_is_identity(packed: u8) -> bool {
+        packed == 0xe4
     }
 
     /// ShaderPixelExportTarget (shaderPixelParameter.cpp:14-25): render target of export `index`.

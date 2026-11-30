@@ -582,7 +582,16 @@ pub enum IrOp {
     // Graphics exports
     ExportPosition([ValueId; 4]),
     ExportParam { location: u32, values: [ValueId; 4] },
-    ExportColor { target: u32, values: [ValueId; 4] },
+    ExportColor {
+        target: u32,
+        values: [ValueId; 4],
+        /// Guest EXP enable mask and compression flag (EXP encoding, decode/export.rs:27-28);
+        /// used by the packed-UNorm render-target gate (spirvEmitterFlow.cpp:627-630).
+        #[serde(default)]
+        en: u32,
+        #[serde(default)]
+        compr: bool,
+    },
     ExportDepth(ValueId),
     Discard,
 
