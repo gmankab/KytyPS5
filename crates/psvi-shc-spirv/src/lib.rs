@@ -3308,6 +3308,85 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                     0
                 }
+                IrOp::PackImageD16 { source, image, dmask, component_count } if profile.layout == LayoutVersion::V0 => {
+                    // ResultVector's data_bits=16 repack (spirvEmitterImage.cpp:241-280): the
+                    // dense component sequence (dmask order) pairs into output dwords — integer
+                    // textures mask/or the low halves, the rest PackHalf2x16 of the f32 values,
+                    // missing lanes zero
+                    let src = get(*source, &val_map);
+                    let integer = imgs.slot(image.0).is_some_and(|s| matches!(s.numeric_class, images::numeric::UINT | images::numeric::SINT));
+                    let count = u32::from(*component_count).max(1);
+                    let words = count.div_ceil(2);
+                    let c16 = get_const_u32(&mut b, &mut u32_consts, 16);
+                    let cffff = get_const_u32(&mut b, &mut u32_consts, 0xffff);
+                    let fzero = {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, c0]);
+                        id
+                    };
+                    let dense_lane = |b: &mut SpirvBuilder, i: u32| {
+                        // the texture channel of the i-th set dmask bit (DmaskComponent)
+                        let mut seen = 0u32;
+                        let mut ch = 0u32;
+                        for c in 0..4u32 {
+                            if (dmask >> c) & 1 != 0 {
+                                if seen == i {
+                                    ch = c;
+                                    break;
+                                }
+                                seen += 1;
+                            }
+                        }
+                        let x = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_f32, x, src, ch]);
+                        x
+                    };
+                    let mut packed = [c0; 4];
+                    for w in 0..words {
+                        let lo = dense_lane(&mut b, w * 2);
+                        let hi = if w * 2 + 1 < count { dense_lane(&mut b, w * 2 + 1) } else { fzero };
+                        if integer {
+                            let mut bits = [0u32; 2];
+                            for (k, lane) in [lo, hi].iter().enumerate() {
+                                let u = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, u, *lane]);
+                                let m = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, m, u, cffff]);
+                                bits[k] = m;
+                            }
+                            let sh = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, sh, bits[1], c16]);
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, id, bits[0], sh]);
+                            packed[w as usize] = id;
+                        } else {
+                            let pair = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, pair, lo, hi]);
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::PACK_HALF_2X16, pair]);
+                            packed[w as usize] = id;
+                        }
+                    }
+                    let id = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, id, packed[0], packed[1], packed[2], packed[3]]);
+                    id
+                }
+                IrOp::UnpackImageD16 { source, image, lane } if profile.layout == LayoutVersion::V0 => {
+                    // one lane of a packed D16 store texel (StoreTexel, spirvEmitterMemory.cpp-
+                    // style, spirvEmitterImage.cpp:621-656): integer textures keep the raw bits,
+                    // the rest widen f16 to f32
+                    let src = get(*source, &val_map);
+                    let integer = imgs.slot(image.0).is_some_and(|s| matches!(s.numeric_class, images::numeric::UINT | images::numeric::SINT));
+                    let c_off = get_const_u32(&mut b, &mut u32_consts, 16 * u32::from(*lane));
+                    let c_cnt = get_const_u32(&mut b, &mut u32_consts, 16);
+                    let raw = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, raw, src, c_off, c_cnt]);
+                    if integer {
+                        raw
+                    } else {
+                        f16_bits_to_f32(&mut b, raw, ty_v2f32, ty_f32, ty_u32, glsl_ext)
+                    }
+                }
                 IrOp::ImageAtomic { image, coords, op: aop, value, compare } => {
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let slot = imgs.slot(image.0).filter(|s| s.atomic);
