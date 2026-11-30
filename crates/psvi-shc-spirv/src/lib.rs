@@ -202,6 +202,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         .images
         .iter()
         .any(|img| img.indirect.as_ref().is_some_and(|ind| ind.heap && ind.indirect_resources.len() >= 2));
+    if ir.resources.uses_int64_atomics {
+        b.capability(cap::INT64);
+        b.capability(cap::INT64_ATOMICS);
+    }
     if uses_v1_bda || has_heap {
         b.capability(cap::INT64);
         b.capability(cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
@@ -255,7 +259,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             &[ptr_psb, storage::PHYSICAL_STORAGE_BUFFER, psb_struct],
         );
         (u64_id, ptr_psb)
-    } else if has_heap || uses_lds_u64 {
+    } else if has_heap || uses_lds_u64 || ir.resources.uses_int64_atomics {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
         (u64_id, 0)
@@ -414,6 +418,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             })
             .collect()
     };
+    // SHCBIND: the reference's StorageBufferElementBits (Program.cpp:270-278) selects the
+    // u8/u16 descriptor alias from each formatted buffer access; packed or unknown formats use u32.
+    let (buffer_u8, buffer_u16) = {
+        let mut uses_u8 = false;
+        let mut uses_u16 = false;
+        for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+            if let IrOp::BufferLoadFormat { buffer, typed_format, .. }
+            | IrOp::BufferStoreFormat { buffer, typed_format, .. } = &i.op
+            {
+                let bi = buffer.0 as usize;
+                let fmt = if *typed_format != 0 {
+                    Some(*typed_format)
+                } else {
+                    ir.specialization.as_ref().and_then(|s| s.buffers.get(bi)).map(|b| b.descriptor_format)
+                };
+                if let Some(info) = fmt.and_then(format_info).filter(|i| !i.packed) {
+                    uses_u8 |= info.bits[0] == 8;
+                    uses_u16 |= info.bits[0] == 16;
+                }
+            }
+        }
+        (uses_u8, uses_u16)
+    };
     let n_buf = if profile.layout == LayoutVersion::V0 {
         buf_desc.iter().filter(|&&d| d != u32::MAX).count() as u32
     } else {
@@ -532,29 +559,63 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         descriptor_mask |= 1u64 << KIND_BUFFERS;
         match profile.layout {
             LayoutVersion::V0 => {
-                // Single descriptor array at set 0, binding NativeBinding(stage, KIND_BUFFERS)
+                // Reference DefineDescriptors (spirvEmitterModule.cpp:345-355): one array per
+                // live element width, all at the same binding and Aliased when widths are mixed.
                 let c_bufs = get_const_u32(&mut b, &mut u32_consts, buf_count);
-                let ty_buf_arr = b.alloc_id();
-                SpirvBuilder::emit_into(
-                    &mut b.types_globals,
-                    op::TYPE_ARRAY,
-                    &[ty_buf_arr, ty_ssbo_struct, c_bufs],
-                );
-                let ty_ptr_buf_arr = b.alloc_id();
-                SpirvBuilder::emit_into(
-                    &mut b.types_globals,
-                    op::TYPE_POINTER,
-                    &[ty_ptr_buf_arr, storage::STORAGE_BUFFER, ty_buf_arr],
-                );
-                let var = b.alloc_id();
-                SpirvBuilder::emit_into(
-                    &mut b.types_globals,
-                    op::VARIABLE,
-                    &[ty_ptr_buf_arr, var, storage::STORAGE_BUFFER],
-                );
-                b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
-                b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_BUFFERS)]);
-                var_buffers_array = Some(var);
+                let aliased = buffer_u8 || buffer_u16 || ir.resources.uses_int64_atomics;
+                if buffer_u8 {
+                    b.extension("SPV_KHR_8bit_storage");
+                    b.capability(cap::STORAGE_BUFFER_8_BIT_ACCESS);
+                }
+                if buffer_u16 {
+                    b.capability(cap::STORAGE_BUFFER_16_BIT_ACCESS);
+                }
+                for (bits, used) in [(8, buffer_u8), (16, buffer_u16), (32, true), (64, ir.resources.uses_int64_atomics)] {
+                    if !used {
+                        continue;
+                    }
+                    let (element, runtime, block) = if bits == 32 {
+                        (ty_u32, ty_rt_u32, ty_ssbo_struct)
+                    } else {
+                        let element = if bits == 64 {
+                            ty_u64
+                        } else {
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[id, bits, 0]);
+                            id
+                        };
+                        let runtime = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_RUNTIME_ARRAY, &[runtime, element]);
+                        b.decorate(runtime, deco::ARRAY_STRIDE, &[bits / 8]);
+                        let block = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[block, runtime]);
+                        b.decorate(block, deco::BLOCK, &[]);
+                        b.member_decorate(block, 0, deco::OFFSET, &[0]);
+                        (element, runtime, block)
+                    };
+                    let ty_buf_arr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_buf_arr, block, c_bufs]);
+                    let ty_ptr_buf_arr = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.types_globals,
+                        op::TYPE_POINTER,
+                        &[ty_ptr_buf_arr, storage::STORAGE_BUFFER, ty_buf_arr],
+                    );
+                    let var = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.types_globals,
+                        op::VARIABLE,
+                        &[ty_ptr_buf_arr, var, storage::STORAGE_BUFFER],
+                    );
+                    b.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+                    b.decorate(var, deco::BINDING, &[native_binding(ir.stage, KIND_BUFFERS)]);
+                    if aliased {
+                        b.decorate(var, deco::ALIASED, &[]);
+                    }
+                    if bits == 32 {
+                        var_buffers_array = Some(var);
+                    }
+                }
             }
             LayoutVersion::V1 => {
                 // Separate per-buffer bindings with NonWritable on read-only buffers (ARCHITECTURE §10)

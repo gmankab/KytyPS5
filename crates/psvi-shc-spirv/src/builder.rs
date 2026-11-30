@@ -194,6 +194,8 @@ pub mod cap {
     pub const STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5305;
     pub const PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
     pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    pub const STORAGE_BUFFER_16_BIT_ACCESS: u32 = 4433;
+    pub const STORAGE_BUFFER_8_BIT_ACCESS: u32 = 4448;
 }
 
 /// SPIR-V storage classes.

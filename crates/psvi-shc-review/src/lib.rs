@@ -709,3 +709,126 @@ pub fn pixel_io_diff(pr: &Interface, rf: &Interface) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_shc::ir::spec::{BufferSpec, Specialization};
+    use psvi_shc::ir::{AccessFlags, HostProfile, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    use psvi_shc::spirv::builder::{cap, deco, op};
+    use psvi_shc::spirv::{KIND_BUFFERS, emit_spirv, native_binding, verify_spirv_structure};
+
+    /// SHCBIND: the reference declares buffer aliases in u8/u16/u32/u64 order, with the
+    /// corresponding runtime-array strides (spirvEmitterModule.cpp:125-140, :345-355). The
+    /// specialization's 8/16-bit formats set buffer_u8/buffer_u16
+    /// (ShaderInfoCollection.cpp:343-352); buffer_int64_atomics sets the u64 alias.
+    #[test]
+    fn buffer_aliases_validate_and_are_bindable() {
+        let mut ir = IrProgram::new(psvi_shc::ir::Stage::Compute, 0xa1, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let b8 = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            true,
+        );
+        let b16 = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 4, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            true,
+        );
+        let b64 = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 8, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            false,
+        );
+        ir.specialization = Some(Specialization {
+            buffers: vec![
+                BufferSpec { descriptor_format: 1, ..BufferSpec::default() },
+                BufferSpec { descriptor_format: 7, ..BufferSpec::default() },
+                BufferSpec::default(),
+            ],
+            ..Specialization::default()
+        });
+        // The IR's summary of the reference's buffer_int64_atomics flag (ShaderIR.h:829).
+        ir.resources.uses_int64_atomics = true;
+        let bb = ir.add_block();
+        let zero = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+        ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferLoadFormat { buffer: b8, byte_address: zero, components: 1, typed_format: 0 },
+        );
+        ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferLoadFormat { buffer: b16, byte_address: zero, components: 1, typed_format: 0 },
+        );
+        ir.emit(
+            bb,
+            IrType::Vec2U32,
+            Uniformity::Varying,
+            IrOp::BufferLoad { buffer: b64, dword_offset: zero, count: 2, unchecked_bounds: false },
+        );
+
+        let module = emit_spirv(&ir, &HostProfile::default()).unwrap();
+        verify_spirv_structure(&module.spirv).unwrap();
+        assert_eq!(module.descriptor_counts[KIND_BUFFERS as usize], 3);
+        let ours = interface(&module.spirv);
+        let key = (0, native_binding(ir.stage, KIND_BUFFERS));
+        let expected = "sc12:struct{u8[]}[3] + sc12:struct{u16[]}[3] + sc12:struct{u32[]}[3] + sc12:struct{u64[]}[3]";
+        assert_eq!(ours.descriptors.get(&key).map(String::as_str), Some(expected));
+        let mut capabilities = std::collections::HashSet::new();
+        let mut aliased = 0;
+        let mut at = 5;
+        while at < module.spirv.len() {
+            let wc = (module.spirv[at] >> 16) as usize;
+            let opcode = module.spirv[at] & 0xffff;
+            let w = &module.spirv[at..at + wc];
+            match opcode {
+                x if x == u32::from(op::CAPABILITY) => {
+                    capabilities.insert(w[1]);
+                }
+                x if x == u32::from(op::DECORATE) && w[2] == deco::ALIASED => aliased += 1,
+                _ => {}
+            }
+            at += wc;
+        }
+        assert!(capabilities.contains(&cap::STORAGE_BUFFER_8_BIT_ACCESS));
+        assert!(capabilities.contains(&cap::STORAGE_BUFFER_16_BIT_ACCESS));
+        assert!(capabilities.contains(&cap::INT64));
+        assert!(capabilities.contains(&cap::INT64_ATOMICS));
+        assert_eq!(aliased, 4);
+        let mut reference = Interface {
+            descriptors: ours.descriptors.clone(),
+            push: ours.push.clone(),
+            io: ours.io.clone(),
+            local_size: ours.local_size,
+        };
+        reference.descriptors.insert(key, expected.to_owned());
+        assert_eq!(bindable(&ours, &reference), None);
+
+        let Ok(version) = std::process::Command::new("spirv-val").arg("--version").output() else {
+            eprintln!("spirv-val unavailable; skipping external validation");
+            return;
+        };
+        if !version.status.success() {
+            eprintln!("spirv-val unavailable; skipping external validation");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("psvi-shc-buffer-aliases-{}.spv", std::process::id()));
+        let bytes: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let result = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(result.status.success(), "spirv-val: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}
