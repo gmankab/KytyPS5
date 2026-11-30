@@ -2127,3 +2127,23 @@ fn lds_mskor_is_a_cas_loop() {
     let nots = is.iter().filter(|(op, _)| *op == 200).count();
     assert!(nots >= 1, "the inverted mask");
 }
+
+/// S_MEMREALTIME reads the device clock once as a u64 and extracts both words
+/// (ReadRealtimeClock, spirvEmitterFlow.cpp:1059-1075).
+#[test]
+fn realtime_clock_reads_once_and_extracts() {
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0xc1, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let clk = ir.emit(bb, IrType::Vec2U32, Uniformity::Uniform, IrOp::RealtimeClock);
+    ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ExtractElement { composite: clk, index: 0 });
+    ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ExtractElement { composite: clk, index: 1 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    assert_eq!(is.iter().filter(|(op, _)| *op == 5056).count(), 1, "one OpReadClockKHR");
+    assert!(is.iter().filter(|(op, _)| *op == 113).count() >= 2, "both word extractions");
+    let caps: Vec<u32> = m.spirv.windows(2).filter(|w| w[0] == (2 << 16) | 17).map(|w| w[1]).collect();
+    assert!(caps.contains(&60), "ShaderClockKHR capability");
+}

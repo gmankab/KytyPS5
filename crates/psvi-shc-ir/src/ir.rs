@@ -534,6 +534,9 @@ pub enum IrOp {
     F64Alu { op: F64Op, args: Vec<ValueId> },
     /// A double-precision comparison of two (low, high) pairs; result `Bool`.
     F64Compare { pred: F64Cmp, a: [ValueId; 2], b: [ValueId; 2] },
+    /// The device realtime clock as `Vec2U32` (low, high) — one op reads both words
+    /// (ReadRealtimeClock, spirvEmitterFlow.cpp:1059-1075); S_MEMREALTIME (Memory.cpp:972-973).
+    RealtimeClock,
     // a raw byte/short buffer store (BUFFER_STORE_BYTE/SHORT and their D16_HI forms): the
     // value is already narrowed to `bits`; neighboring lanes share the host dword, so the
     // emitter merges with a compare-exchange loop (StoreSubwordInBounds,
@@ -889,6 +892,7 @@ impl IrOp {
         match self {
             Self::ConstU32(_)
             | Self::ConstU64(_)
+            | Self::RealtimeClock
             | Self::ConstF32(_)
             | Self::ConstBool(_)
             | Self::GetUserData(_)
