@@ -295,6 +295,35 @@ fn unwritten_diffs(got: &[u8], want: &[u8], input: &[u8]) -> (usize, usize) {
     (differ, unwritten)
 }
 
+/// Memory as of op: how many of the next ops (`tags`, at least one, at most `chunk`) form one
+/// unit. Ops of a unit read the memory of its first op, so the unit ends before the first op
+/// that reads a page a change event (`events`: (first op that sees it, page), sorted) inside
+/// the unit replaced, i.e. with `tags[0] < ord <= tags[i]` (a DMA copy the command processor
+/// makes right before a dispatch that reads its destination: pass 3 op 707 of gold-1d read
+/// the previous frame's copy). `reads(tag)`: the op's read ranges (address, bytes).
+fn unit_len<'r>(
+    tags: &[u64],
+    chunk: usize,
+    events: &[(u64, u64)],
+    reads: impl Fn(u64) -> &'r [(u64, u64)],
+) -> usize {
+    let n = chunk.min(tags.len()).max(1);
+    let Some(&first) = tags.first() else { return n };
+    let lo = events.partition_point(|e| e.0 <= first);
+    for (i, &t) in tags.iter().enumerate().take(n).skip(1) {
+        let hi = events.partition_point(|e| e.0 <= t);
+        let r = reads(t);
+        if !r.is_empty()
+            && events[lo..hi]
+                .iter()
+                .any(|&(_, pg)| r.iter().any(|&(a, b)| a < pg + 4096 && pg < a.saturating_add(b)))
+        {
+            return i;
+        }
+    }
+    n
+}
+
 /// `--isolate`: how the golden bytes `w` of one recorded GPU-written range become the run's
 /// memory, per 64 KiB canonical granule: (canonical start, end, offset into `w`, same). `canon`
 /// is the range's canonical split (pieces in range order). `same` granules hold what the run
@@ -1815,6 +1844,26 @@ fn main() -> ExitCode {
         Vec::new()
     };
     mem_events.sort_unstable();
+    // Units end before an op that reads a page changed inside the unit (`unit_len`): every
+    // change event (CPU-only pages and the CPU's changes on GPU-written pages), and each op's
+    // read ranges.
+    let mut page_events: Vec<(u64, u64)> = mem_events.clone();
+    page_events.extend(gpu_events.iter().map(|e| (e.0, e.1)));
+    page_events.sort_unstable();
+    let mut op_reads: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    if as_of_op {
+        for po in &driven.ops {
+            let Some(seg) = &po.contract else { continue };
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for a in seg.op_accesses(w) {
+                    use psvi_ir::resolved::AccessUsage as U;
+                    if a.read && !matches!(a.usage, U::PageTable | U::ImageHeap) && a.range.bytes <= 1 << 32 {
+                        op_reads.entry(po.ordinal).or_default().push((a.range.address, a.range.bytes));
+                    }
+                }
+            }
+        }
+    }
     // Diagnostic `--late-changes P` (with --memory-as-of-op): the reads of pass P's ops whose
     // pages change after the pass within the window (window-end memory differs from the op's).
     if let Some(pn) = arg("--late-changes").and_then(|v| v.parse::<u32>().ok())
@@ -2800,6 +2849,7 @@ fn main() -> ExitCode {
         }
         let mut t_cpu = Instant::now();
         let (mut ev_next, mut mem_changed_pages, mut mem_intra_unit) = (0usize, 0u64, 0u64);
+        let mut units_cut = 0u64;
         // CPU changes on GPU-written pages: next event; (word runs, bytes) entered; words of a
         // deferral read-back taken from a change not entered yet.
         let (mut gev_next, mut cpu_delta, mut cpu_words) = (0usize, (0u64, 0u64), 0u64);
@@ -2934,7 +2984,16 @@ fn main() -> ExitCode {
             // then takes fewer ops than offered; the rest starts the next unit).
             let (mut at, mut k) = (0usize, 0usize);
             while at < pass_inputs.len() {
-                let part = &pass_inputs[at..(at + chunk).min(pass_inputs.len())];
+                let mut part = &pass_inputs[at..(at + chunk).min(pass_inputs.len())];
+                // Not for a pass pushed whole (refused up front, or `--unit frame`): it must stay one unit.
+                if as_of_op && it == 0 && !known && !per_frame && part.len() > 1 {
+                    let tags: Vec<u64> = part.iter().map(|op| op.tag).collect();
+                    let n = unit_len(&tags, chunk, &page_events, |t| op_reads.get(&t).map_or(&[], Vec::as_slice));
+                    if n < part.len() {
+                        units_cut += 1;
+                        part = &part[..n];
+                    }
+                }
                 if as_of_op && it == 0 && let Some(first) = part.first() {
                     let to = first.tag;
                     let mut n = 0u64;
@@ -3852,7 +3911,7 @@ fn main() -> ExitCode {
         println!("skipped passes (harness rule): {skipped_passes}");
         if as_of_op {
             println!(
-                "memory as of op: {mem_changed_pages} page changes reported between units; {mem_intra_unit} (counted once per unit) fall inside a unit (its ops read the unit's first op's memory)"
+                "memory as of op: {mem_changed_pages} page changes reported between units; {mem_intra_unit} (counted once per unit) fall inside a unit (its ops read the unit's first op's memory); {units_cut} units ended early before an op reading a page changed inside them"
             );
             println!(
                 "memory as of op: {} CPU word runs ({} bytes) on GPU-written pages entered into the arena ({} of {} change events)",
@@ -3966,7 +4025,26 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{gold_granules, unwritten_diffs};
+    use super::{gold_granules, unit_len, unwritten_diffs};
+
+    #[test]
+    fn unit_ends_before_an_op_reading_a_page_changed_inside_it() {
+        let reads = |t: u64| -> &'static [(u64, u64)] {
+            match t {
+                12 => &[(0x5000 + 0x10, 0x20)],
+                13 => &[(0x9000, 0x10)],
+                _ => &[],
+            }
+        };
+        // Page 0x5000 changes for op 12: ops 10, 11 form the unit.
+        assert_eq!(unit_len(&[10, 11, 12, 13], 64, &[(12, 0x5000)], reads), 2);
+        // A change at the unit's first op is entered before the unit: no cut.
+        assert_eq!(unit_len(&[12, 13], 64, &[(12, 0x5000)], reads), 2);
+        // A change no op of the unit reads: no cut; the chunk still bounds the unit.
+        assert_eq!(unit_len(&[10, 11, 12, 13], 3, &[(11, 0x7000)], reads), 3);
+        // Op 13 reads a page changed for op 11.
+        assert_eq!(unit_len(&[10, 11, 12, 13], 64, &[(11, 0x9000)], reads), 3);
+    }
 
     const G: u64 = 64 << 10;
 
