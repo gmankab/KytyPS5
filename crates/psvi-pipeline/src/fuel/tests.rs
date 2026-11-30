@@ -326,3 +326,66 @@ fn the_report_buffer_is_declared_and_listed_by_the_entry_point() {
     assert_eq!(o2[parse(&o2).unwrap().entry_points[0]] >> 16, 5);
     assert_eq!(run(&o2, 1000).unwrap().0, 16);
 }
+
+/// A `break` under an `if`, in the shape of the frame's pass-54 modules: the block every
+/// iteration passes (22) selects the block (23) whose conditional branch leaves the loop;
+/// neither condition ever lets the loop out. `flip` swaps the polarity of both branches.
+fn nested_break_loop(flip: bool) -> Vec<u32> {
+    let mut b = Vec::new();
+    // false / true without a bool constant: 10 < 0, 10 >= 0.
+    let (never, into) = if flip {
+        (op::UGREATER_THAN_EQUAL, [31, 24, 23])
+    } else {
+        (op::ULESS_THAN, [31, 23, 24])
+    };
+    let out = if flip { [32, 27, 26] } else { [32, 26, 27] };
+    word(op::LABEL, &[20], &mut b);
+    word(op::VARIABLE, &[PTR, X, SC_FUNCTION, C0], &mut b);
+    word(op::BRANCH, &[21], &mut b);
+    word(op::LABEL, &[21], &mut b);
+    word(op::LOOP_MERGE, &[26, 25, 0], &mut b);
+    word(op::BRANCH, &[22], &mut b);
+    word(op::LABEL, &[22], &mut b);
+    word(never, &[BOOL, 31, C10, C0], &mut b);
+    word(op::SELECTION_MERGE, &[24, 0], &mut b);
+    word(op::BRANCH_CONDITIONAL, &into, &mut b);
+    word(op::LABEL, &[23], &mut b);
+    word(never, &[BOOL, 32, C10, C0], &mut b);
+    word(op::BRANCH_CONDITIONAL, &out, &mut b);
+    word(op::LABEL, &[27], &mut b);
+    word(op::BRANCH, &[24], &mut b);
+    word(op::LABEL, &[24], &mut b);
+    word(op::BRANCH, &[25], &mut b);
+    word(op::LABEL, &[25], &mut b);
+    word(op::BRANCH, &[21], &mut b);
+    word(op::LABEL, &[26], &mut b);
+    word(op::RETURN, &[], &mut b);
+    header(40, &b)
+}
+
+#[test]
+fn a_break_inside_a_selection_is_forced_from_the_block_every_iteration_passes() {
+    for flip in [false, true] {
+        let w = nested_break_loop(flip);
+        assert_eq!(run(&w, 1_000_000), None, "the input spins");
+        let (o, s) = instrument(&w, &CFG).unwrap();
+        assert_eq!((s.loops, s.fueled, s.nested_exit), (1, 1, 1));
+        let v = verify(&o, CFG.cap).unwrap();
+        assert_eq!((v.loops, v.fueled, v.nested_exit), (1, 1, 1));
+        let (back, report) = run(&o, 1_000_000).expect("ends");
+        assert_eq!(back, u64::from(CFG.cap));
+        assert_eq!(report[0], 1);
+        // One of the two forced branches put back: the proof fails.
+        let m = parse(&o).unwrap();
+        let f = &m.functions[0];
+        for label in [22, 23] {
+            let b = f.blocks.iter().find(|b| b.label == label).unwrap();
+            let mut bad = o.clone();
+            bad[b.term + 1] = if label == 22 { 31 } else { 32 };
+            assert!(
+                matches!(verify(&bad, CFG.cap), Err(FuelError::NotFueled { .. })),
+                "{label}"
+            );
+        }
+    }
+}

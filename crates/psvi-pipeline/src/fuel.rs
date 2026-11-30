@@ -14,7 +14,10 @@
 //! - the counter is advanced in one block of the loop that every iteration passes (it dominates
 //!   every back edge) and that already ends in a conditional branch to the loop's merge block;
 //!   that branch's condition is combined with "counter < cap", so a loop out of fuel leaves
-//!   through its own exit edge. No block, edge or phi is added or changed: the module's
+//!   through its own exit edge. Where the exit branch sits inside selections (a `break` under
+//!   `if`s), the counter is advanced in the block every iteration passes and the conditional
+//!   branches on the way from it to the exit branch (each the only way into the next) are
+//!   forced towards the exit as well. No block, edge or phi is added or changed: the module's
 //!   structure is exactly the input's;
 //! - with a report binding, the loop's merge block stores 1 into word 0 of a storage buffer
 //!   when the cap fired (word 1 takes the store otherwise: no branch), so the host can read
@@ -82,6 +85,8 @@ pub struct FuelStats {
     pub unreachable: u32,
     /// Fueled loops whose exit block is the loop header itself.
     pub exit_in_header: u32,
+    /// Fueled loops whose exit branch sits inside selections (more than one branch forced).
+    pub nested_exit: u32,
     /// The report buffer was declared.
     pub report: bool,
 }
@@ -477,9 +482,12 @@ struct Loop {
     merge: u32,
     /// Blocks with an edge to the header from inside the loop.
     latches: Vec<usize>,
-    /// Blocks every iteration passes that end in a conditional branch with exactly one target
-    /// the merge block: (block, the TRUE target is the merge block).
-    exits: Vec<(usize, bool)>,
+    /// Ways out a fuel test can force, shortest first. Each is a chain of blocks that end in
+    /// a conditional branch, as (block, the forced target is the TRUE one): the first block is
+    /// one every iteration passes (it dominates every latch); each block's forced target is
+    /// the next block, which has no other predecessor; the last block's forced target is the
+    /// merge block (its other target is not).
+    exits: Vec<Vec<(usize, bool)>>,
 }
 
 fn loops(m: &Module<'_>, f: &Function) -> Vec<Loop> {
@@ -519,10 +527,39 @@ fn loops(m: &Module<'_>, f: &Function) -> Vec<Loop> {
             if (tt == merge) == (ff == merge) {
                 continue;
             }
-            if latches.iter().all(|&l| f.dominates(x, l)) {
-                exits.push((x, tt == merge));
+            let mut chain = vec![(x, tt == merge)];
+            let mut cur = x;
+            let mut ok = true;
+            while !latches.iter().all(|&l| f.dominates(cur, l)) {
+                // Up to the block every iteration passes: through the only predecessor, which
+                // must choose `cur` by a conditional branch.
+                let mut preds = (0..f.blocks.len()).filter(|&p| f.blocks[p].succ.contains(&cur));
+                let (Some(p), None) = (preds.next(), preds.next()) else {
+                    ok = false;
+                    break;
+                };
+                let pt = f.blocks[p].term;
+                let cl = f.blocks[cur].label;
+                if cur == h
+                    || !body[p]
+                    || !f.reachable(p)
+                    || chain.len() > f.blocks.len()
+                    || m.w[pt] & 0xffff != op::BRANCH_CONDITIONAL
+                    || m.w[pt + 2] == m.w[pt + 3]
+                    || (m.w[pt + 2] != cl && m.w[pt + 3] != cl)
+                {
+                    ok = false;
+                    break;
+                }
+                chain.push((p, m.w[pt + 2] == cl));
+                cur = p;
+            }
+            if ok {
+                chain.reverse();
+                exits.push(chain);
             }
         }
+        exits.sort_by_key(Vec::len);
         out.push(Loop {
             header: h,
             merge,
@@ -725,44 +762,67 @@ pub fn instrument(w: &[u32], cfg: &FuelConfig) -> Result<(Vec<u32>, FuelStats), 
                 stats.fueled += 1;
                 continue;
             }
-            // The header itself when it qualifies (the plain `while` shape), else the first.
-            let Some(&(e, true_exits)) = l
+            // The header itself when it qualifies (the plain `while` shape), else the
+            // shortest way out none of whose branches another loop's test already took.
+            let Some(chain) = l
                 .exits
                 .iter()
-                .find(|x| x.0 == l.header)
-                .or_else(|| l.exits.iter().find(|x| !taken.contains(&x.0)))
+                .find(|x| x.len() == 1 && x[0].0 == l.header)
+                .or_else(|| {
+                    l.exits
+                        .iter()
+                        .find(|x| x.iter().all(|y| !taken.contains(&y.0)))
+                })
             else {
                 return Err(FuelError::NoExit {
                     header: hb.label,
                     merge: l.merge,
                 });
             };
-            taken.insert(e);
-            if e == l.header {
+            taken.extend(chain.iter().map(|x| x.0));
+            if chain.len() == 1 && chain[0].0 == l.header {
                 stats.exit_in_header += 1;
+            }
+            if chain.len() > 1 {
+                stats.nested_exit += 1;
             }
             let var = id();
             word(op::VARIABLE, &[ptr_fn, var, SC_FUNCTION, c0], &mut vars);
-            let eb = &f.blocks[e];
-            let (seen, n, test, cond) = (id(), id(), id(), id());
-            let old = m.w[eb.term + 1];
+            let (seen, n) = (id(), id());
             let mut code = Vec::new();
             word(op::LOAD, &[uint, seen, var], &mut code);
             word(op::IADD, &[uint, n, seen, c1], &mut code);
             word(op::STORE, &[var, n], &mut code);
-            if true_exits {
+            // Out of fuel / fuel left, defined in the first block (it dominates the others).
+            let (mut out_of, mut left) = (None, None);
+            if chain.iter().any(|x| x.1) {
+                let t = id();
                 word(
                     op::UGREATER_THAN_EQUAL,
-                    &[boolean, test, seen, ccap],
+                    &[boolean, t, seen, ccap],
                     &mut code,
                 );
-                word(op::LOGICAL_OR, &[boolean, cond, old, test], &mut code);
-            } else {
-                word(op::ULESS_THAN, &[boolean, test, seen, ccap], &mut code);
-                word(op::LOGICAL_AND, &[boolean, cond, old, test], &mut code);
+                out_of = Some(t);
             }
-            ins.push((eb.merge_at.unwrap_or(eb.term), code));
-            patch.push((eb.term + 1, cond));
+            if chain.iter().any(|x| !x.1) {
+                let t = id();
+                word(op::ULESS_THAN, &[boolean, t, seen, ccap], &mut code);
+                left = Some(t);
+            }
+            for &(b, to_true) in chain {
+                let eb = &f.blocks[b];
+                let cond = id();
+                let old = m.w[eb.term + 1];
+                match (to_true, out_of, left) {
+                    (true, Some(t), _) => word(op::LOGICAL_OR, &[boolean, cond, old, t], &mut code),
+                    (false, _, Some(t)) => {
+                        word(op::LOGICAL_AND, &[boolean, cond, old, t], &mut code)
+                    }
+                    _ => return Err(FuelError::Malformed("fuel test")),
+                }
+                ins.push((eb.merge_at.unwrap_or(eb.term), std::mem::take(&mut code)));
+                patch.push((eb.term + 1, cond));
+            }
             if let Some((rvar, ptr_word)) = report {
                 let Some(mb) = f.blocks.iter().find(|b| b.label == l.merge) else {
                     return Err(FuelError::Malformed("merge block not in the function"));
@@ -919,19 +979,12 @@ pub fn verify(w: &[u32], max_cap: u32) -> Result<FuelStats, FuelError> {
             }
             let mut why = "no exit block every iteration passes";
             let mut ok = false;
-            for &(e, true_exits) in &l.exits {
-                let cond = w[f.blocks[e].term + 1];
-                let (join, cmp) = if true_exits {
-                    (op::LOGICAL_OR, op::UGREATER_THAN_EQUAL)
-                } else {
-                    (op::LOGICAL_AND, op::ULESS_THAN)
-                };
-                let Some(j) = def(cond, join, e) else {
-                    why = "the exit condition is not combined with a fuel test";
-                    continue;
-                };
-                // One operand of the combination is the fuel test (the other the loop's own).
-                let fuel_test = |t: &[u32]| -> Result<(), &'static str> {
+            for chain in &l.exits {
+                // The block every iteration passes: it holds the counter's advance and tests.
+                let e = chain[0].0;
+                // One operand of a combination is the fuel test (the other the loop's own):
+                // the value it compares, when it is a sound test.
+                let fuel_test = |t: &[u32]| -> Result<u32, &'static str> {
                     let (seen, cap) = (t[0], t[1]);
                     if m.uint_consts.get(&cap).is_none_or(|&c| c > max_cap) {
                         return Err("the cap is not a constant within the limit");
@@ -962,20 +1015,46 @@ pub fn verify(w: &[u32], max_cap: u32) -> Result<FuelStats, FuelError> {
                     {
                         return Err("the exit block does not advance the counter it tests");
                     }
-                    Ok(())
+                    Ok(seen)
                 };
-                let mut found = Err("no fuel comparison in the exit block");
-                for t in j.iter().filter_map(|&x| def(x, cmp, e)) {
-                    found = fuel_test(t);
-                    if found.is_ok() {
+                // Every branch of the chain is forced by a test of the same counter value.
+                let mut found: Result<Option<u32>, &'static str> = Ok(None);
+                for &(b, to_true) in chain {
+                    let cond = w[f.blocks[b].term + 1];
+                    let (join, cmp) = if to_true {
+                        (op::LOGICAL_OR, op::UGREATER_THAN_EQUAL)
+                    } else {
+                        (op::LOGICAL_AND, op::ULESS_THAN)
+                    };
+                    let Some(j) = def(cond, join, b) else {
+                        found = Err("the exit condition is not combined with a fuel test");
+                        break;
+                    };
+                    let mut this = Err("no fuel comparison in the exit block");
+                    for t in j.iter().filter_map(|&x| def(x, cmp, e)) {
+                        this = fuel_test(t);
+                        if this.is_ok() {
+                            break;
+                        }
+                    }
+                    found = match (this, found) {
+                        (Ok(s), Ok(None)) => Ok(Some(s)),
+                        (Ok(s), Ok(Some(p))) if s == p => Ok(Some(s)),
+                        (Ok(_), _) => Err("the branches of one exit test different counters"),
+                        (Err(x), _) => Err(x),
+                    };
+                    if found.is_err() {
                         break;
                     }
                 }
                 match found {
-                    Ok(()) => {
+                    Ok(_) => {
                         ok = true;
-                        if e == l.header {
+                        if chain.len() == 1 && e == l.header {
                             stats.exit_in_header += 1;
+                        }
+                        if chain.len() > 1 {
+                            stats.nested_exit += 1;
                         }
                         break;
                     }
