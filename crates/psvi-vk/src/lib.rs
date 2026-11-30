@@ -10,6 +10,7 @@
 //! - [`OffscreenTarget`] + readback, [`compare`] for golden images.
 //! - [`TimestampPool`], [`Breadcrumbs`], debug-utils names and labels.
 //! - [`indirect`]: CPU guards for indirect records and calls (§3.4).
+//! - [`dgc`]: raw `VK_EXT_device_generated_commands` bindings (newer than `ash`; unused so far).
 //!
 //! A platform crate (layer 3): it depends on no PSVI crate. The glue that lets the label table
 //! of `psvi-sync` run on a [`Timeline`] lives in the assembly crate (`psvi-backend`, feature
@@ -49,6 +50,7 @@ mod compile;
 mod context;
 mod debug;
 mod descriptor;
+pub mod dgc;
 mod error;
 mod extfeat;
 pub mod format;
