@@ -476,7 +476,7 @@ pub fn drive_late<'c>(
     let mut phase_s: Vec<(&str, f64)> = Vec::new();
     let (mut advance_ns, mut cp_ns, mut resolve_all_ns) = (0u64, 0u64, 0u64);
     let (mut first_ns, mut late_ns, mut late_read_ns) = (0u64, 0u64, 0u64);
-    let mut slowest: Vec<(u64, u64, [u64; 4])> = Vec::new();
+    let mut slowest: Vec<(u64, u64, [u64; 7])> = Vec::new();
     // ---- scan ----
     let events =
         psvi_scan::capture::intake_events(cap).map_err(|e| Error::Stage(format!("intake: {e}")))?;
@@ -808,6 +808,12 @@ pub fn drive_late<'c>(
         };
         let t_op = std::time::Instant::now();
         let ph0 = stage.phase_ns;
+        let rel = std::sync::atomic::Ordering::Relaxed;
+        let st0 = [
+            map.stats.populated.load(rel),
+            map.stats.guard_calls.load(rel),
+            map.stats.read_calls.load(rel),
+        ];
         let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
             stage.resolve_op(&reader, &inp)
         })
@@ -817,6 +823,9 @@ pub fn drive_late<'c>(
             (stage.phase_ns[1] - ph0[1]) / 1_000_000,
             (stage.phase_ns[2] - ph0[2]) / 1_000_000,
             out.heap_ns / 1_000_000,
+            map.stats.populated.load(rel) - st0[0],
+            map.stats.guard_calls.load(rel) - st0[1],
+            map.stats.read_calls.load(rel) - st0[2],
         ];
         first_ns += t_op.elapsed().as_nanos() as u64;
         let t_late = std::time::Instant::now();
@@ -1602,7 +1611,7 @@ pub fn drive_late<'c>(
         slowest.sort_unstable_by(|a, b| b.cmp(a));
         let over = slowest.iter().filter(|s| s.0 > 10_000_000).count();
         notes.push(format!(
-            "drive timing: {} of {} resolved ops took over 10 ms ({:.1} s together); slowest (ms, op, [parallel phase, post-pass, serial redos, heap] ms): {:?}",
+            "drive timing: {} of {} resolved ops took over 10 ms ({:.1} s together); slowest (ms, op, [parallel phase, post-pass, serial redos, heap] ms, pages populated, guard loads, map reads): {:?}",
             over,
             slowest.len(),
             slowest.iter().take(over).map(|s| s.0).sum::<u64>() as f64 / 1e9,
