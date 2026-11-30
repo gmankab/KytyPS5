@@ -385,3 +385,65 @@ fn i16_vector_alu_extends_computes_and_merges() {
     assert!(ops.iter().any(|o| matches!(o, IrOp::Shl(_, _))), "shift missing");
     let _ = IrType::U32;
 }
+
+/// shc-i64-compares follow-up: signed 64-bit compares sign-extend a literal operand
+/// (EmitIntegerCompare, Compare.cpp:25-29 — "RDNA2 expands signed 64-bit integer literals by
+/// sign extension"); unsigned forms keep the zero extension.
+#[test]
+fn i64_compares_sign_extend_literals() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+
+    let vgpr = |r: u32| {
+        let mut o = Operand::default();
+        o.kind = OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let lit = |v: u32| {
+        let mut o = Operand::default();
+        o.kind = OperandKind::LiteralConstant;
+        o.value = v;
+        o
+    };
+    let inst = |opcode: Opcode, src1: Operand, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Vopc;
+        i.dst = vgpr(0);
+        i.src0 = vgpr(2);
+        i.src1 = src1;
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    // eq/ne/lt I64 with the literal -1 (0xffffffff): the high word is u32::MAX; the U64 form keeps 0
+    for (opcode, want_hi) in [
+        (Opcode::VCmpEqI64, u32::MAX),
+        (Opcode::VCmpNeI64, u32::MAX),
+        (Opcode::VCmpLtI64, u32::MAX),
+        (Opcode::VCmpEqU64, 0),
+    ] {
+        let program = Program { instructions: vec![inst(opcode, lit(0xffff_ffff), 0), end.clone()], ..Program::default() };
+        let ir = translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, run_optimizations: false, ..TranslateConfig::default() },
+        )
+        .unwrap();
+        // the high word of the compare pair is the sign-extended constant: some compare
+        // consumes a ConstU32(want_hi) directly
+        let const_ids: std::collections::HashSet<_> = ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| matches!(i.op, IrOp::ConstU32(x) if x == want_hi).then_some(i.id))
+            .collect();
+        let feeds_compare = ir.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+            let mut hit = false;
+            i.op.for_each_operand(|v| hit |= const_ids.contains(&v));
+            hit && matches!(i.op, IrOp::CmpEq(..) | IrOp::CmpNe(..) | IrOp::CmpLtS(..) | IrOp::CmpLtU(..))
+        });
+        assert!(feeds_compare, "{opcode:?}: the {want_hi:#x} literal high word must feed a compare");
+    }
+}

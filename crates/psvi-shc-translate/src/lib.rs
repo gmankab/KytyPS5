@@ -3350,20 +3350,26 @@ impl Translator<'_> {
             | Opcode::VCmpxGeU64
             | Opcode::VCmpxTU64 => {
                 use Opcode as O;
+                let signed = matches!(
+                    inst.opcode,
+                    O::VCmpLtI64 | O::VCmpEqI64 | O::VCmpLeI64 | O::VCmpGtI64 | O::VCmpNeI64 | O::VCmpGeI64
+                        | O::VCmpxLtI64 | O::VCmpxEqI64 | O::VCmpxLeI64 | O::VCmpxGtI64 | O::VCmpxNeI64 | O::VCmpxGeI64
+                );
                 let pair = |t: &mut Self, op: &Operand| -> [ValueId; 2] {
                     if op.kind == OperandKind::Vgpr {
                         [t.read_vgpr(op.reg), t.read_vgpr(op.reg + 1)]
+                    } else if signed && op.kind == OperandKind::LiteralConstant {
+                        // RDNA2 expands signed 64-bit integer literals by sign extension
+                        // (EmitIntegerCompare, Compare.cpp:25-29); the inline constants already
+                        // sign-extend in read_pair
+                        let hi = if (op.value as i32) < 0 { u32::MAX } else { 0 };
+                        [t.const_u32(op.value), t.const_u32(hi)]
                     } else {
                         t.read_pair(op)
                     }
                 };
                 let [a_lo, a_hi] = pair(self, &inst.src0);
                 let [b_lo, b_hi] = pair(self, &inst.src1);
-                let signed = matches!(
-                    inst.opcode,
-                    O::VCmpLtI64 | O::VCmpEqI64 | O::VCmpLeI64 | O::VCmpGtI64 | O::VCmpNeI64 | O::VCmpGeI64
-                        | O::VCmpxLtI64 | O::VCmpxEqI64 | O::VCmpxLeI64 | O::VCmpxGtI64 | O::VCmpxNeI64 | O::VCmpxGeI64
-                );
                 let eq_lo = self.bool_u(IrOp::CmpEq(a_lo, b_lo));
                 let eq_hi = self.bool_u(IrOp::CmpEq(a_hi, b_hi));
                 let eq = self.emit_bool(IrOp::BoolAnd(eq_lo, eq_hi));
