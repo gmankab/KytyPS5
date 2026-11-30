@@ -94,7 +94,7 @@ pub use pipeline::{
     RasterState, ShaderModule, ShaderStage, SpecConstants, StatValue, Statistic,
 };
 pub use query::{RegionTime, TimestampPool};
-pub use queue::{Batch, SubmitQueue, Timeline};
+pub use queue::{Batch, CollectStats, SubmitQueue, Timeline};
 pub use record::{
     AttachmentLoad, BufferBarrier, ImageBarrier, MAX_BIND_SETS, MAX_PUSH_SLICE, MAX_VERTEX_BUFFERS,
     RenderingAttachment, RenderingDesc,

@@ -218,6 +218,12 @@ pub struct Textures {
     /// Images [`Self::invalidate`] dropped from the identity maps: no lookup returns them again
     /// (indices are never reused; the slots stay as tombstones).
     retired: std::collections::HashSet<usize>,
+    /// Guest texture bytes read at lowering (cumulative) by how they became linear: kept as
+    /// read (the guest layout is the packed linear one), row-copied from a padded linear
+    /// surface, detiled from a tiled one.
+    pub identity_bytes: u64,
+    pub linear_bytes: u64,
+    pub detiled_bytes: u64,
     /// Of `retired`: images handed to the device half for destruction ([`Self::release`]); a
     /// table sync does not create them (any more).
     released: std::collections::HashSet<usize>,
@@ -1201,15 +1207,30 @@ impl Textures {
         }
         let lin = layout.linear();
         let mut linear = Vec::new();
-        let (base, dst) = if self.linear {
-            linear.resize(lin.size as usize, 0u8);
-            (0, &mut linear[..])
+        let base = if self.linear && layout.linear_identity() {
+            // The guest bytes are the packed linear layout already: kept as they are (no
+            // second buffer, no detile).
+            self.identity_bytes += lin.size;
+            linear = guest;
+            linear.truncate(lin.size as usize);
+            0
         } else {
-            arena.put_zeroed(lin.size as usize)
+            let (base, dst) = if self.linear {
+                linear.resize(lin.size as usize, 0u8);
+                (0, &mut linear[..])
+            } else {
+                arena.put_zeroed(lin.size as usize)
+            };
+            if layout.block.is_some() {
+                self.detiled_bytes += lin.size;
+            } else {
+                self.linear_bytes += lin.size;
+            }
+            psvi_detile::CpuDetiler::default()
+                .detile(&layout, &guest, dst)
+                .map_err(|e| format!("texture {:#x} detile: {e}", k.address))?;
+            base
         };
-        psvi_detile::CpuDetiler::default()
-            .detile(&layout, &guest, dst)
-            .map_err(|e| format!("texture {:#x} detile: {e}", k.address))?;
         let regions = psvi_cache::textures::copy_regions(&layout, vk::ImageAspectFlags::COLOR)
             .iter()
             .map(|r| Region {
@@ -1339,6 +1360,48 @@ pub(crate) mod tests {
         assert_eq!(r2.images, vec![ia2]);
         assert_eq!(r2.views, vec![va2]);
         assert_eq!(t.images.len(), 3, "tombstones keep their slots");
+    }
+
+    /// Guest bytes: a function of the address.
+    struct Pattern;
+    impl GuestRead for Pattern {
+        fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+            for (i, o) in out.iter_mut().enumerate() {
+                let a = addr + i as u64;
+                *o = (a ^ (a >> 8) ^ (a >> 16)) as u8;
+            }
+            true
+        }
+    }
+
+    /// The cache's linear bytes equal the element-wise read of the guest layout, whether the
+    /// guest bytes are kept as read (unpadded rows) or row-copied (padded pitch).
+    #[test]
+    fn cache_linear_bytes_match_the_guest_layout() {
+        let (mut t, mut a) = cache();
+        for (n, (w, h)) in [(64u32, 16u32), (40, 10), (1, 1), (256, 3)].into_iter().enumerate() {
+            let r = req(0x10_0000 * (n as u64 + 1), w, h);
+            let v = t.image(&r, &mut a, &Pattern, &[], &[], &NoSeeds).expect("texture");
+            let img = &t.images[t.views[v].image];
+            let Some(Deferred::Linear(got)) = &img.deferred else {
+                panic!("{w}x{h}: no linear bytes");
+            };
+            let b = TextureDescriptor::decode(&r.tsharp, 8).binding(TextureUsage::default()).unwrap();
+            let layout = psvi_detile::surface_layout(&psvi_cache::textures::surface_of(&b.image).unwrap()).unwrap();
+            let mut want = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let o = layout.element_offset(0, x, y, 0).unwrap();
+                    let mut px = [0u8; 4];
+                    Pattern.read(b.image.address + o, &mut px);
+                    want.extend_from_slice(&px);
+                }
+            }
+            assert!(got == &want, "{w}x{h} (identity {})", layout.linear_identity());
+        }
+        assert!(t.identity_bytes > 0, "an unpadded surface was kept as read");
+        assert!(t.linear_bytes > 0, "a padded surface was row-copied");
+        assert_eq!(t.detiled_bytes, 0);
     }
 
     /// Release frees a retired image's host bytes once and only for retired images.

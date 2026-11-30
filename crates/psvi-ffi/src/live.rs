@@ -871,6 +871,8 @@ pub struct LiveRender<'s> {
     vram_headroom: VramHeadroom,
     pub stats: LiveStats,
     last: (LiveStats, BTreeMap<&'static str, u64>, psvi_backend::render::RenderStats, PipeStats),
+    /// Texture-cache upload counters and the queue's submit cleanup at the last report line.
+    last_upload: (psvi_backend::render::heap::UploadTimes, psvi_vk::CollectStats),
     /// Seq of the event the walker guard reads memory for (live hosts ignore it).
     guard_seq: Arc<AtomicU64>,
     /// This frame: canonical write ranges of ops that did not render (refused, not compiled,
@@ -1364,6 +1366,7 @@ impl<'s> LiveRender<'s> {
             vram_headroom: VramHeadroom::default(),
             stats: LiveStats::default(),
             last: Default::default(),
+            last_upload: Default::default(),
             guard_seq,
             cfg,
             unrendered: Vec::new(),
@@ -4161,6 +4164,37 @@ impl RenderSide for LiveRender<'_> {
             ),
             _ => line,
         };
+        // Texture-cache uploads (sync_table parts) and the submit cleanup (deferred destruction
+        // of retired images and staging buffers, inside record).
+        let up = (
+            self.renderer.device.as_ref().map(|d| d.cache.times()).unwrap_or_default(),
+            self.ctx.queue().collect_stats(),
+        );
+        let line = {
+            let (u, g) = (up.0.since(&self.last_upload.0), up.1);
+            let lg = self.last_upload.1;
+            let ms = |ns: u64| ns as f64 / 1e6 / flips;
+            format!(
+                "{line} | texcache_upload ms/flip setup={:.2} sync={:.2} create={:.2} alloc={:.2} fill={:.2} submit={:.2} submit_gc={:.2} gc_objects={} images={} kib={} chunks={} staging_allocs={} staging_mib={} guest_mib(identity={} linear={} detiled={})",
+                ms(rs.setup_ns - lr.setup_ns),
+                ms(u.upload_ns),
+                ms(u.create_ns),
+                ms(u.staging_ns),
+                ms(u.fill_ns),
+                ms(u.submit_ns),
+                ms(g.ns - lg.ns),
+                g.objects - lg.objects,
+                u.uploaded_images,
+                u.uploaded_bytes >> 10,
+                u.upload_chunks,
+                u.staging_allocs,
+                self.renderer.device.as_ref().map_or(0, |d| d.cache.staging_bytes() >> 20),
+                self.renderer.lower.cache.identity_bytes >> 20,
+                self.renderer.lower.cache.linear_bytes >> 20,
+                self.renderer.lower.cache.detiled_bytes >> 20,
+            )
+        };
+        self.last_upload = up;
         self.last = (
             self.stats.clone(),
             refused.clone(),
@@ -4184,6 +4218,22 @@ impl RenderSide for LiveRender<'_> {
                 "dispatches": rs.dispatches, "record_rejected": rs.rejected,
                 "lower_ns": rs.lower_ns, "build_ns": rs.build_ns, "setup_ns": rs.setup_ns,
                 "plan_ns": rs.plan_ns, "record_ns": rs.record_ns,
+            },
+            "texture_cache_upload": self.renderer.device.as_ref().map(|d| serde_json::json!({
+                "times": d.cache.times(),
+                "staging_bytes": d.cache.staging_bytes(),
+                "vram_bytes": d.cache.vram_bytes,
+                "host_bytes": d.cache.host_bytes,
+            })),
+            "texture_cache_guest_bytes": {
+                "identity": self.renderer.lower.cache.identity_bytes,
+                "linear": self.renderer.lower.cache.linear_bytes,
+                "detiled": self.renderer.lower.cache.detiled_bytes,
+            },
+            "heap_upload": self.renderer.device.as_ref().map(|d| d.heap.times()),
+            "submit_cleanup": {
+                "ns": self.ctx.queue().collect_stats().ns,
+                "objects": self.ctx.queue().collect_stats().objects,
             },
             "pipelines": self.pipes.stats(),
             "call_programs": &self.calls.stats,

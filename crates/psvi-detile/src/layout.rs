@@ -629,6 +629,27 @@ impl SurfaceLayout {
             + u64::from(inner))
     }
 
+    /// True when the guest bytes are already the packed linear layout ([`Self::linear`]): a
+    /// linear surface whose levels are unpadded (pitch = width) and packed at the linear
+    /// offsets, with slices packed too, so detiling is the identity on its first
+    /// `linear().size` bytes.
+    pub fn linear_identity(&self) -> bool {
+        if self.block.is_some() || !self.addressable() {
+            return false;
+        }
+        let lin = self.linear();
+        let bpe = u64::from(self.desc.element_bytes);
+        lin.levels.iter().zip(&self.mips).all(|(lv, m)| {
+            // Element (0, y, s) of the guest layout sits at s * slice_stride + m.offset +
+            // y * pitch * bpe; of the linear one at lv.offset + s * slice_bytes + y * row_bytes.
+            (u64::from(m.pitch) == u64::from(lv.width) || lv.height <= 1)
+                && m.offset == lv.offset
+                && (lv.slices <= 1 || self.slice_stride == lv.slice_bytes)
+                && u64::from(m.pitch) * bpe >= lv.row_bytes
+        }) && (lin.levels.len() <= 1 || lin.levels.iter().all(|lv| lv.slices <= 1))
+            && lin.size <= self.total_size
+    }
+
     /// The packed linear layout the detilers write: levels in order, each holding its slices,
     /// rows of exactly the active elements (Vulkan `bufferRowLength = 0`).
     pub fn linear(&self) -> LinearLayout {

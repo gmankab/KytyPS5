@@ -333,6 +333,37 @@ fn held(k: &HeapKey, targets: &[TargetRef]) -> Option<String> {
 
 /// Bytes per staging chunk of the deferred uploads.
 const UPLOAD_CHUNK: u64 = 256 << 20;
+/// Smallest staging buffer the uploads allocate.
+const STAGING_MIN: u64 = 16 << 20;
+/// Largest staging buffer kept across [`HeapDevice::upload`] calls (larger ones, a load's
+/// chunks, are released when the call returns: the staging memory is host-visible VRAM with
+/// ReBAR).
+const STAGING_KEEP: u64 = 64 << 20;
+
+/// Staging bytes for a chunk whose next image needs `need` bytes, with about `left` bytes of
+/// deferred uploads left in the call: `left` capped at [`UPLOAD_CHUNK`], at least `need`,
+/// rounded up to a power of two, at least [`STAGING_MIN`] (an image over the chunk size gets
+/// exactly its bytes).
+fn staging_size(need: u64, left: u64) -> u64 {
+    let s = left.min(UPLOAD_CHUNK).max(need);
+    if s > UPLOAD_CHUNK {
+        s
+    } else {
+        s.next_power_of_two().clamp(STAGING_MIN, UPLOAD_CHUNK)
+    }
+}
+
+/// Approximate staging bytes of a deferred image (the chunk sizing estimate).
+fn deferred_bytes(t: &TexImage) -> u64 {
+    match &t.deferred {
+        None => 0,
+        Some(Deferred::Linear(l)) => (l.len() as u64).next_multiple_of(256) + 16,
+        Some(Deferred::Bytes(b)) => {
+            b.iter().map(|(_, x)| x.len() as u64).sum::<u64>().next_multiple_of(256) + 16 * b.len() as u64
+        }
+        Some(Deferred::Guest { .. }) => t.bytes().next_multiple_of(256) + 16,
+    }
+}
 
 /// Device half: heap images and views.
 #[derive(Default)]
@@ -360,9 +391,80 @@ pub struct HeapDevice {
     pub(crate) host_resident: HashSet<usize>,
     /// Images destroyed by [`Self::retire`] (cumulative).
     pub retired_images: u64,
+    /// The upload staging buffer kept across [`Self::upload`] calls (at most [`STAGING_KEEP`]
+    /// bytes) and whether it is in system RAM. Idle between calls: every chunk's submit is
+    /// waited before the call returns, and an error drops it (deferred destruction).
+    pub(crate) staging: Option<(Buffer, bool)>,
+    /// The upload command pool (its buffers are recycled against the timeline).
+    pub(crate) upload_pool: Option<psvi_vk::CommandPool>,
+    /// CPU ns of [`Self::sync_table`]'s parts (cumulative; `upload_ns` is the whole call):
+    /// image and view creation, staging buffer allocation, staging fill (guest read, detile,
+    /// copy into the mapping), recording + submit + wait of the upload chunks.
+    pub create_ns: u64,
+    pub staging_ns: u64,
+    pub fill_ns: u64,
+    pub submit_ns: u64,
+    /// Staging buffers allocated (cumulative).
+    pub staging_allocs: u64,
+    /// Images that got bytes uploaded (cumulative).
+    pub uploaded_images: u64,
+}
+
+/// Upload counters of a [`HeapDevice`] (cumulative; see its fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UploadTimes {
+    pub upload_ns: u64,
+    pub create_ns: u64,
+    pub staging_ns: u64,
+    pub fill_ns: u64,
+    pub submit_ns: u64,
+    pub staging_allocs: u64,
+    pub uploaded_images: u64,
+    pub uploaded_bytes: u64,
+    pub upload_chunks: u64,
+    pub retired_images: u64,
+}
+
+impl UploadTimes {
+    /// `self - earlier` per counter.
+    pub fn since(&self, e: &Self) -> Self {
+        Self {
+            upload_ns: self.upload_ns.saturating_sub(e.upload_ns),
+            create_ns: self.create_ns.saturating_sub(e.create_ns),
+            staging_ns: self.staging_ns.saturating_sub(e.staging_ns),
+            fill_ns: self.fill_ns.saturating_sub(e.fill_ns),
+            submit_ns: self.submit_ns.saturating_sub(e.submit_ns),
+            staging_allocs: self.staging_allocs.saturating_sub(e.staging_allocs),
+            uploaded_images: self.uploaded_images.saturating_sub(e.uploaded_images),
+            uploaded_bytes: self.uploaded_bytes.saturating_sub(e.uploaded_bytes),
+            upload_chunks: self.upload_chunks.saturating_sub(e.upload_chunks),
+            retired_images: self.retired_images.saturating_sub(e.retired_images),
+        }
+    }
 }
 
 impl HeapDevice {
+    /// The upload counters.
+    pub fn times(&self) -> UploadTimes {
+        UploadTimes {
+            upload_ns: self.upload_ns,
+            create_ns: self.create_ns,
+            staging_ns: self.staging_ns,
+            fill_ns: self.fill_ns,
+            submit_ns: self.submit_ns,
+            staging_allocs: self.staging_allocs,
+            uploaded_images: self.uploaded_images,
+            uploaded_bytes: self.uploaded_bytes,
+            upload_chunks: self.upload_chunks,
+            retired_images: self.retired_images,
+        }
+    }
+
+    /// Bytes of the staging buffer kept across uploads (0: none).
+    pub fn staging_bytes(&self) -> u64 {
+        self.staging.as_ref().map_or(0, |(b, _)| b.size())
+    }
+
     /// The element view of `key` (`None`: null).
     pub fn element(&self, cpu: &HeapCpu, key: &HeapKey) -> Option<HeapElementView> {
         let v = *cpu.elements.get(key)?.as_ref().ok()?;
@@ -483,6 +585,7 @@ impl HeapDevice {
             self.images.push(img);
         }
         *images_made = tex.images.len();
+        self.create_ns += t0.elapsed().as_nanos() as u64;
         self.upload(ctx, tex, first, mem, note)?;
         for t in tex.images.iter_mut().skip(first) {
             // Uploaded host bytes are dropped (seed images kept ~2.1 GiB of RSS on gold-1b
@@ -493,6 +596,7 @@ impl HeapDevice {
             }
         }
         let first_view = *views_made;
+        let tv = Instant::now();
         for vi in *views_made..tex.views.len() {
             let v = &tex.views[vi];
             let t = &tex.images[v.image];
@@ -505,12 +609,15 @@ impl HeapDevice {
             self.views.push(view);
         }
         *views_made = tex.views.len();
+        self.create_ns += tv.elapsed().as_nanos() as u64;
         self.upload_ns += t0.elapsed().as_nanos() as u64;
         Ok(first_view)
     }
 
     /// Uploads deferred images `first..` through a staging buffer of at most [`UPLOAD_CHUNK`]
-    /// bytes per submit (waited), leaving each in its read-only layout.
+    /// bytes per submit (waited), leaving each in its read-only layout. The staging buffer
+    /// ([`staging_size`]: power of two, grown, kept up to [`STAGING_KEEP`]) and the command pool
+    /// are reused across calls.
     fn upload(
         &mut self,
         ctx: &Context,
@@ -522,12 +629,42 @@ impl HeapDevice {
         use psvi_detile::Detiler;
         let e = |w: &str, x: String| format!("heap upload {w}: {x}");
         let mut pending: Vec<(usize, Vec<vk::BufferImageCopy>)> = Vec::new();
-        let mut staging: Option<Buffer> = None;
+        let texs = &table.images;
+        // Nothing to upload: the kept staging buffer and pool stay as they are.
+        if !texs
+            .iter()
+            .enumerate()
+            .skip(first)
+            .any(|(i, t)| t.deferred.is_some() && self.images.get(i).is_some_and(Option::is_some))
+        {
+            return Ok(());
+        }
+        let sys = self.staging_system_ram;
+        // The kept staging buffer is idle (see the field); one of the other memory class is
+        // released.
+        let mut staging: Option<Buffer> = self
+            .staging
+            .take()
+            .filter(|(_, s)| *s == sys)
+            .map(|(b, _)| b);
+        let mut pool = match self.upload_pool.take() {
+            Some(p) => p,
+            None => psvi_vk::CommandPool::new(ctx, "heap-upload")
+                .map_err(|x| e("pool", x.to_string()))?,
+        };
+        let mut left: u64 = texs
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(i, _)| self.images.get(*i).is_some_and(Option::is_some))
+            .map(|(_, t)| deferred_bytes(t))
+            .sum();
         let mut fill = 0u64;
         let images = &self.images;
-        let texs = &table.images;
         let mut chunks = 0u64;
-        let staging_class = if self.staging_system_ram {
+        let mut submit_ns = 0u64;
+        let (mut staging_ns, mut fill_ns, mut staging_allocs, mut uploaded_images) = (0u64, 0u64, 0u64, 0u64);
+        let staging_class = if sys {
             MemoryClass::UploadSystem
         } else {
             MemoryClass::Upload
@@ -542,8 +679,7 @@ impl HeapDevice {
             if pending.is_empty() {
                 return Ok(());
             }
-            let mut pool = psvi_vk::CommandPool::new(ctx, "heap-upload")
-                .map_err(|x| e("pool", x.to_string()))?;
+            let ts = Instant::now();
             let mut r = pool
                 .begin_primary()
                 .map_err(|x| e("begin", x.to_string()))?;
@@ -621,6 +757,7 @@ impl HeapDevice {
             ctx.queue()
                 .wait(v, Some(Duration::from_secs(60)))
                 .map_err(|x| e("wait", x.to_string()))?;
+            submit_ns += ts.elapsed().as_nanos() as u64;
             chunks += 1;
             pending.clear();
             *fill = 0;
@@ -633,100 +770,104 @@ impl HeapDevice {
             if images.get(i).is_none_or(Option::is_none) {
                 continue;
             }
-            let mut parts: Vec<(Vec<u8>, Region)> = Vec::new();
-            let mut linear_first = false;
+            let tf = Instant::now();
+            // The bytes to stage: borrowed from the image (no copy), or a guest surface read
+            // now and detiled straight into the staging mapping below.
+            let mut parts: Vec<(&[u8], Region)> = Vec::new();
+            let mut guest: Option<(psvi_detile::SurfaceLayout, Vec<u8>)> = None;
+            let whole = Region {
+                arena_offset: 0,
+                mip: 0,
+                layer: 0,
+                layers: 0,
+                extent: [0; 3],
+            };
             match d {
                 Deferred::Guest { key, floor } => {
-                    let r = (|| -> Result<Vec<u8>, String> {
+                    let r = (|| -> Result<(psvi_detile::SurfaceLayout, Vec<u8>), String> {
                         let desc =
                             psvi_cache::textures::surface_of(key).map_err(|x| x.to_string())?;
                         let layout =
                             psvi_detile::surface_layout(&desc).map_err(|x| x.to_string())?;
-                        let (guest, _) = psvi_cache::textures::read_resident(
+                        let (bytes, _) = psvi_cache::textures::read_resident(
                             &layout,
                             key.address,
                             *floor,
                             |a, o| mem.read(a, o),
                         )?;
-                        let mut linear = vec![0u8; layout.linear().size as usize];
-                        psvi_detile::CpuDetiler::default()
-                            .detile(&layout, &guest, &mut linear)
-                            .map_err(|x| x.to_string())?;
-                        Ok(linear)
+                        Ok((layout, bytes))
                     })();
                     match r {
-                        Ok(l) => {
-                            linear_first = true;
-                            parts.push((
-                                l,
-                                Region {
-                                    arena_offset: 0,
-                                    mip: 0,
-                                    layer: 0,
-                                    layers: 0,
-                                    extent: [0; 3],
-                                },
-                            ));
-                        }
-                        Err(why) => {
-                            failed.push((i, t.address, why));
-                        }
+                        Ok(g) => guest = Some(g),
+                        Err(why) => failed.push((i, t.address, why)),
                     }
                 }
                 Deferred::Bytes(blobs) => {
                     for (g, b) in blobs {
-                        parts.push((b.clone(), *g));
+                        parts.push((&b[..], *g));
                     }
                 }
-                Deferred::Linear(l) => {
-                    linear_first = true;
-                    parts.push((
-                        l.clone(),
-                        Region {
-                            arena_offset: 0,
-                            mip: 0,
-                            layer: 0,
-                            layers: 0,
-                            extent: [0; 3],
-                        },
-                    ));
-                }
+                Deferred::Linear(l) => parts.push((&l[..], whole)),
             }
-            let total: u64 = parts.iter().map(|(b, _)| b.len() as u64).sum();
+            let linear_first = guest.is_some() || matches!(d, Deferred::Linear(_));
+            let total: u64 = match &guest {
+                Some((layout, _)) => layout.linear().size,
+                None => parts.iter().map(|(b, _)| b.len() as u64).sum(),
+            };
+            let nparts = if guest.is_some() { 1 } else { parts.len() as u64 };
+            fill_ns += tf.elapsed().as_nanos() as u64;
             if total == 0 || failed.last().is_some_and(|f| f.0 == i) {
                 // Transitioned only (the element reads null).
                 pending.push((i, Vec::new()));
                 continue;
             }
-            let need = total.next_multiple_of(256) + 16 * parts.len() as u64;
+            let need = total.next_multiple_of(256) + 16 * nparts;
+            left = left.saturating_sub(deferred_bytes(t));
             if fill + need > staging.as_ref().map_or(0, Buffer::size) {
                 flush(&staging, &mut pending, &mut fill)?;
-                if staging.as_ref().is_none_or(|s| s.size() < need) {
+            }
+            if fill == 0 {
+                // A new chunk (the staging buffer is idle: every earlier chunk was waited):
+                // grow the buffer to this image plus the uploads left, never shrink it here.
+                let size = staging_size(need, left + need);
+                if staging.as_ref().is_none_or(|s| s.size() < size) {
+                    let ta = Instant::now();
+                    drop(staging.take());
                     staging = Some(
                         Buffer::new(
                             ctx,
                             &BufferDesc {
                                 name: "heap-staging",
-                                size: need.max(UPLOAD_CHUNK),
+                                size,
                                 usage: vk::BufferUsageFlags::TRANSFER_SRC,
                                 class: staging_class,
                             },
                         )
                         .map_err(|x| e("staging", x.to_string()))?,
                     );
+                    staging_ns += ta.elapsed().as_nanos() as u64;
+                    staging_allocs += 1;
                 }
             }
+            let tw = Instant::now();
             let st = staging.as_mut().expect("staging");
             let mut regions = Vec::new();
             let mut off = fill;
-            if linear_first {
-                let (b, _) = &parts[0];
-                st.write(off, b)
-                    .map_err(|x| e("staging write", x.to_string()))?;
-                let base = off;
-                for g in &t.regions {
-                    regions.push(region(t, base + g.arena_offset, g));
+            if let Some((layout, bytes)) = &guest {
+                let dst = st
+                    .mapped_mut(off, total)
+                    .map_err(|x| e("staging mapping", x.to_string()))?;
+                if let Err(x) = psvi_detile::CpuDetiler::default().detile(layout, bytes, dst) {
+                    failed.push((i, t.address, x.to_string()));
+                    pending.push((i, Vec::new()));
+                    fill_ns += tw.elapsed().as_nanos() as u64;
+                    continue;
                 }
+                st.flush_range(off, total)
+                    .map_err(|x| e("staging flush", x.to_string()))?;
+            } else if linear_first {
+                st.write(off, parts[0].0)
+                    .map_err(|x| e("staging write", x.to_string()))?;
             } else {
                 for (b, g) in &parts {
                     st.write(off, b)
@@ -736,13 +877,27 @@ impl HeapDevice {
                 }
             }
             if linear_first {
+                for g in &t.regions {
+                    regions.push(region(t, off + g.arena_offset, g));
+                }
                 off += total;
             }
             fill = off.next_multiple_of(256);
+            fill_ns += tw.elapsed().as_nanos() as u64;
+            uploaded_images += 1;
             bytes_total += total;
             pending.push((i, regions));
         }
         flush(&staging, &mut pending, &mut fill)?;
+        drop(flush);
+        // Every chunk was waited: the staging buffer is idle and may be reused by the next call.
+        self.staging = staging.filter(|s| s.size() <= STAGING_KEEP).map(|s| (s, sys));
+        self.upload_pool = Some(pool);
+        self.submit_ns += submit_ns;
+        self.staging_ns += staging_ns;
+        self.fill_ns += fill_ns;
+        self.staging_allocs += staging_allocs;
+        self.uploaded_images += uploaded_images;
         self.uploaded_bytes += bytes_total;
         self.upload_chunks += chunks;
         for (i, a, why) in failed {
@@ -775,3 +930,38 @@ fn region(t: &TexImage, src: u64, g: &Region) -> vk::BufferImageCopy {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_is_right_sized() {
+        const MIB: u64 = 1 << 20;
+        // One Bink frame (Y 3840x2160 + 2 x 1920x1080 R8 planes): 16 MiB, not a 256 MiB chunk.
+        let bink = 12150 * 1024 + 3 * 16;
+        assert_eq!(staging_size(8100 * 1024, bink), 16 * MIB);
+        assert_eq!(staging_size(4 * 1024, 4 * 1024), STAGING_MIN);
+        assert_eq!(staging_size(17 * MIB, 17 * MIB), 32 * MIB);
+        // A load: capped at the chunk size; an image over it gets exactly its bytes.
+        assert_eq!(staging_size(MIB, 3 << 30), UPLOAD_CHUNK);
+        assert_eq!(staging_size(300 * MIB, 3 << 30), 300 * MIB);
+        // Never below the next image.
+        for need in [1, 255, 16 * MIB + 1, 200 * MIB, 256 * MIB] {
+            assert!(staging_size(need, 0) >= need);
+        }
+        // A 16 MiB steady-state buffer is kept.
+        assert!(staging_size(8100 * 1024, bink) <= STAGING_KEEP);
+    }
+
+    #[test]
+    fn upload_times_difference() {
+        let a = UploadTimes { upload_ns: 10, fill_ns: 4, uploaded_images: 3, ..Default::default() };
+        let b = UploadTimes { upload_ns: 25, fill_ns: 4, uploaded_images: 6, staging_allocs: 1, ..Default::default() };
+        let d = b.since(&a);
+        assert_eq!((d.upload_ns, d.fill_ns, d.uploaded_images, d.staging_allocs), (15, 0, 3, 1));
+        assert_eq!(a.since(&b).upload_ns, 0);
+        let h = HeapDevice { submit_ns: 7, uploaded_bytes: 9, ..Default::default() };
+        assert_eq!((h.times().submit_ns, h.times().uploaded_bytes, h.staging_bytes()), (7, 9, 0));
+    }
+}
