@@ -1096,6 +1096,18 @@ impl Seeds for TraceSeeds<'_> {
     }
 
     fn target_start(&self, address: u64, width: u32, height: u32, aspect: u8) -> Option<Vec<u8>> {
+        self.layer_start(address, 0, width, height, aspect)
+    }
+
+    fn target_layer_start(&self, base: u64, layer: u32, width: u32, height: u32, aspect: u8) -> Option<Vec<u8>> {
+        self.layer_start(base, layer, width, height, aspect)
+    }
+}
+
+impl TraceSeeds<'_> {
+    /// Start contents of layer `layer` of the target at `address`: the golden target of that
+    /// layer if the window has one, else any golden target at the address read at `layer`.
+    fn layer_start(&self, address: u64, layer: u32, width: u32, height: u32, aspect: u8) -> Option<Vec<u8>> {
         let want = if aspect == psvi_record::aspect::STENCIL {
             Aspect::Stencil
         } else if aspect == psvi_record::aspect::DEPTH {
@@ -1103,15 +1115,19 @@ impl Seeds for TraceSeeds<'_> {
         } else {
             Aspect::Color
         };
-        let (pass, t) = self.targets.iter().find(|(_, t)| {
-            t.guest_address == address
-                && t.layout.width == width
-                && t.layout.height == height
-                && t.aspect == want
-        })?;
-        let (src, tex) = psvi_firstpix::gold::start(self.trace, *pass, t, self.frame_mode);
+        let at = |t: &GoldenTarget| {
+            t.guest_address == address && t.layout.width == width && t.layout.height == height && t.aspect == want
+        };
+        let (pass, mut t) = self
+            .targets
+            .iter()
+            .find(|(_, t)| at(t) && t.layout.base_layer == layer)
+            .or_else(|| self.targets.iter().find(|(_, t)| at(t)))
+            .copied()?;
+        t.layout.base_layer = layer;
+        let (src, tex) = psvi_firstpix::gold::start(self.trace, pass, &t, self.frame_mode);
         println!(
-            "  seed: target {address:#x} {width}x{height} aspect {aspect}: start {src:?} ({} bytes)",
+            "  seed: target {address:#x} layer {layer} {width}x{height} aspect {aspect}: start {src:?} ({} bytes)",
             tex.as_ref().map_or(0, |t| t.bytes.len())
         );
         if let (Some(d), Some(t)) = (std::env::var_os("PSVI_RENDER_DUMP_SEEDS"), &tex) {

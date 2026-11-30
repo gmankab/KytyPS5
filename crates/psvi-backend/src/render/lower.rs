@@ -3015,7 +3015,11 @@ impl Lowering {
                     layer_base: 0,
                     layer_count: 1,
                 };
-                match seeds.target_start(t.address, t.width, t.height, a) {
+                let start = match self.layer_of.get(&t.address) {
+                    Some(&(base, layer)) => seeds.target_layer_start(base, layer, t.width, t.height, a),
+                    None => seeds.target_start(t.address, t.width, t.height, a),
+                };
+                match start {
                     Some(bytes) => {
                         let sid = STAGING_ID0 + staging;
                         staging += 1;

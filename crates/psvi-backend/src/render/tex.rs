@@ -166,6 +166,18 @@ pub trait Seeds {
     ) -> Option<Vec<u8>> {
         None
     }
+    /// Start contents of layer `layer` (> 0) of the array target at `base` (its own target;
+    /// see `Lowering::find_target_layer`).
+    fn target_layer_start(
+        &self,
+        _base: u64,
+        _layer: u32,
+        _width: u32,
+        _height: u32,
+        _aspect: u8,
+    ) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// No seeds (live).

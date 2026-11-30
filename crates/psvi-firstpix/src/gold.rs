@@ -114,13 +114,26 @@ pub fn start<'t>(
             && s.status == DataStatus::Ok
             && s.layout.width == t.layout.width
             && s.layout.height == t.layout.height
-            && let Some(bytes) = trace.gpu_state_bytes(&s.data)
+            && let Some(all) = trace.gpu_state_bytes(&s.data)
         {
+            // One layer of a subresource record spanning several: the layers are stored one
+            // after the other, each `bytes / layers` long.
+            let layers = s.layout.layers.max(1) as usize;
+            let k = (t.layout.base_layer - s.layout.base_layer) as usize;
+            let per = all.len() / layers;
+            let (bytes, layout) = if layers > 1 && per > 0 {
+                let mut l = s.layout;
+                l.base_layer = t.layout.base_layer;
+                l.layers = 1;
+                (&all[k * per..(k + 1) * per], l)
+            } else {
+                (all, s.layout)
+            };
             return (
                 StartSource::GpuState { address: addr },
                 Some(Texels {
                     format: img.backing.format,
-                    layout: s.layout,
+                    layout,
                     bytes,
                 }),
             );
