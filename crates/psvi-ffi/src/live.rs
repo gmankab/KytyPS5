@@ -2585,6 +2585,10 @@ impl<'s> LiveRender<'s> {
     /// Serves the op's live-translated modules to the store compiler (idempotent); Err (the
     /// refusal reason) for a failed module.
     fn serve_live_modules(&mut self, seg: &ResolvedSegment, w: &ShaderWork) -> Result<(), String> {
+        // Modules checked meanwhile (spirv-val on the emission workers) are ready now.
+        for (id, f) in self.calls.poll() {
+            self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+        }
         for sb in w.stages.get(&seg.stages).iter().filter(|sb| sb.call_link == 0) {
             let Some(id) = sb.module.module_id else { continue };
             let Some(lm) = self.resolve.programs().live_module(id) else { continue };

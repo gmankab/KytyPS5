@@ -12,6 +12,12 @@
 //! pipeline compiles asynchronously as any other. The emitted module id must equal resolve's
 //! (checked twice: from the link's code before the job, from the module after it).
 //! Modules are emitted with the store's host profile.
+//!
+//! `spirv-val` (when the renderer sets [`CallPrograms::dump`]) runs on the same workers: for call
+//! programs after their emission, and for modules resolve translated live
+//! ([`CallPrograms::serve_live`]). A check of a large module takes seconds; on the frame path a
+//! few of them in one frame stopped the renderer long enough for the title's GPU watchdog to end
+//! it.
 
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -65,6 +71,59 @@ pub struct EmitJob {
     pub key: psvi_shader::ProgramKey,
 }
 
+/// Work for the emission workers.
+enum Job {
+    /// Emit a call program, then check it (`spirv-val` into the directory, when set).
+    Emit(Box<EmitJob>, Option<std::path::PathBuf>),
+    /// Check a module resolve translated live (already emitted) in the directory.
+    Validate(Box<Emitted>, std::path::PathBuf),
+}
+
+impl Job {
+    fn run(self) -> Emitted {
+        match self {
+            Job::Emit(job, dump) => {
+                let t = Instant::now();
+                let request = Arc::new(TranslateRequest {
+                    module_id: job.id,
+                    key: job.key.clone(),
+                    code: job.code.clone(),
+                    back_code: Vec::new(),
+                    input_info: job.input_info.clone(),
+                    user_data: job.user_data.clone(),
+                    user_data_base: 0,
+                    wave_size: job.wave_size,
+                    specialization: job.specialization.clone(),
+                    window: job.window,
+                });
+                let result = emit(&job).and_then(|(facts, spirv)| match &dump {
+                    Some(dir) => validate_spirv(dir, job.id, &spirv.0).map(|()| (facts, spirv)),
+                    None => Ok((facts, spirv)),
+                });
+                Emitted {
+                    id: job.id,
+                    result,
+                    ns: t.elapsed().as_nanos() as u64,
+                    request,
+                }
+            }
+            Job::Validate(e, dir) => {
+                let Emitted { id, result, request, .. } = *e;
+                let t = Instant::now();
+                let result = result.and_then(|(facts, spirv)| {
+                    validate_spirv(&dir, id, &spirv.0).map(|()| (facts, spirv))
+                });
+                Emitted {
+                    id,
+                    result,
+                    ns: t.elapsed().as_nanos() as u64,
+                    request,
+                }
+            }
+        }
+    }
+}
+
 /// A finished emission.
 pub struct Emitted {
     pub id: u64,
@@ -100,7 +159,7 @@ pub struct CallStats {
 /// Emission workers, module states and the shared tables the store compiler and the renderer
 /// read.
 pub struct CallPrograms {
-    tx: Option<mpsc::Sender<EmitJob>>,
+    tx: Option<mpsc::Sender<Job>>,
     rx: mpsc::Receiver<Emitted>,
     workers: Vec<std::thread::JoinHandle<()>>,
     pub state: HashMap<u64, CallState>,
@@ -138,7 +197,7 @@ fn validate_spirv(dir: &std::path::Path, id: u64, words: &[u32]) -> Result<(), S
 
 impl CallPrograms {
     pub fn new(threads: usize, translator: CallTranslator) -> Self {
-        let (tx, jobs) = mpsc::channel::<EmitJob>();
+        let (tx, jobs) = mpsc::channel::<Job>();
         let (done, rx) = mpsc::channel::<Emitted>();
         let jobs = Arc::new(Mutex::new(jobs));
         let workers = (0..threads.max(1))
@@ -155,29 +214,7 @@ impl CallPrograms {
                                 },
                                 Err(_) => return,
                             };
-                            let t = Instant::now();
-                            let request = Arc::new(TranslateRequest {
-                                module_id: job.id,
-                                key: job.key.clone(),
-                                code: job.code.clone(),
-                                back_code: Vec::new(),
-                                input_info: job.input_info.clone(),
-                                user_data: job.user_data.clone(),
-                                user_data_base: 0,
-                                wave_size: job.wave_size,
-                                specialization: job.specialization.clone(),
-                                window: job.window,
-                            });
-                            let result = emit(&job);
-                            if done
-                                .send(Emitted {
-                                    id: job.id,
-                                    result,
-                                    ns: t.elapsed().as_nanos() as u64,
-                                    request,
-                                })
-                                .is_err()
-                            {
+                            if done.send(job.run()).is_err() {
                                 return;
                             }
                         }
@@ -201,12 +238,16 @@ impl CallPrograms {
     /// Queues an emission (the module becomes `Pending`).
     pub fn submit(&mut self, job: EmitJob) {
         self.stats.jobs += 1;
-        self.state.insert(job.id, CallState::Pending);
-        if let Some(tx) = &self.tx
-            && let Err(e) = tx.send(job)
-        {
+        let id = job.id;
+        let dump = self.dump.clone();
+        self.queue(id, Job::Emit(Box::new(job), dump));
+    }
+
+    fn queue(&mut self, id: u64, job: Job) {
+        self.state.insert(id, CallState::Pending);
+        if self.tx.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             self.state
-                .insert(e.0.id, CallState::Failed("emission workers gone".into()));
+                .insert(id, CallState::Failed("emission workers gone".into()));
         }
     }
 
@@ -215,14 +256,7 @@ impl CallPrograms {
         let mut out = Vec::new();
         while let Ok(e) = self.rx.try_recv() {
             self.stats.emit_ns += e.ns;
-            let result = match (e.result, &self.dump) {
-                (Ok((facts, spirv)), Some(dir)) => match validate_spirv(dir, e.id, &spirv.0) {
-                    Ok(()) => Ok((facts, spirv)),
-                    Err(why) => Err(why),
-                },
-                (r, _) => r,
-            };
-            match result {
+            match e.result {
                 Ok((facts, spirv)) => {
                     self.stats.emitted += 1;
                     if let Ok(mut g) = self.translator.modules.lock() {
@@ -252,7 +286,9 @@ impl CallPrograms {
     /// `Programs::live_module`), served like a call-program module through the same tables:
     /// spirv-val (when `dump` is set), the translator hook, the request, the binding facts.
     /// Ok(Some(facts)) when it became ready now (the caller adds the facts to its extra facts),
-    /// Ok(None) when it was ready before, Err after a failure.
+    /// Ok(None) when it was ready before, Err after a failure and, with [`Self::dump`] set,
+    /// while the module is checked (`spirv-val` on the emission workers; [`LIVE_PENDING`], the
+    /// state is [`CallState::Pending`] and the facts come from [`Self::poll`]).
     pub fn serve_live(
         &mut self,
         lm: &psvi_resolve::live::LiveModule,
@@ -260,13 +296,14 @@ impl CallPrograms {
         match self.state.get(&lm.id) {
             Some(CallState::Ready) => return Ok(None),
             Some(CallState::Failed(e)) => return Err(e.clone()),
-            Some(CallState::Pending) | None => {}
+            Some(CallState::Pending) => {
+                self.stats.ops_pending += 1;
+                return Err(LIVE_PENDING.into());
+            }
+            None => {}
         }
         let r = (|| {
             let spirv = lm.module.spirv();
-            if let Some(dir) = &self.dump {
-                validate_spirv(dir, lm.id, spirv)?;
-            }
             let mi = lm.module.info().map_err(|e| format!("module info: {e}"))?;
             let facts = crate::live::facts_of(lm.id, &lm.module).ok_or("module facts unreadable")?;
             let pfacts = psvi_compile::facts::module_facts(&mi).ok_or("module stage unknown")?;
@@ -284,6 +321,19 @@ impl CallPrograms {
             });
             Ok::<_, String>((facts, (Arc::new(spirv.to_vec()), pfacts), request))
         })();
+        if let (Ok((facts, spirv, request)), Some(dir)) = (&r, &self.dump) {
+            let e = Emitted {
+                id: lm.id,
+                result: Ok((facts.clone(), spirv.clone())),
+                ns: 0,
+                request: Arc::clone(request),
+            };
+            let dir = dir.clone();
+            self.stats.jobs += 1;
+            self.stats.ops_pending += 1;
+            self.queue(lm.id, Job::Validate(Box::new(e), dir));
+            return Err(LIVE_PENDING.into());
+        }
         match r {
             Ok((facts, spirv, request)) => {
                 self.stats.emitted += 1;
@@ -307,6 +357,9 @@ impl CallPrograms {
         }
     }
 }
+
+/// [`CallPrograms::serve_live`]'s error while a live module is checked.
+pub const LIVE_PENDING: &str = "module being checked (spirv-val)";
 
 impl Drop for CallPrograms {
     fn drop(&mut self) {
@@ -445,4 +498,73 @@ pub fn prepare(
         profile,
         key: st.key.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checked(id: u64, words: Vec<u32>) -> Emitted {
+        let facts = psvi_pipeline::layout::ModuleFacts {
+            module_id: id,
+            shader_hash: 0,
+            stage: psvi_pipeline::layout::Stage::Compute,
+            wave_size: 64,
+            descriptor_counts: Vec::new(),
+            descriptor_mask: 0,
+            info_flags: 0,
+            mesh_task: false,
+            vertex_fetch_components: Vec::new(),
+            param_export_mask: 0,
+            rect_parameter_count: 0,
+            push_data_start_dword: 0,
+            shader_data_dwords: 0,
+        };
+        Emitted {
+            id,
+            result: Ok((BindFacts::default(), (Arc::new(words), facts))),
+            ns: 0,
+            request: Arc::new(TranslateRequest {
+                module_id: id,
+                key: psvi_shader::ProgramKey {
+                    stage: 0,
+                    user_data_count: 0,
+                    hash: 0,
+                    static_state: Vec::new(),
+                },
+                code: Vec::new(),
+                back_code: Vec::new(),
+                input_info: Vec::new(),
+                user_data: Vec::new(),
+                user_data_base: 0,
+                wave_size: 64,
+                specialization: Vec::new(),
+                window: (0, 0),
+            }),
+        }
+    }
+
+    /// The check of a live module runs on the emission workers: the caller sees the module
+    /// pending and never blocks; a module that fails the check (here: not SPIR-V at all, or no
+    /// spirv-val on the machine) ends Failed, never Ready.
+    #[test]
+    fn live_module_check_runs_on_the_workers() {
+        let dir = std::env::temp_dir().join(format!("psvi-callprog-test-{}", std::process::id()));
+        let mut calls = CallPrograms::new(1, CallTranslator::default());
+        calls.dump = Some(dir.clone());
+        let id = 0x1234_5678_9abc_def0;
+        calls.queue(id, Job::Validate(Box::new(checked(id, vec![0xdead_beef; 8])), dir.clone()));
+        assert!(matches!(calls.state.get(&id), Some(CallState::Pending)));
+        let t = Instant::now();
+        let mut ready = Vec::new();
+        while matches!(calls.state.get(&id), Some(CallState::Pending)) {
+            assert!(t.elapsed().as_secs() < 60, "the worker never finished the check");
+            ready.extend(calls.poll());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ready.is_empty(), "a module that fails the check is never handed out");
+        assert!(matches!(calls.state.get(&id), Some(CallState::Failed(_))));
+        assert!(calls.translator.modules.lock().unwrap().get(&id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
