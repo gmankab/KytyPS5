@@ -112,8 +112,12 @@ pub struct ReferenceResources {
     pub sampler_tables: Vec<Option<crate::indirect::TableFacts>>,
 }
 
-/// The reference's `ResourceKind` of a decoded memory instruction (Memory.cpp:31-63).
+/// The reference plan's `ResourceKind` for a decoded memory instruction.
 pub fn memory_kind(i: &Instruction) -> Option<i32> {
+    // The reference emits BVH operations without a MemoryInfo entry (Memory.cpp).
+    if matches!(i.opcode, Opcode::ImageBvhIntersectRay | Opcode::ImageBvh8IntersectRay) {
+        return None;
+    }
     Some(match i.family {
         Family::Smem => {
             if matches!(
