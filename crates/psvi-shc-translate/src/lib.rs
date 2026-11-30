@@ -1106,6 +1106,19 @@ impl Translator<'_> {
             // a per-wave value: uniform within the wave
             self.sgpr.insert(reg, word);
         }
+        // lanes of the last wave past the workgroup start inactive, but only when the guest
+        // wave runs as 32-lane halves: a full-width host wave spawns exactly the workgroup's
+        // threads (reference frontend Translate.cpp:1146-1157). The halves emitter lowers the
+        // flattened index per half, so each half drops its own lanes past the end.
+        if wave == 64 && ci.host_subgroup_size == 32 && total % 64 != 0 {
+            let idx = self
+                .ir
+                .emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(3));
+            let total_c = self.const_u32(total);
+            let lt = self.bool_u(IrOp::CmpLtU(idx, total_c));
+            let e = self.exec;
+            self.exec = self.bool_u(IrOp::BoolAnd(e, lt));
+        }
         if ci.dispatch_thread_dimensions {
             let mut exec = self.exec;
             for axis in 0..3u8 {

@@ -347,11 +347,6 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             gaps.insert(g.into());
         }
     }
-    // SHC7: lanes of the last wave past the workgroup start inactive (initial EXEC, frontend
-    // Translate.cpp:1146-1157); not lowered for the halves
-    if halves && ir.compute.workgroup_size.iter().map(|s| (*s).max(1)).product::<u32>() % 64 != 0 {
-        gaps.insert("partial wave with 32-lane halves (initial EXEC not lowered)".into());
-    }
     // SHCBIND: the buffers that get a descriptor element, in resource order: those a buffer
     // operation accesses ("live", ShaderInfoCollection.cpp:296-315), not runtime-indexed table
     // roots (DefineDescriptors, spirvEmitterModule.cpp:240-247). Scalar reads that became
