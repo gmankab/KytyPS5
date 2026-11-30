@@ -447,3 +447,55 @@ fn i64_compares_sign_extend_literals() {
         assert!(feeds_compare, "{opcode:?}: the {want_hi:#x} literal high word must feed a compare");
     }
 }
+
+/// shc-scalar-64bit: S_BREV_B64 reverses each word and writes them swapped, S_CMOV_B64 selects
+/// per word, S_FLBIT_I32_I64 sign-masks, reverses and searches both words.
+#[test]
+fn scalar_64bit_ops_lower_per_reference() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+
+    let sgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Sgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Sop1;
+        i.dst = sgpr(10);
+        i.src0 = sgpr(2);
+        i.src1 = sgpr(4);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::SBrevB64, 0),
+            inst(Opcode::SFlbitI32I64, 4),
+            inst(Opcode::SCmovB64, 8),
+            end,
+        ],
+        decoded_words: 16,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0x789, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    // brev + flbit both reverse words: at least 4 BitReverse total (2 + 2)
+    let revs = ops.iter().filter(|o| matches!(o, IrOp::BitReverse(_))).count();
+    assert!(revs >= 4, "bit reverses missing: {revs}");
+    // flbit searches both words and keeps the missing high bit via the OR-ed 32
+    let finds = ops.iter().filter(|o| matches!(o, IrOp::FindILsb(_))).count();
+    assert!(finds >= 2, "bit searches missing: {finds}");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::UMin(_, _))), "min join missing");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::BitXor(_, _))), "sign xor missing");
+    // cmov selects per word
+    let sels = ops.iter().filter(|o| matches!(o, IrOp::Select { .. })).count();
+    assert!(sels >= 2, "per-word selects missing: {sels}");
+}
