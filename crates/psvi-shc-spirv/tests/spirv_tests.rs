@@ -1901,10 +1901,13 @@ fn subword_raw_store_cas_merges() {
     assert!(is.iter().any(|(op, _)| *op == 194), "the mask shifts by the in-dword position");
 }
 
-/// DS_INC_U32 / DS_DEC_U32 lower to OpAtomicIIncrement / OpAtomicIDecrement at workgroup scope
-/// (SharedAtomicInc32/Dec32, spirvEmitterMemory.cpp:2376-2380), which carry no value operand.
+/// DS_INC_U32 / DS_DEC_U32 wrap at the data operand (the limit), which OpAtomicIIncrement /
+/// OpAtomicIDecrement cannot express (they wrap at the integer type's range): like the reference
+/// (EmitSharedIncDec spirvEmitterMemory.cpp:2374-2379, AtomicIncrement/Decrement :884-899) they
+/// lower to a compare-exchange loop computing `old >= limit ? 0 : old + 1` / `old == 0 || old >
+/// limit ? limit : old - 1`.
 #[test]
-fn lds_inc_dec_use_atomic_increment_decrement() {
+fn lds_inc_dec_wrap_at_the_limit_in_a_cas_loop() {
     use psvi_shc_ir::{AtomicOp, IrOp, IrProgram, IrType, Uniformity};
     let mut ir = IrProgram::new(Stage::Compute, 0x54, 64);
     ir.compute.workgroup_size = [64, 1, 1];
@@ -1918,12 +1921,15 @@ fn lds_inc_dec_use_atomic_increment_decrement() {
     let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
     let is = insts(&m.spirv);
-    let inc: Vec<_> = is.iter().filter(|(op, _)| *op == 232).collect();
-    let dec: Vec<_> = is.iter().filter(|(op, _)| *op == 233).collect();
-    assert_eq!(inc.len(), 1, "one OpAtomicIIncrement");
-    assert_eq!(dec.len(), 1, "one OpAtomicIDecrement");
-    assert_eq!(inc[0].1.len(), 5, "result type, id, pointer, scope, semantics - no value");
-    assert_eq!(dec[0].1.len(), 5);
+    assert!(!is.iter().any(|(op, _)| *op == 232 || *op == 233), "the native inc/dec cannot express the wrap limit");
+    assert_eq!(is.iter().filter(|(op, _)| *op == 230).count(), 2, "two compare-exchange loops");
+    assert_eq!(is.iter().filter(|(op, _)| *op == 245).count(), 2, "the loop phis thread the dword");
+    // inc: old >= limit ? 0 : old + 1 — one unsigned >=, one select of the wrapped value
+    assert!(is.iter().any(|(op, _)| *op == 174), "inc compares old >= limit");
+    // dec: old == 0 || old > limit — equality against zero and unsigned >
+    assert!(is.iter().any(|(op, _)| *op == 170), "dec compares old == 0");
+    assert!(is.iter().any(|(op, _)| *op == 172), "dec compares old > limit");
+    assert!(is.iter().filter(|(op, _)| *op == 169).count() >= 2, "both wraps select the wrapped value");
 }
 
 /// shc-float64-vector: F64Alu/F64Compare lower through packed doubles — the Float64 capability and
