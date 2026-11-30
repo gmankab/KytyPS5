@@ -2727,3 +2727,38 @@ fn read_only_buffers_uses_nonwritable_alias() {
     assert_eq!(vars_ind.len(), 1, "indirect write disables RO alias");
     assert!(!vars_ind[0].1, "indirect write leaves KIND_BUFFERS writable");
 }
+
+/// shc-loop-at-entry: a loop whose header is the first instruction still needs a separate
+/// SPIR-V function entry block: SPIR-V forbids the function's first block from being a branch
+/// target. The reference emits `entry_label` and branches from it to the first IR block
+/// (spirvEmitterProgram.cpp:848-851, :513-515).
+#[test]
+fn loop_at_entry_has_an_untargeted_function_entry() {
+    // s_add_u32 s5, s5, 1 ; s_cmp_lg_u32 s4, s5 ; s_cbranch_scc1 -3 ; s_endpgm
+    // The branch is at pc 2 and jumps back to pc 0.
+    let words = [0x8005_8105, 0xbf07_0504, 0xbf85_fffd, S_ENDPGM];
+    let decoded = decode_program(&words).unwrap();
+    let ir = translate_program(&decoded, &TranslateConfig { stage: Stage::Compute, shader_hash: 0x5b, ..TranslateConfig::default() }).unwrap();
+    for layout in [LayoutVersion::V0, LayoutVersion::V1] {
+        let m = emit_spirv(&ir, &HostProfile { layout, ..HostProfile::default() }).unwrap();
+        verify_spirv_structure(&m.spirv).unwrap();
+        verify_cfg(&m.spirv, "loop-at-entry");
+        run_spirv_val(&m.spirv, "loop-at-entry");
+        let is = insts(&m.spirv);
+        let first_label = is.iter().skip_while(|(op, _)| *op != 248).next().map(|(_, a)| a[0]).unwrap();
+        let mut targeted = std::collections::BTreeSet::new();
+        for (op, a) in &is {
+            match op {
+                249 => {
+                    targeted.insert(a[0]);
+                }
+                250 => {
+                    targeted.insert(a[1]);
+                    targeted.insert(a[2]);
+                }
+                _ => {}
+            }
+        }
+        assert!(!targeted.contains(&first_label), "{layout:?}: the function entry block {first_label} is a branch target");
+    }
+}
