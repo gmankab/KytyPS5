@@ -222,3 +222,53 @@ fn partial_wave_with_halves_clamps_initial_exec() {
     let ir = translate_program(&decoded, &cfg(64, 48)).unwrap();
     assert!(!find_clamp(&ir, 48), "clamp emitted without halves");
 }
+
+/// shc-subword-raw-stores: BUFFER_STORE_BYTE/SHORT(+D16_HI) translate instead of erroring as
+/// unsupported opcodes: the source lane is extracted per the decoder's sdwa select (D16_HI
+/// forms the high half, plain forms the low bits) and the extraction is the narrowing
+/// (NarrowSubdword, Memory.cpp:352-356); a byte-addressed BufferStoreSubword carries it.
+#[test]
+fn subword_raw_stores_extract_lanes() {
+    let mubuf = |opcode: u32, vdata: u32| {
+        let w0 = (0x38u32 << 26) | (opcode << 18) | (1 << 12); // offen
+        let w1 = (128u32 << 24) | (3 << 16) | (vdata << 8);
+        [w0, w1]
+    };
+    let const_of = |ir: &psvi_shc_ir::IrProgram, v: psvi_shc_ir::ValueId| -> Option<u32> {
+        ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| (i.id == v).then(|| if let IrOp::ConstU32(x) = i.op { Some(x) } else { None }).flatten())
+    };
+    // (opcode, expected lane bit offset, expected width)
+    for (opc, want_off, want_bits) in [
+        (0x18u32, 0u32, 8u32),   // buffer_store_byte
+        (0x19, 16, 8),           // buffer_store_byte_d16_hi
+        (0x1a, 0, 16),           // buffer_store_short
+        (0x1b, 16, 16),          // buffer_store_short_d16_hi
+    ] {
+        let vmov = (0x3fu32 << 25) | (2 << 17) | (0x01 << 9) | 242; // v2 = 242 so the store has a source
+        let [w0, w1] = mubuf(opc, 2);
+        let decoded = decode_program(&[vmov, w0, w1, S_ENDPGM]).unwrap();
+        let ir = translate_program(
+            &decoded,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, ..TranslateConfig::default() },
+        )
+        .expect("sub-dword raw store opcodes must translate");
+        let (value, bits) = ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| if let IrOp::BufferStoreSubword { value, bits, .. } = i.op { Some((value, bits)) } else { None })
+            .unwrap_or_else(|| panic!("opcode {opc:#x}: no BufferStoreSubword emitted"));
+        assert_eq!(u32::from(bits), want_bits, "opcode {opc:#x}: bit width");
+        let extract = ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| {
+                if let IrOp::BitFieldExtractU { offset, count, .. } = i.op { (i.id == value).then_some((offset, count)) } else { None }
+            })
+            .unwrap_or_else(|| panic!("opcode {opc:#x}: the stored value is a lane extract"));
+        assert_eq!(const_of(&ir, extract.0), Some(want_off), "opcode {opc:#x}: lane bit offset");
+        assert_eq!(const_of(&ir, extract.1), Some(want_bits), "opcode {opc:#x}: extraction width is the narrowing");
+    }
+}

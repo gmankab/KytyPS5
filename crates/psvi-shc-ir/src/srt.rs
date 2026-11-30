@@ -101,7 +101,8 @@ pub fn plan_scalar_reads(program: &mut IrProgram) -> usize {
                 | IrOp::BufferStore { buffer, .. }
                 | IrOp::BufferAtomic { buffer, .. }
                 | IrOp::BufferLoadFormat { buffer, .. }
-                | IrOp::BufferStoreFormat { buffer, .. } => {
+                | IrOp::BufferStoreFormat { buffer, .. }
+                | IrOp::BufferStoreSubword { buffer, .. } => {
                     if let Some(r) = res.buffers.get(buffer.0 as usize) {
                         words = ids(&r.identity);
                     }

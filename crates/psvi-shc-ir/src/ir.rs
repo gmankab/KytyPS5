@@ -474,6 +474,16 @@ pub enum IrOp {
         dword_offset: ValueId,
         values: Vec<ValueId>,
     },
+    // a raw byte/short buffer store (BUFFER_STORE_BYTE/SHORT and their D16_HI forms): the
+    // value is already narrowed to `bits`; neighboring lanes share the host dword, so the
+    // emitter merges with a compare-exchange loop (StoreSubwordInBounds,
+    // spirvEmitterMemory.cpp:658-692)
+    BufferStoreSubword {
+        buffer: BufferId,
+        byte_address: ValueId,
+        value: ValueId,
+        bits: u8,
+    },
     BufferAtomic {
         buffer: BufferId,
         dword_offset: ValueId,
@@ -762,6 +772,7 @@ impl IrOp {
         matches!(
             self,
             Self::BufferStore { .. }
+                | Self::BufferStoreSubword { .. }
                 | Self::BufferStoreFormat { .. }
                 | Self::BufferAtomic { .. }
                 | Self::DeviceAddrStore { .. }
@@ -920,6 +931,10 @@ impl IrOp {
                 for &v in values {
                     f(v);
                 }
+            }
+            Self::BufferStoreSubword { byte_address, value, .. } => {
+                f(*byte_address);
+                f(*value);
             }
             Self::BufferStoreFormat { byte_address, values, .. } => {
                 f(*byte_address);

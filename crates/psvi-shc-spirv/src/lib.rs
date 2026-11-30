@@ -372,6 +372,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             | IrOp::BufferAtomic { buffer, .. }
             | IrOp::BufferLoadFormat { buffer, .. }
             | IrOp::BufferStoreFormat { buffer, .. }
+            | IrOp::BufferStoreSubword { buffer, .. }
             | IrOp::BufferStride { buffer } = &i.op
             {
                 if let Some(l) = live.get_mut(buffer.0 as usize) {
@@ -2563,6 +2564,88 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, idx]);
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, packed_word]);
                     }
+                    close_selection(&mut b, merge_l);
+                    cur_label = merge_l;
+                    0
+                }
+                IrOp::BufferStoreSubword { buffer, byte_address, value, bits } if profile.layout == LayoutVersion::V0 => {
+                    let bi_ = buffer.0 as usize;
+                    let di_ = buf_desc.get(bi_).copied().unwrap_or(u32::MAX) as usize; // SHCBIND: descriptor element
+                    let (Some(var), Some(&off), Some(&len)) = (var_buffers_array, buf_off.get(di_), buf_len.get(di_)) else {
+                        gaps.insert("raw sub-dword buffer store without a buffer binding".into());
+                        continue;
+                    };
+                    // bounds like the formatted path (spirvEmitterMemory.cpp:923-943): the byte
+                    // address plus its span must fit the record count, then shift/mask within the
+                    // dword and merge with the reference's compare-exchange loop
+                    // (StoreSubwordInBounds, spirvEmitterMemory.cpp:658-692) because neighboring
+                    // lanes share the host dword
+                    let a = get(*byte_address, &val_map);
+                    let sum = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, sum, a, off]);
+                    let ge = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_GREATER_THAN_EQUAL, &[ty_bool, ge, sum, off]);
+                    let cmax = get_const_u32(&mut b, &mut u32_consts, u32::MAX);
+                    let start = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, start, ge, sum, cmax]);
+                    let span = get_const_u32(&mut b, &mut u32_consts, u32::from(*bits) / 8 - 1);
+                    let end = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, end, start, span]);
+                    let last = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, last, end, c2]);
+                    let no_wrap = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_GREATER_THAN_EQUAL, &[ty_bool, no_wrap, end, start]);
+                    let fits = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, fits, last, len]);
+                    let inb = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, inb, no_wrap, fits]);
+                    let idx = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, start, c2]);
+                    let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
+                    let v = get(*value, &val_map);
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let (then_l, merge_l) = open_selection(&mut b, inb);
+                    let store_label = then_l;
+                    let c3 = get_const_u32(&mut b, &mut u32_consts, 3);
+                    let in_dword = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, in_dword, start, c3]);
+                    let sh = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, sh, in_dword, c3]);
+                    let c_maskbits = get_const_u32(&mut b, &mut u32_consts, (1u32 << *bits) - 1);
+                    let mask = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, mask, c_maskbits, sh]);
+                    let dv = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, dv, v, c_maskbits]);
+                    let val = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, val, dv, sh]);
+                    let ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, idx]);
+                    let init = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_LOAD, &[ty_u32, init, ptr, c1, c0]);
+                    let (header, body, cont, cas_merge) = (b.alloc_id(), b.alloc_id(), b.alloc_id(), b.alloc_id());
+                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[header]);
+                    let (old_v, res) = (b.alloc_id(), b.alloc_id());
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, old_v, init, store_label, res, cont]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOOP_MERGE, &[cas_merge, cont, 0]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                    let nmask = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::NOT, &[ty_u32, nmask, mask]);
+                    let keep = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, keep, old_v, nmask]);
+                    let next = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, next, keep, val]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, res, ptr, c1, c0, c0, next, old_v]);
+                    let done = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, done, res, old_v]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[done, cas_merge, cont]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[cont]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[cas_merge]);
+                    // EmitAtomicMemoryBarrier for a buffer (spirvEmitterMemoryHelpers.cpp:829-842)
+                    let fsem = get_const_u32(&mut b, &mut u32_consts, 0x48);
+                    SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
                     close_selection(&mut b, merge_l);
                     cur_label = merge_l;
                     0
