@@ -882,7 +882,9 @@ impl Arena {
 
     /// Maps the union of guest `ranges` (address, bytes; merged where they overlap or touch,
     /// each clamped to readable memory by `readable`) before any op of a planning unit binds
-    /// them. Returns (new extents, bytes they cover).
+    /// them. A range a live extent already holds is not probed again (its bytes are on the GPU;
+    /// probing it read guest memory once per 64 KiB on every segment). Returns (new extents,
+    /// bytes they cover).
     pub fn reserve_union(
         &mut self,
         ranges: &mut [(u64, u64)],
@@ -895,7 +897,10 @@ impl Arena {
             if a == 0 || n == 0 {
                 continue;
             }
-            let n = readable(a, n);
+            let held = self
+                .canonical(a, n.max(16))
+                .is_some_and(|c| self.containing(c, n.max(16)).is_some());
+            let n = if held { n } else { readable(a, n) };
             if n == 0 {
                 continue;
             }
@@ -990,6 +995,35 @@ mod tests {
         assert_eq!(s.grown_in_place, 1);
         assert_eq!(s.migrated_bytes, 3 * G);
         assert_eq!(a.guest_copies().len(), 1);
+    }
+
+    /// A range a live extent already holds is not probed for readability again (the live host
+    /// probes guest memory per 64 KiB: re-probing every segment's bindings cost about 14 % of
+    /// the render thread in a GTA VI scene); new ranges still are, and the mapping is the same.
+    #[test]
+    fn reserve_union_probes_only_ranges_not_held() {
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        let mut probes: Vec<(u64, u64)> = Vec::new();
+        let mut r = vec![(0x10_0000u64, 3 * G)];
+        let (k, bytes) = a.reserve_union(&mut r, |x, n| { probes.push((x, n)); n }, mem);
+        assert_eq!((k, bytes), (1, 3 * G));
+        assert_eq!(probes, vec![(0x10_0000, 3 * G)]);
+        let off = a.find_guest(0x10_0000, 16).expect("mapped");
+        // Again, a part of it, and a new range: only the new one is probed.
+        probes.clear();
+        let mut r = vec![(0x10_0000, 3 * G), (0x10_8000, 0x100), (0x40_0000, G)];
+        let (k, bytes) = a.reserve_union(&mut r, |x, n| { probes.push((x, n)); n }, mem);
+        assert_eq!((k, bytes), (1, G));
+        assert_eq!(probes, vec![(0x40_0000, G)]);
+        assert_eq!(a.find_guest(0x10_0000, 16), Some(off), "held extent kept its place");
+        assert_eq!(a.find_guest(0x10_8000, 16), Some(off + 0x8000));
+        // A held range that overlaps a new one still merges with it (the new part probed).
+        probes.clear();
+        let mut r = vec![(0x10_0000, 3 * G), (0x10_0000 + 2 * G, 2 * G)];
+        let (k, _) = a.reserve_union(&mut r, |x, n| { probes.push((x, n)); n }, mem);
+        assert_eq!(k, 1);
+        assert_eq!(probes, vec![(0x10_0000 + 2 * G, 2 * G)]);
+        assert!(a.find_guest(0x10_0000, 4 * G).is_some(), "one extent over both");
     }
 
     #[test]
