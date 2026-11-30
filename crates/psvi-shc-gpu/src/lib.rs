@@ -6,6 +6,7 @@
 //! the dispatches. The binary is `shc-gpu`; every device process must be run under the GPU lock
 //! (see docs of the binary).
 
+pub mod bvh_mirror;
 pub mod data;
 pub mod real;
 pub mod realgpu;
