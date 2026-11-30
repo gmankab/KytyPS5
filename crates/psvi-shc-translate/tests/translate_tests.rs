@@ -272,3 +272,56 @@ fn subword_raw_stores_extract_lanes() {
         assert_eq!(const_of(&ir, extract.1), Some(want_bits), "opcode {opc:#x}: extraction width is the narrowing");
     }
 }
+
+/// shc-i64-compares: 64-bit vector compares compose the high and low words — the high word
+/// signed for the I64 forms — rather than comparing only the low 32 bits.
+#[test]
+fn i64_compares_compose_both_words() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Vopc;
+        i.dst = vgpr(0);
+        i.src0 = vgpr(2);
+        i.src1 = vgpr(4);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::VCmpLtU64, 0),
+            inst(Opcode::VCmpLtI64, 4),
+            inst(Opcode::VCmpEqU64, 8),
+            inst(Opcode::VCmpNeI64, 12),
+            inst(Opcode::VCmpGeU64, 16),
+            end,
+        ],
+        decoded_words: 24,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0x456, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    // strict forms compare the high word with the right signedness and the low word unsigned
+    assert!(ops.iter().any(|o| matches!(o, IrOp::CmpLtU(_, _))), "unsigned high/low compare missing");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::CmpLtS(_, _))), "signed high compare missing");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::CmpGtU(_, _))), "greater-than compare missing");
+    // the compositions join the word results
+    assert!(ops.iter().any(|o| matches!(o, IrOp::BoolAnd(_, _))), "no AND composition");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::BoolOr(_, _))), "no OR composition");
+    // several compares read the second word of the pairs: the IR must not be a single low-word compare
+    let cmps = ops.iter().filter(|o| matches!(o, IrOp::CmpLtU(_, _) | IrOp::CmpLtS(_, _) | IrOp::CmpEq(_, _) | IrOp::CmpNe(_, _) | IrOp::CmpGtU(_, _))).count();
+    assert!(cmps >= 8, "expected both words of several compares, got {cmps}");
+}

@@ -3318,31 +3318,98 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, packed);
                 Ok(())
             }
-            // 64-bit vector compares (VCmp*U64, VCmpx*U64)
-            Opcode::VCmpEqU64
-            | Opcode::VCmpNeU64
+            // 64-bit integer vector compares (reference EmitIntegerCompare, Compare.cpp): the
+            // words compare separately — the high word signed for the I64 forms — and combine as
+            // lt = hi<hi | (hi==hi & lo<lo unsigned), le/ge via the strict form and equality.
+            Opcode::VCmpLtI64
+            | Opcode::VCmpEqI64
+            | Opcode::VCmpLeI64
+            | Opcode::VCmpGtI64
+            | Opcode::VCmpNeI64
+            | Opcode::VCmpGeI64
+            | Opcode::VCmpFU64
             | Opcode::VCmpLtU64
-            | Opcode::VCmpxEqU64
-            | Opcode::VCmpxNeU64
+            | Opcode::VCmpEqU64
+            | Opcode::VCmpLeU64
+            | Opcode::VCmpGtU64
+            | Opcode::VCmpNeU64
+            | Opcode::VCmpGeU64
+            | Opcode::VCmpTU64
+            | Opcode::VCmpxLtI64
+            | Opcode::VCmpxEqI64
+            | Opcode::VCmpxLeI64
+            | Opcode::VCmpxGtI64
+            | Opcode::VCmpxNeI64
+            | Opcode::VCmpxGeI64
+            | Opcode::VCmpxFU64
             | Opcode::VCmpxLtU64
+            | Opcode::VCmpxEqU64
             | Opcode::VCmpxLeU64
             | Opcode::VCmpxGtU64
+            | Opcode::VCmpxNeU64
             | Opcode::VCmpxGeU64
-            | Opcode::VCmpxFU64
             | Opcode::VCmpxTU64 => {
-                let a = self.read_u32(&inst.src0);
-                let b = self.read_u32(&inst.src1);
-                let op = match inst.opcode {
-                    Opcode::VCmpEqU64 | Opcode::VCmpxEqU64 => IrOp::CmpEq(a, b),
-                    Opcode::VCmpNeU64 | Opcode::VCmpxNeU64 => IrOp::CmpNe(a, b),
-                    Opcode::VCmpLtU64 | Opcode::VCmpxLtU64 => IrOp::CmpLtU(a, b),
-                    Opcode::VCmpxLeU64 => IrOp::CmpLeU(a, b),
-                    Opcode::VCmpxGtU64 => IrOp::CmpGtU(a, b),
-                    Opcode::VCmpxGeU64 => IrOp::CmpGeU(a, b),
-                    _ => IrOp::CmpGeS(a, b),
+                use Opcode as O;
+                let pair = |t: &mut Self, op: &Operand| -> [ValueId; 2] {
+                    if op.kind == OperandKind::Vgpr {
+                        [t.read_vgpr(op.reg), t.read_vgpr(op.reg + 1)]
+                    } else {
+                        t.read_pair(op)
+                    }
                 };
-                let c = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, op);
-                if matches!(inst.opcode, Opcode::VCmpEqU64 | Opcode::VCmpNeU64 | Opcode::VCmpLtU64) {
+                let [a_lo, a_hi] = pair(self, &inst.src0);
+                let [b_lo, b_hi] = pair(self, &inst.src1);
+                let signed = matches!(
+                    inst.opcode,
+                    O::VCmpLtI64 | O::VCmpEqI64 | O::VCmpLeI64 | O::VCmpGtI64 | O::VCmpNeI64 | O::VCmpGeI64
+                        | O::VCmpxLtI64 | O::VCmpxEqI64 | O::VCmpxLeI64 | O::VCmpxGtI64 | O::VCmpxNeI64 | O::VCmpxGeI64
+                );
+                let eq_lo = self.bool_u(IrOp::CmpEq(a_lo, b_lo));
+                let eq_hi = self.bool_u(IrOp::CmpEq(a_hi, b_hi));
+                let eq = self.emit_bool(IrOp::BoolAnd(eq_lo, eq_hi));
+                let is_f = matches!(inst.opcode, O::VCmpFU64 | O::VCmpxFU64);
+                let is_t = matches!(inst.opcode, O::VCmpTU64 | O::VCmpxTU64);
+                let lt = matches!(inst.opcode, O::VCmpLtI64 | O::VCmpLtU64 | O::VCmpxLtI64 | O::VCmpxLtU64);
+                let le = matches!(inst.opcode, O::VCmpLeI64 | O::VCmpLeU64 | O::VCmpxLeI64 | O::VCmpxLeU64);
+                let gt = matches!(inst.opcode, O::VCmpGtI64 | O::VCmpGtU64 | O::VCmpxGtI64 | O::VCmpxGtU64);
+                let ge = matches!(inst.opcode, O::VCmpGeI64 | O::VCmpGeU64 | O::VCmpxGeI64 | O::VCmpxGeU64);
+                let is_eq = matches!(inst.opcode, O::VCmpEqI64 | O::VCmpEqU64 | O::VCmpxEqI64 | O::VCmpxEqU64);
+                let is_ne = matches!(inst.opcode, O::VCmpNeI64 | O::VCmpNeU64 | O::VCmpxNeI64 | O::VCmpxNeU64);
+                let strict = if lt || le {
+                    let hi = self.bool_u(if signed { IrOp::CmpLtS(a_hi, b_hi) } else { IrOp::CmpLtU(a_hi, b_hi) });
+                    let lo = self.bool_u(IrOp::CmpLtU(a_lo, b_lo));
+                    let both = self.emit_bool(IrOp::BoolAnd(eq_hi, lo));
+                    Some(self.emit_bool(IrOp::BoolOr(hi, both)))
+                } else if gt || ge {
+                    let hi = self.bool_u(if signed { IrOp::CmpGtS(a_hi, b_hi) } else { IrOp::CmpGtU(a_hi, b_hi) });
+                    let lo = self.bool_u(IrOp::CmpGtU(a_lo, b_lo));
+                    let both = self.emit_bool(IrOp::BoolAnd(eq_hi, lo));
+                    Some(self.emit_bool(IrOp::BoolOr(hi, both)))
+                } else {
+                    None
+                };
+                let c = if is_f {
+                    self.false_val
+                } else if is_t {
+                    self.true_val
+                } else if is_eq {
+                    eq
+                } else if is_ne {
+                    let ne_lo = self.bool_u(IrOp::CmpNe(a_lo, b_lo));
+                    let ne_hi = self.bool_u(IrOp::CmpNe(a_hi, b_hi));
+                    self.emit_bool(IrOp::BoolOr(ne_lo, ne_hi))
+                } else if lt || gt {
+                    strict.unwrap()
+                } else {
+                    // le / ge = strict | equal
+                    self.emit_bool(IrOp::BoolOr(strict.unwrap(), eq))
+                };
+                if matches!(
+                    inst.opcode,
+                    O::VCmpLtI64 | O::VCmpEqI64 | O::VCmpLeI64 | O::VCmpGtI64 | O::VCmpNeI64 | O::VCmpGeI64
+                        | O::VCmpFU64 | O::VCmpLtU64 | O::VCmpEqU64 | O::VCmpLeU64 | O::VCmpGtU64 | O::VCmpNeU64
+                        | O::VCmpGeU64 | O::VCmpTU64
+                ) {
                     self.write_vector_mask(&inst.dst, c);
                 } else {
                     self.write_cmpx(c);
