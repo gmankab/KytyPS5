@@ -123,9 +123,16 @@ unsafe extern "system" fn veh(p: *mut ExceptionPointers) -> i32 {
     }
 }
 
-/// Serialises the tests (one global hook) and installs `t` as the hook for the guard's life.
+/// Serialises the tests: one global hook, and no test maps memory while another unmaps a view
+/// and maps it again at the same address (that test's re-map would fail, and its `Section` drop
+/// would unmap the other test's view). Taken first in every test, before any mapping, and held
+/// until the test's sections are gone (declared before them, so dropped after them).
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Installs `t` as the hook for the value's life (the caller holds [`serial`]).
 struct Installed {
-    _g: MutexGuard<'static, ()>,
     _t: Arc<ProtectTable>,
 }
 
@@ -135,10 +142,9 @@ fn install(t: &ProtectTracker) -> Installed {
         // SAFETY: registering a handler with a valid function pointer.
         unsafe { AddVectoredExceptionHandler(1, veh) };
     });
-    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let a = t.hook();
     HOOK.store(Arc::as_ptr(&a) as *mut ProtectTable, Ordering::Release);
-    Installed { _g: g, _t: a }
+    Installed { _t: a }
 }
 
 impl Drop for Installed {
@@ -280,6 +286,7 @@ fn pages(base: u64, r: Range<u64>) -> Range<u64> {
 
 #[test]
 fn exactly_the_written_pages_once() {
+    let _serial = serial();
     let s = Section::new(1 << 20, false);
     let b = s.base();
     let mut t = ProtectTracker::new(b..b + (1 << 20), PAGE);
@@ -309,6 +316,7 @@ fn exactly_the_written_pages_once() {
 
 #[test]
 fn fault_window_unprotects_armed_neighbours() {
+    let _serial = serial();
     let s = Section::new(1 << 20, false);
     let b = s.base();
     let mut t = ProtectTracker::new(b..b + (1 << 20), KIB64);
@@ -330,6 +338,7 @@ fn fault_window_unprotects_armed_neighbours() {
 
 #[test]
 fn unregister_restores_protection_and_reports_nothing() {
+    let _serial = serial();
     let s = Section::new(256 << 10, false);
     let b = s.base();
     let mut t = ProtectTracker::new(b..b + (256 << 10), PAGE);
@@ -352,6 +361,7 @@ fn unregister_restores_protection_and_reports_nothing() {
 
 #[test]
 fn drop_restores_protection_exec_too() {
+    let _serial = serial();
     let s = Section::new(128 << 10, true);
     let b = s.base();
     assert_eq!(prot(b), PAGE_EXECUTE_READWRITE);
@@ -371,6 +381,7 @@ fn drop_restores_protection_exec_too() {
 
 #[test]
 fn private_and_read_only_memory_is_not_armed() {
+    let _serial = serial();
     let v = vec![0u64; 4 * 4096];
     let pv = v.as_ptr() as u64;
     let pr = (pv + PAGE - 1) & !(PAGE - 1);
@@ -399,6 +410,7 @@ fn private_and_read_only_memory_is_not_armed() {
 
 #[test]
 fn excluded_ranges_are_volatile() {
+    let _serial = serial();
     let s = Section::new(256 << 10, false);
     let b = s.base();
     let mut t = ProtectTracker::new(b..b + (256 << 10), KIB64);
@@ -414,6 +426,7 @@ fn excluded_ranges_are_volatile() {
 
 #[test]
 fn large_ranges() {
+    let _serial = serial();
     const LEN: u64 = 512 << 20;
     let s = Section::new(LEN, false);
     let b = s.base();
@@ -456,6 +469,7 @@ fn large_ranges() {
 
 #[test]
 fn wide_window_only_inside_its_range() {
+    let _serial = serial();
     let s = Section::new(512 << 10, false);
     let b = s.base();
     let mut t = ProtectTracker::new(b..b + (512 << 10), PAGE)
@@ -478,6 +492,7 @@ fn wide_window_only_inside_its_range() {
 /// page, and the collect's re-protection of scattered pages (one call per run).
 #[test]
 fn fault_and_reprotect_cost() {
+    let _serial = serial();
     const LEN: u64 = 64 << 20;
     let s = Section::new(LEN, false);
     let b = s.base();
@@ -529,6 +544,7 @@ fn fault_and_reprotect_cost() {
 
 #[test]
 fn runs_across_adjacent_views_are_split() {
+    let _serial = serial();
     let s = Section::adjacent(3, KIB64);
     let b = s.base();
     let len = 3 * KIB64;
@@ -549,6 +565,7 @@ fn runs_across_adjacent_views_are_split() {
 
 #[test]
 fn operations_disarm_and_rearm() {
+    let _serial = serial();
     let len = 256 << 10;
     let s = Section::new(len, false);
     let b = s.base();
@@ -593,6 +610,7 @@ fn operations_disarm_and_rearm() {
 /// with operations bracketing disarms in between.
 #[test]
 fn no_missed_write_under_concurrency() {
+    let _serial = serial();
     const LEN: u64 = 16 << 20;
     let s = Section::new(LEN, false);
     let b = s.base();
@@ -676,6 +694,7 @@ fn no_missed_write_under_concurrency() {
 /// (exec protection given back exactly), not across operations, and not once the view is gone.
 #[test]
 fn cached_regions_follow_the_view() {
+    let _serial = serial();
     let len = 1 << 20;
     let s = Section::new(len, true);
     let b = s.base();
@@ -717,6 +736,7 @@ fn cached_regions_follow_the_view() {
 #[test]
 #[ignore]
 fn title_scale_cost() {
+    let _serial = serial();
     const VIEW: u64 = 2 << 30;
     const RANGES: u64 = 10_000;
     let s = Section::adjacent(2, VIEW);
