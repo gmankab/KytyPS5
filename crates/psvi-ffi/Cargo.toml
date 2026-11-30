@@ -68,3 +68,12 @@ libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# coh_audit tests map a pagefile-backed section twice, as the emulator does.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
