@@ -203,12 +203,32 @@ type ViewIdentity = (usize, i32, u32, u32, u32, u32, [u8; 4], bool, i32);
 /// guest image read from guest memory holds the levels from its floor up; a seed, heap-shared
 /// or target image holds them all (floor 0), whatever floor the binding that made it asked for.
 fn stored_key(mut key: ImageIdentity, image: &TexImage) -> ImageIdentity {
+    // An image holds at least the layers it was created with (a seed or a grown heap image
+    // can hold more than the T# that made it asked for).
+    key.5 = key.5.max(image.layers);
+    // Seed and heap-shared images hold bytes in their own format: `OWN_FORMAT` and a neutral
+    // tile mode (the lookup in `materialise` checks the texel size instead).
+    if matches!(image.source, TexSource::Seed | TexSource::Heap(_)) {
+        key.6 = OWN_FORMAT;
+        key.7 = TileMode::LINEAR;
+    }
     key.8 = match (&image.source, &image.deferred) {
         (_, Some(Deferred::Guest { floor, .. })) => *floor,
         (TexSource::Guest, _) => key.8,
         _ => 0,
     };
     key
+}
+
+/// The guest-format field of a seed or heap-shared image's identity: its bytes are in a format
+/// of their own (no T# decodes to this value: the field has 9 bits). Distinct from the neutral
+/// `INVALID` of target and null images, so the two never share a key.
+const OWN_FORMAT: BufferFormat = BufferFormat(u16::MAX);
+
+/// An image identity without its layer count (the [`Textures::layer_counts`] index).
+type LayerlessIdentity = (u64, i32, u32, u32, u32, BufferFormat, TileMode);
+fn layerless(k: &ImageIdentity) -> LayerlessIdentity {
+    (k.0, k.1, k.2, k.3, k.4, k.6, k.7)
 }
 
 /// All textures/samplers of the frame (deduplicated). Samplers persist across frames.
@@ -221,6 +241,10 @@ pub struct Textures {
     /// applied as `VkSamplerReductionModeCreateInfo` (reference samplerCache.cpp:151-157).
     pub sampler_reduction: Vec<Option<u8>>,
     image_by_key: HashMap<ImageIdentity, usize>,
+    /// Layer counts texture images were stored under, by the rest of their identity: a T# of
+    /// fewer layers reuses an image that holds more (the reference's SameBacking:
+    /// `cached.layers >= requested.layers`, textureCache.cpp:183). Stale entries only miss.
+    layer_counts: HashMap<LayerlessIdentity, Vec<u32>>,
     view_by_key: HashMap<ViewIdentity, usize>,
     sampler_by_words: HashMap<([u32; 4], u32), usize>,
     pub notes: Vec<String>,
@@ -391,6 +415,7 @@ impl Textures {
         self.images.clear();
         self.views.clear();
         self.image_by_key.clear();
+        self.layer_counts.clear();
         self.view_by_key.clear();
         self.notes.clear();
         self.target_storage.clear();
@@ -401,6 +426,15 @@ impl Textures {
         self.surfaces.clear();
         self.retired.clear();
         self.released.clear();
+    }
+
+    /// Notes the layer count an image is stored under (see `layer_counts`).
+    fn remember_layers(&mut self, key: &ImageIdentity) {
+        let v = self.layer_counts.entry(layerless(key)).or_default();
+        if !v.contains(&key.5) {
+            v.push(key.5);
+            v.sort_unstable();
+        }
     }
 
     fn view_for(
@@ -854,10 +888,47 @@ impl Textures {
         // Seeds and heap images hold all levels and are stored under floor 0 (`stored_floor`),
         // so one surface is one image as in the reference (whose image identity has no
         // MIN_LOD: imageInfo.h `min_lod` is a view field, imageView.cpp:315).
-        let hit = (0..=floor).find_map(|f| {
-            let mut kf = ikey;
-            kf.8 = f;
-            self.image_by_key.get(&kf).copied()
+        // An image holding more layers than the T# serves it too (cascade and cube slices
+        // selected through BASE/LAST_ARRAY are views of one surface): six T#s of one 6-layer
+        // shadow array were six seed images of 6 layers each (gold-1b frame 0: 156 extra seeds).
+        let probe = |key: ImageIdentity, floor: u32| {
+            let mut layer_options = vec![key.5];
+            if let Some(more) = self.layer_counts.get(&layerless(&key)) {
+                layer_options.extend(more.iter().copied().filter(|&l| l > key.5));
+            }
+            layer_options.iter().find_map(|&l| {
+                (0..=floor).find_map(|f| {
+                    let mut kf = key;
+                    kf.5 = l;
+                    kf.8 = f;
+                    self.image_by_key
+                        .get(&kf)
+                        .copied()
+                        .filter(|&i| self.images[i].layers >= k.layers)
+                })
+            })
+        };
+        // A seed or heap-shared image holds bytes of its own format, not the T#'s: it is
+        // stored under a neutral guest format and tile mode (`stored_key`), so UNORM/SRGB or
+        // R32_UINT/E5B9G9R9 T#s of one surface bind one image as in the reference (SameBacking
+        // reuses an image of a compatible format, textureCache.cpp:199). The seed rule's texel
+        // size check (step 1 below) still applies.
+        let hit = probe(ikey, floor).or_else(|| {
+            let mut neutral = ikey;
+            neutral.6 = OWN_FORMAT;
+            neutral.7 = TileMode::LINEAR;
+            probe(neutral, 0).filter(|&i| {
+                let img = &self.images[i];
+                let have = if img.aspect == aspect::COLOR {
+                    texel_bytes(img.format)
+                } else if storage {
+                    depth_plane_bytes(img.format)
+                } else {
+                    want
+                };
+                matches!(img.source, TexSource::Seed | TexSource::Heap(_))
+                    && (want.is_none() || have == want)
+            })
         });
         if let Some(i) = hit
             && !(storage
@@ -890,6 +961,7 @@ impl Textures {
             let i = self.images.len();
             self.images.push(img);
             let ikey = stored_key(ikey, &self.images[i]);
+            self.remember_layers(&ikey);
             self.image_by_key.insert(ikey, i);
             self.surfaces.insert((ikey.0, ikey.2, ikey.3));
             self.image_log.push((ikey, i));
@@ -950,7 +1022,8 @@ impl Textures {
                 && key.levels >= k.levels
             {
                 let ikey = stored_key(ikey, &self.images[i]);
-                self.image_by_key.insert(ikey, i);
+                self.remember_layers(&ikey);
+            self.image_by_key.insert(ikey, i);
         self.surfaces.insert((ikey.0, ikey.2, ikey.3));
         self.image_log.push((ikey, i));
                 return Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic));
@@ -1117,7 +1190,8 @@ impl Textures {
         let i = self.images.len();
         self.images.push(ti);
         let ikey = stored_key(ikey, &self.images[i]);
-        self.image_by_key.insert(ikey, i);
+        self.remember_layers(&ikey);
+            self.image_by_key.insert(ikey, i);
         self.surfaces.insert((ikey.0, ikey.2, ikey.3));
         self.image_log.push((ikey, i));
         Ok(self.view_for(i, &b.view, storage, dyn_mip, atomic))
@@ -1517,6 +1591,80 @@ pub(crate) mod tests {
         assert!(t.is_released(i));
         assert!(t.images[i].deferred.is_none() && t.images[i].regions.is_empty());
         assert_eq!(t.released_count(), 1);
+    }
+
+    /// A 2D-array T# (`layers` slices from 0) over the linear RGBA8 surface of [`req`].
+    fn array_req(address: u64, w: u32, h: u32, layers: u32) -> ImageReq {
+        let mut r = req(address, w, h);
+        r.tsharp[3] = (r.tsharp[3] & !(0xF << 28)) | (13 << 28);
+        r.tsharp[4] = layers - 1;
+        r
+    }
+
+    /// A 6-layer RGBA8 seed for every surface.
+    struct ArraySeed;
+    impl Seeds for ArraySeed {
+        fn texture(&self, _address: u64, width: u32, height: u32) -> Option<SeedImage> {
+            let bytes = vec![0u8; (width * height * 4 * 6) as usize];
+            Some(SeedImage {
+                format: vk::Format::R8G8B8A8_UNORM,
+                extent: [width, height, 1],
+                layers: 6,
+                volume: false,
+                levels: vec![(0, 6, [width, height, 1], bytes)],
+            })
+        }
+    }
+
+    /// T#s of one 6-layer surface that select fewer slices (LAST_ARRAY) bind the image that
+    /// holds all six (reference SameBacking: `cached.layers >= requested.layers`); a T# of more
+    /// layers than the image holds gets an image of its own. gold-1b frame 0 made one 6-layer
+    /// seed image per T# of a shadow array (156 extra seeds).
+    #[test]
+    fn fewer_layers_reuse_the_image_that_holds_more() {
+        let (mut t, mut a) = cache();
+        let six = array_req(0x30_0000, 64, 64, 6);
+        let v6 = t.image(&six, &mut a, &Zeros, &[], &[], &ArraySeed).expect("texture");
+        let i6 = t.views[v6].image;
+        for n in 1..6 {
+            let v = t
+                .image(&array_req(0x30_0000, 64, 64, n), &mut a, &Zeros, &[], &[], &ArraySeed)
+                .expect("texture");
+            assert_eq!(t.views[v].image, i6, "{n} layers made another seed image");
+        }
+        // A seed that holds more than the first T# asked for: stored under the layers it holds.
+        let v1 = t
+            .image(&array_req(0x40_0000, 64, 64, 1), &mut a, &Zeros, &[], &[], &ArraySeed)
+            .expect("texture");
+        let v4 = t
+            .image(&array_req(0x40_0000, 64, 64, 4), &mut a, &Zeros, &[], &[], &ArraySeed)
+            .expect("texture");
+        assert_eq!(t.views[v1].image, t.views[v4].image);
+        // Guest images: a 2-layer image does not serve a 3-layer T#; the 3-layer one serves 1.
+        let g2 = bind(&mut t, &mut a, &array_req(0x50_0000, 64, 64, 2));
+        let g3 = bind(&mut t, &mut a, &array_req(0x50_0000, 64, 64, 3));
+        assert_ne!(t.views[g2].image, t.views[g3].image);
+        let g1 = bind(&mut t, &mut a, &array_req(0x50_0000, 64, 64, 1));
+        assert!([t.views[g2].image, t.views[g3].image].contains(&t.views[g1].image));
+    }
+
+    /// T#s of one seeded surface in two formats of one texel size (RGBA8 UNORM and UINT) bind
+    /// the one seed image (its bytes are in the seed's format); guest images stay apart.
+    #[test]
+    fn seed_images_ignore_the_guest_format() {
+        let (mut t, mut a) = cache();
+        let r0 = req(0x60_0000, 64, 64);
+        let mut r1 = r0;
+        r1.tsharp[1] = (r1.tsharp[1] & !(0x1FF << 20)) | (60 << 20);
+        let v0 = t.image(&r0, &mut a, &Zeros, &[], &[], &ArraySeed).expect("texture");
+        let v1 = t.image(&r1, &mut a, &Zeros, &[], &[], &ArraySeed).expect("texture");
+        assert_eq!(t.views[v0].image, t.views[v1].image, "one seed, two images");
+        assert!(matches!(t.images[t.views[v0].image].source, TexSource::Seed));
+        let g0 = bind(&mut t, &mut a, &req(0x70_0000, 64, 64));
+        let mut g1 = req(0x70_0000, 64, 64);
+        g1.tsharp[1] = (g1.tsharp[1] & !(0x1FF << 20)) | (60 << 20);
+        let g1 = bind(&mut t, &mut a, &g1);
+        assert_ne!(t.views[g0].image, t.views[g1].image);
     }
 
     /// A 64x64 two-level linear RGBA8 T#; `min_lod` (4.8) selects the lowest sampled mip.
