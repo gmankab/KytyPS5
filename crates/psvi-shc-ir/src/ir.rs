@@ -71,6 +71,9 @@ pub enum AtomicOp {
     Xor,
     FMin,
     FMax,
+    /// (old & ~compare) | value as a compare-exchange loop (SharedAtomicMaskedOr32,
+    /// spirvEmitterMemory.cpp:2382-2389): the mask rides the compare slot.
+    MaskedOr,
     /// OpAtomicIIncrement (SharedAtomicInc32, spirvEmitterMemory.cpp:2376-2380): takes no value.
     Inc,
     /// OpAtomicIDecrement.
