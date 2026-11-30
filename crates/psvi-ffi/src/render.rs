@@ -17,7 +17,7 @@
 //!   and no (carried) taint covers them (an earlier frame's rendered bytes in the persistent
 //!   arena; needs `PSVI_RENDER_TAINT_CARRY` 1 or strict). The offline-only shortcuts (late-memory
 //!   re-resolve, oracle module checks, trace seeds) do not exist here.
-//! - `PSVI_RENDER_HEAP=1`: the image heap through a live heap slot (set 1, slot arena, mirror
+//! - `PSVI_RENDER_HEAP` (default on since 2026-11-30, `=0` off): the image heap through a live heap slot (set 1, slot arena, mirror
 //!   batches per resolve call, residency in the renderer); off: heap ops are refused.
 //!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures. Device-local heap
 //!   textures stay under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.6) of the VRAM room (driver budget,
@@ -97,7 +97,7 @@ pub struct RenderConfig {
     pub pipeline_wait_op_ms: u64,
     /// `PSVI_RENDER_PIPELINE_WAIT_FRAME_MS` (10000; 0 = unbounded): all waits of one frame.
     pub pipeline_wait_frame_ms: u64,
-    /// `PSVI_RENDER_HEAP=1`.
+    /// `PSVI_RENDER_HEAP` (default on; `=0` turns it off; VRAM share capped by `PSVI_RENDER_HEAP_VRAM_FRACTION`, default 0.6).
     pub heap: bool,
     /// `PSVI_RENDER_CALL_PROGRAMS=1`.
     pub call_programs: bool,
@@ -224,7 +224,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         pipeline_wait,
         pipeline_wait_op_ms: num(&get, "PSVI_RENDER_PIPELINE_WAIT_MS", 5000u64, |_| true)?,
         pipeline_wait_frame_ms: num(&get, "PSVI_RENDER_PIPELINE_WAIT_FRAME_MS", 10000u64, |_| true)?,
-        heap: get("PSVI_RENDER_HEAP").as_deref() == Some("1"),
+        heap: get("PSVI_RENDER_HEAP").as_deref() != Some("0"),
         call_programs: get("PSVI_RENDER_CALL_PROGRAMS").as_deref() == Some("1"),
         heap_mib: num(&get, "PSVI_RENDER_HEAP_MIB", 3072u64, |n| (256..=8192).contains(n))?,
         gold_buffers: get("PSVI_RENDER_PASS_BUFFERS")
