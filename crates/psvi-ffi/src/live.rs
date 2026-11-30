@@ -1920,6 +1920,9 @@ impl<'s> LiveRender<'s> {
         // A refused op with page-table write accesses taints all memory only when its modules
         // may write through device addresses (or are not known); `0`: always (the old rule).
         renderer.lower.ptw_bound = std::env::var("PSVI_RENDER_PTW_BOUND").map_or(true, |v| v.trim() != "0");
+        // CPU-written frame-table textures go up through unit-local staging buffers, not the
+        // arena's frame region (`0`: the frame region, the old rule).
+        renderer.lower.textures.stage_guest = std::env::var("PSVI_RENDER_STAGE_GUEST").map_or(true, |v| v.trim() != "0");
         // PSVI_DIAG_ROOTS=1: the roots of the frame's refusal chains (diagnostics).
         let diag_roots = std::env::var("PSVI_DIAG_ROOTS").is_ok_and(|v| v == "1");
         renderer.lower.keep_last_refusal = diag_roots;
