@@ -183,8 +183,8 @@ pub mod cap {
     pub const INT64_ATOMICS: u32 = 12;
     pub const WORKGROUP_MEMORY_EXPLICIT_LAYOUT_KHR: u32 = 4428;
     pub const IMAGE_QUERY: u32 = 50;
-    pub const MIN_LOD: u32 = 40;
-    pub const IMAGE_GATHER_EXTENDED: u32 = 24;
+    pub const MIN_LOD: u32 = 42;
+    pub const IMAGE_GATHER_EXTENDED: u32 = 25;
     pub const CLIP_DISTANCE: u32 = 32;
     pub const GROUP_NON_UNIFORM: u32 = 61;
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 64;
