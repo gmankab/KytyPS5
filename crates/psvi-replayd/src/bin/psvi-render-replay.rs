@@ -2028,6 +2028,24 @@ fn main() -> ExitCode {
                     f.cx(0x8f),
                     f.cx(0x202)
                 );
+                if w.targets.as_ref().is_some_and(|t| t.depth.is_some()) {
+                    // Depth block: DB_RENDER_CONTROL, DB_DEPTH_CONTROL, DB_DEPTH_VIEW, the clear
+                    // values, DB_Z_INFO / DB_STENCIL_INFO, HTile and plane bases.
+                    let db = psvi_record::lower::DbRegs::from_cx(|o| f.cx(o));
+                    println!(
+                        "  op-info {ord}: DB_RENDER_CONTROL {:#010x} DB_DEPTH_CONTROL {:#010x} DB_DEPTH_VIEW {:#010x} DB_DEPTH_CLEAR {:?} DB_STENCIL_CLEAR {:#x} DB_Z_INFO {:#010x} DB_STENCIL_INFO {:#010x} clear {:?} htile {:x?} planes {:x?}",
+                        db.render_control,
+                        f.cx(0x200),
+                        f.cx(0x002),
+                        f32::from_bits(db.depth_clear),
+                        db.stencil_clear,
+                        db.z_info,
+                        db.stencil_info,
+                        db.clear(),
+                        db.htile(),
+                        db.planes()
+                    );
+                }
                 if w.targets.is_none() {
                     // Compute: COMPUTE_NUM_THREAD_X/Y/Z, COMPUTE_USER_DATA_0..15.
                     let ud: Vec<String> = (0..16).map(|k| format!("{:08x}", f.sh(0x240 + k))).collect();
