@@ -152,6 +152,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     if uses_image_query {
         b.capability(cap::IMAGE_QUERY);
     }
+    // SHCBIND: per-vertex pixel inputs need the barycentric extension
+    // (spirvEmitterModule.cpp:944-945)
+    let uses_per_vertex = ir.stage == Stage::Pixel
+        && ir.pixel.is_some_and(|p| (0..p.input_num).any(|a| p.per_vertex(a)));
+    if uses_per_vertex {
+        b.capability(cap::FRAGMENT_BARYCENTRIC_KHR);
+        b.extension("SPV_KHR_fragment_shader_barycentric");
+    }
     // SHC7: 64-bit LDS atomics read the workgroup array through a second, u64 view
     // (SharedAtomicCmpSwap64 and friends, Memory.cpp:1064-1102; EnsureLdsStorage
     // spirvEmitterMemoryHelpers.cpp:325-343)
@@ -903,16 +911,34 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // SHCBIND: every pixel parameter input the input info lists (CollectPixelInputs,
     // ShaderInfoCollection.cpp:84-117; DefineInputs, spirvEmitterModule.cpp:532-608): vec4 at
     // ShaderPixelParameterLocation, inputs at one location sharing a variable, Flat /
-    // NoPerspective as the input info says; per-vertex (barycentric) inputs are not lowered
+    // NoPerspective as the input info says; per-vertex inputs (mixed interpolation modes at
+    // one mapped location) are vec4[3] arrays decorated PerVertexKHR
+    // (spirvEmitterModule.cpp:628-657)
+    let mut per_vertex_vars: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut var_bary = None;
+    let mut ty_ptr_in_f32 = 0u32;
     if let (Stage::Pixel, Some(p)) = (ir.stage, ir.pixel) {
         let mut by_location: HashMap<u32, u32> = HashMap::new();
+        let mut pv_ptr_ty = 0u32;
         for attr in 0..p.input_num {
-            if p.per_vertex(attr) {
-                var_in_attrs.insert(attr, 0);
-                continue;
-            }
             let loc = p.location(attr);
             if let Some(&v) = by_location.get(&loc) {
+                var_in_attrs.insert(attr, v);
+                continue;
+            }
+            if p.per_vertex(attr) {
+                if pv_ptr_ty == 0 {
+                    let ty_arr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_arr, ty_v4f32, c3]);
+                    pv_ptr_ty = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_arr]);
+                }
+                let v = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[pv_ptr_ty, v, storage::INPUT]);
+                b.decorate(v, deco::PER_VERTEX_KHR, &[]);
+                b.decorate(v, deco::LOCATION, &[loc]);
+                interfaces.push(v);
+                by_location.insert(loc, v);
+                per_vertex_vars.insert(v);
                 var_in_attrs.insert(attr, v);
                 continue;
             }
@@ -929,6 +955,28 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             interfaces.push(v);
             by_location.insert(loc, v);
             var_in_attrs.insert(attr, v);
+        }
+        // the barycentric weight vector when a non-flat per-vertex input is read
+        // (InputVariableForKind, spirvEmitterModule.cpp:546-549; BaryCoordNoPerspKHR when the
+        // input info says no-perspective, EmitPixelAttribute spirvEmitterFlow.cpp:217-220)
+        let reads_smooth_pv = ir.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| {
+                matches!(&i.op, IrOp::LoadInputAttr { location, .. } if p.per_vertex(*location) && !p.is_flat(*location))
+            })
+        });
+        if reads_smooth_pv {
+            let ty_v3f32 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v3f32, ty_f32, 3]);
+            let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_v3f32]);
+            let v = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::INPUT]);
+            let bi = if p.ps_no_perspective { builtin::BARY_COORD_NO_PERSP_KHR } else { builtin::BARY_COORD_KHR };
+            b.decorate(v, deco::BUILT_IN, &[bi]);
+            interfaces.push(v);
+            var_bary = Some(v);
+        }
+        if !per_vertex_vars.is_empty() {
+            ty_ptr_in_f32 = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_f32]);
         }
     }
 
@@ -4135,6 +4183,50 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 // consumed): an explicit gap, so the module is never used, but its resources and
                 // interface still measure. Not silent: the module carries the gap.
                 IrOp::LoadInputAttr { location, component } => match var_in_attrs.get(location).copied().filter(|&v| v != 0) {
+                    Some(var) if per_vertex_vars.contains(&var) => {
+                        // SHCBIND: per-vertex input — vec4[3] array read per vertex
+                        // (EmitPixelAttribute, spirvEmitterFlow.cpp:204-256). Flat parameters
+                        // read the provoking vertex (first or last as parameter_mode says);
+                        // smooth ones interpolate manually from the barycentric weights.
+                        let chan = match u32::from(*component).min(3) {
+                            0 => c0,
+                            1 => c1,
+                            2 => c2,
+                            _ => c3,
+                        };
+                        let load_vertex = |b: &mut SpirvBuilder, vertex: u32| {
+                            let ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_in_f32, ptr, var, vertex, chan]);
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_f32, v, ptr]);
+                            v
+                        };
+                        let p = ir.pixel.expect("per-vertex inputs need the input info");
+                        if p.is_flat(*location) {
+                            let vertex = if p.parameter_mode == 1 { c2 } else { c0 };
+                            load_vertex(&mut b, vertex)
+                        } else {
+                            let bary = var_bary.expect("smooth per-vertex reads declare the barycentric input");
+                            let mut sum = 0u32;
+                            for (i, vc) in [c0, c1, c2].into_iter().enumerate() {
+                                let wptr = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_in_f32, wptr, bary, vc]);
+                                let w = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_f32, w, wptr]);
+                                let value = load_vertex(&mut b, vc);
+                                let prod = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[ty_f32, prod, value, w]);
+                                sum = if i == 0 {
+                                    prod
+                                } else {
+                                    let acc = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::F_ADD, &[ty_f32, acc, sum, prod]);
+                                    acc
+                                };
+                            }
+                            sum
+                        }
+                    }
                     Some(var) => {
                         // SHCBIND: the interpolated attribute (V_INTERP_P2 / MOV result)
                         let v4 = b.alloc_id();
