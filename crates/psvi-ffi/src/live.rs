@@ -4268,6 +4268,12 @@ pub fn with_live<R>(
             ctx.caps().limits.max_compute_shared_memory_size
         ));
     }
+    // Before the first module, layout and lowering: this host binds the loop report buffer.
+    log.line(&format!(
+        "PSVI-RENDER: loop report {} ({}; one line per unit in the pre-submit log)",
+        if psvi_pipeline::fuel::host_binds_report() { "on" } else { "off" },
+        psvi_pipeline::fuel::REPORT_ENV
+    ));
     let info = psvi_record::device::device_info(ctx, heap_cap);
     log.line(&format!(
         "PSVI-RENDER: subgroup size control: compute={} fragment={} (min {} max {}): pipelines require the guest wave",

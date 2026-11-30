@@ -39,6 +39,8 @@ use super::tex::{Deferred, Region, Seeds, TargetRef, TexSource, Textures, format
 /// The indirect guard's slot buffer (clamped records) and job buffer.
 pub const GUARD: u32 = 53;
 pub const GUARD_JOBS: u32 = 54;
+/// The unit's loop report buffer (`psvi_pipeline::fuel`: word 0 is 1 once a loop cap fired).
+pub const LOOP_REPORT: u32 = 55;
 /// First render-target resource id.
 pub const TARGET_ID0: u32 = 100;
 /// Most render targets alive at once.
@@ -280,6 +282,9 @@ struct Prep {
     compute: bool,
     program: u64,
     page_table: bool,
+    /// The op's stages bind the loop report buffer / one of its modules has loops.
+    loop_report: bool,
+    loops: bool,
     mesh: Option<MeshPush>,
     mesh_params: Option<u64>,
     guard: Option<GuardUse>,
@@ -344,6 +349,10 @@ pub struct UnitNeeds {
     pub guard_written: Vec<bool>,
     /// Ops reading through the page table: the device half keeps the table current.
     pub page_table: bool,
+    /// Ops bind the loop report buffer: the device half provides it and reads it back.
+    pub loop_report: bool,
+    /// Tags of the rendered ops with loops in a module (the ops a fired cap can come from).
+    pub loop_tags: Vec<u64>,
     /// (op index in the unit's plan input, arena offset of the 6-dword block, index offset)
     /// of indirect-buffer mesh parameter blocks whose index address is patched at device time.
     pub mesh_blocks: Vec<(u64, Option<u64>)>,
@@ -704,6 +713,9 @@ pub struct Lowering {
     /// Ops the loop budget refused / indirect dispatches whose group cap it lowered.
     pub loop_budget_refused: u64,
     pub loop_budget_capped: u64,
+    /// Every stage binds the loop report buffer (`psvi_pipeline::fuel::report_enabled` when
+    /// the lowering was made: the layouts carry the binding then).
+    pub loop_report: bool,
     /// Diagnostics: every guarded indirect mesh record is printed (`[mesh-dry]`) with the
     /// groups the guard launches from the record's CPU-visible words, with the group step
     /// before and after d63b0b4, against the device limits.
@@ -988,6 +1000,7 @@ impl Lowering {
             loop_budget_hard: false,
             loop_budget_refused: 0,
             loop_budget_capped: 0,
+            loop_report: psvi_pipeline::fuel::report_enabled(),
             mesh_dump: false,
             guard_caps: psvi_record::guard::UnitCaps::default(),
             storage_align: bind::STORAGE_OFFSET_ALIGN,
@@ -1749,6 +1762,20 @@ impl Lowering {
                 self.storage_align,
             )
             .map_err(|e| Refusal::Bind(e.to_string()))?;
+            if self.loop_report {
+                // The stage's report binding (every layout has it: PipelineLayoutDesc::build).
+                let group = psvi_pipeline::layout::Stage::from_raw(m.stage)
+                    .map_or(0, psvi_pipeline::layout::Stage::binding_group);
+                sd.descs.push(psvi_record::input::Desc {
+                    binding: (psvi_pipeline::fuel::REPORT_BINDING_BASE + group) as u16,
+                    element: 0,
+                    kind: DescKind::Buffer {
+                        res: LOOP_REPORT,
+                        offset: 0,
+                        range: psvi_pipeline::fuel::REPORT_BYTES,
+                    },
+                });
+            }
             let smask = if compute {
                 shader::COMPUTE
             } else if sb.slot == 3 {
@@ -1898,6 +1925,8 @@ impl Lowering {
             compute,
             program,
             page_table,
+            loop_report: self.loop_report,
+            loops: loop_bound != 0,
             mesh: None,
             mesh_params: None,
             guard: None,
@@ -3042,6 +3071,7 @@ impl Lowering {
         let mut slots: Vec<u64> = vec![GUARD_KEY];
         let pt_any = self.preps.iter().any(|p| p.page_table);
         needs.page_table = pt_any;
+        needs.loop_report = self.preps.iter().any(|p| p.loop_report);
         let preps = std::mem::take(&mut self.preps);
         let contents = std::mem::take(&mut self.contents);
         let mut next_content = 0usize;
@@ -3464,6 +3494,23 @@ impl Lowering {
                     });
                 }
             }
+            if p.loop_report {
+                // After the arena accesses (their flags depend on their positions). Declared as an untracked read on purpose: the shaders only ever store the
+                // constant 1 into it and nothing on the GPU reads it (the host does, after the
+                // unit completed), so its writers need no order among themselves. A tracked
+                // write would put a barrier between every two ops of a unit.
+                acc.push(Access {
+                    res: LOOP_REPORT,
+                    range: Range::Buffer {
+                        offset: 0,
+                        len: psvi_pipeline::fuel::REPORT_BYTES,
+                    },
+                    kind: AccessKind::Read,
+                    usage: Usage::Storage,
+                    shader: sh,
+                    flags: access_flags::CPU_ONLY,
+                });
+            }
             if let Some(g) = &p.guard {
                 let range = Range::Buffer {
                     offset: u64::from(g.slot) * SLOT_BYTES,
@@ -3762,6 +3809,9 @@ impl Lowering {
                 dims: p.dispatch.unwrap_or([0; 3]),
             });
             needs.tags.push(p.tag);
+            if p.loops {
+                needs.loop_tags.push(p.tag);
+            }
             self.rendered_tags.push(p.tag);
         }
         for (_, c) in &arena_copies[next_copy..] {
@@ -4340,6 +4390,52 @@ mod tests {
             psvi_record::guard::GuardJob::Dispatch { max_total, .. } => assert_eq!(max_total, 11),
             j => panic!("{j:?}"),
         }
+    }
+
+    /// The loop report: every stage of an op binds the unit's report buffer at the stage's
+    /// report binding, the unit asks the device half for it and names the ops with loops, and
+    /// the op's other accesses stay as they are without it.
+    #[test]
+    fn loop_report_is_bound_per_stage() {
+        let reqs = Reqs::default();
+        let run = |report: bool| {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.loop_report = report;
+            l.begin_frame(0);
+            let (s, op) = dispatch_segment(false, false);
+            let mut o = op_in(&s, &op);
+            o.tag = 7;
+            l.push(&o, &Mem, &LoopFacts, &reqs, &super::super::NoSeeds).unwrap();
+            let mut o = op_in(&s, &op);
+            o.tag = 8;
+            l.push(&o, &Mem, &Facts, &reqs, &super::super::NoSeeds).unwrap();
+            let mut u = Unit::default();
+            l.build_unit(&super::super::NoSeeds, &mut u);
+            u
+        };
+        let is_report = |d: &&psvi_record::input::Desc| {
+            matches!(d.kind, DescKind::Buffer { res: LOOP_REPORT, offset: 0, range: 16 })
+        };
+        let on = run(true);
+        let off = run(false);
+        assert!(on.needs.loop_report && !off.needs.loop_report);
+        assert_eq!(on.needs.loop_tags, vec![7]);
+        let r: Vec<_> = on.ri.descs.iter().filter(is_report).collect();
+        assert_eq!(r.len(), 2, "one per compute op");
+        assert!(r.iter().all(|d| u32::from(d.binding) == psvi_pipeline::fuel::REPORT_BINDING_BASE));
+        assert_eq!(off.ri.descs.iter().filter(is_report).count(), 0);
+        assert_eq!(on.ri.descs.len(), off.ri.descs.len() + 2);
+        // The plan input: the same ops, each with one more (untracked) access.
+        assert_eq!(on.pi.ops.len(), off.pi.ops.len());
+        let reports = |u: &Unit| u.pi.accesses.iter().filter(|a| a.res == LOOP_REPORT).count();
+        assert_eq!((reports(&on), reports(&off)), (2, 0));
+        assert!(on.pi.accesses.iter().filter(|a| a.res == LOOP_REPORT).all(|a| {
+            a.kind == AccessKind::Read && a.flags == access_flags::CPU_ONLY
+        }));
+        let rest = |u: &Unit| -> Vec<_> {
+            u.pi.accesses.iter().filter(|a| a.res != LOOP_REPORT).map(|a| format!("{a:?}")).collect()
+        };
+        assert_eq!(rest(&on), rest(&off));
     }
 
     /// Guard (c): group counts of every dispatch are bounded: direct ones on the CPU, indirect

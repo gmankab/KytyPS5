@@ -1006,6 +1006,12 @@ fn print_meter(
 const GPU_RESOLVE_DEFERRED: &str = "GPU-RESOLVE DEFERRED";
 
 fn main() -> ExitCode {
+    // Before the first module, layout and lowering: this host binds the loop report buffer.
+    eprintln!(
+        "psvi-render-replay: loop report {} ({}; one line per unit in the pre-submit log)",
+        if psvi_pipeline::fuel::host_binds_report() { "on" } else { "off" },
+        psvi_pipeline::fuel::REPORT_ENV
+    );
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: &str| {
         args.iter()

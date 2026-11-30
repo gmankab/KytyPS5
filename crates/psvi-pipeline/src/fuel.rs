@@ -51,6 +51,32 @@ pub const REPORT_BINDING_BASE: u32 = 240;
 /// every loop exit that did not fire.
 pub const REPORT_WORDS: u32 = 2;
 
+/// Bytes of the report buffer a host binds.
+pub const REPORT_BYTES: u64 = 16;
+
+/// Environment switch of the report (`0` = off) for hosts that bind it
+/// ([`host_binds_report`]).
+pub const REPORT_ENV: &str = "PSVI_LOOP_REPORT";
+
+static REPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A host that binds the report buffer says so here, BEFORE it creates its first shader module,
+/// pipeline layout or lowering: from then on every module with loops stores into the report
+/// buffer ([`apply_stage`]), every set-0 layout carries one report binding per stage
+/// (`PipelineLayoutDesc::build`), and the host writes a buffer of [`REPORT_BYTES`] to each.
+/// Returns whether the report is on ([`REPORT_ENV`] `0` keeps it off).
+pub fn host_binds_report() -> bool {
+    let on = std::env::var(REPORT_ENV).map_or(true, |v| v.trim() != "0");
+    REPORT.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// Whether the report is on in this process ([`host_binds_report`]).
+#[must_use]
+pub fn report_enabled() -> bool {
+    REPORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuelConfig {
     /// Iterations a loop may make per function activation.
@@ -1196,6 +1222,23 @@ pub fn totals() -> FuelTotals {
 /// cannot bound, or whose output fails the check, is an error: it never reaches a driver. The
 /// first call says on stderr what is in force.
 pub fn apply(w: &[u32]) -> Result<(std::borrow::Cow<'_, [u32]>, FuelStats), FuelError> {
+    apply_with(w, None)
+}
+
+/// [`apply`] for a module of binding group `group` (`Stage::binding_group`): with the report on
+/// ([`report_enabled`]) a fired cap stores into the report buffer at set 0, binding
+/// [`REPORT_BINDING_BASE`] + `group`. A module below SPIR-V 1.3 gets the cap without the report.
+pub fn apply_stage(
+    w: &[u32],
+    group: u32,
+) -> Result<(std::borrow::Cow<'_, [u32]>, FuelStats), FuelError> {
+    apply_with(w, report_enabled().then_some(REPORT_BINDING_BASE + group))
+}
+
+fn apply_with(
+    w: &[u32],
+    report_binding: Option<u32>,
+) -> Result<(std::borrow::Cow<'_, [u32]>, FuelStats), FuelError> {
     use std::sync::atomic::Ordering::Relaxed;
     let cap = FuelConfig::from_env();
     ANNOUNCED.call_once(|| match cap {
@@ -1216,11 +1259,17 @@ pub fn apply(w: &[u32]) -> Result<(std::borrow::Cow<'_, [u32]>, FuelStats), Fuel
         }
         return Ok((std::borrow::Cow::Borrowed(w), FuelStats::default()));
     }
-    let cfg = FuelConfig {
-        cap,
-        report_binding: None,
+    let pass = |report_binding: Option<u32>| {
+        let cfg = FuelConfig {
+            cap,
+            report_binding,
+        };
+        instrument(w, &cfg).and_then(|(out, s)| verify(&out, cap).map(|_| (out, s)))
     };
-    let r = instrument(w, &cfg).and_then(|(out, s)| verify(&out, cap).map(|_| (out, s)));
+    let r = match pass(report_binding) {
+        Err(FuelError::ReportVersion(..)) => pass(None),
+        r => r,
+    };
     match r {
         Ok((out, s)) => {
             TOTALS[1].fetch_add(1, Relaxed);
@@ -1235,4 +1284,5 @@ pub fn apply(w: &[u32]) -> Result<(std::borrow::Cow<'_, [u32]>, FuelStats), Fuel
 }
 
 #[cfg(test)]
+#[path = "fuel_tests.rs"]
 mod tests;
