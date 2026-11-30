@@ -4194,6 +4194,63 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
+            // S_BREV_B64 (Scalar.cpp:219-225): bit-reverse each word and write them swapped.
+            Opcode::SBrevB64 => {
+                let [lo, hi] = self.read_pair(&inst.src0);
+                let rlo = self.u32_op(IrOp::BitReverse(lo));
+                let rhi = self.u32_op(IrOp::BitReverse(hi));
+                self.write_operand(&inst.dst, rhi);
+                if inst.dst.kind == OperandKind::Sgpr {
+                    self.sgpr.insert(inst.dst.reg + 1, rlo);
+                }
+                Ok(())
+            }
+            // S_CMOV_B64 (ScalarSelect64, Control.cpp:255-262): per-word select on SCC, the
+            // false source being the destination pair itself.
+            Opcode::SCmovB64 => {
+                let lhs = self.read_pair(&inst.src0);
+                let rhs = self.read_pair(&inst.dst);
+                for (w, (&t, &f)) in lhs.iter().zip(rhs.iter()).enumerate() {
+                    let sel = self.ir.emit(
+                        bb,
+                        IrType::U32,
+                        Uniformity::Uniform,
+                        IrOp::Select { cond: self.scc, if_true: t, if_false: f },
+                    );
+                    if w == 0 {
+                        self.write_operand(&inst.dst, sel);
+                    } else if inst.dst.kind == OperandKind::Sgpr {
+                        self.sgpr.insert(inst.dst.reg + 1, sel);
+                    }
+                }
+                Ok(())
+            }
+            // S_FLBIT_I32_I64 = S_FF_I32_B64(find_zero=false, from_msb=true, sign=true)
+            // (Scalar.cpp:290, Integer.cpp:211-234): bits equal to the sign become zero, the
+            // leading bit index is the trailing index of the bit-reversed swapped words, and a
+            // missing bit stays ~0 via the OR-ed 32.
+            Opcode::SFlbitI32I64 => {
+                let [mut lo, mut hi] = self.read_pair(&inst.src0);
+                if inst.src0.kind == OperandKind::LiteralConstant {
+                    let c31 = self.const_u32(31);
+                    hi = self.u32_op(IrOp::AShr(lo, c31));
+                }
+                let c31 = self.const_u32(31);
+                let mask = self.u32_op(IrOp::AShr(hi, c31));
+                let xlo = self.u32_op(IrOp::BitXor(lo, mask));
+                let xhi = self.u32_op(IrOp::BitXor(hi, mask));
+                let rlo = self.u32_op(IrOp::BitReverse(xlo));
+                let rhi = self.u32_op(IrOp::BitReverse(xhi));
+                // after the swap, xhi's reversal is the low search word
+                let low = self.u32_op(IrOp::FindILsb(rhi));
+                let high_raw = self.u32_op(IrOp::FindILsb(rlo));
+                let c32 = self.const_u32(32);
+                let high = self.u32_op(IrOp::BitOr(high_raw, c32));
+                let r = self.u32_op(IrOp::UMin(low, high));
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+
             Opcode::SCmovB32 | Opcode::SCmovkI32 => {
                 let a = self.read_u32(&inst.src0);
                 let prev = self.read_u32(&inst.dst);
