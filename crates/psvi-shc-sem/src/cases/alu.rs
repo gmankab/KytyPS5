@@ -501,6 +501,15 @@ pub fn compare_cases() -> Vec<Case> {
                 .want(Expect::Exec(mask & start)),
         );
     }
+    // Inline float constants in f16 compares are encoded at the operand width before the
+    // comparison (Read16LaneBits via ReadF16LaneAsF32, Translate.cpp:497-519): 1.0 is 0x3c00,
+    // not the zero low word of its f32 encoding.
+    v.push(
+        Case::new("v_cmp_eq_f16 inline 1.0", Class::Compare, "VCmpEqF16", "frontend/translate/Compare.cpp:68-76 + Translate.cpp:546-556")
+            .asm(&["v_cmp_eq_f16 vcc, 1.0, v1"])
+            .vin(1, crate::harness::lanes(&[0x3c00]))
+            .want(Expect::Vcc(u64::MAX)),
+    );
     // class
     let cl = "backend/spirv/spirvEmitterAluHelpers.cpp:32-86 (EmitClassMaskBits)";
     for (k, msk) in [0x3ffu32, 0x003, 0x204, 0x090, 0x060, 0x108, 0x001].into_iter().enumerate() {

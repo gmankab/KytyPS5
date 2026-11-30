@@ -5973,8 +5973,10 @@ impl Translator<'_> {
                         | Opcode::VCmpxTruF16
                 );
                 let (a, b) = if is_f16 {
-                    let ra = self.read_u32(&inst.src0);
-                    let rb = self.read_u32(&inst.src1);
+                    // 16-bit lane bits: an inline float constant is f16-encoded before the
+                    // compare (Read16LaneBits, Translate.cpp:546-556).
+                    let ra = self.read_16bit_source(&inst.src0);
+                    let rb = self.read_16bit_source(&inst.src1);
                     (
                         self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(ra)),
                         self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(rb)),
