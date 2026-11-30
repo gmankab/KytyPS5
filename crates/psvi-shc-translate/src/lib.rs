@@ -6547,6 +6547,89 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
+            // flat sub-dword loads (FLAT_LOAD_UBYTE/SBYTE/USHORT/SSHORT and the SHORT_D16 forms):
+            // byte-granular loads widened per the sign (LoadAddressU8/U16 + WidenSubdword,
+            // Memory.cpp:1153-1181); the D16 forms merge into the selected VGPR half like the
+            // buffer forms (WriteRawU32, Translate.cpp:278-320)
+            Opcode::FlatLoadUbyte
+            | Opcode::FlatLoadSbyte
+            | Opcode::FlatLoadUshort
+            | Opcode::FlatLoadSshort
+            | Opcode::FlatLoadShortD16
+            | Opcode::FlatLoadShortD16Hi => {
+                self.ir.resources.device_address_access = self
+                    .ir
+                    .resources
+                    .device_address_access
+                    .merge(DeviceAddressAccess::ReadOnly);
+                let (lo, hi) = self.flat_address(inst);
+                let bits = if matches!(inst.opcode, Opcode::FlatLoadUbyte | Opcode::FlatLoadSbyte) { 8u8 } else { 16u8 };
+                let sign_extend = matches!(inst.opcode, Opcode::FlatLoadSbyte | Opcode::FlatLoadSshort);
+                let val = self.ir.emit(
+                    bb,
+                    IrType::U32,
+                    Uniformity::Varying,
+                    IrOp::DeviceAddrLoadSubword {
+                        addr_lo: lo,
+                        addr_hi: hi,
+                        byte_offset: inst.offset as i32,
+                        bits,
+                        sign_extend,
+                    },
+                );
+                let d16_hi = inst.opcode == Opcode::FlatLoadShortD16Hi;
+                if matches!(inst.opcode, Opcode::FlatLoadShortD16 | Opcode::FlatLoadShortD16Hi) {
+                    // merge the widened short into the destination's selected half, preserving
+                    // the other half (the decoder's sdwa_sel 4/5)
+                    let old = self.read_vgpr(inst.dst.reg);
+                    let off_v = self.const_u32(if d16_hi { 16 } else { 0 });
+                    let cnt_v = self.const_u32(16);
+                    let merged = self.ir.emit(
+                        bb,
+                        IrType::U32,
+                        Uniformity::Varying,
+                        IrOp::BitFieldInsert { base: old, insert: val, offset: off_v, count: cnt_v },
+                    );
+                    self.set_vgpr(inst.dst.reg, merged);
+                } else {
+                    self.set_vgpr(inst.dst.reg, val);
+                }
+                Ok(())
+            }
+            // flat sub-dword stores (FLAT_STORE_BYTE/SHORT): the source lane is narrowed per the
+            // decoder's sdwa select like the buffer forms, then stored at byte granularity
+            // (StoreAddressU8/U16 + NarrowSubdword, Memory.cpp:1183-1216)
+            Opcode::FlatStoreByte | Opcode::FlatStoreShort => {
+                self.ir.resources.device_address_access = self
+                    .ir
+                    .resources
+                    .device_address_access
+                    .merge(DeviceAddressAccess::ReadWrite);
+                let (lo, hi) = self.flat_address(inst);
+                let bits = if inst.opcode == Opcode::FlatStoreByte { 8u8 } else { 16u8 };
+                let v = self.read_vgpr(inst.dst.reg);
+                let cnt = self.const_u32(u32::from(bits));
+                let zero = self.const_u32(0);
+                let value = self.ir.emit(
+                    bb,
+                    IrType::U32,
+                    Uniformity::Varying,
+                    IrOp::BitFieldExtractU { base: v, offset: zero, count: cnt },
+                );
+                self.ir.emit(
+                    bb,
+                    IrType::Void,
+                    Uniformity::Varying,
+                    IrOp::DeviceAddrStoreSubword {
+                        addr_lo: lo,
+                        addr_hi: hi,
+                        byte_offset: inst.offset as i32,
+                        bits,
+                        value,
+                    },
+                );
+                Ok(())
+            }
             Opcode::FlatStoreDword
             | Opcode::FlatStoreDwordx2
             | Opcode::FlatStoreDwordx3

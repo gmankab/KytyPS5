@@ -2038,3 +2038,33 @@ fn float64_alu_and_compare_lower() {
         assert_eq!(has(&is, 168), negated, "{pred:?}: ordered negates the unordered test");
     }
 }
+
+#[test]
+fn flat_subword_memory_ops_lower_v1_bda() {
+    // FLAT: word0 = 0xdc000000 | (opcode << 18) | offset, word1 = addr | (data << 8) | (saddr << 16) | (vdst << 24);
+    // saddr 0x7f keeps the address in the vgpr pair addr/addr+1
+    let flat = |op: u32, addr: u32, data: u32, vdst: u32| -> [u32; 2] {
+        [0xdc000000 | (op << 18), addr | (data << 8) | (0x7f << 16) | (vdst << 24)]
+    };
+    let mut words: Vec<u32> = Vec::new();
+    for (op, addr, data, vdst) in [(0x08u32, 4, 0, 2), (0x09, 6, 0, 3), (0x18, 8, 10, 0), (0x1a, 12, 11, 0)] {
+        words.extend(flat(op, addr, data, vdst));
+    }
+    words.push(S_ENDPGM);
+    let decoded = decode_program(&words).unwrap();
+    let ir = translate_program(
+        &decoded,
+        &TranslateConfig { stage: Stage::Compute, shader_hash: 0x42, run_optimizations: false, ..TranslateConfig::default() },
+    )
+    .unwrap();
+    let m = emit_spirv(&ir, &HostProfile { layout: LayoutVersion::V1, ..HostProfile::default() }).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let count = |opc: u32| m.spirv.iter().filter(|w| (**w & 0xffff) == opc).count();
+    // byte-granular access through physical-storage-buffer pointers: loads extract the lane
+    // (ubyte zero-extended, sbyte sign-extended), stores merge through compare-exchange
+    assert!(count(120) >= 4, "ConvertUToPtr for each access: {}", count(120));
+    assert_eq!(count(203), 3, "unsigned extracts: the ubyte load lane + the two store narrowings");
+    assert_eq!(count(202), 1, "one signed bitfield extract (sbyte load)");
+    assert_eq!(count(230), 2, "one compare-exchange per store");
+    assert_eq!(count(225), 2, "one memory barrier per store");
+}

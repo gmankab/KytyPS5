@@ -273,8 +273,8 @@ fn subword_raw_stores_extract_lanes() {
     }
 }
 
-/// shc-i64-compares: 64-bit vector compares compose the high and low words — the high word
-/// signed for the I64 forms — rather than comparing only the low 32 bits.
+/// shc-i64-compares: 64-bit vector compares compose the high and low words â€” the high word
+/// signed for the I64 forms â€” rather than comparing only the low 32 bits.
 #[test]
 fn i64_compares_compose_both_words() {
     use psvi_shc_decode::{Instruction, Opcode, Program};
@@ -387,7 +387,7 @@ fn i16_vector_alu_extends_computes_and_merges() {
 }
 
 /// shc-i64-compares follow-up: signed 64-bit compares sign-extend a literal operand
-/// (EmitIntegerCompare, Compare.cpp:25-29 — "RDNA2 expands signed 64-bit integer literals by
+/// (EmitIntegerCompare, Compare.cpp:25-29 â€” "RDNA2 expands signed 64-bit integer literals by
 /// sign extension"); unsigned forms keep the zero extension.
 #[test]
 fn i64_compares_sign_extend_literals() {
@@ -863,4 +863,95 @@ fn constant_compares_emit_const_masks() {
     // translates without UnsupportedOpcode and produces no arithmetic compares at all
     let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
     assert!(!ops.iter().any(|o| matches!(o, IrOp::CmpEq(_, _) | IrOp::CmpLtU(_, _) | IrOp::CmpLtS(_, _))), "constant compares read nothing");
+}
+
+#[test]
+fn flat_subword_memory_ops_translate() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+    let op = |kind: OperandKind, reg: u32| {
+        let mut o = Operand::default();
+        o.kind = kind;
+        o.reg = reg;
+        o
+    };
+    let vgpr = |r: u32| op(OperandKind::Vgpr, r);
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let run = |mut i: Instruction| {
+        i.pc = 0;
+        let program = Program { instructions: vec![i, end.clone()], ..Program::default() };
+        translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, run_optimizations: false, ..TranslateConfig::default() },
+        )
+    };
+    let subword_loads = |ir: &psvi_shc_ir::IrProgram| {
+        ir.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| {
+                if let IrOp::DeviceAddrLoadSubword { bits, sign_extend, .. } = i.op { Some((bits, sign_extend)) } else { None }
+            })
+            .collect::<Vec<_>>()
+    };
+    // each byte/short load lowers to a byte-granular subword load with the sign of the opcode
+    for (opcode, bits, sign_extend) in [
+        (Opcode::FlatLoadUbyte, 8u8, false),
+        (Opcode::FlatLoadSbyte, 8u8, true),
+        (Opcode::FlatLoadUshort, 16u8, false),
+        (Opcode::FlatLoadSshort, 16u8, true),
+    ] {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.dst = vgpr(2);
+        i.src0 = vgpr(4);
+        i.src1 = vgpr(5);
+        let ir = run(i).expect("flat subword load translates");
+        assert_eq!(subword_loads(&ir), vec![(bits, sign_extend)], "{opcode:?}");
+    }
+    // the D16 forms merge into the destination half selected by the decoder's sdwa_sel
+    for (opcode, hi) in [(Opcode::FlatLoadShortD16, false), (Opcode::FlatLoadShortD16Hi, true)] {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.dst = vgpr(2);
+        i.dst.sdwa_sel = if hi { 5 } else { 4 };
+        i.src0 = vgpr(4);
+        i.src1 = vgpr(5);
+        let ir = run(i).expect("flat d16 load translates");
+        assert_eq!(subword_loads(&ir), vec![(16u8, false)], "{opcode:?}");
+        let inserts = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| {
+                if let IrOp::BitFieldInsert { offset, count, .. } = i.op { Some((offset, count)) } else { None }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(inserts.len(), 1, "{opcode:?}: one half merge");
+    }
+    // stores narrow the source lane to the width
+    for (opcode, bits) in [(Opcode::FlatStoreByte, 8u8), (Opcode::FlatStoreShort, 16u8)] {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.dst = vgpr(3);
+        i.src0 = vgpr(4);
+        i.src1 = vgpr(5);
+        let ir = run(i).expect("flat subword store translates");
+        let stores = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| if let IrOp::DeviceAddrStoreSubword { bits, .. } = i.op { Some(bits) } else { None })
+            .collect::<Vec<_>>();
+        assert_eq!(stores, vec![bits], "{opcode:?}");
+        let narrows = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.op, IrOp::BitFieldExtractU { .. }))
+            .count();
+        assert_eq!(narrows, 1, "{opcode:?}: the lane is narrowed before the store");
+    }
 }
