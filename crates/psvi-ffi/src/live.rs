@@ -553,7 +553,79 @@ impl PipelineSource for LivePipes<'_> {
 
 // ---------------------------------------------------------------- presentation helpers
 
-/// The renderer's colour target holding the display buffer, if it rendered one.
+/// The texel layout class of a colour format as the video-out unit reads memory: sRGB and the
+/// red/blue order are read-side choices over the same bytes, everything else must agree.
+fn texel_class(f: ash::vk::Format) -> i32 {
+    use ash::vk::Format as F;
+    match f {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => -1,
+        F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32 => -2,
+        f => f.as_raw(),
+    }
+}
+
+/// Bytes per texel of the display formats (0: not a display format).
+fn texel_bytes(f: ash::vk::Format) -> u32 {
+    match texel_class(f) {
+        -1 | -2 => 4,
+        _ if f == ash::vk::Format::B10G11R11_UFLOAT_PACK32 => 4,
+        _ if f == ash::vk::Format::R16G16B16A16_SFLOAT => 8,
+        _ => 0,
+    }
+}
+
+/// Whether a colour target holds the display buffer `fb` names, attribute by attribute as the
+/// video-out unit reads it: guest address, extent, texel layout (format modulo sRGB / red-blue
+/// order) and bytes per element. Unknown flip attributes (0) are not compared.
+fn is_display_buffer(t: &psvi_backend::render::lower::TargetSlot, fb: &crate::drive::FlipBuffer) -> bool {
+    let vk = ash::vk::Format::from_raw(fb.vk_format as i32);
+    t.alive
+        && t.aspects == psvi_record::aspect::COLOR
+        && t.address == fb.address
+        && t.width == fb.width
+        && t.height == fb.height
+        && (fb.vk_format == 0 || texel_class(t.format) == texel_class(vk))
+        && (fb.bytes_per_element == 0 || texel_bytes(t.format) == fb.bytes_per_element)
+}
+
+/// The renderer's colour target that is exactly the display buffer the flip names, complete in
+/// this frame: `Ok((index, format))`, or why the window keeps its previous image. Never another
+/// image: a target at the flip address with other attributes, one last drawn in an earlier
+/// frame, one whose draws came through another (aliased) guest mapping, or one a refused op
+/// wrote, is not presented.
+fn display_target(
+    targets: &[psvi_backend::render::lower::TargetSlot],
+    fb: &crate::drive::FlipBuffer,
+    frame: u32,
+    tainted: impl Fn(u64) -> bool,
+) -> Result<(u32, ash::vk::Format), &'static str> {
+    let at_address = targets.iter().any(|t| {
+        t.alive && t.aspects == psvi_record::aspect::COLOR && t.address == fb.address
+    });
+    if !at_address {
+        return Err("not-rendered");
+    }
+    let Some((i, t)) = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.defined && is_display_buffer(t, fb))
+        .max_by_key(|(_, t)| t.last_frame)
+    else {
+        return Err("attributes-differ");
+    };
+    if t.last_frame != frame {
+        return Err("stale");
+    }
+    if t.drawn_at != fb.address {
+        return Err("aliased");
+    }
+    if tainted(fb.address) {
+        return Err("incomplete");
+    }
+    Ok((i as u32, t.format))
+}
+
+/// Overdue diagnostics only (PNG, never the window): the display buffer whatever its state.
 fn flip_target(
     r: &Renderer<'_>,
     fb: &crate::drive::FlipBuffer,
@@ -562,13 +634,7 @@ fn flip_target(
         .targets
         .iter()
         .enumerate()
-        .filter(|(_, t)| {
-            t.alive
-                && t.address == fb.address
-                && t.width == fb.width
-                && t.height == fb.height
-                && t.aspects == psvi_record::aspect::COLOR
-        })
+        .filter(|(_, t)| is_display_buffer(t, fb))
         .max_by_key(|(_, t)| t.last_frame)
         .map(|(i, t)| (i as u32, t.format, t.defined))
 }
@@ -1686,103 +1752,89 @@ impl<'s> LiveRender<'s> {
         self.stats.flips += 1;
         let Some(fb) = self.host.flip_buffer(f.handle, f.buffer_index) else {
             self.stats.flips_unknown_buffer += 1;
-            self.trace_skip(f.buffer_index, 0, "unknown-buffer");
+            self.trace_skip(f.buffer_index, None, "unknown-buffer");
             return false;
         };
-        let found = flip_target(&self.renderer, &fb).filter(|t| t.2);
-        if found.is_none() {
-            self.stats.flips_not_rendered += 1;
-        }
-        // Only a display buffer this frame rendered completely is presented (the window keeps
-        // the last good image): not one last drawn in an earlier frame (stale or reused memory),
-        // not one a refused / not-compiled op of this frame should have drawn into.
-        // After PSVI_RENDER_INCOMPLETE_AFTER seconds (2; 0 = never) without a complete frame,
-        // the newest incomplete one is shown instead (counted, PNG marked) so progress is
-        // visible and the pictures show what is missing.
+        // The window shows exactly the display buffer the flip names (address, extent, texel
+        // layout), drawn completely in this frame through that address; otherwise it keeps the
+        // last good image. Never another image (live: a world target flickered in front of the
+        // loading screen when an overdue fallback handed the largest target to the window).
         let fr = self.frame.unwrap_or(0);
+        let exact = {
+            let lower = &self.renderer.lower;
+            display_target(&lower.targets, &fb, fr, |a| lower.image_tainted(a))
+        };
+        let skip_why = match exact {
+            Ok(_) => None,
+            Err(why) => {
+                match why {
+                    "not-rendered" | "attributes-differ" => self.stats.flips_not_rendered += 1,
+                    "stale" => self.stats.flips_stale += 1,
+                    _ => self.stats.flips_incomplete += 1,
+                }
+                Some(why)
+            }
+        };
+        if exact.is_ok() {
+            self.last_complete = Instant::now();
+        }
+        // Diagnostics, PNG only (never the window): after PSVI_RENDER_INCOMPLETE_AFTER seconds
+        // (2; 0 = never) without a complete frame, the display buffer in whatever state it is,
+        // or (also with PSVI_RENDER_FLIP_FALLBACK=1) the largest defined colour target of this
+        // frame, marked "not-flipped", so the pictures show what is missing.
         let after = std::env::var("PSVI_RENDER_INCOMPLETE_AFTER")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(2.0);
         let overdue = after > 0.0 && self.last_complete.elapsed().as_secs_f64() >= after;
-        let mut partial: Option<&'static str> = None;
-        let found = match found {
-            Some((ti, _, _))
-                if self
-                    .renderer
+        let env_fallback = std::env::var("PSVI_RENDER_FLIP_FALLBACK").as_deref() == Ok("1");
+        let partial_target = (exact.is_err() && overdue)
+            .then(|| flip_target(&self.renderer, &fb).filter(|t| t.2))
+            .flatten();
+        let fallback = (exact.is_err() && partial_target.is_none() && (env_fallback || overdue))
+            .then(|| {
+                self.renderer
                     .lower
                     .targets
-                    .get(ti as usize)
-                    .is_some_and(|t| t.last_frame != fr) =>
-            {
-                self.stats.flips_stale += 1;
-                partial = Some("stale");
-                found.filter(|_| overdue)
-            }
-            Some(_) if self.renderer.lower.image_tainted(fb.address) => {
-                self.stats.flips_incomplete += 1;
-                partial = Some("incomplete");
-                found.filter(|_| overdue)
-            }
-            f => f,
-        };
-        let skip_why = partial;
-        let partial = if found.is_some() { partial } else { None };
-        if partial.is_some() {
-            self.stats.flips_incomplete_shown += 1;
-        } else if found.is_some() {
-            self.last_complete = Instant::now();
-        }
-        // PSVI_RENDER_FLIP_FALLBACK=1 (diagnostics): the flipped buffer was not rendered; the
-        // largest defined colour target PSVI rendered in this frame is read back instead.
-        // Also when no complete frame was shown for a while (overdue): the owner sees the
-        // newest large target PSVI did render (PNG and counters marked "not-flipped").
-        let env_fallback = std::env::var("PSVI_RENDER_FLIP_FALLBACK").as_deref() == Ok("1");
-        let fallback = (found.is_none() && (env_fallback || overdue))
-        .then(|| {
-            let fr = self.frame.unwrap_or(0);
-            self.renderer
-                .lower
-                .targets
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| {
-                    t.alive
-                        && t.defined
-                        && t.aspects == psvi_record::aspect::COLOR
-                        && t.last_frame == fr
-                        && display_like(t.format)
-                })
-                .max_by_key(|(_, t)| u64::from(t.width) * u64::from(t.height))
-                .map(|(i, t)| (i as u32, t.format, t.width, t.height, t.address))
-        })
-        .flatten();
-        let mut partial = partial;
-        let (ti, format, width, height, fb_addr) = match (found, fallback) {
-            (Some((ti, format, _)), _) => (ti, format, fb.width, fb.height, None),
-            (None, Some((ti, f, w, h, a))) => {
-                if !env_fallback {
-                    partial = Some("not-flipped");
-                    self.stats.flips_incomplete_shown += 1;
-                }
-                (ti, f, w, h, Some(a))
-            }
-            (None, None) => {
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        t.alive
+                            && t.defined
+                            && t.aspects == psvi_record::aspect::COLOR
+                            && t.last_frame == fr
+                            && display_like(t.format)
+                    })
+                    .max_by_key(|(_, t)| u64::from(t.width) * u64::from(t.height))
+                    .map(|(i, t)| (i as u32, t.format, t.width, t.height, t.address))
+            })
+            .flatten();
+        let (ti, format, width, height, fb_addr, partial) = match (exact, partial_target, fallback) {
+            (Ok((ti, format)), _, _) => (ti, format, fb.width, fb.height, None, None),
+            (Err(why), Some((ti, format, _)), _) => (ti, format, fb.width, fb.height, None, Some(why)),
+            (Err(_), None, Some((ti, f, w, h, a))) => (ti, f, w, h, Some(a), Some("not-flipped")),
+            (Err(why), None, None) => {
                 // The window keeps showing the previous image.
-                let why = skip_why.unwrap_or("not-rendered");
-                self.trace_skip(f.buffer_index, fb.address, why);
+                self.trace_skip(f.buffer_index, Some(&fb), why);
                 return false;
             }
         };
+        if partial.is_some() {
+            self.stats.flips_incomplete_shown += 1;
+        }
         let shot = self.cfg.shot_seconds() > 0.0 && Instant::now() >= self.next_shot;
-        if self.host.window.get().is_none() && !shot {
+        // Only the exact, complete display buffer reaches the window.
+        let to_window = self.host.window.get().is_some() && partial.is_none();
+        if !to_window && !shot {
+            if let Some(why) = skip_why {
+                self.trace_skip(f.buffer_index, Some(&fb), why);
+            }
             return false;
         }
         self.renderer
             .lower
             .readback(ti, psvi_record::aspect::COLOR);
         // GPU present path: the readback goes into a presenter slot on the device instead.
-        let to_window = self.host.window.get().is_some() && (fb_addr.is_none() || partial.is_some());
         let gpu = self.gpu_present.choose(
             self.host.window.get(),
             self.ctx,
@@ -1840,12 +1892,33 @@ impl<'s> LiveRender<'s> {
     }
 
     /// PSVI_PRESENT_TRACE: a title flip that hands nothing to the window.
-    fn trace_skip(&self, buffer_index: i32, address: u64, why: &str) {
+    fn trace_skip(&self, buffer_index: i32, fb: Option<&crate::drive::FlipBuffer>, why: &str) {
         if self.present_trace.is_some() {
+            let fb = fb.copied().unwrap_or_default();
+            // The targets at the flip address (index:format:extent:frame:drawn_at) for
+            // "attributes-differ" / "aliased".
+            let at: Vec<String> = self
+                .renderer
+                .lower
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.alive && fb.address != 0 && t.address == fb.address)
+                .take(4)
+                .map(|(i, t)| {
+                    format!("{i}:{:?}:{}x{}:f{}:{:#x}", t.format, t.width, t.height, t.last_frame, t.drawn_at)
+                })
+                .collect();
             self.log.line(&format!(
-                "PSVI-PRESENT: flip={} frame={} buf={buffer_index} addr={address:#x} SKIPPED={why} (window keeps the previous image)",
+                "PSVI-PRESENT: flip={} frame={} buf={buffer_index} addr={:#x} want={}x{} vk={} bpe={} SKIPPED={why} at_addr=[{}] (window keeps the previous image)",
                 self.stats.flips,
-                self.frame.unwrap_or(0)
+                self.frame.unwrap_or(0),
+                fb.address,
+                fb.width,
+                fb.height,
+                fb.vk_format,
+                fb.bytes_per_element,
+                at.join(",")
             ));
         }
     }
@@ -1936,7 +2009,7 @@ impl<'s> LiveRender<'s> {
                 r.err().map_or(String::new(), |e| format!(" FAILED: {e}"))
             ));
         }
-        let to_window = self.host.window.get().is_some() && (pf.fallback.is_none() || pf.partial.is_some());
+        let to_window = self.host.window.get().is_some() && pf.partial.is_none() && pf.fallback.is_none();
         self.trace_present(pf, &rgba, to_window);
         if let Some(w) = self.host.window.get().filter(|_| to_window) {
             w.image(psvi_window::ImageFrame {
@@ -4793,6 +4866,98 @@ pub fn with_live<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod display {
+        use super::super::{display_target, is_display_buffer};
+        use crate::drive::FlipBuffer;
+        use ash::vk::Format as F;
+        use psvi_backend::render::lower::TargetSlot;
+
+        const FB: u64 = 0x8000_0000_0000;
+
+        fn tgt(address: u64, w: u32, h: u32, format: F, frame: u32) -> TargetSlot {
+            TargetSlot {
+                address,
+                width: w,
+                height: h,
+                format,
+                aspects: psvi_record::aspect::COLOR,
+                id: 0,
+                canon: address,
+                defined: true,
+                storage: false,
+                last_frame: frame,
+                alive: true,
+                tile: Some(0x1b),
+                synced: 0,
+                drawn_at: address,
+            }
+        }
+
+        fn flip() -> FlipBuffer {
+            FlipBuffer {
+                size: 48,
+                vk_format: F::B8G8R8A8_SRGB.as_raw() as u32,
+                address: FB,
+                width: 1920,
+                height: 1080,
+                bytes_per_element: 4,
+                ..FlipBuffer::default()
+            }
+        }
+
+        #[test]
+        fn the_display_buffer_is_presented() {
+            let ts = vec![
+                tgt(0x1000_0000, 3840, 2160, F::R8G8B8A8_UNORM, 7),
+                tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 7),
+            ];
+            assert_eq!(display_target(&ts, &flip(), 7, |_| false), Ok((1, F::R8G8B8A8_UNORM)));
+        }
+
+        #[test]
+        fn other_attributes_at_the_flip_address_are_not_presented() {
+            // Same address, drawn this frame, but another extent / texel layout: another image.
+            for t in [
+                tgt(FB, 1024, 1024, F::R8G8B8A8_UNORM, 7),
+                tgt(FB, 1920, 1080, F::R16G16B16A16_SFLOAT, 7),
+                tgt(FB, 1920, 1080, F::B10G11R11_UFLOAT_PACK32, 7),
+            ] {
+                assert!(!is_display_buffer(&t, &flip()));
+                assert_eq!(display_target(&[t], &flip(), 7, |_| false), Err("attributes-differ"));
+            }
+            // A larger target elsewhere is never a substitute.
+            let ts = vec![tgt(0x1000_0000, 3840, 2160, F::R8G8B8A8_UNORM, 7)];
+            assert_eq!(display_target(&ts, &flip(), 7, |_| false), Err("not-rendered"));
+        }
+
+        #[test]
+        fn an_aliased_other_surface_is_not_presented() {
+            // The target at the flip address received this frame's draws through another guest
+            // mapping with the same canonical address.
+            let mut t = tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 7);
+            t.canon = 0x4000;
+            t.drawn_at = 0x9000_0000_0000;
+            assert_eq!(display_target(&[t], &flip(), 7, |_| false), Err("aliased"));
+        }
+
+        #[test]
+        fn stale_or_tainted_display_buffers_are_not_presented() {
+            let ts = vec![tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 6)];
+            assert_eq!(display_target(&ts, &flip(), 7, |_| false), Err("stale"));
+            let ts = vec![tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 7)];
+            assert_eq!(display_target(&ts, &flip(), 7, |a| a == FB), Err("incomplete"));
+        }
+
+        #[test]
+        fn the_matching_target_wins_over_a_newer_foreign_one_at_the_address() {
+            let ts = vec![
+                tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 7),
+                tgt(FB, 1920, 1080, F::R16G16B16A16_SFLOAT, 8),
+            ];
+            assert_eq!(display_target(&ts, &flip(), 7, |_| false), Ok((0, F::R8G8B8A8_UNORM)));
+        }
+    }
 
     #[test]
     fn rgba_conversion() {

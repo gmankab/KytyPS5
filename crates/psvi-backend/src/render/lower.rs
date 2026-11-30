@@ -277,6 +277,10 @@ pub struct TargetSlot {
     /// Buffer writes of the frame (`Lowering::target_writes`) the image has seen: later ones
     /// over its memory make it stale.
     pub synced: usize,
+    /// Guest address of the attachment that last bound it. Equal to `address` unless a draw
+    /// through an aliased mapping (the same canonical address) reached it: a host presenting
+    /// the buffer at `address` can then tell the image holds another surface's draws.
+    pub drawn_at: u64,
 }
 
 /// One prepared op.
@@ -1789,6 +1793,7 @@ impl Lowering {
         });
         if let Some(i) = found {
             self.targets[i].last_frame = frame;
+            self.targets[i].drawn_at = address;
             return Ok(i as u32);
         }
         let id = match self.free_target_ids.pop() {
@@ -1820,6 +1825,7 @@ impl Lowering {
             alive: true,
             tile: None,
             synced: 0,
+            drawn_at: address,
         };
         self.stats.targets_created += 1;
         if let Some(i) = self.targets.iter().position(|t| !t.alive) {
@@ -4534,6 +4540,7 @@ mod tests {
             alive: true,
             tile,
             synced: 0,
+            drawn_at: address,
         }
     }
 
