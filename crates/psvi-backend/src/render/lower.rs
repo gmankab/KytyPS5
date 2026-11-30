@@ -95,9 +95,11 @@ pub const LOOP_CEILING_ENV: &str = "PSVI_RENDER_LOOP_CEILING";
 /// Default ceiling of one op, in loop budgets. The cost is a worst case (every invocation
 /// runs the whole loop cap), not a measurement: the reference has no budget at all, only the
 /// per-invocation loop cap, and the ops the budget refused in the title's world frames (up
-/// to 262,144 invocations x 65,536) report no cap firing. 64 budgets admit them; a dispatch
-/// whose worst case is larger still is refused.
-pub const DEFAULT_LOOP_CEILING_UNITS: u64 = 64;
+/// to 524,288 invocations x 65,536: 86 budgets; one such page-table writer refused at 64
+/// budgets tainted all memory for the rest of the run) report no cap firing (3,882 loop
+/// reports of a world run, none with a cap fired). 256 budgets admit them; a dispatch whose
+/// worst case is larger still is refused.
+pub const DEFAULT_LOOP_CEILING_UNITS: u64 = 256;
 
 fn loop_ceiling_from_env(budget: u64) -> u64 {
     std::env::var(LOOP_CEILING_ENV)
