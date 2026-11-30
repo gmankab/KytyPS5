@@ -523,6 +523,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "windows-sys",
  "xxhash-rust",
 ]
 
@@ -756,6 +757,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "windows-sys",
 ]
 
 [[package]]

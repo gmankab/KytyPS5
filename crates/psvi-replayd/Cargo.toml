@@ -50,6 +50,9 @@ psvi-imageheap.workspace = true
 psvi-ir.workspace = true
 ash.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
 [dev-dependencies]
 psvi-trace = { workspace = true, default-features = true }
 psvi-capture.workspace = true

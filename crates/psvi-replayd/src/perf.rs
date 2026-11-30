@@ -1,4 +1,5 @@
-//! Per-thread CPU time and (Linux) user-space instruction counts of the calling thread.
+//! Per-thread CPU time, (Linux) user-space instruction counts and (Windows) cycle counts of
+//! the calling thread.
 
 #![allow(unsafe_code)]
 
@@ -19,7 +20,43 @@ pub fn thread_cpu_time() -> Option<Duration> {
         }
         None
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let z = || FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+        // SAFETY: the pseudo-handle of the calling thread; four valid, writable FILETIMEs.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
+        let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        // User + kernel in 100 ns units, charged per scheduler tick (coarse: ~15.6 ms steps).
+        (ok != 0).then(|| Duration::from_nanos((t(k) + t(u)) * 100))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Cycles charged to the calling thread where the OS counts them without a PMU (Windows
+/// QueryThreadCycleTime: user + kernel, TSC ticks, exact rather than tick-sampled).
+pub fn thread_cycles() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let mut v = 0u64;
+        // SAFETY: the pseudo-handle of the calling thread; a valid, writable u64.
+        let ok = unsafe {
+            windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                &mut v,
+            )
+        };
+        (ok != 0).then_some(v)
+    }
+    #[cfg(not(windows))]
     {
         None
     }
@@ -202,12 +239,14 @@ pub struct Sample {
 /// Measures `f` on the calling thread.
 pub fn measure<T>(counter: Option<&mut InstructionCounter>, f: impl FnOnce() -> T) -> (T, Sample) {
     let c0 = thread_cpu_time();
+    let y0 = thread_cycles();
     let t0 = Instant::now();
     let (v, instructions, cycles) = match counter {
         Some(c) => c.measure(f),
         None => (f(), None, None),
     };
     let wall_ns = t0.elapsed().as_nanos() as u64;
+    let cycles = cycles.or_else(|| Some(thread_cycles()?.saturating_sub(y0?)));
     let cpu_ns = match (c0, thread_cpu_time()) {
         (Some(a), Some(b)) => Some(b.saturating_sub(a).as_nanos() as u64),
         _ => None,
@@ -221,4 +260,25 @@ pub fn measure<T>(counter: Option<&mut InstructionCounter>, f: impl FnOnce() -> 
             cycles,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn measure_reports_cpu_time_of_work() {
+        let (_, s) = measure(None, || {
+            let t = Instant::now();
+            let mut x = 0u64;
+            while t.elapsed() < Duration::from_millis(100) {
+                x = std::hint::black_box(x.wrapping_add(1));
+            }
+        });
+        let cpu = s.cpu_ns.expect("thread CPU time");
+        assert!(cpu >= 50_000_000 && cpu <= s.wall_ns + 20_000_000, "{s:?}");
+        #[cfg(windows)]
+        assert!(s.cycles.expect("thread cycles") > 10_000_000, "{s:?}");
+    }
 }
