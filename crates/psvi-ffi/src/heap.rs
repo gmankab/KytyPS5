@@ -15,13 +15,14 @@
 //!   mirror learns `gpu_completed` once the timeline passed it.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
 use ash::vk;
 use psvi_backend::render::{HeapElementView, HeapHost, HeapKey};
 use psvi_imageheap::mirror::TextureInfo;
+use psvi_imageheap::mirror::State;
 use psvi_imageheap::{
     ElementKey, ElementView, GpuHeap, Mirror, NewElement, Packet, Resolved, TextureSource,
     Unresolved,
@@ -36,6 +37,29 @@ pub fn heap_key(k: &ElementKey) -> HeapKey {
         r128: k.r128,
         depth_view: k.depth_view,
     }
+}
+
+/// The renderer re-admitted `keys` (their elements now show another image): the mirror's live
+/// elements of those keys become stale, so their slots move to new elements that the batch's
+/// packet resolves again (written descriptors are never rewritten in place: earlier batches
+/// may still select them). Before [`Mirror::finish_batch`]. Returns the elements moved.
+pub fn readmit(mirror: &mut Mirror, keys: &[HeapKey]) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let keys: HashSet<HeapKey> = keys.iter().copied().collect();
+    let hit: Vec<u32> = mirror
+        .elements()
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, e)| e.state == State::Live && e.refs != 0 && keys.contains(&heap_key(&e.key)))
+        .map(|(i, _)| i as u32)
+        .collect();
+    for &i in &hit {
+        mirror.element_changed(i);
+    }
+    hit.len()
 }
 
 struct Views<'a>(&'a dyn Fn(&HeapKey) -> Option<HeapElementView>);
@@ -184,4 +208,74 @@ pub fn create(ctx: &Context, capacity: u32) -> Result<(GpuHeap, Mirror), String>
         h.capacity(),
     );
     Ok((h, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_imageheap::mirror::{Classifier, FakeSlots, TableSource, CAPACITY, ELEMENT_MASK};
+    use psvi_shader::{Descriptor, ImageHeapRequest, HEAP_ROOT_VALID};
+
+    /// Kind 0 for a zero dword 0, else 1.
+    struct Fake;
+    impl Classifier for Fake {
+        fn kind(&self, _root: u32, d: &mut Descriptor) -> u32 {
+            u32::from(d.dwords[0] != 0)
+        }
+    }
+
+    /// A table of four 8-dword descriptors at 0x10000.
+    struct Table([u32; 32]);
+    impl TableSource for Table {
+        fn mapped(&self, a: u64, n: u64) -> bool {
+            a >= 0x10000 && a + n <= 0x10000 + 128
+        }
+        fn read(&self, a: u64, out: &mut [u32]) -> bool {
+            if !self.mapped(a, out.len() as u64 * 4) {
+                return false;
+            }
+            let o = ((a - 0x10000) / 4) as usize;
+            out.copy_from_slice(&self.0[o..o + out.len()]);
+            true
+        }
+    }
+
+    /// A key the renderer re-admitted comes back as a new element of the next packet, and the
+    /// slots that selected it select the new one; other keys are untouched.
+    #[test]
+    fn readmitted_keys_return_as_new_elements() {
+        let mut words = [0u32; 32];
+        words[0] = 0x100;
+        words[8] = 0x200;
+        let table = Table(words);
+        let r = ImageHeapRequest {
+            base: 0x10000,
+            size: 128,
+            step: 32,
+            first: 0,
+            count: 4,
+            root_image: 0,
+            root_key: HEAP_ROOT_VALID | 3,
+        };
+        let mut m = Mirror::new(Box::new(Fake), Box::new(FakeSlots::default()), CAPACITY);
+        m.begin_batch(1);
+        m.acquire(&r, &table).expect("view");
+        let p1 = m.finish_batch();
+        assert_eq!(p1.new_elements.len(), 2);
+        let (a, b) = (p1.new_elements[0], p1.new_elements[1]);
+        let slot_of = |m: &Mirror, s: usize| m.view_slots(&r).expect("view").0[s] & ELEMENT_MASK;
+        let sa = if slot_of(&m, 0) == a.index { 0 } else { 8 };
+        let sb = 8 - sa;
+
+        assert_eq!(readmit(&mut m, &[]), 0);
+        m.begin_batch(2);
+        assert_eq!(readmit(&mut m, &[heap_key(&a.key)]), 1);
+        let p2 = m.finish_batch();
+        assert_eq!(p2.new_elements.len(), 1);
+        assert_eq!(p2.new_elements[0].key, a.key);
+        assert_ne!(p2.new_elements[0].index, a.index);
+        assert_eq!(slot_of(&m, sa), p2.new_elements[0].index);
+        assert_eq!(slot_of(&m, sb), b.index, "other keys keep their element");
+        assert!(!p2.uploads.is_empty(), "the moved slot is uploaded");
+    }
 }

@@ -19,6 +19,9 @@
 //!   re-resolve, oracle module checks, trace seeds) do not exist here.
 //! - `PSVI_RENDER_HEAP` (default on since 2026-11-30, `=0` off): the image heap through a live heap slot (set 1, slot arena, mirror
 //!   batches per resolve call, residency in the renderer); off: heap ops are refused.
+//!   `PSVI_RENDER_HEAP_READMIT=0`: heap elements built from guest memory keep that image when a
+//!   render target of their address and extent appears later (default: they are resolved again
+//!   and take the target; the mirror moves their slots to new elements).
 //!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures. Device-local heap
 //!   textures stay under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.55) of the VRAM room (driver budget,
 //!   checked before every submit); later ones go to host memory (`PSVI_RENDER_HEAP_VRAM_MIB`

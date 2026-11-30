@@ -717,6 +717,18 @@ impl Textures {
         Retired { images, views }
     }
 
+    /// Forgets image `i` (one image, not a byte range): no lookup returns it again, its device
+    /// objects stay (no [`Self::release`]: bindless elements written earlier may still show
+    /// it). Returns false when it was retired already.
+    pub fn retire_image(&mut self, i: usize) -> bool {
+        if i >= self.images.len() || !self.retired.insert(i) {
+            return false;
+        }
+        self.image_by_key.retain(|_, x| *x != i);
+        self.view_by_key.retain(|k, _| k.0 != i);
+        true
+    }
+
     /// Whether [`Self::invalidate`] retired image `i`.
     pub fn is_retired(&self, i: usize) -> bool {
         self.retired.contains(&i)
@@ -1147,8 +1159,7 @@ impl Textures {
             .iter()
             .enumerate()
             .find(|(_, t)| t.address == k.address && t.width == k.width && t.height == k.height)
-            && (k.levels == 1
-                || (b.view.level_count == 1 && b.view.base_level == 0 && !usage.dynamic_mip))
+            && target_holds(b, usage.dynamic_mip)
             && !(storage && t.aspect != aspect::COLOR)
         {
             let same_op = rendering.contains(&(ti as u32));
@@ -1564,6 +1575,13 @@ impl Textures {
         self.sampler_by_words.insert(key, i);
         i
     }
+}
+
+/// Whether a render target (level 0 only) holds what binding `b` samples: a one-level T#, or
+/// a view of level 0 alone with no dynamic mip (the target rule of [`Textures::heap_element`]
+/// and the direct bindings).
+pub(crate) fn target_holds(b: &psvi_desc::texture::TextureBinding, dynamic_mip: bool) -> bool {
+    b.image.levels == 1 || (b.view.level_count == 1 && b.view.base_level == 0 && !dynamic_mip)
 }
 
 #[cfg(test)]

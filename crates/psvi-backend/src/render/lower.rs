@@ -1635,6 +1635,28 @@ impl Lowering {
         }
     }
 
+    /// Before the host's mirror freezes a batch: heap elements built from guest memory whose
+    /// render target appeared since are resolved again ([`super::heap::HeapCpu::readmit`]).
+    /// Returns the keys whose element changed since the last call (also those changed inside
+    /// [`Self::heap_admit`]); the host moves their slots to new elements.
+    pub fn heap_readmit(&mut self, mem: &dyn GuestRead, seeds: &dyn Seeds) -> Vec<super::heap::HeapKey> {
+        let trefs = self.target_refs();
+        let Some(h) = self.heap.as_mut() else {
+            return Vec::new();
+        };
+        h.tex.frozen = h.tex.frozen.max(h.images_made);
+        h.readmit(mem, &trefs, seeds);
+        std::mem::take(&mut h.readmitted)
+    }
+
+    /// Heap elements now built from guest memory although a live render target of their
+    /// surface holds their binding: (total, of them shared with storage bindings).
+    pub fn heap_guest_under_targets(&self) -> (u64, u64) {
+        self.heap
+            .as_ref()
+            .map_or((0, 0), |h| h.guest_under_targets(&self.target_refs()))
+    }
+
     /// Surfaces some op binds as a storage image (T# words, dword count), before
     /// [`Self::heap_admit`]: their heap textures are shared with the direct bindings, so heap
     /// elements see what those ops write.

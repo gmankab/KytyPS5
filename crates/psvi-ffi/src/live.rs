@@ -1018,6 +1018,9 @@ pub struct LiveRender<'s> {
     /// The live image-heap slot's shared state (`PSVI_RENDER_HEAP=1`) and the mirror batch.
     heap: Option<std::rc::Rc<RefCell<crate::heap::HeapShared>>>,
     heap_batch: u64,
+    /// Mirror elements whose slots moved to a new element because the renderer re-admitted
+    /// their key under a render target (`crate::heap::readmit`).
+    heap_readmit_moved: u64,
     /// `PSVI_RENDER_ORACLE=<dir>` (offline replay only): stages checked against the
     /// reference's snapshots before lowering.
     oracle: Option<crate::oracle_guard::OracleGuard>,
@@ -1667,6 +1670,11 @@ impl<'s> LiveRender<'s> {
             (!dry).then_some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        // PSVI_RENDER_HEAP_READMIT=0: heap elements built from guest memory keep that image when
+        // a render target of their surface appears later (default: they take the target).
+        if let Some(h) = renderer.lower.heap.as_mut() {
+            h.readmit_targets = std::env::var("PSVI_RENDER_HEAP_READMIT").as_deref() != Ok("0");
+        }
         // Per-unit budgets of the guarded indirect records: PSVI_RENDER_GUARD_MESH_GROUPS,
         // PSVI_RENDER_GUARD_DRAW_ELEMENTS, PSVI_RENDER_GUARD_DISPATCH_GROUPS (defaults:
         // psvi_record::guard::UnitCaps).
@@ -1821,6 +1829,7 @@ impl<'s> LiveRender<'s> {
             profile: programs.profile,
             heap,
             heap_batch: 0,
+            heap_readmit_moved: 0,
             oracle: match std::env::var_os("PSVI_RENDER_ORACLE") {
                 Some(d) => Some(crate::oracle_guard::OracleGuard::open(std::path::Path::new(&d))?),
                 None => None,
@@ -2690,12 +2699,12 @@ impl<'s> LiveRender<'s> {
         let Some(h) = self.heap.clone() else {
             return;
         };
-        let pk = self
-            .resolve
-            .heap
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish_batch();
+        // Elements built from guest memory whose render target appeared since: the renderer
+        // resolves them again and the mirror moves their slots to new elements of the batch.
+        let readmit = self.renderer.lower.heap_readmit(rd, &NoSeeds);
+        let m = self.resolve.heap.get_mut().unwrap_or_else(|e| e.into_inner());
+        self.heap_readmit_moved += crate::heap::readmit(m, &readmit) as u64;
+        let pk = m.finish_batch();
         let keys: Vec<psvi_backend::render::HeapKey> = pk
             .new_elements
             .iter()
@@ -5016,6 +5025,19 @@ impl RenderSide for LiveRender<'_> {
                     same += u64::from(w == g.width && h == g.height);
                 }
             }
+            // Heap elements re-admitted under a render target that appeared after them, and the
+            // ones still built from guest memory under a same-extent target now.
+            let readmit = lower.heap.as_ref().map(|h| {
+                let (now, shared) = lower.heap_guest_under_targets();
+                format!(
+                    " heap_readmit(keys={} images={} kept={} shared={} mirror_moved={}) guest_under_target_now={now} (shared {shared})",
+                    h.stats.readmit_keys,
+                    h.stats.readmit_images,
+                    h.stats.readmit_kept,
+                    h.stats.readmit_shared,
+                    self.heap_readmit_moved
+                )
+            });
             // Heap elements that read as null (no contents at all), by reason.
             let null_by: Vec<String> = lower
                 .heap
@@ -5023,9 +5045,10 @@ impl RenderSide for LiveRender<'_> {
                 .map(|h| h.stats.refused.iter().map(|(k, v)| format!("{k:?}={v}")).collect())
                 .unwrap_or_default();
             self.log.line(&format!(
-                "PSVI-RENDER t={now_s:.1} {} heap_neither_kept={} with_target_now(any={any} same_extent={same}) heap_null[{}]",
+                "PSVI-RENDER t={now_s:.1} {} heap_neither_kept={} with_target_now(any={any} same_extent={same}){} heap_null[{}]",
                 t.summary(),
                 t.heap_neither.len(),
+                readmit.unwrap_or_default(),
                 null_by.join(" ")
             ));
         }

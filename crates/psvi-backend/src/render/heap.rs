@@ -86,6 +86,14 @@ pub struct HeapStats {
     /// Null elements per reason.
     pub refused: BTreeMap<String, u64>,
     pub admit_ns: u64,
+    /// [`HeapCpu::readmit`]: elements built from guest memory that took a render target which
+    /// appeared later, the guest images retired for it, elements whose new resolution was not
+    /// that target (kept on the guest image), surfaces left alone because their heap texture is
+    /// shared with storage bindings.
+    pub readmit_keys: u64,
+    pub readmit_images: u64,
+    pub readmit_kept: u64,
+    pub readmit_shared: u64,
 }
 
 /// CPU half: residency decisions and the persistent heap texture table.
@@ -121,6 +129,15 @@ pub struct HeapCpu {
     pub admitted_guest: Vec<super::tex::GuestSample>,
     /// Fill [`Self::admitted_guest`] (set by the lowering from its `record_sampled_guest`).
     pub record_admitted: bool,
+    /// Re-admit elements built from guest memory when a render target of their surface
+    /// appears ([`Self::readmit`]; default on, `PSVI_RENDER_HEAP_READMIT=0` off).
+    pub readmit_targets: bool,
+    /// Render target surfaces (address, width, height) of the last [`Self::readmit`], sorted.
+    target_surfaces: Vec<(u64, u32, u32)>,
+    /// Keys whose element changed to a render target since the host last took them: the
+    /// host's mirror moves their slots to new elements (the descriptors written for the old
+    /// ones are never rewritten in place).
+    pub readmitted: Vec<HeapKey>,
 }
 
 /// Most shared heap textures (plan resource ids `HEAP_SHARED_ID0 ..`).
@@ -160,7 +177,143 @@ impl HeapCpu {
             shared_skipped: BTreeMap::new(),
             admitted_guest: Vec::new(),
             record_admitted: false,
+            readmit_targets: true,
+            target_surfaces: Vec::new(),
+            readmitted: Vec::new(),
         }
+    }
+
+    /// Elements built from guest memory ([`TexSource::Guest`]) before a render target of their
+    /// address and extent existed take that target once it appears, as an element admitted with
+    /// the target present does (the reference binds the image that holds the surface by then,
+    /// descriptors.cpp:621-625). Runs only when the set of targets changed. Per new target
+    /// surface: the elements whose binding a target holds ([`super::tex::target_holds`]) are
+    /// resolved again after the surface's guest images leave the identity maps (retired, not
+    /// released: descriptors of the old elements may still show them, and their bytes stay
+    /// counted in `used`); an element whose new resolution is not the target keeps its guest
+    /// image. Surfaces whose heap texture is shared with storage bindings are left alone. The
+    /// changed keys go to [`Self::readmitted`].
+    pub fn readmit(&mut self, mem: &dyn GuestRead, targets: &[TargetRef], seeds: &dyn Seeds) {
+        if !self.use_targets || !self.readmit_targets {
+            return;
+        }
+        let mut now: Vec<(u64, u32, u32)> = targets
+            .iter()
+            .filter(|t| t.address != u64::MAX)
+            .map(|t| (t.address, t.width, t.height))
+            .collect();
+        now.sort_unstable();
+        now.dedup();
+        if now == self.target_surfaces {
+            return;
+        }
+        let new: HashSet<(u64, u32, u32)> = now
+            .iter()
+            .filter(|s| self.target_surfaces.binary_search(s).is_err())
+            .copied()
+            .collect();
+        self.target_surfaces = now;
+        if new.is_empty() {
+            return;
+        }
+        // Guest images of the new target surfaces.
+        let mut by_surface: HashMap<(u64, u32, u32), Vec<usize>> = HashMap::new();
+        for (i, t) in self.tex.images.iter().enumerate() {
+            let s = (t.address, t.extent[0], t.extent[1]);
+            if t.source == TexSource::Guest && !self.tex.is_retired(i) && new.contains(&s) {
+                by_surface.entry(s).or_default().push(i);
+            }
+        }
+        if by_surface.is_empty() {
+            return;
+        }
+        let storage = &self.tex.storage_form;
+        let before = by_surface.len();
+        by_surface.retain(|_, v| !v.iter().any(|i| storage.contains(i)));
+        self.stats.readmit_shared += (before - by_surface.len()) as u64;
+        let image_surface: HashMap<usize, (u64, u32, u32)> = by_surface
+            .iter()
+            .flat_map(|(s, v)| v.iter().map(move |&i| (i, *s)))
+            .collect();
+        let mut keys: Vec<(HeapKey, (u64, u32, u32))> = self
+            .elements
+            .iter()
+            .filter_map(|(k, v)| {
+                let ii = self.tex.views.get(*v.as_ref().ok()?)?.image;
+                let s = *image_surface.get(&ii)?;
+                takes_target(k).then_some((*k, s))
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        keys.sort_unstable_by_key(|(k, _)| (k.dwords, k.dimension, k.r128, k.depth_view));
+        let mut retire: Vec<(u64, u32, u32)> = keys.iter().map(|(_, s)| *s).collect();
+        retire.sort_unstable();
+        retire.dedup();
+        for s in &retire {
+            for &i in &by_surface[s] {
+                if self.tex.retire_image(i) {
+                    self.stats.readmit_images += 1;
+                }
+            }
+        }
+        for (k, _) in keys {
+            let mark = self.tex.mark();
+            let r = self.tex.heap_element(
+                &k,
+                &mut self.scratch,
+                mem,
+                targets,
+                seeds,
+                self.budget.saturating_sub(self.used),
+            );
+            match r {
+                Ok(h) if matches!(
+                    self.tex.images[self.tex.views[h.view].image].source,
+                    TexSource::Target(_)
+                ) =>
+                {
+                    self.used += h.new_bytes;
+                    self.stats.new_bytes += h.new_bytes;
+                    self.stats.on_target += 1;
+                    self.stats.readmit_keys += 1;
+                    self.elements.insert(k, Ok(h.view));
+                    self.readmitted.push(k);
+                }
+                _ => {
+                    self.tex.rollback_to(mark);
+                    self.stats.readmit_kept += 1;
+                }
+            }
+        }
+        self.scratch.reset();
+    }
+
+    /// Elements now built from guest memory although a live render target of their address
+    /// and extent holds their binding (what [`Self::readmit`] leaves): (total, of them on a
+    /// surface shared with storage bindings).
+    pub fn guest_under_targets(&self, targets: &[TargetRef]) -> (u64, u64) {
+        let surfaces: HashSet<(u64, u32, u32)> = targets
+            .iter()
+            .filter(|t| t.address != u64::MAX)
+            .map(|t| (t.address, t.width, t.height))
+            .collect();
+        let (mut n, mut shared) = (0u64, 0u64);
+        for (k, v) in &self.elements {
+            let Some(tv) = v.as_ref().ok().and_then(|&v| self.tex.views.get(v)) else {
+                continue;
+            };
+            let t = &self.tex.images[tv.image];
+            if t.source == TexSource::Guest
+                && surfaces.contains(&(t.address, t.extent[0], t.extent[1]))
+                && takes_target(k)
+            {
+                n += 1;
+                shared += u64::from(self.tex.storage_form.contains(&tv.image));
+            }
+        }
+        (n, shared)
     }
 
     /// The element `key` resolved to `view`: when its image holds a surface some op binds as a
@@ -239,6 +392,7 @@ impl HeapCpu {
         seeds: &dyn Seeds,
     ) {
         let t0 = Instant::now();
+        self.readmit(mem, targets, seeds);
         let mut seen = HashSet::new();
         let mut todo: Vec<HeapKey> = keys
             .iter()
@@ -326,6 +480,15 @@ impl HeapCpu {
         v.dedup();
         v
     }
+}
+
+/// Whether a render target of the element's surface holds what it samples (one level).
+fn takes_target(k: &HeapKey) -> bool {
+    let td = psvi_desc::texture::TextureDescriptor::decode(&k.dwords, if k.r128 { 4 } else { 8 });
+    !td.is_null()
+        && td
+            .binding(psvi_desc::texture::TextureUsage::default())
+            .is_ok_and(|b| super::tex::target_holds(&b, false))
 }
 
 /// `Some(reason)` when a render target of another extent occupies the element's address.
@@ -1013,11 +1176,12 @@ mod tests {
         let t = [target(0x40_0000, 64, 64)];
         h.admit(&[], &Zeros, &t, &NoSeeds);
         assert_eq!(source(&h, &k), Some(TexSource::Target(0)), "kept the guest image");
-        assert_eq!(h.used, used, "the old image's bytes stay counted (not destroyed)");
 
-        // Same as an element admitted with the target present.
+        // Same as an element admitted with the target present; the old guest image's bytes
+        // stay counted (it is retired, not destroyed), the target's are counted as there.
         let mut fresh = HeapCpu::new(1 << 30);
         fresh.admit(&[k], &Zeros, &t, &NoSeeds);
+        assert_eq!(h.used, used + fresh.used);
         let (a, b) = (h.elements[&k].clone().unwrap(), fresh.elements[&k].clone().unwrap());
         let (ia, ib) = (&h.tex.images[h.tex.views[a].image], &fresh.tex.images[fresh.tex.views[b].image]);
         assert_eq!((ia.source.clone(), ia.extent, ia.format, ia.levels), (ib.source.clone(), ib.extent, ib.format, ib.levels));
