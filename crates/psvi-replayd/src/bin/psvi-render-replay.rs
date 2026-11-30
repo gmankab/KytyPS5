@@ -2978,6 +2978,49 @@ fn main() -> ExitCode {
         // `--gpu-resolve`: the ops (execution order) whose GPU-dependent walks load words an
         // earlier op of the window writes and FILE does not hold yet; the first is the deferral
         // point.
+        // Indirect thread-dimension dispatches (`cp_read_args`): the reference's command
+        // processor reads the three argument words when it reaches the packet and dispatches
+        // directly with those thread counts. They are loads of the op (an earlier op of the
+        // window may write them: gold-1d pass 34 ops 2206/2248, arguments built by the BVH pass
+        // before them), so FILE gets the run's own values; an op with all three in FILE is
+        // dispatched directly with them. Before, it went through the indirect guard as group
+        // counts while the program's dispatch thread extent stayed zero: no invocation ran.
+        let io_loads: HashMap<u64, Vec<u64>> = driven
+            .ops
+            .iter()
+            .filter_map(|po| {
+                let a = po.cp_read_args?;
+                let mut v: Vec<u64> = if po.late || po.run_data { po.loads.clone() } else { Vec::new() };
+                v.extend(gpu_resolve::thread_dim_words(a));
+                v.sort_unstable();
+                v.dedup();
+                Some((po.ordinal, v))
+            })
+            .collect();
+        let direct_scans: HashMap<u64, psvi_ir::Op> = run_words
+            .as_ref()
+            .map(|rw| {
+                driven
+                    .ops
+                    .iter()
+                    .filter_map(|po| {
+                        let dims = gpu_resolve::run_thread_dims(rw, po.ordinal, po.cp_read_args?)?;
+                        Some((po.ordinal, gpu_resolve::direct_thread_dispatch(&po.op, dims)?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if run_words.is_some() {
+            // The rest read their arguments from the window's memory as of the op (no window
+            // op writes them, or `--isolate` supplies an earlier pass's golden bytes; with a
+            // window writer the op is a deferral point until FILE holds them).
+            r.lower.thread_dims_from_memory = true;
+            println!(
+                "thread-dimension dispatches: {} indirect ones with arguments, {} of them dispatched directly on FILE's words",
+                io_loads.len(),
+                direct_scans.len()
+            );
+        }
         let deferral = run_words.as_ref().map(|rw| {
             let io: Vec<gpu_resolve::OpIo<'_>> = pass_ops
                 .iter()
@@ -2999,7 +3042,11 @@ fn main() -> ExitCode {
                     // Loads count only for the walks resolve flagged GPU-dependent (the drive
                     // re-resolved them over late memory) or that ran on run words: words the
                     // capture's memory records after their GPU write are not needed.
-                    let loads: &[u64] = if po.late || po.run_data { &po.loads } else { &[] };
+                    let loads: &[u64] = match io_loads.get(&po.ordinal) {
+                        Some(v) => v,
+                        None if po.late || po.run_data => &po.loads,
+                        None => &[],
+                    };
                     // Refused up front: its writes do not reach the arena (ops of a pass from
                     // the capture get their outputs supplied: not counted as refused here).
                     let refused = assist
@@ -3253,7 +3300,7 @@ fn main() -> ExitCode {
                     tag: po.ordinal,
                     seg,
                     op: rop,
-                    scan: &po.op,
+                    scan: direct_scans.get(&po.ordinal).unwrap_or(&po.op),
                     regs: regs.unwrap_or_default(),
                     fill: po.uniform_fill,
                 });

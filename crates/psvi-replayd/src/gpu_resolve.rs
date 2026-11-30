@@ -334,6 +334,39 @@ impl Deferral {
     }
 }
 
+/// The three argument dwords of an indirect thread-dimension dispatch at `args` (thread counts
+/// x, y, z; `DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS`).
+#[must_use]
+pub fn thread_dim_words(args: u64) -> [u64; 3] {
+    [args, args.wrapping_add(4), args.wrapping_add(8)]
+}
+
+/// The thread counts FILE holds for op `ord`'s arguments at `args` (all three words read back
+/// with a value), else None.
+#[must_use]
+pub fn run_thread_dims(rw: &RunWords, ord: u64, args: u64) -> Option<[u32; 3]> {
+    let w = rw.words.get(&ord)?;
+    let v = thread_dim_words(args).map(|a| w.iter().find(|x| x.0 == a).map(|x| x.1));
+    Some([v[0]?, v[1]?, v[2]?])
+}
+
+/// The direct dispatch the reference's command processor makes of an indirect thread-dimension
+/// dispatch whose arguments read `dims` (graphicsRun.cpp DispatchIndirect -> DispatchDirect).
+/// None for anything else.
+#[must_use]
+pub fn direct_thread_dispatch(op: &psvi_ir::Op, dims: [u32; 3]) -> Option<psvi_ir::Op> {
+    match op {
+        psvi_ir::Op::Dispatch(d)
+            if d.initiator & (1 << 5) != 0 && !matches!(d.kind, psvi_ir::DispatchKind::Direct { .. }) =>
+        {
+            let mut d = *d;
+            d.kind = psvi_ir::DispatchKind::Direct { x: dims[0], y: dims[1], z: dims[2] };
+            Some(psvi_ir::Op::Dispatch(d))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +536,29 @@ mod tests {
         let d = plan(&ops, &RunWords::default(), true);
         assert!(d.at.is_none());
         assert!(d.take().is_empty() && d.rounds().is_empty());
+    }
+
+    #[test]
+    fn thread_dims_from_run_words() {
+        let t = format!("{}{}{}", line(2248, 0x10a4641f00, Some(0x302)), line(2248, 0x10a4641f04, Some(1)), line(2248, 0x10a4641f08, Some(1)));
+        let rw = RunWords::parse(&t);
+        assert_eq!(run_thread_dims(&rw, 2248, 0x10a4641f00), Some([0x302, 1, 1]));
+        assert_eq!(run_thread_dims(&rw, 2206, 0x10a4641f00), None);
+        let half = RunWords::parse(&line(2248, 0x10a4641f00, Some(0x302)));
+        assert_eq!(run_thread_dims(&half, 2248, 0x10a4641f00), None);
+        let d = |kind, initiator| {
+            psvi_ir::Op::Dispatch(psvi_ir::DispatchRecord {
+                packet: 0,
+                kind,
+                initiator,
+                snapshot: psvi_ir::SnapshotId(0),
+                user_data: Default::default(),
+            })
+        };
+        let ind = psvi_ir::DispatchKind::Indirect { base: 0x10a4641f00, offset: 0 };
+        let got = direct_thread_dispatch(&d(ind, 0x61), [0x302, 1, 1]);
+        assert!(matches!(got, Some(psvi_ir::Op::Dispatch(r)) if r.kind == psvi_ir::DispatchKind::Direct { x: 0x302, y: 1, z: 1 } && r.initiator == 0x61));
+        // Group counts (bit 5 clear) stay indirect: the guard launches them.
+        assert!(direct_thread_dispatch(&d(ind, 0x41), [1, 1, 1]).is_none());
     }
 }
