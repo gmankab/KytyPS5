@@ -145,6 +145,26 @@ pub struct RegFacts {
     pub prim_type: u32,
     /// Colour targets with DCC per slot: (metadata address, CB_COLOR_CLEAR_WORD1:0).
     pub dcc: [Option<(u64, u64)>; 8],
+    /// COMPUTE_NUM_THREAD_X/Y/Z as written (the work group's threads per axis; all zero: not
+    /// known). A USE_THREAD_DIMENSIONS dispatch launches `ceil(threads / these)` groups
+    /// ([`thread_groups`]).
+    pub num_threads: [u32; 3],
+}
+
+/// COMPUTE_NUM_THREAD_X (sh register; Y and Z follow).
+pub const COMPUTE_NUM_THREAD_X: u32 = 0x207;
+
+/// The work groups of a DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS dispatch of `threads` per axis,
+/// as the reference's command processor launches them (renderCompute.cpp: `threads / size`
+/// rounded up, a size of 0 counting as 1; the translated module masks the threads past the
+/// extent). With the group size not known (`num_threads` all zero) the thread counts are
+/// returned (the old launch: every thread a group, the extra ones masked).
+#[must_use]
+pub fn thread_groups(threads: [u32; 3], num_threads: [u32; 3]) -> [u32; 3] {
+    if num_threads == [0; 3] {
+        return threads;
+    }
+    std::array::from_fn(|a| threads[a].div_ceil(num_threads[a].max(1)))
 }
 
 impl RegFacts {
@@ -2771,6 +2791,9 @@ impl Lowering {
                     .collect()
             },
         };
+        // A thread-dimension dispatch launches the groups covering its threads (not one group
+        // per thread): its cost below counts those groups.
+        let mut groups_launched = false;
         match op.scan {
             Op::Draw(d) => {
                 let ds = w.state.as_ref().ok_or(Refusal::NoDrawState)?;
@@ -2824,11 +2847,13 @@ impl Lowering {
             Op::Dispatch(d) => {
                 p.dispatch = Some(match d.kind {
                     _ if thread_dims.is_some() && d.initiator & (1 << 5) != 0 => {
-                        let dims = thread_dims.unwrap_or([0; 3]);
-                        if let Err(e) = rl::check_dispatch(&dims) {
+                        // Thread counts: the groups that cover them are launched and capped.
+                        let groups = thread_groups(thread_dims.unwrap_or([0; 3]), op.regs.num_threads);
+                        groups_launched = op.regs.num_threads != [0; 3];
+                        if let Err(e) = rl::check_dispatch(&groups) {
                             return Err(self.dims_over_cap(op, d, e));
                         }
-                        dims
+                        groups
                     }
                     DispatchKind::Direct { x, y, z } => {
                         rl::check_dispatch(&[x, y, z])?;
@@ -2915,7 +2940,7 @@ impl Lowering {
             } else if let Some(d) = p.dispatch {
                 let n = d.iter().fold(1u64, |a, &x| a.saturating_mul(u64::from(x)));
                 // Thread counts cover whole groups; group counts times the group's threads.
-                let invocations = if thread_dims.is_some() {
+                let invocations = if thread_dims.is_some() && !groups_launched {
                     n.div_ceil(group).saturating_mul(group)
                 } else {
                     n.saturating_mul(group)
@@ -6569,6 +6594,37 @@ mod tests {
         l.begin_frame(2);
         assert!(l.tainted(0x2000, 0x2001).is_none());
         assert_eq!(l.tainted(0x5000, 0x5001), Some(3));
+    }
+
+    /// USE_THREAD_DIMENSIONS: the groups covering the threads are launched and capped, as the
+    /// reference does (gold-1b op 1875, 311x311x53 threads, was refused "over the cap" as
+    /// 5.1M groups and tainted all memory as a page-table writer).
+    #[test]
+    fn thread_dimension_dispatches_launch_groups() {
+        assert_eq!(thread_groups([311, 311, 53], [8, 8, 1]), [39, 39, 53]);
+        assert_eq!(thread_groups([64, 1, 1], [64, 1, 1]), [1, 1, 1]);
+        assert_eq!(thread_groups([65, 0, 1], [64, 0, 0]), [2, 0, 1], "size 0 counts as 1");
+        assert_eq!(thread_groups([u32::MAX, 1, 1], [3, 1, 1]), [u32::MAX / 3, 1, 1]);
+        assert_eq!(thread_groups([311, 311, 53], [0; 3]), [311, 311, 53], "sizes unknown");
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (s, _) = dispatch_segment(false, false);
+        let op = Op::Dispatch(DispatchRecord {
+            packet: 0x10,
+            kind: DispatchKind::Direct { x: 311, y: 311, z: 53 },
+            initiator: 1 << 5,
+            snapshot: SnapshotId(1),
+            user_data: Default::default(),
+        });
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n);
+        assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("over the cap")), "sizes unknown: {r:?}");
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let regs = RegFacts { num_threads: [8, 8, 1], ..RegFacts::default() };
+        l.push(&OpIn { regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n).unwrap();
+        assert_eq!(l.preps.last().and_then(|p| p.dispatch), Some([39, 39, 53]));
     }
 
     /// An indirect dispatch whose thread dimensions (read from guest memory: `Mem` holds

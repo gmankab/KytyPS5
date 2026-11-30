@@ -3295,6 +3295,9 @@ fn main() -> ExitCode {
                     index_offset: f.uc(psvi_record::lower::GE_INDX_OFFSET),
                     prim_type: f.uc(0x242) & 0x3f,
                     dcc: RegFacts::dcc_from_cx(|o| f.cx(o)),
+                    num_threads: std::array::from_fn(|a| {
+                        f.sh(psvi_backend::render::lower::COMPUTE_NUM_THREAD_X + a as u32)
+                    }),
                 });
                 pass_inputs.push(OpIn {
                     tag: po.ordinal,

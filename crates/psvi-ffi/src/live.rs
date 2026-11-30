@@ -2531,6 +2531,7 @@ impl<'s> LiveRender<'s> {
                 prim_type: f.uc(0x242) & 0x3f,
                 // DCC of the colour targets, as the render replay passes it.
                 dcc: if self.dcc_facts { RegFacts::dcc_from_cx(|o| f.cx(o)) } else { Default::default() },
+                num_threads: std::array::from_fn(|a| f.sh(psvi_backend::render::lower::COMPUTE_NUM_THREAD_X + a as u32)),
             })
             .unwrap_or_default();
         self.tag += 1;
