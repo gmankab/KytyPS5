@@ -1054,14 +1054,23 @@ impl Lowering {
     /// [`ARENA_PERSIST_BYTES`] / [`ARENA_FRAME_BYTES`] are the intended sizes).
     pub fn configure_arena(&mut self, persist_bytes: u64, frame_bytes: u64) {
         debug_assert!(self.arena.end() == 0 && self.arena.guest_copies().is_empty());
-        // One device buffer: it must stay under the device's 4 GiB buffer limit (RADV
-        // maxBufferSize 0xfffffffc); the extent region gives way.
-        const MAX: u64 = (4 << 30) - (64 << 20);
-        let frame_bytes = frame_bytes.min(MAX / 4);
+        // One device buffer. RADV caps maxBufferSize at 4 GiB (0xfffffffc), so the default
+        // keeps the whole arena under it; NVIDIA allows larger buffers and the arena is
+        // addressed through SPV_KHR_physical_storage_buffer (64-bit addresses, no 4 GiB range
+        // limit), so PSVI_RENDER_ARENA_MAX_MIB can raise the budget where the title streams
+        // more than a gigabyte into one frame. The extent region still gives way to the two
+        // frame regions, which take at most half the budget each.
+        let max = std::env::var("PSVI_RENDER_ARENA_MAX_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or((4 << 30) - (64 << 20), |mib| {
+                (mib << 20).saturating_sub(64 << 20)
+            });
+        let frame_bytes = frame_bytes.min(max / 2);
         let persist_bytes = if persist_bytes == 0 {
             0
         } else {
-            persist_bytes.min(MAX - 2 * frame_bytes)
+            persist_bytes.min(max - 2 * frame_bytes)
         };
         self.arena = Arena::with_regions(256, persist_bytes, frame_bytes);
     }
