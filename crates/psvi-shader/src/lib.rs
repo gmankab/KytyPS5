@@ -60,6 +60,8 @@ pub enum Status {
     NotFound,
     Unsupported,
     InputLayout,
+    /// ABI 1.6: another writer holds the store.
+    Busy,
     Other(i32),
 }
 
@@ -75,6 +77,7 @@ impl Status {
             sys::KYTY_SHADER_ERROR_NOT_FOUND => Self::NotFound,
             sys::KYTY_SHADER_ERROR_UNSUPPORTED => Self::Unsupported,
             sys::KYTY_SHADER_ERROR_INPUT_LAYOUT => Self::InputLayout,
+            sys::KYTY_SHADER_ERROR_BUSY => Self::Busy,
             o => Self::Other(o),
         }
     }
@@ -1466,6 +1469,66 @@ impl Drop for Store {
     fn drop(&mut self) {
         // SAFETY: owned handle closed once.
         unsafe { sys::kyty_shader_store_close(self.0) }
+    }
+}
+
+/// [`VersionInfo::capabilities`] bit: the library has [`StoreWriter`] (ABI 1.6).
+pub const CAP_STORE_WRITER: u64 = sys::KYTY_SHADER_CAP_STORE_WRITER;
+
+/// Appends module records to the file of an open [`Store`] (library ABI 1.6), as the emulator
+/// stores the modules it translates: the same records, frames and writer lock (`<file>.lock`),
+/// so a reader that opens the store later (the emulator's warm-up, [`Store::open`]) sees them.
+/// Holds the lock until dropped. With a bundle older than ABI 1.6 [`StoreWriter::open`] fails with
+/// `Status::Unsupported` (see psvi-shader-sys `abi_1_6`).
+pub struct StoreWriter(*mut sys::kyty_shader_store_writer);
+// SAFETY: header: a writer may be used from any thread, its calls serialized by its own lock;
+// closed from any thread.
+unsafe impl Send for StoreWriter {}
+unsafe impl Sync for StoreWriter {}
+
+impl StoreWriter {
+    /// Opens `store`'s file for appending. `Status::Busy`: another writer (an emulator run of
+    /// this store, a precompile) holds it, try later; `Status::Decode`: the file was reset or
+    /// replaced since `store` was opened.
+    pub fn open(store: &Store) -> Result<StoreWriter> {
+        need_lib()?;
+        let mut out = ptr::null_mut();
+        let mut err = sys::kyty_shader_error::default();
+        // SAFETY: store.0 live for the call; the writer keeps no reference to it.
+        check(
+            unsafe { sys::abi_1_6::kyty_shader_store_writer_open(store.0, &mut out, &mut err) },
+            Some(&err),
+        )?;
+        Ok(StoreWriter(out))
+    }
+
+    /// Appends one module of program `key` with the program's `plan` (synchronous: compression
+    /// and one file write). A module the file holds already is skipped (`Ok`). Refused
+    /// (`Status::InvalidArgument`): a module whose id is not the store formula's for `key`
+    /// (variants, call links), or made with another host profile than the store header's.
+    pub fn append_module(&self, key: &ProgramKey, plan: &Plan, module: &Module) -> Result<()> {
+        let k = key.raw();
+        let mut err = sys::kyty_shader_error::default();
+        // SAFETY: all handles live for the synchronous call; k borrows key.
+        check(
+            unsafe {
+                sys::abi_1_6::kyty_shader_store_append_module(self.0, &k, plan.0, module.0, &mut err)
+            },
+            Some(&err),
+        )
+    }
+
+    /// Module records this writer appended (skipped duplicates not counted).
+    pub fn appended(&self) -> u32 {
+        // SAFETY: self.0 live.
+        unsafe { sys::abi_1_6::kyty_shader_store_writer_appended(self.0) }
+    }
+}
+
+impl Drop for StoreWriter {
+    fn drop(&mut self) {
+        // SAFETY: owned handle closed once (flushes, closes, releases the lock).
+        unsafe { sys::abi_1_6::kyty_shader_store_writer_close(self.0) }
     }
 }
 

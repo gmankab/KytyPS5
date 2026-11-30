@@ -4173,9 +4173,12 @@ impl RenderSide for LiveRender<'_> {
             let b = p.walk_build_stats().map_or([0; 4], |b| {
                 [&b.added, &b.uncovered, &b.written_entries, &b.write_errors].map(|a| a.load(Relaxed))
             });
+            let s = p.live_store_stats().map_or([0; 3], |s| {
+                [&s.appended, &s.refused, &s.busy].map(|a| a.load(Relaxed))
+            });
             format!(
-                "{line} | walkcache entries={entries} hits={hits} built={} uncovered={} written={} write_err={}",
-                b[0], b[1], b[2], b[3]
+                "{line} | walkcache entries={entries} hits={hits} built={} uncovered={} written={} write_err={} | livestore appended={} refused={} busy={}",
+                b[0], b[1], b[2], b[3], s[0], s[1], s[2]
             )
         };
         let line = match &self.oracle {
@@ -4424,6 +4427,14 @@ pub fn with_live<R>(
     // The walk cache (lowered walk programs; first sights without the C plan load) is built
     // from the plans loaded live and written beside the store (PSVI_WALK_CACHE_BUILD=0: off).
     programs.start_walk_cache_build();
+    // Modules translated live are appended to the shader store in the background, so the next
+    // run finds them (PSVI_RESOLVE_LIVE_STORE=0: off; issue 137).
+    match programs.start_live_store() {
+        Ok(()) => log.line("PSVI-RENDER: live translations are appended to the shader store"),
+        Err(why) => log.line(&format!(
+            "PSVI-RENDER: live translations are not written to the shader store: {why}"
+        )),
+    }
     // An empty store (reset by a translator change) or a missing walk cache is said loudly.
     for n in programs.startup_notes() {
         log.line(&format!("PSVI-RENDER: {n}"));

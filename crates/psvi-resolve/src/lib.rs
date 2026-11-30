@@ -27,6 +27,7 @@ pub mod resolve;
 pub mod run;
 pub mod rwalk;
 pub mod stage;
+pub mod storewrite;
 pub mod targets;
 pub mod variant;
 pub mod verify;

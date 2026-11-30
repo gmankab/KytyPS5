@@ -13,6 +13,8 @@ links = "kyty_shader"
 # Forces the ABI 1.5 bindings even when the header is not given (build.rs enables them by
 # itself when KYTY_SHADER_INCLUDE_DIR declares ABI >= 1.5; without either, stubs).
 abi-1-5 = []
+# The same for the ABI 1.6 bindings (the shader store writer).
+abi-1-6 = []
 
 [dependencies]
 
