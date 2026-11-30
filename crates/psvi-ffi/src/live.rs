@@ -63,7 +63,7 @@ use psvi_backend::render::{
     WaitStats,
 };
 use psvi_compile::service::{
-    FirstSeenPolicy, Handle, Outcome, Priority, Service, ServiceConfig,
+    FirstSeenPolicy, Handle, Outcome, Priority, SafeLaneReason, Service, ServiceConfig,
 };
 use psvi_compile::persist::{Persist, PersistConfig};
 use psvi_compile::store::{BuiltPipeline, DriverCacheConfig, PipelineRequest, StoreCompiler};
@@ -234,6 +234,9 @@ pub struct PipeStats {
     pub safe_lane: u64,
     /// Compiles that ended without a pipeline.
     pub failed: u64,
+    /// Pipelines built again after their compile found a stage module missing, once more live
+    /// modules were served (see `PipeState::intern`).
+    pub retried: u64,
     /// Producer waits (`PSVI_RENDER_PIPELINE_WAIT`), cumulative.
     pub waits: WaitStats,
 }
@@ -301,6 +304,14 @@ struct PipeState {
     guess_misses: u64,
     not_ready_at_lower: u64,
     failed_seen: HashSet<u64>,
+    /// Per key: the number of served live modules (`call_requests`) when it was requested, and
+    /// a short name of the request (for the failure notes).
+    served_at: Vec<usize>,
+    labels: Vec<String>,
+    /// Failed keys already noted, the failure lines not logged yet, compiles retried.
+    failure_noted: HashSet<usize>,
+    failures: Vec<String>,
+    retried: u64,
     budget: WaitBudget,
     /// The op being lowered.
     op_wait: OpWait,
@@ -314,7 +325,11 @@ impl PipeState {
     /// The key of `req`, its compile requested (`now`: needed now, moving a pending up-front
     /// request forward); new keys are counted up front unless `now`, and offered to `persist`
     /// unless `guess` (requested from a deferred op's first walk: offered once an op lowered
-    /// with it, so the next run's prewarm never builds a guess no op used).
+    /// with it, so the next run's prewarm never builds a guess no op used). `served`: the live
+    /// modules served so far. A key whose compile found a stage module missing is built again
+    /// (same key, new handle; its guess, use and persist state stay) once more live modules were
+    /// served than when it was requested: a module the compile did not find may exist now, and
+    /// the failure must not stick to the key.
     fn intern(
         &mut self,
         service: &Service<StoreCompiler>,
@@ -322,16 +337,31 @@ impl PipeState {
         req: PipelineRequest,
         now: bool,
         guess: bool,
+        served: usize,
     ) -> u64 {
         let prio = if now { Priority::NeededNow } else { Priority::Registered };
         match self.keys.get(&req) {
             Some(&k) => {
                 let i = k as usize;
-                if now && !self.needed_now[i] && !self.handles[i].is_ready() {
-                    // Same handle (de-duplicated), higher priority.
-                    let _ = service.request(req.clone(), prio);
+                let missing = matches!(
+                    self.handles[i].try_get(),
+                    Some(Outcome::SafeLane(SafeLaneReason::MissingModule(_)))
+                );
+                if missing && served > self.served_at[i] {
+                    // Only the handle is new: the key's guess, use and persist state stay.
+                    let _ = service.forget_failed(&req);
+                    self.handles[i] = service.request(req.clone(), prio);
+                    self.served_at[i] = served;
+                    self.needed_now[i] = now;
+                    self.failure_noted.remove(&i);
+                    self.retried += 1;
+                } else {
+                    if now && !self.needed_now[i] && !self.handles[i].is_ready() {
+                        // Same handle (de-duplicated), higher priority.
+                        let _ = service.request(req.clone(), prio);
+                    }
+                    self.needed_now[i] |= now;
                 }
-                self.needed_now[i] |= now;
                 if !guess && !self.recorded[i] {
                     self.recorded[i] = true;
                     if let Some(p) = persist {
@@ -352,6 +382,8 @@ impl PipeState {
                 self.recorded.push(!guess);
                 self.guessed.push(guess);
                 self.used.push(false);
+                self.served_at.push(served);
+                self.labels.push(request_label(&req));
                 self.keys.insert(req, k);
                 k
             }
@@ -363,6 +395,30 @@ impl PipeState {
         let all = self.guessed.iter().filter(|&&g| g).count() as u64;
         let unused = self.guessed.iter().zip(&self.used).filter(|&(&g, &u)| g && !u).count() as u64;
         (all, unused)
+    }
+
+    /// Notes each key whose compile ended without a pipeline, once per failure (at most
+    /// [`FAILURE_NOTES`] lines, then one line saying more are not listed); returns the number of
+    /// such keys now.
+    fn note_failures(&mut self) -> u64 {
+        let mut failed = 0;
+        for (i, h) in self.handles.iter().enumerate() {
+            if let Some(Outcome::SafeLane(r)) = h.try_get() {
+                failed += 1;
+                if self.failure_noted.insert(i) {
+                    let n = self.failure_noted.len();
+                    if n <= FAILURE_NOTES {
+                        self.failures
+                            .push(format!("{} ({}): {r}", self.labels[i], r.class()));
+                    } else if n == FAILURE_NOTES + 1 {
+                        self.failures.push(format!(
+                            "more than {FAILURE_NOTES} failed pipelines: the rest are not listed (failed= on the status line)"
+                        ));
+                    }
+                }
+            }
+        }
+        failed
     }
 
     /// Counts a wait's end, charges it to the frame's budget and notes the first of its kind.
@@ -468,14 +524,35 @@ const GUESS_OPS: usize = 1 << 16;
 /// Wait lines per run (`PipeState::note_wait_line`).
 const WAIT_LINES: u32 = 160;
 
-/// A pipeline request in a few words: the compute module or the graphics stage modules.
+/// Failed pipelines named in the log (`PSVI-RENDER: pipeline failed`).
+const FAILURE_NOTES: usize = 64;
+
+/// A short name of a pipeline request: its stage module ids (live-translated ones marked).
 fn request_label(req: &PipelineRequest) -> String {
-    match req {
-        PipelineRequest::Compute { module_id, .. } => format!("compute {module_id:016x}"),
-        PipelineRequest::Graphics { key, .. } => {
-            let ids: Vec<String> = key.stage_ids.iter().filter(|&&i| i != 0).map(|i| format!("{i:016x}")).collect();
-            format!("graphics [{}]", ids.join(" "))
+    let live = |id: u64, t: &[Arc<psvi_compile::translate::TranslateRequest>]| {
+        if t.iter().any(|r| r.module_id == id) {
+            "*"
+        } else {
+            ""
         }
+    };
+    match req {
+        PipelineRequest::Graphics { key, translate, .. } => {
+            let ids: Vec<String> = key
+                .stage_ids
+                .iter()
+                .filter(|&&id| id != 0)
+                .map(|&id| format!("{id:016x}{}", live(id, translate)))
+                .collect();
+            format!("graphics {}", ids.join("+"))
+        }
+        PipelineRequest::Compute {
+            module_id,
+            translate,
+        } => format!(
+            "compute {module_id:016x}{}",
+            live(*module_id, translate.as_slice())
+        ),
     }
 }
 
@@ -506,10 +583,21 @@ fn request_of(
             } else {
                 Vec::new()
             };
+            // Stage modules translated live (not in the store): the compile emits them through the
+            // translator hook, which needs their translate requests.
+            let translate = match calls.lock() {
+                Ok(g) => key
+                    .stage_ids
+                    .iter()
+                    .filter(|&&id| id != 0)
+                    .filter_map(|id| g.get(id).cloned())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
             PipelineRequest::Graphics {
                 key: Box::new(**key),
                 rect,
-                translate: Vec::new(),
+                translate,
             }
         }
         PipelineDesc::Compute { module_id } => PipelineRequest::Compute {
@@ -590,9 +678,10 @@ impl<'s> LivePipes<'s> {
     /// Interned like a lowering request, so lowering finds the same compile.
     fn request_upfront(&self, d: &PipelineDesc, now: bool, guess: Option<psvi_ir::OpId>) {
         let req = request_of(d, &self.call_requests);
+        let served = self.served();
         let mut st = self.lock();
         let before = st.handles.len();
-        let key = st.intern(self.service, self.persist, req, now, guess.is_some());
+        let key = st.intern(self.service, self.persist, req, now, guess.is_some(), served);
         if let Some(id) = guess {
             // Bounded: ops refused before lowering never take theirs out.
             if st.guess_of.len() >= GUESS_OPS {
@@ -621,15 +710,21 @@ impl<'s> LivePipes<'s> {
         std::mem::take(&mut self.lock().notes)
     }
 
+    /// Failed pipelines not logged yet (checked now).
+    fn take_failures(&self) -> Vec<String> {
+        let mut st = self.lock();
+        st.note_failures();
+        std::mem::take(&mut st.failures)
+    }
+
+    /// Live modules served to the compiler so far (their translate requests).
+    fn served(&self) -> usize {
+        self.call_requests.lock().map_or(0, |g| g.len())
+    }
+
     fn stats(&self) -> PipeStats {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut failed = 0;
-        for (i, h) in st.handles.iter().enumerate() {
-            if let Some(Outcome::SafeLane(_)) = h.try_get() {
-                failed += 1;
-                let _ = i;
-            }
-        }
+        let failed = st.note_failures();
         st.failed_seen.clear();
         PipeStats {
             requested: st.handles.len() as u64,
@@ -638,6 +733,7 @@ impl<'s> LivePipes<'s> {
             skipped: self.skipped.load(Relaxed),
             safe_lane: self.safe_lane.load(Relaxed),
             failed,
+            retried: st.retried,
             waits: st.waits,
         }
     }
@@ -653,8 +749,9 @@ impl PipelineRequests for LivePipes<'_> {
     fn request(&self, d: &PipelineDesc) -> u64 {
         let req = request_of(d, &self.call_requests);
         let label = request_label(&req);
+        let served = self.served();
         let mut st = self.lock();
-        let key = st.intern(self.service, self.persist, req, true, false);
+        let key = st.intern(self.service, self.persist, req, true, false, served);
         st.used[key as usize] = true;
         if let Some(g) = st.op_id.and_then(|id| st.guess_of.remove(&id)) {
             if g == key {
@@ -3650,6 +3747,9 @@ impl<'s> LiveRender<'s> {
         for n in self.pipes.take_notes() {
             self.log.line(&format!("PSVI-RENDER: pipeline wait ({}): {n}", self.pipes.mode.name()));
         }
+        for n in self.pipes.take_failures() {
+            self.log.line(&format!("PSVI-RENDER: pipeline failed: {n}"));
+        }
     }
 
     /// The report line's carried-taint part (`Lowering::taint_carry`): the carried taint at the
@@ -5398,7 +5498,7 @@ impl RenderSide for LiveRender<'_> {
         let line = format!(
             "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] no_module={no_module}{} not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
              | units={} submits={} cmdbufs={} passes={} draws={} disp={} rec_rejected={} \
-             | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
+             | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} retried={} \
              | guard zeroed={} clamped={} oor={} max_launch={} mesh_groups={} \
              | flip_readback={} presented={} not_rendered={} stale={} incomplete={} partial_shown={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
              | texcache alive={} created={} retired={} mib={} invalidated={} evicted={} evicted_mib={} live_mib={} budget_mib={} vram_cap_mib={} host_mib={} host_images={} over_budget_frames={} \
@@ -5430,6 +5530,7 @@ impl RenderSide for LiveRender<'_> {
             p.skipped - lp.skipped,
             p.safe_lane - lp.safe_lane,
             p.failed,
+            p.retried,
             s.guard_zeroed,
             s.guard_clamped,
             s.guard_out_of_range,
@@ -6382,6 +6483,66 @@ mod tests {
             ];
             assert_eq!(display_target(&ts, &flip(), 7, |_| false), Ok((0, F::R8G8B8A8_UNORM)));
         }
+    }
+
+    fn translate_request(module_id: u64) -> Arc<psvi_compile::translate::TranslateRequest> {
+        Arc::new(psvi_compile::translate::TranslateRequest {
+            module_id,
+            key: psvi_shader::ProgramKey {
+                stage: 2,
+                user_data_count: 0,
+                hash: 1,
+                static_state: Vec::new(),
+            },
+            code: Vec::new(),
+            back_code: Vec::new(),
+            input_info: Vec::new(),
+            user_data: Vec::new(),
+            user_data_base: 0,
+            wave_size: 64,
+            specialization: Vec::new(),
+            window: (0, 32),
+        })
+    }
+
+    /// A graphics pipeline whose pixel module was translated live: its request carries that
+    /// module's translate request (the store compiler has no other way to get the module; without
+    /// it the compile ends in "module not available" for good), and a request made before the
+    /// module was served is a different request from the one after (built again).
+    #[test]
+    fn graphics_requests_carry_their_live_modules() {
+        let (stored_vs, live_ps) = (0x1111_u64, 0x2222_u64);
+        let key = psvi_pipeline::key::GraphicsPipelineKey {
+            stage_ids: [stored_vs, 0, 0, live_ps],
+            ..Default::default()
+        };
+        let d = PipelineDesc::Graphics {
+            key: Box::new(key),
+            rect: Vec::new(),
+        };
+        let calls = Mutex::new(HashMap::new());
+        let before = request_of(&d, &calls);
+        let PipelineRequest::Graphics { translate, .. } = &before else {
+            panic!("not graphics")
+        };
+        assert!(translate.is_empty());
+        calls.lock().unwrap().insert(live_ps, translate_request(live_ps));
+        calls.lock().unwrap().insert(0x3333, translate_request(0x3333));
+        let after = request_of(&d, &calls);
+        let PipelineRequest::Graphics { translate, .. } = &after else {
+            panic!("not graphics")
+        };
+        let ids: Vec<u64> = translate.iter().map(|t| t.module_id).collect();
+        assert_eq!(ids, vec![live_ps], "only the stage modules served live");
+        assert_ne!(before, after, "served later: a new request, not the failed one");
+        assert_eq!(
+            request_label(&after),
+            "graphics 0000000000001111+0000000000002222*"
+        );
+        // Compute requests did this already.
+        let c = request_of(&PipelineDesc::Compute { module_id: 0x3333 }, &calls);
+        assert!(matches!(c, PipelineRequest::Compute { translate: Some(_), .. }));
+        assert_eq!(request_label(&c), "compute 0000000000003333*");
     }
 
     #[test]

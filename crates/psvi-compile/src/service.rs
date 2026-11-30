@@ -332,6 +332,20 @@ impl<C: Compiler> Service<C> {
         h
     }
 
+    /// Forgets a request whose build ended in the safe lane, so the next [`Self::request`] of it
+    /// builds again (e.g. a module that was missing exists now). Handles already handed out keep
+    /// their outcome. `false`: unknown, pending, or built.
+    pub fn forget_failed(&self, req: &C::Request) -> bool {
+        let mut reg = lock(&self.shared.registry);
+        let failed = reg
+            .get(req)
+            .is_some_and(|e| matches!(e.handle.try_get(), Some(Outcome::SafeLane(_))));
+        if failed {
+            reg.remove(req);
+        }
+        failed
+    }
+
     fn first_mode(&self, priority: Priority) -> BuildMode {
         let s = &self.shared;
         if s.policy == FirstSeenPolicy::FastLink
@@ -696,6 +710,32 @@ mod tests {
             1,
             "bumped job compiled once"
         );
+    }
+
+    #[test]
+    fn a_failed_request_is_built_again_once_forgotten() {
+        let f = Arc::new(Fake::default());
+        let svc = Service::new(Arc::clone(&f), ServiceConfig::default());
+        open(&f);
+        let ok = svc.request(5, Priority::NeededNow);
+        assert!(ok.wait().ready().is_some());
+        assert!(!svc.forget_failed(&5), "a built request stays");
+        assert!(!svc.forget_failed(&9), "an unknown request");
+        let bad = svc.request(666, Priority::NeededNow);
+        assert!(matches!(bad.wait(), Outcome::SafeLane(_)));
+        assert!(
+            svc.request(666, Priority::NeededNow).same(&bad),
+            "kept until forgotten"
+        );
+        assert!(svc.forget_failed(&666));
+        let again = svc.request(666, Priority::NeededNow);
+        assert!(!again.same(&bad), "a new build");
+        assert!(matches!(again.wait(), Outcome::SafeLane(_)));
+        assert!(
+            matches!(bad.try_get(), Some(Outcome::SafeLane(_))),
+            "old handle keeps its outcome"
+        );
+        assert_eq!(*lock(&f.calls).get(&(666, false)).unwrap(), 2);
     }
 
     #[test]
