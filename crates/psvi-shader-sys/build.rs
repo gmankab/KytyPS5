@@ -18,10 +18,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=KYTY_SHADER_INCLUDE_DIR");
     println!("cargo:rustc-check-cfg=cfg(kyty_shader_stub)");
     println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_5)");
+    println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_6)");
     // ABI 1.5 entry points (kyty_shader_call_link_emit) are bound when the header given by
     // KYTY_SHADER_INCLUDE_DIR declares minor >= 5 (or the `abi-1-5` feature forces them); older
-    // bundles build with the stubs, which return KYTY_SHADER_ERROR_UNSUPPORTED.
+    // bundles build with the stubs, which return KYTY_SHADER_ERROR_UNSUPPORTED. The same for ABI
+    // 1.6 (the shader store writer: minor >= 6 or the `abi-1-6` feature).
     let mut abi_1_5 = env::var_os("CARGO_FEATURE_ABI_1_5").is_some();
+    let mut abi_1_6 = env::var_os("CARGO_FEATURE_ABI_1_6").is_some();
 
     let lib_dir = env::var_os("KYTY_SHADER_LIB_DIR").map(PathBuf::from);
     let archive_name = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -48,6 +51,9 @@ fn main() {
                 if major == Some(BINDINGS_ABI_MAJOR) && minor.is_some_and(|m| m >= 5) {
                     abi_1_5 = true;
                 }
+                if major == Some(BINDINGS_ABI_MAJOR) && minor.is_some_and(|m| m >= 6) {
+                    abi_1_6 = true;
+                }
                 match major {
                     Some(m) if m == BINDINGS_ABI_MAJOR => {}
                     Some(m) => panic!(
@@ -64,6 +70,9 @@ fn main() {
 
     if have_lib && abi_1_5 {
         println!("cargo:rustc-cfg=kyty_abi_1_5");
+    }
+    if have_lib && abi_1_6 {
+        println!("cargo:rustc-cfg=kyty_abi_1_6");
     }
 
     if have_lib {

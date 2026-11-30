@@ -28,7 +28,7 @@ enum Source {
 
 /// Where plans come from, and what was loaded.
 pub struct Programs {
-    store: Store,
+    store: Arc<Store>,
     recipes: Option<Arc<Recipes>>,
     pub profile: HostProfile,
     by_hash: HashMap<u64, Entry>,
@@ -391,7 +391,7 @@ impl Programs {
     /// `dir`: a pipeline-cache directory (or a .shaders file next to the .recipes file).
     pub fn open(dir: &Path) -> Result<Self> {
         let sp = files::locate_store(dir).map_err(|e| Error::Input(e.to_string()))?;
-        let store = Store::open(&sp)?;
+        let store = Arc::new(Store::open(&sp)?);
         let info = store.info()?;
         let stamp = crate::walkcache::cache_stamp(&info, &sp);
         let mut by_hash = HashMap::default();
@@ -512,6 +512,50 @@ impl Programs {
         Some(path)
     }
 
+    /// Appends the modules emitted live from now on to the shader store in the background
+    /// ([`crate::storewrite`]), so the next run finds them there. Off with
+    /// `PSVI_RESOLVE_LIVE_STORE=0`, and not started (`Err`: why) when this process's translator
+    /// switches name another store file than the one read (its variant suffix), or when
+    /// `KYTY_SHADER_CACHE_STAMP` names another translator than the store's keyed stamp: the
+    /// reference would never read such modules from this file.
+    pub fn start_live_store(&mut self) -> std::result::Result<(), String> {
+        if std::env::var("PSVI_RESOLVE_LIVE_STORE").as_deref() == Ok("0") {
+            return Err("off (PSVI_RESOLVE_LIVE_STORE=0)".into());
+        }
+        let variant = psvi_shader::store_variant().map_err(|e| e.to_string())?;
+        let stem = self
+            .store_file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let file_variant = files::split_variant(&stem).1;
+        if variant != file_variant {
+            return Err(format!(
+                "the translator's code-generation switches name the store variant \"{variant}\", the store read is \"{file_variant}\""
+            ));
+        }
+        let info = self.store.info().map_err(|e| e.to_string())?;
+        if let Some(t) = std::env::var("KYTY_SHADER_CACHE_STAMP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&t| t != 0)
+            && psvi_shader::keyed_stamp(t).is_ok_and(|k| k != info.keyed_stamp)
+        {
+            return Err(format!(
+                "the store was written by another translator build (KYTY_SHADER_CACHE_STAMP={t})"
+            ));
+        }
+        let sink = crate::storewrite::LiveStore::start(Arc::clone(&self.store), &self.store_file)
+            .map_err(|e| e.to_string())?;
+        self.live.set_store_sink(Some(Arc::new(sink)));
+        Ok(())
+    }
+
+    /// The live store writer's counters (`None`: not writing).
+    pub fn live_store_stats(&self) -> Option<&crate::storewrite::LiveStoreStats> {
+        self.live.store_sink().map(|s| &*s.stats)
+    }
+
     /// The live walk-cache builder's counters (`None`: not building).
     pub fn walk_build_stats(&self) -> Option<&crate::walkcache::LiveBuildStats> {
         self.walk_build.as_ref().map(|b| &*b.stats)
@@ -530,7 +574,9 @@ impl Programs {
                  Only the reference renderer (--shader-cache) fills it; until then every program is {} \
                  and ops without a module are refused (no_module= / no_program= on the PSVI-RENDER line).",
                 i.file_size,
-                if self.live_translate {
+                if self.live_translate && self.live.store_sink().is_some() {
+                    "translated live (slow first sights) and appended to the store for the next run"
+                } else if self.live_translate {
                     "translated live, in memory only (slow first sights, nothing is written back)"
                 } else {
                     "missing (PSVI_RESOLVE_LIVE_TRANSLATE=0): expect a black screen"

@@ -44,6 +44,8 @@ pub const KYTY_SHADER_ERROR_IO: kyty_shader_status = 6;
 pub const KYTY_SHADER_ERROR_NOT_FOUND: kyty_shader_status = 7;
 pub const KYTY_SHADER_ERROR_UNSUPPORTED: kyty_shader_status = 8;
 pub const KYTY_SHADER_ERROR_INPUT_LAYOUT: kyty_shader_status = 9;
+/// ABI 1.6: another writer holds the store (its `<file>.lock`).
+pub const KYTY_SHADER_ERROR_BUSY: kyty_shader_status = 10;
 
 pub const KYTY_SHADER_ERROR_MESSAGE_SIZE: usize = 512;
 #[repr(C)]
@@ -67,6 +69,8 @@ pub const KYTY_SHADER_CAP_WALK: u64 = 1 << 2;
 pub const KYTY_SHADER_CAP_STORE_READER: u64 = 1 << 3;
 pub const KYTY_SHADER_CAP_RECIPES_READER: u64 = 1 << 4;
 pub const KYTY_SHADER_CAP_FAULT_HANDLER: u64 = 1 << 5;
+/// ABI 1.6: `kyty_shader_store_writer_open` and friends.
+pub const KYTY_SHADER_CAP_STORE_WRITER: u64 = 1 << 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +155,11 @@ pub struct kyty_shader_store {
 }
 #[repr(C)]
 pub struct kyty_shader_recipes {
+    _p: [u8; 0],
+}
+/// ABI 1.6: appends module records to a shader store.
+#[repr(C)]
+pub struct kyty_shader_store_writer {
     _p: [u8; 0],
 }
 
@@ -905,6 +914,74 @@ pub mod abi_1_5 {
         error: *mut kyty_shader_error,
     ) -> kyty_shader_status {
         super::KYTY_SHADER_ERROR_UNSUPPORTED
+    }
+}
+
+/// ABI 1.6 additions (the shader store writer): bound when the header (KYTY_SHADER_INCLUDE_DIR)
+/// declares ABI >= 1.6 or the `abi-1-6` feature forces it (cfg `kyty_abi_1_6`, set by build.rs);
+/// otherwise stubs that return KYTY_SHADER_ERROR_UNSUPPORTED, so older bundles still build (and
+/// nothing is written).
+pub mod abi_1_6 {
+    use super::{
+        kyty_shader_error, kyty_shader_module, kyty_shader_plan, kyty_shader_program_key,
+        kyty_shader_status, kyty_shader_store, kyty_shader_store_writer,
+    };
+
+    #[cfg(all(kyty_abi_1_6, not(kyty_shader_stub)))]
+    unsafe extern "C" {
+        pub fn kyty_shader_store_writer_open(
+            store: *const kyty_shader_store,
+            out: *mut *mut kyty_shader_store_writer,
+            error: *mut kyty_shader_error,
+        ) -> kyty_shader_status;
+        pub fn kyty_shader_store_append_module(
+            writer: *mut kyty_shader_store_writer,
+            key: *const kyty_shader_program_key,
+            plan: *const kyty_shader_plan,
+            module: *const kyty_shader_module,
+            error: *mut kyty_shader_error,
+        ) -> kyty_shader_status;
+        pub fn kyty_shader_store_writer_appended(writer: *const kyty_shader_store_writer) -> u32;
+        pub fn kyty_shader_store_writer_close(writer: *mut kyty_shader_store_writer);
+    }
+
+    /// Stub mode or an older bundle: unsupported (no writer).
+    #[cfg(any(not(kyty_abi_1_6), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_store_writer_open(
+        store: *const kyty_shader_store,
+        out: *mut *mut kyty_shader_store_writer,
+        error: *mut kyty_shader_error,
+    ) -> kyty_shader_status {
+        let _ = (store, out, error);
+        super::KYTY_SHADER_ERROR_UNSUPPORTED
+    }
+
+    /// Stub mode or an older bundle: unsupported.
+    #[cfg(any(not(kyty_abi_1_6), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_store_append_module(
+        writer: *mut kyty_shader_store_writer,
+        key: *const kyty_shader_program_key,
+        plan: *const kyty_shader_plan,
+        module: *const kyty_shader_module,
+        error: *mut kyty_shader_error,
+    ) -> kyty_shader_status {
+        let _ = (writer, key, plan, module, error);
+        super::KYTY_SHADER_ERROR_UNSUPPORTED
+    }
+
+    /// Stub mode or an older bundle: nothing appended.
+    #[cfg(any(not(kyty_abi_1_6), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_store_writer_appended(
+        writer: *const kyty_shader_store_writer,
+    ) -> u32 {
+        let _ = writer;
+        0
+    }
+
+    /// Stub mode or an older bundle: there is no writer to close.
+    #[cfg(any(not(kyty_abi_1_6), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_store_writer_close(writer: *mut kyty_shader_store_writer) {
+        let _ = writer;
     }
 }
 

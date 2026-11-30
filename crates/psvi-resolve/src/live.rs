@@ -22,6 +22,11 @@
 //! one new area brings hundreds of translations of up to seconds each, and the title's GPU
 //! watchdog ends the process after about 30 s without GPU progress. Without it (offline tools)
 //! every translation runs on the calling thread, as the reference does.
+//!
+//! Store writing ([`Live::set_store_sink`], the live renderer): every module emitted here that the
+//! reference would store (translate flags 0, the key formula's id) is also offered to
+//! [`crate::storewrite::LiveStore`], which appends it to the shader store in the background, so the
+//! next run finds it there instead of translating it again.
 
 use crate::programs::ModuleFacts;
 use psvi_shader::{HostProfile, Module, Plan, Program, ProgramKey, PushWindow, TranslateInput};
@@ -271,6 +276,8 @@ pub struct Live {
     counters: Arc<Counters>,
     /// Background mode (`None`: translations run on the calling thread).
     pool: Option<Pool>,
+    /// Appends the modules emitted here to the shader store (`None`: kept in memory only).
+    store_sink: Option<Arc<crate::storewrite::LiveStore>>,
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -285,6 +292,17 @@ impl Live {
     /// lookups answer "not ready" until they are done (0: off, on the calling thread).
     pub fn set_background(&mut self, threads: usize) {
         self.pool = (threads > 0).then(|| Pool::start(threads)).flatten();
+    }
+
+    /// Appends every module emitted from now on that the reference would store (translate flags
+    /// 0, the key formula's id) to the shader store through `sink` (`None`: off, the default).
+    pub fn set_store_sink(&mut self, sink: Option<Arc<crate::storewrite::LiveStore>>) {
+        self.store_sink = sink;
+    }
+
+    /// The store writer of [`Self::set_store_sink`].
+    pub fn store_sink(&self) -> Option<&Arc<crate::storewrite::LiveStore>> {
+        self.store_sink.as_ref()
     }
 
     /// Translator threads of background mode (0: off).
@@ -441,12 +459,22 @@ impl Live {
             if !cell.queued.swap(true, Ordering::AcqRel) {
                 let (job_cell, job_src) = (Arc::clone(&cell), Arc::clone(src));
                 let (c, modules) = (Arc::clone(&self.counters), Arc::clone(&self.modules));
+                let sink = self.store_sink.clone();
                 let (key, spec) = (key.clone(), specialization.to_vec());
                 let queued = self.spawn(Box::new(move || {
                     job_cell.id.get_or_init(|| {
                         let (program, input) = job_src.program()?;
                         emit_counted(
-                            &c, &modules, &key, program, input, &spec, window, profile, serial,
+                            &c,
+                            &modules,
+                            sink.as_deref(),
+                            &key,
+                            program,
+                            input,
+                            &spec,
+                            window,
+                            profile,
+                            serial,
                         )
                     });
                     c.finished.fetch_add(1, Ordering::Relaxed);
@@ -467,6 +495,7 @@ impl Live {
             emit_counted(
                 &self.counters,
                 &self.modules,
+                self.store_sink.as_deref(),
                 key,
                 program,
                 input,
@@ -577,11 +606,13 @@ fn classify_counted(
     kind
 }
 
-/// [`emit`] with the session counters; the module goes into the module table.
+/// [`emit`] with the session counters; the module goes into the module table (and, when the
+/// reference would store it, to the store writer).
 #[allow(clippy::too_many_arguments)]
 fn emit_counted(
     c: &Counters,
     modules: &RwLock<FxHashMap<u64, Arc<LiveModule>>>,
+    sink: Option<&crate::storewrite::LiveStore>,
     key: &ProgramKey,
     program: &Program,
     input: &LiveInput,
@@ -604,8 +635,14 @@ fn emit_counted(
             if !formula_ok {
                 c.id_formula_mismatch.fetch_add(1, Ordering::Relaxed);
             }
-            let id = m.id;
-            write(modules).entry(id).or_insert_with(|| Arc::new(m));
+            let (id, storable) = (m.id, formula_ok && m.input.flags == 0);
+            let m = Arc::clone(write(modules).entry(id).or_insert_with(|| Arc::new(m)));
+            if storable
+                && let Some(sink) = sink
+                && let Ok(plan) = program.plan()
+            {
+                sink.offer(m, plan);
+            }
             Some(id)
         }
         None => {
