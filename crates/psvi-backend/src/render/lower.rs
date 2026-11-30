@@ -1586,6 +1586,14 @@ impl Lowering {
     /// write accesses: the others need none). A module whose facts are missing is not noted
     /// (they may arrive later).
     fn note_addr_writes(&mut self, seg: &ResolvedSegment, w: &ShaderWork, modules: &dyn ModuleSource) {
+        self.note_module_facts(seg, w, |m| modules.facts(m).map(|f| f.has_address_writes));
+    }
+
+    /// [`Self::note_addr_writes`] with the lookup `addr_writes` (module id ->
+    /// `has_address_writes`, `None`: no record): the host feeds the facts of the module records
+    /// it knows (store, live-emitted and call-program modules) before an op is lowered, so an op
+    /// refused before lowering (or whose module the lowering never saw) is bounded by them too.
+    pub fn note_module_facts(&mut self, seg: &ResolvedSegment, w: &ShaderWork, addr_writes: impl Fn(u64) -> Option<bool>) {
         let pt = seg
             .op_accesses(w)
             .iter()
@@ -1596,9 +1604,9 @@ impl Lowering {
         for sb in w.stages.get(&seg.stages) {
             if let Some(mid) = sb.module.module_id
                 && !self.addr_writes.contains_key(&mid)
-                && let Some(f) = modules.facts(mid)
+                && let Some(f) = addr_writes(mid)
             {
-                self.addr_writes.insert(mid, f.has_address_writes);
+                self.addr_writes.insert(mid, f);
             }
         }
     }
@@ -5507,6 +5515,56 @@ mod tests {
         assert!(l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, n).is_err());
         assert_eq!(l.ptw_stats.bounded, 1);
         assert_eq!(l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n), Err(Refusal::Upstream(1)));
+    }
+
+    /// Module facts from the host's records ([`Lowering::note_module_facts`]) bound a page-table
+    /// writer refused before lowering (`refuse_host`: the lowering never saw its module):
+    /// (a) a store record without address writes bounds it; (b) a live-emitted module's fact
+    /// counts once the host has it (served), before that the op stays `no_facts`; (c) no
+    /// record keeps `no_facts`; (d) a record with address writes stays unbounded.
+    #[test]
+    fn host_module_records_bound_page_table_writers_refused_before_lowering() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (other, oop) = reader_segment(0x9000, 0x10);
+        let (s, op) = pt_writer_segment(Some(9), PageTableUse::Unknown);
+        let w = *s.ops[0].kind.shader_work().unwrap();
+        // Each refusal in a frame of its own (the frame's taint starts empty).
+        let refuse = |l: &mut Lowering| {
+            l.begin_frame(l.stats.frames as u32);
+            let _ = l.refuse_host(&op_in(&s, &op), "test".into());
+            l.tainted(0x9000, 0x9010)
+        };
+        // (a) Store record.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.note_module_facts(&s, &w, |m| (m == 9).then_some(false));
+        assert_eq!(refuse(&mut l), None);
+        assert_eq!(l.ptw_stats, PtwStats { bounded: 1, ..Default::default() });
+        assert_eq!(l.tainted(0x2000, 0x2001), Some(1));
+        let got = l.push(&op_in(&other, &oop), &Mem, &Facts, &reqs, n);
+        assert!(got.is_ok(), "{got:?}");
+        l.preps.clear();
+        // (b) Live-emitted module: unknown until served, then bounded.
+        let served = std::cell::Cell::new(false);
+        let lookup = |m: u64| (m == 9 && served.get()).then_some(false);
+        let mut l = Lowering::new(LowerConfig::default());
+        l.note_module_facts(&s, &w, lookup);
+        assert_eq!(refuse(&mut l), Some(1));
+        assert_eq!(l.ptw_stats.no_facts, 1);
+        served.set(true);
+        l.note_module_facts(&s, &w, lookup);
+        assert_eq!(refuse(&mut l), None);
+        assert_eq!(l.ptw_stats.bounded, 1);
+        // (c) No record.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.note_module_facts(&s, &w, |_| None);
+        assert_eq!(refuse(&mut l), Some(1));
+        assert_eq!(l.ptw_stats, PtwStats { no_facts: 1, ..Default::default() });
+        // (d) Address writes.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.note_module_facts(&s, &w, |_| Some(true));
+        assert_eq!(refuse(&mut l), Some(1));
+        assert_eq!(l.ptw_stats, PtwStats { address_writes: 1, ..Default::default() });
     }
 
     /// (d) Carried taint respects the same bound: a bounded refused page-table writer carries

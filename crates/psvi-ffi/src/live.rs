@@ -2273,6 +2273,7 @@ impl<'s> LiveRender<'s> {
         if fill.is_some() {
             self.stats.ops_fill += 1;
         }
+        self.learn_module_facts(seg, &w);
         // Modules that need host data PSVI does not write (ray query) are refused.
         if let Some((id, why)) = self.unsupported_stage(seg, &w) {
             self.stats.ops_unsupported_module += 1;
@@ -2317,6 +2318,8 @@ impl<'s> LiveRender<'s> {
             if let Err(why) = self.call_ready(rd, scan, sop, snapshot, seg, &w) {
                 self.pipes.end_op();
                 self.log_pipe_notes();
+                // Call-program modules emitted meanwhile bound the refused op's writes.
+                self.learn_module_facts(seg, &w);
                 let _ = self
                     .renderer
                     .lower
@@ -2617,6 +2620,20 @@ impl<'s> LiveRender<'s> {
             }
         }
         None
+    }
+
+    /// Feeds the lowering the address-write facts of the op's modules from their records:
+    /// call-program and served live modules ([`StoreFacts::extra`]), then resolve's module
+    /// records (live-emitted modules, then the store). A module without a record stays unknown.
+    fn learn_module_facts(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
+        let extra = &self.facts.extra;
+        let programs = self.resolve.programs();
+        self.renderer.lower.note_module_facts(seg, w, |id| {
+            if let Some(f) = extra.borrow().get(&id) {
+                return Some(f.has_address_writes);
+            }
+            programs.facts(id).map(|f| f.address_writes)
+        });
     }
 
     /// Serves the op's live-translated modules to the store compiler (idempotent); Err (the
@@ -3584,6 +3601,13 @@ impl RenderSide for LiveRender<'_> {
         } else {
             Vec::new()
         };
+        // First sight of the segment's modules: their records' address-write facts bound the
+        // page-table writes of ops refused before (or without) lowering.
+        for o in &resolved.ops {
+            if let Some(w) = o.kind.shader_work() {
+                self.learn_module_facts(&resolved, w);
+            }
+        }
         self.seg_writers.clear();
         if self.cfg.defer && !barrier_only {
             for o in &resolved.ops {
@@ -3730,6 +3754,9 @@ impl RenderSide for LiveRender<'_> {
                                 regs: RegFacts::default(),
                                 fill: None,
                             };
+                            if let Some(w) = o.kind.shader_work() {
+                                self.learn_module_facts(seg, w);
+                            }
                             let _ = self
                                 .renderer
                                 .lower
