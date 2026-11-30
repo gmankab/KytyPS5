@@ -39,6 +39,7 @@ fn build_direct_walk(carried_extent: bool) -> (IrProgram, ValueId, BlockId, Bloc
     let inv = [c(&mut ir, b0, 0), c(&mut ir, b0, 0), c(&mut ir, b0, 0x3f80_0000)];
     let root = c(&mut ir, b0, 0x25);
     let hi = c(&mut ir, b0, 0);
+    let all_lanes = ir.emit(b0, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
 
     let node = phi(&mut ir, b1);
     let extent = if carried_extent { phi(&mut ir, b1) } else { init_t };
@@ -48,6 +49,8 @@ fn build_direct_walk(carried_extent: bool) -> (IrProgram, ValueId, BlockId, Bloc
         b2,
         IrType::Vec4U32,
         IrOp::BvhIntersectRay {
+            descriptor: [hi, hi, hi, hi],
+            exec: all_lanes,
             node_ptr_lo: node,
             node_ptr_hi: hi,
             ray_extent: extent,
@@ -135,6 +138,7 @@ fn skips_lds_stack_walk_and_non_walk() {
     let inv = [c(&mut ir, b0, 0), c(&mut ir, b0, 0), c(&mut ir, b0, 0x3f80_0000)];
     let root = c(&mut ir, b0, 0x25);
     let hi = c(&mut ir, b0, 0);
+    let all_lanes = ir.emit(b0, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
     let sp = c(&mut ir, b0, 0);
     let node = phi(&mut ir, b1);
     let res = v(
@@ -142,6 +146,8 @@ fn skips_lds_stack_walk_and_non_walk() {
         b2,
         IrType::Vec4U32,
         IrOp::BvhIntersectRay {
+            descriptor: [hi, hi, hi, hi],
+            exec: all_lanes,
             node_ptr_lo: node,
             node_ptr_hi: hi,
             ray_extent: init_t,

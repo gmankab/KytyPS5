@@ -41,6 +41,7 @@ fn emit_lowered_direct_bvh_walk_to_ray_query_spirv() {
     let inv = [c(&mut ir, b0, 0), c(&mut ir, b0, 0), c(&mut ir, b0, 0x3f80_0000)];
     let root = c(&mut ir, b0, 0x25);
     let hi = c(&mut ir, b0, 0);
+    let all_lanes = ir.emit(b0, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
 
     let node = v(&mut ir, b1, IrType::U32, IrOp::Phi { incoming: Vec::new() });
     let res = v(
@@ -48,6 +49,8 @@ fn emit_lowered_direct_bvh_walk_to_ray_query_spirv() {
         b2,
         IrType::Vec4U32,
         IrOp::BvhIntersectRay {
+            descriptor: [hi, hi, hi, hi],
+            exec: all_lanes,
             node_ptr_lo: node,
             node_ptr_hi: hi,
             ray_extent: init_t,
