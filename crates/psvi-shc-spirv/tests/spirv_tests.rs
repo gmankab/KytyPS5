@@ -2147,3 +2147,33 @@ fn realtime_clock_reads_once_and_extracts() {
     let caps: Vec<u32> = m.spirv.windows(2).filter(|w| w[0] == (2 << 16) | 17).map(|w| w[1]).collect();
     assert!(caps.contains(&60), "ShaderClockKHR capability");
 }
+
+/// 64-bit buffer atomics (BUFFER_ATOMIC_*_X2): the atomic runs on the buffer's u64 view at the
+/// qword index (byte address >> 3), the pair value is packed, the old qword is unpacked back
+/// into a Vec2U32, low dword first (EmitBufferAtomic64, spirvEmitterMemory.cpp:2408-2447).
+#[test]
+fn buffer_atomic64_lowers_through_u64_view() {
+    use psvi_shc_ir::{AccessFlags, AtomicOp, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x53, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_int64_atomics = true;
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::ATOMIC, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(8));
+    let vlo = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(1));
+    let vhi = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+    let old = ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::BufferAtomic64 { buffer: b0, byte_offset: off, op: AtomicOp::Add, value_lo: vlo, value_hi: vhi });
+    let lo = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: off, values: vec![lo] });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    // the u64 view: OpTypeInt 64, an OpAtomicIAdd typed u64 (result type is the int64 type id)
+    let int64 = is.iter().find(|(op, a)| *op == 21 && a.len() == 3 && a[1] == 64).map(|(_, a)| a[0]).expect("u64 type");
+    let atomic = is.iter().find(|(op, a)| *op == 234 && a[0] == int64);
+    assert!(atomic.is_some(), "OpAtomicIAdd returning u64");
+    // a memory barrier follows the atomic (0x48 = AcquireRelease | UniformMemory)
+    assert!(is.iter().any(|(op, _)| *op == 225), "atomic memory barrier");
+    // the result is truncated back into a u32 pair (two u64 -> u32 converts after the atomic)
+    assert!(is.iter().filter(|(op, _)| *op == 113).count() >= 2, "the qword is unpacked into the pair");
+}
