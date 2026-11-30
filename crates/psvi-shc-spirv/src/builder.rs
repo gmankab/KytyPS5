@@ -69,6 +69,7 @@ pub mod op {
     pub const CONVERT_U_TO_PTR: u16 = 120;
     pub const BITCAST: u16 = 124;
     pub const IS_NAN: u16 = 156;
+    pub const IS_INF: u16 = 157;
     pub const F_NEGATE: u16 = 127;
     pub const I_ADD: u16 = 128;
     pub const F_ADD: u16 = 129;

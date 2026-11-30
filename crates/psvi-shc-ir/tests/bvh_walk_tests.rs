@@ -52,11 +52,15 @@ fn ray(ir: &mut IrProgram, b: BlockId) -> Ray {
 
 fn bvh(ir: &mut IrProgram, b: BlockId, node: ValueId, r: &Ray) -> ValueId {
     let hi = c(ir, b, 0);
+    let t = c(ir, b, 0x8000_0000);
+    let exec = v(ir, b, IrType::Bool, IrOp::ConstBool(true));
     v(
         ir,
         b,
         IrType::Vec4U32,
         IrOp::BvhIntersectRay {
+            descriptor: [t; 4],
+            exec,
             node_ptr_lo: node,
             node_ptr_hi: hi,
             ray_extent: r.extent,

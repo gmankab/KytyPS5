@@ -14,7 +14,7 @@
 // narrower forms).
 //
 // Loops are natural loops of the IR CFG (back edges to a dominating header). Data slices follow
-// value operands only: the EXEC/lane condition of `Select` (and the EXEC operand of a BVH8
+// value operands only: the EXEC/lane condition of `Select` (and the EXEC operand of an
 // intersect) is not followed, because every VALU register write is `Select(exec, new, old)`
 // (Translate.cpp:325-338) and following the mask would tie every loop value to every compare.
 
@@ -220,7 +220,7 @@ struct Ctx<'a> {
     loops: Vec<Loop>,
 }
 
-/// Value operands, without the condition of a `Select` or the EXEC of a BVH8 intersect (see the
+/// Value operands, without the condition of a `Select` or the EXEC of an intersect (see the
 /// module comment).
 fn data_operands(op: &IrOp, mut f: impl FnMut(ValueId)) {
     match op {
@@ -228,7 +228,7 @@ fn data_operands(op: &IrOp, mut f: impl FnMut(ValueId)) {
             f(*if_true);
             f(*if_false);
         }
-        IrOp::Bvh8IntersectRay { exec, .. } => op.for_each_operand(|v| {
+        IrOp::BvhIntersectRay { exec, .. } | IrOp::Bvh8IntersectRay { exec, .. } => op.for_each_operand(|v| {
             if v != *exec {
                 f(v);
             }
@@ -251,7 +251,7 @@ struct IntersectInputs {
 
 fn intersect_inputs(op: &IrOp) -> Option<IntersectInputs> {
     match *op {
-        IrOp::BvhIntersectRay { node_ptr_lo, node_ptr_hi, ray_extent, ray_origin, ray_dir, ray_inv_dir } => Some(IntersectInputs {
+        IrOp::BvhIntersectRay { node_ptr_lo, node_ptr_hi, ray_extent, ray_origin, ray_dir, ray_inv_dir, .. } => Some(IntersectInputs {
             node: vec![node_ptr_lo, node_ptr_hi],
             extent: ray_extent,
             origin: ray_origin,

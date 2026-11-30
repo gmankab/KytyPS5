@@ -1,4 +1,4 @@
-//! `shc-bvh-walks --recipes <file> [--programs] [--dump N]`
+//! `shc-bvh-walks --recipes <file> [--programs] [--dump N] [--emit]`
 //!
 //! Per-program report of the BVH walks `psvi_shc_ir::bvh_walk` recognises: for every program
 //! whose guest code holds an IMAGE_BVH*_INTERSECT_RAY, the number of intersect instructions
@@ -7,13 +7,15 @@
 //! earlier `.recipes`) directly, so it needs neither the reference library nor the store.
 //! `--programs` prints one line per program (keep that output outside git: it names shader
 //! hashes); the default prints aggregate counts only. `--dump N` prints the IR of the Nth
-//! program with an intersect. CPU only.
+//! program with an intersect. `--emit` also emits every program with an intersect (layouts v0
+//! and v1) and counts the modules that emit, that carry the "BVH operation" gap or any gap (by
+//! gap class), and that `spirv-val --target-env vulkan1.3` accepts when it is on PATH. CPU only.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use psvi_shc::decode::{Opcode, decode_program};
-use psvi_shc::ir::{ComputeInputs, ComputeMeta, Stage};
+use psvi_shc::ir::{ComputeInputs, ComputeMeta, HostProfile, LayoutVersion, Stage};
 use psvi_shc::ir::bvh_walk::{WalkStatus, analyze_bvh_walks};
 
 const MAGIC_OLD: u64 = 0x3150_4352_5954_4B59; // YKTYRCP1
@@ -158,10 +160,14 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let arg = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let Some(recipes) = arg("--recipes") else {
-        eprintln!("usage: shc-bvh-walks --recipes <file> [--programs] [--dump N]");
+        eprintln!("usage: shc-bvh-walks --recipes <file> [--programs] [--dump N] [--emit]");
         std::process::exit(2);
     };
     let per_program = a.iter().any(|x| x == "--programs");
+    let emit = a.iter().any(|x| x == "--emit");
+    let spirv_val = emit && std::process::Command::new("spirv-val").arg("--version").output().is_ok_and(|o| o.status.success());
+    // (layout, counter) -> modules
+    let mut emitted: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let dump: Option<usize> = arg("--dump").and_then(|d| d.parse().ok());
     let (codes, variants) = read_recipes(Path::new(&recipes)).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -245,6 +251,38 @@ fn main() {
             }
         }
         seen += 1;
+        if emit {
+            for (name, layout) in [("v0", LayoutVersion::V0), ("v1", LayoutVersion::V1)] {
+                let mut count = |k: String| *emitted.entry((name, k)).or_default() += 1;
+                match prog.emit(&HostProfile { layout, ..HostProfile::default() }) {
+                    Ok(m) => {
+                        count("emitted".into());
+                        if m.gaps.iter().any(|g| g == "BVH operation") {
+                            count("with the BVH operation gap".into());
+                        }
+                        if m.gaps.is_empty() {
+                            count("with no gap".into());
+                        }
+                        for g in &m.gaps {
+                            count(format!("gap: {}", g.chars().take(70).collect::<String>()));
+                        }
+                        if spirv_val {
+                            let path = std::env::temp_dir().join(format!("shc-bvh-walks-{}.spv", std::process::id()));
+                            let bytes: Vec<u8> = m.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            let ok = std::fs::write(&path, bytes).is_ok()
+                                && std::process::Command::new("spirv-val")
+                                    .args(["--target-env", "vulkan1.3"])
+                                    .arg(&path)
+                                    .output()
+                                    .is_ok_and(|o| o.status.success());
+                            let _ = std::fs::remove_file(&path);
+                            count(if ok { "spirv-val clean".into() } else { "spirv-val rejects".into() });
+                        }
+                    }
+                    Err(e) => count(format!("emit failed: {}", e.to_string().chars().take(120).collect::<String>())),
+                }
+            }
+        }
         let report = analyze_bvh_walks(ir);
         ir_sites += report.sites.len();
         if report.sites.len() != ops.len() {
@@ -285,5 +323,11 @@ fn main() {
     }
     for (k, n) in &reasons {
         println!("  not recognised, {k}: {n}");
+    }
+    if emit {
+        println!("emitted programs with an intersect{}:", if spirv_val { "" } else { " (spirv-val not on PATH)" });
+        for ((layout, k), n) in &emitted {
+            println!("  {layout} {k}: {n}");
+        }
     }
 }

@@ -681,11 +681,14 @@ fn v0_bda_bvh_uses_inline_page_table_and_all_ones_missing() {
     let lo = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(0));
     let hi = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(1));
     let zf = ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0));
+    let t = ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
     let bvh = ir.emit(
         bb,
         IrType::Vec4U32,
         Uniformity::Varying,
         IrOp::BvhIntersectRay {
+            descriptor: [lo, hi, lo, hi],
+            exec: t,
             node_ptr_lo: lo,
             node_ptr_hi: hi,
             ray_extent: zf,

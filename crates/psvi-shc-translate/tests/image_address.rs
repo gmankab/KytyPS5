@@ -453,3 +453,22 @@ fn bvh8_walk_loop_is_recognised() {
     assert_eq!(w.ray.origin, InputClass::LoopCarried, "instance nodes rewrite the origin");
     assert_eq!(w.hit_channels & 1, 1, "dword 0 feeds the node");
 }
+
+/// The 4-wide intersect carries the T# (ConstructU32x4(src1, 4), Memory.cpp:948-950; srsrc 2 is
+/// s[8:11]) and the instruction's EXEC, the same EXEC value a BVH8 intersect next to it gets.
+#[test]
+fn bvh_intersect_descriptor_and_exec() {
+    let mut code = bvh8_descriptor();
+    code.extend(setup(10, 11));
+    code.extend(mimg_bvh(0xe6, 10, 40, &[]));
+    code.extend(bvh8_nsa_registers());
+    code.extend(mimg_bvh(0xe5, 10, 50, &BVH8_NSA));
+    let ir = translate(&code);
+    let IrOp::BvhIntersectRay { descriptor, exec, .. } = find(&ir, |op| matches!(op, IrOp::BvhIntersectRay { .. })) else {
+        unreachable!()
+    };
+    let l = |v: ValueId| literal(&ir, v);
+    assert_eq!(descriptor.map(l), [Some(0xd0), Some(0xd1), Some(0xd2), Some(0xd3)], "T# s[8:11]");
+    let IrOp::Bvh8IntersectRay { exec: exec8, .. } = bvh8_op(&ir) else { unreachable!() };
+    assert_eq!(exec, exec8, "the instruction's EXEC (the same value, not a constant of its own)");
+}

@@ -687,13 +687,21 @@ pub enum IrOp {
         lane: u8,
     },
     // Ray-tracing BVH traversal (runs as ordinary shader code, ARCHITECTURE §10
+    /// IMAGE_BVH_INTERSECT_RAY / IMAGE_BVH64_INTERSECT_RAY (ops 0xe6 / 0xe7, `BvhIntersect`,
+    /// Memory.cpp:948-955): the T# dwords (ConstructU32x4(src1, 4)), the node pointer (one or
+    /// two address dwords; `node_ptr_hi` is the constant 0 for op 0xe6, as UConvert zero-extends,
+    /// spirvEmitterBvh.cpp:369-370), the ray, and the EXEC of the instruction. The node pointer is
+    /// a node index relative to the T# base (spirvEmitterBvh.cpp:276-292), not an address. Lanes
+    /// outside `exec` return zero (EmitBvhIntersect :374-380).
     BvhIntersectRay {
+        descriptor: [ValueId; 4],
         node_ptr_lo: ValueId,
         node_ptr_hi: ValueId,
         ray_extent: ValueId,
         ray_origin: [ValueId; 3],
         ray_dir: [ValueId; 3],
         ray_inv_dir: [ValueId; 3],
+        exec: ValueId,
     },
     /// IMAGE_BVH8_INTERSECT_RAY (op 0xe5, `Bvh8Intersect`, Memory.cpp:918-938): the T# dwords,
     /// and the 11 ray address dwords (MakeImageAddress, Memory.cpp:277-299; 10 NSA addresses,
@@ -1203,14 +1211,19 @@ impl IrOp {
                 f(*source);
             }
             Self::BvhIntersectRay {
+                descriptor,
                 node_ptr_lo,
                 node_ptr_hi,
                 ray_extent,
                 ray_origin,
                 ray_dir,
                 ray_inv_dir,
-                ..
+                exec,
             } => {
+                for &v in descriptor {
+                    f(v);
+                }
+                f(*exec);
                 f(*node_ptr_lo);
                 f(*node_ptr_hi);
                 f(*ray_extent);

@@ -1136,7 +1136,48 @@ impl<'a> Wave<'a> {
                 }
                 self.all(Val::X("image atomic not modelled"))
             }
-            IrOp::BvhIntersectRay { .. } => self.all(Val::X("BVH intersection not modelled")),
+            IrOp::BvhIntersectRay { descriptor, node_ptr_lo, node_ptr_hi, ray_extent, ray_origin, ray_dir, ray_inv_dir, exec } => {
+                // the reference's intersection (spirvEmitterBvh.cpp:245-381) through its CPU model;
+                // a node block on an unmapped page gives the invalid result, as the reference's
+                // GetBdaPointer returning 0 does, and is reported like an unmapped load
+                let mut ids = descriptor.to_vec();
+                ids.extend([node_ptr_lo, node_ptr_hi, ray_extent]);
+                ids.extend(ray_origin.iter().chain(&ray_dir).chain(&ray_inv_dir));
+                let ops: Vec<Vec<Val>> = ids.iter().map(|v| self.get(*v).cloned()).collect::<Result<_, _>>()?;
+                let ex = self.get(exec)?.clone();
+                let mut out = Vec::with_capacity(lanes);
+                let mut faults = Vec::new();
+                for l in 0..lanes {
+                    let Ok(on) = ex[l].b() else {
+                        out.push(Val::X("BVH intersection: undefined EXEC"));
+                        continue;
+                    };
+                    if !on {
+                        out.push(Val::V(4, [0; 4]));
+                        continue;
+                    }
+                    let Ok(d) = ops.iter().map(|o| o[l].u()).collect::<Result<Vec<u32>, _>>() else {
+                        out.push(Val::X("BVH intersection: undefined operand"));
+                        continue;
+                    };
+                    use psvi_shc_ir::bvh_model;
+                    let node = u64::from(d[4]) | u64::from(d[5]) << 32;
+                    let ray = bvh_model::Ray::from_bits(d[6], [d[7], d[8], d[9]], [d[10], d[11], d[12]], [d[13], d[14], d[15]]);
+                    let desc = [d[0], d[1], d[2], d[3]];
+                    let mem = &self.env.mem;
+                    if let Some(f) = bvh_model::node_fetch(desc, node, &ray) {
+                        for a in std::iter::once(f.first).chain(f.second) {
+                            if mem.read_u32(a).is_none() && self.lane_active(l) {
+                                faults.push(format!("lane {l}: BVH node fetch from unmapped {a:#x}"));
+                            }
+                        }
+                    }
+                    let r = bvh_model::intersect(desc, node, &ray, &mut |a| mem.read_u32(a));
+                    out.push(Val::V(4, r));
+                }
+                self.faults.extend(faults);
+                out
+            }
             IrOp::Bvh8IntersectRay { .. } | IrOp::Bvh8Extract { .. } => self.all(Val::X("BVH8 intersection not modelled")),
             IrOp::DsBvhStackPushPop { .. } => return Err(Trap("DS BVH stack not modelled".into())),
             IrOp::ExportPosition(v) | IrOp::ExportParam { values: v, .. } | IrOp::ExportColor { values: v, .. } => {
