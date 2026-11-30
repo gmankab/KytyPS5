@@ -686,3 +686,37 @@ fn float_formats_store_and_load() {
     let mut ev = Eval::new(&m.spirv, 0x0000_03c0);
     assert_eq!(ev.v(phi[2]), 1.0f32.to_bits(), "k11_11_10Float load decodes mini-float 0x3c0");
 }
+
+/// A uscaled conversion format backed by a unorm view scales the filtered components to
+/// integer-valued floats and applies the shader swizzle (UnpackImageTexel,
+/// spirvEmitterImage.cpp:444-506); packed conversions stay a gap.
+#[test]
+fn image_uscaled_conversion_scales_and_swizzles() {
+    use psvi_shc_ir::spec::{ImageSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let prog = |conversion: u32, swizzle: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x54, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+        let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+        ir.specialization = Some(Specialization {
+            images: vec![ImageSpec { numeric_class: 1, dimension: 3, conversion_format: conversion, shader_swizzle: swizzle, ..ImageSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // format 58 = k8_8_8_8Uscaled (non-packed, 4 x 8 bits): scale by 255 = 0x437f0000, no gap
+    let m = emit_spirv(&prog(58, 0xfac), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(m.spirv.contains(&0x437f0000), "missing the 255.0 scale constant");
+    assert!(!m.gaps.iter().any(|g| g.contains("conversion")), "uscaled conversion gapped: {:?}", m.gaps);
+    // a swizzle constant ONE (selector 1 in the alpha slot) injects 1.0 = 0x3f800000
+    let m = emit_spirv(&prog(58, 4 | (5 << 3) | (6 << 6) | (1 << 9)), &HostProfile::default()).unwrap();
+    assert!(m.spirv.contains(&0x3f800000), "missing the swizzle one constant");
+    // format 32 = packed 11_11_10 uscaled: still a gap, no conversion scaling
+    let m = emit_spirv(&prog(32, 0xfac), &HostProfile::default()).unwrap();
+    assert!(m.gaps.iter().any(|g| g.contains("conversion")), "packed conversion not gapped: {:?}", m.gaps);
+}

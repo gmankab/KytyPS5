@@ -159,6 +159,10 @@ pub struct ImageSlot {
     pub cube: bool,
     pub mip_count: u32,
     pub mip_dynamic: bool,
+    /// specialization conversion format (0: none); `Prospero::BufferFormat` numbering
+    pub conversion_format: u32,
+    /// specialization shader swizzle, 3 bits per component (0 or 0xfac: identity)
+    pub shader_swizzle: u32,
 }
 
 /// Why an image has no slot (its operations give zero; recorded as a gap).
@@ -212,6 +216,8 @@ pub fn plan(ir: &IrProgram) -> (Vec<Result<ImageSlot, NoSlot>>, BTreeMap<u32, u3
             cube: s.map_or(img.is_cube, |s| s.cube),
             mip_count,
             mip_dynamic: img.mip_dynamic,
+            conversion_format: s.map_or(0, |s| s.conversion_format),
+            shader_swizzle: s.map_or(0, |s| s.shader_swizzle),
         }));
     }
     (out, counts)
@@ -403,9 +409,18 @@ impl ImageDecls {
         }
         let spec = ir.specialization.as_ref();
         if spec.is_some_and(|s| {
-            s.images.iter().take(ir.resources.images.len()).any(|i| i.conversion_format != 0 || i.srgb_decode != 0 || i.shader_swizzle != 0 && i.shader_swizzle != 0xfac)
+            s.images.iter().take(ir.resources.images.len()).any(|i| {
+                // non-packed uscaled conversions lower (texel_to_bits); packed formats, other
+                // component types and sRGB decode do not
+                let unlowered = match crate::format_info(i.conversion_format) {
+                    Some(info) if i.conversion_format != 0 => info.kind != 4 || info.packed,
+                    None => i.conversion_format != 0,
+                    _ => false,
+                };
+                unlowered || i.srgb_decode != 0
+            })
         }) {
-            g.push("image format conversion / swizzle / sRGB decode not lowered");
+            g.push("image format conversion (packed/non-uscaled) / sRGB decode not lowered");
         }
         g
     }
@@ -466,13 +481,67 @@ impl ImageDecls {
         self.vec(b, scalar, 4)
     }
 
-    /// Converts a texel of the image's class to the IR's `vec4<f32>` bits.
-    pub fn texel_to_bits(&mut self, b: &mut SpirvBuilder, s: &ImageSlot, texel: u32) -> u32 {
-        if s.numeric_class == numeric::FLOAT {
+    /// Converts a texel of the image's class to the IR's `vec4<f32>` bits. A uscaled conversion
+    /// format backed by a unorm view scales the filtered components to the guest's integer-valued
+    /// floats and applies the shader swizzle (UnpackImageTexel, spirvEmitterImage.cpp:444-506);
+    /// packed conversion formats and depth-bit reads are not lowered.
+    pub fn texel_to_bits(
+        &mut self,
+        b: &mut SpirvBuilder,
+        f32c: &mut HashMap<u32, u32>,
+        s: &ImageSlot,
+        texel: u32,
+    ) -> u32 {
+        if s.numeric_class == numeric::FLOAT && !s.depth {
+            if let Some(info) = crate::format_info(s.conversion_format).filter(|i| i.kind == 4 && !i.packed) {
+                return self.convert_uscaled_texel(b, f32c, s, texel, &info);
+            }
             return texel;
         }
         let id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[self.base.ty_v4f32, id, texel]);
+        id
+    }
+
+    /// The non-packed uscaled conversion: filtered unorm components scaled by the format maximum,
+    /// components past the format's count replicated modulo, then the shader swizzle with float
+    /// constants (UnpackImageTexel, spirvEmitterImage.cpp:463-506).
+    fn convert_uscaled_texel(
+        &mut self,
+        b: &mut SpirvBuilder,
+        f32c: &mut HashMap<u32, u32>,
+        s: &ImageSlot,
+        texel: u32,
+        info: &crate::FmtInfo,
+    ) -> u32 {
+        let tf = self.base.ty_f32;
+        let mut components = [0u32; 4];
+        for (c, slot) in components.iter_mut().enumerate() {
+            let src = c % info.count as usize;
+            let x = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[tf, x, texel, src as u32]);
+            let max = self.cf(b, f32c, ((1u32 << info.bits[src]) - 1) as f32);
+            let scaled = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[tf, scaled, x, max]);
+            *slot = scaled;
+        }
+        let zero = self.cf(b, f32c, 0.0);
+        let one = self.cf(b, f32c, 1.0);
+        let mut selected = [zero; 4];
+        for (c, slot) in selected.iter_mut().enumerate() {
+            let selector = (s.shader_swizzle >> (c as u32 * 3)) & 7;
+            *slot = if selector == 1 {
+                one
+            } else if selector >= 4 {
+                components[(selector - 4) as usize]
+            } else if s.shader_swizzle == 0 || s.shader_swizzle == 0xfac {
+                components[c]
+            } else {
+                zero
+            };
+        }
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[self.base.ty_v4f32, id, selected[0], selected[1], selected[2], selected[3]]);
         id
     }
 

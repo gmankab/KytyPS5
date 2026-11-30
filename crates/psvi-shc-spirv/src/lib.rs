@@ -2686,6 +2686,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let emit_load = |b: &mut SpirvBuilder,
                                      imgs: &mut images::ImageDecls,
                                      u32_consts: &mut HashMap<u32, u32>,
+                                     f32_consts: &mut HashMap<u32, u32>,
                                      img_val: u32,
                                      s: images::ImageSlot|
                      -> u32 {
@@ -2706,7 +2707,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             imgs.caps.insert(images::cap::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
                         }
                         SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
-                        imgs.texel_to_bits(b, &s, id)
+                        imgs.texel_to_bits(b, f32_consts, &s, id)
                     };
                     let heap_ind = ir
                         .resources
@@ -2747,7 +2748,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             |b, u32_consts, cand, element| {
                                 if let Some((s, decl)) = heap::candidate_slot(cand).and_then(|s| heap.find_by_kind(s.kind).map(|d| (s, *d))) {
                                     let img_val = heap::HeapDecls::load_image(b, &decl, &s, element);
-                                    emit_load(b, &mut imgs, u32_consts, img_val, s)
+                                    emit_load(b, &mut imgs, u32_consts, &mut f32_consts, img_val, s)
                                 } else {
                                     gaps.insert("heap image (emitter)".into());
                                     let z = b.alloc_id();
@@ -2757,7 +2758,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             },
                         )
                     } else if let Some((img_val, s, _)) = imgs.load_image(&mut b, &mut u32_consts, image.0) {
-                        emit_load(&mut b, &mut imgs, &mut u32_consts, img_val, s)
+                        emit_load(&mut b, &mut imgs, &mut u32_consts, &mut f32_consts, img_val, s)
                     } else {
                         if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
                             gaps.insert("heap image (emitter)".into());
@@ -2973,7 +2974,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 ops.extend(&operands);
                             }
                             SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
-                            imgs.texel_to_bits(b, &s, id)
+                            imgs.texel_to_bits(b, f32_consts, &s, id)
                         }
                     };
                     let heap_ind = ir
@@ -3107,7 +3108,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             let mut ops = vec![tt, id, combined, coord, comp_c];
                             ops.extend(&tail);
                             SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_GATHER, &ops);
-                            imgs.texel_to_bits(b, &s, id)
+                            imgs.texel_to_bits(b, f32_consts, &s, id)
                         }
                     };
                     let heap_ind = ir
@@ -3878,14 +3879,14 @@ type ConstFn<'a> = dyn Fn(&mut SpirvBuilder, &mut HashMap<u32, u32>, u32) -> u32
 /// The decoded layout of a buffer format (reference Format::GetFormatInfo / GetFormatComponentType,
 /// BufferFormat.h:8-240), for the types the emitter converts.
 #[derive(Clone, Copy, Debug)]
-struct FmtInfo {
+pub(crate) struct FmtInfo {
     /// 0 uint, 1 sint, 2 unorm, 3 snorm, 4 uscaled, 5 sscaled, 6 float
-    kind: u8,
-    count: u32,
+    pub(crate) kind: u8,
+    pub(crate) count: u32,
     byte_size: u32,
-    bits: [u32; 4],
+    pub(crate) bits: [u32; 4],
     bit_offset: [u32; 4],
-    packed: bool,
+    pub(crate) packed: bool,
 }
 
 impl FmtInfo {
@@ -3909,7 +3910,7 @@ enum FmtSource {
 
 /// Prospero::BufferFormat (gpu_defs.h:300-390, also the `(nfmt << 4) | dfmt` typed-format
 /// encoding of DecodeTBufferFormat, BufferFormat.h:51-54) -> layout; `None` for unknown ones.
-fn format_info(f: u32) -> Option<FmtInfo> {
+pub(crate) fn format_info(f: u32) -> Option<FmtInfo> {
     // (base value of the 6-format group: unorm snorm uscaled sscaled uint sint [float])
     let six = |base: u32| (f >= base && f < base + 6).then(|| [2u8, 3, 4, 5, 0, 1][(f - base) as usize]);
     let mk = |kind, count, byte_size, bits: [u32; 4], off: [u32; 4], packed| Some(FmtInfo { kind, count, byte_size, bits, bit_offset: off, packed });
