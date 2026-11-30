@@ -227,6 +227,12 @@ pub struct HostProfile {
     pub r8_srgb_views: bool,
     /// the device exposes R8G8 sRGB image views ( SpirvEmitter.h:47 )
     pub r8g8_srgb_views: bool,
+    /// `VkPhysicalDeviceFloatControlsProperties::shaderDenormFlushToZeroFloat32`: the device can
+    /// flush 32-bit denormals to zero natively, so the emitter declares the SPIR-V
+    /// `DenormFlushToZero` execution mode instead of emitting the flush-to-zero emulation
+    /// (the reference's `EmitterState::profile.relaxed_float` also skips the emulation,
+    /// spirvEmitterAluHelpers.cpp:163-175). Default `false`: keep the emulation.
+    pub denorm_flush_to_zero: bool,
 }
 
 impl Default for HostProfile {
@@ -243,6 +249,7 @@ impl Default for HostProfile {
             layout: LayoutVersion::V0,
             r8_srgb_views: false,
             r8g8_srgb_views: false,
+            denorm_flush_to_zero: false,
         }
     }
 }

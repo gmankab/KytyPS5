@@ -447,6 +447,111 @@ impl Eval {
     }
 }
 
+/// Runs `spirv-val` on an emitted module when the tool is on PATH (as the other tests do).
+fn run_spirv_val(words: &[u32], tag: &str) {
+    let Ok(out) = std::process::Command::new("spirv-val").arg("--version").output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("psvi-shc-spirv-test-{}-{tag}.spv", std::process::id()));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let r = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
+}
+
+/// shc-ftz: the translator emulates the guest's flush-to-zero on the inputs of V_RCP / V_RSQ /
+/// V_SQRT / V_LOG as `select(|a| < FLT_MIN, a * 0, a)` (EmitFlushF32DenormToSignedZero,
+/// spirvEmitterAluHelpers.cpp:163-175). With `HostProfile::denorm_flush_to_zero` (the device's
+/// shaderDenormFlushToZeroFloat32) the module declares DenormFlushToZero 32 and the emulation's
+/// instructions are gone; the value that reached the op is the same one the select would return.
+#[test]
+fn denorm_flush_native_float_controls() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x67, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let x = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(0x3fc0_0000)); // 1.5
+    let abs = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FAbs(x));
+    let min = ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0x0080_0000));
+    let den = ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::FCmpLt(abs, min));
+    let zero = ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0));
+    let sz = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FMul(x, zero));
+    let a = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::Select { cond: den, if_true: sz, if_false: x });
+    let r = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FRcp(a));
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: off, values: vec![r] });
+
+    // the id of the OpConstant holding 1.5 (the flush input)
+    let input = |is: &[(u32, Vec<u32>)]| {
+        is.iter().find(|(op, a)| *op == 43 && a.get(2) == Some(&0x3fc0_0000)).map(|(_, a)| a[1]).expect("1.5 constant")
+    };
+    let divisor = |is: &[(u32, Vec<u32>)]| {
+        is.iter().find(|(op, _)| *op == 136).map(|(_, a)| a[3]).expect("OpFDiv of V_RCP")
+    };
+
+    let p = HostProfile { denorm_flush_to_zero: true, ..HostProfile::default() };
+    let m = emit_spirv(&ir, &p).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    run_spirv_val(&m.spirv, "native-denorm");
+    let is = insts(&m.spirv);
+    assert!(is.iter().any(|(op, a)| *op == 17 && a == &[4465]), "capability DenormFlushToZero");
+    assert!(
+        is.iter().any(|(op, a)| *op == 16 && a.len() == 3 && a[1] == 4460 && a[2] == 32),
+        "execution mode DenormFlushToZero 32"
+    );
+    // the emulation is not emitted: no FAbs, no FOrdLessThan, no a * 0
+    assert!(!is.iter().any(|(op, a)| *op == 12 && a.get(3) == Some(&4)), "no GLSL FAbs");
+    assert!(!is.iter().any(|(op, _)| *op == 184), "no FOrdLessThan");
+    assert!(!is.iter().any(|(op, _)| *op == 133), "no FMul");
+    assert_eq!(divisor(&is), input(&is), "V_RCP takes the unmodified input");
+    let emulated = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    assert!(
+        m.spirv_instruction_count < emulated.spirv_instruction_count,
+        "fewer instructions: {} vs {}",
+        m.spirv_instruction_count,
+        emulated.spirv_instruction_count
+    );
+}
+
+/// The default profile keeps today's emulation: the select is emitted and the native mode is not.
+#[test]
+fn denorm_flush_emulated_by_default() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x68, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let x = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(0x3fc0_0000));
+    let abs = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FAbs(x));
+    let min = ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0x0080_0000));
+    let den = ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::FCmpLt(abs, min));
+    let zero = ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0));
+    let sz = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FMul(x, zero));
+    let a = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::Select { cond: den, if_true: sz, if_false: x });
+    let r = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FRcp(a));
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: off, values: vec![r] });
+
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    run_spirv_val(&m.spirv, "emulated-denorm");
+    let is = insts(&m.spirv);
+    assert!(!is.iter().any(|(op, a)| *op == 17 && a == &[4465]), "no DenormFlushToZero capability");
+    assert!(!is.iter().any(|(op, a)| *op == 16 && a.get(1) == Some(&4460)), "no DenormFlushToZero mode");
+    assert!(is.iter().any(|(op, _)| *op == 184), "FOrdLessThan of the emulation");
+    assert!(is.iter().any(|(op, _)| *op == 133), "a * 0 of the emulation");
+    // the flushed zero comes back to the unmodified input
+    let input = is.iter().find(|(op, a)| *op == 43 && a.get(2) == Some(&0x3fc0_0000)).map(|(_, a)| a[1]).expect("1.5 constant");
+    let div = is.iter().find(|(op, _)| *op == 136).map(|(_, a)| a[3]).expect("OpFDiv of V_RCP");
+    let select = is.iter().find(|(op, a)| *op == 169 && a[1] == div).expect("the emulation's select");
+    assert_eq!(select.1[4], input, "select returns the input when it is not a denormal");
+}
+
 /// shc-subword-stores: a sub-dword formatted store must merge each component into the shared
 /// dword instead of recording "formatted buffer store ... not lowered" (StoreSubwordInBounds,
 /// spirvEmitterMemory.cpp:658-692): shift = (address & 3) * 8, merged = (old & ~mask) | (data << shift)
