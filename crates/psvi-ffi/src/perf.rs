@@ -1,7 +1,9 @@
 //! Hardware counters of the calling thread (Linux perf_event, user space only): retired
 //! instructions, cycles, L1 data-cache read misses, last-level cache misses. FFI edge (system
 //! calls). Each counter is opened on its own, so a PMU that lacks one still gives the others;
-//! `None` everywhere off Linux or when perf_event_paranoid forbids it.
+//! `None` when perf_event_paranoid forbids it. Windows has no user-mode PMU access: only
+//! `cycles` is filled there (QueryThreadCycleTime, user + kernel), the rest read 0; `None` on
+//! other systems.
 //!
 //! These are what makes live and replay comparable without trusting wall time: the replay
 //! server counts user-space instructions the same way (`psvi-replayd`'s `perf.rs`).
@@ -116,7 +118,11 @@ impl Perf {
             }
             Some(Self { fds })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            crate::cputime::thread_cycles().map(|_| Self {})
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             None
         }
@@ -144,7 +150,10 @@ impl Perf {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            PerfSample::default()
+            PerfSample {
+                cycles: crate::cputime::thread_cycles().unwrap_or(0),
+                ..PerfSample::default()
+            }
         }
     }
 }
