@@ -4742,8 +4742,14 @@ impl RenderSide for LiveRender<'_> {
             // half the budget rendered at the end of their unit.
             let lw = &self.renderer.lower;
             format!(
-                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={}",
-                lw.loop_budget, lw.loop_ceiling, lw.loop_budget_refused, lw.loop_budget_capped, lw.loop_budget_alone
+                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} | thread_dims over_cap={} over_cap_upstream={}",
+                lw.loop_budget,
+                lw.loop_ceiling,
+                lw.loop_budget_refused,
+                lw.loop_budget_capped,
+                lw.loop_budget_alone,
+                lw.stats.dims_over_cap,
+                lw.stats.dims_over_cap_upstream
             )
         };
         let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));
