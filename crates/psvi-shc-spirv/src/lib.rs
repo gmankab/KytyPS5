@@ -2415,58 +2415,136 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let (elem0, bounded30) = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
                     let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
                     let use_hw = slot_hw_bounds.get(di_).copied().unwrap_or(false);
-                    let mut parts = Vec::new();
-                    for lane in 0..u32::from((*count).max(1)) {
-                        let mut elem = if lane == 0 {
-                            elem0
-                        } else {
-                            let c = get_const_u32(&mut b, &mut u32_consts, lane);
-                            let e = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
-                            e
-                        };
-                        if use_hw {
-                            // VK_EXT_robustness2 (robustBufferAccess2 + alignment <= 4 + nullDescriptor,
-                            // with unformatted ranges truncated to multiples of 4): each 4-byte scalar
-                            // load is bounds-checked by hardware and returns 0 OOB
-                            // (EmitStorageElementInBounds spirvEmitterMemoryHelpers.cpp:498-506;
-                            // EmitReadConstBuffer 32-bit wrap guard spirvEmitterMemory.cpp:2277-2284).
-                            if !bounded30 || lane > 0 {
-                                elem = clamp_dword_elem(&mut b, &mut u32_consts, elem, ty_u32, glsl_ext, &get_const_u32);
+                    let n_dw = u32::from((*count).max(1));
+                    if !use_hw && (n_dw == 2 || n_dw == 4) {
+                        // Coalesced scalar const loads (pull request 211): one bounds check when the
+                        // whole vector is in range (and elem0 + n - 1 did not wrap), else the exact
+                        // per-dword path (EmitValueOrZeroIfCondition per load,
+                        // spirvEmitterMemory.cpp:510-520). With hardware bounds (use_hw) the per-lane
+                        // loads below need no software check at all.
+                        let ty_vec = if n_dw == 2 { ty_v2u32 } else { ty_v4u32 };
+                        let lane_elem = |b: &mut SpirvBuilder, u32_consts: &mut HashMap<u32, u32>, lane: u32| -> u32 {
+                            if lane == 0 {
+                                elem0
+                            } else {
+                                let c = get_const_u32(b, u32_consts, lane);
+                                let e = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
+                                e
                             }
+                        };
+                        let last = lane_elem(&mut b, &mut u32_consts, n_dw - 1);
+                        let last_in = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, last_in, last, len]);
+                        let no_wrap = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN_EQUAL, &[ty_bool, no_wrap, elem0, last]);
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, inb, last_in, no_wrap]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let then_l = b.alloc_id();
+                        let else_l = b.alloc_id();
+                        let merge_l = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SELECTION_MERGE, &[merge_l, 0]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[inb, then_l, else_l]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[then_l]);
+                        let mut elems = Vec::with_capacity(n_dw as usize);
+                        for lane in 0..n_dw {
+                            let elem = lane_elem(&mut b, &mut u32_consts, lane);
                             let ptr = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
                             let v = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
-                            parts.push(v);
-                        } else {
-                            // out of the bound range reads 0 (EmitValueOrZeroIfCondition around the
-                            // load, spirvEmitterMemory.cpp:510-520)
-                            let inb = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
-                            begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
-                            let pre = cur_label;
-                            let (then_l, merge_l) = open_selection(&mut b, inb);
+                            elems.push(v);
+                        }
+                        let then_vec = b.alloc_id();
+                        let mut cops = vec![ty_vec, then_vec];
+                        cops.extend(&elems);
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &cops);
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[merge_l]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[else_l]);
+                        cur_label = else_l;
+                        let mut parts = Vec::new();
+                        for lane in 0..n_dw {
+                            let elem = lane_elem(&mut b, &mut u32_consts, lane);
+                            let inb2 = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb2, elem, len]);
+                            let pre2 = cur_label;
+                            let (then_l2, merge_l2) = open_selection(&mut b, inb2);
                             let ptr = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
                             let v = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
-                            close_selection(&mut b, merge_l);
+                            close_selection(&mut b, merge_l2);
                             let r = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
-                            cur_label = merge_l;
+                            SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l2, c0, pre2]);
+                            cur_label = merge_l2;
                             parts.push(r);
                         }
-                    }
-                    match parts.len() {
-                        1 => parts[0],
-                        n => {
-                            let id = b.alloc_id();
-                            let ty = if n == 2 { ty_v2u32 } else { ty_v4u32 };
-                            let mut ops = vec![ty, id];
-                            ops.extend(&parts);
-                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &ops);
-                            id
+                        let else_vec = b.alloc_id();
+                        let mut eops = vec![ty_vec, else_vec];
+                        eops.extend(&parts);
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &eops);
+                        let else_exit = cur_label;
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[merge_l]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[merge_l]);
+                        cur_label = merge_l;
+                        let res = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_vec, res, then_vec, then_l, else_vec, else_exit]);
+                        res
+                    } else {
+                        let mut parts = Vec::new();
+                        for lane in 0..u32::from((*count).max(1)) {
+                            let mut elem = if lane == 0 {
+                                elem0
+                            } else {
+                                let c = get_const_u32(&mut b, &mut u32_consts, lane);
+                                let e = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
+                                e
+                            };
+                            if use_hw {
+                                // VK_EXT_robustness2 (robustBufferAccess2 + alignment <= 4 + nullDescriptor,
+                                // with unformatted ranges truncated to multiples of 4): each 4-byte scalar
+                                // load is bounds-checked by hardware and returns 0 OOB
+                                // (EmitStorageElementInBounds spirvEmitterMemoryHelpers.cpp:498-506;
+                                // EmitReadConstBuffer 32-bit wrap guard spirvEmitterMemory.cpp:2277-2284).
+                                if !bounded30 || lane > 0 {
+                                    elem = clamp_dword_elem(&mut b, &mut u32_consts, elem, ty_u32, glsl_ext, &get_const_u32);
+                                }
+                                let ptr = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
+                                let v = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                                parts.push(v);
+                            } else {
+                                // out of the bound range reads 0 (EmitValueOrZeroIfCondition around the
+                                // load, spirvEmitterMemory.cpp:510-520)
+                                let inb = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                                begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                                let pre = cur_label;
+                                let (then_l, merge_l) = open_selection(&mut b, inb);
+                                let ptr = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
+                                let v = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                                close_selection(&mut b, merge_l);
+                                let r = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
+                                cur_label = merge_l;
+                                parts.push(r);
+                            }
+                        }
+                        match parts.len() {
+                            1 => parts[0],
+                            n => {
+                                let id = b.alloc_id();
+                                let ty = if n == 2 { ty_v2u32 } else { ty_v4u32 };
+                                let mut ops = vec![ty, id];
+                                ops.extend(&parts);
+                                SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &ops);
+                                id
+                            }
                         }
                     }
                 }

@@ -2483,9 +2483,10 @@ fn robust_buffer_access_elides_raw_dword_bounds_checks() {
     let is_hw = insts(&m_hw.spirv);
     let count = |is: &[(u32, Vec<u32>)], opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
 
-    // Software path: 1 + 4 + 2 + 2 = 9 bounds selections
-    assert_eq!(count(&is_sw, 247), 9, "sw path emits 9 OpSelectionMerge bounds checks");
-    assert_eq!(count(&is_sw, 176), 9, "sw path emits 9 OpULessThan bounds checks");
+    // Software path: 1 + (1 coalesced fast-path check + 4 exact fallback checks for the 4-dword
+    // load, pull request 211) + 2 + 2 = 10 bounds selections
+    assert_eq!(count(&is_sw, 247), 10, "sw path emits 10 OpSelectionMerge bounds checks");
+    assert_eq!(count(&is_sw, 176), 10, "sw path emits 10 OpULessThan bounds checks");
 
     // Hardware path: zero explicit bounds selections/branches/comparisons
     assert_eq!(count(&is_hw, 247), 0, "hw path elides all OpSelectionMerge for raw dword ops");
@@ -2761,4 +2762,45 @@ fn loop_at_entry_has_an_untargeted_function_entry() {
         }
         assert!(!targeted.contains(&first_label), "{layout:?}: the function entry block {first_label} is a branch target");
     }
+}
+
+/// Coalesced scalar const loads: an x4 BufferLoad gets a single bounds check.
+#[test]
+fn coalesced_scalar_const_load_one_bounds_check() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x71, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::READ, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let _v = ir.emit(bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::BufferLoad { buffer: b0, dword_offset: off, count: 4, unchecked_bounds: false });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let checks = insts(&m.spirv).iter().filter(|(op, _)| *op == 176).count();
+    assert_eq!(checks, 5, "expected 5 bounds checks (1 fast path + 4 per-dword fallback) for an x4 load, got {checks}");
+}
+
+/// Coalesced scalar const loads: a vector that straddles the end falls back to the
+/// per-dword path (lanes 0-1 load, lanes 2-3 are zero); the else branch keeps the
+/// per-dword bounds checks.
+#[test]
+fn coalesced_scalar_const_load_straddles_end() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x71, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::READ, false, false);
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(2));
+    let _v = ir.emit(bb, IrType::Vec4U32, Uniformity::Uniform, IrOp::BufferLoad { buffer: b0, dword_offset: off, count: 4, unchecked_bounds: false });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let checks = insts(&m.spirv).iter().filter(|(op, _)| *op == 176).count();
+    assert_eq!(checks, 5, "expected 5 bounds checks (1 fast path + 4 per-dword fallback) for a straddling x4 load, got {checks}");
+    // spirv-val, when available
+    let path = std::env::temp_dir().join(format!("psvi-shc-straddle-{}.spv", std::process::id()));
+    std::fs::write(&path, m.spirv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    if let Ok(o) = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&path).output() {
+        assert!(o.status.success(), "spirv-val: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let _ = std::fs::remove_file(&path);
 }
