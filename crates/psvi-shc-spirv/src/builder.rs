@@ -149,6 +149,7 @@ pub mod op {
     pub const SWITCH: u16 = 251;
     pub const KILL: u16 = 252;
     pub const RETURN: u16 = 253;
+    pub const GROUP_NON_UNIFORM_ELECT: u16 = 333;
     pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
     pub const GROUP_NON_UNIFORM_BALLOT: u16 = 339;
     pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;

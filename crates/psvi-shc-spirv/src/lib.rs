@@ -13,6 +13,7 @@ pub mod legalize;
 pub mod images; // image/sampler declarations and operations (SHCBIND)
 pub mod heap; // image heap (bindless texture table) declarations and lowering
 pub mod mesh; // mesh/primitive stage (SHCMESH)
+pub mod page_table; // inline + wave-hoisted Layout v0 BDA page-table lookup
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
 use psvi_shc_ir::{
@@ -27,6 +28,8 @@ pub const BINDING_KIND_COUNT: usize = 58;
 pub const KIND_BUFFERS: u32 = 0;
 pub const KIND_SAMPLERS: u32 = 51;
 pub const KIND_BDA_PAGETABLE: u32 = 53;
+/// Fault and BDA write bitmap buffer (reference `DescriptorBindingKind::FaultBuffer`, ShaderIR.h:517).
+pub const KIND_FAULT_BUFFER: u32 = 54;
 /// Shader data (user data + buffer offsets/sizes/strides) when it does not fit the push window.
 pub const KIND_SHADER_DATA: u32 = 56;
 /// Flattened SRT words (reference `DescriptorBindingKind::FlattenedSrt`, ShaderIR.h:518).
@@ -270,8 +273,25 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         b.capability(cap::SHADER_CLOCK_KHR);
         b.extension("SPV_KHR_shader_clock");
     }
-    let uses_v1_bda = profile.layout == LayoutVersion::V1
-        && ir.resources.device_address_access != DeviceAddressAccess::None;
+    let uses_bvh = ir
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.insts.iter())
+        .any(|i| matches!(i.op, IrOp::BvhIntersectRay { .. }));
+    let has_bda_ops = uses_bvh
+        || ir.blocks.iter().flat_map(|blk| blk.insts.iter()).any(|i| {
+            matches!(
+                i.op,
+                IrOp::DeviceAddrLoad { .. }
+                    | IrOp::DeviceAddrStore { .. }
+                    | IrOp::DeviceAddrLoadSubword { .. }
+                    | IrOp::DeviceAddrStoreSubword { .. }
+            )
+        });
+    let uses_bda = ir.resources.device_address_access != DeviceAddressAccess::None || has_bda_ops;
+    let uses_v0_bda = profile.layout == LayoutVersion::V0 && uses_bda;
+    let uses_v1_bda = profile.layout == LayoutVersion::V1 && uses_bda;
+    let uses_bda_psb = uses_v0_bda || uses_v1_bda;
     let has_heap = ir
         .resources
         .images
@@ -281,7 +301,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         b.capability(cap::INT64);
         b.capability(cap::INT64_ATOMICS);
     }
-    if uses_v1_bda || has_heap {
+    if uses_bda_psb || has_heap {
         b.capability(cap::INT64);
         b.capability(cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
         b.extension("SPV_KHR_physical_storage_buffer");
@@ -330,12 +350,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let ty_fn_void = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FUNCTION, &[ty_fn_void, ty_void]);
 
-    // Optional 64-bit integer & PhysicalStorageBuffer pointer types for Layout v1 BDA / image heap
-    let (ty_u64, ty_ptr_psb_u32) = if uses_clock && !uses_v1_bda {
+    // Optional 64-bit integer & PhysicalStorageBuffer pointer types for BDA (v0/v1) / image heap
+    let (ty_u64, ty_ptr_psb_u32) = if uses_clock && !uses_bda_psb {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
         (u64_id, 0)
-    } else if uses_v1_bda {
+    } else if uses_bda_psb {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
         let psb_struct = b.alloc_id();
@@ -356,7 +376,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     } else {
         (0, 0)
     };
-    let ty_ptr_psb_elem_u32 = if uses_v1_bda || has_heap {
+    let ty_ptr_psb_elem_u32 = if uses_bda_psb || has_heap {
         let id = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
@@ -423,14 +443,6 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // features the emitter does not lower as the reference does
     for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
         let g = match &i.op {
-            IrOp::DeviceAddrLoad { .. }
-            | IrOp::DeviceAddrStore { .. }
-            | IrOp::DeviceAddrLoadSubword { .. }
-            | IrOp::DeviceAddrStoreSubword { .. }
-                if profile.layout == LayoutVersion::V0 =>
-            {
-                Some("device-address access (no page-table lowering)")
-            }
             // SHC7: one gap per operation kind, so the GPU tests can pick modules by kind
             IrOp::ImageLoad { .. } => Some("image operation: load (results not verified against the reference without a GPU)"),
             IrOp::ImageStore { .. } => Some("image operation: store (results not verified against the reference without a GPU)"),
@@ -642,7 +654,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     if ir.resources.uses_subgroup_ops {
         info_flags |= 1 << 14;
     }
-    if ir.resources.device_address_access != DeviceAddressAccess::None {
+    if uses_bda {
         info_flags |= 1 << 8;
     }
 
@@ -904,13 +916,27 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         }
     }
 
-    // Record v0 BDA page-table binding if device addresses are used under v0
-    if profile.layout == LayoutVersion::V0
-        && ir.resources.device_address_access != DeviceAddressAccess::None
-    {
-        descriptor_counts[KIND_BDA_PAGETABLE as usize] = 1;
-        descriptor_mask |= 1u64 << KIND_BDA_PAGETABLE;
-    }
+    // Declare Layout v0 BDA page-table (binding 53) and fault-buffer (binding 54) storage buffers
+    // (spirvEmitterModule.cpp:285-289, 396-404).
+    let mut pt_decls = if uses_v0_bda {
+        Some(page_table::PageTableDecls::declare(
+            &mut b,
+            ir.stage,
+            uses_bvh,
+            ty_bool,
+            ty_u32,
+            ty_u64,
+            ty_ssbo_struct,
+            ty_ptr_ssbo_u32,
+            ty_ptr_psb_u32,
+            ty_ptr_psb_elem_u32,
+            &mut u32_consts,
+            &mut descriptor_counts,
+            &mut descriptor_mask,
+        ))
+    } else {
+        None
+    };
 
     // Images and samplers as the backend binds them: one array per reference binding kind and
     // one sampler array (SHCBIND; see images.rs for the reference citations).
@@ -1545,6 +1571,16 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut mesh_slots = mesh::MeshSlots::default(); // mesh stage (SHCMESH)
     // FTZ: instructions the native DenormFlushToZero execution mode replaces
     let denorm_flush = if profile.denorm_flush_to_zero { denorm_flush_elisions(ir) } else { HashMap::new() };
+    // Inline + wave-hoisted Layout v0 BDA page-table analysis and lookup cache
+    let (pt_dom, pt_uniform, pt_hoist_plan) = if uses_v0_bda {
+        let (dom, in_loop) = page_table::compute_cfg_info(ir);
+        let uniform = page_table::compute_uniform_values(ir);
+        let plan = page_table::plan_hoisted_lookups(ir, &uniform, &dom, &in_loop);
+        (dom, uniform, plan)
+    } else {
+        (Vec::new(), std::collections::HashSet::new(), HashMap::new())
+    };
+    let mut pt_cache: HashMap<page_table::LookupKey, page_table::LookupResult> = HashMap::new();
 
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
@@ -3996,9 +4032,91 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     addr_lo,
                     addr_hi,
                     byte_offset,
-                    ..
+                    count,
                 } => {
-                    if uses_v1_bda {
+                    if let Some(pt) = pt_decls.as_mut() {
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let missing = if pt.uses_bvh {
+                            get_const_u32(&mut b, &mut u32_consts, u32::MAX)
+                        } else {
+                            c0
+                        };
+                        let is_uniform = pt_uniform.contains(addr_lo) && pt_uniform.contains(addr_hi);
+                        let n = usize::from((*count).max(1));
+                        let mut loaded_lanes = Vec::with_capacity(n);
+                        for lane in 0..n {
+                            let off = i64::from(*byte_offset) + (lane as i64) * 4;
+                            let key = (cur_half, *addr_lo, *addr_hi, off);
+                            let lookup = if let Some(&cached) =
+                                pt_cache.get(&key).filter(|c| pt_dom[bi][c.def_block])
+                            {
+                                cached
+                            } else {
+                                let raw = pt.pack_guest_addr(
+                                    &mut b,
+                                    get(*addr_lo, &val_map),
+                                    get(*addr_hi, &val_map),
+                                    off,
+                                );
+                                let aligned = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::BITWISE_AND,
+                                    &[ty_u64, aligned, raw, pt.c_align_mask],
+                                );
+                                let l = pt.emit_pure_lookup(
+                                    &mut b,
+                                    aligned,
+                                    is_uniform,
+                                    bi,
+                                    &mut cur_label,
+                                );
+                                if pred_open.is_none() {
+                                    pt_cache.insert(key, l);
+                                }
+                                l
+                            };
+                            let val = pt.emit_guarded_load_u32(&mut b, lookup, missing, &mut cur_label);
+                            if pred_open.is_none() && !lookup.fault_emitted {
+                                // Record that a dominating unpredicated access in `bi` already
+                                // checked/recorded any fault for this exact page.
+                                let mut updated = lookup;
+                                updated.fault_emitted = true;
+                                updated.def_block = bi;
+                                pt_cache.insert(key, updated);
+                            }
+                            loaded_lanes.push(val);
+                        }
+                        match loaded_lanes.len() {
+                            1 => loaded_lanes[0],
+                            2 => {
+                                let pair = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::COMPOSITE_CONSTRUCT,
+                                    &[ty_v2u32, pair, loaded_lanes[0], loaded_lanes[1]],
+                                );
+                                pair
+                            }
+                            4 => {
+                                let quad = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::COMPOSITE_CONSTRUCT,
+                                    &[
+                                        ty_v4u32,
+                                        quad,
+                                        loaded_lanes[0],
+                                        loaded_lanes[1],
+                                        loaded_lanes[2],
+                                        loaded_lanes[3],
+                                    ],
+                                );
+                                quad
+                            }
+                            _ => loaded_lanes[0],
+                        }
+                    } else if uses_v1_bda {
                         let lo64 = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, get(*addr_lo, &val_map)]);
                         let hi64 = b.alloc_id();
@@ -4034,7 +4152,59 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     bits,
                     sign_extend,
                 } => {
-                    if uses_v1_bda {
+                    if let Some(pt) = pt_decls.as_mut() {
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let off = i64::from(*byte_offset);
+                        let raw_addr = pt.pack_guest_addr(
+                            &mut b,
+                            get(*addr_lo, &val_map),
+                            get(*addr_hi, &val_map),
+                            off,
+                        );
+                        let low32_full = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, low32_full, raw_addr]);
+                        let low32 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, low32, low32_full, pt.c3_u32]);
+                        let bit = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, bit, low32, pt.c3_u32]);
+                        let key = (cur_half, *addr_lo, *addr_hi, off);
+                        let is_uniform = pt_uniform.contains(addr_lo) && pt_uniform.contains(addr_hi);
+                        let lookup = if let Some(&cached) =
+                            pt_cache.get(&key).filter(|c| pt_dom[bi][c.def_block])
+                        {
+                            cached
+                        } else {
+                            let aligned = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::BITWISE_AND,
+                                &[ty_u64, aligned, raw_addr, pt.c_align_mask],
+                            );
+                            let l = pt.emit_pure_lookup(
+                                &mut b,
+                                aligned,
+                                is_uniform,
+                                bi,
+                                &mut cur_label,
+                            );
+                            if pred_open.is_none() {
+                                pt_cache.insert(key, l);
+                            }
+                            l
+                        };
+                        let raw = pt.emit_guarded_load_u32(&mut b, lookup, c0, &mut cur_label);
+                        if pred_open.is_none() && !lookup.fault_emitted {
+                            let mut updated = lookup;
+                            updated.fault_emitted = true;
+                            updated.def_block = bi;
+                            pt_cache.insert(key, updated);
+                        }
+                        let cnt = get_const_u32(&mut b, &mut u32_consts, u32::from(*bits));
+                        let val = b.alloc_id();
+                        let opc = if *sign_extend { op::BIT_FIELD_S_EXTRACT } else { op::BIT_FIELD_U_EXTRACT };
+                        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_u32, val, raw, bit, cnt]);
+                        val
+                    } else if uses_v1_bda {
                         // byte-granular sub-dword flat access via the containing aligned dword
                         // (a 16-bit value crossing a dword is not modelled, same caveat as the
                         // buffer path)
@@ -4090,7 +4260,56 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     byte_offset,
                     values,
                 } => {
-                    if uses_v1_bda {
+                    if let Some(pt) = pt_decls.as_mut() {
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let is_uniform = pt_uniform.contains(addr_lo) && pt_uniform.contains(addr_hi);
+                        for (lane, &v) in values.iter().enumerate() {
+                            let off = i64::from(*byte_offset) + (lane as i64) * 4;
+                            let key = (cur_half, *addr_lo, *addr_hi, off);
+                            let lookup = if let Some(&cached) =
+                                pt_cache.get(&key).filter(|c| pt_dom[bi][c.def_block])
+                            {
+                                cached
+                            } else {
+                                let raw = pt.pack_guest_addr(
+                                    &mut b,
+                                    get(*addr_lo, &val_map),
+                                    get(*addr_hi, &val_map),
+                                    off,
+                                );
+                                let aligned = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::BITWISE_AND,
+                                    &[ty_u64, aligned, raw, pt.c_align_mask],
+                                );
+                                let l = pt.emit_pure_lookup(
+                                    &mut b,
+                                    aligned,
+                                    is_uniform,
+                                    bi,
+                                    &mut cur_label,
+                                );
+                                if pred_open.is_none() {
+                                    pt_cache.insert(key, l);
+                                }
+                                l
+                            };
+                            pt.emit_guarded_store_u32(
+                                &mut b,
+                                &mut u32_consts,
+                                lookup,
+                                get(v, &val_map),
+                                &mut cur_label,
+                            );
+                            if pred_open.is_none() && !lookup.fault_emitted {
+                                let mut updated = lookup;
+                                updated.fault_emitted = true;
+                                updated.def_block = bi;
+                                pt_cache.insert(key, updated);
+                            }
+                        }
+                    } else if uses_v1_bda {
                         let lo64 = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, get(*addr_lo, &val_map)]);
                         let hi64 = b.alloc_id();
@@ -4127,7 +4346,68 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     bits,
                     value,
                 } => {
-                    if uses_v1_bda {
+                    if let Some(pt) = pt_decls.as_mut() {
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let off = i64::from(*byte_offset);
+                        let raw_addr = pt.pack_guest_addr(
+                            &mut b,
+                            get(*addr_lo, &val_map),
+                            get(*addr_hi, &val_map),
+                            off,
+                        );
+                        let low32_full = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, low32_full, raw_addr]);
+                        let low32 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, low32, low32_full, pt.c3_u32]);
+                        let sh = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, sh, low32, pt.c3_u32]);
+                        let c_maskbits = get_const_u32(&mut b, &mut u32_consts, (1u32 << *bits) - 1);
+                        let mask = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, mask, c_maskbits, sh]);
+                        let dv = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, dv, get(*value, &val_map), c_maskbits]);
+                        let shifted_val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, shifted_val, dv, sh]);
+                        let key = (cur_half, *addr_lo, *addr_hi, off);
+                        let is_uniform = pt_uniform.contains(addr_lo) && pt_uniform.contains(addr_hi);
+                        let lookup = if let Some(&cached) =
+                            pt_cache.get(&key).filter(|c| pt_dom[bi][c.def_block])
+                        {
+                            cached
+                        } else {
+                            let aligned = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::BITWISE_AND,
+                                &[ty_u64, aligned, raw_addr, pt.c_align_mask],
+                            );
+                            let l = pt.emit_pure_lookup(
+                                &mut b,
+                                aligned,
+                                is_uniform,
+                                bi,
+                                &mut cur_label,
+                            );
+                            if pred_open.is_none() {
+                                pt_cache.insert(key, l);
+                            }
+                            l
+                        };
+                        pt.emit_guarded_store_subword(
+                            &mut b,
+                            &mut u32_consts,
+                            lookup,
+                            mask,
+                            shifted_val,
+                            &mut cur_label,
+                        );
+                        if pred_open.is_none() && !lookup.fault_emitted {
+                            let mut updated = lookup;
+                            updated.fault_emitted = true;
+                            updated.def_block = bi;
+                            pt_cache.insert(key, updated);
+                        }
+                    } else if uses_v1_bda {
                         // byte-granular sub-dword flat store: shift/mask within the containing
                         // aligned dword and merge with the reference's compare-exchange loop
                         // (StoreSubwordInBounds, spirvEmitterMemory.cpp:658-692) because
@@ -5053,9 +5333,59 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     ..
                 } => {
                     // Software BVH traversal node fetch: combines 64-bit node pointer and returns
-                    // 4 child/hit slots (v1: direct PhysicalStorageBuffer load; v0: invalid-node sentinel).
+                    // 4 child/hit slots (v0: inline/hoisted page-table lookup with ~0u missing
+                    // sentinel; v1: direct PhysicalStorageBuffer load).
                     let invalid_node = get_const_u32(&mut b, &mut u32_consts, u32::MAX);
-                    if uses_v1_bda {
+                    if let Some(pt) = pt_decls.as_mut() {
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let key = (cur_half, *node_ptr_lo, *node_ptr_hi, 0i64);
+                        let is_uniform =
+                            pt_uniform.contains(node_ptr_lo) && pt_uniform.contains(node_ptr_hi);
+                        let lookup = if let Some(&cached) =
+                            pt_cache.get(&key).filter(|c| pt_dom[bi][c.def_block])
+                        {
+                            cached
+                        } else {
+                            let raw = pt.pack_guest_addr(
+                                &mut b,
+                                get(*node_ptr_lo, &val_map),
+                                get(*node_ptr_hi, &val_map),
+                                0,
+                            );
+                            let aligned = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::BITWISE_AND,
+                                &[ty_u64, aligned, raw, pt.c_align_mask],
+                            );
+                            let l = pt.emit_pure_lookup(
+                                &mut b,
+                                aligned,
+                                is_uniform,
+                                bi,
+                                &mut cur_label,
+                            );
+                            if pred_open.is_none() {
+                                pt_cache.insert(key, l);
+                            }
+                            l
+                        };
+                        let child0 =
+                            pt.emit_guarded_load_u32(&mut b, lookup, invalid_node, &mut cur_label);
+                        if pred_open.is_none() && !lookup.fault_emitted {
+                            let mut updated = lookup;
+                            updated.fault_emitted = true;
+                            updated.def_block = bi;
+                            pt_cache.insert(key, updated);
+                        }
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::COMPOSITE_CONSTRUCT,
+                            &[ty_v4u32, id, child0, get(*ray_extent, &val_map), invalid_node, invalid_node],
+                        );
+                        id
+                    } else if uses_v1_bda {
                         let lo64 = b.alloc_id();
                         SpirvBuilder::emit_into(
                             &mut b.functions,
@@ -5641,6 +5971,31 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
         if cur_half != 0 {
             std::mem::swap(&mut val_map, &mut val_map_other);
+        }
+        // Emit pre-loop hoisted pure wave-uniform BDA page-table lookups at the end of this
+        // dominating pre-loop block (fault recording stays inside the loop at each use site).
+        if let (Some(pt), Some(keys)) = (pt_decls.as_mut(), pt_hoist_plan.get(&bi)) {
+            let half_count = if halves { 2u8 } else { 1u8 };
+            for h in 0..half_count {
+                let map = if h == 0 { &val_map } else { &val_map_other };
+                for &(lo, hi, off) in keys {
+                    if let (Some(&lo_id), Some(&hi_id)) = (map.get(&lo), map.get(&hi)) {
+                        let key = (h, lo, hi, off);
+                        if pt_cache.get(&key).is_some_and(|c| pt_dom[bi][c.def_block]) {
+                            continue;
+                        }
+                        let raw = pt.pack_guest_addr(&mut b, lo_id, hi_id, off);
+                        let aligned = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.functions,
+                            op::BITWISE_AND,
+                            &[ty_u64, aligned, raw, pt.c_align_mask],
+                        );
+                        let lookup = pt.emit_pure_lookup(&mut b, aligned, true, bi, &mut cur_label);
+                        pt_cache.insert(key, lookup);
+                    }
+                }
+            }
         }
         exit_labels[bi] = cur_label;
         // Structured merge hints & terminator

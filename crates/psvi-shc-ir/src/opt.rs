@@ -51,10 +51,12 @@ pub fn recompute_device_address_access(program: &mut IrProgram) {
     for block in &program.blocks {
         for inst in &block.insts {
             match inst.op {
-                IrOp::DeviceAddrLoad { .. } | IrOp::BvhIntersectRay { .. } => {
+                IrOp::DeviceAddrLoad { .. }
+                | IrOp::DeviceAddrLoadSubword { .. }
+                | IrOp::BvhIntersectRay { .. } => {
                     access = access.merge(DeviceAddressAccess::ReadOnly);
                 }
-                IrOp::DeviceAddrStore { .. } => {
+                IrOp::DeviceAddrStore { .. } | IrOp::DeviceAddrStoreSubword { .. } => {
                     access = access.merge(DeviceAddressAccess::ReadWrite);
                 }
                 _ => {}

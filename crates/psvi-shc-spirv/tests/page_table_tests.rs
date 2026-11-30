@@ -467,6 +467,112 @@ fn v0_bda_loop_invariant_uniform_address_hoists_lookup_out_of_loop() {
         fault_positions.iter().all(|&p| p > loop_merge_pos),
         "fault recording must stay inside loop (after {loop_merge_pos}), got {fault_positions:?}"
     );
+
+    // Execute the hoisted loop shader across 32 lanes:
+    // (a) limit = 0 on an UNMAPPED page: must return 0 and record ZERO fault bits!
+    let ps = m.push_data_start_dword as usize;
+    {
+        let guest_addr = 0x0000_0000_0004_0000u64; // page 16 (unmapped)
+        let mut push = vec![0u32; 32];
+        push[ps] = guest_addr as u32;
+        push[ps + 1] = (guest_addr >> 32) as u32;
+        push[ps + 2] = 0; // limit = 0 iterations
+        push[ps + 3] = 0; // buf_off
+        push[ps + 4] = 256; // buf_size
+        let mut env = SimEnv {
+            push,
+            page_table: HashMap::new(),
+            fault_buf: HashMap::new(),
+            host_mem: HashMap::new(),
+            out_buf: HashMap::new(),
+        };
+        run_wave_spirv(&m.spirv, 32, &mut env);
+        assert_eq!(env.out_buf.get(&0).copied(), Some(0));
+        assert!(
+            env.fault_buf.values().all(|&v| v == 0),
+            "0-iteration loop must not record spurious fault: {:?}",
+            env.fault_buf
+        );
+    }
+    // (b) limit = 3 on a MAPPED page: 2 loads per iteration * 3 iterations = 6 * val
+    {
+        let guest_addr = 0x0000_0000_0004_0010u64; // page 16, off 16
+        let page = ref_page_index(guest_addr).unwrap();
+        let host_base = 0x5000_0000_0000u64;
+        let mut push = vec![0u32; 32];
+        push[ps] = guest_addr as u32;
+        push[ps + 1] = (guest_addr >> 32) as u32;
+        push[ps + 2] = 3; // limit = 3 iterations
+        push[ps + 3] = 0;
+        push[ps + 4] = 256;
+        let mut env = SimEnv {
+            push,
+            page_table: HashMap::from([(page, host_base)]),
+            fault_buf: HashMap::new(),
+            host_mem: HashMap::from([(host_base + 16, 7)]),
+            out_buf: HashMap::new(),
+        };
+        run_wave_spirv(&m.spirv, 32, &mut env);
+        assert_eq!(env.out_buf.get(&0).copied(), Some(42));
+        assert!(env.fault_buf.values().all(|&v| v == 0));
+    }
+    // (c) limit = 2 on an UNMAPPED page: must return 0 AND set the exact fault bit
+    {
+        let guest_addr = 0x0000_0000_0004_4000u64; // page 17 (unmapped)
+        let page = ref_page_index(guest_addr).unwrap();
+        let mut push = vec![0u32; 32];
+        push[ps] = guest_addr as u32;
+        push[ps + 1] = (guest_addr >> 32) as u32;
+        push[ps + 2] = 2; // limit = 2 iterations
+        push[ps + 3] = 0;
+        push[ps + 4] = 256;
+        let mut env = SimEnv {
+            push,
+            page_table: HashMap::new(),
+            fault_buf: HashMap::new(),
+            host_mem: HashMap::new(),
+            out_buf: HashMap::new(),
+        };
+        run_wave_spirv(&m.spirv, 32, &mut env);
+        assert_eq!(env.out_buf.get(&0).copied(), Some(0));
+        let bit = 1u32 << (page & 31);
+        assert_eq!(env.fault_buf.get(&(page >> 5)).copied().unwrap_or(0) & bit, bit);
+    }
+}
+
+/// In fragment (pixel) shaders, lane 0 of a quad may be a helper invocation whose atomics are
+/// discarded by hardware: wave-uniform lookup still hoists the read-only `bda_pagetable` load
+/// with a single `OpGroupNonUniformElect` + `OpGroupNonUniformBroadcastFirst`, while fault
+/// recording runs without a second `Elect` guard.
+#[test]
+fn v0_bda_fragment_uniform_fault_not_gated_by_elect() {
+    let mut ir = IrProgram::new(Stage::Pixel, 0x707, 64);
+    ir.resources.device_address_access = DeviceAddressAccess::ReadOnly;
+    let bb = ir.add_block();
+    let lo = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(0));
+    let hi = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::GetUserData(1));
+    let v = ir.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Uniform,
+        IrOp::DeviceAddrLoad { addr_lo: lo, addr_hi: hi, byte_offset: 0, count: 1 },
+    );
+    let vf = ir.emit(bb, IrType::F32, Uniformity::Uniform, IrOp::BitcastU32ToF32(v));
+    ir.emit(
+        bb,
+        IrType::Void,
+        Uniformity::Varying,
+        IrOp::ExportColor { target: 0, values: [vf, vf, vf, vf], en: 0xf, compr: false },
+    );
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    spirv_val(&m.spirv, "v0_bda_fragment_uniform");
+    let ins = parse_insts(&m.spirv);
+    assert_eq!(ins.iter().filter(|(op, _)| *op == OP_FUNCTION_CALL).count(), 0);
+    // Exactly 1 Elect (for the page-table load) and 1 BroadcastFirst; no second Elect on fault
+    assert_eq!(ins.iter().filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_ELECT).count(), 1);
+    assert_eq!(ins.iter().filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST).count(), 1);
+    assert_eq!(ins.iter().filter(|(op, _)| *op == OP_ATOMIC_OR).count(), 1);
 }
 
 /// V0 stores (`DeviceAddrStore`, `DeviceAddrStoreSubword`) and subword loads
@@ -1181,8 +1287,17 @@ fn run_wave_spirv(words: &[u32], lanes: usize, env: &mut SimEnv) {
                         vals[l].insert(a[1], SVal::Bool(b));
                     }
                 }
-                OP_COMPOSITE_CONSTRUCT | OP_COMPOSITE_EXTRACT => {
-                    // Not exercised by the BDA load/store sim shaders below
+                OP_COMPOSITE_CONSTRUCT => {}
+                OP_COMPOSITE_EXTRACT => {
+                    for &l in &group {
+                        let comp = a[3];
+                        let v = if comp == 0 {
+                            vals[l][&a[2]]
+                        } else {
+                            SVal::U32(0)
+                        };
+                        vals[l].insert(a[1], v);
+                    }
                 }
                 OP_BRANCH => {
                     for &l in &group {
