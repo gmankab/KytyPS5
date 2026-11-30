@@ -571,8 +571,8 @@ impl Programs {
         match self.store.info() {
             Ok(i) if i.module_count == 0 => n.push(format!(
                 "WARNING: the shader store {file} holds no modules ({} bytes; a translator change resets it). \
-                 Only the reference renderer (--shader-cache) fills it; until then every program is {} \
-                 and ops without a module are refused (no_module= / no_program= on the PSVI-RENDER line).",
+                 Every program is {}; until a program's translation is done its ops are refused \
+                 (no_module= / no_program= on the PSVI-RENDER line).",
                 i.file_size,
                 if self.live_translate && self.live.store_sink().is_some() {
                     "translated live (slow first sights) and appended to the store for the next run"
