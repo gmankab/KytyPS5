@@ -42,17 +42,22 @@ fn main() {
         summary(&recipes, &store, &list);
         return;
     }
-    let (Some(recipes), Some(module)) = (arg("--recipes"), arg("--module")) else {
-        eprintln!("usage: shc-ir --recipes <file> --module <id> [--raw] [--all] [--depth N] | --recipes R --store S --modules FILE");
+    // --hash <guest shader hash> picks the first recipe of that shader instead of a module id.
+    let (Some(recipes), Some(module)) = (arg("--recipes"), arg("--module").or_else(|| arg("--hash"))) else {
+        eprintln!("usage: shc-ir --recipes <file> (--module <id> | --hash <shader hash>) [--asm] [--raw] [--all] [--depth N] | --recipes R --store S --modules FILE");
         std::process::exit(2);
     };
-    let want = u64::from_str_radix(module.trim_start_matches("0x"), 16).expect("module id");
+    let by_hash = arg("--module").is_none();
+    let want = u64::from_str_radix(module.trim_start_matches("0x"), 16).expect("module id or shader hash");
     let depth: u32 = arg("--depth").and_then(|d| d.parse().ok()).unwrap_or(4);
     let raw = a.iter().any(|x| x == "--raw");
     psvi_shader::init(true, true).ok();
     let rec = psvi_shader::Recipes::open(Path::new(&recipes)).expect("open recipes");
     let info = rec.info().expect("recipes info");
-    let Some(r) = (0..info.variant_count).filter_map(|i| rec.get(i).ok()).find(|r| r.module_id == want) else {
+    let Some(r) = (0..info.variant_count)
+        .filter_map(|i| rec.get(i).ok())
+        .find(|r| if by_hash { r.key.hash == want } else { r.module_id == want })
+    else {
         eprintln!("module not in the recipes");
         std::process::exit(1);
     };
