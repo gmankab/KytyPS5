@@ -393,23 +393,27 @@ impl<'c> DeviceHalf<'c> {
 
     /// The page faults since the last call ([`super::faults`]): guest pages the translated
     /// shaders read by device address without a page-table entry (they read zeros), and heap
-    /// rows. Scans the host-visible fault bitmap and clears the set bits; the caller waited for
-    /// the submitted work. Nothing is scanned when no unit bound the page table since the last
-    /// call. `None` without a page table (no op used one yet) or when the bitmap cannot be read.
+    /// rows. Scans the host-visible fault bitmap in place and clears the 8-byte words that held a
+    /// set bit. Nothing is scanned when no unit bound the page table since the last call (the
+    /// shaders keep no summary, so a scan reads the whole bitmap: about a millisecond, see
+    /// `faults::scan_sparse`). `None` without a page table (no op used one yet) or when the
+    /// bitmap cannot be read.
+    ///
+    /// The caller need not wait for the submitted work (a live host scans at a frame change,
+    /// with units still running). The clear is not atomic against a running shader: a bit set
+    /// in a word between its read here and its clear is lost, and a bit set after the scan
+    /// passed is found by the next one. A lost bit is not an error: the page still has no
+    /// entry, so its next read faults again and it is entered one scan later.
     pub fn take_page_faults(&mut self) -> Option<super::faults::PageFaults> {
         let pt = self.page_table.as_mut()?;
         let mut out = super::faults::PageFaults::default();
         if !std::mem::take(&mut self.faults_pending) {
             return Some(out);
         }
-        let (mut o, chunk) = (0u64, 1u64 << 20);
-        while o < pt.fault_bytes {
-            let len = chunk.min(pt.fault_bytes - o);
-            let b = pt.faults.read(o, len).ok()?;
-            if super::faults::scan_bitmap(&b, o * 8, &PT, &mut out) {
-                pt.faults.write(o, &vec![0u8; len as usize]).ok()?;
-            }
-            o += len;
+        let mut set = Vec::new();
+        super::faults::scan_sparse(pt.faults.mapped(0, pt.fault_bytes).ok()?, &PT, &mut out, &mut set);
+        for o in set {
+            pt.faults.write(o, &[0u8; 8]).ok()?;
         }
         Some(out)
     }

@@ -15,8 +15,9 @@
 //! work recorded afterwards, in practice from the next frame on. Buffers leave again through the
 //! cache's LRU collection (and fault back in).
 //!
-//! Here: [`scan_bitmap`] reads the bits (the host scans the mapped bitmap; no GPU compaction, no
-//! per-scan limit), [`FaultPages`] remembers the pages guest memory maps, and the renderer
+//! Here: [`scan_sparse`] reads the bits (the host scans the mapped bitmap in place, skipping
+//! clear 4 KiB blocks; no GPU compaction, no per-scan limit; the shaders keep no summary of the
+//! bitmap, so every scan looks at all of it), [`FaultPages`] remembers the pages guest memory maps, and the renderer
 //! enters them into the arena (`Renderer::enter_fault_pages`), whose extents the page table
 //! shows. Differences from the reference, on purpose:
 //! - A page guest memory does not map is not entered (counted; it is looked at again when it
@@ -73,6 +74,30 @@ pub fn scan_bitmap(bytes: &[u8], first_bit: u64, layout: &PageTableLayout, out: 
         }
     }
     any
+}
+
+/// Scans a whole fault bitmap (`bytes` starts at bitmap bit 0; a multiple of 8 bytes) into
+/// `out` and appends the byte offsets of the 8-byte words that hold a set bit to `set` (the
+/// caller clears exactly those). Clear 4 KiB blocks cost one pass of ORs: the reference layout's
+/// 14.7 MB with a few thousand set bits take about a millisecond.
+pub fn scan_sparse(bytes: &[u8], layout: &PageTableLayout, out: &mut PageFaults, set: &mut Vec<u64>) {
+    const BLOCK: usize = 4096;
+    for (bi, block) in bytes.chunks(BLOCK).enumerate() {
+        let mut acc = 0u64;
+        let mut it = block.chunks_exact(8);
+        for q in &mut it {
+            acc |= u64::from_ne_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]]);
+        }
+        if acc == 0 && it.remainder().iter().all(|b| *b == 0) {
+            continue;
+        }
+        for (qi, q) in block.chunks(8).enumerate() {
+            let o = (bi * BLOCK + qi * 8) as u64;
+            if scan_bitmap(q, o * 8, layout, out) {
+                set.push(o);
+            }
+        }
+    }
 }
 
 /// Runs of consecutive pages as (address, bytes). `pages` ascending.
@@ -210,6 +235,10 @@ impl FaultPages {
                 continue;
             };
             let (a, n) = (p + lo, hi + 4096 - lo);
+            // A page of a mapping's edge: the arena holds its readable part.
+            if n < self.page && held(a, n) {
+                continue;
+            }
             match out.last_mut() {
                 Some((b, m)) if *b + *m == a => *m += n,
                 _ => out.push((a, n)),
@@ -315,5 +344,50 @@ mod tests {
         assert_eq!(r, vec![(0x4000, 0xc000), (0x2_0000, 0x4000)]);
         // Everything held (the steady state): nothing to do.
         assert!(fp.missing_ranges(|_, _| true, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_partly_mapped_page_the_arena_holds_over_its_readable_part_is_not_missing() {
+        let mut fp = FaultPages::new(&L, DEFAULT_CAP_BYTES);
+        let readable = |a: u64| (0x9000..0xc000).contains(&a);
+        fp.admit(&[0x8000], readable);
+        // The arena cannot hold the whole page (0x8000..0x9000 is unmapped), it holds 0x9000+0x3000.
+        let held = |a: u64, n: u64| a == 0x9000 && n == 0x3000;
+        assert!(fp.missing_ranges(held, readable).is_empty());
+        assert_eq!(fp.missing_ranges(|_, _| false, readable), vec![(0x9000, 0x3000)]);
+    }
+
+    #[test]
+    fn sparse_scan_equals_the_plain_scan_and_names_the_words_to_clear() {
+        let n = L.fault_bitmap_bytes() as usize;
+        let (low, ext) = (L.page_index(0x10_4ae0_0000).unwrap(), L.page_index(0x804_31d8_8000).unwrap());
+        // Two bits in one word, a block's first and last bit, the last bit of the bitmap.
+        let bits = [low, low + 1, ext, 4096 * 8 * 7, 4096 * 8 * 8 - 1, n as u64 * 8 - 1];
+        let mut bytes = bitmap_with(&bits, n);
+        let (mut plain, mut sparse, mut set) = (PageFaults::default(), PageFaults::default(), Vec::new());
+        scan_bitmap(&bytes, 0, &L, &mut plain);
+        let t = std::time::Instant::now();
+        scan_sparse(&bytes, &L, &mut sparse, &mut set);
+        let first = t.elapsed();
+        assert_eq!(plain, sparse);
+        assert_eq!(plain.pages.len() + plain.heap_rows.len(), bits.len());
+        assert_eq!(set.len(), bits.len() - 1, "one entry per 8-byte word");
+        assert!(set.iter().all(|o| o % 8 == 0));
+        // Clearing the named words leaves a clean bitmap.
+        for &o in &set {
+            bytes[o as usize..o as usize + 8].fill(0);
+        }
+        assert!(bytes.iter().all(|b| *b == 0));
+        let (mut again, mut set2) = (PageFaults::default(), Vec::new());
+        let t = std::time::Instant::now();
+        scan_sparse(&bytes, &L, &mut again, &mut set2);
+        assert!(again.is_empty() && set2.is_empty());
+        eprintln!(
+            "scan_sparse of {:.1} MB: {:.2} ms with {} bits, {:.2} ms clean",
+            n as f64 / 1e6,
+            first.as_secs_f64() * 1e3,
+            bits.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
 }
