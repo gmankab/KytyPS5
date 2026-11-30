@@ -81,10 +81,13 @@ pub struct EmitJob {
     pub key: psvi_shader::ProgramKey,
 }
 
+/// The emission of one call program ([`emit`]; tests put a stand-in here).
+pub type Emitter = fn(&EmitJob) -> Result<(BindFacts, LiveSpirv), String>;
+
 /// Work for the emission workers.
 enum Job {
     /// Emit a call program, then check it (`spirv-val` into the directory, when set).
-    Emit(Box<EmitJob>, Option<std::path::PathBuf>),
+    Emit(Box<EmitJob>, Option<std::path::PathBuf>, Emitter),
     /// Check a module resolve translated live (already emitted) in the directory.
     Validate(Box<Emitted>, std::path::PathBuf),
     /// Check a call program an earlier run emitted (side file): the id formula over its
@@ -106,7 +109,7 @@ pub enum Origin {
 impl Job {
     fn id(&self) -> u64 {
         match self {
-            Job::Emit(j, _) => j.id,
+            Job::Emit(j, _, _) => j.id,
             Job::Validate(e, _) => e.id,
             Job::Prewarm(r, _) => r.id(),
         }
@@ -138,7 +141,7 @@ impl Job {
                     origin: Origin::Prewarm,
                 }
             }
-            Job::Emit(job, dump) => {
+            Job::Emit(job, dump, emit) => {
                 let t = Instant::now();
                 let request = Arc::new(TranslateRequest {
                     module_id: job.id,
@@ -273,6 +276,15 @@ pub struct CallStats {
     pub prewarmed: u64,
     pub prewarm_failed: u64,
     pub emitted_live: u64,
+    /// Emissions requested when the segment is resolved, before any refusal or deferral
+    /// decision ([`CallPrograms::unseen`] / [`CallPrograms::request_early`]), and the part of
+    /// them whose op was already flagged to be refused or deferred (GPU-dependent walk, safe
+    /// lane, refused up front): before, such modules were never emitted (emission started
+    /// only when an op reached lowering), so their ops' page-table writes stayed unbounded.
+    pub requested_early: u64,
+    pub requested_for_refused: u64,
+    /// Early requests whose preparation failed (left to the op's own lowering).
+    pub early_failed: u64,
     pub examples: Vec<String>,
 }
 
@@ -296,6 +308,10 @@ pub struct CallPrograms {
     /// Emitted modules are written here as `<id>.spv` and must pass `spirv-val` before any
     /// op may use them (GPU rule: a module kind that never ran is checked first).
     pub dump: Option<std::path::PathBuf>,
+    /// Modules whose early request could not be prepared (no retry from the segment scan; the
+    /// op's own lowering still tries, and its failure is the one that refuses ops).
+    early_failed: HashSet<u64>,
+    emitter: Emitter,
 }
 
 /// `spirv-val --target-env vulkan1.3` over `words` (written to `dir/<id>.spv`): Err with its
@@ -359,6 +375,47 @@ impl CallPrograms {
             requests: Arc::new(Mutex::new(HashMap::new())),
             stats: CallStats::default(),
             dump: None,
+            early_failed: HashSet::new(),
+            emitter: emit,
+        }
+    }
+
+    /// The call-program modules (slot, module id) of an op's stages that were never requested,
+    /// loaded or seen by an early request, each once.
+    pub fn unseen(&self, stages: impl IntoIterator<Item = (u8, u64)>) -> Vec<(u8, u64)> {
+        let mut out: Vec<(u8, u64)> = Vec::new();
+        for (slot, id) in stages {
+            if self.state.contains_key(&id)
+                || self.early_failed.contains(&id)
+                || out.iter().any(|&(_, o)| o == id)
+            {
+                continue;
+            }
+            out.push((slot, id));
+        }
+        out
+    }
+
+    /// An emission requested when the segment is resolved (`for_refused`: the op is already
+    /// flagged to be refused or deferred), at the priority of a live request. A preparation
+    /// that failed is remembered only here (not `Failed`): the op's own lowering may still
+    /// emit the module from its own walk.
+    pub fn request_early(&mut self, id: u64, prepared: Result<EmitJob, String>, for_refused: bool) {
+        match prepared {
+            Ok(job) => {
+                self.stats.requested_early += 1;
+                if for_refused {
+                    self.stats.requested_for_refused += 1;
+                }
+                self.submit(job);
+            }
+            Err(e) => {
+                self.stats.early_failed += 1;
+                if self.stats.examples.len() < 12 {
+                    self.stats.examples.push(format!("{id:016x}: early: {e}"));
+                }
+                self.early_failed.insert(id);
+            }
         }
     }
 
@@ -367,7 +424,7 @@ impl CallPrograms {
         self.stats.jobs += 1;
         let id = job.id;
         let dump = self.dump.clone();
-        self.queue(id, Job::Emit(Box::new(job), dump));
+        self.queue(id, Job::Emit(Box::new(job), dump, self.emitter));
     }
 
     fn queue(&mut self, id: u64, job: Job) {
@@ -880,6 +937,96 @@ mod tests {
         // Nothing loaded is appended again.
         drop(calls);
         assert_eq!(psvi_compile::callpersist::read(&path, 9).entries.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Stand-in for the translator's emission: a module with the job's id whose facts say it
+    /// writes no addresses.
+    fn fake_emit(job: &EmitJob) -> Result<(BindFacts, LiveSpirv), String> {
+        let e = checked(job.id, vec![0x0723_0203, 0x0001_0600, 0, 64, 0]);
+        let (mut bind, (spirv, mut facts)) = e.result?;
+        bind.module_id = job.id;
+        bind.has_address_writes = false;
+        facts.module_id = job.id;
+        Ok((bind, (spirv, facts)))
+    }
+
+    fn job(id: u64) -> EmitJob {
+        EmitJob {
+            id,
+            stage: 5,
+            code: vec![0xbf81_0000; 4],
+            input_info: Vec::new(),
+            user_data: vec![0; 16],
+            wave_size: 64,
+            code_hash: 0x55,
+            static_state: vec![0; 4],
+            function_code: vec![0xbf81_0000; 8],
+            specialization: Vec::new(),
+            window: (2, 18),
+            profile: psvi_shader::default_profile(),
+            key: psvi_shader::ProgramKey {
+                stage: 5,
+                user_data_count: 16,
+                hash: 0x55,
+                static_state: vec![0; 4],
+            },
+        }
+    }
+
+    /// An op refused or deferred before lowering: its call-link stage's module is requested at
+    /// the segment scan (counted for refused ops), emitted on the workers, its facts reach the
+    /// renderer, and it goes to the side file, whose next run knows the facts at start. Each
+    /// module is requested once (two stages with the same id, a second sight, a pending or a
+    /// ready module); a failed preparation is not retried by the scan and does not mark the
+    /// module failed for the op's own lowering.
+    #[test]
+    fn refused_op_requests_its_call_program_once() {
+        let dir = std::env::temp_dir().join(format!("psvi-callprog-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = psvi_compile::callpersist::path(&dir, 7);
+        let (id, other, bad) = (0x0abc_0000_0000_0001u64, 0x0abc_0000_0000_0002u64, 0x0abc_0000_0000_0003u64);
+        let mut calls = CallPrograms::new(1, CallTranslator::default());
+        calls.emitter = fake_emit;
+        assert!(calls.load(&path, 7).0.is_empty());
+        // The refused op: two stages naming `id`, one naming `other`.
+        let need = calls.unseen([(0u8, id), (1, id), (2, other)]);
+        assert_eq!(need, vec![(0, id), (2, other)]);
+        calls.request_early(id, Ok(job(id)), true);
+        calls.request_early(other, Ok(job(other)), false);
+        assert!(matches!(calls.state.get(&id), Some(CallState::Pending)));
+        // Dedupe: a later sight while pending requests nothing.
+        assert!(calls.unseen([(0u8, id), (2, other)]).is_empty());
+        assert_eq!(
+            (calls.stats.jobs, calls.stats.requested_early, calls.stats.requested_for_refused),
+            (2, 2, 1)
+        );
+        let t = Instant::now();
+        let mut facts: HashMap<u64, BindFacts> = HashMap::new();
+        while calls.state.values().any(|s| matches!(s, CallState::Pending)) {
+            assert!(t.elapsed().as_secs() < 30, "emission never finished");
+            facts.extend(calls.poll());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(facts.get(&id).map(|f| f.has_address_writes), Some(false));
+        assert!(matches!(calls.state.get(&id), Some(CallState::Ready)));
+        assert!(calls.unseen([(0u8, id)]).is_empty(), "ready: never requested again");
+        assert_eq!(calls.stats.emitted_live, 2);
+        // A failed preparation: not retried by the scan, the op's lowering may still emit it.
+        calls.request_early(bad, Err("no walk result".into()), true);
+        assert!(calls.unseen([(0u8, bad)]).is_empty());
+        assert!(!calls.state.contains_key(&bad));
+        assert_eq!((calls.stats.early_failed, calls.stats.requested_for_refused), (1, 1));
+        // Next run: the facts are known at start.
+        drop(calls);
+        let mut next = CallPrograms::new(1, CallTranslator::default());
+        let (keys, _) = next.load(&path, 7);
+        assert_eq!(keys.len(), 2);
+        let early: HashMap<u64, BindFacts> = next.poll().into_iter().collect();
+        assert_eq!(early.get(&id).map(|f| f.has_address_writes), Some(false));
+        assert!(next.unseen([(0u8, id), (1, other)]).is_empty(), "loaded: not requested again");
+        drop(next);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

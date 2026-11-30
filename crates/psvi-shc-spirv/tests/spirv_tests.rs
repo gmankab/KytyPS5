@@ -750,10 +750,12 @@ fn refuses_msaa_3d_dref_and_3d_gather() {
         let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, depth);
         let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
         if gather {
-            ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageGather4 { image: img, sampler: smp, coords: vec![c, c, c], component: 0, dref: None, offset: None, lod: None });
+            ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageGather4 { image: img, sampler: smp, coords: vec![c, c, c], component: 0, dref: None, offset: None, lod: None,
+                horizontal: false,});
         } else {
             let dref = if with_dref { Some(c) } else { None };
-            ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref, offset: None, grad: vec![] });
+            ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref, offset: None, grad: vec![],
+                clamp: None,});
         }
         ir
     };
@@ -793,7 +795,8 @@ fn image_uscaled_conversion_scales_and_swizzles() {
         let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
         let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
         let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
-        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
         ir.specialization = Some(Specialization {
             images: vec![ImageSpec { numeric_class: 1, dimension: 3, conversion_format: conversion, shader_swizzle: swizzle, ..ImageSpec::default() }],
             ..Specialization::default()
@@ -947,7 +950,8 @@ fn image_srgb_decode_pow_curve() {
         let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
         let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
         let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
-        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
         ir.specialization = Some(Specialization {
             images: vec![ImageSpec { numeric_class: 1, dimension: 3, srgb_decode: srgb, ..ImageSpec::default() }],
             ..Specialization::default()
@@ -1015,7 +1019,8 @@ fn image_packed_unorm_sample_filters_by_hand() {
         let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
         let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
         let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
-        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
         ir.specialization = Some(Specialization {
             images: vec![ImageSpec { numeric_class: 1, dimension: 3, conversion_format: conversion, shader_swizzle: 0xfac, ..ImageSpec::default() }],
             ..Specialization::default()
@@ -1062,7 +1067,8 @@ fn storage_image_also_sampled_binds_two_resources() {
     let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
     let one = ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(0x3f80_0000));
     ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::ImageStore { image: img_w, coords: vec![c, c], lod: None, values: vec![one, one, one, one] });
-    let rd = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img_r, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+    let rd = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img_r, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
     ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::ImageStore { image: img_w, coords: vec![c, c], lod: None, values: vec![rd] });
     psvi_shc_ir::merge_equivalent_resources(&mut ir);
     psvi_shc_ir::compact_resources(&mut ir);
@@ -1609,7 +1615,8 @@ fn image_d16_pack_and_unpack() {
     // -- float texture, dmask 0b1101 (dense channels 0,2,3): PackHalf2x16 pairs, lanes
     // extracted in dense order --
     let (mut ir, bb, img, smp, c) = prog(psvi_shc_spirv::images::numeric::FLOAT);
-    let res = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+    let res = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![],
+            clamp: None,});
     ir.emit(bb, IrType::Vec4U32, Uniformity::Varying, IrOp::PackImageD16 { source: res, image: img, dmask: 0xd, component_count: 3 });
     let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
@@ -1630,7 +1637,8 @@ fn image_d16_pack_and_unpack() {
     assert_eq!(lane_channel(&ops, pair1[2]), 3, "comp2 is dense channel 3");
     // -- integer texture: mask/or, no pack-half anywhere --
     let (mut ir, bb, img, smp, c) = prog(psvi_shc_spirv::images::numeric::UINT);
-    let res = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+    let res = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![],
+            clamp: None,});
     ir.emit(bb, IrType::Vec4U32, Uniformity::Varying, IrOp::PackImageD16 { source: res, image: img, dmask: 0x3, component_count: 2 });
     let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
@@ -1669,4 +1677,97 @@ fn image_d16_pack_and_unpack() {
     assert!(!exts.is_empty(), "lane extraction is a bitfield extract");
     let mut ev = Eval::new(&m.spirv, 0);
     assert_eq!(ev.v(exts[0][1]), 0x1234, "integer lane passes through raw");
+}
+#[test]
+fn sample_lod_clamp_and_horizontal_gather() {
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+
+    let ops = |spirv: &[u32]| -> Vec<(u16, Vec<u32>)> {
+        let mut out = Vec::new();
+        let mut i = 5;
+        while i < spirv.len() {
+            let word = spirv[i];
+            let wc = (word >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            out.push((word as u16, spirv[i + 1..(i + wc).min(spirv.len())].to_vec()));
+            i += wc;
+        }
+        out
+    };
+    let prog = |clamped: bool, lod: bool, stage: Stage| {
+        let mut ir = IrProgram::new(stage, 0x7b, 64);
+        let bb = ir.add_block();
+        let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+        let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+        let cl = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0x3f00_0000));
+        ir.emit(
+            bb,
+            IrType::Vec4F32,
+            Uniformity::Varying,
+            IrOp::ImageSample {
+                image: img,
+                sampler: smp,
+                coords: vec![c, c],
+                lod: if lod { Some(c) } else { None },
+                bias: None,
+                dref: None,
+                offset: None,
+                grad: vec![],
+                clamp: if clamped { Some(cl) } else { None },
+            },
+        );
+        ir
+    };
+    const OP_CAPABILITY: u16 = 17;
+    const OP_EXT_INST: u16 = 12;
+    const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+
+    // explicit lod + clamp: folded FMax, no MinLod operand bit, no sample-flag gap
+    let m = emit_spirv(&prog(true, true, Stage::Compute), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let list = ops(&m.spirv);
+    assert!(!m.gaps.iter().any(|g| g.contains("sample flag")), "{:?}", m.gaps);
+    assert!(list.iter().any(|(o, _)| *o == OP_EXT_INST), "folded FMax missing");
+    let sample = list.iter().find(|(o, _)| *o == OP_IMAGE_SAMPLE_EXPLICIT_LOD).expect("explicit sample");
+    let mask = sample.1.get(4).copied().unwrap_or(0);
+    assert_eq!(mask & 0x80, 0, "MinLod on an explicit sample");
+
+    // implicit pixel sample + clamp: MinLod operand + capability
+    let m = emit_spirv(&prog(true, false, Stage::Pixel), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let list = ops(&m.spirv);
+    assert!(list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&40)), "MinLod capability missing");
+    let sample = list.iter().find(|(o, _)| *o == OP_IMAGE_SAMPLE_IMPLICIT_LOD).expect("implicit sample");
+    let mask = sample.1.get(4).copied().unwrap_or(0);
+    assert_ne!(mask & 0x80, 0, "MinLod operand missing");
+
+    // no clamp: no capability, no MinLod
+    let m = emit_spirv(&prog(false, false, Stage::Pixel), &HostProfile::default()).unwrap();
+    let list = ops(&m.spirv);
+    assert!(!list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&40)));
+
+    // horizontal gather: ConstOffsets operand + extended-gather capability
+    let mut ir = IrProgram::new(Stage::Pixel, 0x7c, 64);
+    let bb = ir.add_block();
+    let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+    let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
+    let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+    ir.emit(
+        bb,
+        IrType::Vec4F32,
+        Uniformity::Varying,
+        IrOp::ImageGather4 { image: img, sampler: smp, coords: vec![c, c], component: 0, dref: None, offset: None, lod: None, horizontal: true },
+    );
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let list = ops(&m.spirv);
+    assert!(list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&24)), "ImageGatherExtended capability missing");
+    const OP_IMAGE_GATHER: u16 = 96;
+    let gather = list.iter().find(|(o, _)| *o == OP_IMAGE_GATHER).expect("gather");
+    let mask = gather.1.get(5).copied().unwrap_or(0);
+    assert_ne!(mask & 0x20, 0, "ConstOffsets operand missing");
 }
