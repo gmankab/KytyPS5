@@ -575,6 +575,38 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         gaps.insert(g.into());
     }
 
+    // Vulkan has no sampling of multisampled images, no depth comparison with a 3D image and
+    // no 3D gather: refuse them instead of emitting invalid SPIR-V, as the reference does
+    // (spirvEmitterImage.cpp:1166-1188). The indirect candidates of a heap root count too:
+    // any of them can be the one the dispatch selects.
+    let image_facts = |resource: u32| -> Option<(u32, bool)> {
+        // (reference-numbered dimension, depth-compare) of the direct slot or a candidate
+        if let Some(Ok(s)) = imgs.slots.get(resource as usize) {
+            return Some((s.dimension, s.depth));
+        }
+        ir.resources.images.get(resource as usize).map(|img| (images::ref_dimension(img.dimension), img.is_depth_compare))
+    };
+    for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+        let (image, gather, dref) = match &i.op {
+            IrOp::ImageSample { image, dref, .. } => (image.0, false, dref.is_some()),
+            IrOp::ImageGather4 { image, .. } => (image.0, true, false),
+            _ => continue,
+        };
+        let mut facts: Vec<(u32, bool)> = image_facts(image).into_iter().collect();
+        if let Some(ind) = ir.resources.images.get(image as usize).and_then(|img| img.indirect.as_ref()) {
+            facts.extend(ind.indirect_resources.iter().map(|c| (c.dimension, c.depth_compare)));
+        }
+        let msaa = facts.iter().any(|&(d, _)| d == images::dim::D2_MSAA || d == images::dim::D2_MSAA_ARRAY);
+        let volume = facts.iter().any(|&(d, _)| d == images::dim::D3);
+        if msaa {
+            return Err(SafeReason::SpirvEmit("samples a multisampled image".into()));
+        }
+        if volume && (gather || dref) {
+            let what = if gather { "gathers from a 3D image" } else { "uses depth comparison with a 3D image" };
+            return Err(SafeReason::SpirvEmit(what.into()));
+        }
+    }
+
     // Image heap declarations (set 1, binding 0)
     let heap = heap::HeapDecls::declare(
         &mut b,
