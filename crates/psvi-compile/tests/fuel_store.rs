@@ -47,6 +47,7 @@ fn every_store_module_is_bounded_after_the_pass() {
     let (mut bound_max, mut bound_id) = (0u64, 0u64);
     let mut bound_stage = [0u64; 16];
     let mut applied_refused = 0u32;
+    let mut nested = 0u32;
     let mut by_stage = [[0u32; 2]; 16];
     let mut refused: Vec<(u64, FuelError)> = Vec::new();
     let mut unverified: Vec<(u64, FuelError)> = Vec::new();
@@ -131,6 +132,7 @@ fn every_store_module_is_bounded_after_the_pass() {
                         );
                         fueled += v.fueled;
                         in_header += v.exit_in_header;
+                        nested += v.nested_exit;
                     }
                     Err(e) => unverified.push((r.module_id, e)),
                 }
@@ -146,7 +148,7 @@ fn every_store_module_is_bounded_after_the_pass() {
         }
     }
     eprintln!(
-        "fuel proof over {}: {modules} modules, {with_loops} with loops, {loops} loops: {fueled} carry the cap {cap} ({in_header} test in the header), {unreachable} unreachable; most loops in a module {loops_max}, most functions {functions_max}; {grown} words added; refused by the pass {}, failed the proof {}",
+        "fuel proof over {}: {modules} modules, {with_loops} with loops, {loops} loops: {fueled} carry the cap {cap} ({in_header} test in the header, {nested} exit inside selections), {unreachable} unreachable; most loops in a module {loops_max}, most functions {functions_max}; {grown} words added; refused by the pass {}, failed the proof {}",
         dir.display(),
         refused.len(),
         unverified.len()
