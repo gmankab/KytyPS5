@@ -1074,3 +1074,33 @@ fn flat_subword_memory_ops_translate() {
         assert_eq!(narrows, 1, "{opcode:?}: the lane is narrowed before the store");
     }
 }
+
+/// shc-ds-mskor: DS_MSKOR_B32 is a shared MaskedOr atomic with the mask in the compare slot.
+#[test]
+fn ds_mskor_translates_to_masked_or() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    use psvi_shc_ir::AtomicOp;
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let mut i = Instruction::default();
+    i.opcode = Opcode::DsMskorB32;
+    i.family = psvi_shc_decode::Family::Ds;
+    i.dst = vgpr(10);
+    i.src0 = vgpr(1);
+    i.src1 = vgpr(2);
+    i.src2 = vgpr(3);
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program { instructions: vec![i, end], decoded_words: 8, has_swap_pc: false };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0x1c, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    let n = ops.iter().filter(|o| matches!(o, IrOp::SharedAtomic { op: AtomicOp::MaskedOr, compare: Some(_), .. })).count();
+    assert_eq!(n, 1, "one masked-or with the mask in the compare slot");
+}

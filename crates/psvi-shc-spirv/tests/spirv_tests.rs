@@ -2099,3 +2099,25 @@ fn flat_subword_memory_ops_lower_v1_bda() {
     assert_eq!(count(230), 2, "one compare-exchange per store");
     assert_eq!(count(225), 2, "one memory barrier per store");
 }
+
+/// DS_MSKOR_B32 lowers as a compare-exchange loop computing (old & ~mask) | value
+/// (EmitSharedAtomicMaskedOr32, spirvEmitterMemory.cpp:2382-2389).
+#[test]
+fn lds_mskor_is_a_cas_loop() {
+    use psvi_shc_ir::{AtomicOp, IrOp, IrProgram, IrType, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x51, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_shared_memory = true;
+    ir.resources.shared_memory_bytes = 256;
+    let bb = ir.add_block();
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset: off, op: AtomicOp::MaskedOr, value: one, compare: Some(one) });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    assert!(is.iter().any(|(op, _)| *op == 230), "compare-exchange loop");
+    assert!(is.iter().any(|(op, _)| *op == 249), "the loop-merge of the retry loop");
+    let nots = is.iter().filter(|(op, _)| *op == 200).count();
+    assert!(nots >= 1, "the inverted mask");
+}
