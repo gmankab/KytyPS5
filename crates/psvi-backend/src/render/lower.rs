@@ -1130,6 +1130,14 @@ pub fn descriptor_insane(v: &[u32; 4], range: &psvi_ir::resolved::GuestRange, me
         return Some(format!("V# {v:08x?}: {extent:#x} bytes (stride {stride} x {records} records)"));
     }
     if base.saturating_add(extent.min(range.bytes)) > (1u64 << 48) {
+        // The title's absent buffer: base at the top of the address space (all ones), one
+        // record; no guest memory is mapped there, so the binding is null (reads zero, drops
+        // writes; `psvi_record::bind` clamps a binding to readable memory), as the reference
+        // binds a buffer it finds no memory for. A wrapping extent from a mapped base stays
+        // refused (a corrupt descriptor).
+        if mem.readable_len(range.address, 1) == 0 && mem.readable_len(base, 1) == 0 {
+            return None;
+        }
         return Some(format!("V# {v:08x?}: extent wraps the address space"));
     }
     if mem.readable_len(range.address, 1) == 0 {
@@ -5969,6 +5977,13 @@ mod tests {
         assert!(descriptor_insane(&[0x2000, 16 << 16, u32::MAX, 0], &g, &Mem).is_none());
         assert!(descriptor_insane(&[0, 0, 0, 0], &GuestRange { address: 0, bytes: 0 }, &Mem).is_none());
         assert!(descriptor_insane(&[0x2000, 0, 256, 0], &g, &Mem).is_none());
+        // The absent-buffer V# of the world run (op 68202): base all ones, stride 0x3fff, one
+        // record. Nothing is mapped there: a null binding, not a refusal.
+        let v = [u32::MAX, u32::MAX, 1, 0x0001_6204];
+        let g = GuestRange { address: 0xffff_ffff_ffff, bytes: 0x3fff };
+        assert!(descriptor_insane(&v, &g, &Mem2(0x100_0000_0000)).is_none());
+        // The same wrap from a mapped base is a corrupt descriptor.
+        assert!(descriptor_insane(&v, &g, &Mem).is_some());
         // The guard off: the same op lowers.
         let mut l = Lowering::new(LowerConfig::default());
         l.descriptor_guard = false;
