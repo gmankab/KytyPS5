@@ -108,6 +108,9 @@ pub struct StageCounters {
     /// Indirect dispatches whose arguments read zero on the CPU but may be GPU-written: executed
     /// (through the indirect clamp) instead of skipped.
     pub zero_work_unknown: u64,
+    /// Thread-dimension dispatches whose arguments, read on the CPU, are GPU-written at the
+    /// op's point of the stream (counted in `gpu_dependent` too).
+    pub gpu_dependent_args: u64,
 }
 
 /// End of the "all guest memory" range a device-address writer is given (48-bit GPU VA).
@@ -1457,16 +1460,33 @@ impl<'p> ResolveStage<'p> {
                 false
             })
         };
-        let gpu_dependent = !self.dirty.is_empty()
-            && o.marks.get(&w.marks).iter().any(|m| {
-                m.loads
-                    .get(&w.loads)
-                    .iter()
-                    .any(|r| self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r))
-            });
+        // Thread-dimension arguments the walk took from the CPU copy
+        // (`cpu_reads_thread_dimension_args`: the op's kind no longer names them) are a load of
+        // the walk like any other: the renderer dispatches with the bytes guest memory holds, so
+        // GPU-written arguments make the op GPU-dependent (they were in no stage's load list).
+        let cpu_args = (o.indirect_args != 0 && o.args_from_cpu)
+            .then_some(psvi_ir::resolved::GuestRange {
+                address: o.indirect_args,
+                bytes: 12,
+            })
+            .filter(|r| in_gpu_pages(r));
+        let args_dirty = cpu_args.is_some_and(|r| self.dirty.overlaps(r.address, r.bytes));
+        if args_dirty {
+            self.counters.gpu_dependent_args += 1;
+        }
+        let gpu_dependent = args_dirty
+            || !self.dirty.is_empty()
+                && o.marks.get(&w.marks).iter().any(|m| {
+                    m.loads
+                        .get(&w.loads)
+                        .iter()
+                        .any(|r| self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r))
+                });
         if self.keep_walk {
+            res.loads.extend(cpu_args);
             for m in o.marks.get(&w.marks) {
-                res.loads.extend(m.loads.get(&w.loads).iter().filter(|r| in_gpu_pages(r)));
+                res.loads
+                    .extend(m.loads.get(&w.loads).iter().filter(|r| in_gpu_pages(r)));
                 for r in m.writes.get(&w.writes) {
                     let k = res.writes.len();
                     GpuDirty::clipped_pieces(
@@ -1484,6 +1504,9 @@ impl<'p> ResolveStage<'p> {
         }
         if gpu_dependent {
             self.counters.gpu_dependent += 1;
+            if args_dirty {
+                res.gpu_loads.extend(cpu_args);
+            }
             for m in o.marks.get(&w.marks) {
                 for r in m.loads.get(&w.loads) {
                     if self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r) {
