@@ -341,6 +341,12 @@ fn eval_source(
             Ok(desc)
         }
         ResourceSource::Fixed(_) => Ok(desc),
+        ResourceSource::Literal { dwords } => {
+            let count = dwords.len().min(8);
+            desc.dwords[..count].copy_from_slice(&dwords[..count]);
+            desc.dword_count = count as u32;
+            Ok(desc)
+        }
     }
 }
 

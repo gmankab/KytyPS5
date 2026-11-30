@@ -486,13 +486,53 @@ pub fn compact_resources(program: &mut IrProgram) {
         res.images[n as usize].access = res.images[n as usize].access.merge(access);
         *id = ImageId(n);
     };
+    // literal descriptor dwords -> compacted sampler id: finite leaves and literal samplers
+    // share entries, as the reference interns leaf sources and dedups descriptor sources
+    // (AddSampler, ResourceTracking.cpp:5879-5904)
+    let mut lit_map: HashMap<[u32; 4], u32> = HashMap::new();
     let mut sampler = |id: &mut SamplerId, res: &mut crate::ResourceTable| {
         let Some(old) = old_samplers.get(id.0 as usize) else { return };
+        if old.finite_leaves.is_empty() {
+            if let Some(q) = old.literal {
+                if let Some(&n) = lit_map.get(&q) {
+                    *id = SamplerId(n);
+                    return;
+                }
+                let n = *smap[id.0 as usize].get_or_insert_with(|| {
+                    let mut s = old.clone();
+                    s.id = SamplerId(res.samplers.len() as u32);
+                    s.source = crate::ir::ResourceSource::Literal { dwords: q };
+                    res.samplers.push(s);
+                    res.samplers.len() as u32 - 1
+                });
+                lit_map.insert(q, n);
+                *id = SamplerId(n);
+                return;
+            }
+        }
         let n = *smap[id.0 as usize].get_or_insert_with(|| {
             let mut s = old.clone();
             s.id = SamplerId(res.samplers.len() as u32);
+            let root = res.samplers.len() as u32;
+            let leaves = std::mem::take(&mut s.finite_leaves);
+            let depth = old.is_depth_compare;
             res.samplers.push(s);
-            res.samplers.len() as u32 - 1
+            for q in leaves {
+                if lit_map.contains_key(&q) {
+                    continue;
+                }
+                lit_map.insert(q, res.samplers.len() as u32);
+                res.samplers.push(crate::ir::SamplerResource {
+                    identity: Vec::new(),
+                    id: SamplerId(res.samplers.len() as u32),
+                    source: crate::ir::ResourceSource::Literal { dwords: q },
+                    is_depth_compare: depth,
+                    indirect: None,
+                    finite_leaves: Vec::new(),
+                    literal: Some(q),
+                });
+            }
+            root
         });
         *id = SamplerId(n);
     };
@@ -550,10 +590,15 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
     let tables = crate::descriptor::image_table_sources(program);
 
     let stables = crate::descriptor::sampler_table_sources(program);
+    let fss = crate::descriptor::sampler_finite_sources(program);
     if tables.iter().chain(&stables).any(Option::is_some) {
         program.gaps.insert("image or sampler selected from a descriptor table (indirect selection not lowered)".into());
     }
+    if fss.iter().any(Option::is_some) {
+        program.gaps.insert("sampler selected by a finite descriptor (indirect selection not lowered)".into());
+    }
     let mut cn = crate::descriptor::Canon::new(program);
+    let szero = crate::descriptor::sampler_zero(&mut cn, program);
     let res = &program.resources;
     let canon_ids = |ids: &[u32], cn: &mut crate::descriptor::Canon<'_>| ids.iter().map(|&x| cn.get(x)).collect::<Vec<u32>>();
     let mut bmap: Vec<u32> = Vec::with_capacity(res.buffers.len());
@@ -579,16 +624,45 @@ pub fn merge_equivalent_resources(program: &mut IrProgram) {
     }
     let mut smap: Vec<u32> = Vec::with_capacity(res.samplers.len());
     let mut skeys: Vec<Vec<u32>> = Vec::new();
+    // finite roots merge by their ordered leaf descriptors (TryMakeFiniteDescriptor interns one
+    // source per leaf set, :4963-4974); other samplers merge by normalized descriptor dwords
+    let mut fmeta: Vec<Option<Vec<[u32; 4]>>> = vec![None; res.samplers.len()];
+    let mut lits: Vec<Option<[u32; 4]>> = vec![None; res.samplers.len()];
     for (n, s) in res.samplers.iter().enumerate() {
-        let k = match stables.get(n).cloned().flatten() {
-            Some((b, c0, key)) => [vec![u32::MAX - 1, bmap.get(b as usize).copied().unwrap_or(b), c0], key].concat(),
-            None => canon_ids(&s.identity, &mut cn),
+        lits[n] = crate::descriptor::sampler_literal(&mut cn, szero, &s.identity);
+        let k = match fss.get(n).and_then(|f| f.as_ref()) {
+            Some(leaves) => {
+                fmeta[n] = Some(leaves.clone());
+                let mut k = vec![u32::MAX - 3];
+                for q in leaves {
+                    k.extend_from_slice(q);
+                }
+                k
+            }
+            None => match stables.get(n).cloned().flatten() {
+                Some((b, c0, key)) => [vec![u32::MAX - 1, bmap.get(b as usize).copied().unwrap_or(b), c0], key].concat(),
+                None => crate::descriptor::normalized_sampler_ids(&mut cn, szero, &s.identity),
+            },
         };
         let rep = if s.identity.is_empty() { None } else { skeys.iter().position(|x| *x == k) };
         smap.push(rep.map_or(s.id.0, |r| smap[r]));
         skeys.push(k);
     }
     drop(cn);
+    // finite roots carry their leaf descriptors and literal samplers their quad; compact
+    // expands them into sibling entries deduplicated by literal dwords (AddSampler :5879-5904)
+    for n in 0..program.resources.samplers.len() {
+        if smap[n] as usize != n {
+            continue;
+        }
+        let s = &mut program.resources.samplers[n];
+        if let Some(leaves) = fmeta[n].take() {
+            s.finite_leaves = leaves;
+        }
+        if let Some(q) = lits[n] {
+            s.literal = Some(q);
+        }
+    }
     for (i, &r) in imap.iter().enumerate() {
         if r as usize != i {
             let cube = program.resources.images[i].is_cube;
