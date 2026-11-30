@@ -802,6 +802,48 @@ impl<'a> Wave<'a> {
                     _ => self.all(Val::X("buffer stride: descriptor not readable")),
                 }
             }
+            // CalculateBufferAddress / BufferByteAddress on the bound descriptor's stride
+            // bits (spirvEmitterMemory.cpp:72-133, shaderBindings.h:37-57): the swizzled and
+            // ADD_TID addressing of the V#.
+            IrOp::BufferAddress { buffer, index, offset, soffset } => {
+                let res = self.ir.resources.buffers.get(buffer.0 as usize).map(|r| r.source.clone());
+                let Some(Ok(d)) = res.map(|src| self.descriptor(&src, 4)) else {
+                    return Ok(Some(self.all(Val::X("buffer address: descriptor not readable"))));
+                };
+                let stride = (d[1] >> 16) & 0x3fff;
+                let swizzle_en = stride != 0 && (d[1] >> 31) & 1 == 1;
+                let add_tid = (d[3] >> 23) & 1 == 1;
+                let index_stride = (d[3] >> 21) & 3;
+                let off = self.get(offset)?.clone();
+                let idx = match index {
+                    Some(i) => self.get(i)?.clone(),
+                    None => vec![Val::U(0); lanes],
+                };
+                let soff = match soffset {
+                    Some(v) => self.get(v)?.clone(),
+                    None => vec![Val::U(0); lanes],
+                };
+                let mut out = Vec::with_capacity(lanes);
+                for l in 0..lanes {
+                    let (Ok(mut i), Ok(o), Ok(so)) = (idx[l].u(), off[l].u(), soff[l].u()) else {
+                        out.push(Val::X("buffer address: undefined operand"));
+                        continue;
+                    };
+                    if add_tid {
+                        i = i.wrapping_add(l as u32);
+                    }
+                    let mut a = i.wrapping_mul(stride).wrapping_add(o);
+                    if swizzle_en {
+                        let shift = index_stride + 3;
+                        let indices = 1u32 << shift;
+                        let msb = ((i >> shift).wrapping_mul(stride).wrapping_add(o & !3)).wrapping_mul(indices);
+                        let lsb = ((i & (indices - 1)) << 2).wrapping_add(o & 3);
+                        a = msb.wrapping_add(lsb);
+                    }
+                    out.push(Val::U(a.wrapping_add(so)));
+                }
+                out
+            }
             IrOp::DeviceAddrLoad { addr_lo, addr_hi, byte_offset, count } => {
                 let (lo, hi) = (self.get(addr_lo)?.clone(), self.get(addr_hi)?.clone());
                 let mut out = Vec::with_capacity(lanes);

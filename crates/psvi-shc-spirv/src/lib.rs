@@ -722,7 +722,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         interfaces.push(v);
         var_local_index = Some(v);
     }
-    let uses_lane = uses(&|o| matches!(o, IrOp::GetSubgroupLocalInvocationId));
+    let uses_lane = uses(&|o| matches!(o, IrOp::GetSubgroupLocalInvocationId | IrOp::BufferAddress { .. }));
     if ir.stage == Stage::Compute && uses_lid {
         let lid = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_in_v3u32, lid, storage::INPUT]);
@@ -2604,6 +2604,105 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             }
                         }
                     }
+                }
+                IrOp::BufferAddress {
+                    buffer,
+                    index,
+                    offset,
+                    soffset,
+                } => {
+                    // BufferByteAddress / CalculateBufferAddress (spirvEmitterMemory.cpp:67-133):
+                    // `index * stride + offset` with the stride's swizzled or ADD_TID
+                    // addressing, the soffset added outside the swizzle.
+                    let packed = ir.specialization.as_ref().and_then(|sp| sp.buffers.get(buffer.0 as usize)).map(|bs| bs.packed_stride);
+                    let Some(p) = packed else {
+                        gaps.insert("buffer stride unknown (buffer outside the specialization)".into());
+                        val_map.insert(inst.id, c0);
+                        continue;
+                    };
+                    let runtime = p & (1 << 31) != 0;
+                    let swizzle = (runtime || (p & 0x3fff) != 0) && (p & (1 << 14)) != 0;
+                    let mut idx = index.map_or(c0, |i| get(i, &val_map));
+                    if p & (1 << 20) != 0 {
+                        // ADD_TID: the index counts the guest lane too (BufferLane,
+                        // spirvEmitterMemory.cpp:111-116)
+                        if let Some(var) = var_subgroup_local_id {
+                            let mut lane = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, lane, var]);
+                            if halves && cur_half == 1 {
+                                let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                                let r = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, r, lane, c32]);
+                                lane = r;
+                            }
+                            let r = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, r, idx, lane]);
+                            idx = r;
+                        } else {
+                            gaps.insert("ADD_TID buffer addressing without the lane".into());
+                        }
+                    }
+                    // the stride: static, or run-time from shader data (record 0 starts at
+                    // byte 0 whatever the run-time stride when the index is constant zero
+                    // and the buffer is not swizzled, spirvEmitterMemory.cpp:126-131)
+                    let stride = if !runtime {
+                        get_const_u32(&mut b, &mut u32_consts, p & 0x3fff)
+                    } else if index.is_none() && !swizzle {
+                        c0
+                    } else {
+                        let d = buf_desc.get(buffer.0 as usize).copied().unwrap_or(0);
+                        let word = sd_load(&mut b, &mut u32_consts, buffer_stride_dword + d / 2);
+                        let sh = get_const_u32(&mut b, &mut u32_consts, (d % 2) * 16);
+                        let c16 = get_const_u32(&mut b, &mut u32_consts, 16);
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, id, word, sh, c16]);
+                        id
+                    };
+                    let off = get(*offset, &val_map);
+                    let scaled = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_MUL, &[ty_u32, scaled, idx, stride]);
+                    let mut address = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, address, scaled, off]);
+                    if swizzle {
+                        // the swizzled layout spreads the element index over stride-sized
+                        // rows of `1 << (index_stride + 3)` dwords (CalculateBufferAddress,
+                        // spirvEmitterMemory.cpp:72-110)
+                        let shift = ((p >> 16) & 3) + 3;
+                        let indices = 1u32 << shift;
+                        let c_shift = get_const_u32(&mut b, &mut u32_consts, shift);
+                        let c_im1 = get_const_u32(&mut b, &mut u32_consts, indices - 1);
+                        let c_not3 = get_const_u32(&mut b, &mut u32_consts, !3u32);
+                        let c3_ = get_const_u32(&mut b, &mut u32_consts, 3);
+                        let c2_ = get_const_u32(&mut b, &mut u32_consts, 2);
+                        let c_indices = get_const_u32(&mut b, &mut u32_consts, indices);
+                        let index_msb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, index_msb, idx, c_shift]);
+                        let index_lsb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, index_lsb, idx, c_im1]);
+                        let offset_msb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, offset_msb, off, c_not3]);
+                        let offset_lsb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, offset_lsb, off, c3_]);
+                        let msb_mul = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_MUL, &[ty_u32, msb_mul, index_msb, stride]);
+                        let msb_sum = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, msb_sum, msb_mul, offset_msb]);
+                        let msb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_MUL, &[ty_u32, msb, msb_sum, c_indices]);
+                        let lsb_sh = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, lsb_sh, index_lsb, c2_]);
+                        let lsb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, lsb, lsb_sh, offset_lsb]);
+                        let a = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, a, msb, lsb]);
+                        address = a;
+                    }
+                    if let Some(s) = soffset {
+                        let a = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, a, address, get(*s, &val_map)]);
+                        address = a;
+                    }
+                    address
                 }
                 IrOp::BufferLoad {
                     buffer,
