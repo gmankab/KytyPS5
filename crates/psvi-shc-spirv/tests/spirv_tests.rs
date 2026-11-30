@@ -770,6 +770,7 @@ fn refuses_msaa_3d_dref_and_3d_gather() {
         assert!(m.is_ok(), "{dim:?} depth={depth} gather={gather}: {m:?}");
         verify_spirv_structure(&m.unwrap().spirv).unwrap();
     }
+}
 
 /// A uscaled conversion format backed by a unorm view scales the filtered components to
 /// integer-valued floats and applies the shader swizzle (UnpackImageTexel,
@@ -803,6 +804,7 @@ fn image_uscaled_conversion_scales_and_swizzles() {
     // format 32 = packed 11_11_10 uscaled: still a gap, no conversion scaling
     let m = emit_spirv(&prog(32, 0xfac), &HostProfile::default()).unwrap();
     assert!(m.gaps.iter().any(|g| g.contains("conversion")), "packed conversion not gapped: {:?}", m.gaps);
+}
 
 /// shc-float-image-atomic: IMAGE_ATOMIC_FMIN/FMAX order f32 bit patterns like the reference's
 /// EmitFloatAtomicReplacement (spirvEmitterMemoryHelpers.cpp:866-887): a sign-magnitude key,
