@@ -151,8 +151,21 @@ pub fn pointer_diff_own_words(
     r: &ReferenceSrt,
     mapped: &dyn Fn(u64) -> bool,
 ) -> (u32, Option<(usize, u64, u64)>) {
-    let (accepted, k) =
-        psvi_backend::render::assist::srt_pointer_mismatch_own_words(ours, &r.flat, &r.masked, mapped);
+    pointer_diff_own_words_addressed(ours, r, mapped, &|_| true)
+}
+
+/// [`pointer_diff_own_words`] knowing which guest addresses the op addresses
+/// ([`psvi_backend::render::assist::srt_pointer_mismatch_own_words_addressed`]: a pointer-like
+/// pair only in our words that the op never addresses is GPU-computed data, not a pointer).
+pub fn pointer_diff_own_words_addressed(
+    ours: &[u32],
+    r: &ReferenceSrt,
+    mapped: &dyn Fn(u64) -> bool,
+    addressed: &dyn Fn(u64) -> bool,
+) -> (u32, Option<(usize, u64, u64)>) {
+    let (accepted, k) = psvi_backend::render::assist::srt_pointer_mismatch_own_words_addressed(
+        ours, &r.flat, &r.masked, mapped, addressed,
+    );
     let ptr = |w: &[u32], i: usize| match (w.get(i), w.get(i + 1)) {
         (Some(&lo), Some(&hi)) => psvi_backend::render::assist::guest_pointer(lo, hi).unwrap_or(0),
         _ => 0,

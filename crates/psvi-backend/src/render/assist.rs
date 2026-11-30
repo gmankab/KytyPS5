@@ -129,16 +129,52 @@ pub fn srt_pointer_mismatch_own_words(
     masked: &[usize],
     mapped: &dyn Fn(u64) -> bool,
 ) -> (u32, Option<usize>) {
+    srt_pointer_mismatch_own_words_addressed(ours, reference, masked, mapped, &|_| true)
+}
+
+/// Whether an op with these resolved accesses can use guest address `p` as an address: one of
+/// its access ranges holds it, or it addresses memory through the page table (device
+/// addresses: any word may be one).
+#[must_use]
+pub fn op_addresses(accesses: &[psvi_ir::resolved::GuestAccess], p: u64) -> bool {
+    accesses.iter().any(|a| {
+        matches!(a.usage, psvi_ir::resolved::AccessUsage::PageTable)
+            || (a.range.address..a.range.address.saturating_add(a.range.bytes.max(1))).contains(&p)
+    })
+}
+
+/// [`srt_pointer_mismatch_own_words`] with what the op addresses: `addressed(p)` says whether
+/// the op can use guest address `p` (a resolved access range holds it, or the stage addresses
+/// memory through the page table). A pair that is a mapped guest pointer only in OUR words,
+/// where the reference's pair is no pointer at all, and that the op does not address is data
+/// the GPU computed (counts such as `37a 10` next to the reference's `3a2 b`: the high count
+/// reached the pointer range): accepted like a valid pointer. A pointer the op does address,
+/// or the reference's pointer against our non-pointer, still refuses.
+#[must_use]
+pub fn srt_pointer_mismatch_own_words_addressed(
+    ours: &[u32],
+    reference: &[u32],
+    masked: &[usize],
+    mapped: &dyn Fn(u64) -> bool,
+    addressed: &dyn Fn(u64) -> bool,
+) -> (u32, Option<usize>) {
     let mut masked = masked.to_vec();
     let mut accepted = 0u32;
     while let Some(k) = srt_pointer_mismatch(ours, reference, &masked, mapped) {
-        let valid = |v: &[u32]| match (v.get(k), v.get(k + 1)) {
-            (Some(&l), Some(&h)) => guest_pointer(l, h).is_some_and(mapped),
-            _ => false,
+        let ptr = |v: &[u32]| match (v.get(k), v.get(k + 1)) {
+            (Some(&l), Some(&h)) => guest_pointer(l, h).filter(|&p| mapped(p)),
+            _ => None,
         };
-        if valid(ours) && valid(reference) {
+        let (a, b) = (ptr(ours), ptr(reference));
+        let data = a.is_some_and(|p| !addressed(p)) && b.is_none() && reference.len() > k + 1;
+        if (a.is_some() && b.is_some()) || data {
             accepted += 1;
-            masked.extend([k, k + 1]);
+            // A data pair: only its first word is consumed (the next pair starts at its high
+            // word, as in the comparison itself for non-pointers).
+            masked.push(k);
+            if !data {
+                masked.push(k + 1);
+            }
             continue;
         }
         return (accepted, Some(k));
@@ -256,6 +292,43 @@ mod tests {
         mix[4] = 0xda9;
         mix[5] = 0xdaa;
         assert_eq!(srt_pointer_mismatch_own_words(&mix, &reference, &[], &mapped), (1, Some(4)));
+    }
+
+    #[test]
+    fn own_words_counts_in_the_pointer_range_are_data_unless_addressed() {
+        let mapped = |p: u64| (0x10_0000_0000..0x20_0000_0000).contains(&p);
+        // gold-1d op 2164: three counts a GPU op of the pass computed; ours `37a 10` looks like
+        // the guest pointer 0x10_0000037a, the reference's `3a2 b` is no pointer.
+        let (ours, reference) = ([0x340, 0x37a, 0x10], [0x368, 0x3a2, 0xb]);
+        assert_eq!(srt_pointer_mismatch_own_words(&ours, &reference, &[], &mapped), (0, Some(1)));
+        assert_eq!(srt_pointer_mismatch_own_words_addressed(&ours, &reference, &[], &mapped, &|_| false), (1, None));
+        // The op addresses it (an access range holds it, or the page table): refused.
+        assert_eq!(srt_pointer_mismatch_own_words_addressed(&ours, &reference, &[], &mapped, &|_| true), (0, Some(1)));
+        // The reference's pointer against our non-pointer still refuses.
+        assert_eq!(
+            srt_pointer_mismatch_own_words_addressed(&reference, &[0x368, 0x3a2, 0x10], &[], &mapped, &|_| false),
+            (0, Some(1))
+        );
+        // A missing reference pair is a length difference: refused.
+        assert_eq!(srt_pointer_mismatch_own_words_addressed(&ours, &[0x368], &[], &mapped, &|_| false), (0, Some(1)));
+    }
+
+    #[test]
+    fn op_addresses_by_range_or_page_table() {
+        use psvi_ir::resolved::{AccessUsage, GuestAccess, GuestRange};
+        let acc = |usage, address, bytes| GuestAccess {
+            range: GuestRange { address, bytes },
+            read: true,
+            write: false,
+            usage,
+            stages: Default::default(),
+            host_only: false,
+            image: None,
+        };
+        let a = [acc(AccessUsage::StorageBuffer, 0x10_0000_1000, 0x100)];
+        assert!(op_addresses(&a, 0x10_0000_10ff));
+        assert!(!op_addresses(&a, 0x10_0000_1100));
+        assert!(op_addresses(&[acc(AccessUsage::PageTable, 0, 0)], 0x10_0000_037a));
     }
 
     #[test]

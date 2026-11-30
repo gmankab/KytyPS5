@@ -9,7 +9,7 @@
 //! takes the first unused oracle ordinal with its packet address (what psvi-resolve's run does).
 
 use psvi_backend::render::assist::{
-    buffer_base_mismatch, buffer_base_mismatch_own_words, srt_pointer_mismatch, srt_pointer_mismatch_own_words,
+    buffer_base_mismatch, buffer_base_mismatch_own_words, op_addresses, srt_pointer_mismatch, srt_pointer_mismatch_own_words_addressed,
 };
 use psvi_ir::Op;
 use psvi_ir::resolved::{ResolvedSegment, ShaderWork};
@@ -225,7 +225,10 @@ impl OracleGuard {
             // The rule itself is the renderer's ONE implementation (render::assist, shared with
             // the offline replay's ops resolved on the run's own GPU words).
             let srt_bad = if lenient {
-                let (accepted, k0) = srt_pointer_mismatch_own_words(flat, &s.flat, &s.masked, mapped);
+                let acc = seg.op_accesses(w);
+                let (accepted, k0) = srt_pointer_mismatch_own_words_addressed(flat, &s.flat, &s.masked, mapped, &|p| {
+                    op_addresses(acc, p)
+                });
                 self.stats.deferred_gpu_layout += u64::from(accepted);
                 k0
             } else {
