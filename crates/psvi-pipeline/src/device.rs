@@ -1047,11 +1047,19 @@ mod tests {
             ["cmd_", "dispatch"].concat(),
             ["cmd_", "draw"].concat(),
         ];
-        for e in std::fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            let text = std::fs::read_to_string(&p).unwrap();
-            for f in &forbidden {
-                assert!(!text.contains(f.as_str()), "{} contains {f}", p.display());
+        // Sub-modules in folders (src/fuel) are checked too.
+        let mut dirs = vec![dir];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                for f in &forbidden {
+                    assert!(!text.contains(f.as_str()), "{} contains {f}", p.display());
+                }
             }
         }
     }
