@@ -29,7 +29,7 @@ use psvi_record::bind::GuestRead;
 use psvi_record::upload::Arena;
 use psvi_vk::{Buffer, BufferDesc, Context, Image, ImageView, MemoryClass};
 
-use super::tex::{Deferred, Region, Seeds, TargetRef, TexImage, TexSource, Textures};
+use super::tex::{Deferred, Region, Retired, Seeds, TargetRef, TexImage, TexSource, Textures};
 
 /// Identity of a bindless element (`ImageHeap::Key`): descriptor dwords as the root reads them,
 /// root dimension, r128, depth view. Plain data mirror of `psvi_imageheap::ElementKey`.
@@ -86,6 +86,11 @@ pub struct HeapStats {
     /// Null elements per reason.
     pub refused: BTreeMap<String, u64>,
     pub admit_ns: u64,
+    /// Elements evicted (released by the mirror, room needed) and the bytes they freed.
+    pub evicted: u64,
+    pub evicted_bytes: u64,
+    /// Largest share of dropped mip levels a batch asked of its rank-2 elements.
+    pub batch_drop_max: u32,
     /// [`HeapCpu::readmit`]: elements built from guest memory that took a render target which
     /// appeared later, the guest images retired for it, elements whose new resolution was not
     /// that target (kept on the guest image), surfaces left alone because their heap texture is
@@ -141,6 +146,17 @@ pub struct HeapCpu {
     /// host's mirror moves their slots to new elements (the descriptors written for the old
     /// ones are never rewritten in place).
     pub readmitted: Vec<HeapKey>,
+    /// Mip levels an element over the budget may lose before it reads null (0: none;
+    /// [`super::tex::HEAP_MAX_MIP_DROP`] by default).
+    pub max_mip_drop: u32,
+    /// Elements the host's mirror released (no slot uses them; oldest first, lazily pruned by
+    /// `idle_set`): evicted when new elements need the room ([`Self::evict_idle`]).
+    idle: std::collections::VecDeque<HeapKey>,
+    idle_set: HashSet<HeapKey>,
+    /// Resident elements per heap-table image (an image is retired when its last one goes).
+    image_refs: HashMap<usize, u32>,
+    /// Images and views evicted, for the lowering to hand to the device half one unit later.
+    pub retire_open: Retired,
 }
 
 /// Most shared heap textures (plan resource ids `HEAP_SHARED_ID0 ..`).
@@ -183,6 +199,11 @@ impl HeapCpu {
             readmit_targets: false,
             target_surfaces: Vec::new(),
             readmitted: Vec::new(),
+            max_mip_drop: super::tex::HEAP_MAX_MIP_DROP,
+            idle: std::collections::VecDeque::new(),
+            idle_set: HashSet::new(),
+            image_refs: HashMap::new(),
+            retire_open: Retired::default(),
         }
     }
 
@@ -268,7 +289,7 @@ impl HeapCpu {
         }
         for (k, _) in keys {
             let mark = self.tex.mark();
-            let r = self.tex.heap_element(&k, &mut self.scratch, mem, targets, seeds, u64::MAX);
+            let r = self.tex.heap_element(&k, &mut self.scratch, mem, targets, seeds, u64::MAX, (0, 0));
             let why = match r {
                 Ok(h) if matches!(
                     self.tex.images[self.tex.views[h.view].image].source,
@@ -410,6 +431,24 @@ impl HeapCpu {
             }
         };
         todo.sort_by_key(rank);
+        // Room first from elements no slot uses any more ([`Self::evict_idle`]), then from
+        // lower detail: when the batch's full-detail bytes (from the descriptors) exceed what
+        // is left, every rank-2 element (not a render target, not bound directly) drops the
+        // fewest levels `d` that make the batch fit (a level is ~a quarter of a 2D texture),
+        // and one more per quarter of the budget used ([`Self::occupancy_drop`]): a burst
+        // arrives over many batches, and the first ones must not take the whole budget.
+        let (mut keep, mut low_bytes) = (0u64, 0u64);
+        for k in &todo {
+            let b = Textures::heap_element_bytes(k).unwrap_or(0);
+            if rank(k) < 2 { keep += b } else { low_bytes += b }
+        }
+        let low: HashSet<HeapKey> = todo.iter().copied().filter(|k| rank(k) == 2).collect();
+        self.evict_idle(keep.saturating_add(low_bytes));
+        let left = self.budget.saturating_sub(self.used);
+        let min_drop = (0..=self.max_mip_drop)
+            .find(|&d| keep.saturating_add(low_bytes >> (2 * d)) <= left)
+            .unwrap_or(self.max_mip_drop);
+        self.stats.batch_drop_max = self.stats.batch_drop_max.max(min_drop);
         let no_targets: [TargetRef; 0] = [];
         let tg: &[TargetRef] = if self.use_targets { targets } else { &no_targets };
         for k in &todo {
@@ -422,6 +461,7 @@ impl HeapCpu {
                 self.elements.insert(*k, Err(why));
                 continue;
             }
+            let occ = self.occupancy_drop();
             let r = self.tex.heap_element(
                 k,
                 &mut self.scratch,
@@ -429,6 +469,7 @@ impl HeapCpu {
                 tg,
                 seeds,
                 self.budget.saturating_sub(self.used),
+                (if low.contains(k) { min_drop.max(occ) } else { 0 }, self.max_mip_drop),
             );
             match &r {
                 Ok(h) => {
@@ -458,12 +499,84 @@ impl HeapCpu {
             }
             if let Ok(h) = &r {
                 self.share_storage(k, h.view);
+                *self.image_refs.entry(self.tex.views[h.view].image).or_default() += 1;
             }
             self.elements.insert(*k, r.map(|h| h.view));
         }
         self.stats.admitted_keys += todo.len() as u64;
         self.scratch.reset();
         self.stats.admit_ns += t0.elapsed().as_nanos() as u64;
+    }
+
+    /// Levels a rank-2 element drops for how full the budget is: none under a quarter, then
+    /// one more per quarter. At most `max_mip_drop`.
+    fn occupancy_drop(&self) -> u32 {
+        if self.budget == 0 {
+            return 0;
+        }
+        let q = (u128::from(self.used) * 4 / u128::from(self.budget)) as u32;
+        q.min(self.max_mip_drop)
+    }
+
+    /// The host's mirror wrote element `k` into the bindless array again (a new element of a
+    /// key seen before): it is in use, not idle.
+    pub fn element_used(&mut self, k: &HeapKey) {
+        self.idle_set.remove(k);
+    }
+
+    /// The host's mirror released element `k` (no slot uses it; the batch that released it
+    /// and earlier ones may still read it until their GPU work completed, which the deferred
+    /// destruction of the device half covers): a candidate for eviction.
+    pub fn element_released(&mut self, k: &HeapKey) {
+        if self.elements.contains_key(k) && self.idle_set.insert(*k) {
+            self.idle.push_back(*k);
+        }
+    }
+
+    /// Evicts idle elements, oldest first, until `need` bytes are left under the budget or none
+    /// is idle: the element is forgotten (a later use admits it again, a null one gets another
+    /// try), its image retired once no resident element shows it. Render targets, seed images,
+    /// images retired already and textures shared with storage bindings are not retired here.
+    /// The reference never evicts images a heap element references (textureCache.cpp
+    /// ReleaseIdleImages skips heap_refs != 0); a released element references nothing.
+    pub fn evict_idle(&mut self, need: u64) {
+        let mut retire = Vec::new();
+        while self.budget.saturating_sub(self.used) < need {
+            let Some(k) = self.idle.pop_front() else {
+                break;
+            };
+            if !self.idle_set.remove(&k) {
+                continue;
+            }
+            let Some(r) = self.elements.remove(&k) else {
+                continue;
+            };
+            self.stats.evicted += 1;
+            let Ok(v) = r else {
+                continue;
+            };
+            let ii = self.tex.views[v].image;
+            let refs = self.image_refs.entry(ii).or_default();
+            *refs = refs.saturating_sub(1);
+            if *refs > 0
+                || !matches!(self.tex.images[ii].source, TexSource::Guest)
+                || self.tex.is_retired(ii)
+                || self.tex.storage_form.contains(&ii)
+                || self.shared.contains(&ii)
+            {
+                continue;
+            }
+            self.image_refs.remove(&ii);
+            let b = self.tex.images[ii].bytes();
+            self.used = self.used.saturating_sub(b);
+            self.stats.evicted_bytes += b;
+            retire.push(ii);
+        }
+        if !retire.is_empty() {
+            let mut r = self.tex.retire_images(&retire);
+            self.retire_open.images.append(&mut r.images);
+            self.retire_open.views.append(&mut r.views);
+        }
     }
 
     /// Render targets (target-table indices) the heap shows.
@@ -1265,6 +1378,108 @@ mod tests {
         h.admit(&[], &Zeros, std::slice::from_ref(&t), &NoSeeds);
         assert_eq!(h.stats.readmit_kept, 2, "not tried again");
         assert_eq!(source(&h, &k), Some(TexSource::Guest));
+    }
+
+    /// A linear R8G8B8A8 2D heap element of `w`x`h` with mip levels 0..=`last` (T# dword 3
+    /// LAST_LEVEL, dword 5 MAX_MIP), from the texture tests' T# layout.
+    fn mip_key(address: u64, w: u32, h: u32, last: u32) -> HeapKey {
+        let mut dwords = req(address, w, h).tsharp;
+        dwords[3] |= last << 16;
+        dwords[5] |= last << 4;
+        HeapKey { dwords, dimension: 1, r128: false, depth_view: false }
+    }
+
+    /// Elements over the residency budget are admitted at lower detail (top mips dropped)
+    /// instead of null: plain ones share the budget, a directly bound one keeps full detail;
+    /// with the drop off the plain one reads null.
+    #[test]
+    fn over_budget_elements_drop_top_mips() {
+        let full = mip_key(0x100_0000, 256, 256, 4);
+        let other = mip_key(0x200_0000, 256, 256, 4);
+        let mut h = HeapCpu::new(u64::MAX);
+        h.admit(&[full], &Zeros, &[], &NoSeeds);
+        let v = h.elements[&full].clone().expect("resident");
+        let ti = &h.tex.images[h.tex.views[v].image];
+        let full_bytes = ti.bytes();
+        assert_eq!((ti.extent, ti.levels), ([256, 256, 1], 5));
+
+        // Two plain elements, room for one and a quarter: the batch shares the budget, both
+        // drop one level.
+        let budget = full_bytes + full_bytes / 4 + full_bytes / 16;
+        let mut h = HeapCpu::new(budget);
+        h.admit(&[full, other], &Zeros, &[], &NoSeeds);
+        for k in [full, other] {
+            let t = &h.tex.images[h.tex.views[h.elements[&k].clone().expect("resident")].image];
+            assert_eq!((t.extent, t.levels), ([128, 128, 1], 4));
+        }
+        assert_eq!((h.tex.mip_dropped, h.stats.batch_drop_max), (2, 1));
+
+        // A directly bound texture (rank 1) keeps full detail; it fills over three quarters of
+        // the budget, so the plain one drops three levels (occupancy share).
+        let mut h = HeapCpu::new(budget);
+        h.direct.insert(full.address());
+        h.admit(&[full, other], &Zeros, &[], &NoSeeds);
+        let a = &h.tex.images[h.tex.views[h.elements[&full].clone().expect("full")].image];
+        assert_eq!((a.extent, a.levels), ([256, 256, 1], 5), "direct element keeps full detail");
+        let vb = h.elements[&other].clone().expect("lower detail, not null");
+        let b = &h.tex.images[h.tex.views[vb].image];
+        assert_eq!((b.extent, b.levels), ([32, 32, 1], 2));
+        assert!(b.regions.iter().all(|r| r.mip < 2) && !b.regions.is_empty());
+        assert_eq!(b.regions.iter().find(|r| r.mip == 0).map(|r| r.extent), Some([32, 32, 1]));
+        assert_eq!(h.tex.views[vb].base_level, 0);
+        assert!(h.tex.views[vb].level_count <= 2);
+        assert!(b.bytes() <= full_bytes / 64 + 64, "{} of {}", b.bytes(), full_bytes);
+        assert_eq!(h.used, full_bytes + b.bytes());
+        assert!(h.used <= h.budget);
+        assert_eq!((h.tex.mip_dropped, h.tex.mip_dropped_levels), (1, 3));
+
+        // Drop off: the same budget leaves the plain element null.
+        let mut h = HeapCpu::new(budget);
+        h.max_mip_drop = 0;
+        h.direct.insert(full.address());
+        h.admit(&[full, other], &Zeros, &[], &NoSeeds);
+        assert!(h.elements[&other].is_err());
+        assert_eq!(h.tex.mip_dropped, 0);
+    }
+
+    /// A released element is evicted when a new one needs its room: its image is retired (for
+    /// the device half) and the bytes go back to the budget; one still in use is not.
+    #[test]
+    fn released_elements_make_room() {
+        let (a, b, c) = (
+            mip_key(0x100_0000, 256, 256, 0),
+            mip_key(0x200_0000, 256, 256, 0),
+            mip_key(0x300_0000, 256, 256, 0),
+        );
+        let one = 256 * 256 * 4;
+        let mut h = HeapCpu::new(2 * one);
+        h.max_mip_drop = 0;
+        h.admit(&[a, b], &Zeros, &[], &NoSeeds);
+        assert_eq!(h.used, 2 * one);
+        // Full, nothing released: c reads null.
+        h.admit(&[c], &Zeros, &[], &NoSeeds);
+        assert!(h.elements[&c].is_err());
+        // a released, then used again: still not evictable.
+        h.element_released(&a);
+        h.element_used(&a);
+        h.elements.remove(&c);
+        h.admit(&[c], &Zeros, &[], &NoSeeds);
+        assert!(h.elements[&c].is_err());
+        // b released: c takes its room.
+        let ib = h.tex.views[h.elements[&b].clone().expect("b")].image;
+        h.element_released(&b);
+        h.elements.remove(&c);
+        h.admit(&[c], &Zeros, &[], &NoSeeds);
+        assert!(h.elements[&c].is_ok(), "{:?}", h.elements[&c]);
+        assert!(!h.elements.contains_key(&b));
+        assert_eq!((h.used, h.stats.evicted, h.stats.evicted_bytes), (2 * one, 1, one));
+        assert_eq!(h.retire_open.images, vec![ib]);
+        assert!(h.tex.is_retired(ib));
+        // b seen again: admitted anew (a new image), not the retired one.
+        h.element_released(&c);
+        h.admit(&[b], &Zeros, &[], &NoSeeds);
+        let ib2 = h.tex.views[h.elements[&b].clone().expect("b again")].image;
+        assert_ne!(ib2, ib);
     }
 
     #[test]

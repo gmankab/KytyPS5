@@ -1028,6 +1028,9 @@ pub struct LiveRender<'s> {
     /// The live image-heap slot's shared state (`PSVI_RENDER_HEAP=1`) and the mirror batch.
     heap: Option<std::rc::Rc<RefCell<crate::heap::HeapShared>>>,
     heap_batch: u64,
+    /// Mirror element index -> the renderer's key (released elements become eviction
+    /// candidates in the renderer's residency).
+    heap_index_key: HashMap<u32, psvi_backend::render::HeapKey>,
     /// Mirror elements whose slots moved to a new element because the renderer re-admitted
     /// their key under a render target (`crate::heap::readmit`).
     heap_readmit_moved: u64,
@@ -1424,6 +1427,14 @@ fn texcache_budget(room: u64, fixed: Option<u64>) -> u64 {
 /// 64 ops by default, or a frame change) and, while paused, every [`VRAM_PAUSE_POLL`] from the
 /// op stream, so 3 is two submits after the first reading over the fraction.
 const VRAM_STOP_CHECKS: u32 = 3;
+
+/// Free-VRAM heap budget: `used` (heap bytes admitted) plus what is free under `limit` at
+/// `usage`, less the admitted bytes not created on the device yet (`used - created`, not in
+/// `usage`). Never below `used` (nothing admitted is taken back here).
+fn heap_budget_auto(used: u64, created: u64, usage: u64, limit: u64) -> u64 {
+    let pending = used.saturating_sub(created);
+    used + limit.saturating_sub(usage).saturating_sub(pending)
+}
 /// Hysteresis: rendering resumes only under the pause fraction minus this.
 const VRAM_RESUME_GAP: f64 = 0.05;
 /// Shortest time between two pause/resume transitions: the pause never flaps faster.
@@ -1671,7 +1682,7 @@ impl<'s> LiveRender<'s> {
                 // the reference's GPU results), so their records can be inspected.
                 gpu_dependent: if dry_render { GpuDependentPolicy::Render } else { GpuDependentPolicy::Refuse },
                 heap: cfg.heap,
-                heap_budget: cfg.heap_mib << 20,
+                heap_budget: cfg.heap_mib.map_or(0, |m| m << 20),
                 target_max_age: 8,
                 ..Default::default()
             },
@@ -1680,6 +1691,9 @@ impl<'s> LiveRender<'s> {
             (!dry).then_some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        if let Some(h) = renderer.lower.heap.as_mut() {
+            h.max_mip_drop = cfg.heap_mip_drop;
+        }
         // PSVI_RENDER_HEAP_READMIT=1: heap elements built from guest memory take a render target
         // of their surface that appears later (default off: they keep the guest image).
         if let Some(h) = renderer.lower.heap.as_mut() {
@@ -1840,6 +1854,7 @@ impl<'s> LiveRender<'s> {
             profile: programs.profile,
             heap,
             heap_batch: 0,
+            heap_index_key: HashMap::new(),
             heap_readmit_moved: 0,
             oracle: match std::env::var_os("PSVI_RENDER_ORACLE") {
                 Some(d) => Some(crate::oracle_guard::OracleGuard::open(std::path::Path::new(&d))?),
@@ -2704,6 +2719,35 @@ impl<'s> LiveRender<'s> {
         m.begin_batch(self.heap_batch);
     }
 
+    /// `PSVI_RENDER_HEAP_MIB` auto: the heap may hold what it holds plus the VRAM still free
+    /// under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.55) of the room, less what it admitted but the
+    /// device half has not created yet. Read before every admission, so the heap stays in VRAM
+    /// beside the arena, the targets and the texture cache instead of overflowing to host
+    /// memory (NVIDIA on Windows places host-memory images in VRAM anyway: psvi-vk example
+    /// host_image_budget).
+    fn heap_budget_from_free_vram(&mut self) {
+        let b = self.ctx.memory_budget();
+        let usage = b.device_local_usage();
+        let room = vram_room(usage, b.device_local_budget(), b.device_local_size());
+        let frac = std::env::var("PSVI_RENDER_VRAM_FRACTION")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.75);
+        let hf = std::env::var("PSVI_RENDER_HEAP_VRAM_FRACTION")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| (0.0..=frac).contains(f))
+            .unwrap_or(VRAM_CACHE_FRACTION.min(frac));
+        let created = self
+            .renderer
+            .device
+            .as_ref()
+            .map_or(0, |d| d.heap.vram_bytes + d.heap.host_bytes);
+        if let Some(h) = self.renderer.lower.heap.as_mut() {
+            h.budget = heap_budget_auto(h.used, created, usage, (room as f64 * hf) as u64);
+        }
+    }
+
     /// Ends the mirror batch: its packet is queued for the next unit and its new elements go
     /// to the renderer's residency before the batch's ops are pushed.
     fn heap_end(&mut self, rd: &LiveRead<'_>) {
@@ -2721,7 +2765,21 @@ impl<'s> LiveRender<'s> {
             .iter()
             .map(|e| crate::heap::heap_key(&e.key))
             .collect();
+        if let Some(hc) = self.renderer.lower.heap.as_mut() {
+            for i in &pk.released {
+                if let Some(k) = self.heap_index_key.remove(i) {
+                    hc.element_released(&k);
+                }
+            }
+            for (e, k) in pk.new_elements.iter().zip(&keys) {
+                self.heap_index_key.insert(e.index, *k);
+                hc.element_used(k);
+            }
+        }
         if !keys.is_empty() {
+            if self.cfg.heap_mib.is_none() {
+                self.heap_budget_from_free_vram();
+            }
             self.renderer.lower.heap_admit(&keys, rd, &NoSeeds);
             self.note_heap_sources(rd);
         }
@@ -5320,7 +5378,7 @@ impl RenderSide for LiveRender<'_> {
         let line = match self.renderer.device.as_ref() {
             // Cumulative image-heap texture uploads (failed: contents unreadable at flush time).
             Some(d) if self.cfg.heap => format!(
-                "{line} | heap_tex uploaded_mib={:.1} vram_mib={} vram_cap_mib={} host_mib={} host_images={} failed={} elements={} null={} used_mib={} grow_blocked={} first_failure={:?}",
+                "{line} | heap_tex uploaded_mib={:.1} vram_mib={} vram_cap_mib={} host_mib={} host_images={} failed={} elements={} null={} used_mib={} budget_mib={} mip_dropped={} mip_levels_dropped={} evicted={} evicted_mib={} grow_blocked={} first_failure={:?}",
                 d.heap.uploaded_bytes as f64 / 1048576.0,
                 d.heap.vram_bytes >> 20,
                 d.heap.vram_budget >> 20,
@@ -5330,6 +5388,11 @@ impl RenderSide for LiveRender<'_> {
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.elements.len()),
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.stats.refused.values().sum::<u64>()),
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.used >> 20),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.budget >> 20),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.tex.mip_dropped),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.tex.mip_dropped_levels),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.stats.evicted),
+                self.renderer.lower.heap.as_ref().map_or(0, |h| h.stats.evicted_bytes >> 20),
                 self.renderer.lower.heap.as_ref().map_or(0, |h| h.tex.grow_blocked),
                 d.heap.notes.first().map(|n| n.chars().take(120).collect::<String>())
             ),
@@ -6169,6 +6232,17 @@ mod tests {
         assert_eq!(texcache_budget(0, None), 0);
         assert_eq!(texcache_budget(15_537 * M, Some(0)), 0);
         assert_eq!(texcache_budget(15_537 * M, Some(512 * M)), 512 * M);
+    }
+
+    #[test]
+    fn heap_budget_auto_follows_free_vram() {
+        const M: u64 = 1 << 20;
+        // 8 GiB card, heap limit 4013 MiB (0.55 of 7296), 3000 MiB in use, nothing admitted.
+        assert_eq!(heap_budget_auto(0, 0, 3000 * M, 4013 * M), 1013 * M);
+        // 1500 MiB admitted, 1000 created (in the usage), 500 pending: 1500 + 1013 - 500.
+        assert_eq!(heap_budget_auto(1500 * M, 1000 * M, 3000 * M, 4013 * M), 2013 * M);
+        // Over the limit already: the heap keeps what it has, nothing new.
+        assert_eq!(heap_budget_auto(1500 * M, 1500 * M, 6000 * M, 4013 * M), 1500 * M);
     }
 
     #[test]

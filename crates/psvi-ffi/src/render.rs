@@ -22,7 +22,11 @@
 //!   `PSVI_RENDER_HEAP_READMIT=1` (default off): heap elements built from guest memory are
 //!   resolved again when a render target of their address and extent appears later, and take
 //!   the target (the mirror moves their slots to new elements).
-//!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures. Device-local heap
+//!   `PSVI_RENDER_HEAP_MIB` (auto): residency budget of the heap textures; auto = what the heap
+//!   holds plus the VRAM free under `PSVI_RENDER_HEAP_VRAM_FRACTION` of the room, read at every
+//!   admission. Elements over it lose up to `PSVI_RENDER_HEAP_MIP_DROP` (4, 0 = off) top mip
+//!   levels (lower detail) before they read null; elements the mirror released are evicted
+//!   when new ones need the room. Device-local heap
 //!   textures stay under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.55) of the VRAM room (driver budget,
 //!   checked before every submit); later ones go to host memory (`PSVI_RENDER_HEAP_VRAM_MIB`
 //!   fixes the device-local cap).
@@ -113,8 +117,12 @@ pub struct RenderConfig {
     pub heap: bool,
     /// `PSVI_RENDER_CALL_PROGRAMS=1`.
     pub call_programs: bool,
-    /// `PSVI_RENDER_HEAP_MIB`: residency budget of heap textures (default 3072).
-    pub heap_mib: u64,
+    /// `PSVI_RENDER_HEAP_MIB` (unset or `auto`: [`None`], the free VRAM under the heap's
+    /// fraction): residency budget of heap textures.
+    pub heap_mib: Option<u64>,
+    /// `PSVI_RENDER_HEAP_MIP_DROP` (4, 0 = off): top mip levels a heap texture over the budget
+    /// may lose before its element reads null.
+    pub heap_mip_drop: u32,
     /// `PSVI_RENDER_PASS_BUFFERS=<trace dir>` (alias `PSVI_RENDER_GOLD_BUFFERS`; offline replay
     /// with `PSVI_RENDER_ORACLE`, or `psvi-ffi-replay run --compare-buffers`): after the last op
     /// of every golden pass with recorded GPU-written buffers the unit is submitted and waited
@@ -238,7 +246,11 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         pipeline_wait_frame_ms: num(&get, "PSVI_RENDER_PIPELINE_WAIT_FRAME_MS", 10000u64, |_| true)?,
         heap: get("PSVI_RENDER_HEAP").as_deref() != Some("0"),
         call_programs: get("PSVI_RENDER_CALL_PROGRAMS").as_deref() == Some("1"),
-        heap_mib: num(&get, "PSVI_RENDER_HEAP_MIB", 3072u64, |n| (256..=8192).contains(n))?,
+        heap_mib: match get("PSVI_RENDER_HEAP_MIB").as_deref().map(str::trim) {
+            None | Some("") | Some("auto") => None,
+            Some(_) => Some(num(&get, "PSVI_RENDER_HEAP_MIB", 0u64, |n| (256..=32768).contains(n))?),
+        },
+        heap_mip_drop: num(&get, "PSVI_RENDER_HEAP_MIP_DROP", 4u32, |n| *n <= 8)?,
         gold_buffers: get("PSVI_RENDER_PASS_BUFFERS")
             .filter(|s| !s.is_empty())
             .or_else(|| get("PSVI_RENDER_GOLD_BUFFERS").filter(|s| !s.is_empty()))
