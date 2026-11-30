@@ -1,6 +1,7 @@
 //! Each tracker under concurrent writers, checked against the ground-truth write log.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
+#[cfg(target_os = "linux")]
 use psvi_coherence::tracker::WriteTracker;
 use psvi_coherence::workload::{Backing, Config, Mech, run};
 use std::time::Duration;
@@ -21,6 +22,7 @@ fn cfg(mech: Mech, backing: Backing) -> Config {
         verify: true,
         seed: 7,
         coalesce_gap: 0,
+        fault_window: 4096,
     }
 }
 
@@ -36,27 +38,32 @@ fn check(mech: Mech, backing: Backing) {
     assert_eq!(r.false_positive_pages, 0, "{mech:?} false positives");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn uffd_async_anon() {
     check(Mech::Uffd, Backing::Anon);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn uffd_async_memfd() {
     check(Mech::Uffd, Backing::Memfd);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn uffd_async_thp_is_page_precise() {
     // Async write-protect splits a huge PMD on the first write: reports stay 4 KiB precise.
     check(Mech::Uffd, Backing::AnonThp);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn mprotect_anon() {
     check(Mech::Mprotect, Backing::Anon);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn mprotect_memfd() {
     check(Mech::Mprotect, Backing::Memfd);
@@ -67,6 +74,7 @@ fn hash_anon() {
     check(Mech::Hash, Backing::Anon);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn softdirty_loses_writes_or_not() {
     // Documented defect: read-then-clear is not atomic. The test only records the outcome.
@@ -80,6 +88,7 @@ fn softdirty_loses_writes_or_not() {
 
 /// Writes made by the kernel on the process's behalf (`read(2)` into a protected page) are
 /// resolved and reported by the asynchronous mode even with UFFD_USER_MODE_ONLY.
+#[cfg(target_os = "linux")]
 #[test]
 fn uffd_reports_kernel_writes() {
     use psvi_coherence::uffd::UffdTracker;
@@ -102,4 +111,42 @@ fn uffd_reports_kernel_writes() {
     assert_eq!(out, vec![m.base + 5 * 4096..m.base + 6 * 4096]);
     t.unregister(m.base..m.base + m.len).unwrap();
     eprintln!("uffd info: {:?}", t.info());
+}
+
+/// The live Windows tracker on section views (two views: ranges cross the view boundary),
+/// through the workload's vectored-exception router.
+#[cfg(windows)]
+#[test]
+fn vprotect_section() {
+    check(Mech::VProtect, Backing::Section);
+}
+
+/// 64 KiB fault window: nothing missed; unwritten armed neighbours of a fault are reported
+/// (false positives by construction).
+#[cfg(windows)]
+#[test]
+fn vprotect_section_64k_window() {
+    let r = run(&Config {
+        fault_window: 64 << 10,
+        ..cfg(Mech::VProtect, Backing::Section)
+    })
+    .expect("run");
+    eprintln!(
+        "vprotect 64 KiB: frames {} writes {} missed {} fp {}",
+        r.frames, r.tracked_writes, r.missed, r.false_positive_pages
+    );
+    assert!(r.frames > 5 && r.tracked_writes > 1000);
+    assert_eq!(r.missed, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn hash_section() {
+    check(Mech::Hash, Backing::Section);
+}
+
+#[cfg(windows)]
+#[test]
+fn writewatch_watched() {
+    check(Mech::WriteWatch, Backing::Watched);
 }

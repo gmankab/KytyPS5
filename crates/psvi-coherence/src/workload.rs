@@ -11,14 +11,22 @@
 //! `g2`; collect `k` runs while the generation is `k` and publishes `k + 1` afterwards. The
 //! write must appear in one of the reports `g ..= g2 + 1` (missed write otherwise); a reported
 //! page with no write whose window contains that report is a false positive.
+//!
+//! Runs on Linux (anonymous memory, memfd) and Windows (private memory, a pagefile-backed
+//! section mapped as two placeholder views like the emulator's guest direct memory,
+//! write-watched private memory). Windows mechanisms: [`Mech::VProtect`] (the live tracker,
+//! [`crate::vprotect`]), [`Mech::WriteWatch`], [`Mech::Hash`].
 
-// OS interface module: unsafe allowed for benchmark mappings (mmap, memfd) and raw guest writes; each block states its contract.
+// OS interface module: unsafe allowed for benchmark mappings (mmap, memfd; VirtualAlloc, sections) and raw guest writes; each block states its contract.
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "linux")]
 use crate::mprotect::MprotectTracker;
 use crate::signal;
+#[cfg(target_os = "linux")]
 use crate::softdirty::{SoftDirtyRead, SoftDirtyTracker};
 use crate::tracker::{CollectStats, WriteTracker};
+#[cfg(target_os = "linux")]
 use crate::uffd::UffdTracker;
 use crate::util::{PerfCounter, thread_cpu_ns, thread_minor_faults};
 use crate::{Error, PAGE, Result, hash::HashTracker};
@@ -36,6 +44,11 @@ pub enum Mech {
     SoftDirtyPagemap,
     SoftDirtyScan,
     Hash,
+    /// Windows: [`crate::vprotect::ProtectTracker`] (`VirtualProtect` + vectored exception
+    /// handler; arms section views only, so use [`Backing::Section`]).
+    VProtect,
+    /// Windows: `GetWriteWatch` (only covers [`Backing::Watched`]).
+    WriteWatch,
 }
 
 impl Mech {
@@ -47,6 +60,8 @@ impl Mech {
             "softdirty" | "softdirty-pagemap" => Self::SoftDirtyPagemap,
             "softdirty-scan" => Self::SoftDirtyScan,
             "hash" => Self::Hash,
+            "vprotect" => Self::VProtect,
+            "writewatch" | "write-watch" => Self::WriteWatch,
             _ => return None,
         })
     }
@@ -59,6 +74,8 @@ impl Mech {
             Self::SoftDirtyPagemap => "softdirty-pagemap",
             Self::SoftDirtyScan => "softdirty-scan",
             Self::Hash => "hash",
+            Self::VProtect => "vprotect",
+            Self::WriteWatch => "writewatch",
         }
     }
 }
@@ -70,8 +87,14 @@ pub enum Backing {
     Anon,
     /// Private anonymous with `MADV_HUGEPAGE`.
     AnonThp,
-    /// memfd (shmem), `MAP_SHARED`, like the old emulator's guest backing.
+    /// memfd (shmem), `MAP_SHARED`, like the old emulator's guest backing (Linux).
     Memfd,
+    /// Windows: a pagefile-backed section (`CreateFileMappingW`) mapped as two adjacent views
+    /// replacing placeholders (`VirtualAlloc2` + `MapViewOfFile3`), like the emulator's guest
+    /// direct memory.
+    Section,
+    /// Windows: private memory with `MEM_WRITE_WATCH` (the only memory write-watch covers).
+    Watched,
 }
 
 impl Backing {
@@ -80,8 +103,19 @@ impl Backing {
             "anon" => Self::Anon,
             "anon-thp" => Self::AnonThp,
             "memfd" => Self::Memfd,
+            "section" => Self::Section,
+            "watched" => Self::Watched,
             _ => return None,
         })
+    }
+
+    /// The backing the emulator uses for guest memory on this OS (memfd / section).
+    pub const fn guest() -> Self {
+        if cfg!(windows) {
+            Self::Section
+        } else {
+            Self::Memfd
+        }
     }
 }
 
@@ -108,13 +142,25 @@ pub struct Config {
     pub seed: u64,
     /// Register neighbouring ranges as one span when the gap is at most this (bytes).
     pub coalesce_gap: u64,
+    /// [`Mech::VProtect`]: bytes a write fault unprotects around it (aligned; the live path's
+    /// default is 4 KiB, `PSVI_WRITE_TRACK_WINDOW_KIB`).
+    pub fault_window: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mech: Mech::Uffd,
-            backing: Backing::Anon,
+            // The OS's class B mechanism on memory it tracks.
+            mech: if cfg!(windows) {
+                Mech::VProtect
+            } else {
+                Mech::Uffd
+            },
+            backing: if cfg!(windows) {
+                Backing::Section
+            } else {
+                Backing::Anon
+            },
             total_bytes: 64 << 20,
             registered_bytes: 32 << 20,
             ranges: 64,
@@ -127,6 +173,7 @@ impl Default for Config {
             verify: true,
             seed: 1,
             coalesce_gap: 0,
+            fault_window: PAGE,
         }
     }
 }
@@ -140,7 +187,8 @@ pub struct Report {
     pub ranges: usize,
     /// Tracker CPU per collect (ns), one per frame.
     pub collect_cpu_ns: Vec<u64>,
-    /// Tracker instructions / cycles per collect (user + kernel; empty without perf access).
+    /// Tracker instructions / cycles per collect (user + kernel; empty without perf access;
+    /// Windows: cycles only).
     pub collect_instr: Vec<u64>,
     pub collect_cycles: Vec<u64>,
     pub collect_wall_ns: Vec<u64>,
@@ -151,8 +199,10 @@ pub struct Report {
     pub chunk_lat_ns: Vec<u32>,
     /// Writer CPU per frame quota (ns), all writers.
     pub writer_frame_cpu_ns: Vec<u64>,
-    /// Writer instructions per frame quota (user + kernel).
+    /// Writer instructions per frame quota (user + kernel; empty on Windows).
     pub writer_frame_instr: Vec<u64>,
+    /// Writer cycles per frame quota (user + kernel; Windows: `QueryThreadCycleTime`).
+    pub writer_frame_cycles: Vec<u64>,
     pub writer_minor_faults: u64,
     pub writer_frames: u64,
     pub signal_faults: u64,
@@ -180,9 +230,193 @@ impl Rng {
 pub struct Mapping {
     pub base: u64,
     pub len: u64,
+    /// Windows section handle (as an integer: the mapping is shared across threads).
+    #[cfg(windows)]
+    section: usize,
+    /// Windows: the separately mapped views of a section.
+    #[cfg(windows)]
+    views: Vec<u64>,
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_RELEASE: u32 = 0x8000;
+    pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+    pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+    pub const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+    pub const PAGE_NOACCESS: u32 = 0x01;
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const SEC_COMMIT: u32 = 0x0800_0000;
+    /// The current-process pseudo handle (`GetCurrentProcess()`).
+    pub const CURRENT_PROCESS: Handle = usize::MAX as Handle;
+    pub const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateFileMappingW(
+            file: Handle,
+            attrs: *mut c_void,
+            protect: u32,
+            hi: u32,
+            lo: u32,
+            name: *const u16,
+        ) -> Handle;
+        pub fn UnmapViewOfFile(base: *const c_void) -> i32;
+        pub fn CloseHandle(h: Handle) -> i32;
+        pub fn VirtualAlloc(addr: *mut c_void, size: usize, ty: u32, protect: u32) -> *mut c_void;
+        pub fn VirtualFree(addr: *mut c_void, size: usize, ty: u32) -> i32;
+    }
+
+    #[link(name = "kernelbase", kind = "raw-dylib")]
+    unsafe extern "system" {
+        pub fn VirtualAlloc2(
+            process: Handle,
+            base: *mut c_void,
+            size: usize,
+            ty: u32,
+            protect: u32,
+            params: *mut c_void,
+            count: u32,
+        ) -> *mut c_void;
+        #[allow(clippy::too_many_arguments)]
+        pub fn MapViewOfFile3(
+            map: Handle,
+            process: Handle,
+            base: *mut c_void,
+            offset: u64,
+            size: usize,
+            ty: u32,
+            protect: u32,
+            params: *mut c_void,
+            count: u32,
+        ) -> *mut c_void;
+    }
 }
 
 impl Mapping {
+    /// `len` is rounded up to the 64 KiB allocation granularity.
+    #[cfg(windows)]
+    pub fn new(len: u64, backing: Backing) -> Result<Self> {
+        use win::*;
+        let len = len.div_ceil(65536) * 65536;
+        let os = |what| Error::Os(what, std::io::Error::last_os_error());
+        let mut m = Self {
+            base: 0,
+            len,
+            section: 0,
+            views: Vec::new(),
+        };
+        // SAFETY: fresh allocations / views chosen by the system; every page is populated by
+        // writing it; on error what was created so far is released by Drop.
+        unsafe {
+            match backing {
+                Backing::Anon => {
+                    let p = VirtualAlloc(
+                        std::ptr::null_mut(),
+                        len as usize,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE,
+                    );
+                    if p.is_null() {
+                        return Err(os("VirtualAlloc"));
+                    }
+                    m.base = p as u64;
+                }
+                Backing::Watched => m.base = crate::writewatch::alloc_watched(0, len as usize)?,
+                Backing::Section => {
+                    let section = CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        std::ptr::null_mut(),
+                        PAGE_READWRITE | SEC_COMMIT,
+                        (len >> 32) as u32,
+                        len as u32,
+                        std::ptr::null(),
+                    );
+                    if section.is_null() {
+                        return Err(os("CreateFileMappingW"));
+                    }
+                    m.section = section as usize;
+                    // One placeholder, split in two, each half replaced by its own view (two
+                    // allocations, like the emulator's direct memory mapped in pieces).
+                    let p = VirtualAlloc2(
+                        CURRENT_PROCESS,
+                        std::ptr::null_mut(),
+                        len as usize,
+                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                        PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    if p.is_null() {
+                        return Err(os("VirtualAlloc2"));
+                    }
+                    let half = (len / 2) & !0xffff;
+                    let pieces: Vec<(u64, u64)> = if half > 0 {
+                        if VirtualFree(p, half as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+                            == 0
+                        {
+                            let e = os("VirtualFree(split placeholder)");
+                            VirtualFree(p, 0, MEM_RELEASE);
+                            return Err(e);
+                        }
+                        vec![(0, half), (half, len - half)]
+                    } else {
+                        vec![(0, len)]
+                    };
+                    for (i, &(off, n)) in pieces.iter().enumerate() {
+                        let at = p as u64 + off;
+                        let v = MapViewOfFile3(
+                            section,
+                            CURRENT_PROCESS,
+                            at as *mut _,
+                            off,
+                            n as usize,
+                            MEM_REPLACE_PLACEHOLDER,
+                            PAGE_READWRITE,
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        if v as u64 != at {
+                            let e = os("MapViewOfFile3");
+                            // Release the placeholders that were not replaced.
+                            for &(o, _) in &pieces[i..] {
+                                VirtualFree((p as u64 + o) as *mut _, 0, MEM_RELEASE);
+                            }
+                            return Err(e);
+                        }
+                        m.views.push(at);
+                    }
+                    m.base = p as u64;
+                }
+                Backing::AnonThp | Backing::Memfd => {
+                    return Err(Error::Unsupported(format!(
+                        "{backing:?} backing needs Linux"
+                    )));
+                }
+            }
+        }
+        m.populate();
+        Ok(m)
+    }
+
+    /// Touches every page (first write) so the run measures tracking, not demand paging.
+    #[cfg(windows)]
+    fn populate(&self) {
+        let mut a = self.base;
+        while a < self.base + self.len {
+            // SAFETY: inside the fresh read/write mapping, aligned.
+            unsafe { (*(a as *const AtomicU64)).store(1, Ordering::Relaxed) };
+            a += PAGE;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn new(len: u64, backing: Backing) -> Result<Self> {
         // SAFETY: fresh mappings chosen by the kernel; every page is populated by writing it.
         unsafe {
@@ -216,6 +450,11 @@ impl Mapping {
                     libc::close(fd);
                     p
                 }
+                Backing::Section | Backing::Watched => {
+                    return Err(Error::Unsupported(format!(
+                        "{backing:?} backing needs Windows"
+                    )));
+                }
             };
             if p == libc::MAP_FAILED {
                 return Err(Error::Os("mmap", std::io::Error::last_os_error()));
@@ -237,9 +476,26 @@ impl Mapping {
 }
 
 impl Drop for Mapping {
+    #[cfg(target_os = "linux")]
     fn drop(&mut self) {
         // SAFETY: unmapping our own mapping; nothing references it after the run.
         unsafe { libc::munmap(self.base as *mut libc::c_void, self.len as usize) };
+    }
+
+    #[cfg(windows)]
+    fn drop(&mut self) {
+        use win::*;
+        // SAFETY: releasing our own allocations / views; nothing references them after the run.
+        unsafe {
+            if self.section != 0 {
+                for &v in &self.views {
+                    UnmapViewOfFile(v as *const _);
+                }
+                CloseHandle(self.section as Handle);
+            } else if self.base != 0 {
+                VirtualFree(self.base as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 }
 
@@ -297,21 +553,55 @@ type Made = (Option<Box<dyn WriteTracker>>, Option<Hook>);
 fn make_tracker(cfg: &Config, map: &Mapping) -> Result<Made> {
     Ok(match cfg.mech {
         Mech::None => (None, None),
+        #[cfg(target_os = "linux")]
         Mech::Mprotect => {
             let t = MprotectTracker::new(map.base..map.base + map.len);
             let h: Hook = t.hook();
             (Some(Box::new(t)), Some(h))
         }
+        #[cfg(target_os = "linux")]
         Mech::Uffd => (Some(Box::new(UffdTracker::new()?)), None),
+        #[cfg(target_os = "linux")]
         Mech::SoftDirtyPagemap => (
             Some(Box::new(SoftDirtyTracker::new(SoftDirtyRead::Pagemap)?)),
             None,
         ),
+        #[cfg(target_os = "linux")]
         Mech::SoftDirtyScan => (
             Some(Box::new(SoftDirtyTracker::new(SoftDirtyRead::Scan)?)),
             None,
         ),
+        #[cfg(not(target_os = "linux"))]
+        Mech::Mprotect | Mech::Uffd | Mech::SoftDirtyPagemap | Mech::SoftDirtyScan => {
+            return Err(Error::Unsupported(format!(
+                "{} needs Linux",
+                cfg.mech.name()
+            )));
+        }
         Mech::Hash => (Some(Box::new(HashTracker::new())), None),
+        #[cfg(windows)]
+        Mech::VProtect => {
+            // As the live path (psvi-ffi win_writes): one tracker over the guest window, the
+            // configured fault window, no exclusions.
+            let t = crate::vprotect::ProtectTracker::new(
+                map.base..map.base + map.len,
+                cfg.fault_window,
+            );
+            let h: Hook = t.hook();
+            (Some(Box::new(t)), Some(h))
+        }
+        #[cfg(windows)]
+        Mech::WriteWatch => (
+            Some(Box::new(crate::writewatch::WriteWatchTracker::new())),
+            None,
+        ),
+        #[cfg(not(windows))]
+        Mech::VProtect | Mech::WriteWatch => {
+            return Err(Error::Unsupported(format!(
+                "{} needs Windows",
+                cfg.mech.name()
+            )));
+        }
     })
 }
 
@@ -330,6 +620,7 @@ struct WriterOut {
     chunk_lat: Vec<u32>,
     frame_cpu: Vec<u64>,
     frame_instr: Vec<u64>,
+    frame_cycles: Vec<u64>,
     minflt: u64,
     frames: u64,
 }
@@ -374,7 +665,7 @@ fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> Writ
         };
         last_frame = f;
         let cpu0 = thread_cpu_ns();
-        let in0 = perf.as_ref().map_or(0, |p| p.read().0);
+        let (in0, cy0) = perf.as_ref().map_or((0, 0), |p| p.read());
         targets.clear();
         for _ in 0..cold {
             targets.push(lay.reg_pages[rng.below(lay.reg_pages.len() as u64) as usize]);
@@ -427,7 +718,11 @@ fn writer(id: usize, cfg: &Config, base: u64, lay: &Layout, sh: &Shared) -> Writ
         }
         out.frame_cpu.push(thread_cpu_ns() - cpu0);
         if let Some(p) = &perf {
-            out.frame_instr.push(p.read().0 - in0);
+            let (i1, c1) = p.read();
+            if p.has_instructions() {
+                out.frame_instr.push(i1 - in0);
+            }
+            out.frame_cycles.push(c1 - cy0);
         }
         out.frames += 1;
         sh.done.fetch_add(1, Ordering::AcqRel);
@@ -524,7 +819,9 @@ pub fn run(cfg: &Config) -> Result<Report> {
                         rep.collect_cpu_ns.push(thread_cpu_ns() - c0);
                         if let (Some(p), Some((i0, y0))) = (&perf, p0) {
                             let (i1, y1) = p.read();
-                            rep.collect_instr.push(i1 - i0);
+                            if p.has_instructions() {
+                                rep.collect_instr.push(i1 - i0);
+                            }
                             rep.collect_cycles.push(y1 - y0);
                         }
                         rep.collect_wall_ns.push(w0.elapsed().as_nanos() as u64);
@@ -601,6 +898,7 @@ pub fn run(cfg: &Config) -> Result<Report> {
         rep.chunk_lat_ns.extend_from_slice(&o.chunk_lat);
         rep.writer_frame_cpu_ns.extend_from_slice(&o.frame_cpu);
         rep.writer_frame_instr.extend_from_slice(&o.frame_instr);
+        rep.writer_frame_cycles.extend_from_slice(&o.frame_cycles);
         rep.writer_minor_faults += o.minflt;
         rep.writer_frames += o.frames;
         rep.tracked_writes += o.write_lat.len() as u64;
