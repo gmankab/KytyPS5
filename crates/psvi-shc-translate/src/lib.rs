@@ -3326,7 +3326,14 @@ impl Translator<'_> {
             }
             Opcode::DsBpermuteB32 => {
                 self.ir.resources.uses_subgroup_ops = true;
+                // the byte address includes the instruction offset (DS_PERMUTE, Memory.cpp:911-916)
                 let addr = self.read_u32(&inst.src0);
+                let addr = if inst.offset != 0 {
+                    let off = self.const_u32(inst.offset);
+                    self.u32_op(IrOp::IAdd(addr, off))
+                } else {
+                    addr
+                };
                 let val = self.read_u32(&inst.src1);
                 // index (addr >> 2) & 31 within the lane's 32-lane half; an EXEC-disabled source
                 // reads 0 (reference EmitBpermuteU32 / EmitDsMaskedLaneRead,
