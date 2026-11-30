@@ -17,7 +17,7 @@ pub mod mesh; // mesh/primitive stage (SHCMESH)
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
 use psvi_shc_ir::{
     AtomicOp, BlockId, DeviceAddressAccess, HostProfile, IrOp, IrProgram, IrTerminator, LayoutVersion,
-    SafeReason, Stage, ValueId,
+    PixelInputInfo, SafeReason, Stage, ValueId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -948,8 +948,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             Some(t) => {
                                 let bit = 1u8 << t.min(7);
                                 let ty = if p.target_packed_unorm_mask & bit != 0 {
-                                    gaps.insert("packed UNorm render-target encoding not lowered".into());
-                                    ty_v4u32
+                                    ty_v4u32 // packed UNorm stores its encoded bits (spirvEmitterFlow.cpp:632-646)
                                 } else if p.target_sint_mask & bit != 0 {
                                     imgs.vec(&mut b, ty_i32, 4)
                                 } else if p.target_uint_mask & bit != 0 {
@@ -2294,6 +2293,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             ty_bool,
                             glsl_ext,
                             &get_const_u32,
+                            UnormRounding::RoundEven,
                         );
                         if info.packed {
                             // packed bitfield: every component inserts into the one format dword
@@ -3766,8 +3766,123 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                     0
                 }
-                IrOp::ExportColor { target, values } => {
-                    if let Some(&(var, ty)) = var_out_colors.get(target).filter(|v| v.0 != 0) {
+                IrOp::ExportColor { target, values, en, compr } => {
+                    // packed UNorm render target: the guest's rgb floats are encoded into the
+                    // k11_11_10UNorm bitfield and stored as uvec4 (spirvEmitterFlow.cpp:617-646).
+                    // The reference refuses the module when the export is compressed, the
+                    // output mode is not 9, or the mapped enable mask misses rgb (:627-631).
+                    let packed_unorm = ir.pixel.and_then(|p| {
+                        let rt = p.export_target(*target)?;
+                        (p.target_packed_unorm_mask & (1u8 << rt.min(7)) != 0).then_some(p)
+                    });
+                    if let Some(p) = packed_unorm {
+                        let idx = *target as usize;
+                        let mapping = p.target_export_mapping.get(idx).copied().unwrap_or(0xe4);
+                        let mode = p.target_output_mode.get(idx).copied().unwrap_or(0);
+                        // en == 0 exports return before any store (spirvEmitterFlow.cpp:530-532)
+                        if *en != 0 && (*compr || mode != 9 || PixelInputInfo::apply_mask(mapping, *en) & 7 != 7) {
+                            return Err(SafeReason::SpirvEmit(format!(
+                                "packed UNorm export {target} refused (compr={compr} mode={mode} en={en:#x})"
+                            )));
+                        }
+                        if *en != 0 {
+                        if let Some(&(var, _)) = var_out_colors.get(target).filter(|v| v.0 != 0) {
+                            let rounding = if p.target_round_mode & (1u8 << idx.min(7)) != 0 {
+                                UnormRounding::Truncate
+                            } else {
+                                UnormRounding::HalfUp
+                            };
+                            let val = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::COMPOSITE_CONSTRUCT,
+                                &[ty_v4f32, val, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
+                            );
+                            // component swizzle before packing (:618-625)
+                            let val = if PixelInputInfo::mapping_is_identity(mapping) {
+                                val
+                            } else {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::VECTOR_SHUFFLE,
+                                    &[
+                                        ty_v4f32, id, val, val,
+                                        PixelInputInfo::map_component(mapping, 0),
+                                        PixelInputInfo::map_component(mapping, 1),
+                                        PixelInputInfo::map_component(mapping, 2),
+                                        PixelInputInfo::map_component(mapping, 3),
+                                    ],
+                                );
+                                id
+                            };
+                            let ubits = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4u32, ubits, val]);
+                            let info = format_info(30).expect("k11_11_10UNorm");
+                            let mut packed = c0;
+                            for comp in 0..3usize {
+                                let raw = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::COMPOSITE_EXTRACT,
+                                    &[ty_u32, raw, ubits, comp as u32],
+                                );
+                                let enc = encode_store_component(
+                                    &mut b,
+                                    &mut u32_consts,
+                                    &info,
+                                    comp,
+                                    raw,
+                                    ty_u32,
+                                    ty_i32,
+                                    ty_f32,
+                                    ty_v2f32,
+                                    ty_bool,
+                                    glsl_ext,
+                                    &get_const_u32,
+                                    rounding,
+                                );
+                                // EncodePackedColorComponent: clamp handled inside, then shift to
+                                // the component's bit offset and OR (spirvEmitterMemoryHelpers.cpp:741-752)
+                                let shifted = if info.bit_offset[comp] == 0 {
+                                    enc
+                                } else {
+                                    let sh = get_const_u32(&mut b, &mut u32_consts, info.bit_offset[comp]);
+                                    let id = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, id, enc, sh]);
+                                    id
+                                };
+                                packed = if comp == 0 {
+                                    shifted
+                                } else {
+                                    let id = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, id, packed, shifted]);
+                                    id
+                                };
+                            }
+                            let out = b.alloc_id();
+                            SpirvBuilder::emit_into(
+                                &mut b.functions,
+                                op::COMPOSITE_CONSTRUCT,
+                                &[ty_v4u32, out, packed, c0, c0, c0],
+                            );
+                            SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, out]);
+                        }
+                        }
+                    } else if let Some(&(var, ty)) = var_out_colors.get(target).filter(|v| v.0 != 0) {
+                        // the reference swizzles every MRT export through target_export_mapping
+                        // and packs compressed/partial-mask exports (spirvEmitterFlow.cpp:300-370,
+                        // 617-625); only the packed-UNorm path lowers them
+                        if let Some(p) = ir.pixel {
+                            let idx = *target as usize;
+                            let mapping = p.target_export_mapping.get(idx).copied().unwrap_or(0xe4);
+                            if !PixelInputInfo::mapping_is_identity(mapping) {
+                                gaps.insert("color component mapping not lowered".into());
+                            }
+                            if *compr || *en != 0xf {
+                                gaps.insert("export compression or partial component mask not lowered".into());
+                            }
+                        }
                         let v4 = b.alloc_id();
                         SpirvBuilder::emit_into(
                             &mut b.functions,
@@ -4153,6 +4268,15 @@ type ConstFn<'a> = dyn Fn(&mut SpirvBuilder, &mut HashMap<u32, u32>, u32) -> u32
 
 /// The decoded layout of a buffer format (reference Format::GetFormatInfo / GetFormatComponentType,
 /// BufferFormat.h:8-240), for the types the emitter converts.
+/// UnormRounding (spirvEmitterInternal.h:510): RoundEven is the buffer-store default;
+/// render-target exports pick HalfUp or Truncate per `target_round_mode`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnormRounding {
+    RoundEven,
+    HalfUp,
+    Truncate,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FmtInfo {
     /// 0 uint, 1 sint, 2 unorm, 3 snorm, 4 uscaled, 5 sscaled, 6 float
@@ -4455,6 +4579,7 @@ fn encode_store_component(
     ty_bool: u32,
     glsl_ext: u32,
     get_const_u32: &ConstFn<'_>,
+    rounding: UnormRounding,
 ) -> u32 {
     let bits = info.bits[component];
     let kind = info.kind;
@@ -4552,7 +4677,14 @@ fn encode_store_component(
         if matches!(kind, 2 | 3) {
             let m = f32c(b, consts, max_value);
             out = bin(b, op::F_MUL, ty_f32, out, m);
-            out = ext(b, glsl::ROUND_EVEN, ty_f32, &[out]);
+            match rounding {
+                UnormRounding::RoundEven => out = ext(b, glsl::ROUND_EVEN, ty_f32, &[out]),
+                UnormRounding::HalfUp => {
+                    let half = f32c(b, consts, 0.5);
+                    out = bin(b, op::F_ADD, ty_f32, out, half);
+                }
+                UnormRounding::Truncate => {}
+            }
         }
         let conv = un(
             b,

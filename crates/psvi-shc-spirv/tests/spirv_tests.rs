@@ -876,3 +876,52 @@ fn float_image_atomic_orders_floats() {
         assert_eq!(cas_next(&spirv, old, 1), want_max, "FMax old={old:#x} src={src:#x}");
     }
 }
+
+/// SHCBIND: a packed-UNorm render target encodes the export's rgb into the k11_11_10UNorm
+/// bitfield (spirvEmitterFlow.cpp:617-646); refused exports error like the reference's EXIT.
+#[test]
+fn packed_unorm_render_target_export() {
+    use psvi_shc_ir::pixel::PixelInputInfo;
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+
+    let pixel_info = |mode: u8, compr_gate: bool| {
+        let mut b = vec![0u8; 232];
+        b[160] = mode; // target_output_mode[0]
+        b[168..172].copy_from_slice(&0xfu32.to_le_bytes()); // target_shader_mask: target 0
+        b[172] = 0xe4; // target_export_mapping[0]: identity
+        b[180] = 1; // target_packed_unorm_mask: render target 0
+        b[183] = 0; // target_round_mode: HalfUp
+        let _ = compr_gate;
+        PixelInputInfo::parse(&b).unwrap()
+    };
+    let prog = |mode: u8, en: u32, compr: bool| {
+        let mut ir = IrProgram::new(Stage::Pixel, 0x77, 64);
+        ir.pixel = Some(pixel_info(mode, compr));
+        let bb = ir.add_block();
+        let vals: Vec<_> = [0.25f32, 0.5, 1.0, 0.0]
+            .iter()
+            .map(|&v| ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(v.to_bits())))
+            .collect();
+        ir.emit(
+            bb,
+            IrType::Void,
+            Uniformity::Varying,
+            IrOp::ExportColor { target: 0, values: [vals[0], vals[1], vals[2], vals[3]], en, compr },
+        );
+        ir
+    };
+
+    // mode 9 + full rgb enable: lowered, valid SPIR-V, no gap
+    let m = emit_spirv(&prog(9, 0xf, false), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("packed UNorm")), "{:?}", m.gaps);
+
+    // the reference refuses: compressed export, wrong output mode, partial enable mask
+    for (mode, en, compr) in [(9, 0xf, true), (0, 0xf, false), (9, 0x3, false)] {
+        let r = emit_spirv(&prog(mode, en, compr), &HostProfile::default());
+        assert!(matches!(&r, Err(e) if format!("{e:?}").contains("packed UNorm")), "mode={mode} en={en:#x} compr={compr}: {r:?}");
+    }
+    // en == 0 stores nothing and is not an error
+    let m = emit_spirv(&prog(9, 0, false), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+}
