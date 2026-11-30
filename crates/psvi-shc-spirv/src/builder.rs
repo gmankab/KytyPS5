@@ -187,6 +187,7 @@ pub mod cap {
     pub const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5304;
     pub const STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5305;
     pub const PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+    pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 }
 
 /// SPIR-V storage classes.
@@ -215,6 +216,7 @@ pub mod deco {
     pub const LOCATION: u32 = 30;
     pub const FLAT: u32 = 14;
     pub const NO_PERSPECTIVE: u32 = 13;
+    pub const PER_VERTEX_KHR: u32 = 5285;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
@@ -235,6 +237,8 @@ pub mod builtin {
     pub const VERTEX_INDEX: u32 = 42;
     pub const INSTANCE_INDEX: u32 = 43;
     pub const SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+    pub const BARY_COORD_KHR: u32 = 5286;
+    pub const BARY_COORD_NO_PERSP_KHR: u32 = 5287;
 }
 
 /// SPIR-V execution models.
