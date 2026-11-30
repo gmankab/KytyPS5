@@ -1885,8 +1885,15 @@ impl Translator<'_> {
         }
         let tail: Vec<IrInst> = self.ir.blocks[bi].insts.drain(first..).collect();
         let bb = self.cur_bb;
+        // an instruction the translator already predicated (PredBegin, op, PredEnd) keeps its
+        // own, narrower condition (DS_APPEND/DS_CONSUME: one elected EXEC lane)
+        let mut own = 0usize;
         for inst in tail {
-            let wrap = needs(&inst.op) && predicable(inst.ty);
+            if matches!(inst.op, IrOp::PredBegin(_)) {
+                own = 3;
+            }
+            let wrap = own == 0 && needs(&inst.op) && predicable(inst.ty);
+            own = own.saturating_sub(1);
             if wrap {
                 self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::PredBegin(exec));
             }
@@ -3261,6 +3268,41 @@ impl Translator<'_> {
                 if inst.dst.kind == OperandKind::Vgpr {
                     self.set_vgpr(inst.dst.reg + 1, res_hi);
                 }
+                Ok(())
+            }
+            Opcode::DsAppend | Opcode::DsConsume => {
+                // DS_APPEND / DS_CONSUME on LDS (DS_APPEND_CONSUME Memory.cpp:840-846,
+                // EmitAppendConsume spirvEmitterMemory.cpp:2152-2230): the first EXEC lane adds
+                // (subtracts) the EXEC lane count to the dword at offset & 0xfffc with one
+                // atomic, and every lane receives the counter's old value. GDS counters need
+                // the GDS binding, which the emitter does not declare yet.
+                if inst.gds {
+                    return Err(SafeReason::UnsupportedOpcode { pc: inst.pc, opcode: format!("{:?} gds (no GDS binding)", inst.opcode) });
+                }
+                self.ir.resources.uses_shared_memory = true;
+                let e = self.exec;
+                let [lo, hi] = self.ballot_words(e);
+                let n_lo = self.u32_op(IrOp::BitCount(lo));
+                let n_hi = self.u32_op(IrOp::BitCount(hi));
+                let count = self.u32_op(IrOp::IAdd(n_lo, n_hi));
+                // first EXEC lane: the low word's lowest set bit, else 32 + the high word's
+                let f_lo = self.u32_op(IrOp::FindILsb(lo));
+                let f_hi = self.u32_op(IrOp::FindILsb(hi));
+                let c32 = self.const_u32(32);
+                let f_hi = self.u32_op(IrOp::IAdd(f_hi, c32));
+                let lo_set = self.bool_u(IrOp::CmpNe(lo, self.zero_u32));
+                let first = self.u32_op(IrOp::Select { cond: lo_set, if_true: f_lo, if_false: f_hi });
+                let me = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetSubgroupLocalInvocationId);
+                let is_first = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpEq(me, first));
+                let any = self.bool_u(IrOp::CmpNe(count, self.zero_u32));
+                let cond = self.ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::BoolAnd(is_first, any));
+                let byte_offset = self.const_u32(inst.offset & 0xfffc);
+                let op = if inst.opcode == Opcode::DsAppend { AtomicOp::Add } else { AtomicOp::Sub };
+                self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::PredBegin(cond));
+                let old = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset, op, value: count, compare: None });
+                self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::PredEnd);
+                let r = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SubgroupShuffle(old, first));
+                self.write_operand(&inst.dst, r);
                 Ok(())
             }
             Opcode::DsSwizzleB32 => {

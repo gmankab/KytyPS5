@@ -176,6 +176,29 @@ pub fn cases() -> Vec<Case> {
         let fin = vals.iter().fold(init, |a, &b| model(a, b));
         v.push(Case::new(format!("{n} same address"), Class::Lds, op, dsa).asm_s(vec![format!("{n} v2, v1")]).vin(1, vals).vin(2, lanes(&[128])).lds(128, init).want(Expect::Lds(128, fin)));
     }
+    // DS_APPEND / DS_CONSUME on LDS (frontend/translate/Memory.cpp:840-846, EmitAppendConsume
+    // backend/spirv/spirvEmitterMemory.cpp:2152-2230): the counter at offset & 0xfffc moves by
+    // the number of EXEC lanes; every EXEC lane gets the old value, the others keep v10.
+    {
+        let prior: Vec<u32> = (0..LANES as u32).map(|l| 0xdead_0000 | l).collect();
+        for (n, op, append) in [("ds_append", "DsAppend", true), ("ds_consume", "DsConsume", false)] {
+            for (tag, exec) in [("partial", 0x0000_00f0_0000_ff00u64), ("upper half only", 0x00ff_0000_0000_0000), ("full", u64::MAX)] {
+                let count = exec.count_ones();
+                let old = 1000u32;
+                let new = if append { old + count } else { old - count };
+                let want: Vec<u32> = (0..LANES).map(|l| if exec >> l & 1 != 0 { old } else { prior[l] }).collect();
+                v.push(
+                    Case::new(format!("{n} {tag}"), Class::Lds, op, "frontend/translate/Memory.cpp:840-846; backend/spirv/spirvEmitterMemory.cpp:2152-2230")
+                        .asm_s(vec![format!("{n} v10 offset:18")])
+                        .vin(10, prior.clone())
+                        .exec(exec)
+                        .lds(16, old)
+                        .want(Expect::Vgpr(10, want, Cmp::Exact))
+                        .want(Expect::Lds(16, new)),
+                );
+            }
+        }
+    }
     // SHC7: DS_MIN_F32 / DS_MAX_F32 order floats (was an unsigned min/max: wrong for negatives)
     for (n, op, init, max) in [("ds_min_f32", "DsMinF32", 0x4000_0000u32, false), ("ds_max_f32", "DsMaxF32", 0xc000_0000, true)] {
         let vals: Vec<u32> = (0..LANES as u32).map(|l| (((l as f32) - 20.5) * 1.25).to_bits()).collect();

@@ -2355,3 +2355,36 @@ fn check_spirv_val(words: &[u32], tag: &str) {
     let _ = std::fs::remove_file(&path);
     assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
 }
+
+/// DS_APPEND / DS_CONSUME on LDS (EmitAppendConsume spirvEmitterMemory.cpp:2152-2230): one
+/// OpAtomicIAdd / OpAtomicISub of the EXEC lane count, run by the elected lane inside a
+/// selection, its result broadcast with OpGroupNonUniformShuffle; valid in both layouts.
+/// The GDS form stays refused (no GDS binding in the emitter).
+#[test]
+fn ds_append_consume_emit_one_elected_atomic() {
+    // buffer_store_dword v10, v0, s[8:11], 0 offen keeps the result live
+    let bstore0 = (0x38u32 << 26) | (0x1c << 18) | (1 << 12);
+    let bstore1 = (128u32 << 24) | (2 << 16) | (10 << 8);
+    // ds_append / ds_consume v10 offset:18 (OpAtomicIAdd 234, OpAtomicISub 235)
+    for (word0, atomic, other) in [(0xd8f8_0012u32, 234u32, 235u32), (0xd8f4_0012, 235, 234)] {
+        let words = [word0, 0x0a00_0000, bstore0, bstore1, S_ENDPGM];
+        let decoded = decode_program(&words).unwrap();
+        let ir = translate_program(&decoded, &TranslateConfig { stage: Stage::Compute, shader_hash: 0x57, ..TranslateConfig::default() })
+            .unwrap_or_else(|e| panic!("{word0:#x}: {e:?}"));
+        for layout in [LayoutVersion::V0, LayoutVersion::V1] {
+            let m = emit_spirv(&ir, &HostProfile { layout, ..HostProfile::default() }).unwrap();
+            verify_spirv_structure(&m.spirv).unwrap();
+            spirv_val(&m.spirv, &format!("append-{word0:#x}-{layout:?}"));
+            let is = insts(&m.spirv);
+            let count = |opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
+            assert_eq!(count(atomic), 1, "{word0:#x} {layout:?}: one counter atomic");
+            assert_eq!(count(other), 0, "{word0:#x} {layout:?}: not the other direction");
+            // OpSelectionMerge 247 (the elected-lane guard), OpGroupNonUniformShuffle 345
+            assert!(count(247) >= 1 && count(345) >= 1, "{word0:#x} {layout:?}: guarded atomic, broadcast");
+        }
+    }
+    // gds bit (word 0 bit 17): refused, never an LDS substitute
+    let words = [0xd8f8_0012u32 | (1 << 17), 0x0a00_0000, bstore0, bstore1, S_ENDPGM];
+    let decoded = decode_program(&words).unwrap();
+    assert!(translate_program(&decoded, &TranslateConfig { stage: Stage::Compute, shader_hash: 0x58, ..TranslateConfig::default() }).is_err(), "GDS append is refused");
+}
