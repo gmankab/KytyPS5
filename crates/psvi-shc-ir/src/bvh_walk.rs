@@ -73,8 +73,8 @@ pub struct WalkLoop {
     /// The memory (stack) class that also feeds the node pointer, if any.
     pub stack: Option<Recurrence>,
     pub ray: RayInputs,
-    /// Result dwords read (bit i: dword i).
-    pub hit_channels: u8,
+    /// Result dwords read (bit i: dword i; BVH8 results have 17 dwords).
+    pub hit_channels: u32,
     /// Header phis (other than the node phi) whose back-edge value depends on the result: the
     /// hit state the loop carries (closest t, primitive, ...).
     pub hit_state_phis: u32,
@@ -509,8 +509,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// Hit outputs: dwords read, header phis fed, uses outside the loop.
-    fn hit_outputs(&self, l: &Loop, result: ValueId, node_phi: ValueId) -> (u8, u32, bool) {
-        let mut channels = 0u8;
+    fn hit_outputs(&self, l: &Loop, result: ValueId, node_phi: ValueId) -> (u32, u32, bool) {
+        let mut channels = 0u32;
         let mut seen = BTreeSet::new();
         let mut work = vec![result];
         let mut escapes = false;
@@ -522,7 +522,7 @@ impl<'a> Ctx<'a> {
             for &(bi, inst) in self.users.get(&v).map(Vec::as_slice).unwrap_or(&[]) {
                 if v == result {
                     if let IrOp::ExtractElement { index, .. } = inst.op {
-                        channels |= 1u8 << index.min(7);
+                        channels |= 1u32 << index.min(31);
                     }
                 }
                 // a Select's condition is not data (module comment)

@@ -696,6 +696,29 @@ pub enum IrOp {
         ray_inv_dir: [ValueId; 3],
         is_bvh8: bool,
     },
+    /// IMAGE_BVH8_INTERSECT_RAY (op 0xe5, `Bvh8Intersect`, Memory.cpp:918-938): the T# dwords,
+    /// and the 11 ray address dwords (MakeImageAddress, Memory.cpp:277-299; 10 NSA addresses,
+    /// :285-286): 64-bit BVH base, extent, instance mask, origin, direction, node. Its result
+    /// (`IrType::Bvh8Result`, read with `Bvh8Extract`) has 17 dwords: 0-9 the destination
+    /// dwords, 10-15 the (instance-transformed) origin and direction, 16 nonzero for an
+    /// instance node (TypeBvh8Result, spirvEmitterTrinityBvh.cpp:5-11). Lanes outside `exec`
+    /// return the null result (EmitBvh8Intersect :488-505).
+    Bvh8IntersectRay {
+        descriptor: [ValueId; 4],
+        base: [ValueId; 2],
+        extent: ValueId,
+        mask: ValueId,
+        origin: [ValueId; 3],
+        dir: [ValueId; 3],
+        node: ValueId,
+        exec: ValueId,
+    },
+    /// Dword `index` (0..=16) of a `Bvh8IntersectRay` result (EmitBvh8Extract,
+    /// spirvEmitterTrinityBvh.cpp:475-486).
+    Bvh8Extract {
+        result: ValueId,
+        index: u8,
+    },
     DsBvhStackPushPop {
         addr: ValueId,
         data0: ValueId,
@@ -1202,6 +1225,19 @@ impl IrOp {
                     f(v);
                 }
             }
+            Self::Bvh8IntersectRay { descriptor, base, extent, mask, origin, dir, node, exec } => {
+                for &v in descriptor.iter().chain(base) {
+                    f(v);
+                }
+                f(*extent);
+                f(*mask);
+                for &v in origin.iter().chain(dir) {
+                    f(v);
+                }
+                f(*node);
+                f(*exec);
+            }
+            Self::Bvh8Extract { result, .. } => f(*result),
             Self::DsBvhStackPushPop {
                 addr, data0, data1, ..
             } => {

@@ -69,6 +69,8 @@ pub enum IrType {
     Vec2U32,
     Vec4U32,
     Vec4F32,
+    /// Result of `IrOp::Bvh8IntersectRay`: 17 dwords, read with `IrOp::Bvh8Extract`.
+    Bvh8Result,
 }
 
 /// Wave uniformity classification (ARCHITECTURE §10).

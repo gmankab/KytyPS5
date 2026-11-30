@@ -1,7 +1,7 @@
 // GPL-2.0-only. BVH walk recognition (`psvi_shc_ir::bvh_walk`) on small hand-built IR programs:
 // a direct walk, stack walks (LDS, DS_BVH_STACK_PUSH8_POP1, memory), nested loops, and loops
 // that are not walks (a counter loop, an invariant node, no loop, a Select condition that is not
-// data). CPU only.
+// data), and IMAGE_BVH8_INTERSECT_RAY walks in the translator's shape. CPU only.
 
 use psvi_shc_ir::bvh_walk::{InputClass, NotWalkReason, Recurrence, WalkStatus, analyze_bvh_walks};
 use psvi_shc_ir::{BlockId, BufferId, IrOp, IrProgram, IrTerminator, IrType, Stage, Uniformity, ValueId};
@@ -331,19 +331,133 @@ fn intersect_outside_a_loop() {
     assert_eq!(only(&ir), WalkStatus::NotRecognised(NotWalkReason::NotInLoop));
 }
 
-#[test]
-fn bvh8_is_not_modelled() {
+/// IMAGE_BVH8_INTERSECT_RAY in the translator's shape (IMAGE_BVH8, Memory.cpp:918-938): the node
+/// is a header phi; the destination dwords 0, 1, 4, 5, 8, 9 keep their previous value for an
+/// instance node (`Select(extract(16) != 0, previous, extract(i))`), and the origin and
+/// direction registers take dwords 10-15 for an instance node.
+struct Bvh8Loop {
+    ir: IrProgram,
+    blocks: [BlockId; 4],
+    node: ValueId,
+    dst0: ValueId,
+    ray: [ValueId; 6],
+    base: [ValueId; 2],
+    x: ValueId,
+}
+
+fn bvh8_loop(node_from_result: bool, base_from_result: bool) -> Bvh8Loop {
     let (mut ir, [b0, b1, b2, b3]) = single_loop();
     let r = ray(&mut ir, b0);
     let root = c(&mut ir, b0, 0x25);
+    let desc = [c(&mut ir, b0, 0xd0), c(&mut ir, b0, 0xd1), c(&mut ir, b0, 0xd2), c(&mut ir, b0, 0xd3)];
+    let base0 = [c(&mut ir, b0, 0x1000), c(&mut ir, b0, 0)];
+    let mask = c(&mut ir, b0, 0xff);
+    let prev0 = c(&mut ir, b0, 0);
     let node = phi(&mut ir, b1);
-    let x = bvh(&mut ir, b2, node, &r, true);
-    let child = ext(&mut ir, b2, x, 0);
-    let more = ne_null(&mut ir, b2, child);
+    let dst0 = phi(&mut ir, b1);
+    let ray_phis: Vec<ValueId> = (0..6).map(|_| phi(&mut ir, b1)).collect();
+    let base = [phi(&mut ir, b1), phi(&mut ir, b1)];
+    let exec = v(&mut ir, b2, IrType::Bool, IrOp::ConstBool(true));
+    let x = v(
+        &mut ir,
+        b2,
+        IrType::Bvh8Result,
+        IrOp::Bvh8IntersectRay {
+            descriptor: desc,
+            base,
+            extent: r.extent,
+            mask,
+            origin: [ray_phis[0], ray_phis[1], ray_phis[2]],
+            dir: [ray_phis[3], ray_phis[4], ray_phis[5]],
+            node,
+            exec,
+        },
+    );
+    let get = |ir: &mut IrProgram, i: u8| v(ir, b2, IrType::U32, IrOp::Bvh8Extract { result: x, index: i });
+    let r16 = get(&mut ir, 16);
+    let zero = c(&mut ir, b2, 0);
+    let instance = v(&mut ir, b2, IrType::Bool, IrOp::CmpNe(r16, zero));
+    let r0 = get(&mut ir, 0);
+    let d0 = v(&mut ir, b2, IrType::U32, IrOp::Select { cond: instance, if_true: dst0, if_false: r0 });
+    let mut ray_next = Vec::new();
+    for (i, &p) in ray_phis.iter().enumerate() {
+        let ri = get(&mut ir, 10 + i as u8);
+        ray_next.push(v(&mut ir, b2, IrType::U32, IrOp::Select { cond: instance, if_true: ri, if_false: p }));
+    }
+    let node_next = if node_from_result { d0 } else { node };
+    let base_next = if base_from_result {
+        [get(&mut ir, 2), get(&mut ir, 3)]
+    } else {
+        base
+    };
+    let more = ne_null(&mut ir, b2, d0);
     term(&mut ir, b2, cond_br(more, b1, b3));
-    set_phi(&mut ir, node, &[(b0, root), (b2, child)]);
-    let rep = analyze_bvh_walks(&ir);
+    set_phi(&mut ir, node, &[(b0, root), (b2, node_next)]);
+    set_phi(&mut ir, dst0, &[(b0, prev0), (b2, d0)]);
+    let first = [r.origin, r.dir].concat();
+    for i in 0..6 {
+        set_phi(&mut ir, ray_phis[i], &[(b0, first[i]), (b2, ray_next[i])]);
+    }
+    for i in 0..2 {
+        set_phi(&mut ir, base[i], &[(b0, base0[i]), (b2, base_next[i])]);
+    }
+    let ray = [ray_phis[0], ray_phis[1], ray_phis[2], ray_phis[3], ray_phis[4], ray_phis[5]];
+    Bvh8Loop { ir, blocks: [b0, b1, b2, b3], node, dst0, ray, base, x }
+}
+
+#[test]
+fn bvh8_direct_walk() {
+    let l = bvh8_loop(true, false);
+    let rep = analyze_bvh_walks(&l.ir);
+    assert_eq!(rep.sites.len(), 1, "one BVH8 intersect");
     assert!(rep.sites[0].is_bvh8);
-    assert_eq!(rep.sites[0].status, WalkStatus::NotRecognised(NotWalkReason::Bvh8NotModelled));
-    assert_eq!(rep.recognised(), 0);
+    assert_eq!(rep.sites[0].value, l.x);
+    let WalkStatus::Recognised(w) = &rep.sites[0].status else { panic!("BVH8 walk not recognised: {}", rep.sites[0]) };
+    assert_eq!(w.header, l.blocks[1]);
+    assert_eq!(w.node_phi, l.node);
+    assert_eq!((w.recurrence, w.stack), (Recurrence::Direct, None));
+    assert_eq!(w.ray.extent, InputClass::Invariant);
+    assert_eq!((w.ray.origin, w.ray.dir), (InputClass::LoopCarried, InputClass::LoopCarried), "instance nodes rewrite the ray");
+    assert_eq!(w.ray.inv_dir, w.ray.dir, "BVH8 derives the inverse direction from the direction");
+    assert_eq!(w.hit_channels, 0x1fc01, "dwords 0, 10-15 and the instance flag 16");
+    assert_eq!(w.hit_state_phis, 7, "dst0 and the six ray registers");
+    assert!(!w.hit_escapes);
+    let _ = (l.dst0, l.ray, l.base);
+}
+
+#[test]
+fn bvh8_walk_through_the_base_pointer() {
+    // The node operand is fixed; the walk moves through the 64-bit base (an instance's BLAS).
+    let l = bvh8_loop(false, true);
+    let WalkStatus::Recognised(w) = only(&l.ir) else { panic!("BVH8 base walk not recognised") };
+    assert!(l.base.contains(&w.node_phi), "the base phi carries the walk");
+    assert_eq!(w.recurrence, Recurrence::Direct);
+    assert_eq!(w.hit_channels & 0b1100, 0b1100, "dwords 2 and 3");
+}
+
+#[test]
+fn bvh8_invariant_node_and_base_is_not_a_walk() {
+    let l = bvh8_loop(false, false);
+    let rep = analyze_bvh_walks(&l.ir);
+    assert!(rep.sites[0].is_bvh8);
+    assert_eq!(rep.sites[0].status, WalkStatus::NotRecognised(NotWalkReason::NodeNotLoopCarried));
+}
+
+#[test]
+fn bvh8_outside_a_loop() {
+    let mut ir = IrProgram::new(Stage::Compute, 0, 32);
+    let b0 = ir.add_block();
+    let r = ray(&mut ir, b0);
+    let k = c(&mut ir, b0, 0);
+    let exec = v(&mut ir, b0, IrType::Bool, IrOp::ConstBool(true));
+    v(
+        &mut ir,
+        b0,
+        IrType::Bvh8Result,
+        IrOp::Bvh8IntersectRay { descriptor: [k; 4], base: [k; 2], extent: r.extent, mask: k, origin: r.origin, dir: r.dir, node: k, exec },
+    );
+    let rep = analyze_bvh_walks(&ir);
+    assert_eq!(rep.sites.len(), 1);
+    assert!(rep.sites[0].is_bvh8);
+    assert_eq!(rep.sites[0].status, WalkStatus::NotRecognised(NotWalkReason::NotInLoop));
 }
