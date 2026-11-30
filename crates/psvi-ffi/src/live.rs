@@ -2366,6 +2366,10 @@ impl<'s> LiveRender<'s> {
                 }
             }
         }
+        if pushed.is_ok() && self.renderer.pending() > 0 && self.renderer.lower.loop_budget_full() {
+            // The unit's compute loops can cost half the loop budget: it ends here.
+            self.submit("loop budget");
+        }
         if pushed.is_ok() && self.renderer.pending() >= self.cfg.unit_ops.max(1) {
             // Units stay at most PSVI_RENDER_UNIT_OPS ops inside a segment too (the drive loop
             // splits only between segments): with PSVI_RENDER_SUBMIT_WAIT a hang names its
@@ -4269,6 +4273,12 @@ pub fn with_live<R>(
             ctx.caps().limits.max_compute_shared_memory_size
         ));
     }
+    // Before the first module, layout and lowering: this host binds the loop report buffer.
+    log.line(&format!(
+        "PSVI-RENDER: loop report {} ({}; one line per unit in the pre-submit log)",
+        if psvi_pipeline::fuel::host_binds_report() { "on" } else { "off" },
+        psvi_pipeline::fuel::REPORT_ENV
+    ));
     let info = psvi_record::device::device_info(ctx, heap_cap);
     log.line(&format!(
         "PSVI-RENDER: subgroup size control: compute={} fragment={} (min {} max {}): pipelines require the guest wave",

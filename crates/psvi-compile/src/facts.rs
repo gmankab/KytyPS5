@@ -35,6 +35,10 @@ pub struct ModuleResources {
     pub samplers: Vec<SamplerFact>,
     pub user_data_registers: Vec<u32>,
     pub rect: Vec<RectParam>,
+    /// `psvi_pipeline::fuel::invocation_bound` of the module's SPIR-V (`None`: not read).
+    pub loop_bound: Option<u64>,
+    /// `psvi_pipeline::fuel::local_size`.
+    pub local_size: u32,
 }
 
 /// Reads a module's resources (the translator's module views).
@@ -80,6 +84,8 @@ pub fn module_resources(m: &psvi_shader::Module) -> ModuleResources {
             .iter()
             .map(|r| (r.input_location, r.output_location, r.flat != 0))
             .collect(),
+        loop_bound: Some(psvi_pipeline::fuel::invocation_bound(m.spirv())),
+        local_size: psvi_pipeline::fuel::local_size(m.spirv()),
     }
 }
 
@@ -112,6 +118,8 @@ pub fn bind_facts_from(id: u64, i: &ModuleInfo, r: ModuleResources) -> BindFacts
         samplers: r.samplers,
         user_data_registers: r.user_data_registers,
         rect: r.rect,
+        loop_bound: r.loop_bound,
+        local_size: r.local_size,
     }
 }
 

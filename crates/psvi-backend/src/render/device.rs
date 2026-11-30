@@ -27,7 +27,7 @@ use psvi_vk::{
 
 use super::hang::{LastUnit, crumb_line, guard_record_line};
 use super::heap::{HeapDevice, HeapHost};
-use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
+use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, LOOP_REPORT, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
 use super::tex::{TexImage, TexSource, TexView, format_aspects};
 
 /// The device's host format for a Z16 target with S8, probed as the reference does
@@ -200,6 +200,47 @@ pub struct DeviceHalf<'c> {
     present_slot: Option<(u32, Arc<Buffer>)>,
     /// Host readback buffers of completed units, kept for reuse (same size).
     readback_spare: Vec<Buffer>,
+    /// Loop report buffers of submitted units, oldest first ([`Self::poll_loop_reports`]).
+    loop_reports: std::collections::VecDeque<LoopReport>,
+    loop_report_spare: Vec<Buffer>,
+    /// Units whose loop report was read / of those, units in which a loop cap fired.
+    pub loop_units_read: u64,
+    pub loop_units_fired: u64,
+}
+
+/// One submitted unit's loop report buffer.
+struct LoopReport {
+    buf: Buffer,
+    /// The unit's last timeline value.
+    value: u64,
+    label: String,
+    /// All rendered ops of the unit / those with loops in a module.
+    ops: usize,
+    loop_tags: Vec<u64>,
+}
+
+/// The line of one unit's loop report (`words`: 0 = a cap fired, 1 = a loop ended without).
+fn loop_report_line(when: &str, r: &LoopReport, words: [u32; 2]) -> String {
+    let verdict = match words {
+        [0, 0] => "no loop exit ran",
+        [0, _] => "loops ran, no cap fired",
+        _ => "LOOP CAP FIRED",
+    };
+    format!(
+        "loop report {when} {}: {verdict} (word0={} word1={}; {} ops, {} with loops: tags {:?})",
+        r.label,
+        words[0],
+        words[1],
+        r.ops,
+        r.loop_tags.len(),
+        r.loop_tags
+    )
+}
+
+fn loop_report_words(b: &Buffer) -> Result<[u32; 2], psvi_vk::VkError> {
+    let bytes = b.read(0, 8)?;
+    let w = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    Ok([w(0), w(4)])
 }
 
 /// Host readback buffers kept for reuse.
@@ -274,6 +315,10 @@ impl<'c> DeviceHalf<'c> {
             meter: None,
             present_slot: None,
             readback_spare: Vec::new(),
+            loop_reports: std::collections::VecDeque::new(),
+            loop_report_spare: Vec::new(),
+            loop_units_read: 0,
+            loop_units_fired: 0,
         })
     }
 
@@ -322,6 +367,7 @@ impl<'c> DeviceHalf<'c> {
     /// completed (`None` before, or when already taken): read from its host-visible guard
     /// buffer and written to the pre-submit log.
     pub fn guard_summary(&mut self) -> Option<psvi_record::guard::GuardSummary> {
+        self.poll_loop_reports();
         let (_, _, v, _) = self.last_guard.as_ref()?;
         if self.ctx.queue().timeline().completed().ok()? < *v {
             return None;
@@ -335,6 +381,39 @@ impl<'c> DeviceHalf<'c> {
         let g = psvi_record::guard::summarize(&words, n);
         self.note(&format!("guard after {label}: {g:?}"));
         Some(g)
+    }
+
+    /// Reads the loop report of every unit that completed since the last call, one line per
+    /// unit in the pre-submit log ("loop report after <label>: ..."): whether a loop cap fired
+    /// in the unit (word 0), whether any capped loop ended at all (word 1; with 0 and 0 no
+    /// instrumented loop ran, or the binding does not work), and the tags of its ops with
+    /// loops. Returns the units in which a cap fired. Called before every unit and by
+    /// [`Self::guard_summary`].
+    pub fn poll_loop_reports(&mut self) -> u32 {
+        let Ok(done) = self.ctx.queue().timeline().completed() else {
+            return 0;
+        };
+        let mut fired = 0;
+        while self.loop_reports.front().is_some_and(|r| r.value <= done) {
+            let Some(r) = self.loop_reports.pop_front() else {
+                break;
+            };
+            match loop_report_words(&r.buf) {
+                Ok(w) => {
+                    self.loop_units_read += 1;
+                    if w[0] != 0 {
+                        self.loop_units_fired += 1;
+                        fired += 1;
+                    }
+                    self.note(&loop_report_line("after", &r, w));
+                }
+                Err(e) => self.note(&format!("loop report after {}: unreadable: {e}", r.label)),
+            }
+            if self.loop_report_spare.len() < READBACK_SPARE {
+                self.loop_report_spare.push(r.buf);
+            }
+        }
+        fired
     }
 
     /// While a unit's wait runs late or after it failed (device lost: host-visible memory stays
@@ -380,6 +459,13 @@ impl<'c> DeviceHalf<'c> {
             }
         } else if !u.guard_tags.is_empty() {
             out.push("guard buffer of the unit not kept".into());
+        }
+        // The loop reports of the units not yet read, as the GPU wrote them so far.
+        for r in &self.loop_reports {
+            match loop_report_words(&r.buf) {
+                Ok(w) => out.push(loop_report_line("so far in", r, w)),
+                Err(e) => out.push(format!("loop report of {} unreadable: {e}", r.label)),
+            }
         }
         self.noted(out)
     }
@@ -823,6 +909,33 @@ impl<'c> DeviceHalf<'c> {
             guard_buf = Some((gbuf, n_slots));
             keep.push(jbuf);
         }
+        // ---- loop report ----
+        // One zeroed host-visible buffer per unit; read once the unit completed.
+        self.poll_loop_reports();
+        let mut report_buf: Option<Buffer> = None;
+        if unit.needs.loop_report {
+            let bytes = psvi_pipeline::fuel::REPORT_BYTES;
+            let mut b = match self.loop_report_spare.pop() {
+                Some(b) => b,
+                None => self.buffer(
+                    "loop-report",
+                    bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryClass::Readback,
+                )?,
+            };
+            b.write(0, &vec![0u8; bytes as usize])?;
+            self.res.set_buffer(
+                LOOP_REPORT,
+                BufferEntry {
+                    raw: b.raw(),
+                    size: bytes,
+                    host_readable: false,
+                    guarded: false,
+                },
+            );
+            report_buf = Some(b);
+        }
         // ---- push words with device addresses ----
         for &(pstart, patch) in &unit.needs.push_patches {
             let w = match patch {
@@ -1165,6 +1278,15 @@ impl<'c> DeviceHalf<'c> {
         drop(keep);
         if let (Some((b, n)), Some(v)) = (guard_buf, rep.last_value()) {
             self.last_guard = Some((b, n, v, label.to_string()));
+        }
+        if let (Some(buf), Some(value)) = (report_buf, rep.last_value()) {
+            self.loop_reports.push_back(LoopReport {
+                buf,
+                value,
+                label: label.to_string(),
+                ops: unit.needs.tags.len(),
+                loop_tags: unit.needs.loop_tags.clone(),
+            });
         }
         if !readbacks.is_empty()
             && let Some(v) = rep.last_value()

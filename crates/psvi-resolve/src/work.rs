@@ -223,6 +223,9 @@ pub struct WorkOp {
     /// The indirect dispatch-argument access (arena `accesses`), if any.
     pub args_access: Option<u32>,
     pub indirect_args: u64,
+    /// The walk took the dispatch arguments at `indirect_args` from the CPU copy
+    /// (`cpu_reads_thread_dimension_args`): a load of the walk.
+    pub args_from_cpu: bool,
     pub reasons: Span32,
     pub heap: Span32,
     pub rows: Span32,
@@ -616,6 +619,7 @@ impl Shared<'_> {
                     if self.host.cpu_reads_thread_dimension_args && d.initiator & (1 << 5) != 0 {
                         g = a; // the old renderer's CP reads the args and dispatches directly (parity only)
                         indirect_args = 0;
+                        op.args_from_cpu = true;
                     }
                 }
                 raw_groups = (indirect_args == 0).then_some(g);
