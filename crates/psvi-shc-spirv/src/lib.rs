@@ -3410,10 +3410,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                         ac.push(idx);
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
-                        if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax) {
+                        if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax | AtomicOp::Inc | AtomicOp::Dec) {
                             // SHC7: DS_MIN_F32 / DS_MAX_F32 as a compare-exchange loop over the
                             // reference's float order (EmitSharedFloatAtomic spirvEmitterMemory.cpp
-                            // :2141-2149, EmitDsFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:890-927)
+                            // :2141-2149, EmitDsFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:890-927).
+                            // DS_INC/DEC_U32 share the loop: the hardware wraps at the data operand
+                            // (the limit), which OpAtomicIIncrement/IDecrement cannot express
+                            // (EmitSharedIncDec spirvEmitterMemory.cpp:2374-2379, AtomicIncrement/
+                            // AtomicDecrement :884-899)
                             begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
                             let pre = cur_label;
                             let init = b.alloc_id();
@@ -3427,7 +3431,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
                             SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
                             let k = |b: &mut SpirvBuilder, c: &mut HashMap<u32, u32>, v: u32| get_const_u32(b, c, v);
-                            let new = ds_float_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, old_v, get(*value, &val_map), *atomic_op == AtomicOp::FMax);
+                            let new = if matches!(atomic_op, AtomicOp::Inc | AtomicOp::Dec) {
+                                ds_inc_dec_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, old_v, get(*value, &val_map), *atomic_op == AtomicOp::Inc)
+                            } else {
+                                ds_float_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, old_v, get(*value, &val_map), *atomic_op == AtomicOp::FMax)
+                            };
                             SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, res, ptr, c2, c0, c0, new, old_v]);
                             let done = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, done, res, old_v]);
@@ -3452,14 +3460,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 AtomicOp::Or => op::ATOMIC_OR,
                                 AtomicOp::Xor => op::ATOMIC_XOR,
                                 AtomicOp::CmpSwap => op::ATOMIC_COMPARE_EXCHANGE,
-                                AtomicOp::Inc => op::ATOMIC_I_INCREMENT,
-                                AtomicOp::Dec => op::ATOMIC_I_DECREMENT,
                                 other => return Err(SafeReason::SpirvEmit(format!("LDS atomic {other:?} has no lowering"))),
                             };
                         let id = b.alloc_id();
-                        if spv_op == op::ATOMIC_I_INCREMENT || spv_op == op::ATOMIC_I_DECREMENT {
-                            SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, ptr, c2, c0]);
-                        } else if spv_op == op::ATOMIC_COMPARE_EXCHANGE {
+                        if spv_op == op::ATOMIC_COMPARE_EXCHANGE {
                             // SHCWAVE: DS_CMPST (was emitted as OpAtomicIAdd): Value = new data,
                             // Comparator = compare (reference Memory.cpp:1099-1102)
                             let cmp = compare.map_or(c0, |c| get(c, &val_map));
@@ -5269,6 +5273,35 @@ fn ds_float_replacement(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k:
     r = sel(b, r_snan, sq, r);
     let oq = bin(b, op::BITWISE_OR, ty_u32, old, c_quiet);
     sel(b, l_snan, oq, r)
+}
+
+/// The value DS_INC_U32 / DS_DEC_U32 stores over `old` with the wrap limit `limit` (the data
+/// operand): inc is `old >= limit ? 0 : old + 1`, dec is `old == 0 || old > limit ? limit :
+/// old - 1` (AtomicIncrement/AtomicDecrement, spirvEmitterMemory.cpp:884-899). The native
+/// OpAtomicIIncrement/IDecrement wrap at the integer type's range instead, so they cannot lower
+/// these instructions.
+#[allow(clippy::too_many_arguments)]
+fn ds_inc_dec_replacement(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k: &ConstFn, ty_u32: u32, ty_bool: u32, old: u32, limit: u32, inc: bool) -> u32 {
+    let bin = |b: &mut SpirvBuilder, o: u16, ty: u32, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, o, &[ty, id, x, y]);
+        id
+    };
+    let sel = |b: &mut SpirvBuilder, c: u32, t: u32, f: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, c, t, f]);
+        id
+    };
+    let c0 = k(b, consts, 0);
+    let c1 = k(b, consts, 1);
+    let (wrap, next, wrapped) = if inc {
+        (bin(b, op::U_GREATER_THAN_EQUAL, ty_bool, old, limit), bin(b, op::I_ADD, ty_u32, old, c1), c0)
+    } else {
+        let zero = bin(b, op::I_EQUAL, ty_bool, old, c0);
+        let above = bin(b, op::U_GREATER_THAN, ty_bool, old, limit);
+        (bin(b, op::LOGICAL_OR, ty_bool, zero, above), bin(b, op::I_SUB, ty_u32, old, c1), limit)
+    };
+    sel(b, wrap, wrapped, next)
 }
 
 /// The value a float image atomic min/max stores over `old`
