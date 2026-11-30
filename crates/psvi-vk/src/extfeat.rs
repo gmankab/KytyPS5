@@ -20,6 +20,8 @@ pub(crate) struct ExtSpec {
     pub s_type: i32,
     /// Bit i: enable member i when offered.
     pub enable: u32,
+    /// Enabled only on request (`DeviceOptions::ray_query`), never by default.
+    pub opt_in: bool,
 }
 
 pub(crate) const EXT_FEATURES: &[ExtSpec] = &[
@@ -28,12 +30,14 @@ pub(crate) const EXT_FEATURES: &[ExtSpec] = &[
         exts: &[c"VK_EXT_depth_clip_control"],
         s_type: 1_000_355_000,
         enable: 0b1,
+        opt_in: false,
     },
     ExtSpec {
         name: "depth_clip_enable",
         exts: &[c"VK_EXT_depth_clip_enable"],
         s_type: 1_000_102_000,
         enable: 0b1,
+        opt_in: false,
     },
     // provokingVertexLast only (the second member needs transform feedback).
     ExtSpec {
@@ -41,12 +45,14 @@ pub(crate) const EXT_FEATURES: &[ExtSpec] = &[
         exts: &[c"VK_EXT_provoking_vertex"],
         s_type: 1_000_254_000,
         enable: 0b1,
+        opt_in: false,
     },
     ExtSpec {
         name: "image_view_min_lod",
         exts: &[c"VK_EXT_image_view_min_lod"],
         s_type: 1_000_391_000,
         enable: 0b1,
+        opt_in: false,
     },
     // shaderImageInt64Atomics only (the sparse variant needs sparse residency).
     ExtSpec {
@@ -54,12 +60,14 @@ pub(crate) const EXT_FEATURES: &[ExtSpec] = &[
         exts: &[c"VK_EXT_shader_image_atomic_int64"],
         s_type: 1_000_234_000,
         enable: 0b1,
+        opt_in: false,
     },
     ExtSpec {
         name: "workgroup_memory_explicit_layout",
         exts: &[c"VK_KHR_workgroup_memory_explicit_layout"],
         s_type: 1_000_336_000,
         enable: 0b1111,
+        opt_in: false,
     },
     ExtSpec {
         name: "compute_shader_derivatives",
@@ -69,18 +77,21 @@ pub(crate) const EXT_FEATURES: &[ExtSpec] = &[
         ],
         s_type: 1_000_201_000,
         enable: 0b11,
+        opt_in: false,
     },
     ExtSpec {
         name: "shader_clock",
         exts: &[c"VK_KHR_shader_clock"],
         s_type: 1_000_181_000,
         enable: 0b11,
+        opt_in: false,
     },
     ExtSpec {
         name: "fragment_shader_barycentric",
         exts: &[c"VK_KHR_fragment_shader_barycentric"],
         s_type: 1_000_203_000,
         enable: 0b1,
+        opt_in: false,
     },
     // taskShader + meshShader (multiview / shading-rate / queries need more features).
     ExtSpec {
@@ -88,30 +99,52 @@ pub(crate) const EXT_FEATURES: &[ExtSpec] = &[
         exts: &[c"VK_EXT_mesh_shader"],
         s_type: 1_000_328_000,
         enable: 0b11,
+        opt_in: false,
     },
     ExtSpec {
         name: "attachment_feedback_loop_layout",
         exts: &[c"VK_EXT_attachment_feedback_loop_layout"],
         s_type: 1_000_339_000,
         enable: 0b1,
+        opt_in: false,
     },
     ExtSpec {
         name: "attachment_feedback_loop_dynamic_state",
         exts: &[c"VK_EXT_attachment_feedback_loop_dynamic_state"],
         s_type: 1_000_524_000,
         enable: 0b1,
+        opt_in: false,
     },
     ExtSpec {
         name: "maintenance5",
         exts: &[c"VK_KHR_maintenance5"],
         s_type: 1_000_470_000,
         enable: 0b1,
+        opt_in: false,
     },
     ExtSpec {
         name: "maintenance8",
         exts: &[c"VK_KHR_maintenance8"],
         s_type: 1_000_574_000,
         enable: 0b1,
+        opt_in: false,
+    },
+    // Opt-in (DeviceOptions::ray_query): host acceleration structures for ray-query modules
+    // (needs VK_KHR_deferred_host_operations, enabled with it, and core bufferDeviceAddress).
+    // accelerationStructure only (capture/replay, indirect builds and host commands stay off).
+    ExtSpec {
+        name: "acceleration_structure",
+        exts: &[c"VK_KHR_acceleration_structure"],
+        s_type: 1_000_150_013,
+        enable: 0b1,
+        opt_in: true,
+    },
+    ExtSpec {
+        name: "ray_query",
+        exts: &[c"VK_KHR_ray_query"],
+        s_type: 1_000_348_013,
+        enable: 0b1,
+        opt_in: true,
     },
 ];
 
@@ -198,10 +231,14 @@ pub(crate) fn enable_blocks(
     probes: &[ExtProbe],
     blocks: &mut Vec<RawFeatures>,
     exts: &mut Vec<*const std::ffi::c_char>,
+    opt_in: bool,
 ) -> Vec<usize> {
     blocks.clear();
     let mut idx = Vec::new();
     for (s, p) in EXT_FEATURES.iter().zip(probes) {
+        if s.opt_in && !opt_in {
+            continue;
+        }
         let mut b = [vk::FALSE; 16];
         for (i, v) in b.iter_mut().enumerate() {
             if s.enable & (1 << i) != 0 && p.offered[i] == vk::TRUE {
