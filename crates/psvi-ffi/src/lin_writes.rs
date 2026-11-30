@@ -107,6 +107,7 @@ struct Counters {
     collect_ns: AtomicU64,
     collect_ns_max: AtomicU64,
     reported_bytes: AtomicU64,
+    scan_reported_bytes: AtomicU64,
     scan_calls: AtomicU64,
     checks: AtomicU64,
     check_calls: AtomicU64,
@@ -384,14 +385,22 @@ impl LinWrites {
                 }
             }
             for r in runs {
-                w.extend(g.armed.clip(r));
+                for c in g.armed.clip(r) {
+                    // Each page reported by the scan cost the title one write fault.
+                    self.n.scan_reported_bytes.fetch_add(c.end - c.start, Relaxed);
+                    w.push(c);
+                }
             }
         }
         let vol_bytes = g.volatile.len_bytes();
         w.extend(g.volatile.ranges().iter().cloned());
         let first_vol = g.volatile.ranges().first().map(|r| r.start);
+        // Event ranges only where PSVI read (an unmap or AMM event can name gigabytes; whatever
+        // PSVI never read holds no copy to refresh, and a later read arms it first).
+        for r in ev_written {
+            w.extend(g.armed.clip(r));
+        }
         drop(g);
-        w.extend(ev_written);
         let mut bytes = 0;
         for r in &w {
             bytes += r.end - r.start;
@@ -458,7 +467,7 @@ impl LinWrites {
         let n = &self.n;
         format!(
             "PSVI-WRITES-LINUX armed_mib={:.0} islands={islands} volatile_mib={:.2} collects={} \
-             scans_skipped={} collect_ms={:.1} collect_us_max={} reported_mib={:.2} scan_calls={} checks={} \
+             scans_skipped={} collect_ms={:.1} collect_us_max={} reported_mib={:.2} scan_reported_mib={:.2} scan_calls={} checks={} \
              check_calls={} check_ms={:.1} rearmed_mib={:.2} sightings={} sight_ms={:.1} \
              armed_chunks={} arm_failures={} events={} outside_reads={} first_outside={:#x} errors={} \
              minflt_total={}",
@@ -469,6 +478,7 @@ impl LinWrites {
             ms(n.collect_ns.load(Relaxed)),
             n.collect_ns_max.load(Relaxed) / 1000,
             mib(n.reported_bytes.load(Relaxed)),
+            mib(n.scan_reported_bytes.load(Relaxed)),
             n.scan_calls.load(Relaxed),
             n.checks.load(Relaxed),
             n.check_calls.load(Relaxed),
@@ -620,6 +630,8 @@ mod tests {
         assert_eq!(at(10), vec![(base + 0x3000, base + 0x4000)]);
         // Events are reported even when the scan is skipped.
         w.mem_event(kind::STREAMED, base + 0x8000, 0x100);
+        // ... where PSVI read: the part of an event outside the armed chunks is not reported.
+        w.mem_event(kind::UNMAPPED, base + (4 << 20), 1 << 30);
         assert_eq!(at(15), vec![(base + 0x8000, base + 0x8100)]);
         drop(w);
         // SAFETY: mapped above; the source is gone.
