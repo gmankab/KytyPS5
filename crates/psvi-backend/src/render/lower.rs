@@ -516,6 +516,10 @@ pub struct LowerStats {
     pub op_frame_bytes_max: u64,
     /// Ops logged for staging 16 MiB or more (the first 40 are).
     pub large_ops: u64,
+    /// Indirect dispatches whose thread dimensions (read from guest memory) were over the caps,
+    /// and those of them refused as a consequence of a refused producer of the arguments.
+    pub dims_over_cap: u64,
+    pub dims_over_cap_upstream: u64,
 
 }
 
@@ -650,6 +654,10 @@ pub fn page_table_writes_with(
     }
     PageTableWrites::Excluded
 }
+
+/// At most this many expired carried-taint ranges are remembered ([`Lowering::expired`]);
+/// beyond it the record starts over.
+const EXPIRED_MAX: usize = 1 << 18;
 
 /// Taint of refused ops (upstream-missing, transitive). The frame's taint is reset per frame;
 /// the carried taint ([`TaintCarry`]) uses the same sets across frames.
@@ -833,6 +841,9 @@ pub struct Lowering {
     taint: Taint,
     /// Taint kept across frames ([`TaintCarry`]): refused writes not written since.
     carried: Taint,
+    /// Carried taint ranges that expired ([`Self::taint_carry_frames`]) and no rendered op wrote
+    /// since (attribution only: a reader of them is a consequence of the refusal, not a root).
+    expired: Taint,
     /// `Some(n)`: a carried taint is carried into the `n` frames after the refusal that made it
     /// and then expires, unless a later refusal took it again (rendered and CPU writes heal it
     /// earlier as always) (`PSVI_RENDER_TAINT_CARRY_FRAMES`; `None`: until written).
@@ -1257,6 +1268,7 @@ impl Lowering {
             stale_images: Vec::new(),
             taint: Taint::default(),
             carried: Taint::default(),
+            expired: Taint::default(),
             taint_carry_frames: None,
             carried_born: HashMap::new(),
             consequence_of: None,
@@ -1567,6 +1579,9 @@ impl Lowering {
         if !self.carried.ranges.is_empty() {
             self.carry_stats.healed_cpu_bytes += self.carried.remove_range(lo, hi);
         }
+        if !self.expired.ranges.is_empty() {
+            self.expired.remove_range(lo, hi);
+        }
     }
 
     /// The host supplies the bytes of guest range `[lo, hi)` (canonical addresses) that a refused
@@ -1575,6 +1590,7 @@ impl Lowering {
     /// the memory passed with the next op.
     pub fn host_provided(&mut self, lo: u64, hi: u64) {
         self.carry_stats.healed_host_bytes += self.carried.remove_range(lo, hi);
+        self.expired.remove_range(lo, hi);
         self.memory_changed(lo, hi);
         self.taint.remove_range(lo, hi);
     }
@@ -1584,6 +1600,7 @@ impl Lowering {
     pub fn host_provided_again(&mut self, lo: u64, hi: u64) {
         self.taint.remove_range(lo, hi);
         self.carry_stats.healed_host_bytes += self.carried.remove_range(lo, hi);
+        self.expired.remove_range(lo, hi);
     }
 
     /// [`Self::host_provided`] for the page-table writes of refused ops: the host vouches that
@@ -1599,6 +1616,7 @@ impl Lowering {
     pub fn untaint(&mut self, lo: u64, hi: u64) {
         self.taint.remove_range(lo, hi);
         self.carry_stats.healed_host_bytes += self.carried.remove_range(lo, hi);
+        self.expired.remove_range(lo, hi);
     }
 
     /// The refused op whose writes cover some byte of `[lo, hi)` (canonical), page-table
@@ -1890,13 +1908,21 @@ impl Lowering {
         // A tag without a birth frame (taken before the setting) counts as old.
         let old = |tag: &u64| born.get(tag).is_none_or(|&f| now.saturating_sub(f) > u64::from(n));
         let stats = &mut self.carry_stats;
+        let mut gone = Vec::new();
         self.carried.ranges.retain(|lo, (hi, tag)| {
             let keep = !old(tag);
             if !keep {
                 stats.expired_bytes += *hi - *lo;
+                gone.push((*lo, *hi, *tag));
             }
             keep
         });
+        if self.expired.ranges.len() + gone.len() > EXPIRED_MAX {
+            self.expired.clear();
+        }
+        for (lo, hi, tag) in gone {
+            self.expired.insert(lo, hi, tag);
+        }
         self.carried.images.retain(|_, tag| {
             let keep = !old(tag);
             if !keep {
@@ -1923,7 +1949,7 @@ impl Lowering {
     /// healed (partial overlaps keep their remainders). Page-table writes heal nothing (their
     /// ranges are unknown). The frame's own taint is not healed (per-frame rule unchanged).
     fn heal_carried(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
-        if self.carried.ranges.is_empty() && self.carried.images.is_empty() {
+        if self.carried.ranges.is_empty() && self.carried.images.is_empty() && self.expired.ranges.is_empty() {
             return;
         }
         let first = w.accesses.start as usize;
@@ -1941,12 +1967,62 @@ impl Lowering {
                     {
                         self.carry_stats.healed_images += 1;
                     }
-                    let (carried, stats) = (&mut self.carried, &mut self.carry_stats);
+                    let (carried, expired, stats) = (&mut self.carried, &mut self.expired, &mut self.carry_stats);
                     access_pieces(seg, w, first + i, a, |lo, hi| {
                         stats.healed_bytes += carried.remove_range(lo, hi);
+                        expired.remove_range(lo, hi);
                     });
                 }
             }
+        }
+    }
+
+    /// An indirect dispatch whose thread dimensions, read from guest memory, are over the caps.
+    /// When a refused op of this frame (or one whose taint is carried, wildcards included)
+    /// should have written the arguments, the op is a consequence of that refusal
+    /// (`upstream-missing` / `upstream-carried`), not a root of its own; otherwise the cap
+    /// refusal names the arguments' address. `PSVI_RENDER_DIAG_ARGS=1` logs each (first 64).
+    fn dims_over_cap(&mut self, op: &OpIn<'_>, d: &psvi_ir::DispatchRecord, e: LowerError) -> Refusal {
+        let a = match d.kind {
+            DispatchKind::Indirect { base, offset } => base.wrapping_add(u64::from(offset)),
+            DispatchKind::IndirectAddress { address } => address,
+            DispatchKind::Direct { .. } => return e.into(),
+        };
+        let c = op.seg.canonical_base(a);
+        let now = self.taint.hit_range(c, c + 12);
+        let carried = (self.taint_carry != TaintCarry::Off).then(|| self.carried.hit_range(c, c + 12)).flatten();
+        let expired = self
+            .expired
+            .ranges
+            .range(..c + 12)
+            .next_back()
+            .filter(|(_, (h, _))| *h > c)
+            .map(|(_, (_, op))| *op);
+        self.stats.dims_over_cap += 1;
+        if std::env::var_os("PSVI_RENDER_DIAG_ARGS").is_some() && self.stats.dims_over_cap <= 64 {
+            eprintln!(
+                "[psvi-render] dims over the cap: op {} args {a:#x} (canonical {c:#x}): {e}; frame taint {now:?} carried {carried:?} expired {expired:?} arena covered {} of 12",
+                op.tag,
+                self.arena.covered(c, 12)
+            );
+        }
+        match (now, carried) {
+            (Some(p), _) => {
+                self.stats.dims_over_cap_upstream += 1;
+                Refusal::Upstream(p)
+            }
+            (None, Some(p)) => {
+                self.stats.dims_over_cap_upstream += 1;
+                Refusal::Carried(p)
+            }
+            (None, None) => match expired {
+                // The producer's carried taint expired: still its consequence.
+                Some(p) => {
+                    self.stats.dims_over_cap_upstream += 1;
+                    Refusal::Carried(p)
+                }
+                None => Refusal::Lower(format!("{e} (thread dimensions read at {a:#x})")),
+            },
         }
     }
 
@@ -2749,7 +2825,9 @@ impl Lowering {
                 p.dispatch = Some(match d.kind {
                     _ if thread_dims.is_some() && d.initiator & (1 << 5) != 0 => {
                         let dims = thread_dims.unwrap_or([0; 3]);
-                        rl::check_dispatch(&dims)?;
+                        if let Err(e) = rl::check_dispatch(&dims) {
+                            return Err(self.dims_over_cap(op, d, e));
+                        }
                         dims
                     }
                     DispatchKind::Direct { x, y, z } => {
@@ -6491,6 +6569,71 @@ mod tests {
         l.begin_frame(2);
         assert!(l.tainted(0x2000, 0x2001).is_none());
         assert_eq!(l.tainted(0x5000, 0x5001), Some(3));
+    }
+
+    /// An indirect dispatch whose thread dimensions (read from guest memory: `Mem` holds
+    /// 0x01010101 words) are over the caps is a consequence of the refused producer of its
+    /// arguments, also once that producer's carried taint expired and nothing rendered over the
+    /// arguments since (l2_heapsafe1: 304 such roots with float-looking group counts); without
+    /// such a producer it is a root that names the arguments' address.
+    #[test]
+    fn dims_over_the_cap_blame_the_arguments_producer() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let reader = || {
+            let (s, _) = dispatch_segment(false, true);
+            let op = Op::Dispatch(DispatchRecord {
+                packet: 0x10,
+                kind: DispatchKind::IndirectAddress { address: 0x3000 },
+                initiator: 1 << 5,
+                snapshot: SnapshotId(1),
+                user_data: Default::default(),
+            });
+            (s, op)
+        };
+        let (w, wop) = writer_segment(0x3000, 0x100);
+        let fresh = || {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.thread_dims_from_memory = true;
+            l.taint_carry = TaintCarry::Refuse;
+            l.taint_carry_frames = Some(1);
+            l.begin_frame(0);
+            l
+        };
+        // No producer: a root of its own.
+        let mut l = fresh();
+        let (s, op) = reader();
+        let r = l.push(&OpIn { tag: 2, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+        assert!(
+            matches!(r, Err(Refusal::Lower(ref m)) if m.contains("over the cap") && m.contains("0x3000")),
+            "{r:?}"
+        );
+        assert_eq!((l.stats.dims_over_cap, l.stats.dims_over_cap_upstream), (1, 0));
+        // The producer (tag 7) refused in frame 0: carried into frame 1, expired at frame 2.
+        for heal in [false, true] {
+            let mut l = fresh();
+            let _ = l.refuse_host(&OpIn { tag: 7, ..op_in(&w, &wop) }, "root".into());
+            l.begin_frame(1);
+            let r = l.push(&OpIn { tag: 2, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+            assert_eq!(r, Err(Refusal::Carried(7)));
+            let mut l = fresh();
+            let _ = l.refuse_host(&OpIn { tag: 7, ..op_in(&w, &wop) }, "root".into());
+            l.begin_frame(1);
+            l.begin_frame(2);
+            assert!(l.tainted(0x3000, 0x3001).is_none(), "expired");
+            if heal {
+                // A rendered writer of the arguments: the old refusal no longer explains them.
+                l.push(&OpIn { tag: 8, ..op_in(&w, &wop) }, &Mem, &Facts, &reqs, n).unwrap();
+            }
+            let r = l.push(&OpIn { tag: 2, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+            if heal {
+                assert!(matches!(r, Err(Refusal::Lower(_))), "{r:?}");
+                assert_eq!(l.stats.dims_over_cap_upstream, 0);
+            } else {
+                assert_eq!(r, Err(Refusal::Carried(7)));
+                assert_eq!(l.stats.dims_over_cap_upstream, 1);
+            }
+        }
     }
 
     /// An op whose own staging would overfill the frame region (here: a buffer that does not
