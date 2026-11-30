@@ -92,3 +92,60 @@ fn translates_pixel_shader_export() {
             .any(|i| matches!(i.op, IrOp::ExportColor { target: 0, .. }))
     );
 }
+
+/// SHCWAVE: a wave64 compute program on a 32-lane host with a partial last wave clamps the
+/// initial EXEC to the workgroup's thread count (frontend Translate.cpp:1146-1157): the IR
+/// starts with `LocalInvocationIndex < total_threads` so the halves each deactivate their
+/// lanes past the end.
+#[test]
+fn partial_wave_with_halves_clamps_initial_exec() {
+    use psvi_shc_ir::{ComputeInputs, IrOp};
+
+    let vadd = (0x25u32 << 25) | (1 << 17) | 4;
+    let code = [vadd, S_ENDPGM];
+    let inputs = |host: u32| ComputeInputs {
+        host_subgroup_size: host,
+        wave_size: 64,
+        thread_ids_num: 3,
+        group_id: [false; 3],
+        workgroup_register: 2,
+        tg_size_en: false,
+        dispatch_thread_dimensions: false,
+    };
+    let cfg = |host: u32, threads: u32| TranslateConfig {
+        stage: Stage::Compute,
+        shader_hash: 0x99,
+        wave_size: 64,
+        compute: psvi_shc_ir::ComputeMeta {
+            workgroup_size: [threads, 1, 1],
+            inputs: Some(inputs(host)),
+            ..psvi_shc_ir::ComputeMeta::default()
+        },
+        run_optimizations: false,
+        ..TranslateConfig::default()
+    };
+    let find_clamp = |ir: &psvi_shc_ir::IrProgram, total: u32| {
+        ir.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| {
+                matches!(&i.op, IrOp::CmpLtU(a, b) if {
+                    let resolve = |v: psvi_shc_ir::ValueId| {
+                        ir.blocks.iter().flat_map(|b2| b2.insts.iter()).find(|x| x.id == v).map(|x| &x.op)
+                    };
+                    (matches!(resolve(*a), Some(IrOp::GetLocalInvocationId(3))) && matches!(resolve(*b), Some(IrOp::ConstU32(c)) if *c == total))
+                        || (matches!(resolve(*b), Some(IrOp::GetLocalInvocationId(3))) && matches!(resolve(*a), Some(IrOp::ConstU32(c)) if *c == total))
+                })
+            })
+        })
+    };
+
+    // 48 threads on a host32 wave64: the clamp against 48 is in the IR
+    let decoded = decode_program(&code).unwrap();
+    let ir = translate_program(&decoded, &cfg(32, 48)).unwrap();
+    assert!(find_clamp(&ir, 48), "no initial-exec clamp in the IR");
+
+    // a full wave (64 threads) needs no clamp; neither does a 64-lane host
+    let ir = translate_program(&decoded, &cfg(32, 64)).unwrap();
+    assert!(!find_clamp(&ir, 64), "clamp emitted for a full wave");
+    let ir = translate_program(&decoded, &cfg(64, 48)).unwrap();
+    assert!(!find_clamp(&ir, 48), "clamp emitted without halves");
+}
