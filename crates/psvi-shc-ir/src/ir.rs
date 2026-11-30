@@ -557,6 +557,24 @@ pub enum IrOp {
         sampler: SamplerId,
         coords: Vec<ValueId>,
     },
+    /// Packs a D16 image load/sample/gather result (wide lanes) into the dense 16-bit lane
+    /// layout the destination VGPRs carry: two lanes per dword, integer textures mask/or,
+    /// the rest PackHalf2x16 of the f32 values, missing lanes zero (ResultVector,
+    /// spirvEmitterImage.cpp:228-282). `dmask` selects the texture channels in dense order.
+    PackImageD16 {
+        source: ValueId,
+        image: ImageId,
+        dmask: u8,
+        component_count: u8,
+    },
+    /// Widens one 16-bit lane (`lane` 0 = low, 1 = high) of a packed D16 image-store texel
+    /// dword: integer textures keep the raw bits, the rest convert f16 to f32
+    /// (StoreTexel, spirvEmitterImage.cpp:606-679).
+    UnpackImageD16 {
+        source: ValueId,
+        image: ImageId,
+        lane: u8,
+    },
     // Ray-tracing BVH traversal (runs as ordinary shader code, ARCHITECTURE §10
     BvhIntersectRay {
         node_ptr_lo: ValueId,
@@ -1014,6 +1032,9 @@ impl IrOp {
                 for &c in coords {
                     f(c);
                 }
+            }
+            Self::PackImageD16 { source, .. } | Self::UnpackImageD16 { source, .. } => {
+                f(*source);
             }
             Self::BvhIntersectRay {
                 node_ptr_lo,

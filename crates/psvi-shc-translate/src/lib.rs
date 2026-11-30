@@ -6315,7 +6315,7 @@ impl Translator<'_> {
                         lod: addr.lod,
                     },
                 );
-                self.unpack_vec4_to_vgprs(inst.dst.reg, inst.dmask, res);
+                self.write_image_result(inst, img, res, false);
                 Ok(())
             }
             Opcode::ImageStore | Opcode::ImageStoreMip => {
@@ -6332,8 +6332,22 @@ impl Translator<'_> {
                 );
                 let addr = self.mimg_texel_address(inst, inst.opcode == Opcode::ImageStoreMip); // SHCBIND
                 let mut values = Vec::new();
-                for i in 0..inst.data_dwords {
-                    values.push(self.read_vgpr(inst.dst.reg + i));
+                if inst.data_bits == 16 {
+                    // D16 texels pack two 16-bit lanes per source dword; each widens per the
+                    // texture class in the emitter (StoreTexel, spirvEmitterImage.cpp:621-656)
+                    for c in 0..inst.data_components.max(1) {
+                        let word = self.read_vgpr(inst.dst.reg + c / 2);
+                        values.push(self.ir.emit(
+                            bb,
+                            IrType::U32,
+                            Uniformity::Varying,
+                            IrOp::UnpackImageD16 { source: word, image: img, lane: (c % 2) as u8 },
+                        ));
+                    }
+                } else {
+                    for i in 0..inst.data_dwords {
+                        values.push(self.read_vgpr(inst.dst.reg + i));
+                    }
                 }
                 self.ir.emit(
                     bb,
@@ -6382,7 +6396,7 @@ impl Translator<'_> {
                         grad: addr.grad,
                     },
                 );
-                self.unpack_vec4_to_vgprs(inst.dst.reg, inst.dmask, res);
+                self.write_image_result(inst, img, res, false);
                 Ok(())
             }
             Opcode::ImageGather4 => {
@@ -6419,7 +6433,7 @@ impl Translator<'_> {
                         lod: addr.lod,
                     },
                 );
-                self.unpack_vec4_to_vgprs(inst.dst.reg, 0xf, res);
+                self.write_image_result(inst, img, res, true);
                 Ok(())
             }
             Opcode::ImageGetResinfo => {
@@ -6945,6 +6959,35 @@ impl Translator<'_> {
         let byte = self.compute_mubuf_byte_address(inst, buf);
         let two = self.const_u32(2);
         self.ir.emit(self.cur_bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte, two))
+    }
+
+    /// Writes an image load/sample/gather result to the destination VGPRs: the wide lane form
+    /// component-per-dword, or — for D16 instructions — packed two 16-bit lanes per dword
+    /// through [`IrOp::PackImageD16`] (ResultVector, spirvEmitterImage.cpp:228-282).
+    #[allow(clippy::too_many_arguments)]
+    fn write_image_result(&mut self, inst: &Instruction, img: psvi_shc_ir::ImageId, res: ValueId, gather: bool) {
+        let bb = self.cur_bb;
+        if inst.data_bits != 16 {
+            let dmask = if gather { 0xf } else { inst.dmask };
+            self.unpack_vec4_to_vgprs(inst.dst.reg, dmask, res);
+            return;
+        }
+        let dmask = if gather { 0xf } else { inst.dmask };
+        let packed = self.ir.emit(
+            bb,
+            IrType::Vec4U32,
+            Uniformity::Varying,
+            IrOp::PackImageD16 {
+                source: res,
+                image: img,
+                dmask: dmask as u8,
+                component_count: inst.data_components as u8,
+            },
+        );
+        for i in 0..inst.data_dwords.max(1) {
+            let x = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: packed, index: i as u8 });
+            self.set_vgpr(inst.dst.reg + i, x);
+        }
     }
 
     fn unpack_vec4_to_vgprs(&mut self, dst_base: u32, dmask: u32, vec: ValueId) {

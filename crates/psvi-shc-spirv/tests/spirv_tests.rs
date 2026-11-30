@@ -1564,3 +1564,90 @@ fn buffer_address_lowers_swizzle_and_add_tid() {
     verify_spirv_structure(&m.spirv).unwrap();
     assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
 }
+
+/// shc-image-d16: PackImageD16 pairs the dense dmask component sequence into dwords —
+/// PackHalf2x16 for float textures, mask/or for integer ones (ResultVector,
+/// spirvEmitterImage.cpp:241-280) — and UnpackImageD16 widens store lanes f16->f32 for
+/// non-integer classes or passes them raw (StoreTexel, spirvEmitterImage.cpp:621-656).
+#[test]
+fn image_d16_pack_and_unpack() {
+    use psvi_shc_ir::spec::{ImageSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let prog = |numeric: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x80, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let src = ResourceSource::UserData { start_sgpr: 0, dwords: 8 };
+        let rw = AccessFlags { read: true, written: true, atomic: false };
+        let img = ir.resources.get_or_insert_image(src, rw, ImageDimension::Dim2D, false, false, false, false);
+        let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 100, dwords: 4 }, false);
+        let mut spec = Specialization::default();
+        spec.images.push(ImageSpec { numeric_class: numeric, dimension: psvi_shc_spirv::images::dim::D2, mip_count: 1, ..ImageSpec::default() });
+        ir.specialization = Some(spec);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+        (ir, bb, img, smp, c)
+    };
+    // -- float texture, dmask 0b1101 (dense channels 0,2,3): PackHalf2x16 pairs, lanes
+    // extracted in dense order --
+    let (mut ir, bb, img, smp, c) = prog(psvi_shc_spirv::images::numeric::FLOAT);
+    let res = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+    ir.emit(bb, IrType::Vec4U32, Uniformity::Varying, IrOp::PackImageD16 { source: res, image: img, dmask: 0xd, component_count: 3 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    let ops: std::collections::HashMap<u32, (u32, &Vec<u32>)> = is.iter().filter(|(_, a)| a.len() >= 2).map(|(op, a)| (a[1], (*op, a))).collect();
+    let packs: Vec<&Vec<u32>> = is.iter().filter(|(op, a)| *op == 12 && a[3] == 58).map(|(_, a)| a).collect();
+    assert_eq!(packs.len(), 2, "three components pack into two dwords: {packs:?}");
+    // word0 lanes are extracts of channels 0 and 2, word1's low lane channel 3, high lane zero
+    let lane_channel = |ops: &std::collections::HashMap<u32, (u32, &Vec<u32>)>, id: u32| {
+        let (op, a) = ops[&id];
+        assert_eq!(op, 81, "lane is a composite extract");
+        a[3]
+    };
+    let pair0 = ops[&packs[0][4]].1;
+    assert_eq!(lane_channel(&ops, pair0[2]), 0, "comp0 is dense channel 0");
+    assert_eq!(lane_channel(&ops, pair0[3]), 2, "comp1 is dense channel 2");
+    let pair1 = ops[&packs[1][4]].1;
+    assert_eq!(lane_channel(&ops, pair1[2]), 3, "comp2 is dense channel 3");
+    // -- integer texture: mask/or, no pack-half anywhere --
+    let (mut ir, bb, img, smp, c) = prog(psvi_shc_spirv::images::numeric::UINT);
+    let res = ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+    ir.emit(bb, IrType::Vec4U32, Uniformity::Varying, IrOp::PackImageD16 { source: res, image: img, dmask: 0x3, component_count: 2 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    assert!(!is.iter().any(|(op, a)| *op == 12 && a[3] == 58), "integer textures must not pack halves");
+    assert!(is.iter().any(|(op, _)| *op == 197), "integer pack ors the masked lanes");
+    // -- store lane unpacking, float texture: the lanes widen f16 -> f32 exactly --
+    let (mut ir, bb, img, _smp, c) = prog(psvi_shc_spirv::images::numeric::FLOAT);
+    let imgw = img;
+    let packed = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0xc000_3e00));
+    let lo = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::UnpackImageD16 { source: packed, image: imgw, lane: 0 });
+    let hi = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::UnpackImageD16 { source: packed, image: imgw, lane: 1 });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::ImageStore { image: imgw, coords: vec![c, c], lod: None, values: vec![lo, hi] });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    let unpacks: Vec<&Vec<u32>> = is.iter().filter(|(op, a)| *op == 12 && a[3] == 62).map(|(_, a)| a).collect();
+    assert_eq!(unpacks.len(), 2, "both lanes widen through UnpackHalf2x16");
+    let mut ev = Eval::new(&m.spirv, 0);
+    assert_eq!(ev.v(unpacks[0][1]), 1.5f32.to_bits(), "low lane 0x3e00 widens to 1.5");
+    // unpack order follows emission; find the lane that decodes -2.0 via its input shift
+    let widened: Vec<u32> = unpacks.iter().map(|a| { let mut ev = Eval::new(&m.spirv, 0); ev.v(a[1]) }).collect();
+    assert!(widened.contains(&1.5f32.to_bits()) && widened.contains(&(-2.0f32).to_bits()), "lanes widen exactly: {widened:x?}");
+    // -- integer texture store: lanes pass through raw --
+    let (mut ir, bb, img, _smp, c) = prog(psvi_shc_spirv::images::numeric::UINT);
+    let imgw = img;
+    let packed = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0xabcd_1234));
+    let lo = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::UnpackImageD16 { source: packed, image: imgw, lane: 0 });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::ImageStore { image: imgw, coords: vec![c, c], lod: None, values: vec![lo] });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    assert!(!is.iter().any(|(op, a)| *op == 12 && a[3] == 62), "integer lanes must not unpack halves");
+    // the raw lane feeds the texel construct: the bitfield extract of lane 0 evaluates to 0x1234
+    let exts: Vec<&Vec<u32>> = is.iter().filter(|(op, _)| *op == 203).map(|(_, a)| a).collect();
+    assert!(!exts.is_empty(), "lane extraction is a bitfield extract");
+    let mut ev = Eval::new(&m.spirv, 0);
+    assert_eq!(ev.v(exts[0][1]), 0x1234, "integer lane passes through raw");
+}
