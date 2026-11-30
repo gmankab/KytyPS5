@@ -1876,3 +1876,27 @@ fn sample_lod_clamp_and_horizontal_gather() {
     let mask = gather.1.get(5).copied().unwrap_or(0);
     assert_ne!(mask & 0x20, 0, "ConstOffsets operand missing");
 }
+
+/// shc-subword-raw-stores: BufferStoreSubword lowers to the reference's subword merge —
+/// shift/mask within the dword, compare-exchange loop, memory barrier (StoreSubwordInBounds,
+/// spirvEmitterMemory.cpp:658-692) — under the byte-address bounds of the formatted path.
+#[test]
+fn subword_raw_store_cas_merges() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x80, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let buf = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::WRITE, false, false);
+    let addr = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(3));
+    let v = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0xdead_beef));
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreSubword { buffer: buf, byte_address: addr, value: v, bits: 8 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    assert!(is.iter().any(|(op, _)| *op == 230), "subword stores merge with a compare-exchange loop");
+    assert!(is.iter().any(|(op, _)| *op == 245), "the loop phi threads the dword");
+    assert!(is.iter().any(|(op, _)| *op == 225), "memory barrier after the merge");
+    // the byte lane mask is the constant 0xff shifted by the in-dword byte position
+    assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&0xff)), "the byte mask constant 0xff is materialized");
+    assert!(is.iter().any(|(op, _)| *op == 194), "the mask shifts by the in-dword position");
+}
