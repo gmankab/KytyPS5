@@ -879,6 +879,12 @@ pub struct DeferStats {
     /// ranges, bytes.
     pub refused_forgotten: u64,
     pub refused_forgotten_bytes: u64,
+    /// Pieces whose last writers rendered in an earlier frame but no arena extent holds a byte
+    /// of them (the extent was dropped: a transient extent, an emptied extent region) and no
+    /// rendered op of this or the previous frame wrote them: taken from guest memory
+    /// ([`crate::defer_deps::lost_earlier`]); pieces, bytes.
+    pub earlier_from_guest: u64,
+    pub earlier_from_guest_bytes: u64,
     /// Time copying resolve's GPU-written set before each segment's resolve (the start of the
     /// stream-ordered set the walks are judged against).
     pub pre_clone_ns: u64,
@@ -1080,8 +1086,12 @@ pub struct LiveRender<'s> {
     /// This frame: the walk writes of ops that did not render, which entered the GPU-written
     /// set ([`crate::defer_deps::refused_to_forget`] at the frame end).
     refused_dirty: Vec<(u64, u64)>,
-    /// `PSVI_RENDER_CHAIN_EXPIRE=1`: [`Self::refused_dirty`] leaves the set at frame ends.
-    chain_expire: bool,
+    /// [`Self::refused_dirty`] leaves the set at frame ends (default on; off with
+    /// `PSVI_RENDER_REFUSED_FORGET=0` unless `PSVI_RENDER_CHAIN_EXPIRE=1`).
+    refused_forget: bool,
+    /// The previous frame's rendered write ranges (merged): an earlier frame's piece no extent
+    /// holds is refused only when they cover it ([`crate::defer_deps::lost_earlier`]).
+    prev_rendered: Vec<(u64, u64)>,
     /// Modules a "still running" hang report found running (`PSVI_RENDER_SLOW_MODULE_GUARD`,
     /// default on, `0` off): ops using them are refused from then on.
     slow_modules: HashSet<u64>,
@@ -1535,6 +1545,11 @@ impl<'s> LiveRender<'s> {
         // on (l2_ghost1) ended in a full GPU reset while ops that read what refused producers
         // never wrote were running; it needs an offline run first.
         let chain_expire = std::env::var("PSVI_RENDER_CHAIN_EXPIRE").as_deref() == Ok("1");
+        // A frame's refused writes leave the GPU-written set at its end also without chain
+        // expiry (no arena place holds them; the carried taint keeps their consequences): kept
+        // in the set, their readers were refused "not in the arena (written in an earlier
+        // frame)" in every later frame (l2_heapsafe1: the second root). `0`: kept (old rule).
+        let refused_forget = chain_expire || std::env::var("PSVI_RENDER_REFUSED_FORGET").as_deref() != Ok("0");
         renderer.lower.consequence_age = chain_expire;
         // Only a persistent arena keeps bytes across frames (per frame, every binding is read
         // again anyway).
@@ -1666,7 +1681,8 @@ impl<'s> LiveRender<'s> {
             roots_lines: 0,
             last_noted: None,
             refused_dirty: Vec::new(),
-            chain_expire,
+            refused_forget,
+            prev_rendered: Vec::new(),
             slow_modules: HashSet::new(),
             slow_guard: std::env::var("PSVI_RENDER_SLOW_MODULE_GUARD").as_deref() != Ok("0"),
             trace_modules: trace_module_ids.0,
@@ -3557,10 +3573,18 @@ impl<'s> LiveRender<'s> {
                 // How much of the piece live extents hold: none (never entered, or a transient
                 // extent of an earlier frame that was dropped) or part of it.
                 let some = self.renderer.lower.arena.covered(a, n) > 0;
+                if ok && crate::defer_deps::lost_earlier(src, some, &self.prev_rendered, a, b) {
+                    // Guest memory is the truth for it (as for an expired taint's bytes).
+                    self.stats.defer.earlier_from_guest += 1;
+                    self.stats.defer.earlier_from_guest_bytes += n;
+                    self.forget_gpu_written(a, b);
+                    continue;
+                }
                 fail(
                     self,
                     match (src, some) {
-                        (Source::Earlier, false) => "not in the arena (written in an earlier frame; no byte in an extent)",
+                        (Source::Earlier, false) if !ok => "not in the arena (written in an earlier frame; guest memory unreadable)",
+                        (Source::Earlier, false) => "not in the arena (rendered in the previous frame; no byte in an extent)",
                         (Source::Earlier, true) => "not in the arena (written in an earlier frame; partly in extents)",
                         (_, false) => "not in the arena (written in this frame; no byte in an extent)",
                         (_, true) => "not in the arena (written in this frame; partly in extents)",
@@ -4159,7 +4183,7 @@ impl RenderSide for LiveRender<'_> {
                         self.unrendered_all = false;
                         self.assist_frame.clear();
                         self.writer_log.clear();
-                        self.rendered_writes.clear();
+                        self.prev_rendered = merged(std::mem::take(&mut self.rendered_writes));
                         self.rendered_seq.clear();
                         // Command-processor writes after the last draw/dispatch of the frame
                         // that ended stay known: they come before this frame's first op.
@@ -4371,7 +4395,7 @@ impl RenderSide for LiveRender<'_> {
                                 now.add_canonical(a, b - a);
                             }
                             // A refused op wrote nothing: these leave the set at the frame end.
-                            if self.chain_expire && self.last_noted == Some(false) {
+                            if self.refused_forget && self.last_noted == Some(false) {
                                 self.refused_dirty.extend_from_slice(writes);
                             }
                         }
@@ -4888,7 +4912,7 @@ impl RenderSide for LiveRender<'_> {
                 by.push("none".into());
             }
             format!(
-                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} batches={} batched_ops={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2} readbacks/f={:.1} skipped_writer_between={} flag_cleared={} ahead={} unflagged={} stale_walks={} batch_pieces_skipped={} earlier_frame_pieces={} refused_forgotten={} refused_forgotten_kib={} pre_clone_ms/f={:.2}",
+                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} batches={} batched_ops={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2} readbacks/f={:.1} skipped_writer_between={} flag_cleared={} ahead={} unflagged={} stale_walks={} batch_pieces_skipped={} earlier_frame_pieces={} earlier_from_guest={} earlier_from_guest_kib={} refused_forgotten={} refused_forgotten_kib={} pre_clone_ms/f={:.2}",
                 d.ops - l.ops,
                 d.rendered - l.rendered,
                 d.zero_work - l.zero_work,
@@ -4914,6 +4938,8 @@ impl RenderSide for LiveRender<'_> {
                 d.stale_walks - l.stale_walks,
                 d.batch_pieces_skipped - l.batch_pieces_skipped,
                 d.earlier_frame_pieces - l.earlier_frame_pieces,
+                d.earlier_from_guest - l.earlier_from_guest,
+                (d.earlier_from_guest_bytes - l.earlier_from_guest_bytes) / 1024,
                 d.refused_forgotten - l.refused_forgotten,
                 (d.refused_forgotten_bytes - l.refused_forgotten_bytes) / 1024,
                 (d.pre_clone_ns - l.pre_clone_ns) as f64 / 1e6 / flips,

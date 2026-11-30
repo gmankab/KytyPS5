@@ -295,6 +295,24 @@ pub fn classify(
     Ok(())
 }
 
+/// An earlier frame's piece `[a, b)` (source `src`) that no arena extent holds a byte of
+/// (`some`: part of it is in extents) is taken from guest memory instead of refusing its
+/// reader, unless a rendered op of the previous frame wrote some of it (`prev_rendered`,
+/// sorted and merged). Its last GPU writers rendered two or more frames ago and the extent
+/// that held their bytes was dropped (a transient extent at a frame end, an emptied extent
+/// region), or its writers did not render and their carried taint expired: either way the
+/// bytes are lost on the GPU, and guest memory is the truth for them, as for the bytes of an
+/// expired taint (`PSVI_RENDER_TAINT_CARRY_FRAMES`). A piece the previous frame rendered stays
+/// refused (its bytes were the GPU's a frame ago; guest memory is a frame staler).
+pub fn lost_earlier(src: Source, some: bool, prev_rendered: &[(u64, u64)], a: u64, b: u64) -> bool {
+    if src != Source::Earlier || some || a >= b {
+        return false;
+    }
+    // Sorted and disjoint: only the last range starting before `b` can reach above `a`.
+    let i = prev_rendered.partition_point(|r| r.0 < b);
+    !(i > 0 && prev_rendered[i - 1].1 > a)
+}
+
 /// Write ranges larger than this are page-table wildcards (`(0, PT_WILDCARD_END)`), not
 /// writes of a known place: [`refused_to_forget`] keeps them.
 pub const FORGET_MAX: u64 = 1 << 32;
@@ -393,6 +411,26 @@ mod tests {
             d.add_canonical(a, b - a);
         }
         d
+    }
+
+    #[test]
+    fn lost_earlier_pieces_come_from_guest_memory_unless_rendered_last_frame() {
+        let prev = [(0x1000, 0x2000), (0x8000, 0x9000)];
+        // Nothing of the previous frame wrote it, no extent holds it: guest memory.
+        assert!(lost_earlier(Source::Earlier, false, &prev, 0x3000, 0x3010));
+        assert!(lost_earlier(Source::Earlier, false, &prev, 0x2000, 0x8000), "touching is not overlapping");
+        assert!(lost_earlier(Source::Earlier, false, &[], 0x3000, 0x3010));
+        // The previous frame rendered a byte of it: still refused.
+        assert!(!lost_earlier(Source::Earlier, false, &prev, 0x1ff0, 0x2010));
+        assert!(!lost_earlier(Source::Earlier, false, &prev, 0x7000, 0x8001));
+        assert!(!lost_earlier(Source::Earlier, false, &prev, 0x8800, 0x8804));
+        // Part of it is in an extent (the arena's copy failed for another reason): refused.
+        assert!(!lost_earlier(Source::Earlier, true, &prev, 0x3000, 0x3010));
+        // This frame's pieces are never taken from guest memory.
+        for s in [Source::Rendered, Source::RenderedCp, Source::Cp] {
+            assert!(!lost_earlier(s, false, &prev, 0x3000, 0x3010));
+        }
+        assert!(!lost_earlier(Source::Earlier, false, &prev, 0x3010, 0x3010), "empty piece");
     }
 
     #[test]
