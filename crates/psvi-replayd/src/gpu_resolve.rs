@@ -100,6 +100,12 @@ pub struct OpIo<'a> {
     /// Refused up front: nothing it writes reaches the arena (its outputs are not supplied
     /// from elsewhere).
     pub refused: bool,
+    /// The refusal is only the comparison of a GPU-dependent walk over the CAPTURE's memory with
+    /// the reference (module or SRT pointer; no run words yet). Such a walk read bytes that are
+    /// not this run's: if one of its loads has a writer in the window, the op is a deferral
+    /// point (its words are read back and the next run walks on them), not a refusal. Without
+    /// that it could never get run words: refused ops ask for none.
+    pub stale: bool,
 }
 
 /// The newest writer (execution index) of every guest byte so far: disjoint ranges.
@@ -160,6 +166,23 @@ pub struct Deferral {
     pub missing: Vec<(u64, String)>,
     /// Ops of passes that do not run (atomic passes with a refused or upstream-missing op).
     pub not_run: usize,
+    /// Ordinals of stale refusals ([`OpIo::stale`]) taken as needs instead.
+    pub pending: Vec<u64>,
+}
+
+/// The newest earlier writer (ordinal) of every load of op `ord` (diagnostics: `--op-info`).
+#[must_use]
+pub fn load_writers(ops: &[OpIo<'_>], ord: u64) -> Vec<(u64, Option<u64>)> {
+    let mut newest = Newest::default();
+    for (i, op) in ops.iter().enumerate() {
+        if op.ordinal == ord {
+            return op.loads.iter().map(|&a| (a & !3, newest.of(a & !3).map(|j| ops[j].ordinal))).collect();
+        }
+        for &(lo, hi) in &op.writes {
+            newest.write(lo, hi, i);
+        }
+    }
+    Vec::new()
 }
 
 /// The ops whose walks load words an earlier op of the window writes and FILE does not cover.
@@ -170,13 +193,28 @@ pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
     let mut newest = Newest::default();
     let mut d = Deferral::default();
     let mut off = vec![false; ops.len()];
+    // Stale refusals the run's own words can lift: a load FILE does not cover has a writer in
+    // the window. They are planned as ops that run (a need, or upstream missing).
+    let mut pending = vec![false; ops.len()];
+    {
+        let mut nw = Newest::default();
+        for (i, op) in ops.iter().enumerate() {
+            pending[i] = op.refused
+                && op.stale
+                && op.loads.iter().any(|&a| !have.covers(op.ordinal, a & !3) && nw.of(a & !3).is_some());
+            for &(lo, hi) in &op.writes {
+                nw.write(lo, hi, i);
+            }
+        }
+    }
+    let refused = |i: usize| ops[i].refused && !pending[i];
     // Passes refused up front (atomic): none of their ops runs.
     let skipped: HashSet<usize> =
-        if atomic { ops.iter().filter(|o| o.refused).map(|o| o.group).collect() } else { HashSet::new() };
+        if atomic { (0..ops.len()).filter(|&i| refused(i)).map(|i| ops[i].group).collect() } else { HashSet::new() };
     let mut i = 0;
     while i < ops.len() {
         let op = &ops[i];
-        if op.refused || skipped.contains(&op.group) {
+        if refused(i) || skipped.contains(&op.group) {
             off[i] = true;
         } else {
             // A load nothing can supply: an unreadable word of FILE, or a word whose newest
@@ -206,6 +244,7 @@ pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
                         *x = true;
                     }
                     d.needs.retain(|n| n.0 < s);
+                    d.pending.retain(|&o| ops[..s].iter().any(|x| x.ordinal == o));
                     d.at = d.needs.first().map(|n| (n.0, n.1));
                     for &(lo, hi) in &op.writes {
                         newest.write(lo, hi, i);
@@ -232,6 +271,9 @@ pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
                     }
                 }
                 if !nd.is_empty() {
+                    if pending[i] {
+                        d.pending.push(op.ordinal);
+                    }
                     d.at.get_or_insert((i, op.ordinal));
                     d.needs.push((i, op.ordinal, nd));
                 }
@@ -281,7 +323,7 @@ mod tests {
     use super::*;
 
     fn op(ordinal: u64, loads: &'static [u64], writes: &[(u64, u64)]) -> OpIo<'static> {
-        OpIo { ordinal, loads, writes: writes.to_vec(), group: 0, refused: false }
+        OpIo { ordinal, loads, writes: writes.to_vec(), group: 0, refused: false, stale: false }
     }
 
     #[test]
@@ -333,7 +375,7 @@ mod tests {
     }
 
     fn op_in(ordinal: u64, group: usize, refused: bool, loads: &'static [u64], writes: &[(u64, u64)]) -> OpIo<'static> {
-        OpIo { ordinal, loads, writes: writes.to_vec(), group, refused }
+        OpIo { ordinal, loads, writes: writes.to_vec(), group, refused, stale: false }
     }
 
     #[test]
@@ -379,6 +421,52 @@ mod tests {
         let d = plan(&ops, &rw, true);
         assert_eq!(d.missing.iter().map(|x| x.0).collect::<Vec<_>>(), vec![5, 7]);
         assert_eq!(d.at, None);
+    }
+
+    #[test]
+    fn stale_refusal_with_a_window_writer_is_a_deferral_point() {
+        // run-06 pass 49: op 1888's walk over the capture's memory gives another module than
+        // the reference's (refused), its SRT words are written by op 1700 of the same pass.
+        // Op 1890 is stale too but loads nothing the window writes: it stays refused.
+        let stale = |ordinal, group, loads: &'static [u64]| OpIo { ordinal, loads, writes: vec![(0x7000, 0x7100)], group, refused: true, stale: true };
+        let ops = [
+            op_in(1700, 0, false, &[], &[(0x1000, 0x1100)]),
+            stale(1888, 0, &[0x1010, 0x9000]),
+            op_in(1889, 0, false, &[0x7004], &[]),
+            stale(1890, 1, &[0x9000]),
+            op_in(1891, 1, false, &[0x1020], &[]),
+        ];
+        for atomic in [true, false] {
+            let d = plan(&ops, &RunWords::default(), atomic);
+            assert_eq!(d.at, Some((1, 1888)), "atomic {atomic}");
+            assert_eq!(d.pending, vec![1888]);
+            assert!(d.missing.is_empty(), "{:?}", d.missing);
+            // Only 1888's word of the running writer; 1889 waits for 1888 itself.
+            let mut want = vec![(1888, 0x1010)];
+            if !atomic {
+                want.push((1891, 0x1020));
+            }
+            assert_eq!(d.take(), want);
+            // Pass 1 holds a refusal that stays: off when atomic (op 1891 with it).
+            assert_eq!(d.not_run, if atomic { 2 } else { 1 });
+        }
+        // Not stale (refused for another reason, or on run words): as before, its pass is off.
+        let mut plain = ops;
+        plain[1].stale = false;
+        let d = plan(&plain, &RunWords::default(), true);
+        assert_eq!(d.at, None);
+        assert!(d.pending.is_empty());
+        assert_eq!(d.not_run, 5);
+        // Words covered: nothing pending (the caller no longer refuses it either).
+        let rw = RunWords::parse(&line(1888, 0x1010, Some(5)));
+        let d = plan(&plain, &rw, false);
+        assert!(d.pending.is_empty());
+    }
+
+    #[test]
+    fn load_writers_names_the_newest_earlier_writer() {
+        let ops = [op(1, &[], &[(0x100, 0x200)]), op(2, &[], &[(0x180, 0x190)]), op(3, &[0x104, 0x186, 0x300], &[(0x300, 0x304)])];
+        assert_eq!(load_writers(&ops, 3), vec![(0x104, Some(1)), (0x184, Some(2)), (0x300, None)]);
     }
 
     #[test]

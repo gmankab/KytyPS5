@@ -2281,10 +2281,51 @@ fn main() -> ExitCode {
                         .refuse
                         .get(&po.ordinal)
                         .is_some_and(|w| !w.starts_with("from capture"));
-                    Some(gpu_resolve::OpIo { ordinal: po.ordinal, loads, writes, group: ci, refused })
+                    // Refused only because the walk over the capture's memory is not the
+                    // reference's (GPU-dependent, no run words yet): the capture's bytes are
+                    // not this run's; with a window writer of its loads it is a deferral point.
+                    let stale = refused
+                        && po.late
+                        && !po.run_data
+                        && assist
+                            .refuse
+                            .get(&po.ordinal)
+                            .is_some_and(|w| w.starts_with("module mismatch") || w.starts_with("SRT guard:"));
+                    Some(gpu_resolve::OpIo { ordinal: po.ordinal, loads, writes, group: ci, refused, stale })
                 })
                 .collect();
             let d = gpu_resolve::plan(&io, rw, atomic);
+            // Diagnostic `--op-info`: the walk's loads and their newest earlier writer
+            // (`+`: the word is in FILE).
+            for ord in arg("--op-info")
+                .map(|v| v.split(',').filter_map(|x| x.trim().parse::<u64>().ok()).collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                let Some(o) = io.iter().find(|o| o.ordinal == ord) else { continue };
+                let lw = gpu_resolve::load_writers(&io, ord);
+                println!(
+                    "  op-info {ord}: gpu-resolve: refused {} stale {} ({} loads counted): {}",
+                    o.refused,
+                    o.stale,
+                    lw.len(),
+                    lw.iter()
+                        .take(96)
+                        .map(|(a, w)| format!(
+                            "{a:#x}:{}{}",
+                            w.map_or("-".to_string(), |w| w.to_string()),
+                            if rw.covers(ord, *a) { "+" } else { "" }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+            if !d.pending.is_empty() {
+                println!(
+                    "GPU-RESOLVE: {} ops refused only by their walk over the capture's memory (not the reference's) load words an op of the window writes: deferral points instead of refusals: {:?}",
+                    d.pending.len(),
+                    &d.pending[..d.pending.len().min(32)]
+                );
+            }
             // Upstream missing: refused now (a later run would read the same tainted words).
             for (o, why) in &d.missing {
                 assist.refuse.entry(*o).or_insert_with(|| format!("upstream missing: {why}"));
