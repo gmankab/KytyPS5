@@ -71,6 +71,8 @@ pub const KYTY_SHADER_CAP_RECIPES_READER: u64 = 1 << 4;
 pub const KYTY_SHADER_CAP_FAULT_HANDLER: u64 = 1 << 5;
 /// ABI 1.6: `kyty_shader_store_writer_open` and friends.
 pub const KYTY_SHADER_CAP_STORE_WRITER: u64 = 1 << 6;
+/// ABI 1.7: `kyty_shader_vertex_input_info` / `kyty_shader_pixel_input_info`.
+pub const KYTY_SHADER_CAP_GRAPHICS_INPUT_INFO: u64 = 1 << 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -1018,6 +1020,158 @@ pub mod walk_limit {
     }
 }
 
+/// ABI 1.7 additions (graphics stage input info): bound when the header (KYTY_SHADER_INCLUDE_DIR)
+/// declares ABI >= 1.7 or the `abi-1-7` feature forces it (cfg `kyty_abi_1_7`, set by build.rs);
+/// otherwise stubs that return KYTY_SHADER_ERROR_UNSUPPORTED, so older bundles still build (and
+/// graphics stages are not translated live).
+pub mod abi_1_7 {
+    use super::kyty_shader_status;
+    use core::ffi::c_void;
+
+    /// One fetched vertex attribute (`kyty_shader_vertex_attribute`).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct kyty_shader_vertex_attribute {
+        pub descriptor: [u32; 4],
+        pub register_start: i32,
+        pub registers_num: i32,
+        pub attr_id: i32,
+        pub fetch_index: u32,
+    }
+
+    /// `ShaderVertexInputInfo` fields (`kyty_shader_vertex_input_fields`).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct kyty_shader_vertex_input_fields {
+        pub struct_size: u32,
+        pub logical_stage: u32,
+        pub wave_size: u32,
+        pub float_mode: u32,
+        pub scratch_size_dwords: u32,
+        pub lds_size_dwords: u32,
+        pub pa_cl_vs_out_cntl: u32,
+        pub user_clip_planes: u32,
+        pub has_dynamic_vertex_fetch: u8,
+        pub indirect_vertex_slot: u8,
+        pub indirect_instance_slot: u8,
+        pub indirect_draw: u8,
+        pub fetch_attrib_reg: i32,
+        pub fetch_buffer_reg: i32,
+        pub attribute_count: u32,
+        pub attributes: [kyty_shader_vertex_attribute; 32],
+        pub clip_space_enabled: u8,
+        pub mesh_fast_launch: u8,
+        pub mesh_input_primitive_id: u8,
+        pub mesh_output_primitive_id: u8,
+        pub mesh_indirect_buffer: u8,
+        pub reserved0: [u8; 3],
+        pub clip_scale: [f32; 2],
+        pub clip_offset: [f32; 2],
+        pub clip_half_extent: [f32; 2],
+        pub mesh_threads_num: [u32; 3],
+        pub mesh_lds_size_dwords: u32,
+        pub mesh_scratch_size_dwords: u32,
+        pub mesh_host_subgroup_size: u32,
+        pub mesh_wave_size: u32,
+        pub mesh_input_primitive: u32,
+        pub mesh_output_primitive_size: u32,
+        pub mesh_primitives_per_group: u32,
+        pub mesh_vertices_per_group: u32,
+        pub mesh_max_vertices: u32,
+        pub mesh_max_primitives: u32,
+        pub mesh_provoking_vertex: u32,
+        pub tess_input_control_points: u32,
+        pub tess_output_control_points: u32,
+        pub tess_ls_stride: u32,
+        pub tess_hs_stride: u32,
+        pub tess_patch_base: u32,
+        pub tess_patch_size: u32,
+        pub tess_domain: u32,
+        pub tess_partitioning: u32,
+        pub tess_output_topology: u32,
+        pub reserved1: u32,
+    }
+
+    /// `ShaderPixelInputInfo` fields (`kyty_shader_pixel_input_fields`).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct kyty_shader_pixel_input_fields {
+        pub struct_size: u32,
+        pub interpolator_settings: [u32; 32],
+        pub input_num: u32,
+        pub wave_size: u32,
+        pub float_mode: u32,
+        pub ps_system_input_base: u32,
+        pub custom_interpolation_mask: u32,
+        pub perspective_center_vgpr: u32,
+        pub perspective_sample_vgpr: u32,
+        pub perspective_centroid_vgpr: u32,
+        pub target_shader_mask: u32,
+        pub scratch_size_dwords: u32,
+        pub lds_size_dwords: u32,
+        pub target_output_mode: [u8; 8],
+        pub target_export_mapping: [u8; 8],
+        pub target_packed_unorm_mask: u8,
+        pub target_uint_mask: u8,
+        pub target_sint_mask: u8,
+        pub target_round_mode: u8,
+        pub pos_x: u8,
+        pub pos_y: u8,
+        pub pos_z: u8,
+        pub pos_w: u8,
+        pub front_face: u8,
+        pub front_face_all_bits: u8,
+        pub ancillary: u8,
+        pub no_perspective: u8,
+        pub parameter_mode: u8,
+        pub pixel_kill_enable: u8,
+        pub depth_export_enable: u8,
+        pub sample_mask_export_enable: u8,
+        pub sample_shading: u8,
+        pub dual_source_blending: u8,
+        pub object_primitive_id: u8,
+        pub alpha_blend_source: u8,
+        pub early_z: u8,
+        pub reserved: [u8; 3],
+    }
+
+    #[cfg(all(kyty_abi_1_7, not(kyty_shader_stub)))]
+    unsafe extern "C" {
+        pub fn kyty_shader_vertex_input_info(
+            fields: *const kyty_shader_vertex_input_fields,
+            out: *mut c_void,
+            out_size: u32,
+        ) -> kyty_shader_status;
+        pub fn kyty_shader_pixel_input_info(
+            fields: *const kyty_shader_pixel_input_fields,
+            out: *mut c_void,
+            out_size: u32,
+        ) -> kyty_shader_status;
+    }
+
+    /// Stub mode or an older bundle: unsupported.
+    #[cfg(any(not(kyty_abi_1_7), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_vertex_input_info(
+        fields: *const kyty_shader_vertex_input_fields,
+        out: *mut c_void,
+        out_size: u32,
+    ) -> kyty_shader_status {
+        let _ = (fields, out, out_size);
+        super::KYTY_SHADER_ERROR_UNSUPPORTED
+    }
+
+    /// Stub mode or an older bundle: unsupported.
+    #[cfg(any(not(kyty_abi_1_7), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_pixel_input_info(
+        fields: *const kyty_shader_pixel_input_fields,
+        out: *mut c_void,
+        out_size: u32,
+    ) -> kyty_shader_status {
+        let _ = (fields, out, out_size);
+        super::KYTY_SHADER_ERROR_UNSUPPORTED
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,6 +1205,21 @@ mod tests {
         assert_eq!(size_of::<kyty_shader_rect_parameter>(), 12);
         assert_eq!(size_of::<kyty_shader_recipes_info>(), 32);
         assert_eq!(size_of::<kyty_shader_gpu_forward>(), 16);
+        assert_eq!(size_of::<abi_1_7::kyty_shader_vertex_attribute>(), 32);
+        assert_eq!(size_of::<abi_1_7::kyty_shader_vertex_input_fields>(), 1200);
+        assert_eq!(
+            core::mem::offset_of!(abi_1_7::kyty_shader_vertex_input_fields, attributes),
+            48
+        );
+        assert_eq!(
+            core::mem::offset_of!(abi_1_7::kyty_shader_vertex_input_fields, clip_scale),
+            1080
+        );
+        assert_eq!(size_of::<abi_1_7::kyty_shader_pixel_input_fields>(), 216);
+        assert_eq!(
+            core::mem::offset_of!(abi_1_7::kyty_shader_pixel_input_fields, target_output_mode),
+            176
+        );
         assert_eq!(
             core::mem::offset_of!(kyty_shader_walk_output, uniform_fill),
             88

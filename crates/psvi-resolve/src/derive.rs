@@ -12,7 +12,10 @@
 //! renderer (HW::Context, renderContext, kernel memory), and the graphics part lives in
 //! `pipelineCache.cpp` (Vulkan device properties, texture formats); none of it can be linked into
 //! the translator library without changing stamped files. The derivation is checked per op
-//! against the program-key hash the oracle recorded (`key_exact` in the reports).
+//! against the program-key hash the oracle recorded (`key_exact` in the reports). A live
+//! translation's input info is not laid out here: the library builds it from the derived fields
+//! (`kyty_shader_compute_input_info`, ABI 1.1; `kyty_shader_vertex_input_info` /
+//! `kyty_shader_pixel_input_info`, ABI 1.7).
 
 use crate::regs::RegFile;
 use psvi_desc::target::ColorTarget;
@@ -486,6 +489,8 @@ pub struct StageDesc {
     pub push_window: (u32, u32),
     /// The compute input info fields (for live translations).
     pub compute: Option<ComputeFields>,
+    /// The graphics input info fields (for live translations).
+    pub graphics: Option<Box<GraphicsFields>>,
 }
 
 /// `ShaderComputeInputInfo` fields of a dispatch (translation input of programs that are not
@@ -529,6 +534,170 @@ impl ComputeFields {
             ..Default::default()
         };
         psvi_shader::compute_input_info(&fields)
+    }
+}
+
+/// The ShaderPixelInputInfo fields of a pixel stage (`ShaderGetStaticInputInfoPS` and
+/// `PrepareGraphicsStages`): the static key is made of them, and a live translation's input info.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PixelFields {
+    interpolator_settings: [u32; 32],
+    input_num: u32,
+    wave_size: u32,
+    float_mode: u32,
+    ps_system_input_base: u32,
+    custom_interpolation_mask: u32,
+    perspective_center_vgpr: u32,
+    perspective_sample_vgpr: u32,
+    perspective_centroid_vgpr: u32,
+    target_shader_mask: u32,
+    scratch_size_dwords: u32,
+    lds_size_dwords: u32,
+    target_output_mode: [u8; 8],
+    target_export_mapping: [u8; 8],
+    target_packed_unorm_mask: u8,
+    target_uint_mask: u8,
+    target_sint_mask: u8,
+    target_round_mode: u8,
+    /// SPI_PS_INPUT_ENA & SPI_PS_INPUT_ADDR.
+    active_inputs: u32,
+    front_face_all_bits: bool,
+    no_perspective: bool,
+    parameter_mode: u8,
+    pixel_kill_enable: bool,
+    depth_export_enable: bool,
+    sample_mask_export_enable: bool,
+    dual_source_blending: bool,
+    object_primitive_id: bool,
+    alpha_blend_source: u8,
+    early_z: bool,
+}
+
+/// The input-info fields of a graphics stage as the derivation found them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphicsFields {
+    Vertex(VertexInfo),
+    Pixel(PixelFields),
+}
+
+impl GraphicsFields {
+    /// This build's `ShaderVertexInputInfo` / `ShaderPixelInputInfo` bytes (the translation input
+    /// of the stage), made by the translator library from the fields (ABI 1.7; an older library:
+    /// `Status::Unsupported`).
+    pub fn input_info(&self) -> Result<Vec<u8>, psvi_shader::Error> {
+        match self {
+            GraphicsFields::Vertex(v) => psvi_shader::vertex_input_info(&v.input_fields()),
+            GraphicsFields::Pixel(p) => psvi_shader::pixel_input_info(&p.input_fields()),
+        }
+    }
+}
+
+impl VertexInfo {
+    /// The library's field struct (`PrepareProgram(VertexShaderInfo)` and `PrepareGraphicsStages`
+    /// values; the renderer's vertex buffer list is not translation input).
+    pub fn input_fields(&self) -> psvi_shader::VertexInputFields {
+        let mut f = psvi_shader::VertexInputFields {
+            logical_stage: if self.logical_mesh {
+                stage::MESH
+            } else {
+                stage::VERTEX
+            },
+            wave_size: self.wave_size,
+            float_mode: self.float_mode,
+            scratch_size_dwords: self.scratch,
+            lds_size_dwords: self.lds,
+            pa_cl_vs_out_cntl: self.pa_cl_vs_out_cntl,
+            user_clip_planes: self.user_clip_planes,
+            has_dynamic_vertex_fetch: u8::from(self.has_dynamic_vertex_fetch),
+            indirect_vertex_slot: self.indirect_vertex,
+            indirect_instance_slot: self.indirect_instance,
+            indirect_draw: u8::from(self.indirect_draw),
+            fetch_attrib_reg: self.fetch_attrib_reg as i32,
+            fetch_buffer_reg: self.fetch_buffer_reg as i32,
+            attribute_count: self.resources.len().min(32) as u32,
+            ..Default::default()
+        };
+        for (a, (regs, attr, r, fetch, start)) in f.attributes.iter_mut().zip(&self.resources) {
+            *a = psvi_shader::VertexAttribute {
+                descriptor: *r,
+                register_start: *start as i32,
+                registers_num: *regs as i32,
+                attr_id: *attr as i32,
+                fetch_index: *fetch,
+            };
+        }
+        if let Some(c) = self.clip {
+            f.clip_space_enabled = 1;
+            f.clip_scale = [f32::from_bits(c[0]), f32::from_bits(c[1])];
+            f.clip_offset = [f32::from_bits(c[2]), f32::from_bits(c[3])];
+            f.clip_half_extent = [f32::from_bits(c[4]), f32::from_bits(c[5])];
+        }
+        let m = &self.mesh;
+        if m[0] != 0 {
+            f.mesh_threads_num = [m[0], 1, 1];
+            f.mesh_wave_size = m[1];
+            f.mesh_host_subgroup_size = m[2];
+            f.mesh_lds_size_dwords = m[3];
+            f.mesh_scratch_size_dwords = m[4];
+            f.mesh_input_primitive = m[5];
+            f.mesh_output_primitive_size = m[6];
+            f.mesh_primitives_per_group = m[7];
+            f.mesh_vertices_per_group = m[8];
+            f.mesh_max_vertices = m[9];
+            f.mesh_max_primitives = m[10];
+            f.mesh_provoking_vertex = m[11];
+            f.mesh_fast_launch = u8::from(m[12] != 0);
+            f.mesh_input_primitive_id = u8::from(m[13] != 0);
+            f.mesh_output_primitive_id = u8::from(m[14] != 0);
+            f.mesh_indirect_buffer = u8::from(self.mesh_indirect_buffer);
+        }
+        f
+    }
+}
+
+impl PixelFields {
+    /// The library's field struct.
+    pub fn input_fields(&self) -> psvi_shader::PixelInputFields {
+        let a = self.active_inputs;
+        let bit = |m: u32| u8::from(a & m != 0);
+        psvi_shader::PixelInputFields {
+            interpolator_settings: self.interpolator_settings,
+            input_num: self.input_num,
+            wave_size: self.wave_size,
+            float_mode: self.float_mode,
+            ps_system_input_base: self.ps_system_input_base,
+            custom_interpolation_mask: self.custom_interpolation_mask,
+            perspective_center_vgpr: self.perspective_center_vgpr,
+            perspective_sample_vgpr: self.perspective_sample_vgpr,
+            perspective_centroid_vgpr: self.perspective_centroid_vgpr,
+            target_shader_mask: self.target_shader_mask,
+            scratch_size_dwords: self.scratch_size_dwords,
+            lds_size_dwords: self.lds_size_dwords,
+            target_output_mode: self.target_output_mode,
+            target_export_mapping: self.target_export_mapping,
+            target_packed_unorm_mask: self.target_packed_unorm_mask,
+            target_uint_mask: self.target_uint_mask,
+            target_sint_mask: self.target_sint_mask,
+            target_round_mode: self.target_round_mode,
+            pos_x: bit(0x100),
+            pos_y: bit(0x200),
+            pos_z: bit(0x400),
+            pos_w: bit(0x800),
+            front_face: bit(0x1000),
+            front_face_all_bits: u8::from(self.front_face_all_bits),
+            ancillary: bit(0x2000),
+            no_perspective: u8::from(self.no_perspective),
+            parameter_mode: self.parameter_mode,
+            pixel_kill_enable: u8::from(self.pixel_kill_enable),
+            depth_export_enable: u8::from(self.depth_export_enable),
+            sample_mask_export_enable: u8::from(self.sample_mask_export_enable),
+            sample_shading: bit(0x11),
+            dual_source_blending: u8::from(self.dual_source_blending),
+            object_primitive_id: u8::from(self.object_primitive_id),
+            alpha_blend_source: self.alpha_blend_source,
+            early_z: u8::from(self.early_z),
+            ..Default::default()
+        }
     }
 }
 
@@ -663,6 +832,7 @@ pub fn derive_compute(
             lds_storage,
             tg_size_en: tg_size_en != 0,
         }),
+        graphics: None,
     })
 }
 
@@ -696,15 +866,16 @@ fn vertex_count(p: u32, prims: u32) -> u32 {
     }
 }
 
-/// The ShaderVertexInputInfo fields the static key and the walk need.
-#[derive(Default)]
-struct VertexInfo {
+/// The ShaderVertexInputInfo fields of a vertex or mesh stage: the static key, the walk and a live
+/// translation's input info ([`GraphicsFields::input_info`]) are made of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VertexInfo {
     logical_mesh: bool,
     has_dynamic_vertex_fetch: bool,
     fetch_attrib_reg: u32,
     fetch_buffer_reg: u32,
-    /// (registers_num, attr_id, resource V#, fetch_index).
-    resources: Vec<(u32, u32, [u32; 4], u32)>,
+    /// (registers_num, attr_id, resource V#, fetch_index, register_start).
+    resources: Vec<(u32, u32, [u32; 4], u32, u32)>,
     wave_size: u32,
     float_mode: u32,
     scratch: u32,
@@ -714,7 +885,8 @@ struct VertexInfo {
     indirect_vertex: u8,
     indirect_instance: u8,
     indirect_draw: bool,
-    clip: Option<[f32; 6]>,
+    /// Clip space under CLIP_DISABLE (f32 bits): scale x/y, offset x/y, half extent x/y.
+    clip: Option<[u32; 6]>,
     mesh: [u32; 15], // threads_num[0], then the 14 key words
     mesh_indirect_buffer: bool,
 }
@@ -737,13 +909,13 @@ fn vertex_key(v: &VertexInfo) -> Vec<u32> {
         u32::from(v.clip.is_some()),
     ];
     if let Some(c) = v.clip {
-        k.extend(c.iter().map(|x| x.to_bits()));
+        k.extend_from_slice(&c);
     }
     k.push(v.mesh[0]);
     if v.mesh[0] != 0 {
         k.extend_from_slice(&v.mesh[1..]);
     }
-    for (regs, attr, r, _) in &v.resources {
+    for (regs, attr, r, _, _) in &v.resources {
         k.push(*regs);
         k.push(*attr);
         k.push((r[3] & 0xfff) | (psvi_shader::vertex_fetch_format((r[3] >> 12) & 0x7f) << 12));
@@ -986,7 +1158,7 @@ pub fn derive_graphics(
     if (clip >> 16) & 1 != 0 {
         let vp = |i: u32| f32::from_bits(f.cx(reg::PA_CL_VPORT_XSCALE + i));
         let he = |i: usize| (host.max_viewport_dimensions[i].min(16384) as f32) * 0.5;
-        v.clip = Some([vp(0), vp(2), vp(1), vp(3), he(0), he(1)]);
+        v.clip = Some([vp(0), vp(2), vp(1), vp(3), he(0), he(1)].map(f32::to_bits));
     } else if clip & 0x3f != 0 {
         v.user_clip_planes = clip & 0x3f;
     }
@@ -1035,6 +1207,7 @@ pub fn derive_graphics(
         vertex_resources: v.resources.iter().map(|r| r.2).collect(),
         push_window: graphics_window(v.logical_mesh, object_primitive_id, v.user_clip_planes),
         compute: None,
+        graphics: None,
     }];
     let _ = db_z_order;
 
@@ -1252,6 +1425,43 @@ pub fn derive_graphics(
         for i in 0..input_num {
             key.push(f.cx(reg::SPI_PS_INPUT_CNTL_0 + i));
         }
+        let pixel = PixelFields {
+            interpolator_settings: std::array::from_fn(|i| {
+                if (i as u32) < input_num {
+                    f.cx(reg::SPI_PS_INPUT_CNTL_0 + i as u32)
+                } else {
+                    0
+                }
+            }),
+            input_num,
+            wave_size: wave,
+            float_mode,
+            ps_system_input_base: sys_base,
+            custom_interpolation_mask: custom_mask,
+            perspective_center_vgpr: center_vgpr,
+            perspective_sample_vgpr: sample_vgpr,
+            perspective_centroid_vgpr: centroid_vgpr,
+            target_shader_mask: shader_mask,
+            scratch_size_dwords: ps_map.scratch_size_dwords,
+            lds_size_dwords: lds,
+            target_output_mode: out_mode.map(|m| m as u8),
+            target_export_mapping: export_map,
+            target_packed_unorm_mask: packed_unorm as u8,
+            target_uint_mask: uint_mask as u8,
+            target_sint_mask: sint_mask as u8,
+            target_round_mode: round_mode as u8,
+            active_inputs: active,
+            front_face_all_bits,
+            no_perspective: ena & addr & 0x20 != 0,
+            parameter_mode: parameter_mode as u8,
+            pixel_kill_enable: db_kill,
+            depth_export_enable: db_z_export,
+            sample_mask_export_enable: db_mask_export,
+            dual_source_blending: dual_source,
+            object_primitive_id,
+            alpha_blend_source: alpha_blend_source as u8,
+            early_z,
+        };
         let n = (ps_user_sgpr as usize).min(ps_user.len());
         out.push(StageDesc {
             slot: 3,
@@ -1267,8 +1477,10 @@ pub fn derive_graphics(
             vertex_resources: Vec::new(),
             push_window: graphics_window(v.logical_mesh, object_primitive_id, v.user_clip_planes),
             compute: None,
+            graphics: Some(Box::new(GraphicsFields::Pixel(pixel))),
         });
     }
+    out[0].graphics = Some(Box::new(GraphicsFields::Vertex(v)));
     facts.pixel_active = pixel_active;
     Ok(GraphicsStages {
         stages: out,
@@ -1439,7 +1651,7 @@ fn static_vertex_info(
             r[0] = b as u32;
             r[1] = (r[1] & 0xffff_0000) | ((b >> 32) as u32 & 0xffff);
         }
-        v.resources.push((size, semantic, r, fetch_index));
+        v.resources.push((size, semantic, r, fetch_index, (s >> 8) & 0xff));
     }
     Ok(())
 }
@@ -1506,7 +1718,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(vertex_key_mesh(&vertex_key(&v)), Some(&v.mesh));
-        v.clip = Some([1.0, 2.0, 3.0, 4.0, 8192.0, 8192.0]);
+        v.clip = Some([1.0f32, 2.0, 3.0, 4.0, 8192.0, 8192.0].map(f32::to_bits));
         assert_eq!(vertex_key_mesh(&vertex_key(&v)), Some(&v.mesh));
         v.mesh = [0; 15];
         assert_eq!(vertex_key_mesh(&vertex_key(&v)), None);

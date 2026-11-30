@@ -508,6 +508,59 @@ pub fn compute_input_info(fields: &ComputeInputFields) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The fields of `ShaderVertexInputInfo` (library ABI 1.7).
+pub use sys::abi_1_7::kyty_shader_vertex_input_fields as VertexInputFields;
+/// One fetched vertex attribute of [`VertexInputFields`].
+pub use sys::abi_1_7::kyty_shader_vertex_attribute as VertexAttribute;
+/// The fields of `ShaderPixelInputInfo` (library ABI 1.7).
+pub use sys::abi_1_7::kyty_shader_pixel_input_fields as PixelInputFields;
+/// [`VersionInfo::capabilities`] bit: the library builds graphics input info
+/// ([`vertex_input_info`], [`pixel_input_info`]; ABI 1.7).
+pub const CAP_GRAPHICS_INPUT_INFO: u64 = sys::KYTY_SHADER_CAP_GRAPHICS_INPUT_INFO;
+
+/// This build's `ShaderVertexInputInfo` bytes (the translation input of a vertex, mesh or other
+/// vertex-side stage) from its fields, as the emulator fills them at draw time. With a bundle older
+/// than ABI 1.7: `Status::Unsupported`.
+pub fn vertex_input_info(fields: &VertexInputFields) -> Result<Vec<u8>> {
+    let v = version()?;
+    let mut f = *fields;
+    f.struct_size = std::mem::size_of::<VertexInputFields>() as u32;
+    let mut out = vec![0u8; v.vertex_input_info_size as usize];
+    // SAFETY: `f` valid; `out` holds `out.len()` writable bytes as declared.
+    check(
+        unsafe {
+            sys::abi_1_7::kyty_shader_vertex_input_info(
+                &f,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+            )
+        },
+        None,
+    )?;
+    Ok(out)
+}
+
+/// This build's `ShaderPixelInputInfo` bytes (the translation input of a pixel stage) from its
+/// fields. With a bundle older than ABI 1.7: `Status::Unsupported`.
+pub fn pixel_input_info(fields: &PixelInputFields) -> Result<Vec<u8>> {
+    let v = version()?;
+    let mut f = *fields;
+    f.struct_size = std::mem::size_of::<PixelInputFields>() as u32;
+    let mut out = vec![0u8; v.pixel_input_info_size as usize];
+    // SAFETY: `f` valid; `out` holds `out.len()` writable bytes as declared.
+    check(
+        unsafe {
+            sys::abi_1_7::kyty_shader_pixel_input_info(
+                &f,
+                out.as_mut_ptr() as *mut c_void,
+                out.len() as u32,
+            )
+        },
+        None,
+    )?;
+    Ok(out)
+}
+
 /// A program with GPU-selected call targets (library ABI 1.1): translated per callee set.
 pub struct CallProgram(*mut sys::kyty_shader_call_program);
 // SAFETY: the handle owns its state; `link` takes &mut self (not thread-safe per program, as the

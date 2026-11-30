@@ -337,26 +337,54 @@ impl Worker {
     }
 }
 
-/// The translation input of a stage whose program is translated live.
+/// Whether a stage carries what its live translation input is made of (compute and graphics
+/// stages of the derivation do).
+fn has_live_input(sd: &StageDesc) -> bool {
+    sd.compute.is_some() || sd.graphics.is_some()
+}
+
+/// The translation input of a stage whose program is translated live: the guest code (and a split
+/// NGG program's GS back half), the stage's input info as the translator library builds it from
+/// the derived fields, the user data and wave size as the reference's `GetProgramImpl` passes them
+/// (user SGPRs from s8 for a separate vertex shader, from s0 for mesh and pixel stages, whose
+/// user data already holds the reference's leading slots).
 fn live_input(
     sd: &StageDesc,
     shaders: &FxHashMap<u64, ShaderMapping>,
     mem: &dyn StageMemory,
 ) -> Result<crate::live::LiveInput, String> {
-    let cf = sd
-        .compute
-        .ok_or("graphics stage (no live translation input)")?;
-    let map = shaders
-        .get(&sd.code_addr)
-        .ok_or("no shader registration at the code address")?;
-    let code = derive::code_words(map, mem).ok_or("shader code unreadable")?;
-    let input_info = cf.input_info().map_err(|e| format!("input info: {e}"))?;
+    let code_of = |addr: u64| -> Result<Vec<u32>, String> {
+        let map = shaders
+            .get(&addr)
+            .ok_or("no shader registration at the code address")?;
+        derive::code_words(map, mem).ok_or_else(|| "shader code unreadable".to_string())
+    };
+    let (input_info, user_data_base) = match (&sd.compute, sd.graphics.as_deref()) {
+        (Some(cf), _) => (cf.input_info(), 0),
+        (None, Some(g)) => (
+            g.input_info(),
+            match g {
+                derive::GraphicsFields::Vertex(_) if sd.stage == derive::stage::VERTEX => 8,
+                _ => 0,
+            },
+        ),
+        (None, None) => return Err("no live translation input".into()),
+    };
+    let code = code_of(sd.code_addr)?;
+    let back_code = if sd.back_addr != 0 {
+        code_of(sd.back_addr)?
+    } else {
+        Vec::new()
+    };
+    let input_info = input_info.map_err(|e| format!("input info: {e}"))?;
     Ok(crate::live::LiveInput {
         code,
+        back_code,
         input_info,
         user_data: sd.user_data.clone(),
+        user_data_base,
         wave_size: sd.wave_size,
-        ..Default::default()
+        flags: 0,
     })
 }
 
@@ -812,6 +840,9 @@ impl Shared<'_> {
         // window the pixel module leaves.
         stages.sort_by_key(|s| std::cmp::Reverse(s.slot));
         let mut window_end: Option<u32> = None;
+        // A draw's pixel stage without a module: the reference compiles no vertex module for it
+        // (its window would be unknown), so neither does a live emission here.
+        let mut pixel_unknown = stages.iter().any(|s| s.slot == 3);
         let mut outputs = crate::draw_state::ModuleOutputs::default();
         let mut op_checks = 0u32;
         let compute = op.dispatch;
@@ -862,10 +893,11 @@ impl Shared<'_> {
                 .and_then(|t| t.lookup(sd.code_hash))
                 .filter(|e| e.status != crate::variant::VariantStatus::Default)
                 .map_or(0, |e| e.flags);
-            // Neither stored nor in the recipes: translated live on this worker (compute
-            // stages; a program with GPU-selected calls stays with the serial linker).
+            // Neither stored nor in the recipes: translated live on this worker (compute and
+            // graphics stages; a compute program with GPU-selected calls stays with the serial
+            // linker, a graphics one has no program).
             let live = match stored {
-                None if sd.compute.is_some() && cached.is_none() => {
+                None if has_live_input(&sd) && cached.is_none() => {
                     self.programs
                         .live_program(key_hash, key, || live_input(&sd, self.shaders, mem))
                 }
@@ -1197,6 +1229,7 @@ impl Shared<'_> {
             let spec = out.specialization();
             let spec_hash = out.specialization_hash();
             let live = variant.clone().or_else(|| live.clone());
+            let wait_for_pixel = sd.slot != 3 && !compute && pixel_unknown;
             let (module_id, facts) = match (&function_code, &live) {
                 (Some((_, code)), _) => {
                     let m = key()
@@ -1207,6 +1240,11 @@ impl Shared<'_> {
                         op.counters.variant_stages += 1;
                     }
                     (m, m.and_then(|m| self.programs.facts(m)))
+                }
+                // A vertex stage whose pixel module is not known: nothing to emit yet.
+                (None, Some(_)) if wait_for_pixel => {
+                    self.programs.live().note_not_ready();
+                    (None, None)
                 }
                 // Translated live: the module is emitted for this specialization on first use.
                 (None, Some(lp)) => {
@@ -1231,6 +1269,10 @@ impl Shared<'_> {
                     spec_hash,
                 ) {
                     Some((m, f)) => (Some(m), f),
+                    None if wait_for_pixel => {
+                        self.programs.live().note_not_ready();
+                        (None, None)
+                    }
                     // No compiled module for this specialization: the reference compiles one.
                     None => {
                         let r = self.programs.module_new_spec(
@@ -1241,7 +1283,7 @@ impl Shared<'_> {
                             spec,
                             spec_hash,
                             || live_input(&sd, self.shaders, mem),
-                            sd.compute.is_some(),
+                            has_live_input(&sd),
                             calls.is_some(),
                         );
                         if r.is_some() {
@@ -1269,6 +1311,7 @@ impl Shared<'_> {
                 }
             }
             if sd.slot == 3 {
+                pixel_unknown = facts.is_none();
                 window_end = facts.map(|f| f.push_start).filter(|&p| p != u32::MAX);
                 outputs.pixel_mrt = facts.map(|f| f.mrt_mask);
             } else {

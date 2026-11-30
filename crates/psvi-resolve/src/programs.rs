@@ -606,6 +606,16 @@ impl Programs {
             }
             Err(e) => n.push(format!("WARNING: shader store {file}: no header info ({e})")),
         }
+        if self.live_translate
+            && psvi_shader::version()
+                .is_ok_and(|v| v.capabilities & psvi_shader::CAP_GRAPHICS_INPUT_INFO == 0)
+        {
+            n.push(
+                "WARNING: the translator library is older than ABI 1.7 (no graphics input info): \
+                 only compute programs are translated live, graphics stages the store lacks have no program"
+                    .into(),
+            );
+        }
         match (self.store_stamp, &self.walk_cache) {
             _ if std::env::var("PSVI_WALK_CACHE").as_deref() == Ok("0") => {
                 n.push("walk cache off (PSVI_WALK_CACHE=0)".into())
@@ -1062,8 +1072,9 @@ impl Programs {
     /// The module of a known program under a specialization for which FindModule found no
     /// compiled module (the reference compiles one then): a stored module with the key
     /// formula's id when the push-data start fits, else a module emitted live from the
-    /// program's recipe translation (compute stages without a recipe: from the guest code,
-    /// `input`). `None` when live translation is off or nothing could be emitted.
+    /// program's recipe translation (stages without a recipe whose derivation carries the live
+    /// input, `live_input`: from the guest code, `input`). `None` when live translation is off or
+    /// nothing could be emitted.
     #[allow(clippy::too_many_arguments)]
     pub fn module_new_spec(
         &self,
@@ -1074,7 +1085,7 @@ impl Programs {
         specialization: &[u8],
         specialization_hash: u64,
         input: impl FnOnce() -> std::result::Result<crate::live::LiveInput, String>,
-        compute: bool,
+        live_input: bool,
         serial: bool,
     ) -> Option<(u64, Option<ModuleFacts>)> {
         if !self.live_translate {
@@ -1153,7 +1164,7 @@ impl Programs {
                 self.profile,
                 serial,
             )?
-        } else if compute {
+        } else if live_input {
             let lp = self.live.program(key_hash, 0, &key, input, self.profile);
             self.live.module(
                 key_hash,

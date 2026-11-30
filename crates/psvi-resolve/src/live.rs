@@ -2,9 +2,12 @@
 //! them at first use and compiles their modules; PSVI's store is a copy of an earlier run's).
 //!
 //! On the first stage with such a key the worker thread that resolves it builds the translation
-//! input from the guest code and the stage's registration record (compute: the dispatch's
-//! `ShaderComputeInputInfo`), classifies the program (GPU-selected calls stay with the serial
-//! call linker) and translates it; the program and its plan are kept for the session. Each new
+//! input from the guest code and the stage's registration record (the stage's input info, which
+//! the translator library builds from the fields the derivation found: compute the dispatch's
+//! `ShaderComputeInputInfo`, graphics the draw's `ShaderVertexInputInfo` /
+//! `ShaderPixelInputInfo`, ABI 1.7), classifies the program (GPU-selected calls of a compute
+//! program stay with the serial call linker; a graphics program with such calls has none) and
+//! translates it; the program and its plan are kept for the session. Each new
 //! (specialization, push window) of such a program is emitted once, on the worker that first
 //! walks it: the module id is the module's own (the reference's formula over the program key,
 //! push-data start and specialization, checked against [`psvi_shader::ProgramKey::module_id`]),
@@ -12,8 +15,14 @@
 //! not in the store (the store compiler's translator hook) find them by module id
 //! ([`crate::programs::Programs::live_module`]).
 //!
-//! Graphics stages are not translated live: the translation input of a graphics stage (its
-//! stage input info) is not derivable from the registers yet; they stay "no program".
+//! Graphics stages are translated per stage, as the reference's `PipelineCache::GetProgram` does:
+//! a stage's program depends on its own input info only (program key = stage, code hash, user-data
+//! count, `BuildStageStaticKey` of that info), its module on the program, the walk's
+//! specialization and the push-data window, which for the vertex stage is the one the pixel module
+//! leaves. So a vertex stage's module is emitted only once the draw's pixel module is known (the
+//! reference compiles no vertex module for a draw whose pixel stage has none). Tessellation draws
+//! are not derived (no program). With a translator library older than ABI 1.7 the input info
+//! cannot be built and graphics keys fail ("input info: unsupported").
 //!
 //! Background mode ([`Live::set_background`], the live renderer): translations and emissions
 //! run on a pool of translator threads instead of the resolving thread; until one is done the
@@ -86,7 +95,7 @@ pub enum LiveKind {
     },
     /// GPU-selected calls: linked per dispatch by the serial call linker.
     Call,
-    /// No translation (no registration, unreadable code, graphics stage, translator error).
+    /// No translation (no registration, unreadable code, no input info, translator error).
     Failed(String),
 }
 
