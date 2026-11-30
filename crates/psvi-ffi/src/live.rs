@@ -16,6 +16,11 @@
 //!   segment is requested once the segment is resolved, and at lowering the ops whose loss
 //!   would outlive the frame (`psvi_backend::render::producer`) / all ops wait for their
 //!   compile (bounded per op and per frame; past the bound they are refused as before);
+//! - pipelines across runs (`psvi_compile::persist`, files beside the store keyed by its
+//!   stamp): the driver pipeline cache is loaded at start and saved off the render thread
+//!   (`PSVI_PIPELINE_CACHE=0`: off), every new request whose modules are in the store is listed
+//!   (`PSVI_PIPELINE_RECORD=0`: off), and the listed ones are compiled again at the next start at
+//!   the lowest priority, a few at a time (`PSVI_PIPELINE_PREWARM=0`: off, `=<n>`: n at a time);
 //! - presentation from the rendering device: at a flip the display buffer (drive table v2
 //!   `flip_buffer`) is looked up among the renderer's targets, copied in the same unit into a
 //!   presenter slot on the device and presented by psvi-window from there (GPU path,
@@ -60,6 +65,7 @@ use psvi_backend::render::{
 use psvi_compile::service::{
     FirstSeenPolicy, Handle, Outcome, Priority, Service, ServiceConfig,
 };
+use psvi_compile::persist::{Persist, PersistConfig};
 use psvi_compile::store::{BuiltPipeline, DriverCacheConfig, PipelineRequest, StoreCompiler};
 use psvi_host::MemoryTimeline;
 use psvi_backend::complete::CompleteHost;
@@ -240,6 +246,8 @@ struct LivePipes<'s> {
     /// Call-program modules emitted live: compute requests for them carry this request (the
     /// store compiler's translator hook hands out the emitted SPIR-V).
     call_requests: Arc<Mutex<HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>>>,
+    /// Records every new request for the next run's prewarm (`psvi_compile::persist`).
+    persist: Option<&'s Persist>,
     /// Which ops wait at lowering (`PSVI_RENDER_PIPELINE_WAIT`); `Off`: none (and no up-front
     /// requests: the former behaviour exactly).
     mode: WaitMode,
@@ -270,8 +278,14 @@ struct PipeState {
 
 impl PipeState {
     /// The key of `req`, its compile requested (`now`: needed now, moving a pending up-front
-    /// request forward); new keys are counted up front unless `now`.
-    fn intern(&mut self, service: &Service<StoreCompiler>, req: PipelineRequest, now: bool) -> u64 {
+    /// request forward); new keys are counted up front unless `now`, and offered to `persist`.
+    fn intern(
+        &mut self,
+        service: &Service<StoreCompiler>,
+        persist: Option<&Persist>,
+        req: PipelineRequest,
+        now: bool,
+    ) -> u64 {
         let prio = if now { Priority::NeededNow } else { Priority::Registered };
         match self.keys.get(&req) {
             Some(&k) => {
@@ -284,6 +298,9 @@ impl PipeState {
                 k
             }
             None => {
+                if let Some(p) = persist {
+                    p.record(&req);
+                }
                 let h = service.request(req.clone(), prio);
                 let k = self.handles.len() as u64;
                 self.handles.push(h);
@@ -367,10 +384,12 @@ impl<'s> LivePipes<'s> {
     fn new(
         service: &'s Service<StoreCompiler>,
         call_requests: Arc<Mutex<HashMap<u64, Arc<psvi_compile::translate::TranslateRequest>>>>,
+        persist: Option<&'s Persist>,
     ) -> Self {
         Self {
             service,
             call_requests,
+            persist,
             mode: WaitMode::Off,
             state: Mutex::new(PipeState::default()),
             unready: AtomicBool::new(false),
@@ -426,7 +445,7 @@ impl<'s> LivePipes<'s> {
         let req = request_of(d, &self.call_requests);
         let mut st = self.lock();
         let before = st.handles.len();
-        st.intern(self.service, req, now);
+        st.intern(self.service, self.persist, req, now);
         if st.handles.len() > before {
             st.waits.upfront += 1;
             st.note_once(8, "first pipeline requested up front (when its segment was resolved)".into());
@@ -477,7 +496,7 @@ impl PipelineRequests for LivePipes<'_> {
     fn request(&self, d: &PipelineDesc) -> u64 {
         let req = request_of(d, &self.call_requests);
         let mut st = self.lock();
-        let key = st.intern(self.service, req, true);
+        let key = st.intern(self.service, self.persist, req, true);
         let h = st.handles[key as usize].clone();
         let ow = st.op_wait;
         let ready = match (h.try_get(), ow) {
@@ -4190,6 +4209,23 @@ impl RenderSide for LiveRender<'_> {
                 b[0], b[1], b[2], b[3], s[0], s[1], s[2]
             )
         };
+        let line = match self.pipes.persist {
+            // Cumulative: the prewarm of the listed pipelines, new ones listed, cache saves.
+            Some(p) => {
+                let s = &p.stats;
+                format!(
+                    "{line} | prewarm queued={} started={} done={} ready={} recorded={} cache_saves={} cache_mib={:.1}",
+                    s.prewarm_queued.load(Relaxed),
+                    s.prewarm_started.load(Relaxed),
+                    s.prewarm_done.load(Relaxed),
+                    s.prewarm_ready.load(Relaxed),
+                    s.recorded.load(Relaxed),
+                    s.cache_saves.load(Relaxed),
+                    s.cache_saved_bytes.load(Relaxed) as f64 / (1u64 << 20) as f64
+                )
+            }
+            None => line,
+        };
         let line = match &self.oracle {
             // Cumulative counts of the offline oracle guard.
             Some(o) => {
@@ -4395,6 +4431,51 @@ pub fn make_context(cfg: &RenderConfig) -> Result<psvi_vk::Context, String> {
     Ok(ctx)
 }
 
+/// Pipelines across runs (`psvi_compile::persist`): files beside the store, keyed by its stamp.
+/// Switches: `PSVI_PIPELINE_CACHE=0` (no driver pipeline cache file), `PSVI_PIPELINE_RECORD=0`
+/// (the list is not appended to), `PSVI_PIPELINE_PREWARM=0` (no prewarm; `=<n>`: at most n
+/// prewarm compiles outstanding, default half the compile workers).
+#[derive(Debug)]
+struct PersistSetup {
+    cache: DriverCacheConfig,
+    config: PersistConfig,
+}
+
+fn persist_setup(
+    dir: Option<&std::path::Path>,
+    stamp: Option<u64>,
+    workers: usize,
+    env: impl Fn(&str) -> Option<String>,
+) -> PersistSetup {
+    let off = |k: &str| env(k).is_some_and(|v| v.trim() == "0");
+    let (Some(dir), Some(stamp)) = (dir, stamp) else {
+        return PersistSetup {
+            cache: DriverCacheConfig::default(),
+            config: PersistConfig::default(),
+        };
+    };
+    let cache_on = !off("PSVI_PIPELINE_CACHE");
+    let prewarm = match env("PSVI_PIPELINE_PREWARM").and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some((workers / 2).max(1)),
+    };
+    let record = !off("PSVI_PIPELINE_RECORD");
+    PersistSetup {
+        cache: DriverCacheConfig {
+            path: cache_on.then(|| psvi_compile::persist::driver_cache_path(dir, stamp)),
+            budget_bytes: psvi_compile::persist::DRIVER_CACHE_BUDGET,
+        },
+        config: PersistConfig {
+            list: (record || prewarm.is_some()).then(|| psvi_compile::persist::list_path(dir, stamp)),
+            stamp,
+            record,
+            prewarm,
+            save_driver_cache: cache_on,
+        },
+    }
+}
+
 /// Runs `f` with the live renderer (device scope, compile service, walker guard and renderer on
 /// this thread's stack). Errors are setup failures; `f`'s result is returned otherwise.
 pub fn with_live<R>(
@@ -4490,9 +4571,24 @@ pub fn with_live<R>(
     let (r, end) = psvi_record::device::with_pipeline_device(ctx, info, |pdev| {
         let store = psvi_shader::Store::open(&store_file).map_err(|e| format!("store: {e:?}"))?;
         let translator = crate::callprog::CallTranslator::default();
-        let compiler = StoreCompiler::new(Arc::clone(pdev), store, DriverCacheConfig::default())
+        // Pipelines across runs: the driver cache file is loaded here, the list read and its
+        // prewarm started below (beside the store, keyed by the store's stamp).
+        let ps = persist_setup(
+            store_file.parent(),
+            programs.store_stamp,
+            rc.compile_threads.max(1),
+            |k| std::env::var(k).ok(),
+        );
+        let compiler = StoreCompiler::new(Arc::clone(pdev), store, ps.cache.clone())
             .map_err(|e| format!("store compiler: {e}"))?
             .with_translator(Box::new(translator.clone()));
+        let cache_note = match (&ps.cache.path, compiler.driver_cache_loaded()) {
+            (None, _) if programs.store_stamp.is_none() => "off (the store has no stamp)".to_string(),
+            (None, _) => "off (PSVI_PIPELINE_CACHE=0)".to_string(),
+            (Some(p), (0, None)) => format!("{} (new)", p.display()),
+            (Some(p), (0, Some(why))) => format!("{} started empty: {why}", p.display()),
+            (Some(p), (n, _)) => format!("{} loaded {:.1} MiB", p.display(), n as f64 / (1u64 << 20) as f64),
+        };
         // Emission workers translate call programs and live modules and run their spirv-val
         // checks (#140). Two were too few once many live modules arrive in one frame (3 to 8 s
         // per flip of waiting in the title's world, under 0.12 s with cores - 4; issue 144).
@@ -4507,14 +4603,52 @@ pub fn with_live<R>(
             });
         let mut calls = crate::callprog::CallPrograms::new(emit_threads, translator);
         calls.dump = Some(rc.out.join("callprog"));
-        let service = Service::new(
+        let service = Arc::new(Service::new(
             compiler,
             ServiceConfig {
                 workers: rc.compile_threads.max(1),
                 policy: FirstSeenPolicy::Skip,
             },
-        );
-        let mut pipes = LivePipes::new(&service, Arc::clone(&calls.requests));
+        ));
+        let persist = if ps.config.list.is_some() || ps.config.save_driver_cache {
+            let tlog = log;
+            match Persist::start(
+                Arc::clone(&service),
+                ps.config.clone(),
+                Box::new(move |l| tlog.line(&format!("PSVI-RENDER: {l}"))),
+            ) {
+                Ok((p, info)) => {
+                    if let Some(w) = &info.warning {
+                        log.line(&format!("PSVI-RENDER: warning: {w}"));
+                    }
+                    let list = match &ps.config.list {
+                        Some(path) => format!(
+                            "{}: {} listed, {}, recording {}",
+                            path.display(),
+                            info.listed,
+                            match ps.config.prewarm {
+                                Some(n) => format!("{} queued for prewarm (at most {n} at a time)", info.prewarm),
+                                None => "prewarm off".into(),
+                            },
+                            if ps.config.record { "on" } else { "off" }
+                        ),
+                        None => "off".into(),
+                    };
+                    log.line(&format!("PSVI-RENDER: pipeline cache {cache_note}; pipeline list {list}"));
+                    Some(p)
+                }
+                Err(e) => {
+                    log.line(&format!(
+                        "PSVI-RENDER: pipeline cache {cache_note}; pipeline persistence thread failed to start: {e}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            log.line(&format!("PSVI-RENDER: pipeline cache {cache_note}; pipeline list off"));
+            None
+        };
+        let mut pipes = LivePipes::new(&service, Arc::clone(&calls.requests), persist.as_ref());
         pipes.mode = match rc.pipeline_wait {
             crate::render::PipelineWait::Off => WaitMode::Off,
             crate::render::PipelineWait::Producers => WaitMode::Producers,
@@ -4562,6 +4696,19 @@ pub fn with_live<R>(
         })
         .map_err(|e| format!("walker guard: {e:?}"))?;
         drop(pipes);
+        if let Some(p) = persist {
+            // Pending records written, the driver cache saved (the thread holds the service).
+            let st = Arc::clone(&p.stats);
+            p.finish();
+            log.line(&format!(
+                "PSVI-RENDER: pipelines persisted: recorded={} cache_saves={} cache_mib={:.1} errors(record={} save={})",
+                st.recorded.load(Relaxed),
+                st.cache_saves.load(Relaxed),
+                st.cache_saved_bytes.load(Relaxed) as f64 / (1u64 << 20) as f64,
+                st.record_errors.load(Relaxed),
+                st.cache_save_errors.load(Relaxed)
+            ));
+        }
         drop(service);
         out
     });
@@ -4719,6 +4866,37 @@ mod tests {
         assert_eq!((m[1].va, m[1].len, m[1].phys), (0x10_5000_0000, 0x10_0000, 0x40_0000));
         let a = psvi_ir::alias::AliasMap::from_mappings(m);
         assert_eq!(a.canonical_addr(0x10_5000_0010), 0x10_0000_0010);
+    }
+
+    #[test]
+    fn persist_switches() {
+        let dir = std::path::Path::new("store");
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        // Defaults: everything on, prewarm with half the workers.
+        let s = persist_setup(Some(dir), Some(0xab), 4, env(&[]));
+        assert_eq!(s.cache.path, Some(dir.join("pipecache-00000000000000ab-v1.bin")));
+        assert_eq!(s.config.list, Some(dir.join("pipelines-00000000000000ab-v1.bin")));
+        assert_eq!((s.config.record, s.config.prewarm, s.config.save_driver_cache), (true, Some(2), true));
+        assert_eq!(persist_setup(Some(dir), Some(1), 1, env(&[])).config.prewarm, Some(1));
+        // Each switch alone.
+        let s = persist_setup(Some(dir), Some(1), 4, env(&[("PSVI_PIPELINE_CACHE", "0")]));
+        assert!(s.cache.path.is_none() && !s.config.save_driver_cache && s.config.list.is_some());
+        let s = persist_setup(Some(dir), Some(1), 4, env(&[("PSVI_PIPELINE_PREWARM", "0")]));
+        assert!(s.config.prewarm.is_none() && s.config.record && s.config.list.is_some());
+        let s = persist_setup(Some(dir), Some(1), 4, env(&[("PSVI_PIPELINE_PREWARM", "3")]));
+        assert_eq!(s.config.prewarm, Some(3));
+        let s = persist_setup(
+            Some(dir),
+            Some(1),
+            4,
+            env(&[("PSVI_PIPELINE_PREWARM", "0"), ("PSVI_PIPELINE_RECORD", "0")]),
+        );
+        assert!(s.config.list.is_none() && s.cache.path.is_some());
+        // No store stamp: nothing persists.
+        let s = persist_setup(Some(dir), None, 4, env(&[]));
+        assert!(s.cache.path.is_none() && s.config.list.is_none() && !s.config.save_driver_cache);
     }
 
     #[test]

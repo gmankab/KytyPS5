@@ -8,6 +8,8 @@
 //! - [`store::StoreCompiler`]: the real [`service::Compiler`]: modules from the shader store ->
 //!   layouts -> Vulkan pipelines (`psvi-pipeline`), with module/layout caches and the driver
 //!   pipeline cache (load/save with a size budget).
+//! - [`persist`]: pipelines across runs: the driver cache file, the list of requested pipelines
+//!   and the background prewarm of that list at the next start.
 //! - [`facts`]: translator module info -> pipeline facts and the binding facts every host uses.
 //!
 //! No global state: everything hangs off the service value.
@@ -17,6 +19,8 @@ mod sync;
 
 #[cfg(not(loom))]
 pub mod facts;
+#[cfg(not(loom))]
+pub mod persist;
 pub mod ready;
 #[cfg(not(loom))]
 pub mod service;

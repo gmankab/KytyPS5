@@ -391,6 +391,15 @@ impl<C: Compiler> Service<C> {
         lock(&self.shared.queue).heap.len()
     }
 
+    /// Queued jobs of at least priority `p` (a background requester yields while frames wait).
+    pub fn waiting_at_least(&self, p: Priority) -> usize {
+        lock(&self.shared.queue)
+            .heap
+            .iter()
+            .filter(|j| j.priority >= p && !j.handle.0.claimed.load(Ordering::Acquire))
+            .count()
+    }
+
     /// Counter snapshot.
     pub fn stats(&self) -> StatsSnapshot {
         self.shared.stats.snapshot()
@@ -663,16 +672,22 @@ mod tests {
         );
         // Worker blocks on the gate with the first job; queue the rest behind it.
         let first = svc.request(1, Priority::Predicted);
-        std::thread::sleep(Duration::from_millis(20));
+        // The worker took it (a fixed sleep was too short when other tests load the machine).
+        while svc.queued() > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let a = svc.request(2, Priority::Predicted);
         let b = svc.request(3, Priority::Registered);
         let c = svc.request(4, Priority::NeededNow);
         let d = svc.request(5, Priority::Predicted);
         let _ = svc.request(5, Priority::NeededNow); // bump
+        assert_eq!(svc.waiting_at_least(Priority::NeededNow), 2);
+        assert_eq!(svc.waiting_at_least(Priority::Registered), 3);
         open(&f);
         for h in [&first, &a, &b, &c, &d] {
             let _ = h.wait();
         }
+        assert_eq!(svc.waiting_at_least(Priority::Predicted), 0);
         let order = lock(&f.order).clone();
         assert_eq!(order, vec![1, 4, 5, 3, 2]);
         assert_eq!(svc.stats().priority_bumps, 1);
