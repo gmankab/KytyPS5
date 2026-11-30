@@ -3330,11 +3330,8 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, out_v);
                 Ok(())
             }
-            Opcode::BufferAtomicSwapX2
-            | Opcode::BufferAtomicOrX2
-            | Opcode::BufferAtomicFmin
-            | Opcode::BufferAtomicFmax => {
-                // 64-bit and float buffer atomics have no lowering (bug 32): never a 32-bit
+            Opcode::BufferAtomicSwapX2 | Opcode::BufferAtomicOrX2 => {
+                // these 64-bit buffer atomics have no lowering (bug 32): never a 32-bit
                 // integer substitute
                 Err(SafeReason::UnsupportedOpcode { pc: inst.pc, opcode: format!("{:?}", inst.opcode) })
             }
@@ -6603,7 +6600,9 @@ impl Translator<'_> {
             | Opcode::BufferAtomicUmax
             | Opcode::BufferAtomicAnd
             | Opcode::BufferAtomicOr
-            | Opcode::BufferAtomicXor => {
+            | Opcode::BufferAtomicXor
+            | Opcode::BufferAtomicFmin
+            | Opcode::BufferAtomicFmax => {
                 let source = self.resolve_resource_source(inst.src1.reg, 4);
                 let buf = self.ir.resources.get_or_insert_buffer(
                     source,
@@ -6623,6 +6622,10 @@ impl Translator<'_> {
                     Opcode::BufferAtomicUmax => AtomicOp::UMax,
                     Opcode::BufferAtomicAnd => AtomicOp::And,
                     Opcode::BufferAtomicOr => AtomicOp::Or,
+                    // BufferAtomicFMin32/FMax32 (Memory.cpp:1056-1059): a compare-exchange
+                    // loop in the emitter, never an integer min/max
+                    Opcode::BufferAtomicFmin => AtomicOp::FMin,
+                    Opcode::BufferAtomicFmax => AtomicOp::FMax,
                     _ => AtomicOp::Xor,
                 };
                 let old = self.ir.emit(

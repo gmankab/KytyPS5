@@ -419,7 +419,8 @@ impl<'a> Wave<'a> {
                     old - 1
                 }
             }
-            // only LDS float min/max are translated (DS_MIN_F32 / DS_MAX_F32)
+            // LDS float min/max (DS_MIN_F32 / DS_MAX_F32); buffer float min/max use
+            // model::float_atomic_fminmax in the BufferAtomic arm
             AtomicOp::FMin => crate::model::ds_fminmax(old, v, false),
             AtomicOp::FMax => crate::model::ds_fminmax(old, v, true),
         }
@@ -775,7 +776,13 @@ impl<'a> Wave<'a> {
                         continue;
                     }
                     let old = self.env.mem.read_u32(base + byte).unwrap_or(0);
-                    let new = Self::atomic(aop, old, val[l].u().unwrap_or(0), cmp.as_ref().and_then(|c| c[l].u().ok()));
+                    let v = val[l].u().unwrap_or(0);
+                    let new = match aop {
+                        // buffer float min/max order like image atomics, not like DS_MIN/MAX_F32
+                        // (EmitBufferFloatAtomic spirvEmitterMemory.cpp:2134-2141)
+                        AtomicOp::FMin | AtomicOp::FMax => crate::model::float_atomic_fminmax(old, v, aop == AtomicOp::FMax),
+                        _ => Self::atomic(aop, old, v, cmp.as_ref().and_then(|c| c[l].u().ok())),
+                    };
                     self.env.mem.write_u32(base + byte, new);
                     self.writes.push(Write { space: Space::Buffer, lane: l, addr: base + byte, value: new });
                     out[l] = Val::U(old);

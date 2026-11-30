@@ -2177,3 +2177,51 @@ fn buffer_atomic64_lowers_through_u64_view() {
     // the result is truncated back into a u32 pair (two u64 -> u32 converts after the atomic)
     assert!(is.iter().filter(|(op, _)| *op == 113).count() >= 2, "the qword is unpacked into the pair");
 }
+
+/// BUFFER_ATOMIC_FMIN/FMAX (BufferAtomicFMin32/FMax32, Memory.cpp:1056-1059): an
+/// OpAtomicLoad + OpAtomicCompareExchange loop storing the reference's float replacement
+/// (EmitBufferFloatAtomic spirvEmitterMemory.cpp:2134-2141, EmitFloatAtomicReplacement
+/// spirvEmitterMemoryHelpers.cpp:866-888), never an integer min/max, in both layouts.
+#[test]
+fn buffer_atomic_fminmax_lowers_to_a_compare_exchange_loop() {
+    use psvi_shc_ir::{AccessFlags, AtomicOp, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    for layout in [LayoutVersion::V0, LayoutVersion::V1] {
+        for aop in [AtomicOp::FMin, AtomicOp::FMax] {
+            let mut ir = IrProgram::new(Stage::Compute, 0x54, 64);
+            ir.compute.workgroup_size = [64, 1, 1];
+            let bb = ir.add_block();
+            let b0 = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 0, dwords: 4 }, AccessFlags::ATOMIC, false, false);
+            let off = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(2));
+            let val = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0xbf80_0000));
+            let old = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferAtomic { buffer: b0, dword_offset: off, op: aop, value: val, compare: None });
+            ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b0, dword_offset: off, values: vec![old] });
+            let m = emit_spirv(&ir, &HostProfile { layout, ..HostProfile::default() }).unwrap_or_else(|e| panic!("{layout:?} {aop:?}: {e:?}"));
+            verify_spirv_structure(&m.spirv).unwrap();
+            spirv_val(&m.spirv, &format!("fminmax-{layout:?}-{aop:?}"));
+            let is = insts(&m.spirv);
+            let count = |opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
+            // OpAtomicLoad 227, OpAtomicCompareExchange 230, OpLoopMerge 246
+            assert_eq!(count(227), 1, "{layout:?} {aop:?}: one initial atomic load");
+            assert_eq!(count(230), 1, "{layout:?} {aop:?}: one compare-exchange");
+            assert!(count(246) >= 1, "{layout:?} {aop:?}: the retry loop");
+            // no integer min/max atomics (OpAtomicSMin..UMax 236..239)
+            assert!((236..=239).all(|o| count(o) == 0), "{layout:?} {aop:?}: no integer min/max");
+            // the ordering compare: OpUGreaterThan 172 for max, OpULessThan 176 for min
+            let cmp = if aop == AtomicOp::FMax { 172 } else { 176 };
+            assert!(count(cmp) >= 1, "{layout:?} {aop:?}: key compare");
+        }
+    }
+}
+
+fn spirv_val(words: &[u32], tag: &str) {
+    let Ok(out) = std::process::Command::new("spirv-val").arg("--version").output() else { return };
+    if !out.status.success() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("psvi-shc-spirv-test-{}-{tag}", std::process::id()));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let r = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
+}
