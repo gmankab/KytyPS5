@@ -1157,6 +1157,13 @@ mod tests {
         }
     }
 
+    /// A heap with re-admission on.
+    fn heap(budget: u64) -> HeapCpu {
+        let mut h = HeapCpu::new(budget);
+        h.readmit_targets = true;
+        h
+    }
+
     fn source(h: &HeapCpu, k: &HeapKey) -> Option<TexSource> {
         let v = *h.elements.get(k)?.as_ref().ok()?;
         Some(h.tex.images[h.tex.views[v].image].source.clone())
@@ -1168,7 +1175,7 @@ mod tests {
     #[test]
     fn guest_element_takes_a_later_same_extent_target() {
         let k = key(0x40_0000, 64, 64, 1);
-        let mut h = HeapCpu::new(1 << 30);
+        let mut h = heap(1 << 30);
         h.admit(&[k], &Zeros, &[], &NoSeeds);
         assert_eq!(source(&h, &k), Some(TexSource::Guest));
         let used = h.used;
@@ -1177,11 +1184,13 @@ mod tests {
         h.admit(&[], &Zeros, &t, &NoSeeds);
         assert_eq!(source(&h, &k), Some(TexSource::Target(0)), "kept the guest image");
 
-        // Same as an element admitted with the target present; the old guest image's bytes
-        // stay counted (it is retired, not destroyed), the target's are counted as there.
-        let mut fresh = HeapCpu::new(1 << 30);
+        // The old guest image's bytes stay counted (retired, not destroyed); the target's image
+        // is the renderer's and costs the heap nothing.
+        assert_eq!(h.used, used);
+
+        // Same image as an element admitted with the target present.
+        let mut fresh = heap(1 << 30);
         fresh.admit(&[k], &Zeros, &t, &NoSeeds);
-        assert_eq!(h.used, used + fresh.used);
         let (a, b) = (h.elements[&k].clone().unwrap(), fresh.elements[&k].clone().unwrap());
         let (ia, ib) = (&h.tex.images[h.tex.views[a].image], &fresh.tex.images[fresh.tex.views[b].image]);
         assert_eq!((ia.source.clone(), ia.extent, ia.format, ia.levels), (ib.source.clone(), ib.extent, ib.format, ib.levels));
@@ -1196,7 +1205,7 @@ mod tests {
     #[test]
     fn other_targets_leave_guest_elements_alone() {
         let k = key(0x40_0000, 64, 64, 1);
-        let mut h = HeapCpu::new(1 << 30);
+        let mut h = heap(1 << 30);
         h.admit(&[k], &Zeros, &[], &NoSeeds);
         let before = (h.elements[&k].clone(), h.tex.images.len(), h.tex.views.len(), h.used);
         h.admit(&[], &Zeros, &[target(0x80_0000, 64, 64), target(0x40_0000, 32, 64)], &NoSeeds);
@@ -1208,13 +1217,52 @@ mod tests {
     #[test]
     fn shared_heap_textures_are_not_readmitted() {
         let k = key(0x40_0000, 64, 64, 1);
-        let mut h = HeapCpu::new(1 << 30);
+        let mut h = heap(1 << 30);
         h.storage_hint.insert((0x40_0000, 64, 64));
         h.admit(&[k], &Zeros, &[], &NoSeeds);
         assert_eq!(h.shared.len(), 1);
         let before = (h.elements[&k].clone(), h.tex.images.len());
         h.admit(&[], &Zeros, &[target(0x40_0000, 64, 64)], &NoSeeds);
         assert_eq!((h.elements[&k].clone(), h.tex.images.len()), before);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest));
+    }
+
+    /// The heap's budget is spent (live: thousands of elements over it at load): an element
+    /// still takes its target, which costs the heap nothing (hra-on2: 5 kept, 0 re-admitted).
+    #[test]
+    fn readmit_ignores_a_spent_budget() {
+        let k = key(0x40_0000, 64, 64, 1);
+        let mut h = heap(64 * 64 * 4);
+        h.admit(&[k], &Zeros, &[], &NoSeeds);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest));
+        assert_eq!(h.used, h.budget, "the budget is spent");
+        h.admit(&[], &Zeros, &[target(0x40_0000, 64, 64)], &NoSeeds);
+        assert_eq!(source(&h, &k), Some(TexSource::Target(0)));
+        assert_eq!(h.used, h.budget);
+        assert_eq!((h.stats.readmit_keys, h.stats.readmit_kept), (1, 0));
+    }
+
+    /// An element whose new resolution is not the target keeps its guest image, and is tried
+    /// again the next time the target appears (its image was retired by the first try). A depth
+    /// element of an R32_FLOAT surface over a colour target is such an element (no depth view of
+    /// a colour image).
+    #[test]
+    fn kept_elements_are_tried_again() {
+        let mut k = key(0x40_0000, 64, 64, 1);
+        k.dwords[1] = (k.dwords[1] & !(0x1FF << 20)) | (22 << 20); // 32_FLOAT
+        k.depth_view = true;
+        let mut h = heap(1 << 30);
+        h.admit(&[k], &Zeros, &[], &NoSeeds);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest));
+        let mut t = target(0x40_0000, 64, 64);
+        t.format = vk::Format::R32_SFLOAT;
+        h.admit(&[], &Zeros, std::slice::from_ref(&t), &NoSeeds);
+        assert_eq!(source(&h, &k), Some(TexSource::Guest), "kept on its guest image");
+        assert_eq!(h.stats.readmit_kept, 1);
+        // The target goes (another surface at its slot) and comes back.
+        h.admit(&[], &Zeros, &[TargetRef { address: u64::MAX, ..t.clone() }], &NoSeeds);
+        h.admit(&[], &Zeros, std::slice::from_ref(&t), &NoSeeds);
+        assert_eq!(h.stats.readmit_kept, 2, "not tried again");
         assert_eq!(source(&h, &k), Some(TexSource::Guest));
     }
 
