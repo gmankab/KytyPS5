@@ -2355,3 +2355,205 @@ fn check_spirv_val(words: &[u32], tag: &str) {
     let _ = std::fs::remove_file(&path);
     assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
 }
+
+/// Hardware bounds checks (`HostProfile::robust_buffer_access`, reference
+/// `EmitStorageElementInBounds` spirvEmitterMemoryHelpers.cpp:498-506, `EmitReadConstBuffer`
+/// spirvEmitterMemory.cpp:2277-2290, `LoadWordPrepared` :516-522, `StoreWordPrepared` :786-798):
+/// - Default `HostProfile` keeps `robust_buffer_access == false` (explicit bounds checks) so
+///   devices without `VK_EXT_robustness2` + `robustStorageBufferAccessSizeAlignment == 1` +
+///   `nullDescriptor` keep identical behavior.
+/// - With `robust_buffer_access: true`, raw 32-bit `BufferLoad`, `BufferStore`, and raw-fallback
+///   `BufferLoadFormat` (format 0) drop their explicit `OpULessThan` / `OpSelectionMerge` /
+///   `OpBranchConditional` bounds branches and clamp dword indices to `0x3fff_ffff` via
+///   `GLSLstd450 UMin` where 32-bit byte-offset multiplication could wrap.
+#[test]
+fn robust_buffer_access_elides_raw_dword_bounds_checks() {
+    use psvi_shc_ir::spec::{BufferSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    assert!(
+        !HostProfile::default().robust_buffer_access,
+        "HostProfile::default() must keep robust_buffer_access off for devices without robustness2"
+    );
+
+    let mut ir = IrProgram::new(Stage::Compute, 0xd0, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let b_ro = ir.resources.get_or_insert_buffer(
+        ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+        AccessFlags::READ,
+        false,
+        false,
+    );
+    let b_rw = ir.resources.get_or_insert_buffer(
+        ResourceSource::UserData { start_sgpr: 4, dwords: 4 },
+        AccessFlags::READ_WRITE,
+        false,
+        false,
+    );
+    ir.specialization = Some(Specialization {
+        buffers: vec![
+            BufferSpec { descriptor_format: 0, ..BufferSpec::default() },
+            BufferSpec { descriptor_format: 0, ..BufferSpec::default() },
+        ],
+        ..Specialization::default()
+    });
+    let bb = ir.add_block();
+    let tid = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+    let c2 = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(2));
+    // Scalar-style dword offset (not LShr(_, 2)) -> needs 30-bit UMin clamp under hw bounds
+    let s = ir.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Varying,
+        IrOp::BufferLoad { buffer: b_ro, dword_offset: tid, count: 1, unchecked_bounds: false },
+    );
+    // MUBUF byte address >> 2, 4-dword load -> lane 0 <= 0x3fff_ffff, lanes 1..3 need UMin clamp
+    let byte_addr = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Shl(tid, c2));
+    let dw_addr = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte_addr, c2));
+    let v4 = ir.emit(
+        bb,
+        IrType::Vec4U32,
+        Uniformity::Varying,
+        IrOp::BufferLoad { buffer: b_ro, dword_offset: dw_addr, count: 4, unchecked_bounds: false },
+    );
+    let e0 = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: v4, index: 0 });
+    let e3 = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: v4, index: 3 });
+    // Raw-fallback formatted load (format 0, 2 dwords)
+    let raw_fmt = ir.emit(
+        bb,
+        IrType::Vec4U32,
+        Uniformity::Varying,
+        IrOp::BufferLoadFormat {
+            buffer: b_ro,
+            byte_address: byte_addr,
+            components: 2,
+            typed_format: 0,
+            data_bits: 32,
+            component_count: 2,
+        },
+    );
+    let r0 = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: raw_fmt, index: 0 });
+    let sum = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(s, e0));
+    let sum2 = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(sum, r0));
+    // 2-dword raw store
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b_rw, dword_offset: dw_addr, values: vec![sum2, e3] });
+
+    let p_sw = HostProfile { robust_buffer_access: false, ..HostProfile::default() };
+    let p_hw = HostProfile { robust_buffer_access: true, ..HostProfile::default() };
+    let m_sw = emit_spirv(&ir, &p_sw).unwrap();
+    let m_hw = emit_spirv(&ir, &p_hw).unwrap();
+    verify_spirv_structure(&m_sw.spirv).unwrap();
+    verify_spirv_structure(&m_hw.spirv).unwrap();
+    run_spirv_val(&m_sw.spirv, "robust-raw-sw");
+    run_spirv_val(&m_hw.spirv, "robust-raw-hw");
+
+    let is_sw = insts(&m_sw.spirv);
+    let is_hw = insts(&m_hw.spirv);
+    let count = |is: &[(u32, Vec<u32>)], opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
+
+    // Software path: 1 + 4 + 2 + 2 = 9 bounds selections
+    assert_eq!(count(&is_sw, 247), 9, "sw path emits 9 OpSelectionMerge bounds checks");
+    assert_eq!(count(&is_sw, 176), 9, "sw path emits 9 OpULessThan bounds checks");
+
+    // Hardware path: zero explicit bounds selections/branches/comparisons
+    assert_eq!(count(&is_hw, 247), 0, "hw path elides all OpSelectionMerge for raw dword ops");
+    assert_eq!(count(&is_hw, 250), 0, "hw path elides all OpBranchConditional for raw dword ops");
+    assert_eq!(count(&is_hw, 176), 0, "hw path elides all OpULessThan for raw dword ops");
+    // 32-bit byte-offset wrap guard: GLSLstd450 UMin (38) against 0x3fff_ffff
+    let max_elem_const = is_hw
+        .iter()
+        .find(|(op, a)| *op == 43 && a.len() == 3 && a[2] == 0x3fff_ffff)
+        .map(|(_, a)| a[1]);
+    assert!(max_elem_const.is_some(), "0x3fff_ffff wrap-clamp constant must be emitted");
+    let umin_clamps = is_hw
+        .iter()
+        .filter(|(op, a)| *op == 12 && a.get(3) == Some(&38) && a.get(5) == max_elem_const.as_ref())
+        .count();
+    // 1 scalar load + 3 upper lanes of vec4 load + 1 upper lane of 2-dword store = 5 clamps
+    assert_eq!(umin_clamps, 5, "30-bit UMin clamp for scalar load and multi-dword upper lanes");
+    assert!(
+        m_hw.spirv.len() < m_sw.spirv.len(),
+        "hw path produces smaller SPIR-V: {} vs {}",
+        m_hw.spirv.len(),
+        m_sw.spirv.len()
+    );
+}
+
+/// Operations where `VK_EXT_robustness2` is NOT semantically identical to explicit checks MUST
+/// keep their explicit bounds selections even when `HostProfile::robust_buffer_access` is true:
+/// - `BufferAtomic` & `BufferAtomic64` (OOB atomics return undefined, not 0; reference
+///   spirvEmitterMemory.cpp:851, :867, :2048),
+/// - Formatted `BufferLoadFormat` (whole-span check + swizzled 1/1.0f OOB constants; :907-926),
+/// - `BufferStoreFormat` & `BufferStoreSubword` (whole-span check + CAS merge loop; :701-705, :922).
+#[test]
+fn robust_buffer_access_keeps_explicit_bounds_for_atomics_formatted_and_subword() {
+    use psvi_shc_ir::spec::{BufferSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, AtomicOp, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+
+    let mut ir = IrProgram::new(Stage::Compute, 0xd1, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_int64_atomics = true;
+    let b0 = ir.resources.get_or_insert_buffer(
+        ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+        AccessFlags::READ_WRITE.merge(AccessFlags::ATOMIC),
+        false,
+        true,
+    );
+    ir.specialization = Some(Specialization {
+        buffers: vec![BufferSpec {
+            // k16Float (format 7): valid non-raw formatted buffer
+            descriptor_format: 7,
+            descriptor_swizzle: 0x0000_0fac,
+            ..BufferSpec::default()
+        }],
+        ..Specialization::default()
+    });
+    let bb = ir.add_block();
+    let off = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    let zero = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+
+    let a32 = ir.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Varying,
+        IrOp::BufferAtomic { buffer: b0, dword_offset: off, op: AtomicOp::Add, value: one, compare: None },
+    );
+    let _a64 = ir.emit(
+        bb,
+        IrType::Vec2U32,
+        Uniformity::Varying,
+        IrOp::BufferAtomic64 { buffer: b0, byte_offset: off, op: AtomicOp::Add, value_lo: one, value_hi: zero },
+    );
+    let fl = ir.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Varying,
+        IrOp::BufferLoadFormat { buffer: b0, byte_address: off, components: 1, typed_format: 0, data_bits: 32, component_count: 1 },
+    );
+    ir.emit(
+        bb,
+        IrType::Void,
+        Uniformity::Varying,
+        IrOp::BufferStoreFormat { buffer: b0, byte_address: off, values: vec![fl], typed_format: 0, data_bits: 32, component_count: 1 },
+    );
+    ir.emit(
+        bb,
+        IrType::Void,
+        Uniformity::Varying,
+        IrOp::BufferStoreSubword { buffer: b0, byte_address: off, value: a32, bits: 8 },
+    );
+
+    let p_sw = HostProfile { robust_buffer_access: false, ..HostProfile::default() };
+    let p_hw = HostProfile { robust_buffer_access: true, ..HostProfile::default() };
+    let m_sw = emit_spirv(&ir, &p_sw).unwrap();
+    let m_hw = emit_spirv(&ir, &p_hw).unwrap();
+    verify_spirv_structure(&m_hw.spirv).unwrap();
+    run_spirv_val(&m_hw.spirv, "robust-keep-explicit");
+
+    let is_sw = insts(&m_sw.spirv);
+    let is_hw = insts(&m_hw.spirv);
+    let count = |is: &[(u32, Vec<u32>)], opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
+    assert_eq!(count(&is_hw, 247), count(&is_sw, 247), "all 5 non-raw/atomic ops keep OpSelectionMerge");
+    assert_eq!(count(&is_hw, 176), count(&is_sw, 176), "all 5 non-raw/atomic ops keep OpULessThan");
+    assert_eq!(count(&is_hw, 247), 5);
+}

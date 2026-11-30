@@ -794,4 +794,43 @@ mod tests {
             ));
         }
     }
+
+    /// Storage-buffer descriptor ranges must match the exact guest byte size plus alignment
+    /// adjustment (`size + adj`, descriptors.cpp:150), not `arena.guest`'s 16-byte backing
+    /// minimum: under `VK_EXT_robustness2` (`robustBufferAccess2`), hardware bounds-checks
+    /// against the descriptor range, so inflating a 4-byte or 6-byte buffer to 16 bytes would
+    /// expose neighboring arena bytes past `size`.
+    #[test]
+    fn small_buffer_binds_exact_size_not_extent_minimum() {
+        for (addr, size, expected_adj) in [(0x2000u64, 4u64, 0u64), (0x2002u64, 6u64, 2u64)] {
+            let bufs = [BufferBinding {
+                vsharp: [addr as u32, 0, size as u32, 0],
+                range: psvi_ir::resolved::GuestRange {
+                    address: addr,
+                    bytes: size,
+                },
+                access: Default::default(),
+            }];
+            let sb = StageView {
+                slot: 0,
+                user_data: &[0xaa, 0xbb],
+                buffers: &bufs,
+                images: &[],
+                samplers: &[],
+                flat_srt: &[1, 2, 3],
+                vertex_resources: &[],
+            };
+            let mut a = Arena::new(256);
+            let d = stage_descs(&sb, &facts(), &mut a, &Mem).unwrap();
+            let DescKind::Buffer { offset, range, .. } = d.descs[1].kind else {
+                panic!("expected buffer descriptor");
+            };
+            assert_eq!(offset + expected_adj, d.buffers[0].arena_offset);
+            assert_eq!(
+                range,
+                size + expected_adj,
+                "descriptor range must equal size + adj for addr={addr:#x} size={size}"
+            );
+        }
+    }
 }
