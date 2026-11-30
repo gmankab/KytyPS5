@@ -1062,6 +1062,7 @@ pub fn compute_uniform_values(ir: &IrProgram) -> HashSet<ValueId> {
                 | IrOp::ImageQueryLod { .. }
                 | IrOp::ImageAtomic { .. }
                 | IrOp::BvhIntersectRay { .. }
+                | IrOp::Bvh8IntersectRay { .. }
                 | IrOp::DsBvhStackPushPop { .. }
                 | IrOp::RealtimeClock
         )

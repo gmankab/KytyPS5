@@ -2804,3 +2804,104 @@ fn coalesced_scalar_const_load_straddles_end() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// IMAGE_BVH8_INTERSECT_RAY: the result is the reference's struct {uvec4 x4, uint}
+/// (TypeBvh8Result, spirvEmitterTrinityBvh.cpp:5-11), lanes outside EXEC get OpConstantNull
+/// (EmitBvh8Intersect :488-505), and dword i is member i/4, component i%4 with dword 16 member 4
+/// (EmitBvh8Extract :475-486). The node fetch and intersection are not emitted: every lane gets
+/// the reference's result for a node it cannot fetch (origin and direction passed through, not an
+/// instance; :369-376), and the module carries the BVH gap.
+#[test]
+fn bvh8_intersect_result_struct_exec_guard_and_extracts() {
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x6b8, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    let out = ir.resources.get_or_insert_buffer(ResourceSource::UserData { start_sgpr: 4, dwords: 4 }, AccessFlags::WRITE, false, false);
+    let k = |ir: &mut IrProgram, x: u32| ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(x));
+    let descriptor = [k(&mut ir, 0xd0), k(&mut ir, 0xd1), k(&mut ir, 0xd2), k(&mut ir, 0xd3)];
+    let base = [k(&mut ir, 0x1000), k(&mut ir, 0)];
+    let extent = k(&mut ir, 0x4000_0000);
+    let mask = k(&mut ir, 0xff);
+    let origin = [k(&mut ir, 0x11), k(&mut ir, 0x12), k(&mut ir, 0x13)];
+    let dir = [k(&mut ir, 0x21), k(&mut ir, 0x22), k(&mut ir, 0x23)];
+    let node = k(&mut ir, 0x25);
+    let tid = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+    let sixteen = k(&mut ir, 16);
+    let exec = ir.emit(bb, IrType::Bool, Uniformity::Varying, IrOp::CmpLtU(tid, sixteen));
+    let x = ir.emit(
+        bb,
+        IrType::Bvh8Result,
+        Uniformity::Varying,
+        IrOp::Bvh8IntersectRay { descriptor, base, extent, mask, origin, dir, node, exec },
+    );
+    let values: Vec<_> =
+        [0u8, 9, 10, 16].iter().map(|&i| ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Bvh8Extract { result: x, index: i })).collect();
+    let zero = k(&mut ir, 0);
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: out, dword_offset: zero, values });
+
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    verify_cfg(&m.spirv, "bvh8");
+    run_spirv_val(&m.spirv, "bvh8");
+    assert!(m.gaps.iter().any(|g| g.contains("BVH operation")), "{:?}", m.gaps);
+    let is = insts(&m.spirv);
+    let consts: std::collections::HashMap<u32, u32> = is.iter().filter(|(op, _)| *op == 43).map(|(_, a)| (a[1], a[2])).collect();
+    // uvec4 (OpTypeVector of a 32-bit unsigned int, 4) and uint
+    let uint = is.iter().find(|(op, a)| *op == 21 && a[1] == 32 && a[2] == 0).map(|(_, a)| a[0]).expect("uint");
+    let uvec4 = is.iter().find(|(op, a)| *op == 23 && a[1] == uint && a[2] == 4).map(|(_, a)| a[0]).expect("uvec4");
+    let result_ty = is
+        .iter()
+        .find(|(op, a)| *op == 30 && a[1..] == [uvec4, uvec4, uvec4, uvec4, uint])
+        .map(|(_, a)| a[0])
+        .expect("OpTypeStruct {uvec4, uvec4, uvec4, uvec4, uint}");
+    assert!(is.iter().any(|(op, a)| *op == 46 && a[0] == result_ty), "OpConstantNull of the result for lanes outside EXEC");
+    assert!(is.iter().any(|(op, a)| *op == 245 && a[0] == result_ty), "EXEC-guarded selection merges the result");
+    // extracts: dword 0 -> (0, 0), 9 -> (2, 1), 10 -> (2, 2), 16 -> (4)
+    let struct_values: std::collections::HashSet<u32> =
+        is.iter().filter(|(op, a)| (*op == 245 || *op == 80) && a[0] == result_ty).map(|(_, a)| a[1]).collect();
+    let mut paths: Vec<Vec<u32>> =
+        is.iter().filter(|(op, a)| *op == 81 && struct_values.contains(&a[2])).map(|(_, a)| a[3..].to_vec()).collect();
+    paths.sort();
+    paths.dedup();
+    for p in [vec![0, 0], vec![2, 1], vec![2, 2], vec![4]] {
+        assert!(paths.contains(&p), "extract {p:?} of the result struct, have {paths:?}");
+    }
+    // the unfetched-node result: dwords 8, 9 ~0 then origin x, y; then origin z and the direction
+    let lits = |a: &[u32]| a.iter().map(|id| consts.get(id).copied()).collect::<Vec<_>>();
+    let groups: Vec<Vec<Option<u32>>> = is.iter().filter(|(op, a)| *op == 80 && a[0] == uvec4).map(|(_, a)| lits(&a[2..])).collect();
+    assert!(groups.contains(&vec![Some(u32::MAX), Some(u32::MAX), Some(0x11), Some(0x12)]), "{groups:?}");
+    assert!(groups.contains(&vec![Some(0x13), Some(0x21), Some(0x22), Some(0x23)]), "{groups:?}");
+    // a triangle node (kind < 2) reports a miss (t = +inf, 1.0) in its triangle slots
+    let values: std::collections::HashSet<u32> = consts.values().copied().collect();
+    assert!(values.contains(&0x7f80_0000) && values.contains(&0x3f80_0000), "triangle miss constants");
+}
+
+/// A translated IMAGE_BVH8_INTERSECT_RAY walk loop (the op sits in the loop header, so its EXEC
+/// selection opens the loop body) emits a structurally valid module under both layouts, with
+/// only the BVH gap.
+#[test]
+fn bvh8_translated_walk_loop_emits() {
+    // s_mov_b32 s[8:11]; v_mov_b32 v10..v20; L: image_bvh8_intersect_ray v[40:49], v[10:20], s[8:11];
+    // v_mov_b32 v20, v40; v_cmp_ne_u32 vcc, -1, v40; s_cbranch_vccnz L
+    let mut code: Vec<u32> = (0..4u32).flat_map(|i| [0xbe80_0300 | ((8 + i) << 16) | 0xff, 0xd0 + i]).collect();
+    for i in 0..11u32 {
+        code.extend([(0x3f << 25) | ((10 + i) << 17) | (1 << 9) | 255, 0x100 * (i + 1)]);
+    }
+    code.extend([(0x3c << 26) | ((0xe5 & 0x7f) << 18) | (1 << 15) | (0xf << 8) | (0xe5 >> 7), (2 << 16) | (40 << 8) | 10]);
+    code.push((0x3f << 25) | (20 << 17) | (1 << 9) | (256 + 40));
+    code.push((0x3e << 25) | (0xc5 << 17) | (40 << 9) | 0xc1);
+    code.push(0xbf87_0000 | 0xfffb);
+    code.push(S_ENDPGM);
+    let decoded = decode_program(&code).unwrap();
+    let ir = translate_program(&decoded, &TranslateConfig { stage: Stage::Compute, shader_hash: 0x6b9, ..TranslateConfig::default() }).unwrap();
+    for p in [HostProfile::default(), HostProfile { layout: LayoutVersion::V1, ..HostProfile::default() }] {
+        let m = emit_spirv(&ir, &p).unwrap();
+        verify_spirv_structure(&m.spirv).unwrap();
+        verify_cfg(&m.spirv, "bvh8 loop");
+        run_spirv_val(&m.spirv, "bvh8_loop");
+        assert_eq!(m.gaps, vec!["BVH operation".to_string()]);
+        // lowered as BVH8: the 5-member result struct {uvec4 x4, uint}
+        assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 30 && a.len() == 6), "BVH8 result struct");
+    }
+}

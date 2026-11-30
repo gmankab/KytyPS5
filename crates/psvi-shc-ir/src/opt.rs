@@ -53,7 +53,10 @@ pub fn recompute_device_address_access(program: &mut IrProgram) {
             match inst.op {
                 IrOp::DeviceAddrLoad { .. }
                 | IrOp::DeviceAddrLoadSubword { .. }
-                | IrOp::BvhIntersectRay { .. } => {
+                | IrOp::BvhIntersectRay { .. }
+                // the reference marks BVH8 programs as using device memory
+                // (ShaderInfoCollection.cpp:526)
+                | IrOp::Bvh8IntersectRay { .. } => {
                     access = access.merge(DeviceAddressAccess::ReadOnly);
                 }
                 IrOp::DeviceAddrStore { .. } | IrOp::DeviceAddrStoreSubword { .. } => {

@@ -1137,6 +1137,7 @@ impl<'a> Wave<'a> {
                 self.all(Val::X("image atomic not modelled"))
             }
             IrOp::BvhIntersectRay { .. } => self.all(Val::X("BVH intersection not modelled")),
+            IrOp::Bvh8IntersectRay { .. } | IrOp::Bvh8Extract { .. } => self.all(Val::X("BVH8 intersection not modelled")),
             IrOp::DsBvhStackPushPop { .. } => return Err(Trap("DS BVH stack not modelled".into())),
             IrOp::ExportPosition(v) | IrOp::ExportParam { values: v, .. } | IrOp::ExportColor { values: v, .. } => {
                 for x in v {
