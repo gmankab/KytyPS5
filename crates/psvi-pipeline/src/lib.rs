@@ -22,6 +22,7 @@
 pub mod bind_facts;
 pub mod contract;
 pub mod device;
+pub mod fuel;
 pub mod key;
 pub mod layout;
 pub mod rect_list;
@@ -47,6 +48,8 @@ pub enum Error {
     Mismatch(String),
     #[error("not SPIR-V")]
     BadSpirv,
+    #[error("loop fuel: {0}")]
+    Fuel(#[from] fuel::FuelError),
     #[error("driver returned no pipeline")]
     NoPipeline,
     #[error("lock poisoned")]
