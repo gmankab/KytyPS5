@@ -1501,6 +1501,13 @@ pub struct IrProgram {
     /// two shader-data dwords for its 64-bit context address, spirvEmitterModule.cpp:296-300).
     #[serde(default)]
     pub ray_query_count: u32,
+    /// Flattened-SRT slot pairs (low, high) holding the guest TLAS header address of each
+    /// ray-query context, in context order: the host mirrors that TLAS and writes the context's
+    /// address at `ray_query_dword + 2 * context` (the reference's `program.info.ray_query_tlases`,
+    /// RayQueryTraversal.cpp:1486-1493, ShaderIR.h:795-796). Walks over the same TLAS share a
+    /// context. Empty until a lowering that knows its TLAS records one.
+    #[serde(default)]
+    pub ray_query_tlases: Vec<[u32; 2]>,
 }
 
 impl IrProgram {

@@ -194,6 +194,62 @@ pub fn fold_constants(program: &mut IrProgram) -> usize {
                         folded += 1;
                     }
                 }
+                // integer compares of constants (the translator's 64-bit shifts by a constant
+                // amount leave CmpGeU/CmpNe on constants behind, lib.rs shift64)
+                IrOp::CmpEq(a, b)
+                | IrOp::CmpNe(a, b)
+                | IrOp::CmpLtU(a, b)
+                | IrOp::CmpLeU(a, b)
+                | IrOp::CmpGtU(a, b)
+                | IrOp::CmpGeU(a, b)
+                | IrOp::CmpLtS(a, b)
+                | IrOp::CmpLeS(a, b)
+                | IrOp::CmpGtS(a, b)
+                | IrOp::CmpGeS(a, b) => {
+                    if let (Some(&x), Some(&y)) = (const_u32.get(&a), const_u32.get(&b)) {
+                        let (sx, sy) = (x as i32, y as i32);
+                        let res = match inst.op {
+                            IrOp::CmpEq(..) => x == y,
+                            IrOp::CmpNe(..) => x != y,
+                            IrOp::CmpLtU(..) => x < y,
+                            IrOp::CmpLeU(..) => x <= y,
+                            IrOp::CmpGtU(..) => x > y,
+                            IrOp::CmpGeU(..) => x >= y,
+                            IrOp::CmpLtS(..) => sx < sy,
+                            IrOp::CmpLeS(..) => sx <= sy,
+                            IrOp::CmpGtS(..) => sx > sy,
+                            _ => sx >= sy,
+                        };
+                        inst.op = IrOp::ConstBool(res);
+                        const_bool.insert(inst.id, res);
+                        folded += 1;
+                    }
+                }
+                IrOp::BoolAnd(a, b) | IrOp::BoolOr(a, b) => {
+                    let and = matches!(inst.op, IrOp::BoolAnd(..));
+                    if let (Some(&x), Some(&y)) = (const_bool.get(&a), const_bool.get(&b)) {
+                        let res = if and { x && y } else { x || y };
+                        inst.op = IrOp::ConstBool(res);
+                        const_bool.insert(inst.id, res);
+                        folded += 1;
+                    }
+                }
+                // a select on a constant condition whose chosen arm is a constant (other arms
+                // need use forwarding, which this pass does not do: matchers look through them)
+                IrOp::Select { cond, if_true, if_false } => {
+                    if let Some(&c) = const_bool.get(&cond) {
+                        let arm = if c { if_true } else { if_false };
+                        if let Some(&v) = const_u32.get(&arm) {
+                            inst.op = IrOp::ConstU32(v);
+                            const_u32.insert(inst.id, v);
+                            folded += 1;
+                        } else if let Some(&v) = const_bool.get(&arm) {
+                            inst.op = IrOp::ConstBool(v);
+                            const_bool.insert(inst.id, v);
+                            folded += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
