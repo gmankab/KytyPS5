@@ -1,4 +1,4 @@
-//! `shc-ir --recipes <file> --module <id> [--raw] [--all] [--depth N]`
+//! `shc-ir --recipes <file> --module <id> [--raw] [--all] [--depth N]` | `shc-ir --code FILE`
 //!
 //! Diagnosis aid: translates one recipe's module and prints each resource's descriptor dwords as
 //! expression trees (value ids, ops, operands to `--depth`), `--all` also the whole IR. `--raw`
@@ -42,9 +42,20 @@ fn main() {
         summary(&recipes, &store, &list);
         return;
     }
+    if let Some(f) = arg("--code") {
+        // `--code FILE`: decoded guest instructions of raw code bytes (a guest code dump: an
+        // op's program or a callee of a call program), one per line; no recipes needed.
+        let b = std::fs::read(&f).expect("code file");
+        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let prog = psvi_shc::decode::decode_program(&w).expect("decode");
+        for i in &prog.instructions {
+            println!("{i:?}");
+        }
+        return;
+    }
     // --hash <guest shader hash> picks the first recipe of that shader instead of a module id.
     let (Some(recipes), Some(module)) = (arg("--recipes"), arg("--module").or_else(|| arg("--hash"))) else {
-        eprintln!("usage: shc-ir --recipes <file> (--module <id> | --hash <shader hash>) [--asm] [--raw] [--all] [--depth N] | --recipes R --store S --modules FILE");
+        eprintln!("usage: shc-ir --recipes <file> (--module <id> | --hash <shader hash>) [--asm] [--raw] [--all] [--depth N] | --recipes R --store S --modules FILE | --code FILE");
         std::process::exit(2);
     };
     let by_hash = arg("--module").is_none();
