@@ -1255,9 +1255,6 @@ pub fn plan_hoisted_lookups(
                         consider(bi, *addr_lo, *addr_hi, i64::from(*byte_offset) + (lane as i64) * 4);
                     }
                 }
-                IrOp::BvhIntersectRay { node_ptr_lo, node_ptr_hi, .. } => {
-                    consider(bi, *node_ptr_lo, *node_ptr_hi, 0);
-                }
                 _ => {}
             }
         }

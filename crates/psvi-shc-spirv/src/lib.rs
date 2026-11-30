@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod builder;
+mod bvh; // 4-wide BVH node intersection (spirvEmitterBvh.cpp)
 pub mod legalize;
 pub mod images; // image/sampler declarations and operations (SHCBIND)
 pub mod heap; // image heap (bindless texture table) declarations and lowering
@@ -451,7 +452,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             IrOp::ImageGather4 { .. } => Some("image operation: gather4 (results not verified against the reference without a GPU)"),
             IrOp::ImageQuerySize { .. } => Some("image operation: query size (results not verified against the reference without a GPU)"),
             IrOp::ImageQueryLod { .. } => Some("image operation: query lod (results not verified against the reference without a GPU)"),
-            IrOp::BvhIntersectRay { .. } | IrOp::Bvh8IntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
+            // the 4-wide intersect is lowered as the reference does (bvh.rs); BVH8 and the BVH
+            // stack op are not yet
+            IrOp::Bvh8IntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
             // SHC7: our read-first-lane carries no EXEC; with halves the lower half's first
             // active host invocation is taken (the reference: first lane of the combined EXEC
             // ballot, EmitReadFirstLane spirvEmitterFlow.cpp:933-937)
@@ -1588,6 +1591,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         (Vec::new(), std::collections::HashSet::new(), HashMap::new())
     };
     let mut pt_cache: HashMap<page_table::LookupKey, page_table::LookupResult> = HashMap::new();
+    // BVH intersection: 64-bit constants and the zero result of lanes outside EXEC
+    let mut bvh_u64_consts: HashMap<u64, u32> = HashMap::new();
+    let mut bvh_zero4: Option<u32> = None;
 
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
@@ -5414,123 +5420,75 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                 }
                 IrOp::BvhIntersectRay {
+                    descriptor,
                     node_ptr_lo,
                     node_ptr_hi,
                     ray_extent,
-                    ..
+                    ray_origin,
+                    ray_dir,
+                    ray_inv_dir,
+                    exec,
                 } => {
-                    // Software BVH traversal node fetch: combines 64-bit node pointer and returns
-                    // 4 child/hit slots (v0: inline/hoisted page-table lookup with ~0u missing
-                    // sentinel; v1: direct PhysicalStorageBuffer load).
-                    let invalid_node = get_const_u32(&mut b, &mut u32_consts, u32::MAX);
-                    if let Some(pt) = pt_decls.as_mut() {
-                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
-                        let key = (cur_half, *node_ptr_lo, *node_ptr_hi, 0i64);
-                        let is_uniform =
-                            pt_uniform.contains(node_ptr_lo) && pt_uniform.contains(node_ptr_hi);
-                        let lookup = if let Some(&cached) =
-                            pt_cache.get(&key).filter(|c| pt_dom[bi][c.def_block])
-                        {
-                            cached
-                        } else {
-                            let raw = pt.pack_guest_addr(
-                                &mut b,
-                                get(*node_ptr_lo, &val_map),
-                                get(*node_ptr_hi, &val_map),
-                                0,
-                            );
-                            let aligned = b.alloc_id();
-                            SpirvBuilder::emit_into(
-                                &mut b.functions,
-                                op::BITWISE_AND,
-                                &[ty_u64, aligned, raw, pt.c_align_mask],
-                            );
-                            let l = pt.emit_pure_lookup(
-                                &mut b,
-                                aligned,
-                                is_uniform,
-                                bi,
-                                &mut cur_label,
-                            );
-                            if pred_open.is_none() {
-                                pt_cache.insert(key, l);
-                            }
-                            l
-                        };
-                        let child0 =
-                            pt.emit_guarded_load_u32(&mut b, lookup, invalid_node, &mut cur_label);
-                        if pred_open.is_none() && !lookup.fault_emitted {
-                            let mut updated = lookup;
-                            updated.fault_emitted = true;
-                            updated.def_block = bi;
-                            pt_cache.insert(key, updated);
+                    // EmitBvhIntersect (spirvEmitterBvh.cpp:355-381): lanes outside EXEC get
+                    // zero, the others the intersection (DefineBvhIntersect :245-353, emitted
+                    // inline by bvh.rs). Every operand is a raw dword: f32 values are bitcast.
+                    let is_f32 = |v: &ValueId| value_types.get(v) == Some(&psvi_shc_ir::IrType::F32);
+                    let as_ty = |b: &mut SpirvBuilder, v: &ValueId, want_f32: bool| -> u32 {
+                        let id = get(*v, &val_map);
+                        if is_f32(v) == want_f32 {
+                            return id;
                         }
-                        let id = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v4u32, id, child0, get(*ray_extent, &val_map), invalid_node, invalid_node],
-                        );
-                        id
-                    } else if uses_v1_bda {
-                        let lo64 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::U_CONVERT,
-                            &[ty_u64, lo64, get(*node_ptr_lo, &val_map)],
-                        );
-                        let hi64 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::U_CONVERT,
-                            &[ty_u64, hi64, get(*node_ptr_hi, &val_map)],
-                        );
-                        let hi_sh = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::SHIFT_LEFT_LOGICAL,
-                            &[ty_u64, hi_sh, hi64, c32],
-                        );
-                        let addr64 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::BITWISE_OR,
-                            &[ty_u64, addr64, lo64, hi_sh],
-                        );
-                        let psb_ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::CONVERT_U_TO_PTR,
-                            &[ty_ptr_psb_u32, psb_ptr, addr64],
-                        );
-                        let elem_ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::ACCESS_CHAIN,
-                            &[ty_ptr_psb_elem_u32, elem_ptr, psb_ptr, c0],
-                        );
-                        let child0 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::LOAD,
-                            &[ty_u32, child0, elem_ptr, 0x2, 4],
-                        );
-                        let id = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v4u32, id, child0, get(*ray_extent, &val_map), invalid_node, invalid_node],
-                        );
-                        id
-                    } else {
-                        let id = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty_v4u32, id, invalid_node, invalid_node, invalid_node, invalid_node],
-                        );
-                        id
-                    }
+                        let r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[if want_f32 { ty_f32 } else { ty_u32 }, r, id]);
+                        r
+                    };
+                    let inputs = bvh::Inputs {
+                        descriptor: descriptor.map(|v| as_ty(&mut b, &v, false)),
+                        node_lo: as_ty(&mut b, node_ptr_lo, false),
+                        node_hi: as_ty(&mut b, node_ptr_hi, false),
+                        extent: as_ty(&mut b, ray_extent, true),
+                        origin: ray_origin.map(|v| as_ty(&mut b, &v, true)),
+                        dir: ray_dir.map(|v| as_ty(&mut b, &v, true)),
+                        inv: ray_inv_dir.map(|v| as_ty(&mut b, &v, true)),
+                    };
+                    let zero4 = match bvh_zero4 {
+                        Some(z) => z,
+                        None => {
+                            let z = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_NULL, &[ty_v4u32, z]);
+                            bvh_zero4 = Some(z);
+                            z
+                        }
+                    };
+                    let mem = match pt_decls.as_ref() {
+                        Some(pt) => bvh::Mem::PageTable(pt, bi),
+                        None if uses_v1_bda => bvh::Mem::Direct,
+                        None => return Err(SafeReason::SpirvEmit("BVH intersection without device addresses".into())),
+                    };
+                    let types = bvh::Types {
+                        ty_bool,
+                        ty_u32,
+                        ty_f32,
+                        ty_u64,
+                        ty_v2f32,
+                        ty_v4u32,
+                        ty_ptr_psb_u32,
+                        ty_ptr_psb_elem_u32,
+                        glsl: glsl_ext,
+                        c_false: const_false,
+                    };
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, get(*exec, &val_map));
+                    cur_label = then_l;
+                    let mut consts = bvh::Consts { u32c: &mut u32_consts, f32c: &mut f32_consts, u64c: &mut bvh_u64_consts };
+                    let value = bvh::emit_intersect(&mut b, &types, &mut consts, &mem, &inputs, &mut cur_label);
+                    let exit = cur_label;
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_v4u32, r, value, exit, zero4, pre]);
+                    cur_label = merge_l;
+                    r
                 }
                 IrOp::Bvh8IntersectRay { origin, dir, node, exec, .. } => {
                     // EmitBvh8Intersect (spirvEmitterTrinityBvh.cpp:488-505): lanes outside EXEC

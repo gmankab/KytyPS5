@@ -7550,10 +7550,10 @@ impl Translator<'_> {
                     self.read_vgpr(addr(r + 8)),
                     self.read_vgpr(addr(r + 9)),
                 ];
-                // TEST-COMMIT SKELETON: the T# and EXEC are not wired yet
-                let zero = self.const_u32(0);
-                let descriptor = [zero; 4];
-                let exec = self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(true));
+                // ConstructU32x4(src1, 4): the T# dwords; the EXEC of the instruction
+                // (Memory.cpp:948-950)
+                let descriptor = [0u32, 1, 2, 3].map(|i| self.read_u32(&Operand { reg: inst.src1.reg + i, ..inst.src1 }));
+                let exec = self.exec;
                 let res = self.ir.emit(
                     bb,
                     IrType::Vec4U32,
