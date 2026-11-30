@@ -443,6 +443,40 @@ fn cpu_supply<'a>(
     }
 }
 
+/// The capture's change events on GPU-written pages also carry the reference's OWN GPU results
+/// written back to guest memory (gold-1d pass 34: the dispatch counts at 0x10a4623e00 that ops
+/// 2111.. compute appear as a change seen by op 2789). Entering them would replace the run's
+/// results with the reference's. A changed word inside a golden GPU-written range (`outputs`:
+/// start, end, writer ops) that one of its writers wrote between the previous version (`from`,
+/// inclusive) and this one (`to`, exclusive) is such a write-back and is left out. `runs`: the
+/// changed byte runs (offsets into page `pg`, word aligned); returns the runs that remain.
+fn without_writebacks(outputs: &[(u64, u64, Vec<u64>)], pg: u64, runs: &[(usize, usize)], from: u64, to: u64) -> Vec<(usize, usize)> {
+    let hit: Vec<(u64, u64)> = outputs
+        .iter()
+        .filter(|(a, b, w)| *a < pg + 4096 && pg < *b && w.iter().any(|&o| from <= o && o < to))
+        .map(|(a, b, _)| (*a, *b))
+        .collect();
+    if hit.is_empty() {
+        return runs.to_vec();
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &(s, e) in runs {
+        let mut i = s;
+        while i < e {
+            let j = (i + 4).min(e);
+            let addr = pg + i as u64;
+            if !hit.iter().any(|&(a, b)| a <= addr && addr < b) {
+                match out.last_mut() {
+                    Some(l) if l.1 == i => l.1 = j,
+                    _ => out.push((i, j)),
+                }
+            }
+            i = j;
+        }
+    }
+    out
+}
+
 /// The value the CPU gave the word at `a` in the newest of `events` (those not entered into the
 /// arena yet; (op, page, version index), in order) that op `o` sees and that changed the word.
 fn cpu_word(
@@ -2921,6 +2955,15 @@ fn main() -> ExitCode {
         // CPU changes on GPU-written pages: next event; (word runs, bytes) entered; words of a
         // deferral read-back taken from a change not entered yet.
         let (mut gev_next, mut cpu_delta, mut cpu_words) = (0usize, (0u64, 0u64), 0u64);
+        // Changes on GPU-written pages that are the reference's own GPU results written back
+        // (`without_writebacks`): bytes left out.
+        let mut writeback_bytes = 0u64;
+        // The golden GPU-written ranges of the window's passes: (start, end, writer ops).
+        let gpu_outputs: Vec<(u64, u64, Vec<u64>)> = chain
+            .iter()
+            .filter_map(|c| trace.gold().pass_buffers_for(c.pass))
+            .flat_map(|gb| gb.ranges.iter().map(|x| (x.address, x.address.saturating_add(x.size), x.writer_ops.clone())))
+            .collect();
         while ev_next < mem_events.len() && mem_events[ev_next].0 <= ops_range.start {
             ev_next += 1;
         }
@@ -3085,7 +3128,11 @@ fn main() -> ExitCode {
                     while gev_next < gpu_events.len() && gpu_events[gev_next].0 <= to {
                         let (ord, pg, k) = gpu_events[gev_next];
                         let list = &gpu_versions[&pg];
-                        for (s, e) in cpu_delta_words(&list[k - 1].1[..], &list[k].1[..]) {
+                        let runs = cpu_delta_words(&list[k - 1].1[..], &list[k].1[..]);
+                        let n0: usize = runs.iter().map(|r| r.1 - r.0).sum();
+                        let runs = without_writebacks(&gpu_outputs, pg, &runs, list[k - 1].0, ord);
+                        writeback_bytes += (n0 - runs.iter().map(|r| r.1 - r.0).sum::<usize>()) as u64;
+                        for (s, e) in runs {
                             cpu_supply(&mem, &amap, &mut r.lower, pg + s as u64, &list[k].1[s..e]);
                             cpu_delta.0 += 1;
                             cpu_delta.1 += (e - s) as u64;
@@ -4022,7 +4069,7 @@ fn main() -> ExitCode {
                 "memory as of op: {mem_changed_pages} page changes reported between units; {mem_intra_unit} (counted once per unit) fall inside a unit (its ops read the unit's first op's memory); {units_cut} units ended early before an op reading a page changed inside them"
             );
             println!(
-                "memory as of op: {} CPU word runs ({} bytes) on GPU-written pages entered into the arena ({} of {} change events)",
+                "memory as of op: {} CPU word runs ({} bytes) on GPU-written pages entered into the arena ({} of {} change events); {writeback_bytes} changed bytes left out as the reference's GPU results written back",
                 cpu_delta.0,
                 cpu_delta.1,
                 gev_next,
@@ -4133,7 +4180,19 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit};
+    use super::{gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit, without_writebacks};
+
+    #[test]
+    fn writebacks_of_gpu_results_are_left_out() {
+        // Range 0x1100..0x1200 written by op 50: a change seen by op 60 (previous version 40)
+        // is its write-back there; the bytes outside the range stay.
+        let outputs = vec![(0x1100u64, 0x1200u64, vec![50u64])];
+        assert_eq!(without_writebacks(&outputs, 0x1000, &[(0xf8, 0x210)], 40, 60), vec![(0xf8, 0x100), (0x200, 0x210)]);
+        // The writer ran before the previous version: a real CPU change, entered whole.
+        assert_eq!(without_writebacks(&outputs, 0x1000, &[(0xf8, 0x210)], 51, 60), vec![(0xf8, 0x210)]);
+        // The writer runs after the change: entered (the CPU prepared the memory it reads).
+        assert_eq!(without_writebacks(&outputs, 0x1000, &[(0x100, 0x108)], 0, 50), vec![(0x100, 0x108)]);
+    }
 
     #[test]
     fn only_a_dropped_pass_stays_one_unit() {
