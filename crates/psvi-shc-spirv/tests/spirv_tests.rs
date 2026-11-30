@@ -1453,3 +1453,39 @@ fn export_mapping_and_compression() {
     verify_spirv_structure(&m.spirv).unwrap();
     assert!(!m.gaps.iter().any(|g| g.contains("compression") || g.contains("partial")), "{:?}", m.gaps);
 }
+
+/// SHCWAVE end-to-end: a wave64 compute program on a 32-lane host with a partial last wave
+/// carries no gap — the translator clamps the initial EXEC to the thread count
+/// (frontend Translate.cpp:1146-1157) and the halves lower the comparison per half.
+#[test]
+fn partial_wave_halves_emit_without_gap() {
+    use psvi_shc_ir::ComputeInputs;
+    let vadd = (0x25u32 << 25) | (1 << 17) | 4;
+    let decoded = decode_program(&[vadd, S_ENDPGM]).unwrap();
+    let ir = translate_program(
+        &decoded,
+        &TranslateConfig {
+            stage: Stage::Compute,
+            shader_hash: 0x9a,
+            wave_size: 64,
+            compute: psvi_shc_ir::ComputeMeta {
+                workgroup_size: [48, 1, 1],
+                inputs: Some(ComputeInputs {
+                    host_subgroup_size: 32,
+                    wave_size: 64,
+                    thread_ids_num: 3,
+                    group_id: [false; 3],
+                    workgroup_register: 2,
+                    tg_size_en: false,
+                    dispatch_thread_dimensions: false,
+                }),
+                ..psvi_shc_ir::ComputeMeta::default()
+            },
+            ..TranslateConfig::default()
+        },
+    )
+    .unwrap();
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("partial wave")), "gapped: {:?}", m.gaps);
+}
