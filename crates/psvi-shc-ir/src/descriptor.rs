@@ -421,6 +421,7 @@ pub fn lower_gpu_selected_buffers(program: &mut IrProgram) -> usize {
                         IrOp::BufferStore { buffer, .. }
                         | IrOp::BufferAtomic { buffer, .. }
                         | IrOp::BufferStoreFormat { buffer, .. }
+                        | IrOp::BufferStoreSubword { buffer, .. }
                         | IrOp::BufferStride { buffer } => {
                             if let Some(Some(c)) = carried.get(buffer.0 as usize) {
                                 *buffer = BufferId(*c);

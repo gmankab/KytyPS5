@@ -285,6 +285,7 @@ pub fn apply(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u32, 
                 | IrOp::BufferAtomic { buffer, .. }
                 | IrOp::BufferLoadFormat { buffer, .. }
                 | IrOp::BufferStoreFormat { buffer, .. }
+                | IrOp::BufferStoreSubword { buffer, .. }
                 | IrOp::BufferStride { buffer } => {
                     let e = entry_of(id)?;
                     let r = e.resource as usize;

@@ -5905,6 +5905,31 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
+            // raw sub-dword stores (BUFFER_STORE_BYTE/SHORT and the D16_HI forms): the source
+            // lane is extracted per the decoder's sdwa select (byte-D16_HI bits [16:24),
+            // short-D16_HI the high half, plain forms the low bits, MemoryOps.cpp:346-352) and
+            // the extraction is the narrowing (NarrowSubdword, Memory.cpp:352-356)
+            Opcode::BufferStoreByte | Opcode::BufferStoreByteD16Hi | Opcode::BufferStoreShort | Opcode::BufferStoreShortD16Hi => {
+                let source = self.resolve_resource_source(inst.src1.reg, 4);
+                let buf = self.ir.resources.get_or_insert_buffer(source, AccessFlags::WRITE, false, false);
+                let addr = self.compute_mubuf_byte_address(inst, buf);
+                let bits = inst.data_bits;
+                let bit_off = match inst.dst.sdwa_sel {
+                    0..=3 => inst.dst.sdwa_sel * 8,
+                    5 => 16,
+                    _ => 0,
+                };
+                let v = self.read_vgpr(inst.dst.reg);
+                let value = if bit_off == 0 && bits == 32 {
+                    v
+                } else {
+                    let off_v = self.const_u32(bit_off);
+                    let cnt_v = self.const_u32(bits);
+                    self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldExtractU { base: v, offset: off_v, count: cnt_v })
+                };
+                self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreSubword { buffer: buf, byte_address: addr, value, bits: bits as u8 });
+                return Ok(());
+            }
             Opcode::BufferStoreDword
             | Opcode::BufferStoreDwordx2
             | Opcode::BufferStoreDwordx3
