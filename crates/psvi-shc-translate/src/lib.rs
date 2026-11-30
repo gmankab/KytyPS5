@@ -7574,13 +7574,16 @@ impl Translator<'_> {
                 self.set_vgpr(inst.dst.reg, r);
                 Ok(())
             }
-            Opcode::DsWriteB8 => {
-                // clear and set the byte with two atomics (see DS_WRITE_B16)
+            Opcode::DsWriteB8 | Opcode::DsWriteB8D16Hi => {
+                // clear and set the byte with two atomics (see DS_WRITE_B16); the D16_HI form
+                // takes the source register's high half (Memory.cpp:196-199)
                 self.ir.resources.uses_shared_memory = true;
                 let addr = self.read_u32(&inst.src0);
                 let off = self.const_u32(inst.offset);
                 let byte_offset = self.u32_op(IrOp::IAdd(addr, off));
-                let value = self.read_u32(&inst.src1);
+                let raw = self.read_u32(&inst.src1);
+                let c16 = self.const_u32(16);
+                let value = if inst.opcode == Opcode::DsWriteB8D16Hi { self.u32_op(IrOp::LShr(raw, c16)) } else { raw };
                 let mff = self.const_u32(0xff);
                 let byte = self.u32_op(IrOp::BitAnd(value, mff));
                 let m3 = self.const_u32(3);
