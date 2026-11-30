@@ -1845,7 +1845,7 @@ fn sample_lod_clamp_and_horizontal_gather() {
     let m = emit_spirv(&prog(true, false, Stage::Pixel), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
     let list = ops(&m.spirv);
-    assert!(list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&40)), "MinLod capability missing");
+    assert!(list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&42)), "MinLod capability missing");
     let sample = list.iter().find(|(o, _)| *o == OP_IMAGE_SAMPLE_IMPLICIT_LOD).expect("implicit sample");
     let mask = sample.1.get(4).copied().unwrap_or(0);
     assert_ne!(mask & 0x80, 0, "MinLod operand missing");
@@ -1853,7 +1853,7 @@ fn sample_lod_clamp_and_horizontal_gather() {
     // no clamp: no capability, no MinLod
     let m = emit_spirv(&prog(false, false, Stage::Pixel), &HostProfile::default()).unwrap();
     let list = ops(&m.spirv);
-    assert!(!list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&40)));
+    assert!(!list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&42)));
 
     // horizontal gather: ConstOffsets operand + extended-gather capability
     let mut ir = IrProgram::new(Stage::Pixel, 0x7c, 64);
@@ -1870,7 +1870,7 @@ fn sample_lod_clamp_and_horizontal_gather() {
     let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
     let list = ops(&m.spirv);
-    assert!(list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&24)), "ImageGatherExtended capability missing");
+    assert!(list.iter().any(|(o, a)| *o == OP_CAPABILITY && a.first() == Some(&25)), "ImageGatherExtended capability missing");
     const OP_IMAGE_GATHER: u16 = 96;
     let gather = list.iter().find(|(o, _)| *o == OP_IMAGE_GATHER).expect("gather");
     let mask = gather.1.get(5).copied().unwrap_or(0);
