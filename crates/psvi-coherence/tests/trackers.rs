@@ -3,8 +3,18 @@
 
 #[cfg(target_os = "linux")]
 use psvi_coherence::tracker::WriteTracker;
-use psvi_coherence::workload::{Backing, Config, Mech, run};
+use psvi_coherence::workload::{Backing, Config, Mech, Report};
+use std::sync::Mutex;
 use std::time::Duration;
+
+/// One workload at a time: each runs several writer threads that fault on every first write to
+/// a page, so side by side (the test harness's default) they mostly measure the kernel (about
+/// 44 % kernel time with 4 at once on a 24-thread machine) and stretch the timing they check.
+fn run(c: &Config) -> psvi_coherence::Result<Report> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    psvi_coherence::workload::run(c)
+}
 
 fn cfg(mech: Mech, backing: Backing) -> Config {
     Config {
