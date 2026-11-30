@@ -61,6 +61,19 @@ use std::time::{Duration, Instant};
 /// lowest and the highest address): a remaining gap shows in the status line at once.
 pub const WINDOW: std::ops::Range<u64> = 0x2_0000_0000..0xfc_0000_0000;
 
+/// The second range guest mappings can be in: the emulator's extended memory (kyty
+/// src/kernel/memory.h: kExtendedMemoryBase 0x0800_0000_0000, kExtendedMemorySize 512 GiB; the
+/// third region ReserveGuestRegions reserves). The title's automatic memory (libAmpr AMM
+/// commands: MapAutomaticMemory -> MapDirectMemory -> MapBacking) is mapped there: streamed
+/// mesh and instance data (GTA VI: 0x804_0000_0000..0x806_07a1_c000 seen). It is direct memory
+/// like the user range's (section views of the same backing store, mapped and unmapped through
+/// MapBacking / UnmapBacking, which the emulator brackets with mem events 4 / 5 at any address;
+/// AMPR file reads into it send event 2, AMM map / unmap event 3), so it is tracked the same
+/// way, by a tracker of its own (one bit table per window: a table from 0x2_0000_0000 to the
+/// end of this range would be eight times the size). Translated shaders read it by pointer
+/// through the page table ([`crate::live_faults`]), and resolved accesses name it too.
+pub const WINDOW_EXT: std::ops::Range<u64> = 0x0800_0000_0000..0x0880_0000_0000;
+
 /// Fault window inside the command-chunk pool.
 pub const POOL_FAULT_WINDOW: u64 = 64 << 10;
 
@@ -93,6 +106,9 @@ struct Counters {
 pub struct WinWrites {
     table: Arc<ProtectTable>,
     tracker: Mutex<ProtectTracker>,
+    /// The tracker of [`WINDOW_EXT`] (never locked together with `tracker`).
+    ext_table: Arc<ProtectTable>,
+    ext_tracker: Mutex<ProtectTracker>,
     /// The emulator announced its mapping changes (event 6): arming may start.
     active: AtomicBool,
     warned_inactive: AtomicBool,
@@ -122,13 +138,17 @@ pub fn start(mem: &LiveMemory, log: HostLog) -> Option<Arc<WinWrites>> {
     mem.set_read_hook(Box::new(move |lo, hi| s.sight(lo, hi)));
     let s = Arc::clone(&w);
     mem.set_write_source(Box::new(move |_, _, out| s.collect(out)));
+    let s = Arc::clone(&w);
+    mem.set_write_cover(Box::new(move |lo, hi| s.covers(lo, hi)));
     log.line(&format!(
         "PSVI: CPU-write source: virtual-protect (Windows page protection of what PSVI reads, \
-         fault window {kib} KiB ({} KiB in the pool), window {:#x}..{:#x}, command-chunk pool {}); arming starts when \
+         fault window {kib} KiB ({} KiB in the pool), windows {:#x}..{:#x} and {:#x}..{:#x} (extended memory), command-chunk pool {}); arming starts when \
          the emulator announces its mapping changes (mem event 6)",
         POOL_FAULT_WINDOW >> 10,
         WINDOW.start,
         WINDOW.end,
+        WINDOW_EXT.start,
+        WINDOW_EXT.end,
         if pool_reread { "re-read every segment" } else { "write-protected" }
     ));
     Some(w)
@@ -144,9 +164,12 @@ impl WinWrites {
         if pool_reread {
             t.exclude(pool);
         }
+        let e = ProtectTracker::new(WINDOW_EXT, fault_window);
         Self {
             table: t.hook(),
             tracker: Mutex::new(t),
+            ext_table: e.hook(),
+            ext_tracker: Mutex::new(e),
             active: AtomicBool::new(false),
             warned_inactive: AtomicBool::new(false),
             warned_volatile: AtomicBool::new(false),
@@ -162,6 +185,18 @@ impl WinWrites {
         self.tracker.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_ext(&self) -> MutexGuard<'_, ProtectTracker> {
+        self.ext_tracker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Are CPU writes to `[lo, hi)` reported once the range was read (sighted)? True when the
+    /// source is active and one of the two windows holds the whole range (armed section views
+    /// fault; private memory there is reported at every collect).
+    pub fn covers(&self, lo: u64, hi: u64) -> bool {
+        self.active()
+            && ((lo >= WINDOW.start && hi <= WINDOW.end) || (lo >= WINDOW_EXT.start && hi <= WINDOW_EXT.end))
+    }
+
     pub fn active(&self) -> bool {
         self.active.load(Relaxed)
     }
@@ -171,7 +206,9 @@ impl WinWrites {
     #[inline]
     pub fn fault(&self, addr: u64, write: bool) -> bool {
         use psvi_coherence::signal::{FaultAction, FaultHook};
-        write && self.table.on_fault(addr, write) == FaultAction::Handled
+        write
+            && (self.table.on_fault(addr, write) == FaultAction::Handled
+                || self.ext_table.on_fault(addr, write) == FaultAction::Handled)
     }
 
     /// Before a read of `[lo, hi)` (PSVI's threads): pages not seen yet are armed first.
@@ -180,7 +217,8 @@ impl WinWrites {
         if hi <= lo || !self.active.load(Relaxed) {
             return;
         }
-        if lo < WINDOW.start || hi > WINDOW.end {
+        let ext = lo >= WINDOW_EXT.start && hi <= WINDOW_EXT.end;
+        if !ext && (lo < WINDOW.start || hi > WINDOW.end) {
             if self.n.outside_reads.fetch_add(1, Relaxed) == 0 {
                 self.n.first_outside.store(lo, Relaxed);
             }
@@ -190,12 +228,12 @@ impl WinWrites {
                 return;
             }
         }
-        if self.table.all_known(lo..hi) {
+        if if ext { self.ext_table.all_known(lo..hi) } else { self.table.all_known(lo..hi) } {
             return;
         }
         let t0 = Instant::now();
         let armed = {
-            let mut t = self.lock();
+            let mut t = if ext { self.lock_ext() } else { self.lock() };
             // SAFETY: guest memory owned by the emulator, which routes write faults to
             // `fault` (psvi_ffi_fault) and brackets its mapping changes (event 6 seen).
             unsafe { t.sight(lo..hi) }
@@ -219,11 +257,17 @@ impl WinWrites {
         }
         let t0 = Instant::now();
         let mut v = Vec::new();
-        let (volatile_pages, first_volatile) = {
+        let (mut volatile_pages, mut first_volatile) = {
             let mut t = self.lock();
             let _ = t.collect(&mut v);
             (t.stats().volatile_now, t.volatile().first().map(|r| r.start))
         };
+        {
+            let mut t = self.lock_ext();
+            let _ = t.collect(&mut v);
+            volatile_pages += t.stats().volatile_now;
+            first_volatile = first_volatile.or(t.volatile().first().map(|r| r.start));
+        }
         let mut bytes = 0;
         for r in &v {
             bytes += r.end - r.start;
@@ -248,6 +292,10 @@ impl WinWrites {
     /// (not forwarded to the ordered intake, which does nothing with them on Windows).
     pub fn mem_event(&self, kind: u32, addr: u64, len: u64) -> bool {
         let r = addr..addr.saturating_add(len);
+        // The tracker(s) whose window the range touches (the same for an operation's begin and
+        // end: they carry the same range).
+        let main = r.start < WINDOW.end && r.end > WINDOW.start;
+        let ext = r.start < WINDOW_EXT.end && r.end > WINDOW_EXT.start;
         match kind {
             kind::OPS_ANNOUNCED => {
                 if !self.active.swap(true, Relaxed) {
@@ -256,16 +304,31 @@ impl WinWrites {
                 true
             }
             kind::OP_BEGIN => {
-                self.lock().begin_op(r);
+                if ext {
+                    self.lock_ext().begin_op(r.clone());
+                }
+                if main || !ext {
+                    self.lock().begin_op(r);
+                }
                 true
             }
             kind::OP_END => {
-                self.lock().end_op(r);
+                if ext {
+                    self.lock_ext().end_op(r.clone());
+                }
+                if main || !ext {
+                    self.lock().end_op(r);
+                }
                 true
             }
             kind::UNMAPPED | kind::STREAMED | kind::AMM => {
                 self.n.marked.fetch_add(1, Relaxed);
-                self.lock().mark_written(r);
+                if ext {
+                    self.lock_ext().mark_written(r.clone());
+                }
+                if main {
+                    self.lock().mark_written(r);
+                }
                 // The Windows scan thread has no other use for them (the coherence thread is
                 // Linux-only): a file read per event would only cost queue slots.
                 true
@@ -280,7 +343,12 @@ impl WinWrites {
             let t = self.lock();
             (t.stats(), t.open_ops(), t.signal_faults())
         };
+        let (est, eopen, efaults) = {
+            let t = self.lock_ext();
+            (t.stats(), t.open_ops(), t.signal_faults())
+        };
         let (_, fpages, fleft) = self.table.fault_counts();
+        let (_, efpages, efleft) = self.ext_table.fault_counts();
         let mib = |p: u64| (p * 4096) as f64 / (1 << 20) as f64;
         format!(
             "PSVI-WRITES active={} faults={faults} fault_pages={fpages} fault_left={fleft} \
@@ -288,7 +356,9 @@ impl WinWrites {
              reported_mib={:.2} reprotected_mib={:.2} protect_calls={} protect_failures={} \
              ops={} open_ops={open} skipped_sightings={} marked={} sightings={} armed_by_sight_mib={:.2} \
              outside_reads={} first_outside={:#x} outside_lo={:#x} outside_hi={:#x} collect_ms={:.1} \
-             sight_ms={:.1} window_kib={}",
+             sight_ms={:.1} window_kib={} | ext faults={efaults} fault_pages={efpages} ext_fault_left={efleft} \
+             armed_mib={:.2} volatile_mib={:.2} private_mib={:.2} reprotected_mib={:.2} protect_failures={} \
+             ops={} open_ops={eopen} skipped_sightings={}",
             u8::from(self.active()),
             mib(st.armed_now),
             mib(st.volatile_now),
@@ -314,6 +384,13 @@ impl WinWrites {
             self.n.collect_ns.load(Relaxed) as f64 / 1e6,
             self.n.sight_ns.load(Relaxed) as f64 / 1e6,
             self.fault_window >> 10,
+            mib(est.armed_now),
+            mib(est.volatile_now),
+            mib(est.private_pages),
+            mib(est.reprotected_pages),
+            est.protect_failures,
+            est.ops,
+            est.skipped_sightings,
         )
     }
 
@@ -383,18 +460,22 @@ mod tests {
 
     /// A section view at a fixed address inside the window (the emulator's guest addresses).
     fn view_at(len: u64) -> (Handle, u64) {
+        view_at_from(len, 0x30_0000_0000, WINDOW.end)
+    }
+
+    fn view_at_from(len: u64, from: u64, end: u64) -> (Handle, u64) {
         // SAFETY: pagefile-backed section; probing for a free 64 KiB-aligned address in the window.
         unsafe {
             let h = CreateFileMappingW(usize::MAX as Handle, std::ptr::null_mut(), 0x40, 0, len as u32, std::ptr::null());
             assert!(!h.is_null());
-            let mut a = 0x30_0000_0000u64;
+            let mut a = from;
             loop {
                 let p = MapViewOfFileEx(h, 0x2, 0, 0, len as usize, a as *mut c_void);
                 if p as u64 == a {
                     return (h, a);
                 }
                 a += 1 << 30;
-                assert!(a < WINDOW.end, "no free address in the window");
+                assert!(a < end, "no free address in the window");
             }
         }
     }
@@ -463,11 +544,50 @@ mod tests {
         out.clear();
         w.collect(&mut out);
         assert_eq!(out, vec![(pv, pv + 8192)]);
+        // The extended range (the emulator's automatic memory at 0x0800_0000_0000): tracked by
+        // its own table, the same way.
+        let (eh, eb) = view_at_from(len, WINDOW_EXT.start + (4 << 30), WINDOW_EXT.end);
+        assert!(w.covers(eb, eb + len) && w.covers(b, b + len));
+        assert!(!w.covers(WINDOW.end, WINDOW.end + 4096) && !w.covers(0x1_0000_0000, 0x1_0000_4000));
+        let outside = |s: &str| s.split("outside_reads=").nth(1).and_then(|x| x.split(' ').next().map(str::to_owned));
+        let before = outside(&w.status());
+        w.sight(eb, eb + 16384);
+        assert_eq!(outside(&w.status()), before, "a read in the extended range is not an outside read");
+        write(eb + 4096, 5);
+        write(eb + 5 * 4096, 6); // not sighted: not armed, not reported
+        out.clear();
+        w.collect(&mut out);
+        assert!(out.contains(&(eb, eb + 16384)), "{out:x?}");
+        assert!(!out.iter().any(|&(a, e)| a < eb + 6 * 4096 && e > eb + 5 * 4096), "{out:x?}");
+        // An unmap + re-map there (events 4 / 5) reports what was read and forgets it.
+        assert!(w.mem_event(kind::OP_BEGIN, eb, len));
+        // SAFETY: our own view, re-mapped at the same address.
+        unsafe {
+            UnmapViewOfFile(eb as *const c_void);
+            assert_eq!(MapViewOfFileEx(eh, 0x2, 0, 0, len as usize, eb as *mut c_void) as u64, eb);
+        }
+        assert!(w.mem_event(kind::OP_END, eb, len));
+        out.clear();
+        w.collect(&mut out);
+        assert!(out.contains(&(eb, eb + 16384)), "{out:x?}");
+        // Streamed data landing there (event 2) marks the pages PSVI read since.
+        w.sight(eb, eb + 4096);
+        out.clear();
+        w.collect(&mut out);
+        assert!(w.mem_event(kind::STREAMED, eb, len));
+        out.clear();
+        w.collect(&mut out);
+        assert!(out.contains(&(eb, eb + 4096)), "{out:x?}");
         let s = w.status();
         eprintln!("{s}");
-        assert!(s.contains("active=1") && s.contains("fault_left=0"));
+        assert!(s.contains("active=1") && s.contains(" fault_left=0") && s.contains("ext_fault_left=0"));
         SOURCE.store(std::ptr::null_mut(), Relaxed);
         drop(w);
+        // SAFETY: freeing our own view.
+        unsafe {
+            UnmapViewOfFile(eb as *const c_void);
+            CloseHandle(eh);
+        }
         // SAFETY: freeing our own allocations.
         unsafe {
             VirtualFree(pv as *mut c_void, 0, 0x8000);

@@ -61,6 +61,14 @@ pub struct LiveMemory {
     /// Called with `[lo, hi)` before every read (a write source that protects pages on first
     /// sight, so writes after the read fault: Windows, [`crate::win_writes`]).
     read_hook: std::sync::OnceLock<Box<ReadHook>>,
+    /// Which guest ranges the write source reports writes to ([`Self::writes_covered`]).
+    write_cover: std::sync::OnceLock<Box<WriteCover>>,
+    /// Pages no write source covers, compared at every [`Self::cpu_writes`]
+    /// ([`crate::live_faults::Watched`]), and the counters: compares' ns, pages reported.
+    watch: Mutex<crate::live_faults::Watched>,
+    watch_any: AtomicBool,
+    watch_ns: AtomicU64,
+    watch_changed: AtomicU64,
 }
 
 /// See [`LiveMemory::set_write_source`].
@@ -68,6 +76,9 @@ pub type WriteSource = dyn Fn(u64, u64, &mut Vec<(u64, u64)>) + Send + Sync;
 
 /// See [`LiveMemory::set_read_hook`].
 pub type ReadHook = dyn Fn(u64, u64) + Send + Sync;
+
+/// See [`LiveMemory::set_write_cover`].
+pub type WriteCover = dyn Fn(u64, u64) -> bool + Send + Sync;
 
 impl LiveMemory {
     pub fn new(inner: VtTimeline, view_on: bool) -> Self {
@@ -83,6 +94,11 @@ impl LiveMemory {
             overlay_any: AtomicBool::new(false),
             write_source: Mutex::new(None),
             read_hook: std::sync::OnceLock::new(),
+            write_cover: std::sync::OnceLock::new(),
+            watch: Mutex::new(Default::default()),
+            watch_any: AtomicBool::new(false),
+            watch_ns: AtomicU64::new(0),
+            watch_changed: AtomicU64::new(0),
         }
     }
 
@@ -109,9 +125,10 @@ impl LiveMemory {
         self.write_source.lock().is_ok_and(|g| g.is_some())
     }
 
-    /// Guest ranges the CPU wrote at events `after < seq <= upto`; false without a source.
+    /// Guest ranges the CPU wrote at events `after < seq <= upto` (the source's, then the
+    /// watched pages whose content changed); false without a source and without watched pages.
     pub fn cpu_writes(&self, after: u64, upto: u64, out: &mut Vec<(u64, u64)>) -> bool {
-        match self.write_source.lock() {
+        let had = match self.write_source.lock() {
             Ok(g) => match g.as_ref() {
                 Some(f) => {
                     f(after, upto, out);
@@ -120,7 +137,57 @@ impl LiveMemory {
                 None => false,
             },
             Err(_) => false,
+        };
+        self.watch_changed(upto, out) || had
+    }
+
+    /// Declares which guest ranges the write source reports writes to (once; later calls are
+    /// ignored): `f(lo, hi)` is true when a CPU write anywhere in `[lo, hi)` reaches
+    /// [`Self::cpu_writes`] once the range was read through this memory.
+    pub fn set_write_cover(&self, f: Box<WriteCover>) {
+        let _ = self.write_cover.set(f);
+    }
+
+    /// Does the write source report CPU writes to `[lo, hi)`? False without a source or without
+    /// its declaration: a copy of such memory needs another way to follow the CPU
+    /// ([`Self::watch_page`]).
+    pub fn writes_covered(&self, lo: u64, hi: u64) -> bool {
+        self.has_write_source() && self.write_cover.get().is_some_and(|f| f(lo, hi))
+    }
+
+    /// Watches `bytes` at `page` (memory as of event `seq`): from now on [`Self::cpu_writes`]
+    /// reports the page when its content differs from the last one seen. Call before the copy
+    /// that must stay current is read.
+    pub fn watch_page(&self, seq: u64, page: u64, bytes: u64) {
+        if let Ok(mut w) = self.watch.lock() {
+            w.watch(page, bytes, |a, out| self.read_at(seq, a, out).is_ok());
+            self.watch_any.store(true, Relaxed);
         }
+    }
+
+    /// The watched pages whose content changed since the last call, appended to `out`; false
+    /// when nothing is watched.
+    fn watch_changed(&self, seq: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        if !self.watch_any.load(Relaxed) {
+            return false;
+        }
+        let Ok(mut w) = self.watch.lock() else { return false };
+        let t = std::time::Instant::now();
+        let ch = w.changed(|a, o| self.read_at(seq, a, o).is_ok());
+        let pages: u64 = ch.iter().map(|(a, b)| (b - a) >> 12).sum();
+        out.extend(ch);
+        self.watch_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        self.watch_changed.fetch_add(pages, Relaxed);
+        true
+    }
+
+    /// The content watch: (pages watched, 4 KiB pages reported changed, ns spent comparing).
+    pub fn watch_counts(&self) -> (u64, u64, u64) {
+        (
+            self.watch.lock().map_or(0, |w| w.len() as u64),
+            self.watch_changed.load(Relaxed),
+            self.watch_ns.load(Relaxed),
+        )
     }
 
     /// Drops overlay bytes inside `[lo, hi)` (the CPU wrote them later than the GPU).

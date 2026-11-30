@@ -927,6 +927,8 @@ pub struct LiveRender<'s> {
     present_trace: Option<crate::present_trace::PresentTrace>,
     /// PSVI_PRESENT_GPU: the window's GPU present path and its counters.
     gpu_present: crate::present_gpu::GpuPresent,
+    /// Page faults of the shaders' device-address reads ([`crate::live_faults`]).
+    faults: crate::live_faults::LiveFaults,
     /// Resolve's command-processor overlay (PSVI_RESOLVE_CP_OVERLAY=1): (unit value, last
     /// segment seq of the unit) of flushed units; the segment seen complete at the previous
     /// segment call (retired one call later: the drive loop has applied its host writes by then).
@@ -1399,6 +1401,7 @@ impl<'s> LiveRender<'s> {
             last_complete: Instant::now(),
             present_trace: crate::present_trace::PresentTrace::from_env(),
             gpu_present: crate::present_gpu::GpuPresent::from_env(),
+            faults: crate::live_faults::LiveFaults::from_env(log),
             cp_retire: std::collections::VecDeque::new(),
             cp_retire_next: None,
             last_seg: 0,
@@ -3538,6 +3541,7 @@ impl RenderSide for LiveRender<'_> {
                         }
                         self.apply_toggles();
                         self.renderer.begin_frame(op.id.frame);
+                        self.faults.frame_start(&mut self.renderer, &rd, &mem, seq, op.id.frame, self.log);
                         self.frame = Some(op.id.frame);
                         self.unrendered.clear();
                         self.unrendered_all = false;
@@ -3971,6 +3975,7 @@ impl RenderSide for LiveRender<'_> {
             )
         };
         let line = self.taint_carry_report(line);
+        let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));
         let line = if self.pipes.mode == WaitMode::Off {
             line
         } else {

@@ -41,6 +41,7 @@ pub mod drive_run;
 pub mod render;
 #[cfg(feature = "render")]
 pub mod live;
+pub mod live_faults;
 #[cfg(feature = "render")]
 pub mod defer_deps;
 #[cfg(feature = "render")]
@@ -317,6 +318,9 @@ impl Runtime {
         {
             let sh = Arc::clone(&c.shared);
             mem.set_write_source(Box::new(move |_, _, out| out.extend(sh.take_written())));
+            // Its window ends below the extended memory at 0x0800_0000_0000: pages there that a
+            // copy must follow are watched by content (`live_faults`).
+            mem.set_write_cover(Box::new(|lo, hi| lo >= coh_audit::WINDOW.start && hi <= coh_audit::WINDOW.end));
         }
         // Windows: page protection of what PSVI reads (the coherence thread is Linux-only).
         #[cfg(windows)]
