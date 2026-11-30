@@ -1,4 +1,4 @@
-//! `shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict] [--bindable-only] [--source own|plan]`
+//! `shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict] [--bindable-only] [--source own|plan] [--ray-query-walks]`
 //!
 //! `--source plan` (SHC7) compiles with the reference plan's resources (`ResourceSource::ReferencePlan`);
 //! the flattened SRT is then the reference's by construction. `ready_ids_<stage>.txt` lists the
@@ -9,6 +9,8 @@
 //! compiler knows it computes differently from the reference), the stored module's shader-data
 //! layout, and a flattened SRT whose words equal the stored plan's walk (synthetic memory, CPU).
 //! `--bindable-only` restores the older, weaker gate (spirv-val + bindable).
+//! `--ray-query-walks` compiles with `TranslateOptions::ray_query_walks` (flat direct BVH walks
+//! as inline ray queries; off by default, shc-rt-ray-query-step3).
 //!
 //! For each requested module (module ids as 16 hex digits, or program hashes meaning every module
 //! of that program, first whitespace-separated column of each line; `all` = every recipe
@@ -37,7 +39,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let arg = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     if [arg("--recipes"), arg("--store"), arg("--modules"), arg("--out")].iter().any(Option::is_none) {
-        eprintln!("usage: shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict] [--bindable-only] [--source own|plan]");
+        eprintln!("usage: shc-override --recipes <file> --store <file> --modules <file|all> --out <dir> [--layout v0|v1] [--strict] [--bindable-only] [--source own|plan] [--ray-query-walks]");
         std::process::exit(2);
     }
     let strict = a.iter().any(|x| x == "--strict");
@@ -79,7 +81,8 @@ fn run(a: &[String], strict: bool, bindable_only: bool, plan_source: bool) {
                 .collect(),
         )
     };
-    let comp = ShaderCompiler::with_layout(layout);
+    let mut comp = ShaderCompiler::with_layout(layout);
+    comp.options.ray_query_walks = a.iter().any(|x| x == "--ray-query-walks");
     let tmp = out.join(".tmp.spv");
     let mut report = String::from("stage\tprogram_hash\tmodule_id\tmodules_of_program\tresult\treason\n");
     let mut waves = String::from("module_id\twave_size\n");

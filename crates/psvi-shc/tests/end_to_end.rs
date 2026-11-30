@@ -278,3 +278,69 @@ fn end_to_end_vop3p_sdwa_dpp_gather_resinfo_and_bvh() {
     assert!(module.spirv.contains(&65));
     assert!(module.spirv.contains(&50));
 }
+
+/// shc-rt-ray-query-step3: a flat direct BVH walk in guest code goes through the normal compile
+/// entry point. With `TranslateOptions::ray_query_walks` off (the default) the module is the
+/// software loop, byte for byte what `ShaderCompiler::compile` produced before the switch; on,
+/// the walk is lowered to inline ray queries (OpRayQueryInitializeKHR 4473, ProceedKHR 4477)
+/// and no longer intersects in software. Both are spirv-val clean (when spirv-val is on PATH).
+#[test]
+fn ray_query_walks_switch_lowers_a_guest_bvh_walk() {
+    // v_mov_b32 v0, 0x25
+    // L: image_bvh_intersect_ray v[12:15], v[0:10], s[8:11]   (node, extent, origin, dir, inv dir)
+    //    v_mov_b32 v0, v12                                     (next node = result.x)
+    //    v_cmp_ne_u32 vcc, -1, v12 ; s_and_b64 exec, exec, vcc ; s_cbranch_execnz L
+    let code = [0x7e00_02a5, 0xf198_9f01, 0x0002_0c00, 0x7e00_030c, 0x7d8a_18c1, 0x87fe_6a7e, 0xbf89_fffa, S_ENDPGM];
+    let input = TranslateInput {
+        stage: Stage::Compute,
+        code: &code,
+        user_data_base: 0,
+        user_data_count: 16,
+        wave_size: 64,
+        shader_hash: 0x5ca1_ab1e_0000_0003,
+        compute: ComputeMeta { workgroup_size: [64, 1, 1], lds_size_dwords: 0, inputs: None },
+        reference: Default::default(),
+    };
+    let ops = |w: &[u32]| {
+        let mut v = Vec::new();
+        let mut i = 5;
+        while i < w.len() {
+            let n = (w[i] >> 16) as usize;
+            v.push(w[i] & 0xffff);
+            i += n.max(1);
+        }
+        v
+    };
+    for layout in [LayoutVersion::V0, LayoutVersion::V1] {
+        let off = ShaderCompiler::with_layout(layout);
+        assert_eq!(off.options, psvi_shc::TranslateOptions::default(), "the switch is off by default");
+        let (prog_off, m_off) = off.compile(&input).unwrap();
+        assert_eq!(prog_off.ray_query_walks(), 0);
+        let mut on = ShaderCompiler::with_layout(layout);
+        on.options.ray_query_walks = true;
+        let (prog_on, m_on) = on.compile(&input).unwrap();
+        assert_eq!(prog_on.ray_query_walks(), 1, "{layout:?}: the guest walk is recognised and lowered");
+        for (tag, m) in [("off", &m_off), ("on", &m_on)] {
+            verify_spirv_structure(&m.spirv).unwrap();
+            spirv_val(&m.spirv, &format!("rq-{layout:?}-{tag}"));
+        }
+        let (a, b) = (ops(&m_off.spirv), ops(&m_on.spirv));
+        assert!(!a.contains(&4473) && b.contains(&4473) && b.contains(&4477), "{layout:?}: ray query ops only with the switch on");
+        // the switch off leaves the module exactly as the default compile path emits it
+        let (_, m_again) = ShaderCompiler::with_layout(layout).compile(&input).unwrap();
+        assert_eq!(m_off.spirv, m_again.spirv);
+    }
+}
+
+fn spirv_val(words: &[u32], tag: &str) {
+    let Ok(out) = std::process::Command::new("spirv-val").arg("--version").output() else { return };
+    if !out.status.success() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("psvi-shc-e2e-{}-{tag}", std::process::id()));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let r = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
+}

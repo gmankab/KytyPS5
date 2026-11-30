@@ -34,6 +34,12 @@ fn emit_lowered_direct_bvh_walk_to_ray_query_spirv() {
     ir.blocks[b0.0 as usize].terminator = IrTerminator::Branch(b1);
     ir.blocks[b1.0 as usize].terminator = IrTerminator::Branch(b2);
     ir.blocks[b3.0 as usize].terminator = IrTerminator::Return;
+    // the structurizer's loop facts for b1 (the translator sets them on every loop header):
+    // without them the emitter writes no OpLoopMerge and the b2 -> b1 back-edge is invalid
+    // ("Back-edges can only be formed between a block and a loop header")
+    ir.blocks[b1.0 as usize].is_loop_header = true;
+    ir.blocks[b1.0 as usize].merge_bb = Some(b3);
+    ir.blocks[b1.0 as usize].continue_bb = Some(b2);
 
     let init_t = c(&mut ir, b0, 0x42c8_0000);
     let orig = [c(&mut ir, b0, 0), c(&mut ir, b0, 0), c(&mut ir, b0, 0)];
