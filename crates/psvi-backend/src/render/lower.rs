@@ -568,6 +568,22 @@ pub struct LowerConfig {
 pub const ARENA_PERSIST_BYTES: u64 = 2048 << 20;
 /// Default bytes of each of the arena's two frame regions.
 pub const ARENA_FRAME_BYTES: u64 = 512 << 20;
+/// The largest arena (one device buffer; RADV caps maxBufferSize at 4 GiB).
+pub const ARENA_MAX_BYTES: u64 = 4 << 30;
+/// The smallest arena [`arena_max_for_device`] gives.
+pub const ARENA_MIN_BYTES: u64 = 1 << 30;
+
+/// The arena's budget (bytes, for [`Lowering::configure_arena_max`]) on a device whose VRAM
+/// room (the driver's budget) is `room` bytes: a quarter of it, at most [`ARENA_MAX_BYTES`],
+/// at least [`ARENA_MIN_BYTES`]; `room == 0` (not known) gives [`ARENA_MAX_BYTES`]. The
+/// arena is allocated whole at the start; a fixed 4 GiB took 4,032 of the 10,259 MiB the
+/// l2_texcache1 run held on a 16 GiB card, beside the image heap and the caches.
+pub fn arena_max_for_device(room: u64) -> u64 {
+    if room == 0 {
+        return ARENA_MAX_BYTES;
+    }
+    (room / 4).clamp(ARENA_MIN_BYTES, ARENA_MAX_BYTES)
+}
 
 impl Default for LowerConfig {
     fn default() -> Self {
@@ -1409,12 +1425,18 @@ impl Lowering {
         // limit), so PSVI_RENDER_ARENA_MAX_MIB can raise the budget where the title streams
         // more than a gigabyte into one frame. The extent region still gives way to the two
         // frame regions, which take at most half the budget each.
-        let max = std::env::var("PSVI_RENDER_ARENA_MAX_MIB")
+        let total = std::env::var("PSVI_RENDER_ARENA_MAX_MIB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or((4 << 30) - (64 << 20), |mib| {
-                (mib << 20).saturating_sub(64 << 20)
-            });
+            .map_or(ARENA_MAX_BYTES, |mib| mib << 20);
+        self.configure_arena_max(persist_bytes, frame_bytes, total);
+    }
+
+    /// [`Self::configure_arena`] under an explicit budget of `total_bytes` for the whole arena
+    /// (64 MiB of it stay unused), e.g. [`arena_max_for_device`].
+    pub fn configure_arena_max(&mut self, persist_bytes: u64, frame_bytes: u64, total_bytes: u64) {
+        debug_assert!(self.arena.end() == 0 && self.arena.guest_copies().is_empty());
+        let max = total_bytes.saturating_sub(64 << 20);
         let frame_bytes = frame_bytes.min(max / 2);
         let persist_bytes = if persist_bytes == 0 {
             0
@@ -6672,6 +6694,27 @@ mod tests {
         assert_eq!(TaintCarry::parse(Some("strict")), Ok(TaintCarry::Strict));
         assert_eq!(TaintCarry::parse(Some("off")), Ok(TaintCarry::Off));
         assert!(TaintCarry::parse(Some("yes")).is_err());
+    }
+
+    /// The arena takes a quarter of the device's room, between 1 and 4 GiB, and the regions
+    /// fit in it.
+    #[test]
+    fn arena_sized_from_the_device() {
+        const M: u64 = 1 << 20;
+        // 16 GiB card with the desktop (l2_texcache1: budget 14,780 MiB).
+        assert_eq!(arena_max_for_device(14_780 * M), 14_780 * M / 4);
+        assert_eq!(arena_max_for_device(32_768 * M), ARENA_MAX_BYTES);
+        assert_eq!(arena_max_for_device(2_048 * M), ARENA_MIN_BYTES);
+        assert_eq!(arena_max_for_device(0), ARENA_MAX_BYTES);
+        // The live defaults (3,264 MiB persistent, 2 x 384 MiB frame) shrink the persistent
+        // region to what is left of the budget.
+        let mut l = Lowering::new(LowerConfig::default());
+        let total = arena_max_for_device(14_780 * M);
+        l.configure_arena_max(3_264 * M, 384 * M, total);
+        let cap = l.arena.capacity().unwrap();
+        assert!(cap <= total - 64 * M + (128 << 10), "{cap} > {total}");
+        assert!(cap >= total - 64 * M - (128 << 10), "{cap} < {total}");
+        assert_eq!(l.arena.frame_capacity(), Some(384 * M));
     }
 
     /// A nearly full frame region refuses the next op (no unit failing at upload time).

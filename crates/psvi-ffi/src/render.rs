@@ -20,9 +20,15 @@
 //! - `PSVI_RENDER_HEAP` (default on since 2026-11-30, `=0` off): the image heap through a live heap slot (set 1, slot arena, mirror
 //!   batches per resolve call, residency in the renderer); off: heap ops are refused.
 //!   `PSVI_RENDER_HEAP_MIB` (3072): residency budget of the heap textures. Device-local heap
-//!   textures stay under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.6) of the VRAM room (driver budget,
+//!   textures stay under `PSVI_RENDER_HEAP_VRAM_FRACTION` (0.55) of the VRAM room (driver budget,
 //!   checked before every submit); later ones go to host memory (`PSVI_RENDER_HEAP_VRAM_MIB`
 //!   fixes the device-local cap).
+//! - VRAM headroom: device-local usage over `PSVI_RENDER_VRAM_FRACTION` (0.75) of the room at 3
+//!   checks in a row PAUSES rendering (new ops refused, frames keep flowing); it resumes after 3
+//!   checks under the fraction minus 5%, at most one transition per second. Only the process's own
+//!   usage over the fraction of the largest room seen for `PSVI_RENDER_VRAM_STOP_SECONDS` (10)
+//!   stops rendering for good. The persistent arena gets a quarter of the room at the start
+//!   (1..4 GiB; `PSVI_RENDER_ARENA_MAX_MIB` sets it instead).
 //! - `PSVI_RENDER_CALL_PROGRAMS=1` (library built with feature `call-link-emit`): call programs
 //!   emitted live; off: refused. SUSPECT: the offline run that reset the GPU ring (LIVE3 d10)
 //!   had two call-program modules running for the first time in its last units.
@@ -100,7 +106,7 @@ pub struct RenderConfig {
     pub pipeline_wait_op_ms: u64,
     /// `PSVI_RENDER_PIPELINE_WAIT_FRAME_MS` (10000; 0 = unbounded): all waits of one frame.
     pub pipeline_wait_frame_ms: u64,
-    /// `PSVI_RENDER_HEAP` (default on; `=0` turns it off; VRAM share capped by `PSVI_RENDER_HEAP_VRAM_FRACTION`, default 0.6).
+    /// `PSVI_RENDER_HEAP` (default on; `=0` turns it off; VRAM share capped by `PSVI_RENDER_HEAP_VRAM_FRACTION`, default 0.55).
     pub heap: bool,
     /// `PSVI_RENDER_CALL_PROGRAMS=1`.
     pub call_programs: bool,

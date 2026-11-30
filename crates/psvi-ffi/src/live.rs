@@ -765,8 +765,14 @@ pub struct LiveStats {
     pub flush_ns: u64,
     pub vram_max_mib: u64,
     /// Times device-local use went over the VRAM headroom fraction and came back under it
-    /// before the stop (fewer than VRAM_STOP_CHECKS submits in a row).
+    /// before a pause (fewer than VRAM_STOP_CHECKS submits in a row).
     pub vram_headroom_dips: u64,
+    /// VRAM pauses (rendering refused new ops while over the headroom fraction).
+    pub vram_pauses: u64,
+    /// Time spent in VRAM pauses that ended (ms).
+    pub vram_paused_ms: u64,
+    /// Ops refused because rendering was paused for VRAM.
+    pub ops_vram_paused: u64,
     pub cp_writes: u64,
     /// Command-processor writes with CPU-known data applied in stream order (memory overlay
     /// and arena) instead of being counted as GPU-written.
@@ -972,8 +978,11 @@ pub struct LiveRender<'s> {
     pool_set: bool,
     next_shot: Instant,
     stopped: Option<String>,
-    /// Persistence of the VRAM headroom stop (checked before each submit).
+    /// The VRAM headroom pause/resume gate (checked before each submit, and while paused
+    /// every VRAM_PAUSE_POLL from the op stream).
     vram_headroom: VramHeadroom,
+    /// When the gate last read the budget.
+    vram_polled: Instant,
     pub stats: LiveStats,
     last: (LiveStats, BTreeMap<&'static str, u64>, psvi_backend::render::RenderStats, PipeStats),
     /// Texture-cache upload counters and the queue's submit cleanup at the last report line.
@@ -1337,7 +1346,7 @@ fn pick_copy(copies: Vec<Vec<u8>>, guest: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
-/// The device-local memory the VRAM headroom stop takes as this process's room (bytes;
+/// The device-local memory the VRAM headroom pause takes as this process's room (bytes;
 /// `PSVI_RENDER_VRAM_FRACTION` of it): the driver's budget (`VK_EXT_memory_budget`), unless it
 /// is below the process's own `usage`, then the heaps' `size`.
 ///
@@ -1354,7 +1363,7 @@ fn vram_room(usage: u64, budget: u64, size: u64) -> u64 {
 /// Device-local bytes the image heap's textures may take (`HeapDevice::vram_budget`; textures
 /// created beyond it go to host memory, as in the render replay): the heap textures already
 /// device-local (`heap_vram`) plus what is left of `frac` of the process's VRAM `room` at its
-/// `usage` (`frac` below the headroom stop's fraction, so heap growth alone never trips it);
+/// `usage` (`frac` below the headroom pause's fraction, so heap growth alone never trips it);
 /// `fixed` (`PSVI_RENDER_HEAP_VRAM_MIB` in bytes) replaces the derived value. Never 0 (0 means
 /// "no limit" to the heap): no room left gives 1 byte, every new texture in host memory.
 /// The l2_ghost1 run (heap on, every heap texture device-local) reached 10.1 GiB of 16.
@@ -1376,6 +1385,15 @@ struct VramBy {
     by: psvi_backend::render::device::MemoryByClass,
 }
 
+/// Default share of the VRAM room the image heap's and the texture cache's device-local images
+/// may fill the process's usage up to (`PSVI_RENDER_HEAP_VRAM_FRACTION`,
+/// `PSVI_RENDER_TEXCACHE_VRAM_FRACTION`); later images go to host memory. 0.55 keeps the
+/// steady usage (arena, heap, caches, page table, targets) near 60% of the room on a 16 GiB
+/// card, under the resume line (0.70) and under the pause line (0.75) also through a budget
+/// dip of 15% (l2_texcache1 settled at 69% with 0.6 and a 4 GiB arena, and paused at the
+/// first dip).
+const VRAM_CACHE_FRACTION: f64 = 0.55;
+
 /// Bytes the texture cache's images may hold together before the least recently bound ones
 /// are evicted (`Lowering::cache_budget`): `fixed` (`PSVI_RENDER_TEXCACHE_MIB`, 0 = no cap),
 /// else a tenth of the VRAM `room`, at least 256 MiB (nothing known yet: no cap).
@@ -1387,50 +1405,146 @@ fn texcache_budget(room: u64, fixed: Option<u64>) -> u64 {
     }
 }
 
-/// Checks in a row the VRAM headroom condition must hold before rendering stops. The check runs
-/// once per submit (a unit of at most `PSVI_RENDER_UNIT_OPS`, 64 ops by default, or a frame
-/// change), so 3 is two submits after the first reading over the fraction.
+/// Readings in a row over the fraction before rendering pauses, and under the resume line
+/// before it resumes. The check runs once per submit (a unit of at most `PSVI_RENDER_UNIT_OPS`,
+/// 64 ops by default, or a frame change) and, while paused, every [`VRAM_PAUSE_POLL`] from the
+/// op stream, so 3 is two submits after the first reading over the fraction.
 const VRAM_STOP_CHECKS: u32 = 3;
+/// Hysteresis: rendering resumes only under the pause fraction minus this.
+const VRAM_RESUME_GAP: f64 = 0.05;
+/// Shortest time between two pause/resume transitions: the pause never flaps faster.
+const VRAM_MIN_DWELL: Duration = Duration::from_secs(1);
+/// Default of `PSVI_RENDER_VRAM_STOP_SECONDS`: how long the process's own usage may stay over
+/// the fraction of the LARGEST room seen in the run (runaway growth, not a budget dip) before
+/// rendering stops for good.
+const VRAM_RUNAWAY_SECS: u64 = 10;
+/// While paused, the op stream reads the budget at most this often (no submit runs then).
+const VRAM_PAUSE_POLL: Duration = Duration::from_millis(100);
 
 /// What [`VramHeadroom::check`] decided for one reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeadroomVerdict {
-    /// Under the fraction, no dip ended.
+    /// Rendering, under the fraction, no dip ended.
     Under,
-    /// Over the fraction, fewer than [`VRAM_STOP_CHECKS`] times in a row so far.
+    /// Rendering, over the fraction, not yet [`VRAM_STOP_CHECKS`] times in a row (or the last
+    /// resume is younger than [`VRAM_MIN_DWELL`]).
     Over,
-    /// Back under the fraction after this many readings over it: a dip, counted, no stop.
+    /// Back under the fraction after this many readings over it: a dip, counted, no pause.
     Dip(u32),
-    /// Over the fraction [`VRAM_STOP_CHECKS`] times in a row: stop rendering.
+    /// Over the fraction [`VRAM_STOP_CHECKS`] times in a row: pause (new GPU work refused).
+    Pause,
+    /// Paused and not yet under the resume line long enough.
+    Paused,
+    /// Under the resume line [`VRAM_STOP_CHECKS`] times in a row: rendering resumes after a
+    /// pause of this long.
+    Resume(Duration),
+    /// The process's own usage stayed over the fraction of the largest room seen for the
+    /// runaway time: stop rendering for good.
     Stop,
 }
 
-/// Persistence of the VRAM headroom stop: one reading over the fraction (a budget that moves
-/// for a moment, memory freed by the next unit) does not stop rendering; a real exhaustion
-/// keeps the usage over it and stops [`VRAM_STOP_CHECKS`] readings after it started.
-#[derive(Clone, Copy, Debug, Default)]
+/// The VRAM headroom gate. The driver's budget moves with other processes (l2_texcache1: the
+/// budget fell from 14,780 to 12,736 MiB for a few checks while PSVI stayed at 10,259 MiB, and
+/// the old stop ended rendering for the rest of the run), so a usage over the fraction of the
+/// room PAUSES rendering (ops refused, frames keep flowing) and rendering resumes when the
+/// usage is back under `fraction - VRAM_RESUME_GAP` for [`VRAM_STOP_CHECKS`] readings;
+/// transitions are at least [`VRAM_MIN_DWELL`] apart. Runaway growth of the process's own
+/// usage (over the fraction even of the largest room seen, so the budget did not merely dip)
+/// for `runaway` stops for good.
+#[derive(Clone, Copy, Debug)]
 struct VramHeadroom {
-    /// Readings over the fraction in a row, up to now.
+    /// Readings over the fraction in a row while rendering.
     run: u32,
-    /// Dips so far: runs over the fraction that ended before the stop.
+    /// Readings under the resume line in a row while paused.
+    under: u32,
+    /// Dips so far: runs over the fraction that ended before a pause.
     dips: u64,
+    /// Pauses so far.
+    pauses: u64,
+    /// Since when rendering is paused.
+    paused_since: Option<Instant>,
+    /// The last pause or resume.
+    last_change: Option<Instant>,
+    /// Since when the usage is over the fraction of `peak_room`.
+    runaway_since: Option<Instant>,
+    /// The largest room seen in the run.
+    peak_room: u64,
+    /// How long runaway growth may last before the stop.
+    runaway: Duration,
 }
 
 impl VramHeadroom {
-    fn check(&mut self, over: bool) -> HeadroomVerdict {
-        if over {
-            self.run += 1;
-            if self.run >= VRAM_STOP_CHECKS {
-                HeadroomVerdict::Stop
-            } else {
-                HeadroomVerdict::Over
+    fn new(runaway: Duration) -> Self {
+        Self {
+            run: 0,
+            under: 0,
+            dips: 0,
+            pauses: 0,
+            paused_since: None,
+            last_change: None,
+            runaway_since: None,
+            peak_room: 0,
+            runaway,
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
+    /// One reading: the process's device-local `usage`, its `room` ([`vram_room`]) and the
+    /// pause fraction, at `now`.
+    fn check(&mut self, now: Instant, usage: u64, room: u64, frac: f64) -> HeadroomVerdict {
+        self.peak_room = self.peak_room.max(room);
+        let above = |f: f64, r: u64| r > 0 && usage as f64 > r as f64 * f;
+        if above(frac, self.peak_room) {
+            let since = *self.runaway_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.runaway {
+                return HeadroomVerdict::Stop;
             }
-        } else if self.run > 0 {
-            let run = std::mem::take(&mut self.run);
-            self.dips += 1;
-            HeadroomVerdict::Dip(run)
         } else {
-            HeadroomVerdict::Under
+            self.runaway_since = None;
+        }
+        let dwell = self
+            .last_change
+            .is_none_or(|t| now.saturating_duration_since(t) >= VRAM_MIN_DWELL);
+        match self.paused_since {
+            None if above(frac, room) => {
+                self.run += 1;
+                if self.run >= VRAM_STOP_CHECKS && dwell {
+                    self.run = 0;
+                    self.under = 0;
+                    self.paused_since = Some(now);
+                    self.last_change = Some(now);
+                    self.pauses += 1;
+                    HeadroomVerdict::Pause
+                } else {
+                    HeadroomVerdict::Over
+                }
+            }
+            None if self.run > 0 => {
+                let run = std::mem::take(&mut self.run);
+                self.dips += 1;
+                HeadroomVerdict::Dip(run)
+            }
+            None => HeadroomVerdict::Under,
+            Some(since) => {
+                let resume_line = frac - VRAM_RESUME_GAP;
+                if room > 0 && (usage as f64) < room as f64 * resume_line {
+                    self.under += 1;
+                    if self.under >= VRAM_STOP_CHECKS && dwell {
+                        self.under = 0;
+                        self.paused_since = None;
+                        self.last_change = Some(now);
+                        HeadroomVerdict::Resume(now.saturating_duration_since(since))
+                    } else {
+                        HeadroomVerdict::Paused
+                    }
+                } else {
+                    self.under = 0;
+                    HeadroomVerdict::Paused
+                }
+            }
         }
     }
 }
@@ -1623,10 +1737,29 @@ impl<'s> LiveRender<'s> {
         };
         // Guest memory on the GPU at one place, kept across frames (GPU-written bytes stay;
         // CPU writes arrive through memory_changed).
+        // The whole arena is allocated at the start: it gets a quarter of the device's VRAM room
+        // (1..4 GiB; PSVI_RENDER_ARENA_MAX_MIB sets it instead), the persistent region what is
+        // left after the two frame regions.
         if cfg.arena_persist_mib > 0 {
+            let b = ctx.memory_budget();
+            let room = vram_room(b.device_local_usage(), b.device_local_budget(), b.device_local_size());
+            let total = std::env::var("PSVI_RENDER_ARENA_MAX_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or_else(|| psvi_backend::render::lower::arena_max_for_device(room), |mib| mib << 20);
             renderer
                 .lower
-                .configure_arena(cfg.arena_persist_mib << 20, cfg.arena_frame_mib << 20);
+                .configure_arena_max(cfg.arena_persist_mib << 20, cfg.arena_frame_mib << 20, total);
+            log.line(&format!(
+                "PSVI-RENDER: arena {} MiB (persistent {} MiB, 2 x {} MiB frame) of {} MiB allowed (VRAM room {} MiB)",
+                renderer.lower.arena.capacity().unwrap_or(0) >> 20,
+                (renderer.lower.arena.capacity().unwrap_or(0)
+                    - 2 * renderer.lower.arena.frame_capacity().unwrap_or(0))
+                    >> 20,
+                renderer.lower.arena.frame_capacity().unwrap_or(0) >> 20,
+                total >> 20,
+                room >> 20
+            ));
         }
         let pass_buffers = match &cfg.gold_buffers {
             Some(d) => Some(PassBuffers::open(d)?),
@@ -1659,7 +1792,13 @@ impl<'s> LiveRender<'s> {
             pool_set: false,
             next_shot: Instant::now(),
             stopped: None,
-            vram_headroom: VramHeadroom::default(),
+            vram_headroom: VramHeadroom::new(Duration::from_secs(
+                std::env::var("PSVI_RENDER_VRAM_STOP_SECONDS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(VRAM_RUNAWAY_SECS),
+            )),
+            vram_polled: Instant::now(),
             stats: LiveStats::default(),
             last: Default::default(),
             last_upload: Default::default(),
@@ -2247,6 +2386,127 @@ impl<'s> LiveRender<'s> {
         self.cfg.started
     }
 
+    /// VRAM headroom, read before each submit and (throttled) from the op stream while
+    /// paused: device-local usage of this process above PSVI_RENDER_VRAM_FRACTION (0.75) of the
+    /// room (the driver's budget, VK_EXT_memory_budget: what the whole system leaves to this
+    /// process) at VRAM_STOP_CHECKS readings in a row PAUSES rendering (new ops refused, frames
+    /// keep flowing) until it is back under the fraction minus VRAM_RESUME_GAP; a shorter dip
+    /// is counted, logged once ([`VramHeadroom`]). Three GPU incidents (w13-3b full reset,
+    /// l2_live5a stop, l2_live5c ring timeout) all came at 11.5-12.1 GiB of usage on the
+    /// 16 GiB device with the desktop beside it. Also sets the image heap's and the texture
+    /// cache's VRAM caps from the reading. Returns false when rendering stopped for good.
+    fn vram_check(&mut self, label: &str) -> bool {
+        let b = self.ctx.memory_budget();
+        let (usage, budget) = (b.device_local_usage(), b.device_local_budget());
+        let frac = std::env::var("PSVI_RENDER_VRAM_FRACTION")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.75);
+        let room = vram_room(usage, budget, b.device_local_size());
+        let what = || {
+            format!(
+                "VRAM {} MiB vs {:.0}% of {} MiB (driver's budget {} MiB, heaps {} MiB; before {label})",
+                usage >> 20,
+                frac * 100.0,
+                room >> 20,
+                budget >> 20,
+                b.device_local_size() >> 20
+            )
+        };
+        // The image heap's device-local textures stay under PSVI_RENDER_HEAP_VRAM_FRACTION
+        // (VRAM_CACHE_FRACTION) of the room; later ones go to host memory
+        // (PSVI_RENDER_HEAP_VRAM_MIB fixes it).
+        if self.heap.is_some()
+            && let Some(d) = self.renderer.device.as_mut()
+        {
+            let hf = std::env::var("PSVI_RENDER_HEAP_VRAM_FRACTION")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|f| (0.0..=frac).contains(f))
+                .unwrap_or(VRAM_CACHE_FRACTION.min(frac));
+            let fixed = std::env::var("PSVI_RENDER_HEAP_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|m| m << 20);
+            d.heap.vram_budget = heap_vram_cap(d.heap.vram_bytes, usage, room, hf, fixed);
+        }
+        // The texture cache: device-local while the usage stays under
+        // PSVI_RENDER_TEXCACHE_VRAM_FRACTION (VRAM_CACHE_FRACTION) of the room, later images in
+        // host memory (PSVI_RENDER_TEXCACHE_VRAM_MIB fixes it); its images all together are
+        // held under PSVI_RENDER_TEXCACHE_MIB (default a tenth of the room, at least 256 MiB;
+        // 0 = no cap) by evicting the least recently bound ones. Run l2_cohlive2 (no cap)
+        // reached 3,120 cache images / 1.6 GiB and the headroom stop.
+        if let Some(d) = self.renderer.device.as_mut() {
+            let cf = std::env::var("PSVI_RENDER_TEXCACHE_VRAM_FRACTION")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|f| (0.0..=frac).contains(f))
+                .unwrap_or(VRAM_CACHE_FRACTION.min(frac));
+            let fixed = std::env::var("PSVI_RENDER_TEXCACHE_VRAM_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|m| m << 20);
+            d.cache.vram_budget = heap_vram_cap(d.cache.vram_bytes, usage, room, cf, fixed);
+        }
+        let fixed = std::env::var("PSVI_RENDER_TEXCACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|m| m << 20);
+        self.renderer.lower.cache_budget = texcache_budget(room, fixed);
+        let now = Instant::now();
+        self.vram_polled = now;
+        match self.vram_headroom.check(now, usage, room, frac) {
+            HeadroomVerdict::Under | HeadroomVerdict::Over | HeadroomVerdict::Paused => {}
+            HeadroomVerdict::Dip(run) => {
+                self.stats.vram_headroom_dips = self.vram_headroom.dips;
+                // Logged once: later dips are only counted (vram_headroom_dips).
+                if self.vram_headroom.dips == 1 {
+                    self.log.line(&format!(
+                        "PSVI-RENDER: VRAM was above {:.0}% of the room for {run} check(s) and came back to {} MiB (before {label}): not pausing; later dips are counted in vram_headroom_dips",
+                        frac * 100.0,
+                        usage >> 20
+                    ));
+                }
+            }
+            HeadroomVerdict::Pause => {
+                self.stats.vram_pauses = self.vram_headroom.pauses;
+                let msg = format!(
+                    "VRAM PAUSE {}: {} at {VRAM_STOP_CHECKS} checks in a row: new GPU work refused (frames keep flowing) until under {:.0}% for {VRAM_STOP_CHECKS} checks",
+                    self.vram_headroom.pauses,
+                    what(),
+                    (frac - VRAM_RESUME_GAP) * 100.0
+                );
+                self.log.line(&format!("PSVI-RENDER: {msg}"));
+                if let Some(d) = self.renderer.device.as_ref() {
+                    d.note(&msg);
+                }
+            }
+            HeadroomVerdict::Resume(d) => {
+                self.stats.vram_paused_ms += d.as_millis() as u64;
+                let msg = format!("VRAM RESUME after {:.1} s paused: {}", d.as_secs_f64(), what());
+                self.log.line(&format!("PSVI-RENDER: {msg}"));
+                if let Some(dv) = self.renderer.device.as_ref() {
+                    dv.note(&msg);
+                }
+            }
+            HeadroomVerdict::Stop => {
+                let (dips, pauses) = (self.vram_headroom.dips, self.vram_headroom.pauses);
+                self.stop(
+                    format!(
+                        "{}: own usage above {:.0}% of the largest room seen ({} MiB) for {} s ({dips} dips, {pauses} pauses before)",
+                        what(),
+                        frac * 100.0,
+                        self.vram_headroom.peak_room >> 20,
+                        self.vram_headroom.runaway.as_secs_f64()
+                    ),
+                    false,
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     fn submit(&mut self, label: &str) {
         if self.stopped.is_some() {
             return;
@@ -2254,95 +2514,8 @@ impl<'s> LiveRender<'s> {
         if self.renderer.pending() == 0 && self.pending_flip.is_none() {
             return;
         }
-        // VRAM headroom BEFORE the submit: device-local usage of this process above
-        // PSVI_RENDER_VRAM_FRACTION (0.75) of the driver's budget (VK_EXT_memory_budget: what
-        // the whole system leaves to this process) stops rendering instead of submitting. Three
-        // GPU incidents (w13-3b full reset, l2_live5a stop, l2_live5c ring timeout) all came at
-        // 11.5-12.1 GiB of usage on the 16 GiB device with the desktop beside it. It stops when
-        // that holds at VRAM_STOP_CHECKS submits in a row; a shorter dip is counted, logged once.
-        {
-            let b = self.ctx.memory_budget();
-            let (usage, budget) = (b.device_local_usage(), b.device_local_budget());
-            let frac = std::env::var("PSVI_RENDER_VRAM_FRACTION")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.75);
-            let room = vram_room(usage, budget, b.device_local_size());
-            let over = room > 0 && usage as f64 > room as f64 * frac;
-            let what = || {
-                format!(
-                    "VRAM {} MiB above {:.0}% of {} MiB (driver's budget {} MiB, heaps {} MiB; before {label})",
-                    usage >> 20,
-                    frac * 100.0,
-                    room >> 20,
-                    budget >> 20,
-                    b.device_local_size() >> 20
-                )
-            };
-            // The image heap's device-local textures stay under PSVI_RENDER_HEAP_VRAM_FRACTION
-            // (0.6) of the room; later ones go to host memory (PSVI_RENDER_HEAP_VRAM_MIB fixes it).
-            if self.heap.is_some()
-                && let Some(d) = self.renderer.device.as_mut()
-            {
-                let hf = std::env::var("PSVI_RENDER_HEAP_VRAM_FRACTION")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .filter(|f| (0.0..=frac).contains(f))
-                    .unwrap_or(0.6_f64.min(frac));
-                let fixed = std::env::var("PSVI_RENDER_HEAP_VRAM_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(|m| m << 20);
-                d.heap.vram_budget = heap_vram_cap(d.heap.vram_bytes, usage, room, hf, fixed);
-            }
-            // The texture cache: device-local while the usage stays under
-            // PSVI_RENDER_TEXCACHE_VRAM_FRACTION (0.6) of the room, later images in host
-            // memory (PSVI_RENDER_TEXCACHE_VRAM_MIB fixes it); its images all together are
-            // held under PSVI_RENDER_TEXCACHE_MIB (default a tenth of the room, at least
-            // 256 MiB; 0 = no cap) by evicting the least recently bound ones. Run l2_cohlive2
-            // (no cap) reached 3,120 cache images / 1.6 GiB and the headroom stop.
-            if let Some(d) = self.renderer.device.as_mut() {
-                let cf = std::env::var("PSVI_RENDER_TEXCACHE_VRAM_FRACTION")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .filter(|f| (0.0..=frac).contains(f))
-                    .unwrap_or(0.6_f64.min(frac));
-                let fixed = std::env::var("PSVI_RENDER_TEXCACHE_VRAM_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(|m| m << 20);
-                d.cache.vram_budget = heap_vram_cap(d.cache.vram_bytes, usage, room, cf, fixed);
-            }
-            let fixed = std::env::var("PSVI_RENDER_TEXCACHE_MIB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|m| m << 20);
-            self.renderer.lower.cache_budget = texcache_budget(room, fixed);
-            match self.vram_headroom.check(over) {
-                HeadroomVerdict::Under | HeadroomVerdict::Over => {}
-                HeadroomVerdict::Dip(run) => {
-                    self.stats.vram_headroom_dips = self.vram_headroom.dips;
-                    // Logged once: later dips are only counted (vram_headroom_dips).
-                    if self.vram_headroom.dips == 1 {
-                        self.log.line(&format!(
-                            "PSVI-RENDER: VRAM was above {:.0}% of the room for {run} check(s) and came back to {} MiB (before {label}): not stopping; later dips are counted in vram_headroom_dips",
-                            frac * 100.0,
-                            usage >> 20
-                        ));
-                    }
-                }
-                HeadroomVerdict::Stop => {
-                    let dips = self.vram_headroom.dips;
-                    self.stop(
-                        format!(
-                            "{} at {VRAM_STOP_CHECKS} checks in a row ({dips} shorter dips before)",
-                            what()
-                        ),
-                        false,
-                    );
-                    return;
-                }
-            }
+        if !self.vram_check(label) {
+            return;
         }
         let t = Instant::now();
         // Pre-submit line: the unit's guard refusals (descriptor guard, oracle guard).
@@ -2629,6 +2802,22 @@ impl<'s> LiveRender<'s> {
             self.stats.ops_fill += 1;
         }
         self.learn_module_facts(seg, &w);
+        // VRAM pause: no new GPU work while the usage is over the headroom line; the op is
+        // refused like any other (its writes are tainted, so their readers stay refused after
+        // the resume until the writes are rendered again). No submit runs meanwhile, so the
+        // gate reads the budget here.
+        if self.vram_headroom.paused() {
+            if self.vram_polled.elapsed() >= VRAM_PAUSE_POLL {
+                // A stop keeps the gate paused: this op is refused as well.
+                let _ = self.vram_check("op stream (paused)");
+            }
+            if self.vram_headroom.paused() {
+                self.stats.ops_vram_paused += 1;
+                let _ = self.renderer.lower.refuse_host(&inp, "VRAM pause".to_string());
+                self.note_writes(seg, op, false);
+                return;
+            }
+        }
         // Modules that ran over the wait probe on the GPU are not run again.
         if !self.slow_modules.is_empty()
             && let Some(id) = w
@@ -4874,7 +5063,7 @@ impl RenderSide for LiveRender<'_> {
              | flip_readback={} presented={} not_rendered={} stale={} incomplete={} partial_shown={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
              | texcache alive={} created={} retired={} mib={} invalidated={} evicted={} evicted_mib={} live_mib={} budget_mib={} vram_cap_mib={} host_mib={} host_images={} over_budget_frames={} \
              | vram_by heap={} cache={} cache_host={} frame_tex={} targets={} arena_buf={} page_table={} staging={} \
-             | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} vram_budget_mib={} stopped={}",
+             | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} vram_budget_mib={} vram_paused={} vram_pauses={} ops_vram_paused={} stopped={}",
             s.flips - ls.flips,
             s.ops_released - ls.ops_released,
             s.ops_gpu_dependent - ls.ops_gpu_dependent,
@@ -4947,6 +5136,9 @@ impl RenderSide for LiveRender<'_> {
             (rs.record_ns - lr.record_ns) as f64 / 1e6 / flips,
             self.ctx.memory_budget().device_local_usage() >> 20,
             self.ctx.memory_budget().device_local_budget() >> 20,
+            self.vram_headroom.paused(),
+            s.vram_pauses,
+            s.ops_vram_paused,
             self.stopped.as_deref().unwrap_or("no"),
         );
         let line = {
@@ -5917,36 +6109,143 @@ mod tests {
         assert_eq!(vram_room(0, 0, 0), 0);
     }
 
-    /// The VRAM headroom stop needs VRAM_STOP_CHECKS readings over the fraction in a row; a
-    /// shorter run is a dip, counted once when it ends.
+    /// On a 16 GiB card beside the desktop, the arena plus the image heap and the texture cache
+    /// (which fill the usage up to VRAM_CACHE_FRACTION of the room) plus what is allocated after
+    /// them (render targets and per-frame textures: 736 MiB in l2_texcache1) stay under 70% of
+    /// the room (the resume line), and under the pause line through a 15% budget dip.
     #[test]
-    fn vram_headroom_stops_only_when_it_persists() {
-        use HeadroomVerdict::*;
-        assert_eq!(VRAM_STOP_CHECKS, 3);
-        let mut h = VramHeadroom::default();
-        assert_eq!(h.check(false), Under);
-        // One reading over: a dip, no stop.
-        assert_eq!(h.check(true), Over);
-        assert_eq!(h.check(false), Dip(1));
-        assert_eq!(h.check(false), Under);
-        assert_eq!(h.dips, 1);
-        // Two in a row: still a dip.
-        assert_eq!(h.check(true), Over);
-        assert_eq!(h.check(true), Over);
-        assert_eq!(h.check(false), Dip(2));
-        assert_eq!(h.dips, 2);
-        // Three in a row: stop, at the third reading; the dips before do not add up to it.
-        assert_eq!(h.check(true), Over);
-        assert_eq!(h.check(true), Over);
-        assert_eq!(h.check(true), Stop);
-        assert_eq!(h.dips, 2);
-        // Readings alternating over/under never stop.
-        let mut a = VramHeadroom::default();
-        for _ in 0..100 {
-            assert_eq!(a.check(true), Over);
-            assert_eq!(a.check(false), Dip(1));
+    fn vram_sizing_leaves_the_desktop_room() {
+        const M: u64 = 1 << 20;
+        let later = 736 * M;
+        for room in [14_780 * M, 15_500 * M] {
+            let arena = psvi_backend::render::lower::arena_max_for_device(room);
+            assert!(arena <= room / 4 && arena <= 4 << 30);
+            // The arena and the page table (536 MiB) leave the heap and the cache 3 GiB under
+            // the cap (the heap held 2,966 MiB in l2_texcache1).
+            assert!(arena + 536 * M + 3_072 * M < (room as f64 * VRAM_CACHE_FRACTION) as u64);
+            let steady = (room as f64 * VRAM_CACHE_FRACTION) as u64 + later;
+            assert!((steady as f64) < room as f64 * 0.70, "{steady} of {room}");
+            assert!((steady as f64) < room as f64 * 0.85 * 0.75, "{steady} of {room}");
+            // The heap's and the cache's caps stop growth at the fraction.
+            let cap = heap_vram_cap(2_000 * M, (room as f64 * VRAM_CACHE_FRACTION) as u64, room, VRAM_CACHE_FRACTION, None);
+            assert_eq!(cap, 2_000 * M);
         }
-        assert_eq!(a.dips, 100);
+        // l2_texcache1's dip (14,780 -> 12,736 MiB) with this sizing: no pause.
+        let steady = (14_780.0 * VRAM_CACHE_FRACTION) as u64 * M + later;
+        assert!((steady as f64) < 12_736.0 * M as f64 * 0.75);
+    }
+
+    /// A VRAM pause needs VRAM_STOP_CHECKS readings over the fraction in a row; a shorter run
+    /// is a dip, counted once when it ends.
+    #[test]
+    fn vram_headroom_pauses_only_when_it_persists() {
+        use HeadroomVerdict::*;
+        const M: u64 = 1 << 20;
+        assert_eq!(VRAM_STOP_CHECKS, 3);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut h = VramHeadroom::new(Duration::from_secs(10));
+        let (lo, hi, room) = (10_000 * M, 13_000 * M, 16_000 * M);
+        assert_eq!(h.check(at(0), lo, room, 0.75), Under);
+        // One reading over: a dip, no pause.
+        assert_eq!(h.check(at(10), hi, room, 0.75), Over);
+        assert_eq!(h.check(at(20), lo, room, 0.75), Dip(1));
+        assert_eq!(h.check(at(30), lo, room, 0.75), Under);
+        // Two in a row: still a dip.
+        assert_eq!(h.check(at(40), hi, room, 0.75), Over);
+        assert_eq!(h.check(at(50), hi, room, 0.75), Over);
+        assert_eq!(h.check(at(60), lo, room, 0.75), Dip(2));
+        assert_eq!(h.dips, 2);
+        // Readings alternating over/under never pause.
+        for i in 0..100 {
+            assert_eq!(h.check(at(100 + 2 * i), hi, room, 0.75), Over);
+            assert_eq!(h.check(at(101 + 2 * i), lo, room, 0.75), Dip(1));
+        }
+        assert!(!h.paused());
+        // Three in a row: pause at the third reading.
+        assert_eq!(h.check(at(400), hi, room, 0.75), Over);
+        assert_eq!(h.check(at(410), hi, room, 0.75), Over);
+        assert_eq!(h.check(at(420), hi, room, 0.75), Pause);
+        assert!(h.paused());
+        assert_eq!(h.pauses, 1);
+    }
+
+    /// l2_texcache1: the driver's budget dipped from 14,780 to 12,736 MiB while PSVI stayed at
+    /// 10,259 MiB. The gate pauses, and resumes once the budget is back, with hysteresis and
+    /// at most one transition per second; a budget dip never stops for good.
+    #[test]
+    fn vram_headroom_resumes_after_a_budget_dip() {
+        use HeadroomVerdict::*;
+        const M: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut h = VramHeadroom::new(Duration::from_secs(10));
+        let usage = 10_259 * M;
+        assert_eq!(h.check(at(0), usage, 14_780 * M, 0.75), Under);
+        assert_eq!(h.check(at(100), usage, 12_736 * M, 0.75), Over);
+        assert_eq!(h.check(at(200), usage, 12_736 * M, 0.75), Over);
+        assert_eq!(h.check(at(300), usage, 12_736 * M, 0.75), Pause);
+        // Long in the dip: paused, never stopped (the room is below the largest seen).
+        for i in 0..300 {
+            assert_eq!(h.check(at(400 + 100 * i), usage, 12_736 * M, 0.75), Paused);
+        }
+        // Between the resume line (70%) and the pause line (75%): stays paused (hysteresis).
+        // 10,259 / 14,000 = 73%.
+        for i in 0..10 {
+            assert_eq!(h.check(at(31_000 + 100 * i), usage, 14_000 * M, 0.75), Paused);
+        }
+        // Under the resume line, but one reading over it resets the count.
+        let room = 15_000 * M; // 68%
+        assert_eq!(h.check(at(33_000), usage, room, 0.75), Paused);
+        assert_eq!(h.check(at(33_100), usage, room, 0.75), Paused);
+        assert_eq!(h.check(at(33_200), usage, 14_000 * M, 0.75), Paused);
+        assert_eq!(h.check(at(33_300), usage, room, 0.75), Paused);
+        assert_eq!(h.check(at(33_400), usage, room, 0.75), Paused);
+        assert_eq!(h.check(at(33_500), usage, room, 0.75), Resume(Duration::from_millis(33_200)));
+        assert!(!h.paused());
+        // Over again right after the resume: no pause within the dwell time (1 s) ...
+        assert_eq!(h.check(at(33_600), usage, 12_736 * M, 0.75), Over);
+        assert_eq!(h.check(at(33_700), usage, 12_736 * M, 0.75), Over);
+        assert_eq!(h.check(at(33_800), usage, 12_736 * M, 0.75), Over);
+        assert_eq!(h.check(at(34_400), usage, 12_736 * M, 0.75), Over);
+        // ... then the pause.
+        assert_eq!(h.check(at(34_500), usage, 12_736 * M, 0.75), Pause);
+        assert_eq!(h.pauses, 2);
+        // And no resume within a second of that pause, however low the usage.
+        assert_eq!(h.check(at(34_600), M, room, 0.75), Paused);
+        assert_eq!(h.check(at(34_700), M, room, 0.75), Paused);
+        assert_eq!(h.check(at(34_800), M, room, 0.75), Paused);
+        assert_eq!(h.check(at(35_400), M, room, 0.75), Paused);
+        assert!(matches!(h.check(at(35_500), M, room, 0.75), Resume(_)));
+    }
+
+    /// Runaway growth: the process's own usage over the fraction of the largest room seen for
+    /// the runaway time stops for good, paused or not; a shorter excursion does not.
+    #[test]
+    fn vram_headroom_stops_on_runaway_growth() {
+        use HeadroomVerdict::*;
+        const M: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let room = 15_000 * M;
+        let mut h = VramHeadroom::new(Duration::from_secs(10));
+        assert_eq!(h.check(at(0), 9_000 * M, room, 0.75), Under);
+        // 12,000 of 15,000 MiB: over the fraction of the largest room (no budget dip).
+        assert_eq!(h.check(at(100), 12_000 * M, room, 0.75), Over);
+        assert_eq!(h.check(at(200), 12_000 * M, room, 0.75), Over);
+        assert_eq!(h.check(at(300), 12_000 * M, room, 0.75), Pause);
+        assert_eq!(h.check(at(9_000), 12_000 * M, room, 0.75), Paused);
+        // Back under the line of the largest room for a moment: the runaway clock restarts.
+        assert_eq!(h.check(at(9_100), 11_000 * M, room, 0.75), Paused);
+        assert_eq!(h.check(at(9_200), 12_000 * M, room, 0.75), Paused);
+        assert_eq!(h.check(at(19_100), 12_000 * M, room, 0.75), Paused);
+        assert_eq!(h.check(at(19_200), 12_000 * M, room, 0.75), Stop);
+        // Runaway time 0 stops at the first reading over the largest room's line.
+        let mut z = VramHeadroom::new(Duration::ZERO);
+        assert_eq!(z.check(at(0), 12_000 * M, room, 0.75), Stop);
+        // Nothing known yet: nothing happens.
+        let mut n = VramHeadroom::new(Duration::ZERO);
+        assert_eq!(n.check(at(0), 0, 0, 0.75), Under);
     }
 
     #[test]
