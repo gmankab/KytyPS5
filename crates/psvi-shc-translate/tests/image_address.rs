@@ -120,3 +120,46 @@ fn load_mip_and_store_layout() {
     assert_eq!(coords.len(), 3);
     assert!(lod.is_none());
 }
+
+/// shc-image-d16: MIMG with the d16 bit packs texel data two 16-bit lanes per VGPR dword
+/// (ResultVector, spirvEmitterImage.cpp:228-282; StoreTexel :606-679): reads emit PackImageD16
+/// and whole-dword extracts instead of per-component writes, stores widen each lane through
+/// UnpackImageD16. No "image D16 data not packed" gap.
+#[test]
+fn d16_image_data_packs_and_unpacks() {
+    let d16mimg = |opcode: u32, dim: u32, dmask: u32, vaddr: u32, vdata: u32| {
+        [(0x3c << 26) | (opcode << 18) | (dmask << 8) | (dim << 3), (1 << 31) | (1 << 21) | (2 << 16) | (vdata << 8) | vaddr]
+    };
+    // image_sample d16, dmask 0b0111 (3 components -> 2 packed dwords)
+    let mut code = setup(10, 4);
+    code.extend(d16mimg(0x20, 1, 0x7, 10, 4));
+    let ir = translate(&code);
+    assert!(!ir.gaps.iter().any(|g| g.contains("D16")), "no D16 gap: {:?}", ir.gaps);
+    let pack = find(&ir, |op| matches!(op, IrOp::PackImageD16 { .. }));
+    let IrOp::PackImageD16 { dmask, component_count, .. } = pack else { unreachable!() };
+    assert_eq!(dmask, 0x7);
+    assert_eq!(component_count, 3);
+    // two packed dwords extracted from the pack result and written
+    let pack_id = ir.blocks.iter().flat_map(|b| b.insts.iter()).find(|i| matches!(i.op, IrOp::PackImageD16 { .. })).map(|i| i.id).unwrap();
+    let extracts = ir.blocks.iter().flat_map(|b| b.insts.iter()).filter(|i| matches!(i.op, IrOp::ExtractElement { composite, .. } if composite == pack_id)).count();
+    assert_eq!(extracts, 2, "two packed output dwords");
+    // a plain sample keeps the wide lane writes
+    let mut code = setup(10, 4);
+    code.extend(mimg(0x20, 1, 0x7, 10, 4));
+    let ir = translate(&code);
+    assert!(ir.blocks.iter().flat_map(|b| b.insts.iter()).all(|i| !matches!(i.op, IrOp::PackImageD16 { .. })));
+    // image_store d16, dmask 0b1111 (4 components from 2 packed dwords): four lane widens,
+    // the first two from the low and high halves of the first dword
+    let mut code = setup(10, 4);
+    code.extend(d16mimg(0x08, 1, 0xf, 10, 4));
+    let ir = translate(&code);
+    assert!(!ir.gaps.iter().any(|g| g.contains("D16")), "no D16 gap: {:?}", ir.gaps);
+    let mut lanes: Vec<u8> = ir.blocks.iter().flat_map(|b| b.insts.iter()).filter_map(|i| {
+        if let IrOp::UnpackImageD16 { lane, .. } = i.op { Some(lane) } else { None }
+    }).collect();
+    lanes.sort_unstable();
+    assert_eq!(lanes, vec![0, 0, 1, 1], "two components per packed dword");
+    let store = find(&ir, |op| matches!(op, IrOp::ImageStore { .. }));
+    let IrOp::ImageStore { values, .. } = store else { unreachable!() };
+    assert_eq!(values.len(), 4, "one widened value per texel component");
+}

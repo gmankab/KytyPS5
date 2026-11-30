@@ -45,13 +45,6 @@ pub(crate) const fn spatial_components(d: ImageDimension) -> u32 {
 }
 
 impl Translator<'_> {
-    /// Gaps every MIMG instruction can carry.
-    fn mimg_gaps(&mut self, inst: &Instruction) {
-        if inst.data_bits == 16 {
-            self.ir.gaps.insert("image D16 data not packed".into());
-        }
-    }
-
     /// The VGPR holding address dword `d` (NSA: the listed registers).
     fn mimg_address_vgpr(inst: &Instruction, d: u32) -> u32 {
         if inst.image_nsa_dwords > 0 && d > 0 {
@@ -84,7 +77,6 @@ impl Translator<'_> {
     /// Operands of a sample / gather / LOD query (Layout, spirvEmitterImage.cpp:68-85).
     pub(crate) fn mimg_sample_address(&mut self, inst: &Instruction) -> MimgAddress {
         let flags = inst.image_sample_flags;
-        self.mimg_gaps(inst);
         // UNNORMALIZED is decoded but not used by the reference's emitter, CD samples as a
         // derivative sample (spirvEmitterImage.cpp Layout :68-85): neither is a gap
         if flags & (f::LOD_CLAMP | f::ADJUST | f::GATHER_HORIZONTAL) != 0 {
@@ -133,7 +125,6 @@ impl Translator<'_> {
     /// image after them) and the mip of the *_MIP forms (CoordU32/LodU32, :181-203).
     pub(crate) fn mimg_texel_address(&mut self, inst: &Instruction, mip: bool) -> MimgAddress {
         let dim = inst.image_dimension;
-        self.mimg_gaps(inst);
         let mut n = coordinate_components(dim);
         if matches!(dim, ImageDimension::Dim2DMsaa | ImageDimension::Dim2DMsaaArray) {
             n += 1;
