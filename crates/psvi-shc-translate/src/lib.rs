@@ -2636,6 +2636,7 @@ impl Translator<'_> {
             | Opcode::SDcacheInv
             | Opcode::SEndpgm
             | Opcode::SBranch
+            | Opcode::SSetpcB64
             | Opcode::SCbranchScc0
             | Opcode::SCbranchScc1
             | Opcode::SCbranchVccz
@@ -2677,8 +2678,9 @@ impl Translator<'_> {
                 );
                 Ok(())
             }
-            // S_GETPC_B64 / S_SETREG_B32
-            Opcode::SGetpcB64 => {
+            // S_GETPC_B64; S_SWAPPC_B64 stores the same return PC to its destination pair
+            // (Scalar.cpp:14 lowers SWAPPC as GETPC)
+            Opcode::SGetpcB64 | Opcode::SSwappcB64 => {
                 let pc_lo = self.const_u32(inst.pc.wrapping_add(inst.word_count * 4));
                 self.write_operand(&inst.dst, pc_lo);
                 if inst.dst.kind == OperandKind::Sgpr {
