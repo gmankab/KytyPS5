@@ -3919,6 +3919,7 @@ impl RenderSide for LiveRender<'_> {
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
              | guard zeroed={} clamped={} oor={} max_launch={} mesh_groups={} \
              | flip_readback={} presented={} not_rendered={} stale={} incomplete={} partial_shown={} unknown_buf={} shots={} dcc_checked={} dcc_cleared={} \
+             | texcache alive={} created={} retired={} mib={} \
              | ms/flip resolve={:.2} lower={:.2} flush={:.2} plan={:.2} record={:.2} vram_mib={} vram_budget_mib={} stopped={}",
             s.flips - ls.flips,
             s.ops_released - ls.ops_released,
@@ -3960,6 +3961,13 @@ impl RenderSide for LiveRender<'_> {
             s.screenshots,
             self.renderer.lower.dcc_checked,
             self.renderer.lower.dcc_cleared,
+            self.renderer.lower.cache_images_alive(),
+            self.renderer.lower.cache_stats.created,
+            self.renderer.lower.cache_stats.retired,
+            self.renderer
+                .device
+                .as_ref()
+                .map_or(0, |d| (d.cache.vram_bytes + d.cache.host_bytes) >> 20),
             (s.resolve_ns - ls.resolve_ns) as f64 / 1e6 / flips,
             (s.lower_ns - ls.lower_ns) as f64 / 1e6 / flips,
             (s.flush_ns - ls.flush_ns) as f64 / 1e6 / flips,

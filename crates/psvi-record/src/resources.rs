@@ -123,6 +123,12 @@ impl ResourceTable {
         }
         self.views[i] = Some(e);
     }
+    /// Clears view slot `id` (its view was destroyed): a later use of the id finds no view.
+    pub fn remove_view(&mut self, id: u32) {
+        if let Some(s) = self.views.get_mut(id as usize) {
+            *s = None;
+        }
+    }
     pub fn set_sampler(&mut self, id: u32, s: vk::Sampler) {
         let i = id as usize;
         if i >= self.samplers.len() {

@@ -656,6 +656,20 @@ impl<'c> DeviceHalf<'c> {
         // pre-submit line naming its caps.
         let mut guard_buf: Option<(Buffer, u32)> = None;
         let mut guard_note: Option<String> = None;
+        // ---- texture cache: images invalidated while an earlier unit was open ----
+        // No op of this unit binds them (lowering hands them over one unit late); earlier units'
+        // GPU work keeps them alive through the deferred destruction. Their view ids are cleared
+        // so nothing binds a destroyed view.
+        if !unit.needs.cache_retired_images.is_empty() || !unit.needs.cache_retired_views.is_empty() {
+            self.cache.retire(
+                &low.cache,
+                &unit.needs.cache_retired_images,
+                &unit.needs.cache_retired_views,
+            );
+            for &v in &unit.needs.cache_retired_views {
+                self.res.remove_view(super::lower::CACHE_VIEW0 + v as u32);
+            }
+        }
         // ---- frame resources ----
         // Per-frame arena: one buffer per frame. Persistent arena (class B guest copies kept
         // across frames): one buffer; the frame region of this frame's parity is rewritten only

@@ -344,6 +344,12 @@ pub struct UnitNeeds {
     pub new_samplers: std::ops::Range<usize>,
     /// Texture ids of the previous frame retired at the start of this unit.
     pub retired_images: Vec<u32>,
+    /// Texture-cache images / views (indices into [`Lowering::cache`]) whose guest memory
+    /// changed while an earlier unit was open: no op of this unit binds them, so the device half
+    /// destroys them before it runs (in-flight work of earlier units keeps them alive through
+    /// the deferred destruction).
+    pub cache_retired_images: Vec<usize>,
+    pub cache_retired_views: Vec<usize>,
     /// Guard slots used by the unit and their jobs (device addresses filled at device time).
     pub guard: Vec<GuardUse>,
     /// First arena word of the guard's source binding (job source words are relative to it).
@@ -670,6 +676,11 @@ pub struct Lowering {
     pub(crate) cache_images_made: usize,
     pub(crate) cache_views_made: usize,
     pub cache_stats: CacheStats,
+    /// Cache images invalidated while the open unit is being prepared (its ops may bind them):
+    /// destroyed at the unit after the next built one.
+    cache_retire_open: super::tex::Retired,
+    /// Cache images invalidated while the last built unit was open: destroyed at the next unit.
+    cache_retire_ready: super::tex::Retired,
     /// Guest buffers written by rendered ops of the frame: address -> (unit, max bytes) (DCC
     /// metadata writers).
     written: HashMap<u64, (u64, u64)>,
@@ -930,6 +941,8 @@ pub struct CacheStats {
     pub lookups: u64,
     pub created: u64,
     pub invalidated: u64,
+    /// Invalidated images handed to a unit for destruction ([`UnitNeeds::cache_retired_images`]).
+    pub retired: u64,
 }
 
 /// A position in the open unit ([`Lowering::mark`]).
@@ -986,6 +999,8 @@ impl Lowering {
             cache_images_made: 0,
             cache_views_made: 0,
             cache_stats: CacheStats::default(),
+            cache_retire_open: Default::default(),
+            cache_retire_ready: Default::default(),
             written: HashMap::new(),
             seeded: HashMap::new(),
             dcc_cleared: 0,
@@ -1218,7 +1233,7 @@ impl Lowering {
     /// memory's (the CPU wrote last), so they no longer depend on a refused producer (a rendered
     /// producer's bytes there are replaced the same way). The frame's own taint stays.
     pub fn memory_changed(&mut self, lo: u64, hi: u64) {
-        self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
+        self.invalidate_cache(lo, hi);
         self.arena.memory_changed(lo, hi);
         if !self.carried.ranges.is_empty() {
             self.carry_stats.healed_cpu_bytes += self.carried.remove_range(lo, hi);
@@ -1311,7 +1326,22 @@ impl Lowering {
     /// Guest memory `[lo, hi)` now holds bytes read back from the arena (deferred resolve):
     /// cached textures over it are read again; the arena already holds the bytes.
     pub fn gpu_bytes_in_guest(&mut self, lo: u64, hi: u64) {
-        self.cache_stats.invalidated += self.cache.invalidate(lo, hi) as u64;
+        self.invalidate_cache(lo, hi);
+    }
+
+    /// Texture-cache images over `[lo, hi)` are read again at their next binding; the old ones
+    /// are queued for destruction once no unit still to run binds them (the open unit's ops
+    /// may: they go at the unit after it).
+    fn invalidate_cache(&mut self, lo: u64, hi: u64) {
+        let mut r = self.cache.invalidate(lo, hi);
+        self.cache_stats.invalidated += r.images.len() as u64;
+        self.cache_retire_open.append(&mut r);
+    }
+
+    /// Texture-cache images alive: created and not handed to the device half for destruction
+    /// (invalidated ones still bound by an open or built unit included).
+    pub fn cache_images_alive(&self) -> usize {
+        self.cache.images.len() - self.cache.released_count()
     }
 
     /// Texture addresses some op binds directly (heap rank 1).
@@ -2611,6 +2641,21 @@ impl Lowering {
             push_op(pi, ri, OpKind::Retire { res: id }, &[], RecOp::None);
             needs.retired_images.push(id);
         }
+        // Texture-cache images invalidated while the previous unit was open (that unit ran;
+        // this one's ops were prepared after the invalidation, so none binds them). The ones
+        // invalidated while this unit was open wait for the next unit. Cache images are bound
+        // as views outside the plan (read-only layouts), so no plan op retires them.
+        let ready = std::mem::replace(
+            &mut self.cache_retire_ready,
+            std::mem::take(&mut self.cache_retire_open),
+        );
+        for i in ready.images {
+            if self.cache.release(i) {
+                needs.cache_retired_images.push(i);
+                self.cache_stats.retired += 1;
+            }
+        }
+        needs.cache_retired_views = ready.views;
         // Targets unused for too long (slots stay; their ids are freed for later targets).
         // A target still sampled by this frame's textures or the image heap stays alive.
         let frame = self.frame.unwrap_or(0);
@@ -5002,5 +5047,48 @@ mod tests {
         l.arena.put(&vec![0u8; 15 << 16]);
         let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
         assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("frame region full")), "{r:?}");
+    }
+
+    /// Texture-cache images invalidated while a unit is open are handed to the unit after the
+    /// next built one (the open unit's ops may bind them), each once; the re-created image of
+    /// the same surface is a new index retired on its own invalidation.
+    #[test]
+    fn invalidated_cache_images_retire_one_unit_late() {
+        use super::super::tex::tests::{Zeros, req};
+        let n = &super::super::NoSeeds;
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let r = req(0x10_0000, 40, 10);
+        let bind = |l: &mut Lowering| {
+            let v = l.cache.image(&r, &mut l.arena, &Zeros, &[], &[], n).unwrap();
+            (l.cache.views[v].image, v)
+        };
+        let mut u = Unit::default();
+        // Unit 1: bind, then the CPU writes the texture.
+        let (i0, v0) = bind(&mut l);
+        l.memory_changed(0x10_0000, 0x10_0040);
+        assert_eq!(l.cache_stats.invalidated, 1);
+        let (i1, v1) = bind(&mut l);
+        assert_ne!((i1, v1), (i0, v0));
+        l.build_unit(n, &mut u);
+        assert!(u.needs.cache_retired_images.is_empty() && u.needs.cache_retired_views.is_empty());
+        assert_eq!(l.cache_images_alive(), 2);
+        // Unit 2: the old image goes; the new one is invalidated while this unit is open.
+        l.memory_changed(0x10_0000, 0x10_0040);
+        l.build_unit(n, &mut u);
+        assert_eq!(u.needs.cache_retired_images, vec![i0]);
+        assert_eq!(u.needs.cache_retired_views, vec![v0]);
+        assert!(l.cache.is_released(i0) && !l.cache.is_released(i1));
+        assert_eq!((l.cache_stats.retired, l.cache_images_alive()), (1, 1));
+        // Unit 3: the second image goes; unit 4: nothing left.
+        l.build_unit(n, &mut u);
+        assert_eq!(u.needs.cache_retired_images, vec![i1]);
+        assert_eq!(u.needs.cache_retired_views, vec![v1]);
+        assert_eq!((l.cache_stats.retired, l.cache_images_alive()), (2, 0));
+        l.build_unit(n, &mut u);
+        assert!(u.needs.cache_retired_images.is_empty());
+        // GPU bytes read back over the texture invalidate the same way (nothing cached now).
+        l.gpu_bytes_in_guest(0x10_0000, 0x10_0040);
+        assert_eq!(l.cache_stats.invalidated, 2);
     }
 }
