@@ -1453,11 +1453,37 @@ impl Translator<'_> {
         }
     }
 
+    /// An operand's raw bits for a 16-bit read (reference `Read16LaneBits`, Translate.cpp:546-556):
+    /// an inline float constant is encoded at the operand's 16-bit width (f16 bits in the low
+    /// word, 1/(2*pi) as 0x3118) before OP_SEL or SDWA selects a lane; anything else is read as
+    /// its 32 bits.
+    fn read_16bit_source(&mut self, op: &Operand) -> ValueId {
+        if op.kind == OperandKind::FloatInlineConstant {
+            let v = op.value;
+            let bits = if v == 0x3e22_f983 {
+                0x3118
+            } else {
+                ((v >> 16) & 0x8000) | ((((v >> 23) & 0xff).wrapping_sub(112)) << 10)
+            };
+            return self.const_u32(bits);
+        }
+        self.read_u32(op)
+    }
+
+    /// A source of the scalar f16 ALU group: 16-bit (inline floats f16-encoded) except a
+    /// V_MAD_MIX source whose OP_SEL_HI selects f32 (reference `ReadMixF32`, Translate.cpp:521-530).
+    fn read_f16_source(&mut self, op: &Operand, opcode: Opcode) -> ValueId {
+        if matches!(opcode, Opcode::VMadMixloF16 | Opcode::VMadMixhiF16) && !op.op_sel_hi {
+            return self.read_u32(op);
+        }
+        self.read_16bit_source(op)
+    }
+
     /// The operand's selected 16-bit lane as 32 bits, sign- or zero-extended (reference
     /// `ReadU16AsU32`/`ReadU16LaneAsU32`, Translate.cpp:363-400): byte lanes for SDWA
     /// selectors 0-3, the high word for selector 5 or an OP_SEL source, else the low word.
     fn read_u16_lane(&mut self, op: &Operand, sign: bool) -> ValueId {
-        let raw = self.read_u32(op);
+        let raw = self.read_16bit_source(op);
         let bb = self.cur_bb;
         let (off, width) = if op.sdwa_sel <= 3 {
             (op.sdwa_sel * 8, 8)
@@ -1479,7 +1505,7 @@ impl Translator<'_> {
     /// for OP_SEL sources, with the operand's negate/absolute modifiers applied.
     fn read_f16_lane(&mut self, op: &Operand, high: bool) -> ValueId {
         let bb = self.cur_bb;
-        let raw = self.read_u32(op);
+        let raw = self.read_16bit_source(op);
         let mut f = if high {
             self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Hi(raw))
         } else {
@@ -2210,7 +2236,7 @@ impl Translator<'_> {
 
     fn read_pk_f16(&mut self, op: &Operand) -> (ValueId, ValueId) {
         let bb = self.cur_bb;
-        let raw = self.read_u32(op);
+        let raw = self.read_16bit_source(op);
         let lo_raw = self
             .ir
             .emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(raw));
@@ -2230,7 +2256,7 @@ impl Translator<'_> {
 
     fn read_pk_16(&mut self, op: &Operand, signed: bool) -> (ValueId, ValueId) {
         let bb = self.cur_bb;
-        let raw = self.read_u32(op);
+        let raw = self.read_16bit_source(op);
         let zero = self.zero_u32;
         let sixteen = self.const_u32(16);
         let lo_raw = self.ir.emit(
@@ -3008,8 +3034,8 @@ impl Translator<'_> {
             | Opcode::VFmaF16
             | Opcode::VMadMixloF16
             | Opcode::VMadMixhiF16 => {
-                let ra = self.read_u32(&inst.src0);
-                let rb = self.read_u32(&inst.src1);
+                let ra = self.read_f16_source(&inst.src0, inst.opcode);
+                let rb = self.read_f16_source(&inst.src1, inst.opcode);
                 let a = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(ra));
                 let b = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(rb));
                 let mut res = match inst.opcode {
@@ -3020,7 +3046,7 @@ impl Translator<'_> {
                     Opcode::VMinF16 => self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FMin(a, b)),
                     Opcode::VMaxF16 => self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FMax(a, b)),
                     _ => {
-                        let rc = self.read_u32(&inst.src2);
+                        let rc = self.read_f16_source(&inst.src2, inst.opcode);
                         let c = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(rc));
                         self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a, b, c))
                     }
@@ -3232,7 +3258,7 @@ impl Translator<'_> {
             | Opcode::VTruncF16
             | Opcode::VRndneF16
             | Opcode::VFractF16 => {
-                let raw = self.read_u32(&inst.src0);
+                let raw = self.read_16bit_source(&inst.src0);
                 let a = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(raw));
                 let res = self.ir.emit(
                     bb,
@@ -3498,8 +3524,8 @@ impl Translator<'_> {
             }
             // V_PACK_B32_F16 / V_MUL_LO_U16 / BUFFER_LOAD/STORE_FORMAT_D16_*
             Opcode::VPackB32F16 => {
-                let ra = self.read_u32(&inst.src0);
-                let rb = self.read_u32(&inst.src1);
+                let ra = self.read_16bit_source(&inst.src0);
+                let rb = self.read_16bit_source(&inst.src1);
                 let m16 = self.const_u32(0xffff);
                 let c16 = self.const_u32(16);
                 let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(ra, m16));
@@ -3509,8 +3535,8 @@ impl Translator<'_> {
                 Ok(())
             }
             Opcode::VMulLoU16 => {
-                let a = self.read_u32(&inst.src0);
-                let b = self.read_u32(&inst.src1);
+                let a = self.read_16bit_source(&inst.src0);
+                let b = self.read_16bit_source(&inst.src1);
                 let m16 = self.const_u32(0xffff);
                 let a16 = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(a, m16));
                 let b16 = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(b, m16));
@@ -3520,9 +3546,9 @@ impl Translator<'_> {
                 Ok(())
             }
             Opcode::VMin3F16 | Opcode::VMax3F16 | Opcode::VMed3F16 => {
-                let ra = self.read_u32(&inst.src0);
-                let rb = self.read_u32(&inst.src1);
-                let rc = self.read_u32(&inst.src2);
+                let ra = self.read_16bit_source(&inst.src0);
+                let rb = self.read_16bit_source(&inst.src1);
+                let rc = self.read_16bit_source(&inst.src2);
                 let a = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(ra));
                 let b = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(rb));
                 let c = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(rc));
@@ -5466,7 +5492,7 @@ impl Translator<'_> {
                 Ok(())
             }
             Opcode::VCvtF32F16 => {
-                let a = self.read_u32(&inst.src0);
+                let a = self.read_16bit_source(&inst.src0);
                 let r = self
                     .ir
                     .emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(a));
@@ -6051,14 +6077,15 @@ impl Translator<'_> {
             Opcode::VCmpClassF32 | Opcode::VCmpxClassF32 | Opcode::VCmpClassF16 | Opcode::VCmpxClassF16 => {
                 // Compare.cpp:80-87 + EmitClassMaskBits: every class bit of the mask is tested
                 let half = matches!(inst.opcode, Opcode::VCmpClassF16 | Opcode::VCmpxClassF16);
-                let raw = self.read_u32(&inst.src0);
+                // the F16 forms read both sources as 16-bit lanes (Read16LaneBits, Compare.cpp:81-83)
+                let raw = if half { self.read_16bit_source(&inst.src0) } else { self.read_u32(&inst.src0) };
                 let bits = if half {
                     let m = self.const_u32(0xffff);
                     self.emit_u32(IrOp::BitAnd(raw, m))
                 } else {
                     raw
                 };
-                let mask = self.read_u32(&inst.src1);
+                let mask = if half { self.read_16bit_source(&inst.src1) } else { self.read_u32(&inst.src1) };
                 let c = self.class_mask(bits, mask, half);
                 if matches!(inst.opcode, Opcode::VCmpClassF32 | Opcode::VCmpClassF16) {
                     self.write_vector_mask(&inst.dst, c);
