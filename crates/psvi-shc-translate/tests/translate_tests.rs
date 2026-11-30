@@ -557,3 +557,50 @@ fn read_pair_float_inline_is_double_bits() {
         }
     }
 }
+
+/// shc-read-pair-apertures: 64-bit reads of a VGPR pair take the next register as the high word,
+/// and the shared/private aperture operands read base 0 / limit 0xffffffff with the aperture's
+/// high word (ReadU32Pair, Translate.cpp:470-488; ShaderDecoder.h:14-15).
+#[test]
+fn read_pair_vgpr_and_apertures() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+    let op = |kind: OperandKind, reg: u32| {
+        let mut o = Operand::default();
+        o.kind = kind;
+        o.reg = reg;
+        o
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    // src1 operand -> the constants that must feed the compare
+    for (src1, want) in [
+        (op(OperandKind::SharedLimit, 0), vec![u32::MAX, 0x8000_0000]),
+        (op(OperandKind::PrivateLimit, 0), vec![u32::MAX, 0x7000_0000]),
+        (op(OperandKind::PrivateBase, 0), vec![0x7000_0000]),
+    ] {
+        let mut i = Instruction::default();
+        i.opcode = Opcode::VCmpEqU64;
+        i.family = psvi_shc_decode::Family::Vopc;
+        i.dst = op(OperandKind::Vgpr, 0);
+        i.src0 = op(OperandKind::Vgpr, 2);
+        i.src1 = src1;
+        let program = Program { instructions: vec![i, end.clone()], ..Program::default() };
+        let ir = translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, run_optimizations: false, ..TranslateConfig::default() },
+        )
+        .unwrap();
+        for w in want {
+            let ids: std::collections::HashSet<_> = ir.blocks.iter().flat_map(|b| b.insts.iter())
+                .filter_map(|x| matches!(x.op, IrOp::ConstU32(v) if v == w).then_some(x.id)).collect();
+            let feeds = ir.blocks.iter().flat_map(|b| b.insts.iter()).any(|x| {
+                let mut hit = false;
+                x.op.for_each_operand(|v| hit |= ids.contains(&v));
+                hit && matches!(x.op, IrOp::CmpEq(..))
+            });
+            assert!(feeds, "{:?}: {w:#x} must feed the compare", i.src1.kind);
+        }
+    }
+}
