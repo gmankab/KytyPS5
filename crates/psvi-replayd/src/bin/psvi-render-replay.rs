@@ -2235,6 +2235,20 @@ fn main() -> ExitCode {
                     hex(seg.words.get(a..a + n).unwrap_or(&[])),
                     srt_all.get(&(ord, u32::from(sb.slot))).map_or("-".into(), |r| hex(&r.flat))
                 );
+                // The stage's user data and buffer bindings (V# and resolved range), for
+                // following a shader's own reads by hand.
+                let view = psvi_record::bind::StageView::of(seg, sb);
+                println!(
+                    "  op-info {ord}: slot {} user data [{}]",
+                    sb.slot,
+                    view.user_data.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ")
+                );
+                for (bi, bb) in view.buffers.iter().enumerate() {
+                    println!(
+                        "  op-info {ord}: slot {} buffer {bi}: v# {:08x?} {:#x}+{:#x}",
+                        sb.slot, bb.vsharp, bb.range.address, bb.range.bytes
+                    );
+                }
             }
         }
     }
