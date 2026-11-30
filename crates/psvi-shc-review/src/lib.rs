@@ -760,13 +760,13 @@ mod tests {
             bb,
             IrType::U32,
             Uniformity::Varying,
-            IrOp::BufferLoadFormat { buffer: b8, byte_address: zero, components: 1, typed_format: 0 },
+            IrOp::BufferLoadFormat { buffer: b8, byte_address: zero, components: 1, typed_format: 0, data_bits: 32, component_count: 1 },
         );
         ir.emit(
             bb,
             IrType::U32,
             Uniformity::Varying,
-            IrOp::BufferLoadFormat { buffer: b16, byte_address: zero, components: 1, typed_format: 0 },
+            IrOp::BufferLoadFormat { buffer: b16, byte_address: zero, components: 1, typed_format: 0, data_bits: 32, component_count: 1 },
         );
         ir.emit(
             bb,
