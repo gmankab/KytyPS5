@@ -203,6 +203,31 @@ pub fn cases() -> Vec<Case> {
                 .want(Expect::Vgpr(10, want, Cmp::Exact)),
         );
     }
+    // ds_bpermute_b32 offset:N adds N to the byte address before the lane index
+    // (frontend/translate/Memory.cpp:911-916; EmitBpermuteU32 spirvEmitterMemory.cpp:2446-2457)
+    {
+        let addr: Vec<u32> = (0..LANES as u32).map(|l| ((l * 7 + 3) % 64) * 4).collect();
+        let exec = 0xffff_fff0_ffff_ffffu64;
+        for off in [8u32, 132] {
+            let want: Vec<u32> = (0..LANES)
+                .map(|l| {
+                    if exec >> l & 1 == 0 {
+                        return 0;
+                    }
+                    let t = (l & !31) | (((addr[l] + off) >> 2) & 31) as usize;
+                    if exec >> t & 1 != 0 { src[t] } else { 0 }
+                })
+                .collect();
+            v.push(
+                Case::new(format!("ds_bpermute_b32 offset:{off}"), Class::CrossLane, "DsBpermuteB32", "frontend/translate/Memory.cpp:911-916; backend/spirv/spirvEmitterMemory.cpp:2446-2457")
+                    .asm_s(vec![format!("ds_bpermute_b32 v10, v2, v1 offset:{off}")])
+                    .vin(1, src.clone())
+                    .vin(2, addr.clone())
+                    .exec(exec)
+                    .want(Expect::Vgpr(10, want, Cmp::Exact)),
+            );
+        }
+    }
     // ds_swizzle_b32 (frontend/translate/Memory.cpp:864-868; EmitSwizzleU32
     // backend/spirv/spirvEmitterMemory.cpp:2391-2398; target lane EmitDsSwizzleTargetLane
     // spirvEmitterMemoryHelpers.cpp:929-982; read as :49-63, inactive source -> 0)
