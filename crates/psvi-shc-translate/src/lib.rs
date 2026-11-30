@@ -3237,74 +3237,6 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
-            Opcode::BufferLoadFormatD16X
-            | Opcode::BufferLoadFormatD16HiX
-            | Opcode::BufferLoadFormatD16Xy
-            | Opcode::BufferLoadFormatD16Xyz
-            | Opcode::BufferLoadFormatD16Xyzw => {
-                self.ir.gaps.insert("D16 formatted buffer access (16-bit format conversion not lowered)".into());
-                let source = self.resolve_resource_source(inst.src1.reg, 4);
-                let buf = self.ir.resources.get_or_insert_buffer(
-                    source,
-                    AccessFlags::READ,
-                    false,
-                    true,
-                );
-                let base_off = self.compute_mubuf_dword_offset(inst, buf);
-                let dwords = inst.data_dwords.max(1);
-                for i in 0..dwords {
-                    let off = if i == 0 {
-                        base_off
-                    } else {
-                        let ic = self.const_u32(i);
-                        self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(base_off, ic))
-                    };
-                    let v = self.ir.emit(
-                        bb,
-                        IrType::U32,
-                        Uniformity::Varying,
-                        IrOp::BufferLoad {
-                            buffer: buf,
-                            dword_offset: off,
-                            count: 1,
-                            unchecked_bounds: false,
-                        },
-                    );
-                    self.set_vgpr(inst.dst.reg + i, v);
-                }
-                Ok(())
-            }
-            Opcode::BufferStoreFormatD16X
-            | Opcode::BufferStoreFormatD16HiX
-            | Opcode::BufferStoreFormatD16Xy
-            | Opcode::BufferStoreFormatD16Xyz
-            | Opcode::BufferStoreFormatD16Xyzw => {
-                self.ir.gaps.insert("D16 formatted buffer access (16-bit format conversion not lowered)".into());
-                let source = self.resolve_resource_source(inst.src1.reg, 4);
-                let buf = self.ir.resources.get_or_insert_buffer(
-                    source,
-                    AccessFlags::WRITE,
-                    false,
-                    true,
-                );
-                let off = self.compute_mubuf_dword_offset(inst, buf);
-                let dwords = inst.data_dwords.max(1);
-                let mut vals = Vec::with_capacity(dwords as usize);
-                for i in 0..dwords {
-                    vals.push(self.read_vgpr(inst.dst.reg + i));
-                }
-                self.ir.emit(
-                    bb,
-                    IrType::Void,
-                    Uniformity::Varying,
-                    IrOp::BufferStore {
-                        buffer: buf,
-                        dword_offset: off,
-                        values: vals,
-                    },
-                );
-                Ok(())
-            }
             Opcode::VMin3F16 | Opcode::VMax3F16 | Opcode::VMed3F16 => {
                 let ra = self.read_u32(&inst.src0);
                 let rb = self.read_u32(&inst.src1);
@@ -5845,6 +5777,11 @@ impl Translator<'_> {
             | Opcode::BufferLoadFormatXy
             | Opcode::BufferLoadFormatXyz
             | Opcode::BufferLoadFormatXyzw
+            | Opcode::BufferLoadFormatD16X
+            | Opcode::BufferLoadFormatD16HiX
+            | Opcode::BufferLoadFormatD16Xy
+            | Opcode::BufferLoadFormatD16Xyz
+            | Opcode::BufferLoadFormatD16Xyzw
             | Opcode::TbufferLoadFormatX
             | Opcode::TbufferLoadFormatXy
             | Opcode::TbufferLoadFormatXyz
@@ -5861,18 +5798,39 @@ impl Translator<'_> {
                     let addr = self.compute_mubuf_byte_address(inst, buf);
                     let n = inst.data_dwords.clamp(1, 4);
                     let typed_format = if inst.typed { ((inst.number_format & 7) << 4) | (inst.data_format & 0xf) } else { 0 };
+                    // D16 forms pack two 16-bit components per dword; component_count is the
+                    // instruction's component count (MemoryInfo.component_count, Memory.cpp:72-73)
+                    let component_count = if inst.data_components != 0 { inst.data_components } else { inst.data_dwords };
+                    let data_bits = inst.data_bits as u8;
                     let ty = if n == 1 { IrType::U32 } else { IrType::Vec4U32 };
                     let v = self.ir.emit(
                         bb,
                         ty,
                         Uniformity::Varying,
-                        IrOp::BufferLoadFormat { buffer: buf, byte_address: addr, components: n as u8, typed_format },
+                        IrOp::BufferLoadFormat { buffer: buf, byte_address: addr, components: n as u8, typed_format, data_bits, component_count: component_count as u8 },
                     );
                     for i in 0..n {
                         let x = if n == 1 {
                             v
                         } else {
                             self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: v, index: i as u8 })
+                        };
+                        // D16 formats with an odd component count keep the unselected half of
+                        // their final VGPR (Write16Bits, Translate.cpp:437-455): the low or high
+                        // 16 bits land per the destination's sdwa selector, the rest is preserved
+                        let x = if data_bits == 16 && component_count % 2 == 1 && i == n - 1 && !inst.dst.explicit_sdwa_dst {
+                            let bit_off = if inst.dst.sdwa_sel == 5 { 16 } else { 0 };
+                            let off_v = self.const_u32(bit_off);
+                            let cnt_v = self.const_u32(16);
+                            let old = self.read_vgpr(inst.dst.reg + i);
+                            self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldInsert {
+                                base: old,
+                                insert: x,
+                                offset: off_v,
+                                count: cnt_v,
+                            })
+                        } else {
+                            x
                         };
                         self.set_vgpr(inst.dst.reg + i, x);
                     }
@@ -5910,6 +5868,11 @@ impl Translator<'_> {
             | Opcode::BufferStoreFormatXy
             | Opcode::BufferStoreFormatXyz
             | Opcode::BufferStoreFormatXyzw
+            | Opcode::BufferStoreFormatD16X
+            | Opcode::BufferStoreFormatD16HiX
+            | Opcode::BufferStoreFormatD16Xy
+            | Opcode::BufferStoreFormatD16Xyz
+            | Opcode::BufferStoreFormatD16Xyzw
             | Opcode::TbufferStoreFormatX
             | Opcode::TbufferStoreFormatXy
             | Opcode::TbufferStoreFormatXyz
@@ -5925,12 +5888,36 @@ impl Translator<'_> {
                     let addr = self.compute_mubuf_byte_address(inst, buf);
                     let n = inst.data_dwords.clamp(1, 4);
                     let typed_format = if inst.typed { ((inst.number_format & 7) << 4) | (inst.data_format & 0xf) } else { 0 };
-                    let values = (0..n).map(|i| self.read_vgpr(inst.dst.reg + i)).collect();
+                    let component_count = if inst.data_components != 0 { inst.data_components } else { inst.data_dwords };
+                    // the *_D16_HI_* forms take their 16-bit component from the high half of the
+                    // source VGPR (the decoder's sdwa_sel = 5, MemoryOps.cpp:346-352)
+                    let sdwa = inst.dst.sdwa_sel != 6;
+                    let values = (0..n)
+                        .map(|i| {
+                            let v = self.read_vgpr(inst.dst.reg + i);
+                            if !sdwa {
+                                return v;
+                            }
+                            let (bit_off, bit_cnt) = match inst.dst.sdwa_sel {
+                                0..=3 => (inst.dst.sdwa_sel * 8, 8u32),
+                                4 => (0, 16),
+                                5 => (16, 16),
+                                _ => (0, 32),
+                            };
+                            let off_v = self.const_u32(bit_off);
+                            let cnt_v = self.const_u32(bit_cnt);
+                            self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldExtractU {
+                                base: v,
+                                offset: off_v,
+                                count: cnt_v,
+                            })
+                        })
+                        .collect();
                     self.ir.emit(
                         bb,
                         IrType::Void,
                         Uniformity::Varying,
-                        IrOp::BufferStoreFormat { buffer: buf, byte_address: addr, values, typed_format },
+                        IrOp::BufferStoreFormat { buffer: buf, byte_address: addr, values, typed_format, data_bits: inst.data_bits as u8, component_count: component_count as u8 },
                     );
                     return Ok(());
                 }

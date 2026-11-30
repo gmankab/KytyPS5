@@ -2027,7 +2027,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     cur_label = merge_l;
                     r
                 }
-                IrOp::BufferLoadFormat { buffer, byte_address, components, typed_format } if profile.layout == LayoutVersion::V0 => {
+                IrOp::BufferLoadFormat { buffer, byte_address, components, typed_format, data_bits, component_count } if profile.layout == LayoutVersion::V0 => {
                     let n = u32::from((*components).clamp(1, 4));
                     let bi_ = buffer.0 as usize;
                     let di_ = buf_desc.get(bi_).copied().unwrap_or(u32::MAX) as usize; // SHCBIND: descriptor element
@@ -2108,10 +2108,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         continue;
                     };
                     // the components each output dword takes (ResolveFormattedSource,
-                    // spirvEmitterMemory.cpp:604-621; BufferFormat.h:36-49)
+                    // spirvEmitterMemory.cpp:604-621; BufferFormat.h:36-49). D16 forms decode
+                    // `component_count` 16-bit components and repack them two per dword
+                    // (LoadFormattedPrepared, spirvEmitterMemory.cpp:978-1028)
+                    let d16 = *data_bits == 16;
+                    let elem_count = if d16 { u32::from(*component_count).max(1) } else { n };
                     let swizzle = spec.map_or(0xfac, |x| x.descriptor_swizzle);
                     let mut sources = Vec::new();
-                    for c in 0..n {
+                    for c in 0..elem_count {
                         let src = if *typed_format != 0 {
                             if c < info.count { FmtSource::Memory(c) } else { FmtSource::Zero }
                         } else {
@@ -2214,12 +2218,88 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                     close_selection(&mut b, merge_l);
                     cur_label = merge_l;
-                    let mut out = Vec::new();
+                    let mut elems = Vec::new();
                     for (v, z) in vals.into_iter().zip(oob) {
                         let r = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, z, pre]);
-                        out.push(r);
+                        elems.push(r);
                     }
+                    let mut out: Vec<u32> = if d16 {
+                        // repack pairs of 16-bit components into dwords: integer kinds keep the
+                        // low halves, the rest PackHalf2x16 of the decoded f32 values
+                        // (spirvEmitterMemory.cpp:997-1027)
+                        let count = elems.len();
+                        let integer = info.kind <= 1;
+                        let c16 = get_const_u32(&mut b, &mut u32_consts, 16);
+                        let cffff = get_const_u32(&mut b, &mut u32_consts, 0xffff);
+                        let fzero = {
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, c0]);
+                            id
+                        };
+                        let mut words = Vec::with_capacity(n as usize);
+                        for w in 0..n as usize {
+                            let mut lanes = [0u32; 2];
+                            for (lane, slot) in lanes.iter_mut().enumerate() {
+                                let c = w * 2 + lane;
+                                if c >= count {
+                                    *slot = if integer { c0 } else { fzero };
+                                    continue;
+                                }
+                                let v = elems[c];
+                                *slot = match info.kind {
+                                    0 => {
+                                        // Uint: UMin(v, 0xffff)
+                                        let id = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::U_MIN, v, cffff]);
+                                        id
+                                    }
+                                    1 => {
+                                        // Sint: clamp the sign-extended value to int16
+                                        let vi = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_i32, vi, v]);
+                                        let lo_c = get_const_u32(&mut b, &mut u32_consts, 0xffff_8000);
+                                        let lo = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_i32, lo, lo_c]);
+                                        let smax = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_i32, smax, glsl_ext, glsl::S_MAX, vi, lo]);
+                                        let hi_c = get_const_u32(&mut b, &mut u32_consts, 0x7fff);
+                                        let hi = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_i32, hi, hi_c]);
+                                        let smin = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_i32, smin, glsl_ext, glsl::S_MIN, smax, hi]);
+                                        let r = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, r, smin]);
+                                        r
+                                    }
+                                    _ => {
+                                        // float-ish: the normalized u32 is f32 bits
+                                        let id = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, id, v]);
+                                        id
+                                    }
+                                };
+                            }
+                            if integer {
+                                let lo = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, lo, lanes[0], cffff]);
+                                let hi = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, hi, lanes[1], c16]);
+                                let packed = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, packed, lo, hi]);
+                                words.push(packed);
+                            } else {
+                                let pair = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2f32, pair, lanes[0], lanes[1]]);
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, id, glsl_ext, glsl::PACK_HALF_2X16, pair]);
+                                words.push(id);
+                            }
+                        }
+                        words
+                    } else {
+                        elems
+                    };
                     if n == 1 {
                         out[0]
                     } else {
@@ -2231,7 +2311,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         id
                     }
                 }
-                IrOp::BufferStoreFormat { buffer, byte_address, values, typed_format } if profile.layout == LayoutVersion::V0 => {
+                IrOp::BufferStoreFormat { buffer, byte_address, values, typed_format, data_bits, component_count } if profile.layout == LayoutVersion::V0 => {
                     let bi_ = buffer.0 as usize;
                     let di_ = buf_desc.get(bi_).copied().unwrap_or(u32::MAX) as usize; // SHCBIND: descriptor element
                     let spec = ir.specialization.as_ref().and_then(|sp| sp.buffers.get(bi_)).copied();
@@ -2292,15 +2372,46 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let (then_l, merge_l) = open_selection(&mut b, inb);
                     let mut store_label = then_l;
                     let mut packed_word = c0;
+                    // D16 forms pack two 16-bit components per VGPR dword; each is split out
+                    // before encoding (StoreFormattedPrepared, spirvEmitterMemory.cpp:1050-1072)
+                    let d16 = *data_bits == 16;
+                    let mut comp_values: Vec<u32> = Vec::new();
+                    if d16 {
+                        let floatish = !matches!(info.kind, 0 | 1);
+                        let c16cnt = get_const_u32(&mut b, &mut u32_consts, 16);
+                        for c in 0..u32::from(*component_count).max(1) as usize {
+                            let word = values.get(c / 2).map_or(c0, |&v| get(v, &val_map));
+                            // signed components sign-extend their lane so the encode-time clamp
+                            // sees the true value (EncodeFormattedStoreComponent's
+                            // EmitBitFieldSExtract, spirvEmitterMemoryHelpers.cpp:690-693)
+                            let lane_off = get_const_u32(&mut b, &mut u32_consts, 16 * (c as u32 % 2));
+                            let raw = b.alloc_id();
+                            let opc = if info.kind == 1 { op::BIT_FIELD_S_EXTRACT } else { op::BIT_FIELD_U_EXTRACT };
+                            SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_u32, raw, word, lane_off, c16cnt]);
+                            // non-integer 16-bit components arrive as f16 and are widened to
+                            // f32 before encoding (EncodeFormattedStoreComponent's data_bits=16
+                            // prelude, spirvEmitterMemoryHelpers.cpp:606-668)
+                            comp_values.push(if floatish {
+                                f16_bits_to_f32(&mut b, raw, ty_v2f32, ty_f32, ty_u32, glsl_ext)
+                            } else {
+                                raw
+                            });
+                        }
+                    }
                     // the entire format is written, missing VGPRs as zero (spirvEmitterMemory.cpp:1034-1046)
                     for k in 0..info.count {
                         let comp = k as usize;
+                        let data = if d16 {
+                            comp_values.get(comp).copied().unwrap_or(c0)
+                        } else {
+                            values.get(comp).map_or(c0, |&v| get(v, &val_map))
+                        };
                         let v = encode_store_component(
                             &mut b,
                             &mut u32_consts,
                             &info,
                             comp,
-                            values.get(comp).map_or(c0, |&v| get(v, &val_map)),
+                            data,
                             ty_u32,
                             ty_i32,
                             ty_f32,
