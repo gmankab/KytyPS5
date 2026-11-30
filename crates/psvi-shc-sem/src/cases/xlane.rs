@@ -257,6 +257,36 @@ pub fn cases() -> Vec<Case> {
             );
         }
     }
+    // ds_permute_b32 (backend/spirv/spirvEmitterMemory.cpp:2400-2444: each lane reads src1 from the
+    // unique active lane whose (address>>2)&31 equals its index in the half; 0 if none)
+    {
+        let addr: Vec<u32> = (0..LANES as u32).map(|l| ((((l & 31) * 3 + 1) & 31) | (l & 32)) * 4).collect();
+        let exec = 0xffff_fff0_ffff_fff0u64;
+        let want: Vec<u32> = (0..LANES)
+            .map(|l| {
+                if exec >> l & 1 == 0 {
+                    return 0;
+                }
+                let target = (l & 31) as u32;
+                let half = l & !31;
+                let mut best = None;
+                for t in half..half + 32 {
+                    if exec >> t & 1 != 0 && ((addr[t] >> 2) & 31) == target {
+                        best = Some(t);
+                    }
+                }
+                match best { Some(t) => src[t], None => 0 }
+            })
+            .collect();
+        v.push(
+            Case::new("ds_permute_b32", Class::CrossLane, "DsPermuteB32", "backend/spirv/spirvEmitterMemory.cpp:2400-2444")
+                .asm(&["ds_permute_b32 v10, v2, v1"])
+                .vin(1, src.clone())
+                .vin(2, addr)
+                .exec(exec)
+                .want(Expect::Vgpr(10, want, Cmp::Exact)),
+        );
+    }
 
     // ---- lane masks / EXEC ----
     let se = "frontend/translate/Control.cpp:48-89 (S_*_SAVEEXEC: saved = old EXEC words, EXEC = op(EXEC, src), SCC = EXEC != 0)";
