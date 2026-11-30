@@ -13,7 +13,8 @@
 //!   exception handler on Windows; stand-alone hosts and tests: inside the emulator the host's
 //!   handler calls [`signal::FaultHook::on_fault`]).
 //! - [`os`]: the page-protection and yield helpers class E uses.
-//! - `workload` + the `psvi-coherence-bench` binary: the measurement that chose the mechanism.
+//! - `workload` + the `psvi-coherence-bench` binary: the measurement that chose the mechanism
+//!   (Linux and Windows).
 //!
 //! ## Mechanism per data class (from the benchmark, see the crate report)
 //!
@@ -57,7 +58,7 @@ pub mod registry;
 pub mod signal;
 pub mod tracker;
 pub mod util;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod workload;
 
 #[cfg(feature = "cache")]

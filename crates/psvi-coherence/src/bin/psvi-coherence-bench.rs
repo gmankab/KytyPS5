@@ -3,8 +3,16 @@
 //!
 //! Example: `psvi-coherence-bench --mech uffd --writers 6 --total-gib 4 --registered-gib 2.5
 //! --ranges 10000 --hz 30 --seconds 10`
+//!
+//! Windows: `--mech vprotect --backing section` is the live tracker (`psvi_coherence::vprotect`,
+//! `VirtualProtect` + a vectored exception handler) on guest memory mapped like the emulator's
+//! (section views); `--fault-window-kib` sets its fault window (live default 4). `--mech
+//! writewatch` needs `--backing watched`; `--mech hash` runs on any backing. Thread CPU time
+//! there has clock-tick resolution, so per-collect costs are also reported from cycles
+//! (`QueryThreadCycleTime`) converted with the measured counter rate (`tsc_ghz`, `*_cyc_us`);
+//! instructions are not available (printed as 0).
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() {
     use psvi_coherence::workload::{Backing, Config, Mech, quantiles, run};
     use std::time::Duration;
@@ -55,7 +63,19 @@ fn main() {
             }
             "--label" => label = v,
             "--coalesce-kib" => cfg.coalesce_gap = v.parse::<u64>().expect("kib") << 10,
+            "--fault-window-kib" => cfg.fault_window = v.parse::<u64>().expect("kib") << 10,
             "--seed" => cfg.seed = v.parse().expect("seed"),
+            "--help" | "-h" => {
+                println!(
+                    "options: --mech none|mprotect|uffd|softdirty|softdirty-scan|hash (Linux) | \
+                     none|vprotect|writewatch|hash (Windows) \
+                     --backing anon|anon-thp|memfd (Linux) | anon|section|watched (Windows) \
+                     --total-gib G --registered-gib G | --registered-mib M --ranges N --writers N \
+                     --cold N --hot N --unreg-mib M --hz HZ (0 = lock-step) --seconds S --no-verify \
+                     --label L --coalesce-kib K --fault-window-kib K (vprotect, default 4) --seed N"
+                );
+                return;
+            }
             a => panic!("unknown argument {a}"),
         }
         i += 2;
@@ -76,18 +96,23 @@ fn main() {
     let ci = quantiles(&r.collect_instr, &q);
     let cy = quantiles(&r.collect_cycles, &q);
     let wi = quantiles(&r.writer_frame_instr, &q);
+    let wy = quantiles(&r.writer_frame_cycles, &q);
+    let ghz = tsc_ghz();
+    let cyc_us = |c: u64| if ghz > 0.0 { c as f64 / ghz / 1e3 } else { 0.0 };
     let reg_gib = r.registered_bytes as f64 / (1u64 << 30) as f64;
     let fps = r.frames as f64 / cfg.duration.as_secs_f64();
     println!(
-        "{label} mech={} backing={:?} writers={} hz={} frames={} fps={:.1} reg_gib={:.2} ranges={} register_ms={:.1} \
+        "{label} mech={} backing={:?} fault_window_kib={} writers={} hz={} frames={} fps={:.1} reg_gib={:.2} ranges={} register_ms={:.1} \
 collect_cpu_us med={:.0} p10={:.0} p90={:.0} wall_us med={:.0} p90={:.0} per_gib_us={:.0} \
 dirty_pages/frame={:.0} syscalls/frame={:.0} \
 write_ns p50={} p99={} p999={} max={} chunk64k_us p50={:.1} p99={:.1} p999={:.1} \
 writer_frame_cpu_ms med={:.2} p10={:.2} p90={:.2} minflt/writer-frame={:.0} sigfaults/frame={:.0} \
 tracked_writes={} missed={} fp_pages/frame={:.1} \
-collect_minstr med={:.2} p90={:.2} collect_mcycles med={:.2} writer_frame_minstr med={:.2} p90={:.2}",
+collect_minstr med={:.2} p90={:.2} collect_mcycles med={:.2} writer_frame_minstr med={:.2} p90={:.2} \
+writer_frame_mcycles med={:.2} p90={:.2} tsc_ghz={:.2} collect_cyc_us med={:.0} p90={:.0} writer_frame_cyc_ms med={:.2} p90={:.2}",
         cfg.mech.name(),
         cfg.backing,
+        cfg.fault_window >> 10,
         cfg.writers,
         cfg.hz
             .map(|h| h.to_string())
@@ -129,10 +154,34 @@ collect_minstr med={:.2} p90={:.2} collect_mcycles med={:.2} writer_frame_minstr
         cy[0] as f64 / 1e6,
         wi[0] as f64 / 1e6,
         wi[2] as f64 / 1e6,
+        wy[0] as f64 / 1e6,
+        wy[2] as f64 / 1e6,
+        ghz,
+        cyc_us(cy[0]),
+        cyc_us(cy[2]),
+        cyc_us(wy[0]) / 1e3,
+        cyc_us(wy[2]) / 1e3,
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Thread cycles per nanosecond of a busy loop on this thread (the counter's rate: on Windows
+/// `QueryThreadCycleTime` counts time-stamp-counter ticks); 0 without a cycle counter.
+#[cfg(any(target_os = "linux", windows))]
+fn tsc_ghz() -> f64 {
+    let Some(p) = psvi_coherence::util::PerfCounter::for_this_thread() else {
+        return 0.0;
+    };
+    let (_, c0) = p.read();
+    let t0 = std::time::Instant::now();
+    let mut x = 1u64;
+    while t0.elapsed() < std::time::Duration::from_millis(100) {
+        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+    }
+    let (_, c1) = p.read();
+    (c1 - c0) as f64 / t0.elapsed().as_nanos() as f64
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
-    eprintln!("the benchmark needs Linux");
+    eprintln!("the benchmark needs Linux or Windows");
 }

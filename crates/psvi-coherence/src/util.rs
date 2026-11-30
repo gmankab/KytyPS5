@@ -1,6 +1,6 @@
 //! Small shared helpers: zero-initialised atomic tables, racy-safe page reads, per-thread CPU time.
 
-// OS interface module: unsafe allowed for zero-initialised atomic tables, atomic reads of guest pages, clock/rusage/perf system calls; each block states its contract.
+// OS interface module: unsafe allowed for zero-initialised atomic tables, atomic reads of guest pages, clock/rusage/perf system calls (thread times and cycle counter on Windows); each block states its contract.
 #![allow(unsafe_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,7 +52,43 @@ pub unsafe fn hash_page(addr: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytes)
 }
 
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    /// FILETIME: 100 ns units, two little-endian u32 halves.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct FileTime {
+        pub lo: u32,
+        pub hi: u32,
+    }
+
+    impl FileTime {
+        pub fn get(&self) -> u64 {
+            (u64::from(self.hi) << 32) | u64::from(self.lo)
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentThread() -> *mut c_void;
+        pub fn GetThreadTimes(
+            thread: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        pub fn QueryThreadCycleTime(thread: *mut c_void, cycles: *mut u64) -> i32;
+    }
+}
+
 /// CPU time consumed by the calling thread, in nanoseconds (0 where unsupported).
+///
+/// Windows: `GetThreadTimes` (kernel + user). The values advance in clock-interrupt steps
+/// (typically 15.6 ms), so short intervals read as 0 or one tick; use the cycle count of
+/// [`PerfCounter`] (`QueryThreadCycleTime`, precise) for per-call costs there.
 pub fn thread_cpu_ns() -> u64 {
     #[cfg(unix)]
     {
@@ -67,7 +103,20 @@ pub fn thread_cpu_ns() -> u64 {
         }
         0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let mut t: [win::FileTime; 4] = Default::default();
+        let [c, e, k, u] = &mut t;
+        // SAFETY: the pseudo handle of the calling thread is always valid; four valid out
+        // pointers.
+        let ok = unsafe { win::GetThreadTimes(win::GetCurrentThread(), c, e, k, u) };
+        if ok == 0 {
+            return 0;
+        }
+        // 100 ns units.
+        (k.get() + u.get()) * 100
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
@@ -75,6 +124,9 @@ pub fn thread_cpu_ns() -> u64 {
 
 /// Minor page faults taken by the calling thread (0 where unsupported). On Linux this counts
 /// the in-kernel write-protect faults of the asynchronous userfaultfd and soft-dirty modes.
+/// Windows has no per-thread page-fault counter (only the process-wide `PageFaultCount`), so
+/// it reports 0 there; the protection tracker counts its exceptions itself
+/// ([`crate::tracker::WriteTracker::signal_faults`]).
 pub fn thread_minor_faults() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -95,6 +147,10 @@ pub fn thread_minor_faults() -> u64 {
 /// Hardware instruction and cycle counter of the calling thread (user + kernel), through
 /// `perf_event_open`. Instructions are the load-independent cost measure: on a shared machine
 /// (and next to game threads on SMT siblings) CPU time per instruction varies 1.5-1.7x.
+///
+/// Windows: cycles only, from `QueryThreadCycleTime` (time-stamp-counter ticks while the thread
+/// runs, user + kernel); instructions are unavailable without a kernel driver and read 0
+/// ([`Self::has_instructions`] is false).
 pub struct PerfCounter {
     #[cfg(target_os = "linux")]
     fds: [i32; 2],
@@ -132,10 +188,19 @@ impl PerfCounter {
             let c = open(0);
             Some(Self { fds: [i, c] })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            Some(Self {})
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             None
         }
+    }
+
+    /// False where only cycles are counted (Windows).
+    pub fn has_instructions(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     /// (instructions, cycles) so far.
@@ -153,7 +218,14 @@ impl PerfCounter {
             };
             (rd(self.fds[0]), rd(self.fds[1]))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let mut c = 0u64;
+            // SAFETY: the pseudo handle of the calling thread is always valid; valid out pointer.
+            let ok = unsafe { win::QueryThreadCycleTime(win::GetCurrentThread(), &mut c) };
+            (0, if ok != 0 { c } else { 0 })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             (0, 0)
         }
