@@ -1420,6 +1420,14 @@ impl<'s> LiveRender<'s> {
         // (PSVI_RENDER_TAINT_CARRY: 1 default, 0 observe only, strict, off = per frame).
         renderer.lower.taint_carry =
             psvi_backend::render::TaintCarry::parse(std::env::var("PSVI_RENDER_TAINT_CARRY").ok().as_deref())?;
+        // PSVI_RENDER_TAINT_CARRY_FRAMES=N (experiment, unset = carried until written): a carried
+        // taint expires N frames after its refusal unless re-tainted.
+        renderer.lower.taint_carry_frames = match std::env::var("PSVI_RENDER_TAINT_CARRY_FRAMES") {
+            Ok(v) => Some(v.trim().parse::<u32>().map_err(|e| {
+                format!("PSVI_RENDER_TAINT_CARRY_FRAMES={v}: expected a frame count ({e})")
+            })?),
+            Err(_) => None,
+        };
         // A refused op with page-table write accesses taints all memory only when its modules
         // may write through device addresses (or are not known); `0`: always (the old rule).
         renderer.lower.ptw_bound = std::env::var("PSVI_RENDER_PTW_BOUND").map_or(true, |v| v.trim() != "0");
@@ -2887,8 +2895,12 @@ impl<'s> LiveRender<'s> {
         }
         let (f, c) = (&lw.carry_last, &lw.carry_stats);
         format!(
-            "{line} | taint_carry mode={} frame_start: ranges={} kib={} images={} all={} | refused={} unrefused={} wildcard={} healed_kib={} cpu_healed_kib={} host_healed_kib={} healed_images={} pt_dropped={}",
+            "{line} | taint_carry mode={} frames={} expired(kib={} images={} all={}) frame_start: ranges={} kib={} images={} all={} | refused={} unrefused={} wildcard={} healed_kib={} cpu_healed_kib={} host_healed_kib={} healed_images={} pt_dropped={}",
             lw.taint_carry.name(),
+            lw.taint_carry_frames.map_or_else(|| "-".to_string(), |n| n.to_string()),
+            c.expired_bytes >> 10,
+            c.expired_images,
+            c.expired_all,
             f.ranges,
             f.bytes >> 10,
             f.images,

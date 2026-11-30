@@ -780,6 +780,11 @@ pub struct CarryStats {
     pub healed_images: u64,
     /// Frames that ended with a refused page-table write not carried (all but strict).
     pub page_table_dropped: u64,
+    /// Carried bytes / images / all-memory taints dropped at a frame start because their
+    /// refusal is older than [`Lowering::taint_carry_frames`] frames.
+    pub expired_bytes: u64,
+    pub expired_images: u64,
+    pub expired_all: u64,
     /// Carried hits, the first per reading module and read kind: frame, op tag, module, the
     /// op's kind (group counts), the producer's tag, the verdict.
     pub examples: Vec<String>,
@@ -808,6 +813,13 @@ pub struct Lowering {
     taint: Taint,
     /// Taint kept across frames ([`TaintCarry`]): refused writes not written since.
     carried: Taint,
+    /// `Some(n)`: a carried taint is carried into the `n` frames after the refusal that made it
+    /// and then expires, unless a later refusal took it again (rendered and CPU writes heal it
+    /// earlier as always) (`PSVI_RENDER_TAINT_CARRY_FRAMES`; `None`: until written).
+    pub taint_carry_frames: Option<u32>,
+    /// The frame count ([`LowerStats::frames`]) of each refused op's taint (op tag), while the
+    /// carried taint refers to it (with [`Self::taint_carry_frames`] only).
+    carried_born: HashMap<u64, u64>,
     /// Whether the taint outlives its frame (default off: the harness's per-frame model).
     pub taint_carry: TaintCarry,
     pub carry_stats: CarryStats,
@@ -1213,6 +1225,8 @@ impl Lowering {
             stale_images: Vec::new(),
             taint: Taint::default(),
             carried: Taint::default(),
+            taint_carry_frames: None,
+            carried_born: HashMap::new(),
             taint_carry: TaintCarry::Off,
             carry_stats: CarryStats::default(),
             carry_last: CarriedFrame::default(),
@@ -1689,6 +1703,7 @@ impl Lowering {
             if self.taint.all.is_some() && self.carried.all.is_none() {
                 self.carry_stats.page_table_dropped += 1;
             }
+            self.expire_carried();
             self.carry_last = CarriedFrame {
                 ranges: self.carried.ranges.len() as u64,
                 bytes: self.carried.bytes(),
@@ -1767,6 +1782,9 @@ impl Lowering {
         // is known not to write through device addresses writes only its bound ranges.
         if let Some(w) = w {
             let carry = self.taint_carry != TaintCarry::Off;
+            if carry && self.taint_carry_frames.is_some() {
+                self.carried_born.insert(op.tag, self.stats.frames);
+            }
             self.ptw_stats.count(self.page_table_writes(op.seg, w));
             let anywhere = self.writes_anywhere(op.seg, w);
             let first = w.accesses.start as usize;
@@ -1809,6 +1827,47 @@ impl Lowering {
             }
         }
         r
+    }
+
+    /// [`Self::taint_carry_frames`]: drops the carried taint whose refusal is more than `n`
+    /// frames old (it was carried into `n` later frames) (the bytes are then whatever the arena and the targets hold, as the reference, which
+    /// never refuses, would read them). Called at a frame start.
+    fn expire_carried(&mut self) {
+        let Some(n) = self.taint_carry_frames else {
+            return;
+        };
+        let now = self.stats.frames;
+        let born = &self.carried_born;
+        // A tag without a birth frame (taken before the setting) counts as old.
+        let old = |tag: &u64| born.get(tag).is_none_or(|&f| now.saturating_sub(f) > u64::from(n));
+        let stats = &mut self.carry_stats;
+        self.carried.ranges.retain(|lo, (hi, tag)| {
+            let keep = !old(tag);
+            if !keep {
+                stats.expired_bytes += *hi - *lo;
+            }
+            keep
+        });
+        self.carried.images.retain(|_, tag| {
+            let keep = !old(tag);
+            if !keep {
+                stats.expired_images += 1;
+            }
+            keep
+        });
+        if self.carried.all.is_some_and(|t| old(&t)) {
+            self.carried.all = None;
+            stats.expired_all += 1;
+        }
+        let live: HashSet<u64> = self
+            .carried
+            .ranges
+            .values()
+            .map(|v| v.1)
+            .chain(self.carried.images.values().copied())
+            .chain(self.carried.all)
+            .collect();
+        self.carried_born.retain(|t, _| live.contains(t));
     }
 
     /// A prepared (rendered) op wrote its side-effect ranges and images: carried taint there is
@@ -6263,6 +6322,29 @@ mod tests {
         l.arena.put(&vec![0u8; 15 << 16]);
         let r = l.push(&op_in(&s, &op), &Mem, &Facts, &reqs, &super::super::NoSeeds);
         assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("frame region full")), "{r:?}");
+    }
+
+    /// `taint_carry_frames = Some(1)`: a refused op's carried taint reaches the next frame
+    /// and expires at the one after; unset it stays until written.
+    #[test]
+    fn carried_taint_expires_after_its_frames() {
+        let (s, op) = dispatch_segment(false, false);
+        for (frames, at2) in [(Some(1), false), (None, true)] {
+            let mut l = Lowering::new(LowerConfig::default());
+            l.taint_carry = TaintCarry::Refuse;
+            l.taint_carry_frames = frames;
+            l.begin_frame(0);
+            let _ = l.refuse_host(&op_in(&s, &op), "test".into());
+            assert!(l.tainted(0x2000, 0x2001).is_some());
+            l.begin_frame(1);
+            assert!(l.tainted(0x2000, 0x2001).is_some(), "{frames:?}: carried into frame 1");
+            l.begin_frame(2);
+            assert_eq!(l.tainted(0x2000, 0x2001).is_some(), at2, "{frames:?}: frame 2");
+            if frames.is_some() {
+                assert_eq!(l.carry_stats.expired_bytes, 256);
+                assert!(l.carried_born.is_empty());
+            }
+        }
     }
 
     /// An op whose own staging would overfill the frame region (here: a buffer that does not
