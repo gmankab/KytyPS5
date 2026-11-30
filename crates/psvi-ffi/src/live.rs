@@ -2332,7 +2332,7 @@ impl<'s> LiveRender<'s> {
                 Op::Draw(d) => format!("draw {:?}", d.kind),
                 _ => "other".into(),
             };
-            self.stats.no_module_examples.push(format!(
+            let msg = format!(
                 "op {} (segment {} op {}) slot {slot}: {kind}; safe {:?}; gpu_dependent {}; {}",
                 self.tag,
                 scan.segment.seq,
@@ -2340,7 +2340,11 @@ impl<'s> LiveRender<'s> {
                 op.safe,
                 w.gpu_dependent,
                 st.join("; ")
-            ));
+            );
+            // Logged as well as counted: a refused op with no module is the one that leaves
+            // everything reading its result refused, so the console names it once.
+            self.log.line(&format!("PSVI-RENDER: no module for {msg}"));
+            self.stats.no_module_examples.push(msg);
         }
         // PSVI_RENDER_TRACE_RB=<oracle ordinals> (with PSVI_RENDER_ORACLE): after such an op, its
         // unit is submitted and waited for, and the first words of every range it writes are
