@@ -1428,6 +1428,32 @@ impl Translator<'_> {
         }
     }
 
+    /// The operand's selected f16 lane widened to f32 (reference `ReadF16AsF32`): the high word
+    /// for OP_SEL sources, with the operand's negate/absolute modifiers applied.
+    fn read_f16_lane(&mut self, op: &Operand, high: bool) -> ValueId {
+        let bb = self.cur_bb;
+        let raw = self.read_u32(op);
+        let mut f = if high {
+            self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Hi(raw))
+        } else {
+            self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::UnpackHalf2x16Lo(raw))
+        };
+        if op.absolute {
+            f = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FAbs(f));
+        }
+        if op.negate {
+            f = self.ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::FNeg(f));
+        }
+        f
+    }
+
+    /// An f16 result write (reference `WriteF16`): round to nearest even, merge into the
+    /// destination's selected half.
+    fn write_f16_lane(&mut self, dst: &Operand, val: ValueId) {
+        let bits = self.f16_rte(val);
+        self.write16_bits(dst, bits);
+    }
+
     /// A 16-bit result write (reference `Write16Bits`, Translate.cpp:437-450): the destination's
     /// selected half is replaced and the other preserved; an explicit full-dword SDWA selector
     /// zero-extends instead.
@@ -5958,6 +5984,74 @@ impl Translator<'_> {
                     _ => self.u32_op(IrOp::AShr(value, count)),
                 };
                 self.write16_bits(&inst.dst, r);
+                Ok(())
+            }
+
+            // V_CVT_F16_I16/U16 (Convert.cpp:44-50)
+            Opcode::VCvtF16I16 | Opcode::VCvtF16U16 => {
+                let signed = inst.opcode == Opcode::VCvtF16I16;
+                let v = self.read_u16_lane(&inst.src0, signed);
+                let f = self.ir.emit(
+                    self.cur_bb,
+                    IrType::F32,
+                    Uniformity::Varying,
+                    if signed { IrOp::I32ToF32(v) } else { IrOp::U32ToF32(v) },
+                );
+                self.write_f16_lane(&inst.dst, f);
+                Ok(())
+            }
+            // V_CVT_I16_F16/U16_F16 (Convert.cpp:51-58): the 32-bit conversion saturates and
+            // maps NaN to zero; the result is then clamped to the 16-bit range.
+            Opcode::VCvtI16F16 | Opcode::VCvtU16F16 => {
+                let signed = inst.opcode == Opcode::VCvtI16F16;
+                let f = self.read_f16_lane(&inst.src0, inst.src0.op_sel);
+                let conv = self.u32_op(if signed { IrOp::F32ToI32(f) } else { IrOp::F32ToU32(f) });
+                let r = if signed {
+                    let lo = self.const_u32(-32768i32 as u32);
+                    let hi = self.const_u32(32767);
+                    let m = self.u32_op(IrOp::SMax(conv, lo));
+                    self.u32_op(IrOp::SMin(m, hi))
+                } else {
+                    let hi = self.const_u32(65535);
+                    self.u32_op(IrOp::UMin(conv, hi))
+                };
+                self.write16_bits(&inst.dst, r);
+                Ok(())
+            }
+            // V_FMAC_F16 (Float16Ternary with accumulator, Float.cpp:107-115): dst is the addend.
+            Opcode::VFmacF16 => {
+                let a = self.read_f16_lane(&inst.src0, inst.src0.op_sel);
+                let b = self.read_f16_lane(&inst.src1, inst.src1.op_sel);
+                let c = self.read_f16_lane(&inst.dst, false);
+                let mut r = self.ir.emit(self.cur_bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a, b, c));
+                if inst.dst.clamp {
+                    r = self.ir.emit(self.cur_bb, IrType::F32, Uniformity::Varying, IrOp::FClamp(r));
+                }
+                self.write_f16_lane(&inst.dst, r);
+                Ok(())
+            }
+            // V_FMAAK_F16 / V_FMAMK_F16 share V_FMA_F16's ternary form (Vector.cpp:447-449).
+            Opcode::VFmaakF16 | Opcode::VFmamkF16 => {
+                let a = self.read_f16_lane(&inst.src0, inst.src0.op_sel);
+                let b = self.read_f16_lane(&inst.src1, inst.src1.op_sel);
+                let c = self.read_f16_lane(&inst.src2, inst.src2.op_sel);
+                let mut r = self.ir.emit(self.cur_bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a, b, c));
+                if inst.dst.clamp {
+                    r = self.ir.emit(self.cur_bb, IrType::F32, Uniformity::Varying, IrOp::FClamp(r));
+                }
+                self.write_f16_lane(&inst.dst, r);
+                Ok(())
+            }
+            // V_DOT2C_F32_F16 (Float.cpp:191-204): fma(a.hi, b.hi, fma(a.lo, b.lo, acc)).
+            Opcode::VDot2cF32F16 => {
+                let a_lo = self.read_f16_lane(&inst.src0, false);
+                let a_hi = self.read_f16_lane(&inst.src0, true);
+                let b_lo = self.read_f16_lane(&inst.src1, false);
+                let b_hi = self.read_f16_lane(&inst.src1, true);
+                let acc = self.read_f32(&inst.dst);
+                let lo = self.ir.emit(self.cur_bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a_lo, b_lo, acc));
+                let r = self.ir.emit(self.cur_bb, IrType::F32, Uniformity::Varying, IrOp::FFma(a_hi, b_hi, lo));
+                self.write_f32(&inst.dst, r);
                 Ok(())
             }
 
