@@ -149,6 +149,7 @@ pub mod glsl {
     pub const FLOOR: u32 = 8;
     pub const CEIL: u32 = 9;
     pub const FRACT: u32 = 10;
+    pub const POW: u32 = 26;
     pub const SIN: u32 = 13;
     pub const COS: u32 = 14;
     pub const EXP2: u32 = 29;
