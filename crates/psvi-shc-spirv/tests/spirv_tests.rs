@@ -686,3 +686,46 @@ fn float_formats_store_and_load() {
     let mut ev = Eval::new(&m.spirv, 0x0000_03c0);
     assert_eq!(ev.v(phi[2]), 1.0f32.to_bits(), "k11_11_10Float load decodes mini-float 0x3c0");
 }
+
+/// Vulkan has no sampling of multisampled images, no depth comparison with a 3D image and no
+/// 3D gather: the emitter refuses them like the reference (spirvEmitterImage.cpp:1166-1188)
+/// instead of emitting invalid SPIR-V.
+#[test]
+fn refuses_msaa_3d_dref_and_3d_gather() {
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let prog = |dim: ImageDimension, depth: bool, gather: bool, with_dref: bool| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x53, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, dim, depth, false, false, false);
+        let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, depth);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+        if gather {
+            ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageGather4 { image: img, sampler: smp, coords: vec![c, c, c], component: 0, dref: None, offset: None, lod: None });
+        } else {
+            let dref = if with_dref { Some(c) } else { None };
+            ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref, offset: None, grad: vec![] });
+        }
+        ir
+    };
+    // multisampled sampling is refused
+    let r = emit_spirv(&prog(ImageDimension::Dim2DMsaa, false, false, false), &HostProfile::default());
+    assert!(matches!(&r, Err(e) if format!("{e:?}").contains("multisampled")), "{r:?}");
+    // depth comparison with a 3D image is refused
+    let r = emit_spirv(&prog(ImageDimension::Dim3D, true, false, true), &HostProfile::default());
+    assert!(matches!(&r, Err(e) if format!("{e:?}").contains("3D image")), "{r:?}");
+    // a gather from a 3D image is refused
+    let r = emit_spirv(&prog(ImageDimension::Dim3D, false, true, false), &HostProfile::default());
+    assert!(matches!(&r, Err(e) if format!("{e:?}").contains("gathers")), "{r:?}");
+    // ordinary cases still compile: 2D sample, 2D depth compare, 3D plain sample, 2D gather
+    for (dim, depth, gather, dref) in [
+        (ImageDimension::Dim2D, false, false, false),
+        (ImageDimension::Dim2D, true, false, true),
+        (ImageDimension::Dim3D, false, false, false),
+        (ImageDimension::Dim2D, false, true, false),
+    ] {
+        let m = emit_spirv(&prog(dim, depth, gather, dref), &HostProfile::default());
+        assert!(m.is_ok(), "{dim:?} depth={depth} gather={gather}: {m:?}");
+        verify_spirv_structure(&m.unwrap().spirv).unwrap();
+    }
+}
