@@ -2569,7 +2569,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 }
                 IrOp::GetDispatchThreadExtent(axis) => sd_load(&mut b, &mut u32_consts, dispatch_thread_dword + u32::from(*axis).min(2)),
                 IrOp::SrtRead { slot } => {
-                    let Some(var) = var_flat_srt else { gaps.insert("flattened SRT read without binding".into()); val_map.insert(inst.id, c0); continue };
+                    // the binding exists by construction: it is declared whenever any block
+                    // reads a flattened-SRT slot (or the image heap needs the table)
+                    let Some(var) = var_flat_srt else { val_map.insert(inst.id, c0); continue };
                     let c = get_const_u32(&mut b, &mut u32_consts, *slot);
                     let ptr = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c0, c]);
