@@ -3026,7 +3026,14 @@ impl<'s> LiveRender<'s> {
             (Some(c), _) => c,
             (None, Some(Refusal::Upstream(t))) => Cause::Tag(t),
             (None, Some(Refusal::Carried(t))) => Cause::Carried(t, "upstream-carried"),
-            (None, Some(r)) => Cause::Own(reason_key(&r.to_string())),
+            (None, Some(r)) => {
+                let raw = r.to_string();
+                let key = reason_key(&raw);
+                if self.roots.as_mut().is_some_and(|x| x.wants_example(&key)) {
+                    self.log.line(&format!("DIAG-ROOTS example: op {tag}: {raw}"));
+                }
+                Cause::Own(key)
+            }
             (None, None) => Cause::Own("refused (reason not recorded)".into()),
         };
         let mut writes = Vec::new();

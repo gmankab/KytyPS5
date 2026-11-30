@@ -17,8 +17,9 @@
 
 use std::collections::HashMap;
 
-/// Frames a root's tags and ranges stay known for tracing consequences in later frames.
-const HISTORY: u64 = 4;
+/// Frames a root's tags stay known for tracing consequences in later frames (chains of
+/// carried taint run over many frames: a consequence re-taints what it writes).
+const HISTORY: u64 = 64;
 
 /// Why an op that did not render was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,15 +70,18 @@ pub struct Roots {
     ranges: Vec<(u64, u64, u64)>,
     all: Option<u64>,
     seq: u64,
-    /// The open frame: refused ops whose in-frame cause could not be traced to a root.
-    unattributed: u64,
+    /// The open frame: refused ops whose in-frame cause could not be traced to a root, by
+    /// the kind of cause (tag / range / all-memory).
+    unattributed: [u64; 3],
     /// The open frame: ops chained to roots of earlier frames.
     from_earlier: u64,
     /// The open frame: untraced consequences by kind.
     untraced: HashMap<&'static str, u64>,
     total: HashMap<String, Total>,
+    /// Raw reasons logged so far by key (a few per key).
+    examples: HashMap<String, u32>,
     total_untraced: HashMap<&'static str, u64>,
-    total_unattributed: u64,
+    total_unattributed: [u64; 3],
     frames: u64,
 }
 
@@ -104,6 +108,14 @@ pub fn reason_key(text: &str) -> String {
 }
 
 impl Roots {
+    /// Whether the raw text of a root with reason `key` should be logged (the first three of
+    /// each key).
+    pub fn wants_example(&mut self, key: &str) -> bool {
+        let n = self.examples.entry(key.to_owned()).or_default();
+        *n += 1;
+        *n <= 3
+    }
+
     fn root_of_range(&self, a: u64, b: u64) -> Option<u64> {
         self.ranges.iter().rev().find(|&&(x, y, _)| x < b && a < y).map(|r| r.2)
     }
@@ -144,8 +156,12 @@ impl Roots {
                 *self.untraced.entry(kind).or_default() += 1;
                 None
             }
-            (_, None) => {
-                self.unattributed += 1;
+            (c, None) => {
+                self.unattributed[match c {
+                    Cause::Range(..) => 1,
+                    Cause::AllMemory => 2,
+                    _ => 0,
+                }] += 1;
                 None
             }
         };
@@ -162,7 +178,8 @@ impl Roots {
     /// Ends the frame: its line (`None` when nothing was refused), totals updated.
     pub fn end_frame(&mut self, frame: Option<u32>) -> Option<String> {
         let untraced: u64 = self.untraced.values().sum();
-        let line = if self.cur.is_empty() && self.unattributed == 0 && self.from_earlier == 0 && untraced == 0 {
+        let unattributed: u64 = self.unattributed.iter().sum();
+        let line = if self.cur.is_empty() && unattributed == 0 && self.from_earlier == 0 && untraced == 0 {
             None
         } else {
             self.frames += 1;
@@ -188,11 +205,13 @@ impl Roots {
             u.sort();
             let u: Vec<String> = u.iter().map(|(k, n)| format!("{k}={n}")).collect();
             Some(format!(
-                "DIAG-ROOTS frame {frame:?}: original_roots={} chained_same={same} from_earlier={} untraced={untraced} [{}] unattributed={} all_memory_root={all:?} | {} | previous frame's roots in this frame: {}",
+                "DIAG-ROOTS frame {frame:?}: original_roots={} chained_same={same} from_earlier={} untraced={untraced} [{}] unattributed={unattributed} (tag={} range={} all={}) all_memory_root={all:?} | {} | previous frame's roots in this frame: {}",
                 self.cur.len(),
                 self.from_earlier,
                 u.join(" "),
-                self.unattributed,
+                self.unattributed[0],
+                self.unattributed[1],
+                self.unattributed[2],
                 top.join(" ; "),
                 prev.join(" ; ")
             ))
@@ -200,11 +219,13 @@ impl Roots {
         for (k, n) in self.untraced.drain() {
             *self.total_untraced.entry(k).or_default() += n;
         }
-        self.total_unattributed += self.unattributed;
+        for (t, n) in self.total_unattributed.iter_mut().zip(self.unattributed) {
+            *t += n;
+        }
         self.cur.clear();
         self.ranges.clear();
         self.all = None;
-        self.unattributed = 0;
+        self.unattributed = [0; 3];
         self.from_earlier = 0;
         self.seq += 1;
         let seq = self.seq;
@@ -239,10 +260,13 @@ impl Roots {
         u.sort();
         let u: Vec<String> = u.iter().map(|(k, n)| format!("{k}={n}")).collect();
         format!(
-            "DIAG-ROOTS total: frames={} original_roots={roots} chained={down} untraced=[{}] unattributed={} | {}",
+            "DIAG-ROOTS total: frames={} original_roots={roots} chained={down} untraced=[{}] unattributed={} (tag={} range={} all={}) | {}",
             self.frames,
             u.join(" "),
-            self.total_unattributed,
+            self.total_unattributed.iter().sum::<u64>(),
+            self.total_unattributed[0],
+            self.total_unattributed[1],
+            self.total_unattributed[2],
             parts.join(" ; ")
         )
     }
@@ -278,14 +302,14 @@ mod tests {
         assert_eq!(r.refused(8, Cause::AllMemory, &[], false), Some(1));
         let line = r.end_frame(Some(9)).unwrap();
         assert!(line.contains("original_roots=2 chained_same=5 from_earlier=0 untraced=0"), "{line}");
-        assert!(line.contains("unattributed=1 all_memory_root=Some(4)"), "{line}");
+        assert!(line.contains("unattributed=1 (tag=0 range=1 all=0) all_memory_root=Some(4)"), "{line}");
         assert!(line.contains("op 1 down=3 [loop budget] ; op 4 down=2 [pipeline]"), "{line}");
         // Ranges are per frame; a range of an earlier frame does not reach the next.
         assert_eq!(r.refused(9, Cause::Range(0x880, 0x890), &[], false), None);
         assert_eq!(r.refused(10, Cause::Own("loop budget".into()), &[], false), Some(2));
         r.end_frame(Some(10));
         let s = r.summary(4);
-        assert!(s.starts_with("DIAG-ROOTS total: frames=2 original_roots=3 chained=5 untraced=[] unattributed=2"), "{s}");
+        assert!(s.starts_with("DIAG-ROOTS total: frames=2 original_roots=3 chained=5 untraced=[] unattributed=2 (tag=0 range=2"), "{s}");
         assert!(s.contains("weight=3 same=3 next=0 later=0 roots=2 [loop budget] ; weight=2 same=2"), "{s}");
     }
 
@@ -313,8 +337,10 @@ mod tests {
         assert_eq!(r.refused(9, Cause::Carried(5, "carried"), &[], false), Some(0));
         r.end_frame(Some(2));
         let s = r.summary(4);
-        assert!(s.contains("original_roots=2 chained=5 untraced=[carried=1 earlier producer=1] unattributed=0"), "{s}");
+        assert!(s.contains("original_roots=2 chained=5 untraced=[carried=1 earlier producer=1] unattributed=0 "), "{s}");
         assert!(s.contains("weight=4 same=1 next=3 later=1 roots=1 [loop budget] ; weight=0"), "{s}");
+        assert!(r.wants_example("k") && r.wants_example("k") && r.wants_example("k"));
+        assert!(!r.wants_example("k"));
         // Out of the history: no longer traced.
         for f in 3..3 + HISTORY as u32 {
             r.end_frame(Some(f));
