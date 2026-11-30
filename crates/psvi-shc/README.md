@@ -26,7 +26,7 @@
 > - **READY** = spirv-val clean, bindable, resource lists equal, no gaps, same layout, same
 >   flattened SRT; for pixel and vertex modules also the stage I/O of the stored module (outputs
 >   equal, located inputs a subset with the same interpolation decorations, built-in inputs equal:
->   `psvi_shc_review::pixel_io_diff`). Mesh modules are never READY (mesh LDS gap; GPU rule).
+>   `psvi_shc_review::pixel_io_diff`). Mesh modules are never READY (GPU rule).
 >   `shc-override` writes only READY modules (`--bindable-only` for the old gate) and records each
 >   module's guest wave size (sidecar first line, `waves.tsv`).
 >
@@ -274,9 +274,9 @@ EXEC mask / primitive / clip and cull, GS allocation, epilogue model, refusals; 
 Deliberate differences from the reference: SetMeshOutputsEXT counts are clamped to the declared
 maxima (the reference passes larger requests through; undefined in Vulkan); private slots start at
 zero (the reference's are undefined until written); the body uses LocalInvocationId.x, the epilogue
-LocalInvocationIndex (equal for the one-dimensional workgroup). Gaps carried by every module: LDS is
-the compute path's (at least 256 dwords, no bounds checks); the shared gaps (formatted buffers, image
-kinds, device-address loads: the indirect parameter block in v0) apply as for compute.
+LocalInvocationIndex (equal for the one-dimensional workgroup). Gaps carried by every module: the
+shared gaps (formatted buffers, image kinds, device-address loads: the indirect parameter block in
+v0) apply as for compute.
 Not verified without a GPU: that RADV builds and runs these modules, that the outputs match the
 reference's images, the epilogue (only its structure and spirv-val are checked on the CPU). GPU tests
 for an authorised worker, in this order: (1) one corpus mesh module whose stored module already
@@ -338,6 +338,9 @@ declares (reference = the C++ translator, file:line in the code):
   NoPerspective; FragCoord / FrontFacing as the info says; MRT at ShaderPixelExportTarget with the
   target's class (uint/sint/packed UNorm); depth only when enabled; EarlyFragmentTests.
 - **Compute**: the built-ins the reference declares from the input info (CollectComputeInputs).
+- **LDS**: the array length is the reference's `LdsDwordCount` (spirvEmitterMemoryHelpers.cpp:306-317):
+  the workgroup input info for compute and mesh, the pixel / vertex input info's `lds_size_dwords`
+  otherwise; outside compute it is a per-invocation private array.
 - **Image operations** (`psvi-shc-translate/src/image.rs`, test `tests/image_address.rs`): address
   operands as the reference lays them out (offset, bias, compare, derivatives, coordinates per
   dimension, LOD, clamp; A16 halves; mip / fragment index of loads and stores); typed fetch, read,
@@ -423,7 +426,6 @@ Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet t
   masks written by the translator no longer go through this path (words + per-lane Booleans, level A);
   other implicit Boolean->integer conversions by the legalizer are not audited against the reference.
 - A storage image that is also sampled/gathered returns zero from the sample (the reference registers two resources; ours one).
-- Non-compute LDS is a per-invocation array of 1024 dwords (the reference sizes it from the input info).
 
 From the review:
 

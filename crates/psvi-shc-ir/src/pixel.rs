@@ -25,6 +25,9 @@ pub struct PixelInputInfo {
     pub dual_source_blending: bool,
     pub alpha_blend_source: u8,
     pub ps_early_z: bool,
+    /// EXTRA_LDS_SIZE: LDS reserved beyond the interpolants (shader.h:216); sized by LdsDwordCount
+    /// (spirvEmitterMemoryHelpers.cpp:310-312).
+    pub lds_size_dwords: u32,
 }
 
 /// Size of the reference's struct (kyty_shader_version_info.pixel_input_info_size).
@@ -64,6 +67,7 @@ impl PixelInputInfo {
         s.dual_source_blending = f(205);
         s.alpha_blend_source = b[207];
         s.ps_early_z = f(208);
+        s.lds_size_dwords = u(188);
         Some(s)
     }
 
@@ -158,6 +162,7 @@ mod tests {
         b[4..8].copy_from_slice(&(0x400u32 | 1).to_le_bytes()); // input 1 flat at location 1
         b[128..132].copy_from_slice(&2u32.to_le_bytes());
         b[168..172].copy_from_slice(&0x0000_f0f0u32.to_le_bytes()); // targets 1 and 3
+        b[188..192].copy_from_slice(&96u32.to_le_bytes()); // EXTRA_LDS_SIZE
         b[199] = 1;
         b[208] = 1;
         b
@@ -170,6 +175,7 @@ mod tests {
         assert_eq!(p.location(1), 1);
         assert!(p.is_flat(1) && !p.is_flat(0));
         assert!(p.ps_no_perspective && p.ps_early_z);
+        assert_eq!(p.lds_size_dwords, 96);
         assert_eq!(p.export_target(0), Some(1));
         assert_eq!(p.export_target(1), Some(3));
         assert_eq!(p.export_target(2), None);

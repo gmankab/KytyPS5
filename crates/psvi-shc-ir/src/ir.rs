@@ -1141,6 +1141,10 @@ pub struct IrProgram {
     /// target classes, early fragment tests.
     #[serde(default)]
     pub pixel: Option<crate::pixel::PixelInputInfo>,
+    /// Vertex stage LDS size from the vertex input info (`Stage::Vertex` only): the reference's
+    /// per-invocation array length (LdsDwordCount, spirvEmitterMemoryHelpers.cpp:313-314).
+    #[serde(default)]
+    pub vertex: Option<crate::vertex::VertexInputInfo>,
     /// Guest pc of every resource-bearing memory operation (value id -> pc; SHC6): the key that
     /// pairs an operation with the reference plan's memory entry (`crate::refplan`).
     #[serde(default)]

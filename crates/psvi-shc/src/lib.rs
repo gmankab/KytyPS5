@@ -330,6 +330,11 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
         // SHCBIND: interpolator mapping and render-target classes for the stage interface
         ir.pixel = psvi_shc_ir::pixel::PixelInputInfo::parse(input.reference.input_info);
     }
+    if input.stage == Stage::Vertex {
+        // LDS_SIZE of the GS stage a non-NGG vertex shader runs on (shader.h:163), which sizes the
+        // per-invocation array (spirvEmitterMemoryHelpers.cpp:313-314)
+        ir.vertex = psvi_shc_ir::vertex::VertexInputInfo::parse(input.reference.input_info);
+    }
     // buffer strides (and later image kinds) by the reference's resource index
     ir.specialization = psvi_shc_ir::spec::Specialization::decode(input.reference.specialization);
     if ir.specialization.is_none() {
