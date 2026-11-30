@@ -37,14 +37,25 @@
 //! [`ProtectTracker::end_op`] (after) bracket them; pages inside an open operation are never
 //! armed or re-protected, and their bits wait for the end. [`ProtectTracker::disarm`] alone
 //! covers hosts that only announce an unmap.
+//!
+//! Address-space queries: `VirtualQuery` sizes the uniform-protection run by walking the page
+//! table entries from the address, so a query inside a large view costs O(rest of the view)
+//! (sighting 2.17 GiB in 10,000 ranges of a 4 GiB section took minutes). Allocation (view)
+//! boundaries come from `QueryVirtualMemoryInformation(MemoryRegionInfo)` instead, which reads
+//! the allocation's descriptor. Protection still needs `VirtualQuery`, but the armable regions
+//! it returns (writable section views) are kept per view and reused for the pages of the region
+//! not looked at yet: their protection changes only through the tracker (which restores it
+//! exactly) or through operations, which drop the regions they touch, and every use checks
+//! that the allocation is still the same view.
 
-// OS interface module: unsafe allowed for VirtualProtect / VirtualQuery on guest pages the host owns (owner thread and fault hook); each block states its contract.
+// OS interface module: unsafe allowed for VirtualProtect / VirtualQuery / QueryVirtualMemoryInformation on guest pages the host owns (owner thread and fault hook); each block states its contract.
 #![allow(unsafe_code)]
 
 use crate::signal::{FaultAction, FaultHook};
 use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
 use crate::util::zeroed_u64;
 use crate::{Error, PAGE, Result, ranges::RangeSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Arc;
@@ -74,10 +85,39 @@ struct MemoryBasicInformation {
     kind: u32,
 }
 
+/// WIN32_MEMORY_REGION_INFORMATION: the whole allocation holding an address.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryRegionInformation {
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    /// Bit 0: private memory (placeholders and reservations too); 3: pagefile-backed view.
+    flags: u32,
+    /// Size of the whole allocation.
+    region_size: usize,
+    /// Committed bytes (private memory; 0 for section views).
+    commit_size: usize,
+}
+
+/// WIN32_MEMORY_INFORMATION_CLASS::MemoryRegionInfo.
+const MEMORY_REGION_INFO: i32 = 0;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
     fn VirtualQuery(addr: *const c_void, info: *mut MemoryBasicInformation, len: usize) -> usize;
+}
+
+#[link(name = "kernelbase", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn QueryVirtualMemoryInformation(
+        process: *mut c_void,
+        addr: *const c_void,
+        class: i32,
+        info: *mut c_void,
+        size: usize,
+        returned: *mut usize,
+    ) -> i32;
 }
 
 /// One `VirtualQuery` region clipped to the queried range.
@@ -148,23 +188,64 @@ pub fn regions(range: Range<u64>) -> Vec<Region> {
     v
 }
 
+/// The allocation holding `addr`, from its descriptor (cheap at any size, unlike `VirtualQuery`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Allocation {
+    range: Range<u64>,
+    /// Private memory, placeholders and reservations (not a section view).
+    private: bool,
+    /// Committed bytes (private memory only).
+    committed: u64,
+}
+
+/// None for free memory.
+fn allocation(addr: u64) -> Option<Allocation> {
+    // SAFETY: zeroed WIN32_MEMORY_REGION_INFORMATION is a valid out buffer (integers and a
+    // pointer); the call only reads the address space description of the current process
+    // (pseudo-handle -1, GetCurrentProcess()).
+    let mut info: MemoryRegionInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            usize::MAX as *mut c_void,
+            addr as *const c_void,
+            MEMORY_REGION_INFO,
+            (&raw mut info).cast(),
+            size_of::<MemoryRegionInformation>(),
+            std::ptr::null_mut(),
+        )
+    };
+    let base = info.allocation_base as u64;
+    let end = base.saturating_add(info.region_size as u64);
+    (ok != 0 && base <= addr && addr < end).then_some(Allocation {
+        range: base..end,
+        private: info.flags & 1 != 0,
+        committed: info.commit_size as u64,
+    })
+}
+
 /// The allocation (whole section view or private allocation) holding the committed page at
 /// `addr`, or None when `addr` is not committed (free, a reservation or a placeholder: those can
 /// span terabytes and hold nothing the tracker knows).
 pub fn allocation_span(addr: u64) -> Option<Range<u64>> {
-    let i = query(addr)?;
-    if i.state != MEM_COMMIT {
+    allocation_span_with(addr, |_| false)
+}
+
+/// [`allocation_span`]; `known_committed(allocation)` may vouch for the page at `addr` (skips
+/// `VirtualQuery`).
+fn allocation_span_with(
+    addr: u64,
+    known_committed: impl Fn(&Range<u64>) -> bool,
+) -> Option<Range<u64>> {
+    let a = allocation(addr)?;
+    let size = a.range.end - a.range.start;
+    if a.private && a.committed == 0 {
         return None;
     }
-    let base = i.allocation_base as u64;
-    let mut end = i.base_address as u64 + i.region_size as u64;
-    while let Some(n) = query(end) {
-        if n.allocation_base as u64 != base || n.region_size == 0 {
-            break;
-        }
-        end += n.region_size as u64;
+    if (a.private && a.committed >= size) || (!a.private && known_committed(&a.range)) {
+        return Some(a.range);
     }
-    Some(base..end)
+    // A section view (no commit count) or partly committed private memory: the page's state.
+    (query(addr)?.state == MEM_COMMIT).then_some(a.range)
 }
 
 fn protect_raw(r: &Range<u64>, prot: u32) -> bool {
@@ -432,6 +513,18 @@ pub struct ProtectTracker {
     volatile: RangeSet,
     /// Ranges never armed (treated as volatile when sighted).
     excluded: Vec<Range<u64>>,
+    /// Armable `VirtualQuery` regions by start (module docs: valid for the region's pages not
+    /// looked at yet; dropped by operations).
+    armable: BTreeMap<u64, CachedRegion>,
+}
+
+/// An armable region of a section view as `VirtualQuery` returned it.
+#[derive(Clone, Debug)]
+struct CachedRegion {
+    end: u64,
+    /// The view holding it (checked against the allocation at every use).
+    view: Range<u64>,
+    protect: u32,
 }
 
 impl ProtectTracker {
@@ -447,7 +540,90 @@ impl ProtectTracker {
             stats: ProtectStats::default(),
             volatile: RangeSet::new(),
             excluded: Vec::new(),
+            armable: BTreeMap::new(),
         }
+    }
+
+    /// The cached armable region holding `a` (clipped to start there), if its view is still
+    /// mapped there; a stale entry is dropped.
+    fn cached_region(&mut self, a: u64) -> Option<Region> {
+        let (&start, c) = self.armable.range(..=a).next_back()?;
+        if a >= c.end {
+            return None;
+        }
+        let ok = allocation(a).is_some_and(|al| !al.private && al.range == c.view);
+        if !ok {
+            self.armable.remove(&start);
+            return None;
+        }
+        Some(Region {
+            range: a..c.end,
+            allocation_base: c.view.start,
+            committed: true,
+            kind: MEM_MAPPED,
+            protect: c.protect,
+        })
+    }
+
+    /// Drops the cached regions overlapping `r`.
+    fn forget_regions(&mut self, r: &Range<u64>) {
+        let stale: Vec<u64> = self
+            .armable
+            .range(..r.end)
+            .rev()
+            .take_while(|(_, c)| c.end > r.start)
+            .map(|(&s, _)| s)
+            .collect();
+        for s in stale {
+            self.armable.remove(&s);
+        }
+    }
+
+    /// [`regions`] for sighting: armable regions come from the cache when it has them, and the
+    /// ones `VirtualQuery` returns are cached whole (not clipped to `range`).
+    fn sight_regions(&mut self, range: Range<u64>) -> Vec<Region> {
+        let mut v = Vec::new();
+        let mut a = range.start;
+        while a < range.end {
+            if let Some(mut g) = self.cached_region(a) {
+                a = g.range.end;
+                g.range.end = g.range.end.min(range.end);
+                v.push(g);
+                continue;
+            }
+            let Some(i) = query(a) else { break };
+            let lo = i.base_address as u64;
+            let hi = lo.saturating_add(i.region_size as u64);
+            if hi <= a {
+                break;
+            }
+            let g = Region {
+                range: a..hi.min(range.end),
+                allocation_base: i.allocation_base as u64,
+                committed: i.state == MEM_COMMIT,
+                kind: i.kind,
+                protect: i.protect,
+            };
+            if g.armable().is_some()
+                && let Some(al) = allocation(a)
+                && !al.private
+                && al.range.start == g.allocation_base
+            {
+                let r = a..hi.min(al.range.end);
+                self.forget_regions(&r);
+                self.armable.insert(
+                    a,
+                    CachedRegion {
+                        end: r.end,
+                        view: al.range,
+                        protect: g.protect,
+                    },
+                );
+            }
+            v.push(g);
+            a = hi;
+        }
+        v
     }
 
     /// Never arms `range`: when sighted, its pages are volatile (reported by every collect).
@@ -496,15 +672,40 @@ impl ProtectTracker {
         if protect_raw(r, prot) {
             return true;
         }
-        // Spans allocations: one call per region of committed memory.
+        // Spans allocations: one call per allocation, and per region of committed memory only
+        // inside an allocation that is not committed throughout.
         let mut ok = true;
-        for g in regions(r.clone()) {
-            if !g.committed {
+        let mut a = r.start;
+        while a < r.end {
+            let Some(al) = allocation(a) else {
+                // Free: skip to the next allocation.
+                ok = false;
+                match query(a) {
+                    Some(i) if (i.base_address as u64 + i.region_size as u64) > a => {
+                        a = i.base_address as u64 + i.region_size as u64;
+                        continue;
+                    }
+                    _ => break,
+                }
+            };
+            let piece = a..al.range.end.min(r.end);
+            a = piece.end;
+            if al.private && al.committed == 0 {
                 ok = false;
                 continue;
             }
             self.stats.protect_calls += 1;
-            ok &= protect_raw(&g.range, prot);
+            if protect_raw(&piece, prot) {
+                continue;
+            }
+            for g in regions(piece) {
+                if !g.committed {
+                    ok = false;
+                    continue;
+                }
+                self.stats.protect_calls += 1;
+                ok &= protect_raw(&g.range, prot);
+            }
         }
         if !ok {
             self.stats.protect_failures += 1;
@@ -549,7 +750,7 @@ impl ProtectTracker {
             }
         }
         let mut armed = 0;
-        for g in regions(t.addr(first)..t.addr(last)) {
+        for g in self.sight_regions(t.addr(first)..t.addr(last)) {
             let (gf, gl) = ((g.range.start - t.base) / PAGE, (g.range.end - t.base) / PAGE);
             // Runs of not yet known pages.
             let mut p = gf;
@@ -577,6 +778,8 @@ impl ProtectTracker {
                         } else {
                             clear_bits(&t.armed, s, p);
                             self.stats.unarmable_pages += n;
+                            // Not what the cached region said any more: query it again next time.
+                            self.forget_regions(&(t.addr(s)..t.addr(p)));
                         }
                         set_bits(&t.known, s, p);
                     }
@@ -604,6 +807,14 @@ impl ProtectTracker {
     /// (a later sighting looks again) and reports the pages that were known. Returns the pages
     /// disarmed.
     pub fn disarm(&mut self, range: Range<u64>) -> u64 {
+        // The host changes `range` (or announced it did): what `VirtualQuery` said is stale.
+        self.forget_regions(&range);
+        self.disarm_pages(range)
+    }
+
+    /// [`Self::disarm`] for the tracker's own unregistration: protection goes back to what the
+    /// cached regions say, so they stay.
+    fn disarm_pages(&mut self, range: Range<u64>) -> u64 {
         let t = Arc::clone(&self.table);
         let Some((first, last)) = t.span(&range) else {
             return 0;
@@ -656,11 +867,18 @@ impl ProtectTracker {
     pub fn begin_op(&mut self, range: Range<u64>) {
         let mut expanded = range.clone();
         if !range.is_empty() {
-            if let Some(a) = allocation_span(range.start) {
+            // A page inside a cached region is committed (views are never decommitted).
+            let cached = |at: u64, view: &Range<u64>| {
+                self.armable
+                    .range(..=at)
+                    .next_back()
+                    .is_some_and(|(_, c)| at < c.end && c.view == *view)
+            };
+            if let Some(a) = allocation_span_with(range.start, |v| cached(range.start, v)) {
                 expanded.start = expanded.start.min(a.start);
                 expanded.end = expanded.end.max(a.end);
             }
-            if let Some(a) = allocation_span(range.end - 1) {
+            if let Some(a) = allocation_span_with(range.end - 1, |v| cached(range.end - 1, v)) {
                 expanded.start = expanded.start.min(a.start);
                 expanded.end = expanded.end.max(a.end);
             }
@@ -799,6 +1017,7 @@ impl ProtectTracker {
             if !self.protect(&r, prot_ro(e)) {
                 // Not committed any more (unmapped without an announcement): forget it.
                 let (f, l) = ((r.start - t.base) / PAGE, (r.end - t.base) / PAGE);
+                self.forget_regions(&r);
                 for g in regions(r.clone()) {
                     if !g.committed {
                         let (gf, gl) = ((g.range.start - t.base) / PAGE, (g.range.end - t.base) / PAGE);
@@ -842,7 +1061,7 @@ impl WriteTracker for ProtectTracker {
 
     fn unregister(&mut self, range: Range<u64>) -> Result<()> {
         let t = Arc::clone(&self.table);
-        self.disarm(range.clone());
+        self.disarm_pages(range.clone());
         // A deliberate unregistration reports nothing.
         if let Some((first, last)) = t.span(&range) {
             clear_bits(&t.written, first, last);
@@ -880,7 +1099,7 @@ impl Drop for ProtectTracker {
                 w += 1;
             }
             let r = t.addr(s * 64)..t.addr((w * 64).min(t.pages));
-            self.disarm(r);
+            self.disarm_pages(r);
         }
     }
 }

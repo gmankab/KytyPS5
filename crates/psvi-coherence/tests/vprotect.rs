@@ -671,3 +671,128 @@ fn no_missed_write_under_concurrency() {
     assert!(writes.load(Ordering::Relaxed) > 100_000);
     assert_eq!(missed, 0, "words differing from the shadow");
 }
+
+/// Sightings reuse what `VirtualQuery` said about a view's armable pages: across unregistration
+/// (exec protection given back exactly), not across operations, and not once the view is gone.
+#[test]
+fn cached_regions_follow_the_view() {
+    let len = 1 << 20;
+    let s = Section::new(len, true);
+    let b = s.base();
+    let mut t = ProtectTracker::new(b..b + len, PAGE);
+    let _i = install(&t);
+    assert_eq!(unsafe { t.sight(b..b + 4 * PAGE) }, 4);
+    assert_eq!(unsafe { t.sight(b + 10 * PAGE..b + 12 * PAGE) }, 2);
+    t.unregister(b + 10 * PAGE..b + 12 * PAGE).unwrap();
+    assert_eq!(prot(b + 10 * PAGE), PAGE_EXECUTE_READWRITE);
+    assert_eq!(unsafe { t.sight(b + 8 * PAGE..b + 16 * PAGE) }, 8);
+    assert_eq!(prot(b + 10 * PAGE), PAGE_EXECUTE_READ);
+    // A bracketed protection change inside the region is seen.
+    t.begin_op(b + 100 * PAGE..b + 101 * PAGE);
+    let mut old = 0;
+    unsafe { VirtualProtect((b + 100 * PAGE) as *mut c_void, 4096, PAGE_READONLY, &mut old) };
+    t.end_op(b + 100 * PAGE..b + 101 * PAGE);
+    assert_eq!(unsafe { t.sight(b + 99 * PAGE..b + 102 * PAGE) }, 2);
+    assert_eq!(prot(b + 100 * PAGE), PAGE_READONLY);
+    assert_eq!(prot(b + 101 * PAGE), PAGE_EXECUTE_READ);
+    let rwx = PAGE_EXECUTE_READWRITE;
+    unsafe { VirtualProtect((b + 100 * PAGE) as *mut c_void, 4096, rwx, &mut old) };
+    // The view replaced by a smaller read-only one, unannounced: the allocation check catches it.
+    t.unregister(b..b + len).unwrap();
+    unsafe {
+        UnmapViewOfFile(b as *const c_void);
+        let p = MapViewOfFileEx(s.map, 0x4, 0, 0, (len / 2) as usize, b as *mut c_void);
+        assert_eq!(p as u64, b, "FILE_MAP_READ view");
+    }
+    assert_eq!(unsafe { t.sight(b + 120 * PAGE..b + 122 * PAGE) }, 0);
+    assert_eq!(t.stats().protect_failures, 0);
+    assert!(t.hook().all_known(b + 120 * PAGE..b + 122 * PAGE));
+}
+
+/// Title-scale cost (ignored: maps and touches a 4 GiB section). The guest's direct memory as
+/// the emulator maps it (two placeholder views of one pagefile-backed section), 2.17 GiB sighted
+/// in 10,000 ranges in address order, one write fault per range, a collect, an operation over
+/// each view, unregistration. `cargo test -p psvi-coherence --test vprotect -- --ignored
+/// --nocapture title_scale_cost`
+#[test]
+#[ignore]
+fn title_scale_cost() {
+    const VIEW: u64 = 2 << 30;
+    const RANGES: u64 = 10_000;
+    let s = Section::adjacent(2, VIEW);
+    let b = s.base();
+    let len = 2 * VIEW;
+    let t0 = Instant::now();
+    for p in 0..len / PAGE {
+        write_u64(b + p * PAGE, 0); // demand-zero faults before tracking
+    }
+    let touch = t0.elapsed();
+    let stride = len / RANGES / PAGE * PAGE;
+    let each = (2_330_000_000 / RANGES).div_ceil(PAGE) * PAGE; // 2.17 GiB in all
+    let ranges: Vec<Range<u64>> =
+        (0..RANGES).map(|i| b + i * stride..b + i * stride + each).collect();
+    let mut t = ProtectTracker::new(b..b + len, PAGE);
+    let _i = install(&t);
+    let t0 = Instant::now();
+    let mut armed = 0;
+    for r in &ranges {
+        armed += unsafe { t.sight(r.clone()) };
+    }
+    let sight = t0.elapsed();
+    assert_eq!(armed, RANGES * each / PAGE);
+    // Sighting again: known pages, no system call.
+    let t0 = Instant::now();
+    for r in &ranges {
+        unsafe { t.sight(r.clone()) };
+    }
+    let again = t0.elapsed();
+    let mut lat: Vec<Duration> = ranges
+        .iter()
+        .map(|r| {
+            let t0 = Instant::now();
+            write_u64(r.start + each / 2, 1);
+            t0.elapsed()
+        })
+        .collect();
+    lat.sort();
+    let q = |f: f64| lat[((lat.len() - 1) as f64 * f) as usize].as_secs_f64() * 1e6;
+    let t0 = Instant::now();
+    assert_eq!(collect(&mut t).len() as u64, RANGES);
+    let collect_t = t0.elapsed();
+    // An operation over a few pages of each view (disarms and reports the whole view).
+    let t0 = Instant::now();
+    for v in &s.views {
+        let r = v + 7 * PAGE..v + 8 * PAGE;
+        t.begin_op(r.clone());
+        t.end_op(r);
+    }
+    let ops = t0.elapsed();
+    assert_eq!(t.stats().armed_now, 0);
+    collect(&mut t);
+    let t0 = Instant::now();
+    for r in &ranges {
+        unsafe { t.sight(r.clone()) };
+    }
+    let resight = t0.elapsed();
+    let t0 = Instant::now();
+    for r in &ranges {
+        t.unregister(r.clone()).unwrap();
+    }
+    let unreg = t0.elapsed();
+    let (faults, _, left) = t.hook().fault_counts();
+    assert_eq!(left, 0);
+    assert_eq!(t.stats().protect_failures, 0);
+    eprintln!(
+        "title scale (4 GiB, 2 views, {RANGES} ranges of {} KiB = {:.2} GiB): touch {touch:?}; \
+         sight {sight:?} ({:.1} us per range), sight again {again:?}; {faults} faults p50 {:.1} \
+         p90 {:.1} p99 {:.1} us; collect {collect_t:?}; 2 ops {ops:?}; re-sight {resight:?}; \
+         unregister {unreg:?}; stats {:?}",
+        each >> 10,
+        (RANGES * each) as f64 / (1u64 << 30) as f64,
+        sight.as_secs_f64() * 1e6 / RANGES as f64,
+        q(0.5),
+        q(0.9),
+        q(0.99),
+        t.stats()
+    );
+}
