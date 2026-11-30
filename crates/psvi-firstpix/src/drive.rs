@@ -299,7 +299,7 @@ pub struct Driven<'c> {
 }
 
 /// One command-processor write of [`Driven::cp_written`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpWritten {
     /// Oracle ordinal of the first op that sees it (the version's ordinal).
     pub ordinal: u64,
@@ -308,7 +308,15 @@ pub struct CpWritten {
     /// A copy whose source a shader wrote: the versioned bytes are the CPU-known source, not
     /// what the GPU copied.
     pub from_shader: bool,
+    /// The bytes written (CPU-known: packet data, fill, copy of CPU-known memory), at most
+    /// [`CP_DATA_MAX`]; empty for a copy of shader-written bytes or a larger write. A write can
+    /// leave the CPU-side memory as it was (it held the same bytes) while the GPU's copy holds
+    /// other ones: a version difference does not show it, these bytes do.
+    pub data: Vec<u8>,
 }
+
+/// Largest command-processor write whose bytes [`CpWritten::data`] keeps.
+pub const CP_DATA_MAX: u64 = 1 << 20;
 
 /// Page -> versions (see [`Driven::versions`]).
 pub type MemVersions = HashMap<u64, Vec<(u64, Box<[u8; 4096]>)>>;
@@ -918,7 +926,14 @@ fn drive_late_in<'c, 's, 'e>(
                         _ => false,
                     };
                     if let Some(ord) = record_ord {
-                        cp_written.push(CpWritten { ordinal: ord, address: a, bytes: n, from_shader });
+                        let mut data = Vec::new();
+                        if !from_shader && n <= CP_DATA_MAX {
+                            data.resize(n as usize, 0);
+                            if !map.read(a, &mut data) {
+                                data.clear();
+                            }
+                        }
+                        cp_written.push(CpWritten { ordinal: ord, address: a, bytes: n, from_shader, data });
                     }
                     if from_shader {
                         iv_insert(&mut shader_written, a, a.saturating_add(n));

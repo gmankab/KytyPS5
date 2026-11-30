@@ -494,22 +494,36 @@ fn without_writebacks(
 }
 
 /// The value the CPU gave the word at `a` in the newest of `events` (those not entered into the
-/// arena yet; (op, page, version index), in order) that op `o` sees and that changed the word.
+/// arena yet; (op, page, version index), in order) that op `o` sees and that changed the word:
+/// (the event's op, value).
 fn cpu_word(
     versions: &psvi_firstpix::drive::MemVersions,
     events: &[(u64, u64, usize)],
     o: u64,
     a: u64,
-) -> Option<u32> {
+) -> Option<(u64, u32)> {
     let (pg, off) = (a & !4095, (a & 4092) as usize);
     let list = versions.get(&pg)?;
     events
         .iter()
         .take_while(|e| e.0 <= o)
         .filter(|e| e.1 == pg)
-        .filter_map(|&(_, _, k)| {
+        .filter_map(|&(e, _, k)| {
             let (old, new) = (&list[k - 1].1[off..off + 4], &list[k].1[off..off + 4]);
-            (old != new).then(|| u32::from_le_bytes([new[0], new[1], new[2], new[3]]))
+            (old != new).then(|| (e, u32::from_le_bytes([new[0], new[1], new[2], new[3]])))
+        })
+        .last()
+}
+
+/// The word at `a` in the newest of the command-processor writes `cp` (not entered into the
+/// arena yet, in ordinal order) that op `o` sees: (the write's op, value).
+fn cp_word(cp: &[psvi_firstpix::drive::CpWritten], o: u64, a: u64) -> Option<(u64, u32)> {
+    cp.iter()
+        .take_while(|w| w.ordinal <= o)
+        .filter(|w| w.address <= a && a + 4 <= w.address + w.data.len() as u64)
+        .map(|w| {
+            let i = (a - w.address) as usize;
+            (w.ordinal, u32::from_le_bytes([w.data[i], w.data[i + 1], w.data[i + 2], w.data[i + 3]]))
         })
         .last()
 }
@@ -1978,6 +1992,28 @@ fn main() -> ExitCode {
         .filter(|w| !w.from_shader)
         .map(|w| (w.ordinal, w.address, w.address.saturating_add(w.bytes)))
         .collect();
+    // Their bytes, for the writes on pages GPU ops write: entered at their point of the stream
+    // (before the first op that sees them) whatever the CPU-side versions show. A version only
+    // shows the words a write changed in the CPU's memory; the GPU's copy can hold other bytes
+    // there (gold-1d pass 34: the WRITE_DATA seen by op 2670 sets the V# record count at
+    // 0x10a46a5868 to 1, the value the CPU memory had already, over op 2375's float in the arena;
+    // op 2739's descriptor guard refused the float).
+    let cp_supplies: Vec<psvi_firstpix::drive::CpWritten> = if as_of_op {
+        let mut v: Vec<_> = driven
+            .cp_written
+            .iter()
+            .filter(|w| !w.data.is_empty())
+            .filter(|w| {
+                let end = w.address.saturating_add(w.bytes);
+                (w.address & !4095..end).step_by(4096).any(|p| gpu_pages.contains(&p))
+            })
+            .cloned()
+            .collect();
+        v.sort_by_key(|w| w.ordinal);
+        v
+    } else {
+        Vec::new()
+    };
     if let Some(a) = trace_word {
         for w in driven.cp_written.iter().filter(|w| w.address <= a && a < w.address.saturating_add(w.bytes)) {
             println!(
@@ -3091,6 +3127,8 @@ fn main() -> ExitCode {
         // CPU changes on GPU-written pages: next event; (word runs, bytes) entered; words of a
         // deferral read-back taken from a change not entered yet.
         let (mut gev_next, mut cpu_delta, mut cpu_words) = (0usize, (0u64, 0u64), 0u64);
+        // Command-processor writes on GPU-written pages: next one; (writes, bytes) entered.
+        let (mut cp_next, mut cp_supplied) = (0usize, (0u64, 0u64));
         // Changes on GPU-written pages that are the reference's own GPU results written back
         // (`without_writebacks`): bytes left out.
         let mut writeback_bytes = 0u64;
@@ -3260,8 +3298,29 @@ fn main() -> ExitCode {
                         n += 1;
                         ev_next += 1;
                     }
-                    // CPU changes on pages GPU ops write: the changed words only.
-                    while gev_next < gpu_events.len() && gpu_events[gev_next].0 <= to {
+                    // CPU changes on pages GPU ops write: the changed words only; and the
+                    // command processor's writes there whole. In ordinal order (a write before
+                    // a CPU change of the same op: the change is the newer state).
+                    loop {
+                        let ev_due = gev_next < gpu_events.len() && gpu_events[gev_next].0 <= to;
+                        if let Some(w) = cp_supplies.get(cp_next).filter(|w| w.ordinal <= to)
+                            && (!ev_due || w.ordinal <= gpu_events[gev_next].0)
+                        {
+                            cpu_supply(&mem, &amap, &mut r.lower, w.address, &w.data);
+                            cp_supplied.0 += 1;
+                            cp_supplied.1 += w.bytes;
+                            if let Some(a) = trace_word.filter(|a| w.address <= *a && *a < w.address + w.bytes) {
+                                println!(
+                                    "trace word {a:#x}: command-processor write {:#x}+{:#x} seen by op {} entered before op {to}",
+                                    w.address, w.bytes, w.ordinal
+                                );
+                            }
+                            cp_next += 1;
+                            continue;
+                        }
+                        if !ev_due {
+                            break;
+                        }
                         let (ord, pg, k) = gpu_events[gev_next];
                         let list = &gpu_versions[&pg];
                         let runs = cpu_delta_words(&list[k - 1].1[..], &list[k].1[..]);
@@ -3472,9 +3531,17 @@ fn main() -> ExitCode {
                     let w = if *ok { got.next().flatten() } else { None }
                         .filter(|b| b.len() >= 4)
                         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                    // A CPU change of this word that op `o` sees and the arena does not hold yet
-                    // (its event lies after the last unit's first op).
-                    let w = w.map(|v| match cpu_word(&gpu_versions, &gpu_events[gev_next..], o, a) {
+                    // A CPU change or command-processor write of this word that op `o` sees and
+                    // the arena does not hold yet (after the last unit's first op); the newer
+                    // of the two (a CPU change of the same op is the newer state).
+                    let late = match (
+                        cpu_word(&gpu_versions, &gpu_events[gev_next..], o, a),
+                        cp_word(&cp_supplies[cp_next..], o, a),
+                    ) {
+                        (Some(c), Some(p)) => Some(if p.0 > c.0 { p.1 } else { c.1 }),
+                        (c, p) => c.or(p).map(|x| x.1),
+                    };
+                    let w = w.map(|v| match late {
                         Some(c) => {
                             cpu_words += u64::from(c != v);
                             c
@@ -4233,6 +4300,12 @@ fn main() -> ExitCode {
                 gev_next,
                 gpu_events.len()
             );
+            println!(
+                "memory as of op: {} command-processor writes ({} bytes) on GPU-written pages entered whole ({} in the window)",
+                cp_supplied.0,
+                cp_supplied.1,
+                cp_supplies.len()
+            );
         }
         println!("{}", psvi_firstpix::safety::rss_line("end of the passes"));
         print_meter(&meter, &driven, &assist, &from_capture, (fc.ranges, fc.bytes, fc.uncovered));
@@ -4344,7 +4417,26 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit, without_writebacks};
+    use super::{cp_word, gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit, without_writebacks};
+
+    #[test]
+    fn cp_word_takes_the_newest_write_the_op_sees() {
+        use psvi_firstpix::drive::CpWritten;
+        let w = |ordinal: u64, address: u64, v: u32| CpWritten {
+            ordinal,
+            address,
+            bytes: 8,
+            from_shader: false,
+            data: [v.to_le_bytes(), v.to_le_bytes()].concat(),
+        };
+        let cp = [w(10, 0x100, 1), w(20, 0x104, 2), w(30, 0x100, 3)];
+        assert_eq!(cp_word(&cp, 25, 0x104), Some((20, 2)));
+        assert_eq!(cp_word(&cp, 25, 0x100), Some((10, 1)));
+        assert_eq!(cp_word(&cp, 30, 0x104), Some((30, 3)));
+        assert_eq!(cp_word(&cp, 5, 0x100), None);
+        // Past the end of every write.
+        assert_eq!(cp_word(&cp, 40, 0x10c), None);
+    }
 
     #[test]
     fn writebacks_of_gpu_results_are_left_out() {
