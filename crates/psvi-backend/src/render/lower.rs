@@ -840,6 +840,9 @@ pub struct Lowering {
     /// The frame count ([`LowerStats::frames`]) of each refused op's taint (op tag), while the
     /// carried taint refers to it (with [`Self::taint_carry_frames`] only).
     carried_born: HashMap<u64, u64>,
+    /// The producer whose taint the host's next refusal is a consequence of
+    /// ([`Self::refuse_host_consequence`]).
+    consequence_of: Option<u64>,
     /// Whether the taint outlives its frame (default off: the harness's per-frame model).
     pub taint_carry: TaintCarry,
     pub carry_stats: CarryStats,
@@ -1253,6 +1256,7 @@ impl Lowering {
             carried: Taint::default(),
             taint_carry_frames: None,
             carried_born: HashMap::new(),
+            consequence_of: None,
             taint_carry: TaintCarry::Off,
             carry_stats: CarryStats::default(),
             carry_last: CarriedFrame::default(),
@@ -1789,6 +1793,7 @@ impl Lowering {
     }
 
     fn refuse(&mut self, op: &OpIn<'_>, w: Option<&ShaderWork>, r: Refusal) -> Refusal {
+        let hinted = self.consequence_of.take();
         if DIAG_LAST_REFUSAL_ON.load(std::sync::atomic::Ordering::Relaxed)
             && let Ok(mut g) = DIAG_LAST_REFUSAL.lock()
         {
@@ -1811,7 +1816,18 @@ impl Lowering {
         if let Some(w) = w {
             let carry = self.taint_carry != TaintCarry::Off;
             if carry && self.taint_carry_frames.is_some() {
-                self.carried_born.insert(op.tag, self.stats.frames);
+                // A consequence (refused for a producer's taint) is as old as its producer's
+                // refusal: its taint expires with the root's, so a chain dies after the carry
+                // frames unless a new original root refuses (else each frame's consequences
+                // re-taint what they write and the chain never ends).
+                let producer = match &r {
+                    Refusal::Upstream(t) | Refusal::Carried(t) => Some(*t),
+                    _ => hinted,
+                };
+                let born = producer
+                    .and_then(|t| self.carried_born.get(&t).copied())
+                    .unwrap_or(self.stats.frames);
+                self.carried_born.insert(op.tag, born);
             }
             self.ptw_stats.count(self.page_table_writes(op.seg, w));
             let anywhere = self.writes_anywhere(op.seg, w);
@@ -1979,6 +1995,14 @@ impl Lowering {
     pub fn refuse_host(&mut self, op: &OpIn<'_>, why: String) -> Refusal {
         let w = op.op.kind.shader_work().copied();
         self.refuse(op, w.as_ref(), Refusal::Host(why))
+    }
+
+    /// [`Self::refuse_host`] for a consequence of refused op `producer`'s taint (the host
+    /// found it, e.g. a deferred resolve's piece a refused producer wrote): its taint is as old
+    /// as the producer's ([`Self::taint_carry_frames`]).
+    pub fn refuse_host_consequence(&mut self, op: &OpIn<'_>, why: String, producer: Option<u64>) -> Refusal {
+        self.consequence_of = producer;
+        self.refuse_host(op, why)
     }
 
     /// The array shape a draw's attachment asks for: (layers the image needs, guest slice
@@ -6403,6 +6427,53 @@ mod tests {
                 assert!(l.carried_born.is_empty());
             }
         }
+    }
+
+    /// `taint_carry_frames = Some(1)`: consequences are as old as their root. A reader refused
+    /// for the root's carried taint in frame 1, and an op the host refuses there as a
+    /// consequence of it, taint their writes for frame 1 only: at frame 2 the whole chain
+    /// expired (before: born in frame 1, they were carried into frame 2 and their readers
+    /// re-tainted frame 3, and so on).
+    #[test]
+    fn consequences_expire_with_their_root() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Refuse;
+        l.taint_carry_frames = Some(1);
+        l.begin_frame(0);
+        // Frame 0: the root (tag 1) is refused; it writes 0x2000..0x2100.
+        let (s, op) = dispatch_segment(false, false);
+        let _ = l.refuse_host(&op_in(&s, &op), "root".into());
+        l.begin_frame(1);
+        // Frame 1: a reader of the carried taint (tag 2) is refused for it.
+        let (r, rop) = reader_segment(0x2000, 0x100);
+        let got = l.push(&OpIn { tag: 2, ..op_in(&r, &rop) }, &Mem, &Facts, &reqs, n);
+        assert_eq!(got, Err(Refusal::Carried(1)));
+        assert_eq!(l.carried_born.get(&2), l.carried_born.get(&1));
+        // A consequence the host found (deferred resolve: the piece the root wrote) writes
+        // 0x5000..0x5100; an original root of frame 1 writes 0x7000..0x7100.
+        let (w, wop) = writer_segment(0x5000, 0x100);
+        let _ = l.refuse_host_consequence(&OpIn { tag: 3, ..op_in(&w, &wop) }, "consequence".into(), Some(1));
+        let (w2, w2op) = writer_segment(0x7000, 0x100);
+        let _ = l.refuse_host(&OpIn { tag: 4, ..op_in(&w2, &w2op) }, "new root".into());
+        assert_eq!(l.carried_born.get(&3), l.carried_born.get(&1));
+        assert_ne!(l.carried_born.get(&4), l.carried_born.get(&1));
+        assert!(l.tainted(0x5000, 0x5001).is_some());
+        // Frame 2: the root's chain expired; the new root's taint is carried one frame more.
+        l.begin_frame(2);
+        assert!(l.tainted(0x2000, 0x2001).is_none());
+        assert!(l.tainted(0x5000, 0x5001).is_none(), "the consequence expired with its root");
+        assert_eq!(l.tainted(0x7000, 0x7001), Some(4));
+        let (r2, r2op) = reader_segment(0x5000, 0x100);
+        assert!(l.push(&OpIn { tag: 5, ..op_in(&r2, &r2op) }, &Mem, &Facts, &reqs, n).is_ok());
+        // A host refusal without a producer is an original root of its own frame.
+        l.preps.clear();
+        let _ = l.refuse_host_consequence(&OpIn { tag: 6, ..op_in(&w, &wop) }, "own".into(), None);
+        l.begin_frame(3);
+        assert_eq!(l.tainted(0x5000, 0x5001), Some(6));
+        l.begin_frame(4);
+        assert!(l.tainted(0x5000, 0x5001).is_none());
     }
 
     /// An op whose own staging would overfill the frame region (here: a buffer that does not

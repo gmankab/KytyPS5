@@ -872,6 +872,10 @@ pub struct DeferStats {
     /// Pieces whose last writers rendered in an earlier frame (untainted arena bytes) brought
     /// back.
     pub earlier_frame_pieces: u64,
+    /// Refused writes left out of the GPU-written set at frame ends (`refused_to_forget`):
+    /// ranges, bytes.
+    pub refused_forgotten: u64,
+    pub refused_forgotten_bytes: u64,
     /// Time copying resolve's GPU-written set before each segment's resolve (the start of the
     /// stream-ordered set the walks are judged against).
     pub pre_clone_ns: u64,
@@ -1067,6 +1071,12 @@ pub struct LiveRender<'s> {
     defer_cause: Option<crate::diag_roots::Cause>,
     /// Frame lines of [`Self::roots`] logged so far (at most 600).
     roots_lines: u32,
+    /// Whether the last op [`Self::note_writes`] took note of rendered (`None`: none since the
+    /// mark before the op).
+    last_noted: Option<bool>,
+    /// This frame: the walk writes of ops that did not render, which entered the GPU-written
+    /// set ([`crate::defer_deps::refused_to_forget`] at the frame end).
+    refused_dirty: Vec<(u64, u64)>,
 }
 
 /// Golden per-pass GPU-written buffer ranges (offline ground truth).
@@ -1550,6 +1560,8 @@ impl<'s> LiveRender<'s> {
             roots: diag_roots.then(Default::default),
             defer_cause: None,
             roots_lines: 0,
+            last_noted: None,
+            refused_dirty: Vec::new(),
         })
     }
 
@@ -2928,6 +2940,7 @@ impl<'s> LiveRender<'s> {
 
     /// Records an op's writes of this frame (rendered or not) for the deferred resolve.
     fn note_writes(&mut self, seg: &ResolvedSegment, op: &ResolvedOp, rendered: bool) {
+        self.last_noted = Some(rendered);
         if !self.cfg.defer {
             return;
         }
@@ -3881,6 +3894,16 @@ impl RenderSide for LiveRender<'_> {
                             let label = format!("frame change to {}", op.id.frame);
                             self.submit(&label);
                         }
+                        // The ending frame's refused writes leave the GPU-written set (no arena
+                        // place holds them; the carried taint keeps their consequences).
+                        if !self.refused_dirty.is_empty() {
+                            let refused = std::mem::take(&mut self.refused_dirty);
+                            for (a, b) in crate::defer_deps::refused_to_forget(&refused, &self.rendered_writes) {
+                                self.stats.defer.refused_forgotten += 1;
+                                self.stats.defer.refused_forgotten_bytes += b - a;
+                                self.forget_gpu_written(a, b);
+                            }
+                        }
                         if self.cfg.defer && self.cfg.frame_writeback && self.frame.is_some() {
                             self.frame_write_back(&rd);
                         }
@@ -3936,6 +3959,7 @@ impl RenderSide for LiveRender<'_> {
                     }
                     crate::diag::phase(crate::diag::OP);
                     let s = op.id.op;
+                    self.last_noted = None;
                     // Deferred resolve: the op's walk is judged at its turn against the
                     // GPU-written set of this point of the stream. A walk resolve left
                     // unflagged needs no look while nothing entered that set, and no guest
@@ -4024,10 +4048,22 @@ impl RenderSide for LiveRender<'_> {
                             if let Some(w) = o.kind.shader_work() {
                                 self.learn_module_facts(seg, w);
                             }
-                            let _ = self
-                                .renderer
-                                .lower
-                                .refuse_host(&inp, format!("gpu-dependent, deferred: {why}"));
+                            // A refused producer's piece: the refusal is its consequence (its
+                            // carried taint expires with the producer's).
+                            let producer = {
+                                use crate::defer_deps::{EARLIER_TAINTED, NOT_RENDERED, PAGE_TABLE_WRITER};
+                                match (why, piece_range) {
+                                    (NOT_RENDERED | EARLIER_TAINTED | PAGE_TABLE_WRITER, Some((a, b))) => {
+                                        self.renderer.lower.tainted(a, b)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            let _ = self.renderer.lower.refuse_host_consequence(
+                                &inp,
+                                format!("gpu-dependent, deferred: {why}"),
+                                producer,
+                            );
                             self.note_writes(seg, o, false);
                         }
                         Ok(how) => {
@@ -4095,6 +4131,10 @@ impl RenderSide for LiveRender<'_> {
                             };
                             for &(a, b) in writes {
                                 now.add_canonical(a, b - a);
+                            }
+                            // A refused op wrote nothing: these leave the set at the frame end.
+                            if self.last_noted == Some(false) {
+                                self.refused_dirty.extend_from_slice(writes);
                             }
                         }
                         self.seg_late |= used.is_some();
@@ -4599,7 +4639,7 @@ impl RenderSide for LiveRender<'_> {
                 by.push("none".into());
             }
             format!(
-                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} batches={} batched_ops={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2} readbacks/f={:.1} skipped_writer_between={} flag_cleared={} ahead={} unflagged={} stale_walks={} batch_pieces_skipped={} earlier_frame_pieces={} pre_clone_ms/f={:.2}",
+                "{line} | defer ops={} rendered={} zero={} refused={} [{}] rounds={} batches={} batched_ops={} waits/f={:.1} wait_ms/f={:.2} rb_ranges/f={:.1} rb_kib/f={:.1} wb_kib/f={:.1} reres_ops/f={:.1} reres_ms/f={:.2} fwb_kib/f={:.1} fwb_ms/f={:.2} readbacks/f={:.1} skipped_writer_between={} flag_cleared={} ahead={} unflagged={} stale_walks={} batch_pieces_skipped={} earlier_frame_pieces={} refused_forgotten={} refused_forgotten_kib={} pre_clone_ms/f={:.2}",
                 d.ops - l.ops,
                 d.rendered - l.rendered,
                 d.zero_work - l.zero_work,
@@ -4625,6 +4665,8 @@ impl RenderSide for LiveRender<'_> {
                 d.stale_walks - l.stale_walks,
                 d.batch_pieces_skipped - l.batch_pieces_skipped,
                 d.earlier_frame_pieces - l.earlier_frame_pieces,
+                d.refused_forgotten - l.refused_forgotten,
+                (d.refused_forgotten_bytes - l.refused_forgotten_bytes) / 1024,
                 (d.pre_clone_ns - l.pre_clone_ns) as f64 / 1e6 / flips,
             )
         } else {

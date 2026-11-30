@@ -295,6 +295,43 @@ pub fn classify(
     Ok(())
 }
 
+/// Write ranges larger than this are page-table wildcards (`(0, PT_WILDCARD_END)`), not
+/// writes of a known place: [`refused_to_forget`] keeps them.
+pub const FORGET_MAX: u64 = 1 << 32;
+
+/// At a frame end: the parts of the frame's refused writes (`refused`: the walk writes of ops
+/// that did not render, which entered the GPU-written set although nothing was written) that no
+/// rendered op of the frame wrote (`rendered`), sorted and coalesced. They leave the
+/// GPU-written set: no arena place holds bytes for them (a refused op binds nothing), so a
+/// later frame's reader of such a piece was refused "not in the arena (written in an earlier
+/// frame)" for as long as the run lasted, and refused again in every frame after, its own
+/// writes joining the set. The refusal's consequences are the carried taint's job (it expires
+/// after `PSVI_RENDER_TAINT_CARRY_FRAMES`); afterwards guest memory is the truth for them, as
+/// for any byte no rendered op wrote. Wildcards ([`FORGET_MAX`]) stay.
+pub fn refused_to_forget(refused: &[(u64, u64)], rendered: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let r = merged(refused.iter().copied().filter(|&(a, b)| b.saturating_sub(a) <= FORGET_MAX).collect());
+    let keep = merged(rendered.to_vec());
+    let mut out = Vec::new();
+    for (mut a, b) in r {
+        for &(x, y) in &keep {
+            if y <= a || x >= b {
+                continue;
+            }
+            if x > a {
+                out.push((a, x));
+            }
+            a = a.max(y);
+            if a >= b {
+                break;
+            }
+        }
+        if a < b {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
 /// The other guest addresses that show the canonical range `[a, b)` (aliased memory only):
 /// `f(address, offset into the range, bytes)` for each. A memory view that is not the host's
 /// (the replay's overlay) must be written through every one of them.
@@ -566,5 +603,29 @@ mod tests {
             merged(vec![(0x30, 0x40), (0x10, 0x20), (0x20, 0x28), (0x38, 0x48), (5, 5)]),
             vec![(0x10, 0x28), (0x30, 0x48)]
         );
+    }
+
+    /// A refused op's walk writes leave the GPU-written set at the frame end, except where a
+    /// rendered op of the frame wrote (its bytes are in the arena) and page-table wildcards.
+    #[test]
+    fn refused_writes_leave_the_set_at_frame_end() {
+        let refused = [(0x1000, 0x1008), (0x1004, 0x1010), (0x2000, 0x3000), (0, 0x1_0000_0000_0000)];
+        let rendered = [(0x2100, 0x2200), (0x2800, 0x3800), (0x1010, 0x1020)];
+        assert_eq!(
+            refused_to_forget(&refused, &rendered),
+            vec![(0x1000, 0x1010), (0x2000, 0x2100), (0x2200, 0x2800)]
+        );
+        assert!(refused_to_forget(&[(0x10, 0x20)], &[(0, 0x100)]).is_empty());
+        assert_eq!(refused_to_forget(&[(0x10, 0x20)], &[]), vec![(0x10, 0x20)]);
+        // After the forget, a later frame's piece over them is no longer pending: the reader is
+        // not refused "not in the arena (written in an earlier frame)".
+        let mut now = GpuDirty::default();
+        now.add_canonical(0x1000, 0x10);
+        now.add_canonical(0x2100, 0x100);
+        for (a, b) in refused_to_forget(&refused, &rendered) {
+            now.remove(a, b - a);
+        }
+        let j = judge(&[gr(0x1004, 4), gr(0x2180, 8)], 0, &now, &Changed::default());
+        assert_eq!(j.pending, vec![(0x2180, 0x2188)], "the rendered write stays GPU-written");
     }
 }
