@@ -807,6 +807,13 @@ pub struct Lowering {
     /// taints all memory, the old rule; the counters classify either way).
     pub ptw_bound: bool,
     pub ptw_stats: PtwStats,
+    /// Diagnostics (a host's refusal-chain roots): when on, [`Self::last_refusal`] keeps the
+    /// tag and reason of the latest refusal.
+    pub keep_last_refusal: bool,
+    pub last_refusal: Option<(u64, Refusal)>,
+    /// Upstream-missing refusals of the frame's taint (cumulative): (exact reads hit a tainted
+    /// range, only wildcard reads (page table / image heap) did).
+    pub upstream_split: (u64, u64),
     /// `has_address_writes` of the modules seen by [`Self::push`] (facts are immutable per id).
     addr_writes: HashMap<u64, bool>,
     /// HTile addresses and depth/stencil planes seen at draws (persistent).
@@ -1157,6 +1164,9 @@ impl Lowering {
             carry_last: CarriedFrame::default(),
             ptw_bound: true,
             ptw_stats: PtwStats::default(),
+            keep_last_refusal: false,
+            last_refusal: None,
+            upstream_split: (0, 0),
             addr_writes: HashMap::new(),
             metas: HashSet::new(),
             planes: BTreeSet::new(),
@@ -1688,6 +1698,9 @@ impl Lowering {
             *g = format!("op {}: {r}", op.tag);
         }
         *self.stats.refused.entry(r.category()).or_default() += 1;
+        if self.keep_last_refusal {
+            self.last_refusal = Some((op.tag, r.clone()));
+        }
         if self.stats.examples.len() < 40 {
             self.stats.examples.push(format!("op {}: {r}", op.tag));
         }
@@ -2020,7 +2033,12 @@ impl Lowering {
         if w.gpu_dependent && self.cfg.gpu_dependent == GpuDependentPolicy::Refuse {
             return Err(self.refuse(op, Some(&w), Refusal::GpuDependent));
         }
+        if let Some(o) = upstream_in(&self.taint, op.seg, &w, false) {
+            self.upstream_split.0 += 1;
+            return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
+        }
         if let Some(o) = upstream_in(&self.taint, op.seg, &w, true) {
+            self.upstream_split.1 += 1;
             return Err(self.refuse(op, Some(&w), Refusal::Upstream(o)));
         }
         // What the command processor reads (indirect records, index buffers) is not always in

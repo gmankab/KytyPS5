@@ -47,6 +47,8 @@ pub mod live_faults;
 #[cfg(feature = "render")]
 pub mod defer_deps;
 #[cfg(feature = "render")]
+pub mod diag_roots;
+#[cfg(feature = "render")]
 pub mod hostfacts;
 #[cfg(feature = "render")]
 pub mod callprog;

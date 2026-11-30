@@ -1061,6 +1061,12 @@ pub struct LiveRender<'s> {
     trace_tags: Vec<u64>,
     /// The piece the last deferral failed on (for the refusal's example line).
     defer_piece: Option<(u64, u64)>,
+    /// `PSVI_DIAG_ROOTS=1`: roots of the frame's refusal chains ([`crate::diag_roots`]).
+    roots: Option<crate::diag_roots::Roots>,
+    /// The cause of the deferral refusal being recorded (for [`Self::roots`]).
+    defer_cause: Option<crate::diag_roots::Cause>,
+    /// Frame lines of [`Self::roots`] logged so far (at most 600).
+    roots_lines: u32,
 }
 
 /// Golden per-pass GPU-written buffer ranges (offline ground truth).
@@ -1421,6 +1427,9 @@ impl<'s> LiveRender<'s> {
         // A refused op with page-table write accesses taints all memory only when its modules
         // may write through device addresses (or are not known); `0`: always (the old rule).
         renderer.lower.ptw_bound = std::env::var("PSVI_RENDER_PTW_BOUND").map_or(true, |v| v.trim() != "0");
+        // PSVI_DIAG_ROOTS=1: the roots of the frame's refusal chains (diagnostics).
+        let diag_roots = std::env::var("PSVI_DIAG_ROOTS").is_ok_and(|v| v == "1");
+        renderer.lower.keep_last_refusal = diag_roots;
         // PSVI_RENDER_INDIRECT_CAP (default 2^22, 0 = global caps only): every guarded indirect
         // record (draw elements, groups) is clamped to it while scenes are new.
         renderer.lower.indirect_cap = match std::env::var("PSVI_RENDER_INDIRECT_CAP").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -1534,6 +1543,9 @@ impl<'s> LiveRender<'s> {
                 .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
                 .unwrap_or_default(),
             defer_piece: None,
+            roots: diag_roots.then(Default::default),
+            defer_cause: None,
+            roots_lines: 0,
         })
     }
 
@@ -2959,6 +2971,9 @@ impl<'s> LiveRender<'s> {
                 self.writer_log.push((a, b, self.tag, ord));
             }
         }
+        if !rendered && self.roots.is_some() {
+            self.note_root(seg, w);
+        }
         if rendered {
             op_writes(seg, w, &mut self.rendered_writes);
             self.write_seq += 1;
@@ -2989,6 +3004,27 @@ impl<'s> LiveRender<'s> {
                 ));
             }
             self.unrendered_all = true;
+        }
+    }
+
+    /// `PSVI_DIAG_ROOTS`: records the refused op (tag `self.tag`) as a root or as chained to
+    /// the root whose taint refused it.
+    fn note_root(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
+        use crate::diag_roots::{reason_key, Cause};
+        use psvi_backend::render::Refusal;
+        let tag = self.tag;
+        let last = self.renderer.lower.last_refusal.take().filter(|(t, _)| *t == tag).map(|x| x.1);
+        let cause = match (self.defer_cause.take(), last) {
+            (Some(c), _) => c,
+            (None, Some(Refusal::Upstream(t))) => Cause::Tag(t),
+            (None, Some(Refusal::Carried(_))) => Cause::Own("upstream-carried (an earlier frame's refused op)".into()),
+            (None, Some(r)) => Cause::Own(reason_key(&r.to_string())),
+            (None, None) => Cause::Own("refused (reason not recorded)".into()),
+        };
+        let mut writes = Vec::new();
+        let all = op_writes(seg, w, &mut writes) && self.renderer.lower.writes_anywhere(seg, w);
+        if let Some(r) = self.roots.as_mut() {
+            r.refused(tag, cause, &writes, all);
         }
     }
 
@@ -3823,6 +3859,12 @@ impl RenderSide for LiveRender<'_> {
                             self.frame_write_back(&rd);
                         }
                         self.apply_toggles();
+                        if let Some(line) = self.roots.as_mut().and_then(|r| r.end_frame(self.frame))
+                            && self.roots_lines < 600
+                        {
+                            self.roots_lines += 1;
+                            self.log.line(&line);
+                        }
                         self.renderer.begin_frame(op.id.frame);
                         self.faults.frame_start(&mut self.renderer, &rd, &mem, seq, op.id.frame, self.log);
                         self.frame = Some(op.id.frame);
@@ -3908,9 +3950,28 @@ impl RenderSide for LiveRender<'_> {
                                 None => (&resolved, op),
                             };
                             self.tag += 1;
-                            let piece = self
-                                .defer_piece
-                                .take()
+                            let piece_range = self.defer_piece.take();
+                            if self.roots.is_some() {
+                                use crate::defer_deps::{NOT_RENDERED, PAGE_TABLE_WRITER};
+                                use crate::diag_roots::Cause;
+                                self.defer_cause = Some(match (why, piece_range) {
+                                    (PAGE_TABLE_WRITER, _) => Cause::AllMemory,
+                                    (NOT_RENDERED, Some((a, b))) => {
+                                        // Unrendered writes over the piece, else the taint
+                                        // over what rendered ops wrote there.
+                                        if hits(&self.unrendered, a, b) {
+                                            Cause::Range(a, b)
+                                        } else {
+                                            match self.renderer.lower.tainted(a, b) {
+                                                Some(t) => Cause::Tag(t),
+                                                None => Cause::Range(a, b),
+                                            }
+                                        }
+                                    }
+                                    _ => Cause::Own(format!("deferred: {why}")),
+                                });
+                            }
+                            let piece = piece_range
                                 .map(|(a, b)| format!(" (piece {a:#x}+{:#x})", b - a))
                                 .unwrap_or_default();
                             if self.stats.defer.examples.len() < 24 {
@@ -4187,6 +4248,10 @@ impl RenderSide for LiveRender<'_> {
     }
 
     fn report_line(&mut self, now_s: f64, _dt: f64) -> String {
+        if let Some(r) = &self.roots {
+            let (exact, wild) = self.renderer.lower.upstream_split;
+            self.log.line(&format!("{} | upstream exact={exact} wildcard_only={wild}", r.summary(10)));
+        }
         let s = &self.stats;
         let (ls, lref, lr, lp) = &self.last;
         let rs = &self.renderer.stats;
