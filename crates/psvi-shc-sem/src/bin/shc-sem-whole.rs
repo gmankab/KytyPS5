@@ -167,6 +167,7 @@ fn whole(recipes: &Path, count: usize, skip: usize) {
                             | IrOp::DeviceAddrStore { .. }
                             | IrOp::SharedStore { .. }
                             | IrOp::SharedAtomic { .. }
+                            | IrOp::SharedAtomic64 { .. }
                             | IrOp::ImageStore { .. }
                             | IrOp::ImageAtomic { .. } => {
                                 total += 1;

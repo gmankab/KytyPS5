@@ -152,6 +152,21 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     if uses_image_query {
         b.capability(cap::IMAGE_QUERY);
     }
+    // SHC7: 64-bit LDS atomics read the workgroup array through a second, u64 view
+    // (SharedAtomicCmpSwap64 and friends, Memory.cpp:1064-1102; EnsureLdsStorage
+    // spirvEmitterMemoryHelpers.cpp:325-343)
+    let uses_lds_u64 = ir
+        .blocks
+        .iter()
+        .any(|blk| blk.insts.iter().any(|i| matches!(i.op, IrOp::SharedAtomic64 { .. })));
+    if uses_lds_u64 {
+        b.capability(cap::INT64);
+        b.capability(cap::INT64_ATOMICS);
+        if ir.stage == Stage::Compute {
+            b.capability(cap::WORKGROUP_MEMORY_EXPLICIT_LAYOUT_KHR);
+            b.extension("SPV_KHR_workgroup_memory_explicit_layout");
+        }
+    }
     let uses_v1_bda = profile.layout == LayoutVersion::V1
         && ir.resources.device_address_access != DeviceAddressAccess::None;
     let has_heap = ir
@@ -212,7 +227,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             &[ptr_psb, storage::PHYSICAL_STORAGE_BUFFER, psb_struct],
         );
         (u64_id, ptr_psb)
-    } else if has_heap {
+    } else if has_heap || uses_lds_u64 {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
         (u64_id, 0)
@@ -310,7 +325,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             {
                 Some("wave-level operation with a host subgroup size other than the wave size")
             }
-            IrOp::SharedLoad { .. } | IrOp::SharedStore { .. } | IrOp::SharedAtomic { .. } if ir.stage != Stage::Compute => {
+            IrOp::SharedLoad { .. }
+            | IrOp::SharedStore { .. }
+            | IrOp::SharedAtomic { .. }
+            | IrOp::SharedAtomic64 { .. }
+                if ir.stage != Stage::Compute =>
+            {
                 Some("non-compute LDS size")
             }
             _ => None,
@@ -794,6 +814,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     let mut var_lds = None;
     let mut ty_ptr_lds_u32 = 0u32;
+    let mut var_lds_u64 = None;
+    let mut ty_ptr_lds_u64 = 0u32;
+    // true when the LDS variables are explicit-layout Blocks (compute + 64-bit atomics):
+    // accesses then index member 0 before the element index (EnsureLdsStorage,
+    // spirvEmitterMemoryHelpers.cpp:325-343)
+    let mut lds_member = false;
     if ir.resources.uses_shared_memory {
         info_flags |= 1 << 4;
         // Only compute has workgroup memory in Vulkan; the reference gives other stages a
@@ -803,28 +829,73 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         // input info's LDS size is consumed (open gap).
         let lds_class = if ir.stage == Stage::Compute { storage::WORKGROUP } else { storage::PRIVATE };
         let lds_dwords = if ir.stage == Stage::Compute { (ir.resources.shared_memory_bytes / 4).max(256) } else { 1024 };
+        // compute shaders with 64-bit LDS atomics get a second, u64 view of the same
+        // storage; both views are Block structs so SPV_KHR_workgroup_memory_explicit_layout
+        // lays them out identically and OpDecorate Aliased lets them overlap
+        // (EnsureLdsStorage, spirvEmitterMemoryHelpers.cpp:325-343)
+        lds_member = uses_lds_u64 && ir.stage == Stage::Compute;
         let c_lds = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
         let ty_lds_arr = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_lds_arr, ty_u32, c_lds]);
-        let ty_ptr_lds_arr = b.alloc_id();
-        SpirvBuilder::emit_into(
-            &mut b.types_globals,
-            op::TYPE_POINTER,
-            &[ty_ptr_lds_arr, lds_class, ty_lds_arr],
-        );
+        if lds_member {
+            b.decorate(ty_lds_arr, deco::ARRAY_STRIDE, &[4]);
+        }
         ty_ptr_lds_u32 = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
             op::TYPE_POINTER,
             &[ty_ptr_lds_u32, lds_class, ty_u32],
         );
+        let var_ty = if lds_member {
+            let sty = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[sty, ty_lds_arr]);
+            b.decorate(sty, deco::BLOCK, &[]);
+            b.member_decorate(sty, 0, deco::OFFSET, &[0]);
+            let p = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[p, lds_class, sty]);
+            p
+        } else {
+            let p = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[p, lds_class, ty_lds_arr]);
+            p
+        };
         let var = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
             op::VARIABLE,
-            &[ty_ptr_lds_arr, var, lds_class],
+            &[var_ty, var, lds_class],
         );
+        if lds_member {
+            b.decorate(var, deco::ALIASED, &[]);
+        }
         var_lds = Some(var);
+        if lds_member {
+            // the u64 view: the same dword count rounded down to qwords, same Block layout
+            let c_lds64 = get_const_u32(&mut b, &mut u32_consts, (lds_dwords / 2).max(1));
+            let ty_lds_arr64 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ARRAY, &[ty_lds_arr64, ty_u64, c_lds64]);
+            b.decorate(ty_lds_arr64, deco::ARRAY_STRIDE, &[8]);
+            let sty64 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[sty64, ty_lds_arr64]);
+            b.decorate(sty64, deco::BLOCK, &[]);
+            b.member_decorate(sty64, 0, deco::OFFSET, &[0]);
+            let var_ty64 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[var_ty64, lds_class, sty64]);
+            ty_ptr_lds_u64 = b.alloc_id();
+            SpirvBuilder::emit_into(
+                &mut b.types_globals,
+                op::TYPE_POINTER,
+                &[ty_ptr_lds_u64, lds_class, ty_u64],
+            );
+            let var64 = b.alloc_id();
+            SpirvBuilder::emit_into(
+                &mut b.types_globals,
+                op::VARIABLE,
+                &[var_ty64, var64, lds_class],
+            );
+            b.decorate(var64, deco::ALIASED, &[]);
+            var_lds_u64 = Some(var64);
+        }
     }
 
     // SHCBIND: every pixel parameter input the input info lists (CollectPixelInputs,
@@ -2541,7 +2612,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
                         let ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        let mut ac = vec![ty_ptr_lds_u32, ptr, var];
+                        if lds_member {
+                            ac.push(c0);
+                        }
+                        ac.push(idx);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
                         let id = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
                         id
@@ -2555,7 +2631,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
                         let ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        let mut ac = vec![ty_ptr_lds_u32, ptr, var];
+                        if lds_member {
+                            ac.push(c0);
+                        }
+                        ac.push(idx);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(*value, &val_map)]);
                     }
                     0
@@ -2571,7 +2652,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
                         let ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, var, idx]);
+                        let mut ac = vec![ty_ptr_lds_u32, ptr, var];
+                        if lds_member {
+                            ac.push(c0);
+                        }
+                        ac.push(idx);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
                         if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax) {
                             // SHC7: DS_MIN_F32 / DS_MAX_F32 as a compare-exchange loop over the
                             // reference's float order (EmitSharedFloatAtomic spirvEmitterMemory.cpp
@@ -2637,6 +2723,68 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                     } else {
                         c0
+                    }
+                }
+                IrOp::SharedAtomic64 {
+                    byte_offset,
+                    value_lo,
+                    value_hi,
+                    compare_lo,
+                    compare_hi,
+                } => {
+                    lds_lane_sync(&mut b, &mut u32_consts, &get_const_u32, halves, cur_half, c3, c2);
+                    if let Some(var) = var_lds_u64 {
+                        // EmitSharedAtomic64 (spirvEmitterMemory.cpp:2080-2121): the byte
+                        // address is 8-byte aligned and selects a qword of the u64 view;
+                        // Value = the stored pair (IR arg2), Comparator = the compared pair
+                        // (IR arg1) — RDNA2 DS compares DATA and stores DATA2, opposite to
+                        // BUFFER atomics (spirvEmitterMemory.cpp:2116-2119)
+                        let c_fff8 = get_const_u32(&mut b, &mut u32_consts, 0xfff8);
+                        let aligned = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, aligned, get(*byte_offset, &val_map), c_fff8]);
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, aligned, c3]);
+                        let ptr = b.alloc_id();
+                        let mut ac = vec![ty_ptr_lds_u64, ptr, var];
+                        if lds_member {
+                            ac.push(c0);
+                        }
+                        ac.push(idx);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
+                        let pack = |b: &mut SpirvBuilder, lo: u32, hi: u32| -> u32 {
+                            let lo64 = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, lo]);
+                            let hi64 = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, hi]);
+                            let sh = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, sh, hi64, c32]);
+                            let packed = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, packed, lo64, sh]);
+                            packed
+                        };
+                        let val64 = pack(&mut b, get(*value_lo, &val_map), get(*value_hi, &val_map));
+                        let cmp64 = pack(&mut b, get(*compare_lo, &val_map), get(*compare_hi, &val_map));
+                        let res = b.alloc_id();
+                        // same relaxed + trailing barrier shape as the 32-bit path above
+                        SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u64, res, ptr, c2, c0, c0, val64, cmp64]);
+                        let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
+                        SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
+                        // the old qword back as a Vec2U32 (index 0 = low dword)
+                        let lo = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, lo, res]);
+                        let hi_sh = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u64, hi_sh, res, c32]);
+                        let hi = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, hi, hi_sh]);
+                        let pair = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, pair, lo, hi]);
+                        pair
+                    } else {
+                        // non-compute stages have no u64 view (their LDS is already a
+                        // declared gap); ExtractElement then reads a zero pair
+                        let pair = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, pair, c0, c0]);
+                        pair
                     }
                 }
                 IrOp::DeviceAddrLoad {
@@ -3536,7 +3684,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, byte_a, c2]);
                         let ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_lds_u32, ptr, svar, idx]);
+                        let mut ac = vec![ty_ptr_lds_u32, ptr, svar];
+                        if lds_member {
+                            ac.push(c0);
+                        }
+                        ac.push(idx);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
                         let old = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, old, ptr]);
                         let next = b.alloc_id();
