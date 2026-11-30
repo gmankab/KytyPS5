@@ -73,6 +73,42 @@ pub fn store_stamp(store_file: &Path) -> Option<u64> {
     Some(xxhash_rust::xxh3::xxh3_64_with_seed(&head, len))
 }
 
+/// The cache's stamp: what a lowered program depends on besides its program key, i.e. the
+/// translator that made the plan (the store header's keyed stamp: translator stamp, codegen
+/// switches, store format) and the host facts the store header records. Appending records to the
+/// store keeps it, so a cache stays valid while the store grows; a new translator build (which
+/// resets the store) gives another one. Falls back to [`store_stamp`] for a store without a
+/// keyed stamp.
+pub fn cache_stamp(info: &psvi_shader::StoreInfo, store_file: &Path) -> Option<u64> {
+    if info.keyed_stamp == 0 {
+        return store_stamp(store_file);
+    }
+    let facts = format!(
+        "{}|{}|{:?}",
+        info.keyed_stamp, info.max_compute_shared_memory, info.profile
+    );
+    Some(xxhash_rust::xxh3::xxh3_64(facts.as_bytes()))
+}
+
+/// Other walk-cache files in the cache directory (for another stamp or lowering version).
+pub fn stale_files(store_file: &Path, stamp: u64) -> Vec<PathBuf> {
+    let current = cache_path(store_file, stamp);
+    let Some(dir) = current.parent() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p != &current
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("walkcache-") && n.ends_with(".bin"))
+        })
+        .collect()
+}
+
 /// The cache file for a store: `<dir>/walkcache-<stamp>-v<version>.bin`, `dir` from
 /// `PSVI_WALK_CACHE_DIR` or the store's directory.
 pub fn cache_path(store_file: &Path, stamp: u64) -> PathBuf {
@@ -166,6 +202,10 @@ impl WalkCache {
 
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
+    }
+
+    pub fn contains(&self, key_hash: u64) -> bool {
+        self.index.contains_key(&key_hash)
     }
 
     /// The cached program of a key, checksummed and decoded; `None` on a miss.
@@ -285,6 +325,235 @@ pub fn write(path: &Path, stamp: u64, entries: &[(u64, Entry)]) -> std::io::Resu
     std::fs::rename(&tmp, path)
 }
 
+/// Counters of a [`LiveBuild`] (cumulative).
+#[derive(Default)]
+pub struct LiveBuildStats {
+    /// Plans offered, lowered into new entries, not covered by the lowering, cache writes and
+    /// the entry count of the last write, failed writes.
+    pub offered: std::sync::atomic::AtomicU64,
+    pub added: std::sync::atomic::AtomicU64,
+    pub uncovered: std::sync::atomic::AtomicU64,
+    pub writes: std::sync::atomic::AtomicU64,
+    pub written_entries: std::sync::atomic::AtomicU64,
+    pub write_errors: std::sync::atomic::AtomicU64,
+}
+
+/// A plan waiting to be lowered into the cache.
+type Offer = (u64, std::sync::Arc<psvi_shader::Plan>);
+
+/// Builds and extends the cache while the title runs: every plan loaded on a first sight that
+/// the cache does not have is offered (the `Arc` of the resident plan, no copy); one background
+/// thread lowers it, streams the entry to a side file (memory: 32 bytes of index per entry), and
+/// rewrites the cache file (old entries + new ones, temp file + rename) once offers have been
+/// idle for a few seconds and the last write is [`LiveBuild::WRITE_EVERY`] old, and on drop.
+pub struct LiveBuild {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Offer>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub stats: std::sync::Arc<LiveBuildStats>,
+    pub path: PathBuf,
+}
+
+impl LiveBuild {
+    pub const WRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Starts the builder thread for the cache at `path` (stamp `stamp`), extending `base` (the
+    /// cache opened for that path, if any).
+    pub fn start(
+        path: PathBuf,
+        stamp: u64,
+        base: Option<std::sync::Arc<WalkCache>>,
+    ) -> std::io::Result<Self> {
+        let side_path = path.with_extension("live.tmp");
+        let side = std::fs::File::create(&side_path)?;
+        let (tx, rx) = std::sync::mpsc::channel::<Offer>();
+        let stats = std::sync::Arc::new(LiveBuildStats::default());
+        let (st, out) = (std::sync::Arc::clone(&stats), path.clone());
+        let thread = std::thread::Builder::new()
+            .name("psvi-walkcache".into())
+            .spawn(move || {
+                let mut b = SideFile {
+                    path: side_path,
+                    w: std::io::BufWriter::new(side),
+                    index: Vec::new(),
+                    len: 0,
+                };
+                b.run(&rx, &out, stamp, base.as_deref(), &st);
+                drop(b.w);
+                let _ = std::fs::remove_file(&b.path);
+            })?;
+        Ok(Self {
+            tx: std::sync::Mutex::new(Some(tx)),
+            thread: Some(thread),
+            stats,
+            path,
+        })
+    }
+
+    /// Offers a plan just loaded (never blocks).
+    pub fn offer(&self, key_hash: u64, plan: &std::sync::Arc<psvi_shader::Plan>) {
+        if let Ok(g) = self.tx.lock()
+            && let Some(tx) = g.as_ref()
+            && tx.send((key_hash, std::sync::Arc::clone(plan))).is_ok()
+        {
+            self.stats
+                .offered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for LiveBuild {
+    /// Lowers what is still queued and writes the cache.
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.tx.lock() {
+            g.take();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct SideFile {
+    path: PathBuf,
+    w: std::io::BufWriter<std::fs::File>,
+    /// (key, offset in the side file, length, checksum)
+    index: Vec<(u64, u64, u64, u64)>,
+    len: u64,
+}
+
+impl SideFile {
+    fn run(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<Offer>,
+        out: &Path,
+        stamp: u64,
+        base: Option<&WalkCache>,
+        st: &LiveBuildStats,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut seen = rustc_hash::FxHashSet::default();
+        let (mut last_write, mut dirty) = (std::time::Instant::now(), false);
+        let write = |s: &mut Self, dirty: &mut bool| {
+            match s.write_cache(out, stamp, base) {
+                Ok(n) => {
+                    st.writes.fetch_add(1, Relaxed);
+                    st.written_entries.store(n as u64, Relaxed);
+                }
+                Err(e) => {
+                    st.write_errors.fetch_add(1, Relaxed);
+                    eprintln!(
+                        "psvi-resolve: walk cache {} not written: {e}",
+                        out.display()
+                    );
+                }
+            }
+            *dirty = false;
+        };
+        loop {
+            match rx.recv_timeout(LiveBuild::IDLE) {
+                Ok((k, plan)) => {
+                    if base.is_some_and(|b| b.contains(k)) || !seen.insert(k) {
+                        continue;
+                    }
+                    let e = Entry::of_plan(&plan);
+                    drop(plan);
+                    match e.map(|e| self.add(k, &e)) {
+                        Some(Ok(())) => {
+                            st.added.fetch_add(1, Relaxed);
+                            dirty = true;
+                        }
+                        Some(Err(_)) => {
+                            st.write_errors.fetch_add(1, Relaxed);
+                        }
+                        None => {
+                            st.uncovered.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if dirty && last_write.elapsed() >= LiveBuild::WRITE_EVERY {
+                        write(self, &mut dirty);
+                        last_write = std::time::Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if dirty {
+                        write(self, &mut dirty);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, key: u64, e: &Entry) -> std::io::Result<()> {
+        use std::io::Write;
+        let b = postcard::to_allocvec(e).map_err(std::io::Error::other)?;
+        self.w.write_all(&b)?;
+        self.index.push((
+            key,
+            self.len,
+            b.len() as u64,
+            xxhash_rust::xxh3::xxh3_64(&b),
+        ));
+        self.len += b.len() as u64;
+        Ok(())
+    }
+
+    /// Writes base entries + side entries to `out` (temp file + rename); returns the count.
+    fn write_cache(
+        &mut self,
+        out: &Path,
+        stamp: u64,
+        base: Option<&WalkCache>,
+    ) -> std::io::Result<usize> {
+        use std::io::Write;
+        self.w.flush()?;
+        let mut old: Vec<(u64, (u64, usize, u64))> = base
+            .map(|b| b.index.iter().map(|(&k, &v)| (k, v)).collect())
+            .unwrap_or_default();
+        old.sort_unstable_by_key(|&(_, (off, _, _))| off);
+        let n = old.len() + self.index.len();
+        let tmp = out.with_extension("live-out.tmp");
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        w.write_all(MAGIC)?;
+        w.write_all(&LOWERING_VERSION.to_le_bytes())?;
+        w.write_all(&0u32.to_le_bytes())?;
+        w.write_all(&stamp.to_le_bytes())?;
+        w.write_all(&(n as u64).to_le_bytes())?;
+        let mut off = (HEADER + n * INDEX_ENTRY) as u64;
+        for &(k, (_, len, sum)) in &old {
+            for v in [k, off, len as u64, sum] {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            off += len as u64;
+        }
+        for &(k, _, len, sum) in &self.index {
+            for v in [k, off, len, sum] {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            off += len;
+        }
+        if let Some(b) = base {
+            let mut buf = Vec::new();
+            for &(_, (o, len, _)) in &old {
+                buf.resize(len, 0);
+                read_exact_at(&b.file, &mut buf, o)?;
+                w.write_all(&buf)?;
+            }
+        }
+        let side = std::fs::File::open(&self.path)?;
+        std::io::copy(&mut std::io::Read::take(side, self.len), &mut w)?;
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, out)?;
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +583,43 @@ mod tests {
         std::fs::write(&p, &b).unwrap();
         let c = WalkCache::open(&p, 7).unwrap();
         assert!(c.get(42).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_build_extends_base() {
+        let dir = std::env::temp_dir().join(format!("psvi-walkcache-live-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("c.bin");
+        let e = |b: u8| Entry {
+            buffers: vec![b],
+            images: vec![],
+            program: psvi_walk::program::Program::default(),
+        };
+        write(&p, 9, &[(1, e(1)), (2, e(3))]).unwrap();
+        let base = WalkCache::open(&p, 9).unwrap();
+        let side_path = dir.join("c.live.tmp");
+        let mut s = SideFile {
+            w: std::io::BufWriter::new(std::fs::File::create(&side_path).unwrap()),
+            path: side_path,
+            index: Vec::new(),
+            len: 0,
+        };
+        s.add(3, &e(4)).unwrap();
+        assert_eq!(s.write_cache(&p, 9, Some(&base)).unwrap(), 3);
+        s.add(4, &e(2)).unwrap();
+        // Written again over the file the base still has open.
+        assert_eq!(s.write_cache(&p, 9, Some(&base)).unwrap(), 4);
+        let c = WalkCache::open(&p, 9).unwrap();
+        assert_eq!(c.len(), 4);
+        assert!(c.get(1).unwrap().buffers[0].read);
+        assert!(c.get(2).unwrap().buffers[0].written);
+        assert!(c.get(3).unwrap().images.is_empty() && c.get(3).unwrap().buffers[0].atomic);
+        assert!(c.get(4).unwrap().buffers[0].written);
+        // No base: only the side entries.
+        let q = dir.join("d.bin");
+        assert_eq!(s.write_cache(&q, 5, None).unwrap(), 2);
+        assert_eq!(WalkCache::open(&q, 5).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

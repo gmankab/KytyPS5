@@ -47,7 +47,9 @@ pub struct Programs {
     variants: Option<crate::variant::VariantTable>,
     first_sight: FirstSight,
     /// The persistent walk-program cache (`None`: absent, stale or `PSVI_WALK_CACHE=0`).
-    walk_cache: Option<crate::walkcache::WalkCache>,
+    walk_cache: Option<Arc<crate::walkcache::WalkCache>>,
+    /// Builds / extends the walk cache from the plans loaded live ([`Self::start_walk_cache_build`]).
+    walk_build: Option<crate::walkcache::LiveBuild>,
     /// The store file and its cache stamp (building a cache).
     pub store_file: std::path::PathBuf,
     pub store_stamp: Option<u64>,
@@ -389,9 +391,9 @@ impl Programs {
     /// `dir`: a pipeline-cache directory (or a .shaders file next to the .recipes file).
     pub fn open(dir: &Path) -> Result<Self> {
         let sp = files::locate_store(dir).map_err(|e| Error::Input(e.to_string()))?;
-        let stamp = crate::walkcache::store_stamp(&sp);
         let store = Store::open(&sp)?;
         let info = store.info()?;
+        let stamp = crate::walkcache::cache_stamp(&info, &sp);
         let mut by_hash = HashMap::default();
         let entry = |key, src| Entry {
             key,
@@ -476,7 +478,9 @@ impl Programs {
                         )
                     })
                     .flatten()
+                    .map(Arc::new)
             }),
+            walk_build: None,
             store_file: sp.clone(),
             store_stamp: stamp,
             stored_depth_formats: depth_formats,
@@ -486,6 +490,105 @@ impl Programs {
             fg_wait_ns: Default::default(),
             live_translate: std::env::var("PSVI_RESOLVE_LIVE_TRANSLATE").map_or(true, |v| v != "0"),
         })
+    }
+
+    /// Starts building the walk cache in the background from the plans loaded from now on
+    /// (`crate::walkcache::LiveBuild`; off with `PSVI_WALK_CACHE=0` or `PSVI_WALK_CACHE_BUILD=0`,
+    /// or without a store stamp). Returns the cache file it writes.
+    pub fn start_walk_cache_build(&mut self) -> Option<std::path::PathBuf> {
+        let off = |v: &str| std::env::var(v).as_deref() == Ok("0");
+        if off("PSVI_WALK_CACHE") || off("PSVI_WALK_CACHE_BUILD") {
+            return None;
+        }
+        let stamp = self.store_stamp?;
+        let path = crate::walkcache::cache_path(&self.store_file, stamp);
+        match crate::walkcache::LiveBuild::start(path.clone(), stamp, self.walk_cache.clone()) {
+            Ok(b) => self.walk_build = Some(b),
+            Err(e) => {
+                eprintln!("psvi-resolve: walk cache {} not built: {e}", path.display());
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    /// The live walk-cache builder's counters (`None`: not building).
+    pub fn walk_build_stats(&self) -> Option<&crate::walkcache::LiveBuildStats> {
+        self.walk_build.as_ref().map(|b| &*b.stats)
+    }
+
+    /// Startup notes about the shader store and the walk cache, for the live log: an empty
+    /// store, a store written by another translator build (checked when
+    /// `KYTY_SHADER_CACHE_STAMP` names the translator), and a missing or stale walk cache.
+    /// Lines starting with "WARNING" mean ops will be refused or slow.
+    pub fn startup_notes(&self) -> Vec<String> {
+        let mut n = Vec::new();
+        let file = self.store_file.display();
+        match self.store.info() {
+            Ok(i) if i.module_count == 0 => n.push(format!(
+                "WARNING: the shader store {file} holds no modules ({} bytes; a translator change resets it). \
+                 Only the reference renderer (--shader-cache) fills it; until then every program is {} \
+                 and ops without a module are refused (no_module= / no_program= on the PSVI-RENDER line).",
+                i.file_size,
+                if self.live_translate {
+                    "translated live, in memory only (slow first sights, nothing is written back)"
+                } else {
+                    "missing (PSVI_RESOLVE_LIVE_TRANSLATE=0): expect a black screen"
+                }
+            )),
+            Ok(i) => {
+                n.push(format!(
+                    "shader store {file}: {} modules, {} programs with plans, keyed stamp {:#018x}",
+                    i.module_count,
+                    self.by_hash.len(),
+                    i.keyed_stamp
+                ));
+                match std::env::var("KYTY_SHADER_CACHE_STAMP").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                    Some(t) if t != 0 => match psvi_shader::keyed_stamp(t) {
+                        Ok(k) if k != i.keyed_stamp => n.push(format!(
+                            "WARNING: the shader store {file} was written by another translator build \
+                             (store keyed stamp {:#018x}, this translator with KYTY_SHADER_CACHE_STAMP={t}: {k:#018x}); \
+                             its modules may not match what this build translates",
+                            i.keyed_stamp
+                        )),
+                        _ => {}
+                    },
+                    _ => n.push(
+                        "shader store stamp not checked against the translator (KYTY_SHADER_CACHE_STAMP unset)".into(),
+                    ),
+                }
+            }
+            Err(e) => n.push(format!("WARNING: shader store {file}: no header info ({e})")),
+        }
+        let walk = std::env::var("PSVI_WALK").unwrap_or_else(|_| "c".into());
+        match (self.store_stamp, &self.walk_cache) {
+            _ if std::env::var("PSVI_WALK_CACHE").as_deref() == Ok("0") => {
+                n.push("walk cache off (PSVI_WALK_CACHE=0)".into())
+            }
+            (None, _) => n.push("walk cache unavailable: the store has no stamp".into()),
+            (Some(_), Some(c)) => n.push(format!(
+                "walk cache: {} programs (used with PSVI_WALK=rust; PSVI_WALK={walk})",
+                c.len()
+            )),
+            (Some(st), None) => {
+                let stale = crate::walkcache::stale_files(&self.store_file, st);
+                n.push(format!(
+                    "walk cache {} {}: first sights load the C plan (~10-40 ms each); {}",
+                    crate::walkcache::cache_path(&self.store_file, st).display(),
+                    if stale.is_empty() {
+                        "missing".to_string()
+                    } else {
+                        format!("missing ({} stale file(s) of another translator/store beside it)", stale.len())
+                    },
+                    if self.walk_build.is_some() {
+                        "it is built in the background from the plans loaded and written every minute and at exit"
+                    } else {
+                        "build it with walkcache_build"
+                    }
+                ));
+            }
+        }
+        n
     }
 
     /// Background live translation on `threads` translator threads (0: off, the default;
@@ -664,6 +767,9 @@ impl Programs {
                 .map(Arc::new);
                 self.first_sight
                     .note(usize::from(recipe), t.elapsed().as_nanos() as u64);
+                if let (Some(b), Some(p)) = (&self.walk_build, &r) {
+                    b.offer(e.key.packed_hash(), p);
+                }
                 r
             })
             .as_ref();

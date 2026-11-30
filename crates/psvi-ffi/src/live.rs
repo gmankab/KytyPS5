@@ -3920,8 +3920,12 @@ impl RenderSide for LiveRender<'_> {
             by.push("none".into());
         }
         let refused_n: u64 = refused.values().sum::<u64>() - lref.values().sum::<u64>();
+        // Ops refused because a stage has no module (an empty or reset shader store shows here).
+        let no_module = refused.get("no-module").copied().unwrap_or(0)
+            - lref.get("no-module").copied().unwrap_or(0);
+        let store_modules = self.resolve.programs().store().info().map_or(0, |i| i.module_count);
         let line = format!(
-            "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
+            "PSVI-RENDER t={now_s:.1} flips={} released={} gpu_dep={} lowered={} refused={} [{}] no_module={no_module}{} not_ready={} call_prog={} fills={} derive_fail(nomap={} code={} unsup={}) \
              | units={} submits={} cmdbufs={} passes={} draws={} disp={} rec_rejected={} \
              | pipes requested={} pending={} ready={} skipped={} safelane={} failed={} \
              | guard zeroed={} clamped={} oor={} max_launch={} mesh_groups={} \
@@ -3934,6 +3938,7 @@ impl RenderSide for LiveRender<'_> {
             s.ops_lowered - ls.ops_lowered,
             refused_n,
             by.join(" "),
+            if store_modules == 0 { " STORE-EMPTY" } else { "" },
             s.ops_pipeline_not_ready - ls.ops_pipeline_not_ready,
             s.ops_call_program - ls.ops_call_program,
             s.ops_fill - ls.ops_fill,
@@ -4088,6 +4093,18 @@ impl RenderSide for LiveRender<'_> {
                 l.translate_max_ns as f64 / 1e6,
                 l.emit_ns as f64 / 1e6,
                 l.emit_max_ns as f64 / 1e6,
+            )
+        };
+        let line = {
+            // Cumulative: walk-cache entries / first sights served, and the live build.
+            let p = self.resolve.programs();
+            let (entries, hits) = p.walk_cache_stats();
+            let b = p.walk_build_stats().map_or([0; 4], |b| {
+                [&b.added, &b.uncovered, &b.written_entries, &b.write_errors].map(|a| a.load(Relaxed))
+            });
+            format!(
+                "{line} | walkcache entries={entries} hits={hits} built={} uncovered={} written={} write_err={}",
+                b[0], b[1], b[2], b[3]
             )
         };
         let line = match &self.oracle {
@@ -4327,6 +4344,13 @@ pub fn with_live<R>(
         if programs.live_translate { "on" } else { "off" },
         programs.live().background_threads()
     ));
+    // The walk cache (lowered walk programs; first sights without the C plan load) is built
+    // from the plans loaded live and written beside the store (PSVI_WALK_CACHE_BUILD=0: off).
+    programs.start_walk_cache_build();
+    // An empty store (reset by a translator change) or a missing walk cache is said loudly.
+    for n in programs.startup_notes() {
+        log.line(&format!("PSVI-RENDER: {n}"));
+    }
     let store_file = psvi_shader::files::store_file(&rc.store).ok_or("no .shaders file in the store")?;
     let heap_cap = programs
         .store()

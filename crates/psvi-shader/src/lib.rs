@@ -1595,6 +1595,14 @@ impl Drop for Recipes {
     }
 }
 
+/// The store header's keyed stamp a store written by this translator with translator stamp
+/// `stamp` (KYTY_SHADER_CACHE_STAMP) carries: stamp ^ switch key ^ format version term.
+pub fn keyed_stamp(stamp: u64) -> Result<u64> {
+    need_lib()?;
+    // SAFETY: pure function of an integer (and the environment's code-generation switches).
+    Ok(unsafe { sys::kyty_shader_keyed_stamp(stamp) })
+}
+
 /// The store variant suffix for the current environment's code-generation switches.
 pub fn store_variant() -> Result<String> {
     need_lib()?;
