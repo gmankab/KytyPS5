@@ -336,6 +336,67 @@ fn gold_supply<'a>(
     supplied
 }
 
+/// The words (4-byte aligned runs, as byte offsets) in which page version `new` differs from the
+/// version before it: what the CPU wrote between the two. A word is taken whole (a byte the
+/// write left equal is part of the value written).
+fn cpu_delta_words(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, (a, b)) in old.chunks(4).zip(new.chunks(4)).enumerate() {
+        if a != b {
+            let (s, e) = (i * 4, i * 4 + b.len());
+            match out.last_mut() {
+                Some(l) if l.1 == s => l.1 = e,
+                _ => out.push((s, e)),
+            }
+        }
+    }
+    out
+}
+
+/// The CPU wrote `w` at guest `address` on a page GPU ops write too: these bytes (and only
+/// these) are read again by the arena, at the guest and the canonical addresses.
+fn cpu_supply<'a>(
+    mem: &FcMem<'a, '_>,
+    amap: &psvi_ir::alias::AliasMap,
+    lower: &mut psvi_backend::render::Lowering,
+    address: u64,
+    w: &'a [u8],
+) {
+    mem.gold_put(address, w);
+    lower.memory_changed(address, address + w.len() as u64);
+    let mut canon = Vec::new();
+    amap.canonical(address, w.len() as u64, &mut canon);
+    let mut off = 0usize;
+    for &(c0, cn) in &canon {
+        if c0 != address + off as u64 {
+            mem.gold_put(c0, &w[off..off + cn as usize]);
+            lower.memory_changed(c0, c0 + cn);
+        }
+        off += cn as usize;
+    }
+}
+
+/// The value the CPU gave the word at `a` in the newest of `events` (those not entered into the
+/// arena yet; (op, page, version index), in order) that op `o` sees and that changed the word.
+fn cpu_word(
+    versions: &psvi_firstpix::drive::MemVersions,
+    events: &[(u64, u64, usize)],
+    o: u64,
+    a: u64,
+) -> Option<u32> {
+    let (pg, off) = (a & !4095, (a & 4092) as usize);
+    let list = versions.get(&pg)?;
+    events
+        .iter()
+        .take_while(|e| e.0 <= o)
+        .filter(|e| e.1 == pg)
+        .filter_map(|&(_, _, k)| {
+            let (old, new) = (&list[k - 1].1[off..off + 4], &list[k].1[off..off + 4]);
+            (old != new).then(|| u32::from_le_bytes([new[0], new[1], new[2], new[3]]))
+        })
+        .last()
+}
+
 /// Outputs supplied from the capture (counters).
 #[derive(Default)]
 struct FcStats {
@@ -1445,6 +1506,7 @@ fn main() -> ExitCode {
     // Only pages no op of the window writes (CPU data: constants, streamed textures): a page a
     // GPU op writes holds GPU results in the arena, which a CPU-side version must not replace.
     let mut gpu_pages: std::collections::HashSet<u64> = Default::default();
+    let mut gpu_versions: psvi_firstpix::drive::MemVersions = Default::default();
     if as_of_op {
         for po in &driven.ops {
             let Some(seg) = &po.contract else { continue };
@@ -1463,12 +1525,30 @@ fn main() -> ExitCode {
             }
         }
         let before = driven.versions.len();
-        driven.versions.retain(|p, _| !gpu_pages.contains(p));
+        // A page a GPU op writes can also be written by the CPU inside the window (descriptor
+        // tables whose pointers the CPU fills while a GPU op writes their counts): its versions
+        // are kept apart and only the words the CPU changed from one version to the next are
+        // entered into the arena (`cpu_delta_words`), so GPU results on the page stay.
+        let pages: Vec<u64> = driven.versions.keys().copied().filter(|p| gpu_pages.contains(p)).collect();
+        for p in pages {
+            if let Some(l) = driven.versions.remove(&p) {
+                gpu_versions.insert(p, l);
+            }
+        }
         println!(
-            "memory as of op: {} of {before} versioned pages are CPU-only (not written by any op of the window: used)",
-            driven.versions.len()
+            "memory as of op: {} of {before} versioned pages are CPU-only (not written by any op of the window: used whole); {} pages are also written by GPU ops ({} change events: only the words the CPU changed are used)",
+            driven.versions.len(),
+            gpu_versions.len(),
+            gpu_versions.values().map(|l| l.len().saturating_sub(1)).sum::<usize>()
         );
     }
+    let gpu_versions = gpu_versions;
+    // (first op that sees the change, page, version index), in order.
+    let mut gpu_events: Vec<(u64, u64, usize)> = gpu_versions
+        .iter()
+        .flat_map(|(p, l)| l.iter().enumerate().skip(1).map(move |(k, e)| (e.0, *p, k)))
+        .collect();
+    gpu_events.sort_unstable();
     let mut mem_events: Vec<(u64, u64)> = if as_of_op {
         driven
             .versions
@@ -2436,6 +2516,9 @@ fn main() -> ExitCode {
         }
         let mut t_cpu = Instant::now();
         let (mut ev_next, mut mem_changed_pages, mut mem_intra_unit) = (0usize, 0u64, 0u64);
+        // CPU changes on GPU-written pages: next event; (word runs, bytes) entered; words of a
+        // deferral read-back taken from a change not entered yet.
+        let (mut gev_next, mut cpu_delta, mut cpu_words) = (0usize, (0u64, 0u64), 0u64);
         while ev_next < mem_events.len() && mem_events[ev_next].0 <= ops_range.start {
             ev_next += 1;
         }
@@ -2577,6 +2660,24 @@ fn main() -> ExitCode {
                         ev_next += 1;
                     }
                     intra += mem_events[ev_next..].iter().take_while(|e| e.0 <= last_tag).count() as u64;
+                    // CPU changes on pages GPU ops write: the changed words only.
+                    while gev_next < gpu_events.len() && gpu_events[gev_next].0 <= to {
+                        let (ord, pg, k) = gpu_events[gev_next];
+                        let list = &gpu_versions[&pg];
+                        for (s, e) in cpu_delta_words(&list[k - 1].1[..], &list[k].1[..]) {
+                            cpu_supply(&mem, &amap, &mut r.lower, pg + s as u64, &list[k].1[s..e]);
+                            cpu_delta.0 += 1;
+                            cpu_delta.1 += (e - s) as u64;
+                            if cpu_delta.0 <= 12 {
+                                println!(
+                                    "  memory as of op: CPU change on a GPU-written page seen by op {ord}: {:#x}+{:#x} entered before op {to}",
+                                    pg + s as u64,
+                                    e - s
+                                );
+                            }
+                        }
+                        gev_next += 1;
+                    }
                     mem.cur.set(to);
                     mem_changed_pages += n;
                     mem_intra_unit += intra;
@@ -2746,6 +2847,15 @@ fn main() -> ExitCode {
                     let w = if *ok { got.next().flatten() } else { None }
                         .filter(|b| b.len() >= 4)
                         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    // A CPU change of this word that op `o` sees and the arena does not hold yet
+                    // (its event lies after the last unit's first op).
+                    let w = w.map(|v| match cpu_word(&gpu_versions, &gpu_events[gev_next..], o, a) {
+                        Some(c) => {
+                            cpu_words += u64::from(c != v);
+                            c
+                        }
+                        None => v,
+                    });
                     words += usize::from(w.is_some());
                     unreadable += usize::from(w.is_none());
                     lines.push_str(&gpu_resolve::line(o, a, w));
@@ -2762,6 +2872,10 @@ fn main() -> ExitCode {
                     o.dedup();
                     o.len()
                 };
+                println!(
+                    "memory as of op: {} CPU word runs ({} bytes) on GPU-written pages entered into the arena up to the deferral point; {cpu_words} read-back words replaced by a CPU change not entered yet",
+                    cpu_delta.0, cpu_delta.1
+                );
                 return Err(format!(
                     "{GPU_RESOLVE_DEFERRED} before op {} (pass {}): {words} words of {ops_n} ops read back from the run's arena ({unreadable} unreadable or written by refused ops); run again to resolve on them",
                     d.at.map_or(0, |a| a.1),
@@ -3466,6 +3580,13 @@ fn main() -> ExitCode {
         if as_of_op {
             println!(
                 "memory as of op: {mem_changed_pages} page changes reported between units; {mem_intra_unit} (counted once per unit) fall inside a unit (its ops read the unit's first op's memory)"
+            );
+            println!(
+                "memory as of op: {} CPU word runs ({} bytes) on GPU-written pages entered into the arena ({} of {} change events)",
+                cpu_delta.0,
+                cpu_delta.1,
+                gev_next,
+                gpu_events.len()
             );
         }
         println!("{}", psvi_firstpix::safety::rss_line("end of the passes"));
