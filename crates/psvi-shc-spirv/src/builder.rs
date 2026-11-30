@@ -84,6 +84,8 @@ pub mod op {
     pub const LOGICAL_AND: u16 = 167;
     pub const LOGICAL_NOT: u16 = 168;
     pub const SELECT: u16 = 169;
+    pub const BITFIELD_S_EXTRACT: u16 = 202;
+    pub const BITFIELD_U_EXTRACT: u16 = 203;
     pub const I_EQUAL: u16 = 170;
     pub const I_NOT_EQUAL: u16 = 171;
     pub const U_GREATER_THAN: u16 = 172;
@@ -169,6 +171,8 @@ pub mod glsl {
     pub const N_CLAMP: u32 = 81;
     pub const FMA: u32 = 50;
     pub const PACK_HALF_2X16: u32 = 58;
+    pub const UNPACK_SNORM_2X16: u32 = 60;
+    pub const UNPACK_UNORM_2X16: u32 = 61;
     pub const UNPACK_HALF_2X16: u32 = 62;
     pub const FIND_I_LSB: u32 = 73;
     pub const FIND_U_MSB: u32 = 75;

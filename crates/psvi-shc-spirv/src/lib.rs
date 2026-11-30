@@ -996,7 +996,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 continue;
                             }
                             Some(t) => {
-                                let bit = 1u8 << t.min(7);
+                                // the masks are per logical export index (pipelineCache.cpp:2484-2510)
+                                let bit = 1u8 << target.min(7);
                                 let ty = if p.target_packed_unorm_mask & bit != 0 {
                                     ty_v4u32 // packed UNorm stores its encoded bits (spirvEmitterFlow.cpp:632-646)
                                 } else if p.target_sint_mask & bit != 0 {
@@ -3965,8 +3966,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     // primary are written nowhere (spirvEmitterFlow.cpp:534-538)
                     if alpha_src == 0 || *target == 0 {
                     let packed_unorm = ir.pixel.and_then(|p| {
-                        let rt = p.export_target(*target)?;
-                        (p.target_packed_unorm_mask & (1u8 << rt.min(7)) != 0).then_some(p)
+                        p.export_target(*target)?;
+                        (p.target_packed_unorm_mask & (1u8 << (*target).min(7)) != 0).then_some(p)
                     });
                     if let Some(p) = packed_unorm {
                         let idx = *target as usize;
@@ -4063,25 +4064,102 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                         }
                     } else if let Some(&(var, ty)) = var_out_colors.get(target).filter(|v| v.0 != 0) {
-                        // the reference swizzles every MRT export through target_export_mapping
-                        // and packs compressed/partial-mask exports (spirvEmitterFlow.cpp:300-370,
-                        // 617-625); only the packed-UNorm path lowers them
-                        if let Some(p) = ir.pixel {
-                            let idx = *target as usize;
-                            let mapping = p.target_export_mapping.get(idx).copied().unwrap_or(0xe4);
-                            if !PixelInputInfo::mapping_is_identity(mapping) {
-                                gaps.insert("color component mapping not lowered".into());
+                        // ExportVector (spirvEmitterFlow.cpp:296-375): a compressed export
+                        // unpacks its 16-bit pairs (GLSL unpack for float outputs, bitfield
+                        // extracts for integer ones); disabled lanes of a partial enable mask
+                        // read as 0/0/0/1. en == 0 exports return before any store (:530-532).
+                        if *en != 0 {
+                        let vals = [get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)];
+                        let integer_output = ty != ty_v4f32;
+                        let v_typed = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty, v_typed, vals[0], vals[1], vals[2], vals[3]]);
+                        let mut value = if *compr && !integer_output {
+                            // float unpack path (:302-330): 16-bit pairs through GLSL unpack,
+                            // unorm/snorm/half by the target's output mode
+                            let data = {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4u32, id, v_typed]);
+                                id
+                            };
+                            let mode = ir.pixel.and_then(|p| p.target_output_mode.get(*target as usize).copied()).unwrap_or(0);
+                            let unpack = match mode {
+                                5 => glsl::UNPACK_UNORM_2X16,
+                                6 => glsl::UNPACK_SNORM_2X16,
+                                _ => glsl::UNPACK_HALF_2X16,
+                            };
+                            let mut lanes = [c_f0, c_f0, c_f0, c_f1];
+                            for pair in 0..2u32 {
+                                if en & (3 << (pair * 2)) == 0 {
+                                    continue;
+                                }
+                                let packed = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, packed, data, pair]);
+                                let unpacked = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_v2f32, unpacked, glsl_ext, unpack, packed]);
+                                for lane in 0..2u32 {
+                                    let comp = pair * 2 + lane;
+                                    if (en >> comp) & 1 != 0 {
+                                        let id = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_f32, id, unpacked, lane]);
+                                        lanes[comp as usize] = id;
+                                    }
+                                }
                             }
-                            if *compr || *en != 0xf {
-                                gaps.insert("export compression or partial component mask not lowered".into());
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty, v, lanes[0], lanes[1], lanes[2], lanes[3]]);
+                            v
+                        } else if *compr || *en != 0xf {
+                            // integer extraction path (:337-369): raw u32 view of the export
+                            let data = if ty == ty_v4u32 {
+                                v_typed
+                            } else {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4u32, id, v_typed]);
+                                id
+                            };
+                            let lane3 = get_const_u32(&mut b, &mut u32_consts, if integer_output { 1 } else { 0x3f80_0000 });
+                            let mut raw = [c0, c0, c0, lane3];
+                            if *compr {
+                                let extract_op = if ty == ty_v4u32 { op::BITFIELD_U_EXTRACT } else { op::BITFIELD_S_EXTRACT };
+                                for pair in 0..2u32 {
+                                    if en & (3 << (pair * 2)) == 0 {
+                                        continue;
+                                    }
+                                    let packed = b.alloc_id();
+                                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, packed, data, pair]);
+                                    for lane in 0..2u32 {
+                                        let comp = pair * 2 + lane;
+                                        if (en >> comp) & 1 == 0 {
+                                            continue;
+                                        }
+                                        let off = get_const_u32(&mut b, &mut u32_consts, lane * 16);
+                                        let cnt = get_const_u32(&mut b, &mut u32_consts, 16);
+                                        let id = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, extract_op, &[ty_u32, id, packed, off, cnt]);
+                                        raw[comp as usize] = id;
+                                    }
+                                }
+                            } else {
+                                for comp in 0..4u32 {
+                                    if (en >> comp) & 1 != 0 {
+                                        let id = b.alloc_id();
+                                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, id, data, comp]);
+                                        raw[comp as usize] = id;
+                                    }
+                                }
                             }
-                        }
-                        let v4 = b.alloc_id();
-                        SpirvBuilder::emit_into(
-                            &mut b.functions,
-                            op::COMPOSITE_CONSTRUCT,
-                            &[ty, v4, get(values[0], &val_map), get(values[1], &val_map), get(values[2], &val_map), get(values[3], &val_map)],
-                        );
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, v, raw[0], raw[1], raw[2], raw[3]]);
+                            if ty == ty_v4u32 {
+                                v
+                            } else {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty, id, v]);
+                                id
+                            }
+                        } else {
+                            v_typed
+                        };
                         // broadcast logical alpha before the primary store: replicate the alpha
                         // lane across all components, overwrite the lane the export mapping
                         // routes alpha through with the blend factor, store to the index-1
@@ -4092,7 +4170,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 SpirvBuilder::emit_into(
                                     &mut b.functions,
                                     op::VECTOR_SHUFFLE,
-                                    &[ty_v4f32, alpha, v4, v4, 3, 3, 3, 3],
+                                    &[ty_v4f32, alpha, value, value, 3, 3, 3, 3],
                                 );
                                 // ShaderAlphaBlendSource: None, SourceAlpha, SourceAlphaOne, SourceAlphaZero
                                 let factor = match alpha_src {
@@ -4116,9 +4194,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                 SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[blend_var, alpha]);
                             }
                         }
-                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, v4]);
-                    }
-                    }
+                        // the target_export_mapping swizzle before the store
+                        // (spirvEmitterFlow.cpp:617-625)
+                        if let Some(p) = ir.pixel {
+                            let mapping = p.target_export_mapping.get(*target as usize).copied().unwrap_or(0xe4);
+                            if !PixelInputInfo::mapping_is_identity(mapping) {
+                                let id = b.alloc_id();
+                                SpirvBuilder::emit_into(
+                                    &mut b.functions,
+                                    op::VECTOR_SHUFFLE,
+                                    &[
+                                        ty, id, value, value,
+                                        PixelInputInfo::map_component(mapping, 0),
+                                        PixelInputInfo::map_component(mapping, 1),
+                                        PixelInputInfo::map_component(mapping, 2),
+                                        PixelInputInfo::map_component(mapping, 3),
+                                    ],
+                                );
+                                value = id;
+                            }
+                        }
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[var, value]);
+                        }
+                    }                    }
                     0
                 }
                 IrOp::ExportParam { location, values } => {

@@ -1375,3 +1375,79 @@ fn per_vertex_pixel_inputs_interpolate_from_barycoords() {
     assert!(!list.iter().any(|(o, a)| *o == 17 && a.first() == Some(&5284)), "barycentric capability without per-vertex inputs");
     assert!(!list.iter().any(|(o, a)| *o == 71 && a.get(1) == Some(&5285)), "PerVertexKHR without per-vertex inputs");
 }
+
+/// SHCBIND: pixel export lowering (ExportVector, spirvEmitterFlow.cpp:296-375): the
+/// target_export_mapping swizzle, compressed 16-bit pair unpacking by output mode, and
+/// partial enable masks.
+#[test]
+fn export_vector_mapping_swizzle_and_compression() {
+    use psvi_shc_ir::pixel::PixelInputInfo;
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+
+    let pixel_info = |fill: &dyn Fn(&mut [u8])| {
+        let mut b = vec![0u8; 232];
+        b[168..172].copy_from_slice(&0xfu32.to_le_bytes()); // target_shader_mask: target 0
+        b[172] = 0xe4; // mapping[0]: identity
+        fill(&mut b);
+        PixelInputInfo::parse(&b).unwrap()
+    };
+    let prog = |info: PixelInputInfo, exports: &[(u32, u32, bool)]| {
+        let mut ir = IrProgram::new(Stage::Pixel, 0x77, 64);
+        ir.pixel = Some(info);
+        let bb = ir.add_block();
+        let vals: Vec<_> = [0.25f32, 0.5, 1.0, 0.0]
+            .iter()
+            .map(|&v| ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(v.to_bits())))
+            .collect();
+        for &(target, en, compr) in exports {
+            ir.emit(
+                bb,
+                IrType::Void,
+                Uniformity::Varying,
+                IrOp::ExportColor { target, values: [vals[0], vals[1], vals[2], vals[3]], en, compr },
+            );
+        }
+        ir
+    };
+
+    // non-identity mapping (bgra reverse, 0xc6): VectorShuffle with the mapped literals, no gap
+    let info = pixel_info(&|b| b[172] = 0xc6);
+    let m = emit_spirv(&prog(info, &[(0, 0xf, false)]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let shuffles: Vec<_> = insts(&m.spirv).into_iter().filter(|(op, _)| *op == 79).collect();
+    assert!(shuffles.iter().any(|(_, a)| a.len() >= 8 && a[4] == 2 && a[5] == 1 && a[6] == 0 && a[7] == 3), "missing mapping shuffle: {shuffles:?}");
+    assert!(!m.gaps.iter().any(|g| g.contains("mapping")), "{:?}", m.gaps);
+
+    // compressed float export, mode 0: half unpack through GLSL ext inst 62, no gap
+    let info = pixel_info(&|_| {});
+    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 12 && a.len() >= 4 && a[3] == 62), "no half unpack");
+    assert!(!m.gaps.iter().any(|g| g.contains("compression")), "{:?}", m.gaps);
+
+    // mode 5 picks the unorm unpack (61), mode 6 the snorm one (60)
+    let info = pixel_info(&|b| b[160] = 5);
+    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
+    assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 12 && a.len() >= 4 && a[3] == 61), "no unorm unpack");
+    let info = pixel_info(&|b| b[160] = 6);
+    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
+    assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 12 && a.len() >= 4 && a[3] == 60), "no snorm unpack");
+
+    // compressed uint target: bitfield extracts of the 16-bit lanes, no gap
+    let info = pixel_info(&|b| b[181] = 1);
+    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(insts(&m.spirv).iter().any(|(op, _)| *op == 203), "no bitfield extract");
+    assert!(!m.gaps.iter().any(|g| g.contains("compression")), "{:?}", m.gaps);
+
+    // partial enable mask on a float target: lanes read from the export, no gap
+    let info = pixel_info(&|_| {});
+    let m = emit_spirv(&prog(info, &[(0, 0x5, false)]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("partial component mask")), "{:?}", m.gaps);
+
+    // en == 0 stores nothing (spirvEmitterFlow.cpp:530-532)
+    let info = pixel_info(&|_| {});
+    let m = emit_spirv(&prog(info, &[(0, 0, false)]), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+}
