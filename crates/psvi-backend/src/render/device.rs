@@ -65,7 +65,8 @@ pub struct DeviceConfig {
     pub arena_bytes: u64,
     /// Largest page table (bytes).
     pub page_table_max: u64,
-    /// Pre-submit log file (GPU rule 5), synced before every submit.
+    /// Pre-submit log file (GPU rule 5), synced before every submit (once per submit: lines
+    /// are written as they come, [`DeviceHalf::sync_log`] puts them on disk).
     pub presubmit_log: Option<std::path::PathBuf>,
     /// The pre-submit log names every op of a unit (tag, kind, module ids, group counts).
     pub presubmit_ops: bool,
@@ -506,6 +507,17 @@ impl<'c> DeviceHalf<'c> {
 
     pub fn note(&self, line: &str) {
         note_to(&self.log, line);
+    }
+
+    /// Puts the pre-submit log on disk (GPU rule 5): called before every submit of a unit's
+    /// work, not per line (one `FlushFileBuffers` per line cost the live renderer about 15 % of
+    /// its thread in a GTA VI scene with dozens of units and hundreds of lines per frame).
+    fn sync_log(&self) {
+        if let Some(f) = &self.log
+            && let Ok(f) = f.lock()
+        {
+            let _ = f.sync_data();
+        }
     }
 
     /// Memory class of one-shot staging buffers ([`DeviceConfig::staging_system_ram`]).
@@ -1153,6 +1165,7 @@ impl<'c> DeviceHalf<'c> {
             self.samplers.push(s);
         }
         // ---- texture cache: new images (uploaded outside the plan, read-only layouts) ----
+        self.sync_log();
         {
             let none = NoMem;
             let m: &dyn psvi_record::bind::GuestRead = mem.unwrap_or(&none);
@@ -1183,6 +1196,11 @@ impl<'c> DeviceHalf<'c> {
             let views = |k: &super::heap::HeapKey| cpu.and_then(|c| heap.element(c, k));
             let log = &self.log;
             let note = |l: &str| note_to(log, l);
+            if let Some(f) = log
+                && let Ok(f) = f.lock()
+            {
+                let _ = f.sync_data();
+            }
             host.before_unit(self.ctx, &views, &note)
                 .map_err(DeviceError::Other)?;
         }
@@ -1268,6 +1286,7 @@ impl<'c> DeviceHalf<'c> {
                 self.note(&format!("  ops {}", l.join(" ")));
             }
         }
+        self.sync_log();
         let tr = Instant::now();
         let crumb0 = self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued);
         let fr = self.stage.run(
@@ -1496,7 +1515,6 @@ fn note_to(log: &Option<std::sync::Mutex<std::fs::File>>, line: &str) {
         use std::io::Write;
         let _ = writeln!(f, "{line}");
         let _ = f.flush();
-        let _ = f.sync_data();
     }
 }
 
