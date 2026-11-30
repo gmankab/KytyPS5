@@ -620,6 +620,7 @@ pub fn translate_program_with_state(
                     IrOp::BufferLoad { .. }
                         | IrOp::BufferStore { .. }
                         | IrOp::BufferAtomic { .. }
+                        | IrOp::BufferAtomic64 { .. }
                         | IrOp::BufferLoadFormat { .. }
                         | IrOp::BufferStoreFormat { .. }
                         | IrOp::BufferStride { .. }
@@ -1866,6 +1867,7 @@ impl Translator<'_> {
                 IrOp::BufferStore { .. }
                     | IrOp::BufferStoreFormat { .. }
                     | IrOp::BufferAtomic { .. }
+                    | IrOp::BufferAtomic64 { .. }
                     | IrOp::DeviceAddrStore { .. }
                     | IrOp::SharedStore { .. }
                     | IrOp::SharedAtomic { .. }
@@ -6637,6 +6639,48 @@ impl Translator<'_> {
                 );
                 if inst.glc {
                     self.set_vgpr(inst.dst.reg, old);
+                }
+                Ok(())
+            }
+
+            // 64-bit buffer atomics (BUFFER_ATOMIC_ADD/UMIN/AND_X2): the value is a VGPR pair
+            // and the old qword returns as a pair when glc (BufferAtomicIAdd64/UMin64/And64,
+            // Memory.cpp:484-509 with data_dwords == 2)
+            Opcode::BufferAtomicAddX2 | Opcode::BufferAtomicUminX2 | Opcode::BufferAtomicAndX2 => {
+                self.ir.resources.uses_int64_atomics = true;
+                let source = self.resolve_resource_source(inst.src1.reg, 4);
+                let buf = self.ir.resources.get_or_insert_buffer(
+                    source,
+                    AccessFlags::ATOMIC,
+                    false,
+                    false,
+                );
+                let byte = self.compute_mubuf_byte_address(inst, buf);
+                let value_lo = self.read_vgpr(inst.dst.reg);
+                let value_hi = self.read_vgpr(inst.dst.reg + 1);
+                let op = match inst.opcode {
+                    Opcode::BufferAtomicAddX2 => AtomicOp::Add,
+                    Opcode::BufferAtomicUminX2 => AtomicOp::UMin,
+                    _ => AtomicOp::And,
+                };
+                let old = self.ir.emit(
+                    bb,
+                    IrType::Vec2U32,
+                    Uniformity::Varying,
+                    IrOp::BufferAtomic64 {
+                        buffer: buf,
+                        byte_offset: byte,
+                        op,
+                        value_lo,
+                        value_hi,
+                    },
+                );
+                if inst.glc {
+                    let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
+                    let hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 1 });
+                    self.write_operand(&inst.dst, lo);
+                    let hi_dst = Operand { reg: inst.dst.reg + 1, ..inst.dst.clone() };
+                    self.write_operand(&hi_dst, hi);
                 }
                 Ok(())
             }

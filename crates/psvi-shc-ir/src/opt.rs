@@ -356,6 +356,7 @@ pub fn eliminate_dead_code_keeping_descriptors(program: &mut IrProgram) -> usize
                     IrOp::BufferLoad { buffer, .. }
                     | IrOp::BufferStore { buffer, .. }
                     | IrOp::BufferAtomic { buffer, .. }
+                    | IrOp::BufferAtomic64 { buffer, .. }
                     | IrOp::BufferLoadFormat { buffer, .. }
                     | IrOp::BufferStoreFormat { buffer, .. }
                     | IrOp::BufferStoreSubword { buffer, .. } => {
@@ -543,7 +544,7 @@ pub fn compact_resources(program: &mut IrProgram) {
                 IrOp::BufferLoad { buffer: b, .. } => buffer(b, AccessFlags::READ, res),
                 IrOp::BufferStore { buffer: b, .. } | IrOp::BufferStoreFormat { buffer: b, .. } | IrOp::BufferStoreSubword { buffer: b, .. } => buffer(b, AccessFlags::WRITE, res),
                 IrOp::BufferLoadFormat { buffer: b, .. } => buffer(b, AccessFlags::READ, res),
-                IrOp::BufferAtomic { buffer: b, .. } => buffer(b, AccessFlags::ATOMIC, res),
+                IrOp::BufferAtomic { buffer: b, .. } | IrOp::BufferAtomic64 { buffer: b, .. } => buffer(b, AccessFlags::ATOMIC, res),
                 IrOp::ImageLoad { image: i, .. } | IrOp::ImageQuerySize { image: i, .. } => {
                     image(i, AccessFlags::READ, res);
                 }
