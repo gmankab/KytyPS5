@@ -249,6 +249,11 @@ impl Program {
         &self.ir
     }
 
+    /// BVH walk loops lowered to inline ray queries ([`TranslateOptions::ray_query_walks`]).
+    pub fn ray_query_walks(&self) -> u32 {
+        self.ir.ray_query_count
+    }
+
     /// Buffer access flags in walk order.
     pub fn buffer_access(&self) -> Vec<AccessFlags> {
         self.plan.buffer_access()
@@ -277,8 +282,26 @@ pub fn translate(input: &TranslateInput<'_>) -> Result<Program, Error> {
     translate_with(input, psvi_shc_ir::ModeSemantics::Reference)
 }
 
+/// Opt-in compile passes beyond the reference's translation (all off by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslateOptions {
+    /// Lower recognised flat direct BVH walk loops to inline ray queries (`SPV_KHR_ray_query`,
+    /// `psvi_shc_ir::ray_query::lower_bvh_walks`, task shc-rt-ray-query-step3). Off: the walks
+    /// stay software loops around `BvhIntersectRay`, as the reference translates them.
+    pub ray_query_walks: bool,
+}
+
 /// [`translate`] with the given MODE semantics.
 pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemantics) -> Result<Program, Error> {
+    translate_with_options(input, mode, TranslateOptions::default())
+}
+
+/// [`translate_with`] with opt-in passes ([`TranslateOptions`]).
+pub fn translate_with_options(
+    input: &TranslateInput<'_>,
+    mode: psvi_shc_ir::ModeSemantics,
+    options: TranslateOptions,
+) -> Result<Program, Error> {
     let decoded =
         decode_program(input.code).map_err(|e| SafeReason::DecodeError(e.to_string()))?;
     let mut cfg = TranslateConfig {
@@ -352,6 +375,11 @@ pub fn translate_with(input: &TranslateInput<'_>, mode: psvi_shc_ir::ModeSemanti
     if missing != 0 {
         ir.gaps.insert("indirect image/sampler key not derived (IR)".into());
     }
+    if options.ray_query_walks {
+        // after every IR change the walk recognition relies on, before the final cleanup and the
+        // resource plan (the lowered walk no longer reads the BVH through BvhIntersectRay)
+        psvi_shc_ir::ray_query::lower_bvh_walks(&mut ir);
+    }
     psvi_shc_ir::opt::eliminate_dead_code(&mut ir);
     psvi_shc_ir::opt::propagate_uniformity(&mut ir);
     let plan = ResourcePlan::from_ir(&ir);
@@ -420,6 +448,8 @@ pub struct ShaderCompiler {
     pub profile: HostProfile,
     /// MODE-dependent float semantics (default: the reference's)
     pub semantics: psvi_shc_ir::ModeSemantics,
+    /// Opt-in passes (default: none; [`TranslateOptions`])
+    pub options: TranslateOptions,
 }
 
 impl Default for ShaderCompiler {
@@ -428,6 +458,7 @@ impl Default for ShaderCompiler {
             mode: CompilerMode::RustWithFallback,
             profile: HostProfile::default(),
             semantics: psvi_shc_ir::ModeSemantics::Reference,
+            options: TranslateOptions::default(),
         }
     }
 }
@@ -441,6 +472,7 @@ impl ShaderCompiler {
                 ..HostProfile::default()
             },
             semantics: psvi_shc_ir::ModeSemantics::Reference,
+            options: TranslateOptions::default(),
         }
     }
 
@@ -454,7 +486,7 @@ impl ShaderCompiler {
         if self.mode == CompilerMode::ReferenceOnly {
             return Err(Error::ReferenceUnavailable);
         }
-        let prog = translate_with(input, self.semantics)?;
+        let prog = translate_with_options(input, self.semantics, self.options)?;
         let module = prog.emit(&self.profile)?;
         Ok((prog, module))
     }
