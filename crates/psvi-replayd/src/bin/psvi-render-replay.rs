@@ -279,6 +279,22 @@ fn untaint_target_writes(lower: &mut psvi_backend::render::Lowering, ops: &[OpIn
     n
 }
 
+/// `--isolate`: of the bytes where the run (`got`) differs from the reference (`want`), how many
+/// the run left as its input memory held them (`input`, the pass's input bytes). Returns
+/// (differing, unwritten). All differing bytes unwritten means no op of the run changed them:
+/// either the reference's ops wrote there and ours did not, or the reference's buffer started
+/// from other bytes than the run's memory (frame start: GPU state the capture does not hold).
+fn unwritten_diffs(got: &[u8], want: &[u8], input: &[u8]) -> (usize, usize) {
+    let (mut differ, mut unwritten) = (0, 0);
+    for ((g, w), i) in got.iter().zip(want).zip(input) {
+        if g != w {
+            differ += 1;
+            unwritten += usize::from(g == i);
+        }
+    }
+    (differ, unwritten)
+}
+
 /// `--isolate`: how the golden bytes `w` of one recorded GPU-written range become the run's
 /// memory, per 64 KiB canonical granule: (canonical start, end, offset into `w`, same). `canon`
 /// is the range's canonical split (pieces in range order). `same` granules hold what the run
@@ -3521,7 +3537,7 @@ fn main() -> ExitCode {
                     }
                     if isolate {
                         let (mut eq, mut ne, mut absent, mut supplied) = (0u32, 0u32, 0u32, 0u64);
-                        let mut reordered = 0u32;
+                        let (mut reordered, mut unwritten) = (0u32, 0u32);
                         let mut first: Option<String> = None;
                         for (x, g) in gb.ranges.iter().zip(&got) {
                             let Some(w) = trace.golden_bytes(&x.data).filter(|_| x.status == DataStatus::Ok) else {
@@ -3539,6 +3555,17 @@ fn main() -> ExitCode {
                                 }
                                 Some(g) => {
                                     ne += 1;
+                                    // The pass's input bytes (before the golden ones replace
+                                    // them below): differing bytes the run never changed.
+                                    let mut input = vec![0u8; g.len()];
+                                    let (nd, nu) = if mem.read(x.address, &mut input) {
+                                        unwritten_diffs(g, w, &input)
+                                    } else {
+                                        (g.iter().zip(w).filter(|(p, q)| p != q).count(), 0)
+                                    };
+                                    if nd > 0 && nu == nd {
+                                        unwritten += 1;
+                                    }
                                     if first.is_none() {
                                         let k = g.iter().zip(w).position(|(p, q)| p != q).unwrap_or(0) & !3;
                                         let words = |b: &[u8]| -> String {
@@ -3549,9 +3576,8 @@ fn main() -> ExitCode {
                                                 .collect::<Vec<_>>()
                                                 .join(" ")
                                         };
-                                        let nd = g.iter().zip(w).filter(|(p, q)| p != q).count();
                                         first = Some(format!(
-                                            "{:#x}+{:#x} writers {:?}: {nd} bytes differ, first at +{k:#x}: ours [{}] reference [{}]",
+                                            "{:#x}+{:#x} writers {:?}: {nd} bytes differ ({nu} of them unwritten by the run: ours = the pass's input), first at +{k:#x}: ours [{}] reference [{}]",
                                             x.address,
                                             x.size,
                                             x.writer_ops,
@@ -3570,7 +3596,7 @@ fn main() -> ExitCode {
                         // of a refused page-table writer is covered.
                         r.lower.host_provided_page_table();
                         iso_rows.push(format!(
-                            "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: ranges {:3} compared {:3} equal {:3} differ {:2} absent{}{}",
+                            "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: ranges {:3} compared {:3} equal {:3} differ ({:3} only unwritten) {:2} absent{}{}",
                             chain[ci].pass,
                             chain[ci].first_op,
                             chain[ci].last_op,
@@ -3580,6 +3606,7 @@ fn main() -> ExitCode {
                             eq + ne + reordered,
                             eq,
                             ne,
+                            unwritten,
                             absent,
                             if reordered > 0 { format!(" {reordered:3} reordered (append lists: same records, different order)") } else { String::new() },
                             first.as_ref().map_or(String::new(), |f| format!("; first differing {f}"))
@@ -3939,9 +3966,20 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::gold_granules;
+    use super::{gold_granules, unwritten_diffs};
 
     const G: u64 = 64 << 10;
+
+    #[test]
+    fn unwritten_diffs_counts_bytes_the_run_left_as_input() {
+        // Byte 0 equal; byte 1 written by the run but wrong; bytes 2-3 never written (stale
+        // input) where the reference has zeros.
+        let input = [1u8, 2, 3, 4];
+        let got = [9u8, 8, 3, 4];
+        let want = [9u8, 7, 0, 0];
+        assert_eq!(unwritten_diffs(&got, &want, &input), (3, 2));
+        assert_eq!(unwritten_diffs(&want, &want, &input), (0, 0));
+    }
 
     #[test]
     fn no_read_back_supplies_every_granule() {
