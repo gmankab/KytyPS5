@@ -422,7 +422,6 @@ Introduced or kept visible by the level-2 validity work (valid SPIR-V, not yet t
   registers), Boolean->integer as `select(b, 0xFFFFFFFF, 0)` and integer->Boolean as `x != 0`. Lane
   masks written by the translator no longer go through this path (words + per-lane Booleans, level A);
   other implicit Boolean->integer conversions by the legalizer are not audited against the reference.
-- A storage image that is also sampled/gathered returns zero from the sample (the reference registers two resources; ours one).
 - Non-compute LDS is a per-invocation array of 1024 dwords (the reference sizes it from the input info).
 
 From the review:
