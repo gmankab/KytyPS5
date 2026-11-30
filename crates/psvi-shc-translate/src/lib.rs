@@ -6394,6 +6394,7 @@ impl Translator<'_> {
                         dref: addr.dref,
                         offset: addr.offset,
                         grad: addr.grad,
+                        clamp: addr.clamp,
                     },
                 );
                 self.write_image_result(inst, img, res, false);
@@ -6431,6 +6432,7 @@ impl Translator<'_> {
                         dref: addr.dref,
                         offset: addr.offset,
                         lod: addr.lod,
+                        horizontal: (inst.image_sample_flags & image_sample_flag::GATHER_HORIZONTAL) != 0,
                     },
                 );
                 self.write_image_result(inst, img, res, true);

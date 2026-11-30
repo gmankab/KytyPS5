@@ -78,10 +78,9 @@ impl Translator<'_> {
     pub(crate) fn mimg_sample_address(&mut self, inst: &Instruction) -> MimgAddress {
         let flags = inst.image_sample_flags;
         // UNNORMALIZED is decoded but not used by the reference's emitter, CD samples as a
-        // derivative sample (spirvEmitterImage.cpp Layout :68-85): neither is a gap
-        if flags & (f::LOD_CLAMP | f::ADJUST | f::GATHER_HORIZONTAL) != 0 {
-            self.ir.gaps.insert("image sample flag not lowered (LOD clamp / adjust / horizontal gather)".into());
-        }
+        // derivative sample, and the adjust forms consume no address operand in the reference's
+        // layout either (spirvEmitterImage.cpp Layout :68-85): none of them is a gap
+
         let dim = inst.image_dimension;
         let mut a = MimgAddress::default();
         let mut c = 0u32;

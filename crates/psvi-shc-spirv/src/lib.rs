@@ -152,6 +152,26 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     if uses_image_query {
         b.capability(cap::IMAGE_QUERY);
     }
+    // the MinLod image operand of a clamped sample in the implicit/grad/bias shape
+    // (spirvEmitterImage.cpp:1310-1317); the explicit-lod shape folds the clamp into the
+    // operand instead and needs no capability
+    let uses_min_lod = ir.blocks.iter().flat_map(|blk| blk.insts.iter()).any(|i| {
+        matches!(&i.op, IrOp::ImageSample { clamp: Some(_), lod, grad, .. }
+            if !(grad.is_empty() && (lod.is_some() || ir.stage != Stage::Pixel)))
+    });
+    if uses_min_lod {
+        b.capability(cap::MIN_LOD);
+    }
+    // horizontal gathers read the four constant x offsets through ConstOffsets, which needs
+    // the extended-gather capability (HorizontalOffsets, spirvEmitterImage.cpp:361-373)
+    let uses_horizontal_gather = ir
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.insts.iter())
+        .any(|i| matches!(&i.op, IrOp::ImageGather4 { horizontal: true, .. }));
+    if uses_horizontal_gather {
+        b.capability(cap::IMAGE_GATHER_EXTENDED);
+    }
     // SHCBIND: per-vertex pixel inputs need the barycentric extension
     // (spirvEmitterModule.cpp:944-945)
     let uses_per_vertex = ir.stage == Stage::Pixel
@@ -902,6 +922,30 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             var_lds_u64 = Some(var64);
         }
     }
+
+    // horizontal gathers: the constant x offsets ((-1..2, 0)) as one array constant
+    // (HorizontalOffsets, spirvEmitterImage.cpp:361-373)
+    let horizontal_offsets = if uses_horizontal_gather {
+        let ty_v2i32 = imgs.types.get(&mut b, op::TYPE_VECTOR, &[ty_i32, 2]);
+        let c4 = get_const_u32(&mut b, &mut u32_consts, 4);
+        let ty_arr = imgs.types.get(&mut b, op::TYPE_ARRAY, &[ty_v2i32, c4]);
+        let lanes: Vec<u32> = (-1i32..=2)
+            .map(|x| {
+                let cx = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_i32, cx, x as u32]);
+                let c0i = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_i32, c0i, 0]);
+                let v = b.alloc_id();
+                SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_COMPOSITE, &[ty_v2i32, v, cx, c0i]);
+                v
+            })
+            .collect();
+        let arr = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_COMPOSITE, &[ty_arr, arr, lanes[0], lanes[1], lanes[2], lanes[3]]);
+        Some(arr)
+    } else {
+        None
+    };
 
     // SHCBIND: every pixel parameter input the input info lists (CollectPixelInputs,
     // ShaderInfoCollection.cpp:84-117; DefineInputs, spirvEmitterModule.cpp:532-608): vec4 at
@@ -3459,12 +3503,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         c0
                     }
                 }
-                IrOp::ImageSample { image, sampler, coords, lod, bias, dref, offset, grad } => {
+                IrOp::ImageSample { image, sampler, coords, lod, bias, dref, offset, grad, clamp } => {
                     // (EmitImageSample, spirvEmitterImage.cpp; CoordF32 :150-175): implicit LOD
                     // only in the pixel stage, depth compare returns (d, 0, 0, 0)
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let lod_zero = lod.is_some_and(|l| matches!(defs.get(&l), Some(IrOp::ConstU32(0))));
-                    let (lod, bias, dref) = (lod.map(|v| get(v, &val_map)), bias.map(|v| get(v, &val_map)), dref.map(|v| get(v, &val_map)));
+                    let (lod, bias, dref, clamp) = (lod.map(|v| get(v, &val_map)), bias.map(|v| get(v, &val_map)), dref.map(|v| get(v, &val_map)), clamp.map(|v| get(v, &val_map)));
                     let offset_const = offset.and_then(|o| match defs.get(&o) {
                         Some(IrOp::ConstU32(c)) => Some(*c),
                         _ => None,
@@ -3519,13 +3563,30 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             operands.extend([dx, dy]);
                             0x4 // Grad
                         } else {
-                            operands.push(lod.map_or(c_f0, |l| fbits(b, l)));
+                            // explicit lod: the `_cl` clamp folds into the operand
+                            // (spirvEmitterImage.cpp:1284-1289)
+                            let mut lv = lod.map_or(c_f0, |l| fbits(b, l));
+                            if let Some(cl) = clamp {
+                                let cl = fbits(b, cl);
+                                let m = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, m, glsl_ext, glsl::F_MAX, lv, cl]);
+                                lv = m;
+                            }
+                            operands.push(lv);
                             0x2 // Lod
                         };
                         if let Some(o) = offset {
                             let (m, id) = imgs.offset_operand(b, u32_consts, &s, o, offset_const);
                             mask |= m;
                             operands.push(id);
+                        }
+                        // MinLod follows the offset in operand order, for the shapes that did not
+                        // fold the clamp into an explicit lod (spirvEmitterImage.cpp:1310-1317)
+                        if mask & 0x2 == 0 {
+                            if let Some(cl) = clamp {
+                                mask |= 0x80; // MinLod
+                                operands.push(fbits(b, cl));
+                            }
                         }
                         let id = b.alloc_id();
                         let tt = imgs.texel_type(b, &s);
@@ -3628,7 +3689,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                     }
                 }
-                IrOp::ImageGather4 { image, sampler, coords, component, dref, offset, lod } => {
+                IrOp::ImageGather4 { image, sampler, coords, component, dref, offset, lod, horizontal } => {
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
                     let dref = dref.map(|v| get(v, &val_map));
                     let offset_const = offset.and_then(|o| match defs.get(&o) {
@@ -3664,7 +3725,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         if lod_nonzero {
                             gaps.insert("gather with a nonzero explicit LOD (level 0 used)".into());
                         }
-                        if let Some(o) = offset {
+                        if *horizontal {
+                            // horizontal gather: the constant x offsets replace any texel offset
+                            // (spirvEmitterImage.cpp:1209-1215)
+                            if let Some(hc) = horizontal_offsets {
+                                mask |= 0x20; // ConstOffsets
+                                operands.push(hc);
+                            }
+                        } else if let Some(o) = offset {
                             let (m, oid) = imgs.offset_operand(b, u32_consts, &s, o, offset_const);
                             mask |= m;
                             operands.push(oid);

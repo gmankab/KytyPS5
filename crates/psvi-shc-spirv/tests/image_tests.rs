@@ -66,20 +66,28 @@ fn program(stage: Stage) -> IrProgram {
         v4.push(id);
         id
     };
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(0), sampler: s0, coords: coords.clone(), lod: None, bias: None, dref: None, offset: None, grad: vec![] });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(0), sampler: s0, coords: coords.clone(), lod: Some(w), bias: None, dref: None, offset: None, grad: vec![] });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(8), sampler: s0, coords: coords.clone(), lod: None, bias: Some(w), dref: None, offset: None, grad: vec![] });
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(0), sampler: s0, coords: coords.clone(), lod: None, bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(0), sampler: s0, coords: coords.clone(), lod: Some(w), bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(8), sampler: s0, coords: coords.clone(), lod: None, bias: Some(w), dref: None, offset: None, grad: vec![],
+                clamp: None,});
     e(&mut ir, IrType::Vec4F32, IrOp::ImageLoad { image: img(1), coords: coords.clone(), lod: Some(z) });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(2), sampler: s1, coords: coords.clone(), lod: None, bias: None, dref: Some(y), offset: None, grad: vec![] });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageGather4 { image: img(2), sampler: s1, coords: coords.clone(), component: 0, dref: Some(y), offset: None, lod: None });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageGather4 { image: img(1), sampler: s0, coords: coords.clone(), component: 2, dref: None, offset: None, lod: None });
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(2), sampler: s1, coords: coords.clone(), lod: None, bias: None, dref: Some(y), offset: None, grad: vec![],
+                clamp: None,});
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageGather4 { image: img(2), sampler: s1, coords: coords.clone(), component: 0, dref: Some(y), offset: None, lod: None,
+                horizontal: false,});
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageGather4 { image: img(1), sampler: s0, coords: coords.clone(), component: 2, dref: None, offset: None, lod: None,
+                horizontal: false,});
     e(&mut ir, IrType::Void, IrOp::ImageStore { image: img(3), coords: coords.clone(), lod: None, values: vec![x, y] });
     e(&mut ir, IrType::Vec4F32, IrOp::ImageLoad { image: img(3), coords: coords.clone(), lod: None });
     e(&mut ir, IrType::U32, IrOp::ImageAtomic { image: img(4), coords: coords.clone(), op: AtomicOp::Add, value: w, compare: None });
     e(&mut ir, IrType::U32, IrOp::ImageAtomic { image: img(4), coords: coords.clone(), op: AtomicOp::CmpSwap, value: w, compare: Some(z) });
     e(&mut ir, IrType::Vec4F32, IrOp::ImageLoad { image: img(5), coords: coords.clone(), lod: None });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(5), sampler: s0, coords: coords.clone(), lod: Some(w), bias: None, dref: None, offset: None, grad: vec![] });
-    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(6), sampler: s0, coords: coords.clone(), lod: None, bias: None, dref: None, offset: None, grad: vec![] });
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(5), sampler: s0, coords: coords.clone(), lod: Some(w), bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
+    e(&mut ir, IrType::Vec4F32, IrOp::ImageSample { image: img(6), sampler: s0, coords: coords.clone(), lod: None, bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,});
     e(&mut ir, IrType::Vec4F32, IrOp::ImageLoad { image: img(7), coords: coords.clone(), lod: None });
     e(&mut ir, IrType::Void, IrOp::ImageStore { image: img(9), coords: coords.clone(), lod: None, values: vec![x, y, z, w] });
     for k in [0, 1, 3, 4, 5, 6, 7, 9] {
