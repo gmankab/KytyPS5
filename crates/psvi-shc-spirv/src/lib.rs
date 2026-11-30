@@ -1505,8 +1505,13 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // Allocate one SPIR-V label per IR block.
     let block_labels: Vec<u32> = (0..ir.blocks.len()).map(|_| b.alloc_id()).collect();
 
-    // Emit main function
+    // Emit main function. The first block is a separate entry that only branches to IR
+    // block 0 (spirvEmitterProgram.cpp:848-851, :513-515): a loop at guest pc 0 makes that
+    // block a branch target, which SPIR-V forbids for the function's first block.
     SpirvBuilder::emit_into(&mut b.functions, op::FUNCTION, &[ty_void, fn_main, 0, ty_fn_void]);
+    let entry_label = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[entry_label]);
+    SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[block_labels[0]]);
     let mut val_map: HashMap<ValueId, u32> = HashMap::new();
     let mut f32_consts: HashMap<u32, u32> = HashMap::new();
     type PhiPatch = (usize, Vec<(BlockId, ValueId)>, u32, u8);
