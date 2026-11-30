@@ -1099,6 +1099,16 @@ impl Lowering {
 
     /// The memory identity of guest addresses (aliased pages share one arena place).
     pub fn set_aliases(&mut self, aliases: Option<std::sync::Arc<psvi_ir::alias::AliasMap>>) {
+        // Live render targets keep their identity across a new map: their canonical address is
+        // recomputed from the guest address they were made for. Otherwise the first map with
+        // aliasing (the host's census can arrive after rendering started) gives a surface a new
+        // canonical address, its next draw makes a second target for the same guest surface,
+        // and passes that sample by guest address keep reading the old one (a frozen picture).
+        for t in self.targets.iter_mut().filter(|t| t.alive) {
+            t.canon = aliases
+                .as_ref()
+                .map_or(t.address, |m| m.canonical_addr(t.address));
+        }
         self.arena.set_aliases(aliases);
     }
 
@@ -1521,9 +1531,11 @@ impl Lowering {
         color: bool,
     ) -> Result<u32, Refusal> {
         let frame = self.frame.unwrap_or(0);
+        // Same surface: the same canonical address, or the same guest address (a segment resolved
+        // under an older alias map carries the canonical address of that map).
         let found = self.targets.iter().position(|t| {
             t.alive
-                && t.canon == canon
+                && (t.canon == canon || t.address == address)
                 && t.width == width
                 && t.height == height
                 && (if color {
@@ -4383,6 +4395,41 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// A new alias map (the host's census arriving after rendering started) must not make a
+    /// second target for a surface that already has one: the canonical address of live targets
+    /// follows the map, and a draw with either the old or the new canonical address finds it.
+    #[test]
+    fn targets_keep_their_identity_across_a_new_alias_map() {
+        use psvi_ir::alias::{AliasMap, PhysMapping};
+        const G: u64 = 0x1_0000;
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let a = 0xfc00_0000u64;
+        let f = vk::Format::R8G8B8A8_UNORM;
+        let t0 = l.target(a, a, 1920, 1080, f, true).unwrap();
+        // The census: `a` shows the same physical memory as `home` (lower address: its home).
+        let home = 0xfb00_0000u64;
+        let map = AliasMap::from_mappings([
+            PhysMapping {
+                va: home,
+                len: G,
+                phys: 0x100 * G,
+            },
+            PhysMapping {
+                va: a,
+                len: G,
+                phys: 0x100 * G,
+            },
+        ]);
+        assert_eq!(map.canonical_addr(a), home, "the test map aliases the target's pages");
+        l.set_aliases(Some(std::sync::Arc::new(map)));
+        assert_eq!(l.targets[t0 as usize].canon, home);
+        assert_eq!(l.target(a, home, 1920, 1080, f, true).unwrap(), t0, "new canonical address");
+        assert_eq!(l.target(a, a, 1920, 1080, f, true).unwrap(), t0, "old one (resolved earlier)");
+        assert_eq!(l.targets.iter().filter(|t| t.alive).count(), 1, "no second target");
+        assert_eq!(l.stats.targets_created, 1);
     }
 
     #[test]
