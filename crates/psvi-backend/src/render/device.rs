@@ -116,8 +116,8 @@ pub struct UnitReport {
     pub record_instr: u64,
     /// CPU time of the record workers (sum), ns.
     pub record_worker_ns: u64,
-    /// Readback bytes: (target index, aspect, bytes).
-    pub readbacks: Vec<(u32, u8, Vec<u8>)>,
+    /// Readback bytes: (target index, aspect, array layer, bytes).
+    pub readbacks: Vec<(u32, u8, u32, Vec<u8>)>,
     /// The target whose colour readback went into the present slot
     /// ([`DeviceHalf::set_present_slot`]): copied on the GPU, not waited for, not read.
     pub present_slot_target: Option<u32>,
@@ -152,7 +152,8 @@ struct PageTable {
 
 struct TargetImage {
     image: Arc<Image>,
-    _view: ImageView,
+    /// One attachment view per array layer.
+    _views: Vec<ImageView>,
 }
 
 /// The device half.
@@ -574,27 +575,40 @@ impl<'c> DeviceHalf<'c> {
             } else {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             };
-        let mut d = ImageDesc::new_2d("render-target", img_fmt, t.width, t.height, usage);
+        let layers = t.layers.max(1);
+        let mut d = ImageDesc::new_2d("render-target", img_fmt, t.width, t.height, usage).layers(layers);
         if color {
             d = d.flags(vk::ImageCreateFlags::MUTABLE_FORMAT);
         }
         let image = Arc::new(Image::new(self.ctx, &d)?);
-        let view = ImageView::new(
-            self.ctx,
-            &image,
-            &ViewDesc {
-                format: Some(t.format),
-                range: Some(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspects)),
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                }),
-                usage: Some(usage & !vk::ImageUsageFlags::STORAGE),
-                ..Default::default()
-            },
-        )?;
+        // An array target: one image of every layer; draws render one layer through its view.
+        let mut views = Vec::with_capacity(layers as usize);
+        let mut subs = Vec::with_capacity(layers as usize);
+        for layer in 0..layers {
+            let view = ImageView::new(
+                self.ctx,
+                &image,
+                &ViewDesc {
+                    format: Some(t.format),
+                    range: Some(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::from_raw(u32::from(t.aspects)),
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: layer,
+                        layer_count: 1,
+                    }),
+                    usage: Some(usage & !vk::ImageUsageFlags::STORAGE),
+                    ..Default::default()
+                },
+            )?;
+            subs.push(SubView {
+                mip: 0,
+                layer_base: layer as u16,
+                layer_count: 1,
+                view: view.raw(),
+            });
+            views.push(view);
+        }
         self.res.set_image(
             t.id,
             ImageEntry {
@@ -606,18 +620,13 @@ impl<'c> DeviceHalf<'c> {
                     depth: 1,
                 },
                 mips: 1,
-                layers: 1,
+                layers: layers as u16,
                 samples: vk::SampleCountFlags::TYPE_1,
                 aspects: t.aspects,
-                views: vec![SubView {
-                    mip: 0,
-                    layer_base: 0,
-                    layer_count: 1,
-                    view: view.raw(),
-                }],
+                views: subs,
             },
         );
-        Ok(TargetImage { image, _view: view })
+        Ok(TargetImage { image, _views: views })
     }
 
     /// Runs one built unit: device objects, plan, record, submit. `frame`: the planning frame
@@ -1219,8 +1228,8 @@ impl<'c> DeviceHalf<'c> {
                 .map_err(DeviceError::Other)?;
         }
         // ---- readbacks ----
-        let mut readbacks: Vec<(u32, u8, Buffer)> = Vec::new();
-        for &(rid, ti, a, size) in &unit.needs.readbacks {
+        let mut readbacks: Vec<(u32, u8, u32, Buffer)> = Vec::new();
+        for &(rid, ti, a, layer, size) in &unit.needs.readbacks {
             if let Some((_, pb)) = present_slot.as_ref().filter(|(pt, pb)| {
                 *pt == ti && a == aspect::COLOR && pb.size() >= size && rep.present_slot_target.is_none()
             }) {
@@ -1247,7 +1256,7 @@ impl<'c> DeviceHalf<'c> {
                     guarded: false,
                 },
             );
-            readbacks.push((ti, a, rb));
+            readbacks.push((ti, a, layer, rb));
         }
         if self.cfg.vram_stop > 0 {
             let used = self.ctx.memory_budget().device_local_usage();
@@ -1370,9 +1379,9 @@ impl<'c> DeviceHalf<'c> {
         {
             let tw = Instant::now();
             self.ctx.queue().wait(v, Some(Duration::from_secs(20)))?;
-            for (ti, a, rb) in readbacks {
+            for (ti, a, layer, rb) in readbacks {
                 let n = rb.size();
-                rep.readbacks.push((ti, a, rb.read(0, n)?));
+                rep.readbacks.push((ti, a, layer, rb.read(0, n)?));
                 // The unit completed: the buffer is free for a later unit's readback.
                 self.readback_spare.push(rb);
             }

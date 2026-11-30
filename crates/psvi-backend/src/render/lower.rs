@@ -45,6 +45,8 @@ pub const LOOP_REPORT: u32 = 55;
 pub const TARGET_ID0: u32 = 100;
 /// Most render targets alive at once.
 pub const MAX_TARGETS: u32 = 900;
+/// Most array layers a render target image holds.
+pub const MAX_TARGET_LAYERS: u32 = 64;
 /// Unit-local staging buffers (target start contents) and readback buffers.
 pub const STAGING_ID0: u32 = 1000;
 pub const READBACK_ID0: u32 = 2000;
@@ -294,6 +296,16 @@ pub struct TargetSlot {
     /// through an aliased mapping (the same canonical address) reached it: a host presenting
     /// the buffer at `address` can then tell the image holds another surface's draws.
     pub drawn_at: u64,
+    /// Array layers of the image (1: a plain 2D target). One device image holds every layer of
+    /// a guest array surface, as the reference's texture cache holds one image per surface;
+    /// draws render one layer through a per-layer attachment view, textures see all layers.
+    pub layers: u32,
+    /// Guest bytes between two layers (0 for a single layer).
+    pub layer_stride: u64,
+    /// GPU-written since the image last took guest memory (a draw rendered it or an op stored
+    /// to it): the reference's `IsGpuModified`, which decides whether a buffer write starting
+    /// inside the image refreshes it (textureCache.cpp InvalidateMemoryFromGPU).
+    pub gpu_written: bool,
 }
 
 /// One prepared op.
@@ -346,6 +358,9 @@ struct Prep {
 struct TargetSetRef {
     color: [Option<u32>; 8],
     depth: Option<u32>,
+    /// The array layer each attachment renders (`CB_COLOR_VIEW` / `DB_DEPTH_VIEW` slice start).
+    color_layer: [u16; 8],
+    depth_layer: u16,
 }
 
 impl Prep {
@@ -395,8 +410,8 @@ pub struct UnitNeeds {
     pub mesh_blocks: Vec<(u64, Option<u64>)>,
     /// Push-word patches at device time: (push table start, patch).
     pub push_patches: Vec<(u32, PushPatch)>,
-    /// Readbacks: (readback id, target index, aspect, bytes).
-    pub readbacks: Vec<(u32, u32, u8, u64)>,
+    /// Readbacks: (readback id, target index, aspect, array layer, bytes).
+    pub readbacks: Vec<(u32, u32, u8, u32, u64)>,
     /// Caller tags of the rendered ops, in order (pre-submit log, reports).
     pub tags: Vec<u64>,
     /// Per rendered op (pre-submit log): tag, module ids per stage slot, compute, indirect
@@ -798,22 +813,16 @@ pub struct Lowering {
     metas: HashSet<u64>,
     planes: BTreeSet<(u64, u8)>,
     meta_pending: HashSet<u64>,
-    fill_pending: HashMap<(u64, u8), u32>,
-    /// Array layers above 0 that draws rendered: (array base address, layer) -> the guest
-    /// address of that layer, where its target lives (one target per layer).
-    layer_targets: HashMap<(u64, u32), u64>,
-    /// The reverse: layer target address -> (array base address, layer).
-    layer_of: HashMap<u64, (u64, u32)>,
-    /// Array bases some draw rendered (any layer) since a write at the base refreshed them:
-    /// the reference's GPU-modified array image, which a buffer write starting inside it (a
-    /// layer above 0) does not refresh (textureCache.cpp InvalidateMemoryFromGPU: only a write
-    /// at the image's address, or a full write covering the whole image, refreshes a GPU-written
-    /// image).
-    arrays_drawn: HashSet<u64>,
-    readbacks: Vec<(u32, u8)>,
+    /// Uniform fills over depth/stencil planes not applied yet: (plane, aspect) -> (value,
+    /// bytes the fill covers from the plane's address on).
+    fill_pending: HashMap<(u64, u8), (u32, u64)>,
+    /// Array targets whose image needed more layers after it was made (counted; a layer beyond
+    /// the image renders into a target of its own at the layer's guest address).
+    pub layers_short: u64,
+    readbacks: Vec<(u32, u8, u32)>,
     /// Host-supplied target contents queued at a position of the open unit: (prepared ops
     /// before it, target index, aspect, bytes).
-    contents: Vec<(usize, u32, u8, Vec<u8>)>,
+    contents: Vec<(usize, u32, u8, u32, Vec<u8>)>,
     /// Image-heap residency (with `cfg.heap`).
     pub heap: Option<super::heap::HeapCpu>,
     /// The persistent texture cache (sampled CPU-written textures; views at [`CACHE_VIEW0`]).
@@ -1153,9 +1162,7 @@ impl Lowering {
             planes: BTreeSet::new(),
             meta_pending: HashSet::new(),
             fill_pending: HashMap::new(),
-            layer_targets: HashMap::new(),
-            layer_of: HashMap::new(),
-            arrays_drawn: HashSet::new(),
+            layers_short: 0,
             readbacks: Vec::new(),
             contents: Vec::new(),
             heap,
@@ -1255,6 +1262,7 @@ impl Lowering {
     /// seeds) when unknown. `format`: the attachment view format (colour) or the depth-stencil
     /// format. Hosts that know targets ahead (the offline replay) declare them so heap elements
     /// and seeds can refer to them before their first draw.
+    /// `layers`: the array layers the image must hold at least (1: a plain target).
     pub fn ensure_target(
         &mut self,
         address: u64,
@@ -1262,14 +1270,38 @@ impl Lowering {
         height: u32,
         format: vk::Format,
         color: bool,
+        layers: u32,
     ) -> Result<u32, Refusal> {
-        self.target(address, address, width, height, format, color)
+        let layers = layers.clamp(1, MAX_TARGET_LAYERS);
+        // The slice stride of the guest layout (colour tile mode not known here: a draw binding
+        // the target sets it).
+        let stride = if color {
+            0
+        } else {
+            let key = psvi_ir::resolved::ImageKey {
+                address,
+                format: 0,
+                width,
+                height,
+                layers,
+                mips: 1,
+                samples: 1,
+                tile_mode: 0,
+            };
+            layer_offset(&key, 1, format, false).unwrap_or(0)
+        };
+        self.target(address, address, width, height, format, color, (layers, stride))
     }
 
     /// Queues host-supplied contents for a target's aspect at the current position of the open
     /// unit (offline: golden images of a pass the replay did not render).
     pub fn host_contents(&mut self, target: u32, aspect: u8, bytes: Vec<u8>) {
-        self.contents.push((self.preps.len(), target, aspect, bytes));
+        self.host_contents_layer(target, aspect, 0, bytes);
+    }
+
+    /// [`Self::host_contents`] for array layer `layer` of the target.
+    pub fn host_contents_layer(&mut self, target: u32, aspect: u8, layer: u32, bytes: Vec<u8>) {
+        self.contents.push((self.preps.len(), target, aspect, layer, bytes));
     }
 
     /// Copies the union of guest buffer ranges (address, bytes) into the arena before the ops
@@ -1795,25 +1827,63 @@ impl Lowering {
         self.refuse(op, w.as_ref(), Refusal::Host(why))
     }
 
-    /// Guest address of the layer a draw renders (`DB_DEPTH_VIEW` / `CB_COLOR_VIEW` slice
-    /// start) of an array target: layer 0 is the image's address, layer L lies L slice strides
-    /// above it, and is a target of its own (the reference renders one layer of its array
-    /// image; gold-1b pass 51 renders layer 1 of a 256x256 D16 shadow array whose layer 0 an
-    /// earlier pass filled). Layer 0 when the stride is not known.
-    fn layer_at(&mut self, image: &psvi_ir::resolved::ImageKey, layer: u16, format: vk::Format, color: bool) -> u64 {
-        if layer == 0 {
-            return image.address;
-        }
-        let Some(off) = layer_offset(image, u32::from(layer), format, color) else {
-            return image.address;
+    /// The array shape a draw's attachment asks for: (layers the image needs, guest slice
+    /// stride, the layer the draw renders). Layers: the key's (`DB_DEPTH_VIEW` slice max + 1,
+    /// `CB_COLOR_ATTRIB` slices), at least the rendered layer + 1, at least what the seeds or
+    /// textures of the surface show (the reference grows its image when an array texture of
+    /// more layers is bound: the whole array is one image). A stride that is not known keeps a
+    /// single layer and renders layer 0.
+    #[allow(clippy::too_many_arguments)]
+    fn array_shape(
+        &self,
+        image: &psvi_ir::resolved::ImageKey,
+        layer: u16,
+        format: vk::Format,
+        color: bool,
+        seeds: &dyn Seeds,
+    ) -> (u32, u64, u16) {
+        let Some(stride) = layer_offset(image, 1, format, color) else {
+            return (1, 0, 0);
         };
-        let at = image.address + off;
-        self.layer_targets.insert((image.address, u32::from(layer)), at);
-        self.layer_of.insert(at, (image.address, u32::from(layer)));
-        at
+        let want = image.layers.max(u32::from(layer) + 1).max(1);
+        let a = if color { aspect::COLOR } else { aspect::DEPTH };
+        let hint = seeds
+            .target_layers(image.address, image.width, image.height, a)
+            .unwrap_or(1)
+            .max(self.textures.layers_of(image.address, image.width, image.height))
+            .max(
+                self.heap
+                    .as_ref()
+                    .map_or(1, |h| h.tex.layers_of(image.address, image.width, image.height)),
+            )
+            .min(MAX_TARGET_LAYERS);
+        (want.max(hint).min(MAX_TARGET_LAYERS), stride, layer)
+    }
+
+    /// The target and layer a draw renders for an attachment of array shape `(layers, stride,
+    /// layer)` ([`Self::array_shape`]): the array's target, or, when its image was made with
+    /// fewer layers, a single-layer target at the layer's guest address (counted in
+    /// `layers_short`).
+    fn bind_layer(
+        &mut self,
+        address: u64,
+        canon: u64,
+        (width, height): (u32, u32),
+        format: vk::Format,
+        color: bool,
+        (layers, stride, layer): (u32, u64, u16),
+    ) -> Result<(u32, u16), Refusal> {
+        let i = self.target(address, canon, width, height, format, color, (layers, stride))?;
+        if u32::from(layer) < self.targets[i as usize].layers || stride == 0 {
+            return Ok((i, if stride == 0 { 0 } else { layer }));
+        }
+        let off = u64::from(layer) * stride;
+        let j = self.target(address + off, canon + off, width, height, format, color, (1, 0))?;
+        Ok((j, 0))
     }
 
     /// The target-table index of a guest target, created on first sight.
+    #[allow(clippy::too_many_arguments)]
     fn target(
         &mut self,
         address: u64,
@@ -1822,6 +1892,7 @@ impl Lowering {
         height: u32,
         format: vk::Format,
         color: bool,
+        (layers, stride): (u32, u64),
     ) -> Result<u32, Refusal> {
         let frame = self.frame.unwrap_or(0);
         // Same surface: the same canonical address, or the same guest address (a segment resolved
@@ -1838,8 +1909,22 @@ impl Lowering {
                 })
         });
         if let Some(i) = found {
-            self.targets[i].last_frame = frame;
-            self.targets[i].drawn_at = address;
+            let t = &mut self.targets[i];
+            if t.layers < layers {
+                if t.defined {
+                    // The device image exists with fewer layers (the reference recreates it
+                    // larger and copies the old layers over: not done here; the caller renders
+                    // a layer beyond the image into a target of its own, `bind_layer`).
+                    self.layers_short += 1;
+                } else {
+                    t.layers = layers;
+                }
+            }
+            if t.layer_stride == 0 && t.layers > 1 {
+                t.layer_stride = stride;
+            }
+            t.last_frame = frame;
+            t.drawn_at = address;
             return Ok(i as u32);
         }
         let id = match self.free_target_ids.pop() {
@@ -1872,6 +1957,9 @@ impl Lowering {
             tile: None,
             synced: 0,
             drawn_at: address,
+            layers: layers.max(1),
+            layer_stride: if layers > 1 { stride } else { 0 },
+            gpu_written: false,
         };
         self.stats.targets_created += 1;
         if let Some(i) = self.targets.iter().position(|t| !t.alive) {
@@ -1897,6 +1985,7 @@ impl Lowering {
                 } else {
                     aspect::STENCIL
                 },
+                layers: t.layers.max(1),
             })
             .collect()
     }
@@ -2009,33 +2098,35 @@ impl Lowering {
             if let Some(rt) = &w.targets {
                 for c in rt.color.iter().flatten() {
                     let f = vk::Format::from_raw(c.view_format);
-                    let at = self.layer_at(&c.image, c.window.layer_base, f, true);
-                    let i = self.target(
-                        at,
-                        seg.canonical_base(c.image.address) + (at - c.image.address),
-                        c.image.width,
-                        c.image.height,
+                    let shape = self.array_shape(&c.image, c.window.layer_base, f, true, seeds);
+                    let (i, layer) = self.bind_layer(
+                        c.image.address,
+                        seg.canonical_base(c.image.address),
+                        (c.image.width, c.image.height),
                         f,
                         true,
+                        shape,
                     )?;
                     self.targets[i as usize].tile = Some(c.image.tile_mode);
                     if color_bound(seg, u32::from(c.slot), w.state.as_ref()) {
                         tset.color[usize::from(c.slot.min(7))] = Some(i);
+                        tset.color_layer[usize::from(c.slot.min(7))] = layer;
                     }
                 }
                 if let Some(d) = rt.depth.as_ref().filter(|d| depth_bound(d, w.state.as_ref())) {
                     let f = vk::Format::from_raw(d.view_format);
-                    let at = self.layer_at(&d.image, d.window.layer_base, f, false);
-                    let i = self.target(
-                        at,
-                        seg.canonical_base(d.image.address) + (at - d.image.address),
-                        d.image.width,
-                        d.image.height,
+                    let shape = self.array_shape(&d.image, d.window.layer_base, f, false, seeds);
+                    let (i, layer) = self.bind_layer(
+                        d.image.address,
+                        seg.canonical_base(d.image.address),
+                        (d.image.width, d.image.height),
                         f,
                         false,
+                        shape,
                     )?;
                     self.targets[i as usize].tile = Some(d.image.tile_mode);
                     tset.depth = Some(i);
+                    tset.depth_layer = layer;
                 }
             }
         }
@@ -2857,7 +2948,12 @@ impl Lowering {
     /// Queues a readback of target `target`'s `aspect` at the end of the open unit; the device
     /// half returns the bytes after the unit completed.
     pub fn readback(&mut self, target: u32, aspect: u8) {
-        self.readbacks.push((target, aspect));
+        self.readback_layer(target, aspect, 0);
+    }
+
+    /// [`Self::readback`] of array layer `layer` (the device report names the layer).
+    pub fn readback_layer(&mut self, target: u32, aspect: u8, layer: u32) {
+        self.readbacks.push((target, aspect, layer));
     }
 
     /// The target-table index of a guest target, if the renderer has one.
@@ -2883,8 +2979,8 @@ impl Lowering {
             .map(|i| i as u32)
     }
 
-    /// [`Self::find_target`] for array layer `layer` of the guest target at `address` (layer 0:
-    /// the target itself; a higher layer a draw rendered lives at that layer's guest address).
+    /// [`Self::find_target`] for array layer `layer` of the guest target at `address`: the
+    /// array's target when its image holds that layer.
     pub fn find_target_layer(
         &self,
         address: u64,
@@ -2893,12 +2989,8 @@ impl Lowering {
         color_format: Option<vk::Format>,
         layer: u32,
     ) -> Option<u32> {
-        let at = if layer == 0 {
-            address
-        } else {
-            *self.layer_targets.get(&(address, layer))?
-        };
-        self.find_target(at, width, height, color_format)
+        self.find_target(address, width, height, color_format)
+            .filter(|&i| self.targets.get(i as usize).is_some_and(|t| layer < t.layers))
     }
 
     /// Builds the open unit's plan input and record input (and what the device must create),
@@ -3024,17 +3116,22 @@ impl Lowering {
                 .into_iter()
                 .filter(|a| t.aspects & a != 0)
                 .collect();
-            for a in aspects {
+            // Each layer of an array starts from its own contents.
+            for (a, layer) in aspects
+                .iter()
+                .flat_map(|&a| (0..t.layers).map(move |l| (a, l)))
+            {
                 let range = ImageRange {
                     aspects: a,
                     mip_base: 0,
                     mip_count: 1,
-                    layer_base: 0,
+                    layer_base: layer as u16,
                     layer_count: 1,
                 };
-                let start = match self.layer_of.get(&t.address) {
-                    Some(&(base, layer)) => seeds.target_layer_start(base, layer, t.width, t.height, a),
-                    None => seeds.target_start(t.address, t.width, t.height, a),
+                let start = if layer == 0 {
+                    seeds.target_start(t.address, t.width, t.height, a)
+                } else {
+                    seeds.target_layer_start(t.address, layer, t.width, t.height, a)
                 };
                 match start {
                     Some(bytes) => {
@@ -3075,7 +3172,7 @@ impl Lowering {
                                     row_length: 0,
                                     aspect: a,
                                     mip: 0,
-                                    layer: 0,
+                                    layer: layer as u16,
                                     layers: 1,
                                     offset: [0; 3],
                                     extent: [t.width, t.height, 1],
@@ -3110,7 +3207,7 @@ impl Lowering {
                                 aspects: a,
                                 mip_base: 0,
                                 mip_count: 1,
-                                layer_base: 0,
+                                layer_base: layer as u16,
                                 layer_count: 1,
                                 offset: 0,
                                 size: 0,
@@ -3378,7 +3475,7 @@ impl Lowering {
                             aspects: aspect::COLOR,
                             mip_base: 0,
                             mip_count: 1,
-                            layer_base: 0,
+                            layer_base: s.color_layer[slot],
                             layer_count: 1,
                         },
                         resolve: None,
@@ -3394,7 +3491,7 @@ impl Lowering {
                         aspects: ts.aspects,
                         mip_base: 0,
                         mip_count: 1,
-                        layer_base: 0,
+                        layer_base: s.depth_layer,
                         layer_count: 1,
                     },
                     resolve: None,
@@ -3588,8 +3685,8 @@ impl Lowering {
                             needs: &mut UnitNeeds,
                             staging: &mut u32,
                             targets: &[TargetSlot],
-                            (_, ti, a, bytes): &(usize, u32, u8, Vec<u8>)| {
-            let Some(t) = targets.get(*ti as usize) else {
+                            (_, ti, a, layer, bytes): &(usize, u32, u8, u32, Vec<u8>)| {
+            let Some(t) = targets.get(*ti as usize).filter(|t| *layer < t.layers.max(1)) else {
                 return;
             };
             let sid = STAGING_ID0 + *staging;
@@ -3618,7 +3715,7 @@ impl Lowering {
                             aspects: *a,
                             mip_base: 0,
                             mip_count: 1,
-                            layer_base: 0,
+                            layer_base: *layer as u16,
                             layer_count: 1,
                         }),
                         kind: AccessKind::Write,
@@ -3636,7 +3733,7 @@ impl Lowering {
                     row_length: 0,
                     aspect: *a,
                     mip: 0,
-                    layer: 0,
+                    layer: *layer as u16,
                     layers: 1,
                     offset: [0; 3],
                     extent: [t.width, t.height, 1],
@@ -3644,13 +3741,16 @@ impl Lowering {
             }));
         };
         // Render targets the image heap shows: every heap op reads them.
-        let heap_targets: Vec<(u32, u8, u32)> = self
+        let heap_targets: Vec<(u32, u8, u32, u16)> = self
             .heap
             .as_ref()
             .map(|h| h.target_images())
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|(ti, a)| target_id(&self.targets, ti).map(|id| (id, a, ti)))
+            .filter_map(|(ti, a)| {
+                let t = self.targets.get(ti as usize)?;
+                Some((t.id, a, ti, t.layers.max(1) as u16))
+            })
             .collect();
         // Shared heap textures with a plan resource: (slot, mips, layers).
         let heap_shared: Vec<(u32, u8, u16)> = self
@@ -3702,47 +3802,59 @@ impl Lowering {
                     };
                     let layout = target_guest_layout(t);
                     let size = layout.as_ref().map_or(1, |(l, _)| l.total_size.max(1));
-                    let ranges = [(t.address, t.address + size), (t.canon, t.canon + size)];
+                    let layers = if t.layer_stride > 0 { t.layers.max(1) } else { 1 };
                     let n = self.target_writes.len();
-                    let Some(w) = stale_by(&self.target_writes, t.synced, &ranges) else {
+                    let (trigger, kept) = refresh_write(&self.target_writes, t, size, layers);
+                    self.targets[ti as usize].synced = n;
+                    if trigger.is_some() {
+                        self.targets[ti as usize].gpu_written = false;
+                    }
+                    let log = std::env::var_os("PSVI_TARGET_RELOAD_LOG").is_some();
+                    let t = &self.targets[ti as usize];
+                    if log && let Some(k) = kept.filter(|&k| trigger.is_none_or(|w| w < k)) {
+                        let w = self.target_writes[k];
+                        eprintln!(
+                            "[reload] op {} target {:#x} {}x{} {:?} layers {} by op {} write {:#x}..{:#x} unit {} (now {}): kept (a write inside the GPU-written image)",
+                            p.tag, t.address, t.width, t.height, t.format, t.layers,
+                            self.target_write_tags.get(k).copied().unwrap_or(0), w.0, w.1, w.2, unit_no
+                        );
+                    }
+                    let Some(wi) = trigger else {
                         continue;
                     };
-                    let wtag = self.target_write_tags.get(w).copied().unwrap_or(0);
-                    let w = self.target_writes[w];
-                    self.targets[ti as usize].synced = n;
-                    let t = &self.targets[ti as usize];
-                    // A layer above 0 of an array image a draw rendered, written by a buffer
-                    // write that starts inside the array: the reference's image keeps its
-                    // contents (gold-1b pass 51: the fill of layer 1 after pass 50 rendered
-                    // layer 0 is not seen; layer 1 stays at its start contents).
-                    let kept = self
-                        .layer_of
-                        .get(&t.address)
-                        .is_some_and(|&(b, _)| w.0 > b && self.arrays_drawn.contains(&b));
-                    let reload = (w.2 != unit_no && !kept)
-                        .then_some(())
-                        .and(layout)
-                        .and_then(|(l, a)| {
-                            let off = reload_offset(&self.arena, t, size, w)?;
-                            let tiled = arena_access.as_deref_mut()?.read(off, size)?;
-                            let mut lin = vec![0u8; usize::try_from(l.linear().size).ok()?];
-                            psvi_detile::Detiler::detile(&psvi_detile::CpuDetiler::default(), &l, &tiled, &mut lin)
-                                .ok()?;
-                            Some((a, lin))
-                        });
-                    if std::env::var_os("PSVI_TARGET_RELOAD_LOG").is_some() {
-                        let t = &self.targets[ti as usize];
-                        let head: Vec<u8> = reload.as_ref().map(|(_, l)| l.iter().take(8).copied().collect()).unwrap_or_default();
-                        let uniform = reload.as_ref().is_some_and(|(_, l)| l.chunks_exact(4).all(|c| c == &l[..4]));
+                    let wtag = self.target_write_tags.get(wi).copied().unwrap_or(0);
+                    let w = self.target_writes[wi];
+                    // The whole image takes guest memory: every layer (the reference uploads the
+                    // image's whole range, textureCache.cpp InitializeImage).
+                    let mut reloaded = Vec::new();
+                    if w.2 != unit_no
+                        && let Some((l, a)) = layout.as_ref()
+                    {
+                        for layer in 0..layers {
+                            let off = u64::from(layer) * t.layer_stride;
+                            let Some(lin) = (|| {
+                                let at = reload_offset(&self.arena, (t.address + off, t.canon + off), size, w)?;
+                                let tiled = arena_access.as_deref_mut()?.read(at, size)?;
+                                let mut lin = vec![0u8; usize::try_from(l.linear().size).ok()?];
+                                psvi_detile::Detiler::detile(&psvi_detile::CpuDetiler::default(), l, &tiled, &mut lin)
+                                    .ok()?;
+                                Some(lin)
+                            })() else {
+                                continue;
+                            };
+                            reloaded.push((layer, *a, lin));
+                        }
+                    }
+                    if log {
+                        let head: Vec<u8> = reloaded.first().map(|(_, _, l)| l.iter().take(8).copied().collect()).unwrap_or_default();
+                        let uniform = reloaded.first().is_some_and(|(_, _, l)| l.chunks_exact(4).all(|c| c == &l[..4]));
                         eprintln!(
-                            "[reload] op {} target {:#x} {}x{} {:?} by op {} write {:#x}..{:#x} unit {} (now {}): {} head {:02x?} uniform {} db_clear {:?} fill_pending {}",
-                            p.tag, t.address, t.width, t.height, t.format, wtag, w.0, w.1, w.2, unit_no,
-                            if reload.is_some() {
-                                "reloaded"
-                            } else if kept {
-                                "kept (array image GPU-written)"
+                            "[reload] op {} target {:#x} {}x{} {:?} layers {} by op {} write {:#x}..{:#x} unit {} (now {}): {} head {:02x?} uniform {} db_clear {:?} fill_pending {}",
+                            p.tag, t.address, t.width, t.height, t.format, t.layers, wtag, w.0, w.1, w.2, unit_no,
+                            if reloaded.is_empty() {
+                                "skipped".to_string()
                             } else {
-                                "skipped"
+                                format!("reloaded {} of {layers} layers", reloaded.len())
                             },
                             head,
                             uniform,
@@ -3750,25 +3862,28 @@ impl Lowering {
                             self.fill_pending.contains_key(&(p.planes.0, aspect::DEPTH))
                         );
                     }
-                    match reload {
-                        Some((a, lin)) => {
-                            emit_content(pi, ri, needs, &mut staging, &self.targets, &(pidx, ti, a, lin));
-                            self.target_reloads += 1;
-                            // A write at the array's base refreshes the whole image.
-                            let a = self.targets[ti as usize].address;
-                            if w.0 <= a {
-                                self.arrays_drawn.remove(&a);
-                            }
-                        }
-                        None => self.target_reload_skipped += 1,
+                    if reloaded.is_empty() {
+                        self.target_reload_skipped += 1;
+                    }
+                    for (layer, a, lin) in reloaded {
+                        emit_content(pi, ri, needs, &mut staging, &self.targets, &(pidx, ti, a, layer, lin));
+                        self.target_reloads += 1;
                     }
                 }
+                // The images this op writes are GPU-written from now on.
                 if !p.compute {
                     for ti in p.targets.color.iter().flatten().copied().chain(p.targets.depth) {
-                        if let Some(t) = self.targets.get(ti as usize) {
-                            let base = self.layer_of.get(&t.address).map_or(t.address, |&(b, _)| b);
-                            self.arrays_drawn.insert(base);
+                        if let Some(t) = self.targets.get_mut(ti as usize) {
+                            t.gpu_written = true;
                         }
+                    }
+                }
+                for &(v, _) in &p.views {
+                    if let Some(tv) = self.textures.views.get(v).filter(|tv| tv.storage)
+                        && let Some(&TexSource::Target(ti)) = self.textures.images.get(tv.image).map(|i| &i.source)
+                        && let Some(t) = self.targets.get_mut(ti as usize)
+                    {
+                        t.gpu_written = true;
                     }
                 }
                 for b in p.buffers.iter().filter(|b| b.written) {
@@ -3877,7 +3992,7 @@ impl Lowering {
             if let Some((base, bytes, value)) = p.fill {
                 for &(pl, a) in &self.planes {
                     if base <= pl && pl < base + bytes {
-                        self.fill_pending.insert((pl, a), value);
+                        self.fill_pending.insert((pl, a), (value, base + bytes - pl));
                     }
                 }
             }
@@ -4149,7 +4264,7 @@ impl Lowering {
                         mip_base: 0,
                         mip_count: 1,
                         layer_base: 0,
-                        layer_count: 1,
+                        layer_count: t.layers.max(1) as u16,
                     };
                     let dst = TEX_IMG0 + tv.image as u32;
                     push_op(
@@ -4183,7 +4298,7 @@ impl Lowering {
                                 dst_mip: 0,
                                 src_layer: 0,
                                 dst_layer: 0,
-                                layers: 1,
+                                layers: t.layers.max(1) as u16,
                                 src_offset: [0; 3],
                                 dst_offset: [0; 3],
                                 extent: t.extent,
@@ -4231,7 +4346,7 @@ impl Lowering {
                     flags: 0,
                 });
             } else if p.heap {
-                for &(id, a, ti) in &heap_targets {
+                for &(id, a, ti, layers) in &heap_targets {
                     let written_here = p.views.iter().any(|(w, _)| {
                         let tv = &self.textures.views[*w];
                         tv.storage
@@ -4247,7 +4362,7 @@ impl Lowering {
                             mip_base: 0,
                             mip_count: 1,
                             layer_base: 0,
-                            layer_count: 1,
+                            layer_count: layers,
                         }),
                         kind: AccessKind::Read,
                         usage: Usage::Sampled,
@@ -4285,7 +4400,24 @@ impl Lowering {
                 .depth
                 .and_then(|i| self.targets.get(i as usize))
                 .map(|t| (t.id, t.aspects));
+            // Layers the clear covers: the draw's layer (DB_RENDER_CONTROL / HTile clears), the
+            // layers a uniform fill covered (an array's layers lie one slice stride apart).
+            let draw_layer = u32::from(p.targets.depth_layer);
+            let mut layers_cleared: Option<(u32, u32)> = None;
+            let mut cover = |lo: u32, hi: u32| {
+                layers_cleared = Some(layers_cleared.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            };
+            let fill_layers = |len: u64| {
+                p.targets
+                    .depth
+                    .and_then(|i| self.targets.get(i as usize))
+                    .filter(|t| t.layer_stride > 0)
+                    .map_or(1, |t| u32::try_from(len / t.layer_stride).unwrap_or(u32::MAX).clamp(1, t.layers))
+            };
             let mut clear = p.db_clear;
+            if clear.is_some() {
+                cover(draw_layer, draw_layer + 1);
+            }
             if let Some((h, stencil_compressed)) = p.htile
                 && self.meta_pending.remove(&h)
             {
@@ -4297,19 +4429,23 @@ impl Lowering {
                     };
                 let (d, st) = p.db_values;
                 clear = Some((clear.map_or(0, |c| c.0) | a, d, st));
+                cover(draw_layer, draw_layer + 1);
             }
             if !p.compute {
-                if let Some(v) = self.fill_pending.remove(&(p.planes.0, aspect::DEPTH)) {
+                if let Some((v, len)) = self.fill_pending.remove(&(p.planes.0, aspect::DEPTH)) {
                     let c = clear.unwrap_or((0, f32::from_bits(v), 0));
                     clear = Some((c.0 | aspect::DEPTH, f32::from_bits(v), c.2));
+                    cover(0, fill_layers(len));
                     out.fills_applied += 1;
                 }
-                if let Some(v) = self.fill_pending.remove(&(p.planes.1, aspect::STENCIL)) {
+                if let Some((v, len)) = self.fill_pending.remove(&(p.planes.1, aspect::STENCIL)) {
                     let c = clear.unwrap_or((0, 0.0, 0));
                     clear = Some((c.0 | aspect::STENCIL, c.1, v & 0xff));
+                    cover(0, fill_layers(len));
                     out.fills_applied += 1;
                 }
             }
+            let (lbase, lend) = layers_cleared.unwrap_or((0, 1));
             if let (Some((a, depth, stencil)), Some((res, aspects))) = (clear, depth_att) {
                 let a = a & aspects;
                 if a != 0 {
@@ -4317,8 +4453,8 @@ impl Lowering {
                         aspects: a,
                         mip_base: 0,
                         mip_count: 1,
-                        layer_base: 0,
-                        layer_count: 1,
+                        layer_base: lbase as u16,
+                        layer_count: (lend - lbase) as u16,
                     };
                     push_op(
                         pi,
@@ -4338,8 +4474,8 @@ impl Lowering {
                             aspects: a,
                             mip_base: 0,
                             mip_count: 1,
-                            layer_base: 0,
-                            layer_count: 1,
+                            layer_base: lbase as u16,
+                            layer_count: (lend - lbase) as u16,
                             offset: 0,
                             size: 0,
                         }),
@@ -4444,7 +4580,7 @@ impl Lowering {
             emit_content(pi, ri, needs, &mut staging, &self.targets, c);
         }
         // Readbacks.
-        for (k, (ti, a)) in std::mem::take(&mut self.readbacks).into_iter().enumerate() {
+        for (k, (ti, a, layer)) in std::mem::take(&mut self.readbacks).into_iter().enumerate() {
             let Some(t) = self.targets.get(ti as usize) else {
                 continue;
             };
@@ -4466,12 +4602,13 @@ impl Lowering {
                 ));
                 continue;
             }
-            needs.readbacks.push((rid, ti, a, size));
+            let layer = layer.min(t.layers.max(1) - 1);
+            needs.readbacks.push((rid, ti, a, layer, size));
             let range = ImageRange {
                 aspects: t.aspects,
                 mip_base: 0,
                 mip_count: 1,
-                layer_base: 0,
+                layer_base: layer as u16,
                 layer_count: 1,
             };
             push_op(
@@ -4507,7 +4644,7 @@ impl Lowering {
                         row_length: 0,
                         aspect: a,
                         mip: 0,
-                        layer: 0,
+                        layer: layer as u16,
                         layers: 1,
                         offset: [0; 3],
                         extent: [t.width, t.height, 1],
@@ -4528,25 +4665,13 @@ pub const GUARD_KEY: u64 = u64::MAX;
 /// view tables are separate in the resource table; views of frames do not collide).
 pub const VIEW_FRAME_BASE: u32 = 0;
 
-/// The planner settings of the renderer: heap-wildcard reads use the preferred sampled layouts
-/// (the heap's element descriptors name `SHADER_READ_ONLY` / `DEPTH_STENCIL_READ_ONLY`).
-/// The newest buffer write in `writes[since..]` ((lo, hi, unit)) that covers one of `ranges`
-/// ([lo, hi) each) completely: the write that makes a render target over those ranges stale.
-/// A write that only touches part of a target (a neighbour's binding reaching over its edge)
-/// does not: reloading would replace what draws rendered with bytes the write did not give.
-fn stale_by(writes: &[(u64, u64, u64)], since: usize, ranges: &[(u64, u64)]) -> Option<usize> {
-    let since = since.min(writes.len());
-    (since..writes.len())
-        .rev()
-        .find(|&i| ranges.iter().any(|&(lo, hi)| writes[i].0 <= lo && hi <= writes[i].1))
-}
 
 /// A render target's level-0 guest layout and the aspect its bytes are (colour, or the depth
 /// plane; stencil planes are not reloaded). `None` for an unknown tile mode or a format whose
 /// host bytes are not the guest's (packed formats with a colour transform).
 fn target_guest_layout(t: &TargetSlot) -> Option<(psvi_detile::SurfaceLayout, u8)> {
     use vk::Format as F;
-    let mode = psvi_detile::Mode::from_raw(t.tile?)?;
+    let mut mode = psvi_detile::Mode::from_raw(t.tile?)?;
     let (bytes, a) = if t.aspects == aspect::COLOR {
         if matches!(
             t.format,
@@ -4560,6 +4685,9 @@ fn target_guest_layout(t: &TargetSlot) -> Option<(psvi_detile::SurfaceLayout, u8
         }
         (super::tex::texel_bytes(t.format)?, aspect::COLOR)
     } else if t.aspects & aspect::DEPTH != 0 {
+        // Depth planes are in the depth swizzle whatever the key says (the resolved depth key
+        // carries no tile mode; the reference's depth targets are TileMode::kDepth).
+        mode = psvi_detile::Mode::Depth;
         match t.format {
             F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => (4, aspect::DEPTH),
             F::D16_UNORM | F::D16_UNORM_S8_UINT => (2, aspect::DEPTH),
@@ -4608,15 +4736,53 @@ fn layer_offset(image: &psvi_ir::resolved::ImageKey, layer: u32, format: vk::For
 /// extent of the write `w` that made it stale when the write covers it (that extent is keyed
 /// the way the write's binding was: an alias-split range by its guest address), else the
 /// target's own range.
-fn reload_offset(arena: &Arena, t: &TargetSlot, size: u64, w: (u64, u64, u64)) -> Option<u64> {
-    for base in [t.address, t.canon] {
+fn reload_offset(arena: &Arena, (address, canon): (u64, u64), size: u64, w: (u64, u64, u64)) -> Option<u64> {
+    for base in [address, canon] {
         if w.0 <= base && base + size <= w.1 {
             return arena.find_guest(w.0, w.1 - w.0).map(|o| o + (base - w.0));
         }
     }
-    arena.find_guest(t.address, size)
+    arena.find_guest(address, size)
 }
 
+/// The buffer writes `[t.synced..)` over a target's guest bytes, by the reference's rule
+/// (textureCache.cpp InvalidateMemoryFromGPU): (the last write that refreshes the image from
+/// guest memory, the last write it keeps its contents through). A plain target (`layers` 1,
+/// `size` bytes) is refreshed by a write covering it. An array of `layers` layers is refreshed
+/// whole by a write at its address, by a write covering every layer, or by any write over it
+/// while no GPU work wrote the image since it last took guest memory; a write starting inside
+/// a GPU-written array (one layer's range) leaves the image as it is.
+fn refresh_write(writes: &[(u64, u64, u64)], t: &TargetSlot, size: u64, layers: u32) -> (Option<usize>, Option<usize>) {
+    let span = u64::from(layers.max(1) - 1) * t.layer_stride + size;
+    let mut gpu = t.gpu_written;
+    let (mut trigger, mut kept) = (None, None);
+    for (i, &(lo, hi, _)) in writes.iter().enumerate().skip(t.synced) {
+        for base in [t.address, t.canon] {
+            let covers = lo <= base && base + span <= hi;
+            if layers <= 1 {
+                if covers {
+                    trigger = Some(i);
+                    break;
+                }
+                continue;
+            }
+            if hi <= base || base + span <= lo {
+                continue;
+            }
+            if lo == base || covers || !gpu {
+                trigger = Some(i);
+                gpu = false;
+            } else {
+                kept = Some(i);
+            }
+            break;
+        }
+    }
+    (trigger, kept)
+}
+
+/// The planner settings of the renderer: heap-wildcard reads use the preferred sampled layouts
+/// (the heap's element descriptors name `SHADER_READ_ONLY` / `DEPTH_STENCIL_READ_ONLY`).
 pub fn plan_config() -> psvi_plan::Config {
     psvi_plan::Config {
         heap_preferred_layouts: true,
@@ -4701,6 +4867,9 @@ mod tests {
             tile,
             synced: 0,
             drawn_at: address,
+            layers: 1,
+            layer_stride: 0,
+            gpu_written: false,
         }
     }
 
@@ -4711,20 +4880,88 @@ mod tests {
         assert_eq!(a, aspect::COLOR);
         assert!(l.total_size >= 64 * 64 * 4);
         assert_eq!(l.linear().size, 64 * 64 * 4);
-        let ranges = [(t.address, t.address + l.total_size), (t.canon, t.canon + l.total_size)];
+        let size = l.total_size;
+        let since = |synced: usize| TargetSlot { synced, ..t.clone() };
         // Writes next to the target or over part of it do not make it stale; one over its
         // whole guest or canonical range does; the newest such write is the one to reload from.
         let mut w = vec![(0x0, 0x10_0000, 1), (0xf_0000, 0x10_0010, 1)];
-        assert_eq!(stale_by(&w, 0, &ranges), None);
+        assert_eq!(refresh_write(&w, &since(0), size, 1).0, None);
         w.push((0x20_0000, 0x21_0000, 2));
         w.push((0x10_1000, 0x10_1004, 3));
-        assert_eq!(stale_by(&w, 0, &ranges), Some(2));
+        assert_eq!(refresh_write(&w, &since(0), size, 1).0, Some(2));
         // Once reloaded (synced past them) earlier writes no longer count; a later one does.
-        assert_eq!(stale_by(&w, w.len(), &ranges), None);
+        assert_eq!(refresh_write(&w, &since(w.len()), size, 1).0, None);
         w.push((0xf_0000, 0x11_0000, 4));
-        assert_eq!(stale_by(&w, 4, &ranges), Some(4));
+        assert_eq!(refresh_write(&w, &since(4), size, 1).0, Some(4));
         // A stale index past the log (frame reset) is harmless.
-        assert_eq!(stale_by(&w, 99, &ranges), None);
+        assert_eq!(refresh_write(&w, &since(99), size, 1).0, None);
+    }
+
+    /// An array surface is one target of all its layers: each layer starts on its own (a clear
+    /// per layer without seeds), a layer within the image renders into it, readbacks and
+    /// comparisons find the array for any layer it holds. A layer beyond an image made earlier
+    /// with fewer layers renders into a single-layer target at the layer's guest address.
+    #[test]
+    fn array_targets_hold_every_layer() {
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let f = vk::Format::D16_UNORM;
+        let base = 0x10_ca60_0000u64;
+        let a = l.ensure_target(base, 256, 256, f, false, 3).unwrap();
+        assert_eq!((l.targets[a as usize].layers, l.targets[a as usize].layer_stride), (3, 0x2_0000));
+        assert_eq!(l.find_target_layer(base, 256, 256, None, 2), Some(a));
+        assert_eq!(l.find_target_layer(base, 256, 256, None, 3), None);
+        assert_eq!(l.bind_layer(base, base, (256, 256), f, false, (2, 0x2_0000, 1)).unwrap(), (a, 1));
+        let b = 0x10_c7a8_0000u64;
+        let t = l.ensure_target(b, 256, 256, f, false, 1).unwrap();
+        let mut u = Unit::default();
+        l.build_unit(&super::super::NoSeeds, &mut u);
+        let id = l.targets[a as usize].id;
+        let mut cleared: Vec<u16> = u
+            .ri
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                RecOp::Clear(c) if c.res == id => Some(c.layer_base),
+                _ => None,
+            })
+            .collect();
+        cleared.sort_unstable();
+        assert_eq!(cleared, [0, 1, 2]);
+        // `b` is defined with one layer now: its layer 1 gets a target of its own.
+        let (t1, layer) = l.bind_layer(b, b, (256, 256), f, false, (2, 0x2_0000, 1)).unwrap();
+        assert_ne!(t1, t);
+        assert_eq!((layer, l.targets[t1 as usize].address, l.layers_short), (0, b + 0x2_0000, 1));
+    }
+
+    /// An array target follows the reference's rule for GPU buffer writes
+    /// (textureCache.cpp InvalidateMemoryFromGPU): a write at its address refreshes every layer;
+    /// a write starting inside it (one layer's range) refreshes it only while no GPU work wrote
+    /// the image; gold-1b passes 51 (kept) and 54/55 (a write at the base after per-layer fills).
+    #[test]
+    fn array_targets_refresh_by_the_reference_rule() {
+        let base = 0x10_ca60_0000u64;
+        let stride = 0x2_0000u64;
+        let t = TargetSlot {
+            layers: 3,
+            layer_stride: stride,
+            ..slot(base, base, vk::Format::D16_UNORM, aspect::DEPTH, Some(0))
+        };
+        let size = stride;
+        let layer1 = (base + stride, base + 2 * stride, 1);
+        // Not GPU-written: a write over layer 1 refreshes the image.
+        assert_eq!(refresh_write(&[layer1], &t, size, 3), (Some(0), None));
+        // GPU-written (a draw rendered a layer): the write inside is not seen.
+        let drawn = TargetSlot { gpu_written: true, ..t.clone() };
+        assert_eq!(refresh_write(&[layer1], &drawn, size, 3), (None, Some(0)));
+        // A later write at the base (layer 0's fill) refreshes the whole image.
+        let at_base = (base, base + stride, 2);
+        assert_eq!(refresh_write(&[layer1, at_base], &drawn, size, 3), (Some(1), Some(0)));
+        // A write covering every layer refreshes it too; one elsewhere does nothing.
+        assert_eq!(refresh_write(&[(base - 0x100, base + 3 * stride, 3)], &drawn, size, 3).0, Some(0));
+        assert_eq!(refresh_write(&[(base + 3 * stride, base + 4 * stride, 3)], &drawn, size, 3), (None, None));
+        // After a refresh the image is not GPU-written: a later write inside refreshes it.
+        assert_eq!(refresh_write(&[at_base, layer1], &drawn, size, 3).0, Some(1));
     }
 
     #[test]
@@ -5035,7 +5272,7 @@ mod tests {
         l.begin_frame(0);
         let a = 0xfc00_0000u64;
         let f = vk::Format::R8G8B8A8_UNORM;
-        let t0 = l.target(a, a, 1920, 1080, f, true).unwrap();
+        let t0 = l.target(a, a, 1920, 1080, f, true, (1, 0)).unwrap();
         // The census: `a` shows the same physical memory as `home` (lower address: its home).
         let home = 0xfb00_0000u64;
         let map = AliasMap::from_mappings([
@@ -5053,8 +5290,8 @@ mod tests {
         assert_eq!(map.canonical_addr(a), home, "the test map aliases the target's pages");
         l.set_aliases(Some(std::sync::Arc::new(map)));
         assert_eq!(l.targets[t0 as usize].canon, home);
-        assert_eq!(l.target(a, home, 1920, 1080, f, true).unwrap(), t0, "new canonical address");
-        assert_eq!(l.target(a, a, 1920, 1080, f, true).unwrap(), t0, "old one (resolved earlier)");
+        assert_eq!(l.target(a, home, 1920, 1080, f, true, (1, 0)).unwrap(), t0, "new canonical address");
+        assert_eq!(l.target(a, a, 1920, 1080, f, true, (1, 0)).unwrap(), t0, "old one (resolved earlier)");
         assert_eq!(l.targets.iter().filter(|t| t.alive).count(), 1, "no second target");
         assert_eq!(l.stats.targets_created, 1);
     }
@@ -5927,7 +6164,7 @@ mod tests {
         };
         let mut l = Lowering::new(LowerConfig::default());
         l.begin_frame(0);
-        let ti = l.target(TADDR, TADDR, 64, 64, f, true).unwrap();
+        let ti = l.target(TADDR, TADDR, 64, 64, f, true, (1, 0)).unwrap();
         l.target_dcc.insert(ti, (META, 0));
         let mut acc = Keys;
         let mut u = Unit::default();
@@ -5943,6 +6180,7 @@ mod tests {
             height: 64,
             format: f,
             aspect: aspect::COLOR,
+            layers: 1,
         }];
         let v = l
             .textures

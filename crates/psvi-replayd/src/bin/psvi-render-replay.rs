@@ -1102,6 +1102,37 @@ impl Seeds for TraceSeeds<'_> {
     fn target_layer_start(&self, base: u64, layer: u32, width: u32, height: u32, aspect: u8) -> Option<Vec<u8>> {
         self.layer_start(base, layer, width, height, aspect)
     }
+
+    fn target_layers(&self, address: u64, width: u32, height: u32, _aspect: u8) -> Option<u32> {
+        let golden = self
+            .targets
+            .iter()
+            .filter(|(_, t)| t.guest_address == address && t.layout.width == width && t.layout.height == height)
+            .map(|(_, t)| t.layout.base_layer + 1)
+            .max()
+            .unwrap_or(1);
+        Some(gold_layers(self.trace, address, width, height).max(golden))
+    }
+}
+
+/// Array layers of the reference's GPU-state image of the surface at `address` (1 if none): the
+/// array a render target of that surface is made with.
+fn gold_layers(trace: &Trace, address: u64, width: u32, height: u32) -> u32 {
+    let q = ImageQuery {
+        width: Some(width),
+        height: Some(height),
+        ..Default::default()
+    };
+    let gold = trace.gold();
+    gold.lookup(address, &q)
+        .iter()
+        .filter(|m| m.mismatches.is_empty())
+        .map(|m| &gold.gpu_images()[m.index])
+        .filter(|i| i.key.address == address && i.backing.image_type != 2)
+        .map(|i| i.backing.layers)
+        .max()
+        .unwrap_or(1)
+        .max(1)
 }
 
 impl TraceSeeds<'_> {
@@ -1362,6 +1393,7 @@ impl Assist for ReplayAssist<'_> {
                         height: t.layout.height,
                         format: vk::Format::from_raw(t.view_format as i32),
                         color: t.role == Role::Color,
+                        layer: t.layout.base_layer,
                     },
                     plan_aspect(t.aspect),
                     g.bytes.to_vec(),
@@ -2529,12 +2561,17 @@ fn main() -> ExitCode {
             for (_, t) in &targets {
                 let color = t.role == Role::Color;
                 let fmt = vk::Format::from_raw(t.view_format as i32);
+                // An array surface is one image of all its layers (golden targets name one).
+                let layers = seeds
+                    .target_layers(t.guest_address, t.layout.width, t.layout.height, plan_aspect(t.aspect))
+                    .unwrap_or(1);
                 let _ = r.lower.ensure_target(
                     t.guest_address,
                     t.layout.width,
                     t.layout.height,
                     fmt,
                     color,
+                    layers,
                 );
             }
         }
@@ -3589,7 +3626,7 @@ fn main() -> ExitCode {
                     };
                     match ti {
                         Some(ti) => {
-                            r.lower.readback(ti, plan_aspect(t.aspect));
+                            r.lower.readback_layer(ti, plan_aspect(t.aspect), layer);
                             pending_cmp.push((c.pass, t, ti));
                         }
                         None => { meter[ci].no_target += 1; println!(
@@ -3937,8 +3974,8 @@ fn main() -> ExitCode {
                     tgt.extend(psvi_firstpix::gold::targets(c).iter().map(|t| t.guest_address));
                 } else {
                     for (t, a, bytes) in assist.skipped_group(ci as u64) {
-                        if let Ok(ti) = r.lower.ensure_target(t.address, t.width, t.height, t.format, t.color) {
-                            r.lower.host_contents(ti, a, bytes);
+                        if let Ok(ti) = r.lower.ensure_target(t.address, t.width, t.height, t.format, t.color, t.layer + 1) {
+                            r.lower.host_contents_layer(ti, a, t.layer, bytes);
                             tgt.push(t.address);
                         }
                     }
@@ -3953,10 +3990,10 @@ fn main() -> ExitCode {
             }
             if let Some(rep) = rep {
                 for (pass, t, ti) in pending_cmp.drain(..) {
-                    let Some((_, _, got)) = rep
+                    let Some((_, _, _, got)) = rep
                         .readbacks
                         .iter()
-                        .find(|(x, a, _)| *x == ti && *a == plan_aspect(t.aspect))
+                        .find(|(x, a, l, _)| *x == ti && *a == plan_aspect(t.aspect) && *l == t.layout.base_layer)
                     else {
                         continue;
                     };

@@ -2180,12 +2180,12 @@ impl<'s> LiveRender<'s> {
                     } else if let Some(i) = rep
                         .readbacks
                         .iter()
-                        .position(|(ti, a, _)| *ti == pf.target && *a == psvi_record::aspect::COLOR)
+                        .position(|(ti, a, l, _)| *ti == pf.target && *a == psvi_record::aspect::COLOR && *l == 0)
                     {
                         let t = Instant::now();
                         self.stats.flips_read_back += 1;
                         // Taken out of the report: no copy of the bytes.
-                        let (_, _, b) = rep.readbacks.swap_remove(i);
+                        let (_, _, _, b) = rep.readbacks.swap_remove(i);
                         self.present(&pf, &b);
                         self.gpu_present
                             .note_cpu(t.elapsed() + Duration::from_nanos(rep.readback_ns));
@@ -5000,6 +5000,9 @@ mod tests {
                 tile: Some(0x1b),
                 synced: 0,
                 drawn_at: address,
+                layers: 1,
+                layer_stride: 0,
+                gpu_written: false,
             }
         }
 

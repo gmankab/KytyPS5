@@ -19,6 +19,8 @@ pub struct TargetDecl {
     pub height: u32,
     pub format: ash::vk::Format,
     pub color: bool,
+    /// The array layer the contents are (0 for a plain target).
+    pub layer: u32,
 }
 
 /// Offline-only shortcuts (see the module docs).

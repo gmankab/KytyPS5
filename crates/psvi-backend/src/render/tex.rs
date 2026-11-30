@@ -46,6 +46,8 @@ pub struct TargetRef {
     pub height: u32,
     pub format: vk::Format,
     pub aspect: u8,
+    /// Array layers of the target's image (textures of the array see every layer).
+    pub layers: u32,
 }
 
 /// One texel upload region (arena offset, mip, layers, extent).
@@ -167,8 +169,7 @@ pub trait Seeds {
     ) -> Option<Vec<u8>> {
         None
     }
-    /// Start contents of layer `layer` (> 0) of the array target at `base` (its own target;
-    /// see `Lowering::find_target_layer`).
+    /// Start contents of layer `layer` (> 0) of the array target at `base`.
     fn target_layer_start(
         &self,
         _base: u64,
@@ -177,6 +178,11 @@ pub trait Seeds {
         _height: u32,
         _aspect: u8,
     ) -> Option<Vec<u8>> {
+        None
+    }
+    /// Array layers of the surface at `address` as far as the seeds know it (the image the
+    /// reference held at the start): a render target of an array is made with that many.
+    fn target_layers(&self, _address: u64, _width: u32, _height: u32, _aspect: u8) -> Option<u32> {
         None
     }
 }
@@ -507,6 +513,24 @@ impl Textures {
         }
         let b = d.binding(TextureUsage::default()).ok()?;
         Some((b.image.address, b.image.width, b.image.height))
+    }
+
+    /// The most array layers an image of this table holds for a guest surface (1 if none).
+    pub fn layers_of(&self, address: u64, width: u32, height: u32) -> u32 {
+        self.images
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                !self.retired.contains(i)
+                    && !t.volume
+                    && t.address == address
+                    && t.extent[0] == width
+                    && t.extent[1] == height
+            })
+            .map(|(_, t)| t.layers)
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// Whether this table holds an image for a guest surface (any T# range).
@@ -938,7 +962,7 @@ impl Textures {
                 k.width,
                 k.height,
                 1,
-                1,
+                t.layers.max(1),
                 BufferFormat::INVALID,
                 TileMode::LINEAR,
                 0,
@@ -960,7 +984,7 @@ impl Textures {
                 volume: false,
                 extent: [k.width, k.height, 1],
                 levels: 1,
-                layers: 1,
+                layers: t.layers.max(1),
                 cube: false,
                 regions: Vec::new(),
                 source,

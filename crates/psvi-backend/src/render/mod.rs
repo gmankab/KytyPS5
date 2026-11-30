@@ -268,9 +268,9 @@ impl<'c> Renderer<'c> {
             for (t, a, bytes) in assist.skipped_group(group) {
                 if let Ok(ti) =
                     self.lower
-                        .ensure_target(t.address, t.width, t.height, t.format, t.color)
+                        .ensure_target(t.address, t.width, t.height, t.format, t.color, t.layer + 1)
                 {
-                    self.lower.host_contents(ti, a, bytes);
+                    self.lower.host_contents_layer(ti, a, t.layer, bytes);
                 }
             }
         }
