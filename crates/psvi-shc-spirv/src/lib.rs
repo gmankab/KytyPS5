@@ -353,14 +353,6 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             {
                 Some("wave-level operation with a host subgroup size other than the wave size")
             }
-            IrOp::SharedLoad { .. }
-            | IrOp::SharedStore { .. }
-            | IrOp::SharedAtomic { .. }
-            | IrOp::SharedAtomic64 { .. }
-                if ir.stage != Stage::Compute =>
-            {
-                Some("non-compute LDS size")
-            }
             _ => None,
         };
         if let Some(g) = g {
@@ -849,12 +841,23 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     if ir.resources.uses_shared_memory {
         info_flags |= 1 << 4;
         // Only compute has workgroup memory in Vulkan; the reference gives other stages a
-        // per-invocation array (spirvEmitterInternal.h:81-88, StorageClassFunction; sized by the
-        // stage's LDS size, spirvEmitterMemoryHelpers.cpp:300-317). Private is equivalent here
-        // (one function). Size for non-compute: the reference's fallback of 1024 dwords until the
-        // input info's LDS size is consumed (open gap).
+        // per-invocation array (spirvEmitterInternal.h:81-88, StorageClassFunction;
+        // spirvEmitterMemoryHelpers.cpp:319-340). Private is equivalent here (one function).
         let lds_class = if ir.stage == Stage::Compute { storage::WORKGROUP } else { storage::PRIVATE };
-        let lds_dwords = if ir.stage == Stage::Compute { (ir.resources.shared_memory_bytes / 4).max(256) } else { 1024 };
+        // LdsDwordCount (spirvEmitterMemoryHelpers.cpp:306-317): the workgroup input (compute, and
+        // a mesh module's vertex input info), the pixel / vertex input info, else the reference's
+        // fixed fallback; the array type is at least one element (EnsureLdsStorage :326-332).
+        let lds_dwords = if let Some(m) = ir.mesh {
+            m.lds_size_dwords.max(1)
+        } else if ir.stage == Stage::Compute {
+            (ir.resources.shared_memory_bytes / 4).max(256)
+        } else if ir.stage == Stage::Pixel {
+            ir.pixel.map_or(1024, |p| p.lds_size_dwords.max(1))
+        } else if ir.stage == Stage::Vertex {
+            ir.vertex.map_or(1024, |v| v.lds_size_dwords.max(1))
+        } else {
+            1024
+        };
         // compute shaders with 64-bit LDS atomics get a second, u64 view of the same
         // storage; both views are Block structs so SPV_KHR_workgroup_memory_explicit_layout
         // lays them out identically and OpDecorate Aliased lets them overlap
@@ -5686,4 +5689,78 @@ pub fn verify_spirv_structure(words: &[u32]) -> Result<(), String> {
         return Err("SPIR-V module missing OpFunctionEnd".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvi_shc_ir::pixel::PixelInputInfo;
+    use psvi_shc_ir::{MeshInputInfo, VertexInputInfo};
+
+    /// Length of the LDS array: the constant in the `OpTypeArray` a private/workgroup pointer
+    /// points at.
+    fn lds_len(ir: &IrProgram) -> u32 {
+        let module = emit_spirv(ir, &HostProfile::default()).unwrap();
+        let w = &module.spirv;
+        let mut consts: HashMap<u32, u32> = HashMap::new();
+        let mut arrays: HashMap<u32, u32> = HashMap::new();
+        let mut pointers: Vec<(u32, u32)> = Vec::new();
+        let mut i = 5;
+        while i < w.len() {
+            let n = (w[i] >> 16) as usize;
+            match (w[i] & 0xffff) as u16 {
+                op::CONSTANT => {
+                    consts.insert(w[i + 2], w[i + 3]);
+                }
+                op::TYPE_ARRAY => {
+                    arrays.insert(w[i + 1], w[i + 3]);
+                }
+                op::TYPE_POINTER => pointers.push((w[i + 2], w[i + 3])),
+                _ => {}
+            }
+            i += n;
+        }
+        let class = if matches!(ir.stage, Stage::Compute | Stage::Mesh) {
+            storage::WORKGROUP
+        } else {
+            storage::PRIVATE
+        };
+        let (_, pointee) = pointers.iter().find(|(c, t)| *c == class && arrays.contains_key(t)).unwrap();
+        consts[&arrays[pointee]]
+    }
+
+    fn shared(stage: Stage) -> IrProgram {
+        let mut ir = IrProgram::new(stage, 0x5a, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        ir.resources.uses_shared_memory = true;
+        ir.add_block();
+        ir
+    }
+
+    /// LdsDwordCount (spirvEmitterMemoryHelpers.cpp:306-317): the reference sizes the
+    /// per-invocation array from the stage input info, not the 1024-dword fallback.
+    #[test]
+    fn non_compute_lds_is_sized_from_the_stage_input_info() {
+        let mut pixel = shared(Stage::Pixel);
+        pixel.pixel = Some(PixelInputInfo { lds_size_dwords: 96, ..PixelInputInfo::default() });
+        assert_eq!(lds_len(&pixel), 96);
+        let mut vertex = shared(Stage::Vertex);
+        vertex.vertex = Some(VertexInputInfo { lds_size_dwords: 40 });
+        assert_eq!(lds_len(&vertex), 40);
+        // no input info: the reference's fixed fallback (spirvEmitterMemoryHelpers.cpp:304)
+        assert_eq!(lds_len(&shared(Stage::Vertex)), 1024);
+        // a mesh module's workgroup input info, below the compute path's 256-dword minimum
+        let mut mesh = shared(Stage::Mesh);
+        mesh.mesh = Some(MeshInputInfo {
+            threads: [64, 1, 1],
+            lds_size_dwords: 128,
+            host_subgroup_size: 64,
+            wave_size: 64,
+            output_primitive_size: 3,
+            primitives_per_group: 1,
+            max_vertices: 64,
+            ..MeshInputInfo::default()
+        });
+        assert_eq!(lds_len(&mesh), 128);
+    }
 }

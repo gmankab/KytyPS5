@@ -93,12 +93,6 @@ pub fn emit(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule, Safe
     let mut module = emit_spirv(&body, profile)?;
     module.spirv = finish(&module.spirv, &m).map_err(SafeReason::SpirvEmit)?;
     module.stage = Stage::Mesh;
-    if ir.resources.uses_shared_memory && m.lds_size_dwords < 256 {
-        // the compute path sizes LDS at 256 dwords at least and does not bounds-check it; the
-        // reference uses the stage's LDS size and drops accesses beyond it
-        // (spirvEmitterMemoryHelpers.cpp:298-316)
-        module.gaps.push("mesh LDS size (at least 256 dwords, unchecked)".into());
-    }
     module.gaps.sort();
     module.gaps.dedup();
     Ok(module)

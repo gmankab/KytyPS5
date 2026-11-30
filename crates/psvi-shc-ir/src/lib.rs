@@ -16,6 +16,7 @@ pub mod spec;
 pub mod srt;
 pub mod structurize;
 pub mod types;
+pub mod vertex; // vertex input info: the LDS size
 
 pub use cfg::{BackEdge, BasicBlock, BranchCondition, FailureKind, Graph, NaturalLoop, Terminator, TerminatorKind, build_graph};
 pub use structurize::{Assignment, ConditionExpression, ExprOp, structurize};
@@ -33,4 +34,5 @@ pub use types::{
 };
 pub use mesh::MeshInputInfo; // mesh stage (SHCMESH)
 pub use pixel::PixelInputInfo; // pixel input info (SHCBIND)
+pub use vertex::VertexInputInfo;
 pub use psvi_shc_decode::ImageDimension; // SHCBIND: the emitter names image dimensions
