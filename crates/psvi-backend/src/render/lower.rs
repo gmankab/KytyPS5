@@ -693,6 +693,8 @@ pub struct Lowering {
     /// Buffer writes of rendered ops of the frame in queue order: (guest lo, hi, unit). A
     /// render target whose whole memory a later write covers is reloaded before its next use.
     target_writes: Vec<(u64, u64, u64)>,
+    /// The op tag of each `target_writes` entry (diagnostics).
+    target_write_tags: Vec<u64>,
     /// Reload stale targets (`PSVI_TARGET_RELOAD=0` turns it off: comparison runs).
     pub target_reload: bool,
     /// Targets reloaded from the arena after buffer writes over their memory; stale targets
@@ -1018,6 +1020,7 @@ impl Lowering {
             cache_retire_ready: Default::default(),
             written: HashMap::new(),
             target_writes: Vec::new(),
+            target_write_tags: Vec::new(),
             target_reload: std::env::var_os("PSVI_TARGET_RELOAD").is_none_or(|v| v != "0"),
             target_reloads: 0,
             target_reload_skipped: 0,
@@ -1416,6 +1419,7 @@ impl Lowering {
         self.textures.reset_frame();
         self.written.clear();
         self.target_writes.clear();
+        self.target_write_tags.clear();
         for t in &mut self.targets {
             t.synced = 0;
         }
@@ -3437,6 +3441,7 @@ impl Lowering {
                     let Some(w) = stale_by(&self.target_writes, t.synced, &ranges) else {
                         continue;
                     };
+                    let wtag = self.target_write_tags.get(w).copied().unwrap_or(0);
                     let w = self.target_writes[w];
                     self.targets[ti as usize].synced = n;
                     let t = &self.targets[ti as usize];
@@ -3451,6 +3456,17 @@ impl Lowering {
                                 .ok()?;
                             Some((a, lin))
                         });
+                    if std::env::var_os("PSVI_TARGET_RELOAD_LOG").is_some() {
+                        let t = &self.targets[ti as usize];
+                        let head: Vec<u8> = reload.as_ref().map(|(_, l)| l.iter().take(8).copied().collect()).unwrap_or_default();
+                        let uniform = reload.as_ref().is_some_and(|(_, l)| l.chunks_exact(4).all(|c| c == &l[..4]));
+                        eprintln!(
+                            "[reload] op {} target {:#x} {}x{} {:?} by op {} write {:#x}..{:#x} unit {} (now {}): {} head {:02x?} uniform {} db_clear {:?} fill_pending {}",
+                            p.tag, t.address, t.width, t.height, t.format, wtag, w.0, w.1, w.2, unit_no,
+                            if reload.is_some() { "reloaded" } else { "skipped" }, head, uniform, p.db_clear,
+                            self.fill_pending.contains_key(&(p.planes.0, aspect::DEPTH))
+                        );
+                    }
                     match reload {
                         Some((a, lin)) => {
                             emit_content(pi, ri, needs, &mut staging, &self.targets, &(pidx, ti, a, lin));
@@ -3461,6 +3477,7 @@ impl Lowering {
                 }
                 for b in p.buffers.iter().filter(|b| b.written) {
                     self.target_writes.push((b.guest, b.guest + b.bytes, unit_no));
+                    self.target_write_tags.push(p.tag);
                 }
             }
             if let Some(g) = &p.guard
