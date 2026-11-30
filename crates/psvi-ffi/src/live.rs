@@ -2534,7 +2534,11 @@ impl<'s> LiveRender<'s> {
             && self.stopped.is_none()
         {
             self.submit("before the stop tag");
-            let _ = self.wait_idle();
+            // A unit that did not complete is a hang, not a stop: say so (the slots and loop
+            // report read below are then not the unit's).
+            if let Err(e) = self.wait_idle() {
+                self.log.line(&format!("PSVI-RENDER: the wait before stop tag {n} failed ({e}): the last unit did not complete"));
+            }
             if let Some(g) = self.renderer.device.as_mut().and_then(|d| d.guard_summary()) {
                 self.stats.guard_zeroed += u64::from(g.zeroed);
             }
