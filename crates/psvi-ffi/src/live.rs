@@ -1077,6 +1077,8 @@ pub struct LiveRender<'s> {
     /// This frame: the walk writes of ops that did not render, which entered the GPU-written
     /// set ([`crate::defer_deps::refused_to_forget`] at the frame end).
     refused_dirty: Vec<(u64, u64)>,
+    /// `PSVI_RENDER_CHAIN_EXPIRE=1`: [`Self::refused_dirty`] leaves the set at frame ends.
+    chain_expire: bool,
 }
 
 /// Golden per-pass GPU-written buffer ranges (offline ground truth).
@@ -1438,6 +1440,14 @@ impl<'s> LiveRender<'s> {
             })?),
             Err(_) => None,
         };
+        // PSVI_RENDER_CHAIN_EXPIRE=1 (experiment, default off): refusal chains end after the
+        // carry frames: consequences' carried taint is as old as their root's, and a frame's
+        // refused writes leave the GPU-written set at its end. Off, readers of an earlier
+        // frame's refused writes stay refused ("not in the arena"). The first live run with it
+        // on (l2_ghost1) ended in a full GPU reset while ops that read what refused producers
+        // never wrote were running; it needs an offline run first.
+        let chain_expire = std::env::var("PSVI_RENDER_CHAIN_EXPIRE").as_deref() == Ok("1");
+        renderer.lower.consequence_age = chain_expire;
         // A refused op with page-table write accesses taints all memory only when its modules
         // may write through device addresses (or are not known); `0`: always (the old rule).
         renderer.lower.ptw_bound = std::env::var("PSVI_RENDER_PTW_BOUND").map_or(true, |v| v.trim() != "0");
@@ -1562,6 +1572,7 @@ impl<'s> LiveRender<'s> {
             roots_lines: 0,
             last_noted: None,
             refused_dirty: Vec::new(),
+            chain_expire,
         })
     }
 
@@ -4133,7 +4144,7 @@ impl RenderSide for LiveRender<'_> {
                                 now.add_canonical(a, b - a);
                             }
                             // A refused op wrote nothing: these leave the set at the frame end.
-                            if self.last_noted == Some(false) {
+                            if self.chain_expire && self.last_noted == Some(false) {
                                 self.refused_dirty.extend_from_slice(writes);
                             }
                         }

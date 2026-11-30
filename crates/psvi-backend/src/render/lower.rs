@@ -843,6 +843,9 @@ pub struct Lowering {
     /// The producer whose taint the host's next refusal is a consequence of
     /// ([`Self::refuse_host_consequence`]).
     consequence_of: Option<u64>,
+    /// Consequences' carried taint is as old as their producer's (`PSVI_RENDER_CHAIN_EXPIRE`;
+    /// off: born at their own refusal, the old rule).
+    pub consequence_age: bool,
     /// Whether the taint outlives its frame (default off: the harness's per-frame model).
     pub taint_carry: TaintCarry,
     pub carry_stats: CarryStats,
@@ -1257,6 +1260,7 @@ impl Lowering {
             taint_carry_frames: None,
             carried_born: HashMap::new(),
             consequence_of: None,
+            consequence_age: false,
             taint_carry: TaintCarry::Off,
             carry_stats: CarryStats::default(),
             carry_last: CarriedFrame::default(),
@@ -1825,6 +1829,7 @@ impl Lowering {
                     _ => hinted,
                 };
                 let born = producer
+                    .filter(|_| self.consequence_age)
                     .and_then(|t| self.carried_born.get(&t).copied())
                     .unwrap_or(self.stats.frames);
                 self.carried_born.insert(op.tag, born);
@@ -6441,6 +6446,7 @@ mod tests {
         let mut l = Lowering::new(LowerConfig::default());
         l.taint_carry = TaintCarry::Refuse;
         l.taint_carry_frames = Some(1);
+        l.consequence_age = true;
         l.begin_frame(0);
         // Frame 0: the root (tag 1) is refused; it writes 0x2000..0x2100.
         let (s, op) = dispatch_segment(false, false);
@@ -6474,6 +6480,17 @@ mod tests {
         assert_eq!(l.tainted(0x5000, 0x5001), Some(6));
         l.begin_frame(4);
         assert!(l.tainted(0x5000, 0x5001).is_none());
+        // Off (the default): a consequence is born at its own refusal and outlives its root.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.taint_carry = TaintCarry::Refuse;
+        l.taint_carry_frames = Some(1);
+        l.begin_frame(0);
+        let _ = l.refuse_host(&op_in(&s, &op), "root".into());
+        l.begin_frame(1);
+        let _ = l.refuse_host_consequence(&OpIn { tag: 3, ..op_in(&w, &wop) }, "consequence".into(), Some(1));
+        l.begin_frame(2);
+        assert!(l.tainted(0x2000, 0x2001).is_none());
+        assert_eq!(l.tainted(0x5000, 0x5001), Some(3));
     }
 
     /// An op whose own staging would overfill the frame region (here: a buffer that does not
