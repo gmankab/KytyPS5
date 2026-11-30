@@ -691,7 +691,7 @@ pub struct Lowering {
     /// metadata writers).
     written: HashMap<u64, (u64, u64)>,
     /// Buffer writes of rendered ops of the frame in queue order: (guest lo, hi, unit). A
-    /// render target whose memory a later write overlaps is reloaded before its next use.
+    /// render target whose whole memory a later write covers is reloaded before its next use.
     target_writes: Vec<(u64, u64, u64)>,
     /// Reload stale targets (`PSVI_TARGET_RELOAD=0` turns it off: comparison runs).
     pub target_reload: bool,
@@ -4199,13 +4199,15 @@ pub const VIEW_FRAME_BASE: u32 = 0;
 
 /// The planner settings of the renderer: heap-wildcard reads use the preferred sampled layouts
 /// (the heap's element descriptors name `SHADER_READ_ONLY` / `DEPTH_STENCIL_READ_ONLY`).
-/// The newest buffer write in `writes[since..]` ((lo, hi, unit)) that overlaps one of `ranges`
-/// ([lo, hi) each): the write that makes a render target over those ranges stale.
+/// The newest buffer write in `writes[since..]` ((lo, hi, unit)) that covers one of `ranges`
+/// ([lo, hi) each) completely: the write that makes a render target over those ranges stale.
+/// A write that only touches part of a target (a neighbour's binding reaching over its edge)
+/// does not: reloading would replace what draws rendered with bytes the write did not give.
 fn stale_by(writes: &[(u64, u64, u64)], since: usize, ranges: &[(u64, u64)]) -> Option<usize> {
     let since = since.min(writes.len());
     (since..writes.len())
         .rev()
-        .find(|&i| ranges.iter().any(|&(lo, hi)| writes[i].0 < hi && lo < writes[i].1))
+        .find(|&i| ranges.iter().any(|&(lo, hi)| writes[i].0 <= lo && hi <= writes[i].1))
 }
 
 /// A render target's level-0 guest layout and the aspect its bytes are (colour, or the depth
@@ -4321,17 +4323,17 @@ mod tests {
         assert!(l.total_size >= 64 * 64 * 4);
         assert_eq!(l.linear().size, 64 * 64 * 4);
         let ranges = [(t.address, t.address + l.total_size), (t.canon, t.canon + l.total_size)];
-        // A write next to the target does not touch it; one over its guest or canonical
-        // address does; the newest overlapping write is the one to reload from.
-        let mut w = vec![(0x0, 0x10_0000, 1)];
+        // Writes next to the target or over part of it do not make it stale; one over its
+        // whole guest or canonical range does; the newest such write is the one to reload from.
+        let mut w = vec![(0x0, 0x10_0000, 1), (0xf_0000, 0x10_0010, 1)];
         assert_eq!(stale_by(&w, 0, &ranges), None);
         w.push((0x20_0000, 0x21_0000, 2));
-        w.push((0xf_0000, 0x10_0010, 3));
+        w.push((0x10_1000, 0x10_1004, 3));
         assert_eq!(stale_by(&w, 0, &ranges), Some(2));
         // Once reloaded (synced past them) earlier writes no longer count; a later one does.
         assert_eq!(stale_by(&w, w.len(), &ranges), None);
-        w.push((0x10_1000, 0x10_1004, 4));
-        assert_eq!(stale_by(&w, 3, &ranges), Some(3));
+        w.push((0xf_0000, 0x11_0000, 4));
+        assert_eq!(stale_by(&w, 4, &ranges), Some(4));
         // A stale index past the log (frame reset) is harmless.
         assert_eq!(stale_by(&w, 99, &ranges), None);
     }
