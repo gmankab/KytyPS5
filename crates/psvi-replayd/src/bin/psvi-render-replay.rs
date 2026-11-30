@@ -309,6 +309,14 @@ fn unwritten_diffs(got: &[u8], want: &[u8], input: &[u8]) -> (usize, usize) {
     (differ, unwritten)
 }
 
+/// A pass with an op refused up front stays one unit only when a refusal drops the whole pass
+/// (`atomic`): then none of it may reach the GPU. With per-op refusals it is split into units
+/// like any other pass, so memory as of op (unit cuts, CPU changes entered between units)
+/// applies to it.
+fn whole_pass_unit(atomic: bool, refused_up_front: bool) -> bool {
+    atomic && refused_up_front
+}
+
 /// Memory as of op: how many of the next ops (`tags`, at least one, at most `chunk`) form one
 /// unit. Ops of a unit read the memory of its first op, so the unit ends before the first op
 /// that reads a page a change event (`events`: (first op that sees it, page), sorted) inside
@@ -2036,6 +2044,34 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Diagnostic `PSVI_RR_EVENTS=addr:len,..` (hex): the memory change events (first op that
+    // sees the change) of the pages there, CPU-only pages and GPU-written pages.
+    if let Ok(spec) = std::env::var("PSVI_RR_EVENTS") {
+        for item in spec.split(',') {
+            let v: Vec<u64> = item.split(':').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect();
+            if let [a, n] = v[..] {
+                let mut pg = a & !4095;
+                while pg < a.saturating_add(n) {
+                    for (kind, l) in [("cpu-only", driven.versions.get(&pg)), ("gpu-written", gpu_versions.get(&pg))] {
+                        if let Some(l) = l {
+                            let o: Vec<u64> = l.iter().map(|e| e.0).collect();
+                            println!("events {pg:#x} ({kind}): versions seen from ops {o:?}");
+                            for k in 1..l.len() {
+                                for (s, e) in cpu_delta_words(&l[k - 1].1[..], &l[k].1[..]) {
+                                    let (w0, w1) = (pg + s as u64, pg + e as u64);
+                                    if w0 < a.saturating_add(n) && a < w1 {
+                                        let hex = |b: &[u8]| b.chunks_exact(4).take(16).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+                                        println!("  op {}: {w0:#x}+{:#x}: {} -> {}", l[k].0, e - s, hex(&l[k - 1].1[s..e]), hex(&l[k].1[s..e]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pg += 4096;
+                }
+            }
+        }
+    }
     // Diagnostic `--writers <hex address>`: every op of the window whose write accesses or
     // render targets cover the address.
     if let Some(addr) = arg("--writers").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
@@ -3005,11 +3041,16 @@ fn main() -> ExitCode {
                 );
                 pass_inputs.truncate(p + 1);
             }
-            let known = pass_inputs.iter().any(|op| assist.refuse.contains_key(&op.tag));
+            // Only a pass that is DROPPED for its refusal (atomic groups) must stay one unit.
+            // With per-op refusals (`--op-refusals`) the pass is split like any other: one
+            // unit over the whole pass made every op read the pass's first op's memory and
+            // entered no CPU change of the pass (pass 34 of gold-1d: op 2111 read the counter
+            // words 0x10a464db00 without the CPU's reset seen from op 2108).
+            let known = whole_pass_unit(assist.atomic_groups(), pass_inputs.iter().any(|op| assist.refuse.contains_key(&op.tag)));
             let chunk = if known || per_frame { pass_inputs.len().max(1) } else { unit_ops };
             // A pass that is dropped as a whole must not be split by the loop budget either
             // (its first part would reach the GPU).
-            r.lower.loop_budget_hard = per_frame || (known && assist.atomic_groups());
+            r.lower.loop_budget_hard = per_frame || known;
             let mut o = psvi_backend::render::GroupOutcome::default();
             let n_chunks = pass_inputs.len().div_ceil(chunk).max(1);
             // A unit ends after `chunk` ops, or earlier when the loop budget is full (push_group
@@ -4092,7 +4133,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{gold_granules, reordered_records, unit_len, unwritten_diffs};
+    use super::{gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit};
+
+    #[test]
+    fn only_a_dropped_pass_stays_one_unit() {
+        assert!(whole_pass_unit(true, true));
+        assert!(!whole_pass_unit(false, true));
+        assert!(!whole_pass_unit(true, false));
+        assert!(!whole_pass_unit(false, false));
+    }
 
     #[test]
     fn unit_ends_before_an_op_reading_a_page_changed_inside_it() {
