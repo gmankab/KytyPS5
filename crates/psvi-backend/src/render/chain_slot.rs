@@ -126,7 +126,14 @@ impl RenderSlot for ChainRender<'_, '_> {
                     if !reserved {
                         reserved = true;
                         let mut ranges = Vec::new();
-                        for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                        // Ops refused before they bind anything get no arena place.
+                        let low = &self.renderer.lower;
+                        for w in seg
+                            .ops
+                            .iter()
+                            .filter(|o| !low.refused_up_front(o))
+                            .filter_map(|o| o.kind.shader_work())
+                        {
                             super::Lowering::bound_ranges(seg, w, &mut ranges);
                         }
                         if self.renderer.lower.reserve_would_retire(&ranges)
