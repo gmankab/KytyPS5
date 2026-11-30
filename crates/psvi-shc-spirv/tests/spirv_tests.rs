@@ -463,6 +463,57 @@ fn run_spirv_val(words: &[u32], tag: &str) {
     assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
 }
 
+/// Structural CFG check for when spirv-val is not on PATH: every block ends in a terminator
+/// and every OpPhi's incoming blocks are exactly the block's control-flow predecessors. This is
+/// what the bounds-gate wiring (selections around whole CAS loops) gets wrong when it is wrong.
+fn verify_cfg(words: &[u32], tag: &str) {
+    let is = insts(words);
+    let mut cur: Option<u32> = None;
+    let mut terminated = false;
+    let mut preds: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut phis: Vec<(u32, u32, Vec<u32>)> = Vec::new(); // (block, result id, incoming labels)
+    for (op, a) in &is {
+        match op {
+            248 => {
+                // OpLabel
+                if let Some(prev) = cur {
+                    assert!(terminated, "{tag}: block {prev} ends without a terminator");
+                }
+                cur = Some(a[0]);
+                terminated = false;
+            }
+            249 => {
+                // OpBranch
+                preds.entry(a[0]).or_default().push(cur.unwrap());
+                terminated = true;
+            }
+            250 => {
+                // OpBranchConditional
+                preds.entry(a[1]).or_default().push(cur.unwrap());
+                preds.entry(a[2]).or_default().push(cur.unwrap());
+                terminated = true;
+            }
+            252 | 253 | 254 | 255 => terminated = true, // OpKill / OpReturn / OpReturnValue / OpUnreachable
+            245 => {
+                // OpPhi: pairs of (value, block) from operand 2
+                let incoming: Vec<u32> = a[2..].chunks(2).map(|pair| pair[1]).collect();
+                phis.push((cur.unwrap(), a[1], incoming));
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = cur {
+        assert!(terminated, "{tag}: last block {prev} ends without a terminator");
+    }
+    for (blk, id, inc) in &phis {
+        let mut p = preds.get(blk).cloned().unwrap_or_default();
+        p.sort_unstable();
+        let mut i2 = inc.clone();
+        i2.sort_unstable();
+        assert_eq!(p, i2, "{tag}: phi {id} incoming blocks differ from the control-flow predecessors of {blk}");
+    }
+}
+
 /// shc-ftz: the translator emulates the guest's flush-to-zero on the inputs of V_RCP / V_RSQ /
 /// V_SQRT / V_LOG as `select(|a| < FLT_MIN, a * 0, a)` (EmitFlushF32DenormToSignedZero,
 /// spirvEmitterAluHelpers.cpp:163-175). With `HostProfile::denorm_flush_to_zero` (the device's
@@ -1920,16 +1971,58 @@ fn lds_inc_dec_wrap_at_the_limit_in_a_cas_loop() {
     ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset: off, op: AtomicOp::Dec, value: one, compare: None });
     let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
+    verify_cfg(&m.spirv, "inc-dec-wrap");
     let is = insts(&m.spirv);
     assert!(!is.iter().any(|(op, _)| *op == 232 || *op == 233), "the native inc/dec cannot express the wrap limit");
     assert_eq!(is.iter().filter(|(op, _)| *op == 230).count(), 2, "two compare-exchange loops");
-    assert_eq!(is.iter().filter(|(op, _)| *op == 245).count(), 2, "the loop phis thread the dword");
+    // 2 loop phis thread the dword + 2 more phis merging 0 for the out-of-range lanes of the
+    // bounds gates around each atomic
+    assert_eq!(is.iter().filter(|(op, _)| *op == 245).count(), 4, "the loop phis thread the dword and the bounds gates merge 0");
     // inc: old >= limit ? 0 : old + 1 — one unsigned >=, one select of the wrapped value
     assert!(is.iter().any(|(op, _)| *op == 174), "inc compares old >= limit");
     // dec: old == 0 || old > limit — equality against zero and unsigned >
     assert!(is.iter().any(|(op, _)| *op == 170), "dec compares old == 0");
     assert!(is.iter().any(|(op, _)| *op == 172), "dec compares old > limit");
     assert!(is.iter().filter(|(op, _)| *op == 169).count() >= 2, "both wraps select the wrapped value");
+}
+
+/// shc-lds-bounds: every LDS access is bounds-checked against the dword length of the LDS
+/// declaration, like the reference (PrepareMemoryResourceAccess spirvEmitterMemoryHelpers.cpp
+/// :441-446, EmitMemoryElementInBounds :449-467): out of range a load reads 0, a store is
+/// dropped and an atomic does not run (EmitValueOrZeroIfCondition spirvEmitterMemory.cpp
+/// :866-870). DS atomics first truncate the index into the 16-KiB region with `& 0x3fff`
+/// (EmitAtomicAccess spirvEmitterMemory.cpp:860-864) and the 64-bit atomic bounds at half the
+/// dword count in the qword view (spirvEmitterMemory.cpp:2089-2095).
+#[test]
+fn lds_accesses_are_bounds_checked() {
+    use psvi_shc_ir::{AtomicOp, IrOp, IrProgram, IrType, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x55, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_shared_memory = true;
+    ir.resources.shared_memory_bytes = 256;
+    let bb = ir.add_block();
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    let two = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(2));
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedLoad { byte_offset: off });
+    ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::SharedStore { byte_offset: off, value: one });
+    ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SharedAtomic { byte_offset: off, op: AtomicOp::Add, value: one, compare: None });
+    ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::SharedAtomic64 { byte_offset: off, op: AtomicOp::CmpSwap, value_lo: one, value_hi: two, compare_lo: off, compare_hi: one });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    run_spirv_val(&m.spirv, "lds-bounds");
+    verify_cfg(&m.spirv, "lds-bounds");
+    let is = insts(&m.spirv);
+    // one in-range compare per access (the store produces no result phi but is gated the same)
+    assert_eq!(is.iter().filter(|(op, _)| *op == 176).count(), 4, "load, store and both atomics compare the index against the length");
+    // the compare is against the dword length of the LDS array: compute sizes at
+    // max(shared_memory_bytes / 4, 256) dwords and the qword view at half of it
+    assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&256)), "the dword length constant 256 is materialized");
+    assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&128)), "the qword length constant 128 is materialized");
+    // the atomic index is truncated into the 16-KiB region before the compare
+    assert!(is.iter().any(|(op, a)| *op == 43 && a.get(2) == Some(&0x3fff)), "the region mask constant 0x3fff is materialized");
+    // every gate is a selection merging the in-range result with 0
+    assert!(is.iter().filter(|(op, _)| *op == 247).count() >= 4, "each access opens a bounds selection");
 }
 
 /// shc-float64-vector: F64Alu/F64Compare lower through packed doubles — the Float64 capability and

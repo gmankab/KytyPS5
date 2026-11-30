@@ -1003,6 +1003,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut ty_ptr_lds_u32 = 0u32;
     let mut var_lds_u64 = None;
     let mut ty_ptr_lds_u64 = 0u32;
+    // the array length in dwords when LDS is declared: the bound of every LDS access
+    // (PrepareMemoryResourceAccess length, spirvEmitterMemoryHelpers.cpp:441-446)
+    let mut lds_dwords = 0u32;
     // true when the LDS variables are explicit-layout Blocks (compute + 64-bit atomics):
     // accesses then index member 0 before the element index (EnsureLdsStorage,
     // spirvEmitterMemoryHelpers.cpp:325-343)
@@ -1016,7 +1019,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         // LdsDwordCount (spirvEmitterMemoryHelpers.cpp:306-317): the workgroup input (compute, and
         // a mesh module's vertex input info), the pixel / vertex input info, else the reference's
         // fixed fallback; the array type is at least one element (EnsureLdsStorage :326-332).
-        let lds_dwords = if let Some(m) = ir.mesh {
+        lds_dwords = if let Some(m) = ir.mesh {
             m.lds_size_dwords.max(1)
         } else if ir.stage == Stage::Compute {
             (ir.resources.shared_memory_bytes / 4).max(256)
@@ -3507,6 +3510,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
+                        // beyond the array reads 0 (EmitValueOrZeroIfCondition around the load,
+                        // EmitMemoryElementInBounds spirvEmitterMemory.cpp:851-867; the length is
+                        // LdsDwordCount, spirvEmitterMemoryHelpers.cpp:441-446)
+                        let len = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, idx, len]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let pre = cur_label;
+                        let (then_l, merge_l) = open_selection(&mut b, inb);
                         let ptr = b.alloc_id();
                         let mut ac = vec![ty_ptr_lds_u32, ptr, var];
                         if lds_member {
@@ -3516,7 +3528,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
                         let id = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, id, ptr]);
-                        id
+                        close_selection(&mut b, merge_l);
+                        let r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, id, then_l, c0, pre]);
+                        cur_label = merge_l;
+                        r
                     } else {
                         c0
                     }
@@ -3526,6 +3542,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
+                        // beyond the array the write is dropped (EmitIfCondition,
+                        // spirvEmitterMemory.cpp:1696-1702)
+                        let len = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, idx, len]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let (then_l, merge_l) = open_selection(&mut b, inb);
+                        let _ = then_l;
                         let ptr = b.alloc_id();
                         let mut ac = vec![ty_ptr_lds_u32, ptr, var];
                         if lds_member {
@@ -3534,6 +3558,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         ac.push(idx);
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(*value, &val_map)]);
+                        close_selection(&mut b, merge_l);
+                        cur_label = merge_l;
                     }
                     0
                 }
@@ -3547,14 +3573,27 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     if let Some(var) = var_lds {
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, get(*byte_offset, &val_map), c2]);
+                        // region-address truncation is local to DS atomics (EmitAtomicAccess,
+                        // spirvEmitterMemory.cpp:860-864), then the access is bounds-checked like
+                        // every LDS access: out of range the atomic does not run and reads 0
+                        let c_trunc = get_const_u32(&mut b, &mut u32_consts, 0x3fff);
+                        let tidx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, tidx, idx, c_trunc]);
+                        let len = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, tidx, len]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let pre_sel = cur_label;
+                        let (then_l, merge_l) = open_selection(&mut b, inb);
+                        cur_label = then_l;
                         let ptr = b.alloc_id();
                         let mut ac = vec![ty_ptr_lds_u32, ptr, var];
                         if lds_member {
                             ac.push(c0);
                         }
-                        ac.push(idx);
+                        ac.push(tidx);
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &ac);
-                        if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax | AtomicOp::MaskedOr | AtomicOp::Inc | AtomicOp::Dec) {
+                        let inner = if matches!(atomic_op, AtomicOp::FMin | AtomicOp::FMax | AtomicOp::MaskedOr | AtomicOp::Inc | AtomicOp::Dec) {
                             // SHC7: DS_MIN_F32 / DS_MAX_F32 as a compare-exchange loop over the
                             // reference's float order (EmitSharedFloatAtomic spirvEmitterMemory.cpp
                             // :2141-2149, EmitDsFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:890-927);
@@ -3636,7 +3675,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
                         SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
                         id
-                        }
+                        };
+                        // out of range the atomic never ran: the result is 0
+                        // (EmitValueOrZeroIfCondition, spirvEmitterMemory.cpp:866-870)
+                        let then_end = cur_label;
+                        close_selection(&mut b, merge_l);
+                        let r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, inner, then_end, c0, pre_sel]);
+                        cur_label = merge_l;
+                        r
                     } else {
                         c0
                     }
@@ -3661,6 +3708,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, aligned, get(*byte_offset, &val_map), c_fff8]);
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, aligned, c3]);
+                        // the qword view bounds at LdsDwordCount / 2 (spirvEmitterMemory.cpp:2089-2095);
+                        // out of range the atomic does not run and the pair reads as zero
+                        let len64 = get_const_u32(&mut b, &mut u32_consts, lds_dwords / 2);
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, idx, len64]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let pre_sel = cur_label;
+                        let (then_l, merge_l) = open_selection(&mut b, inb);
+                        cur_label = then_l;
                         let ptr = b.alloc_id();
                         let mut ac = vec![ty_ptr_lds_u64, ptr, var];
                         if lds_member {
@@ -3700,15 +3756,23 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         }
                         let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
                         SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
-                        // the old qword back as a Vec2U32 (index 0 = low dword)
+                        // the old qword back as a Vec2U32 (index 0 = low dword); out of range both
+                        // dwords are 0 (EmitValueOrZeroIfCondition, spirvEmitterMemory.cpp:2093-2099)
                         let lo = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, lo, res]);
                         let hi_sh = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u64, hi_sh, res, c32]);
                         let hi = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, hi, hi_sh]);
+                        let then_end = cur_label;
+                        close_selection(&mut b, merge_l);
+                        let lo_r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, lo_r, lo, then_end, c0, pre_sel]);
+                        let hi_r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, hi_r, hi, then_end, c0, pre_sel]);
+                        cur_label = merge_l;
                         let pair = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, pair, lo, hi]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, pair, lo_r, hi_r]);
                         pair
                     } else {
                         // non-compute stages have no u64 view (their LDS is already a
@@ -4853,6 +4917,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, byte_a, get(*addr, &val_map), off_c]);
                         let idx = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, byte_a, c2]);
+                        // bounded like every LDS access (EmitAppendConsume,
+                        // spirvEmitterMemory.cpp:2208-2213); out of range the count reads 0
+                        let len = get_const_u32(&mut b, &mut u32_consts, lds_dwords);
+                        let inb = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, idx, len]);
+                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                        let pre = cur_label;
+                        let (then_l, merge_l) = open_selection(&mut b, inb);
                         let ptr = b.alloc_id();
                         let mut ac = vec![ty_ptr_lds_u32, ptr, svar];
                         if lds_member {
@@ -4865,7 +4937,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let next = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, next, get(*data0, &val_map), get(*data1, &val_map)]);
                         SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, next]);
-                        old
+                        close_selection(&mut b, merge_l);
+                        let r = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, old, then_l, c0, pre]);
+                        cur_label = merge_l;
+                        r
                     } else {
                         c0
                     }
