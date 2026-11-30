@@ -1,0 +1,886 @@
+//! Windows: page protection + the host's vectored exception handler (the `VirtualProtect` port
+//! of [`crate::mprotect`] on Linux, and the mechanism the old emulator's own Windows renderer
+//! uses: PageManager write watchers, a 64 KiB fault window).
+//!
+//! Why not `MEM_WRITE_WATCH`: it exists only for private memory allocated with that flag. The
+//! emulator maps guest direct memory as views of one section (`MapViewOfFile3` into
+//! placeholders), which cannot carry it (see [`crate::writewatch`]).
+//!
+//! Model (per 4 KiB page, lock-free bit tables shared with the fault hook):
+//!
+//! - `known`: the tracker has looked at the page (armed it, or found it cannot be armed).
+//! - `armed`: the tracker owns the page's write protection: read-only (`PAGE_READONLY` or
+//!   `PAGE_EXECUTE_READ`, after `exec`) while clean, writable after a write fault until the
+//!   next [`ProtectTracker::collect`] re-protects it.
+//! - `dirty`: unprotected by the fault hook (reported, then re-protected by collect).
+//! - `written`: reported only (declared writes, mapping and protection changes).
+//!
+//! Only committed, writable (`PAGE_READWRITE` / `PAGE_EXECUTE_READWRITE`) section views
+//! (`MEM_MAPPED`) are armed: guest direct memory. Private memory (stacks, program image,
+//! flexible memory) is never protected: the host's own system calls write into it without a
+//! fault path. Sighted writable pages that cannot be armed, and ranges the owner excludes
+//! ([`ProtectTracker::exclude`]), are *volatile*: every collect reports them, so a consumer
+//! re-reads them instead of trusting an old copy. Read-only pages are neither (a write needs a
+//! protection change first, which the host brackets).
+//!
+//! Race-freedom (as in [`crate::mprotect`]): the hook makes a page writable *before* setting its
+//! dirty bit (it also sets it once before, which only adds a spurious report), and collect
+//! takes the bit *before* re-protecting. So whenever an armed page is writable its bit is set or
+//! will be set by the hook that unprotected it. A write that lands between collect taking the
+//! bit and re-protecting the page is in a page that collect reports in the same call, and the
+//! consumer reads the page after collect returned. Arming sets `armed` before protecting and
+//! disarming restores protection before clearing `armed`, so a fault on a read-only page the
+//! tracker protected always finds its bit.
+//!
+//! Mapping and protection changes made by others: [`ProtectTracker::begin_op`] (before; the
+//! whole allocations the range touches are disarmed and their known pages reported) and
+//! [`ProtectTracker::end_op`] (after) bracket them; pages inside an open operation are never
+//! armed or re-protected, and their bits wait for the end. [`ProtectTracker::disarm`] alone
+//! covers hosts that only announce an unmap.
+
+// OS interface module: unsafe allowed for VirtualProtect / VirtualQuery on guest pages the host owns (owner thread and fault hook); each block states its contract.
+#![allow(unsafe_code)]
+
+use crate::signal::{FaultAction, FaultHook};
+use crate::tracker::{CollectStats, TrackerKind, WriteTracker};
+use crate::util::zeroed_u64;
+use crate::{Error, PAGE, Result, ranges::RangeSet};
+use std::ffi::c_void;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const PAGE_NOACCESS: u32 = 0x01;
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+/// PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE.
+const PAGE_MODIFIERS: u32 = 0x700;
+pub const MEM_COMMIT: u32 = 0x1000;
+pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_MAPPED: u32 = 0x4_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
+    fn VirtualQuery(addr: *const c_void, info: *mut MemoryBasicInformation, len: usize) -> usize;
+}
+
+/// One `VirtualQuery` region clipped to the queried range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub range: Range<u64>,
+    /// Start of the allocation (section view or private allocation) holding the region.
+    pub allocation_base: u64,
+    pub committed: bool,
+    /// `MEM_MAPPED` (section view: guest direct memory), `MEM_PRIVATE`, or 0 (free / reserved).
+    pub kind: u32,
+    pub protect: u32,
+}
+
+impl Region {
+    /// Committed and writable (whatever kind).
+    fn writable(&self) -> bool {
+        self.committed && matches!(self.protect & 0xff, 0x04 | 0x08 | 0x40 | 0x80)
+    }
+
+    /// Writable section view the tracker may arm; `Some(exec)`.
+    fn armable(&self) -> Option<bool> {
+        if !self.committed || self.kind != MEM_MAPPED || self.protect & PAGE_MODIFIERS != 0 {
+            return None;
+        }
+        match self.protect & 0xff {
+            PAGE_READWRITE => Some(false),
+            PAGE_EXECUTE_READWRITE => Some(true),
+            _ => None,
+        }
+    }
+}
+
+fn query(addr: u64) -> Option<MemoryBasicInformation> {
+    // SAFETY: zeroed MEMORY_BASIC_INFORMATION is a valid out buffer; VirtualQuery only reads
+    // the address space description.
+    let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+    let n = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            size_of::<MemoryBasicInformation>(),
+        )
+    };
+    (n != 0).then_some(info)
+}
+
+/// The `VirtualQuery` regions covering `range` (clipped to it), in address order.
+pub fn regions(range: Range<u64>) -> Vec<Region> {
+    let mut v = Vec::new();
+    let mut a = range.start;
+    while a < range.end {
+        let Some(i) = query(a) else { break };
+        let lo = i.base_address as u64;
+        let hi = lo.saturating_add(i.region_size as u64);
+        if hi <= a {
+            break;
+        }
+        v.push(Region {
+            range: a..hi.min(range.end),
+            allocation_base: i.allocation_base as u64,
+            committed: i.state == MEM_COMMIT,
+            kind: i.kind,
+            protect: i.protect,
+        });
+        a = hi;
+    }
+    v
+}
+
+/// The allocation (whole section view or private allocation) holding the committed page at
+/// `addr`, or None when `addr` is not committed (free, a reservation or a placeholder: those can
+/// span terabytes and hold nothing the tracker knows).
+pub fn allocation_span(addr: u64) -> Option<Range<u64>> {
+    let i = query(addr)?;
+    if i.state != MEM_COMMIT {
+        return None;
+    }
+    let base = i.allocation_base as u64;
+    let mut end = i.base_address as u64 + i.region_size as u64;
+    while let Some(n) = query(end) {
+        if n.allocation_base as u64 != base || n.region_size == 0 {
+            break;
+        }
+        end += n.region_size as u64;
+    }
+    Some(base..end)
+}
+
+fn protect_raw(r: &Range<u64>, prot: u32) -> bool {
+    let mut old = 0u32;
+    // SAFETY: callers pass page-aligned ranges of guest memory the host lets the tracker
+    // protect (the tracker's own armed pages); VirtualProtect validates the range itself.
+    unsafe { VirtualProtect(r.start as *mut c_void, (r.end - r.start) as usize, prot, &mut old) != 0 }
+}
+
+fn prot_ro(exec: bool) -> u32 {
+    if exec { PAGE_EXECUTE_READ } else { PAGE_READONLY }
+}
+
+fn prot_rw(exec: bool) -> u32 {
+    if exec { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE }
+}
+
+#[inline]
+fn bit(t: &[AtomicU64], p: u64) -> bool {
+    t[(p / 64) as usize].load(Ordering::Acquire) & (1 << (p % 64)) != 0
+}
+
+/// Masks of the words of pages `[first, last)`: (word, mask).
+fn words(first: u64, last: u64) -> impl Iterator<Item = (usize, u64)> {
+    let mut p = first;
+    std::iter::from_fn(move || {
+        if p >= last {
+            return None;
+        }
+        let w = p / 64;
+        let lo = p % 64;
+        let hi = (last - w * 64).min(64);
+        let mask = if hi == 64 { !0u64 } else { (1u64 << hi) - 1 } & (!0u64 << lo);
+        p = w * 64 + hi;
+        Some((w as usize, mask))
+    })
+}
+
+fn set_bits(t: &[AtomicU64], first: u64, last: u64) {
+    for (w, m) in words(first, last) {
+        t[w].fetch_or(m, Ordering::AcqRel);
+    }
+}
+
+fn clear_bits(t: &[AtomicU64], first: u64, last: u64) {
+    for (w, m) in words(first, last) {
+        t[w].fetch_and(!m, Ordering::AcqRel);
+    }
+}
+
+/// Runs `[s, e)` of armed pages inside `[first, last)` with one exec bit each: (s, e, exec).
+/// Skips clear words.
+fn armed_runs(t: &ProtectTable, first: u64, last: u64) -> Vec<(u64, u64, bool)> {
+    let mut v: Vec<(u64, u64, bool)> = Vec::new();
+    for (w, m) in words(first, last) {
+        let mut a = t.armed[w].load(Ordering::Acquire) & m;
+        if a == 0 {
+            continue;
+        }
+        let x = t.exec[w].load(Ordering::Acquire);
+        while a != 0 {
+            let i = a.trailing_zeros() as u64;
+            a &= a - 1;
+            let p = w as u64 * 64 + i;
+            let e = x & (1 << i) != 0;
+            match v.last_mut() {
+                Some((_, end, ex)) if *end == p && *ex == e => *end = p + 1,
+                _ => v.push((p, p + 1, e)),
+            }
+        }
+    }
+    v
+}
+
+/// Per-page bits for a fixed address window, shared with the fault hook.
+pub struct ProtectTable {
+    base: u64,
+    pages: u64,
+    /// Fault window in pages (power of two): a write fault unprotects the armed pages around it
+    /// inside the aligned window, so sequential writes do not fault every 4 KiB.
+    window_pages: u64,
+    /// Pages `[lo, hi)` with their own (wider) fault window: (lo, hi, window pages).
+    wide: (u64, u64, u64),
+    known: Box<[AtomicU64]>,
+    armed: Box<[AtomicU64]>,
+    exec: Box<[AtomicU64]>,
+    dirty: Box<[AtomicU64]>,
+    written: Box<[AtomicU64]>,
+    /// One bit per word of `dirty` / `written` that may be nonzero.
+    summary: Box<[AtomicU64]>,
+    /// Bumped after every change collect must look at.
+    epoch: AtomicU64,
+    faults: AtomicU64,
+    fault_pages: AtomicU64,
+    fault_failures: AtomicU64,
+}
+
+impl ProtectTable {
+    fn new(window: Range<u64>, fault_window: u64) -> Self {
+        let base = window.start & !(PAGE - 1);
+        let pages = window.end.saturating_sub(base).div_ceil(PAGE);
+        let words = pages.div_ceil(64) as usize;
+        Self {
+            base,
+            pages,
+            window_pages: (fault_window / PAGE).max(1).next_power_of_two(),
+            wide: (0, 0, 1),
+            known: zeroed_u64(words),
+            armed: zeroed_u64(words),
+            exec: zeroed_u64(words),
+            dirty: zeroed_u64(words),
+            written: zeroed_u64(words),
+            summary: zeroed_u64(words.div_ceil(64)),
+            epoch: AtomicU64::new(0),
+            faults: AtomicU64::new(0),
+            fault_pages: AtomicU64::new(0),
+            fault_failures: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn page(&self, addr: u64) -> Option<u64> {
+        let p = addr.checked_sub(self.base)? / PAGE;
+        (p < self.pages).then_some(p)
+    }
+
+    /// Pages of `range` inside the window: `[first, last)`.
+    fn span(&self, range: &Range<u64>) -> Option<(u64, u64)> {
+        let lo = range.start.max(self.base) & !(PAGE - 1);
+        let hi = range.end.min(self.base + self.pages * PAGE).div_ceil(PAGE) * PAGE;
+        (lo < hi).then(|| ((lo - self.base) / PAGE, (hi - self.base) / PAGE))
+    }
+
+    fn addr(&self, p: u64) -> u64 {
+        self.base + p * PAGE
+    }
+
+    fn mark(&self, t: &[AtomicU64], first: u64, last: u64) {
+        set_bits(t, first, last);
+        for (w, _) in words(first, last) {
+            self.summary[w / 64].fetch_or(1 << (w % 64), Ordering::AcqRel);
+        }
+    }
+
+    /// Lock-free: true when every page of `range` inside the window was looked at already (a
+    /// reader may use its bytes without telling the tracker first).
+    pub fn all_known(&self, range: Range<u64>) -> bool {
+        let Some((first, last)) = self.span(&range) else {
+            return true;
+        };
+        words(first, last).all(|(w, m)| self.known[w].load(Ordering::Acquire) & m == m)
+    }
+
+    /// The window the table covers.
+    pub fn window(&self) -> Range<u64> {
+        self.base..self.base + self.pages * PAGE
+    }
+
+    /// Write faults resolved, pages they unprotected, faults on armed pages that could not be
+    /// unprotected (left to the next handler).
+    pub fn fault_counts(&self) -> (u64, u64, u64) {
+        (
+            self.faults.load(Ordering::Relaxed),
+            self.fault_pages.load(Ordering::Relaxed),
+            self.fault_failures.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl FaultHook for ProtectTable {
+    /// Vectored-exception context on the faulting thread: atomics and `VirtualProtect` only.
+    fn on_fault(&self, addr: u64, write: bool) -> FaultAction {
+        let Some(p) = self.page(addr) else {
+            return FaultAction::NotMine;
+        };
+        if !write || !bit(&self.armed, p) {
+            return FaultAction::NotMine;
+        }
+        let e = bit(&self.exec, p);
+        let (lo, hi) = if self.wide.0 <= p && p < self.wide.1 {
+            let lo = p & !(self.wide.2 - 1);
+            (lo.max(self.wide.0), (lo + self.wide.2).min(self.wide.1))
+        } else {
+            let lo = p & !(self.window_pages - 1);
+            (lo, (lo + self.window_pages).min(self.pages))
+        };
+        let mut first = p;
+        while first > lo && bit(&self.armed, first - 1) && bit(&self.exec, first - 1) == e {
+            first -= 1;
+        }
+        let mut last = p + 1;
+        while last < hi && bit(&self.armed, last) && bit(&self.exec, last) == e {
+            last += 1;
+        }
+        // Marked before and after unprotecting (module docs): the first mark only adds a
+        // spurious report when a collect runs in between.
+        self.mark(&self.dirty, first, last);
+        let mut run = self.addr(first)..self.addr(last);
+        if !protect_raw(&run, prot_rw(e)) {
+            // The window spans two allocations or a transiently unmapped neighbour.
+            run = self.addr(p)..self.addr(p + 1);
+            (first, last) = (p, p + 1);
+            if !protect_raw(&run, prot_rw(e)) {
+                // Unmapped meanwhile (a survivor of an unmap being re-mapped): the next handler
+                // waits for it and the retried write faults here again.
+                self.fault_failures.fetch_add(1, Ordering::Relaxed);
+                return FaultAction::NotMine;
+            }
+        }
+        self.mark(&self.dirty, first, last);
+        self.faults.fetch_add(1, Ordering::Relaxed);
+        self.fault_pages.fetch_add(last - first, Ordering::Relaxed);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        FaultAction::Handled
+    }
+}
+
+/// Owner-side counters (cumulative).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProtectStats {
+    /// Pages armed (first sightings and re-arms after an operation).
+    pub armed_pages: u64,
+    /// Pages looked at that cannot be armed (private, read-only, not committed).
+    pub unarmable_pages: u64,
+    /// Of those: private memory (never tracked: stacks, program image, flexible memory).
+    pub private_pages: u64,
+    /// Pages currently armed.
+    pub armed_now: u64,
+    /// `VirtualProtect` calls by the owner (arming, re-protecting, disarming).
+    pub protect_calls: u64,
+    pub protect_failures: u64,
+    /// Collects that scanned (the others found nothing new and returned at once).
+    pub scans: u64,
+    pub collects: u64,
+    pub reported_pages: u64,
+    pub reprotected_pages: u64,
+    /// Mapping / protection operations bracketed by begin / end.
+    pub ops: u64,
+    /// Writable pages that cannot be armed (private memory, excluded ranges), reported as
+    /// written by every collect, and the pages those reports covered.
+    pub volatile_now: u64,
+    pub volatile_reported: u64,
+    /// Sightings skipped because an operation was open over them.
+    pub skipped_sightings: u64,
+    pub disarmed_pages: u64,
+}
+
+struct Op {
+    range: Range<u64>,
+    expanded: Range<u64>,
+    /// Ranges read while the operation was open (reported at its end).
+    skipped: Vec<Range<u64>>,
+}
+
+/// The page-protection tracker over a fixed address window. One owner at a time (wrap it in a
+/// mutex when several threads sight, collect and bracket operations); the hook is lock-free.
+pub struct ProtectTracker {
+    table: Arc<ProtectTable>,
+    ops: Vec<Op>,
+    seen_gen: u64,
+    rescan: bool,
+    stats: ProtectStats,
+    /// Writable pages the tracker cannot see writes to: every collect reports them (the
+    /// consumer re-reads them each time instead of trusting a copy).
+    volatile: RangeSet,
+    /// Ranges never armed (treated as volatile when sighted).
+    excluded: Vec<Range<u64>>,
+}
+
+impl ProtectTracker {
+    /// Tracks pages inside `window`; a write fault unprotects up to `fault_window` bytes (aligned)
+    /// of armed pages around it. Route the host's write faults to [`Self::hook`] before the first
+    /// page is armed.
+    pub fn new(window: Range<u64>, fault_window: u64) -> Self {
+        Self {
+            table: Arc::new(ProtectTable::new(window, fault_window)),
+            ops: Vec::new(),
+            seen_gen: 0,
+            rescan: false,
+            stats: ProtectStats::default(),
+            volatile: RangeSet::new(),
+            excluded: Vec::new(),
+        }
+    }
+
+    /// Never arms `range`: when sighted, its pages are volatile (reported by every collect).
+    pub fn exclude(&mut self, range: Range<u64>) {
+        self.excluded.push(range);
+    }
+
+    /// The volatile ranges (see [`Self::exclude`] and [`ProtectStats::volatile_now`]).
+    pub fn volatile(&self) -> &[Range<u64>] {
+        self.volatile.ranges()
+    }
+
+    fn add_volatile(&mut self, r: Range<u64>) {
+        self.volatile.insert(r);
+        self.stats.volatile_now = self.volatile.len_bytes() / PAGE;
+    }
+
+    /// Gives `range` its own fault window (before the hook is shared): for memory where a report
+    /// of unwritten neighbours is harmless (CPU-only data) and writes are sequential, so fewer
+    /// faults. Faults inside never unprotect pages outside it.
+    pub fn with_wide_window(mut self, range: Range<u64>, fault_window: u64) -> Self {
+        let t = Arc::get_mut(&mut self.table).expect("with_wide_window before hook()");
+        if let Some((first, last)) = t.span(&range) {
+            t.wide = (first, last, (fault_window / PAGE).max(1).next_power_of_two());
+        }
+        self
+    }
+
+    /// The fault hook (lock-free); also answers [`ProtectTable::all_known`].
+    pub fn hook(&self) -> Arc<ProtectTable> {
+        Arc::clone(&self.table)
+    }
+
+    pub fn stats(&self) -> ProtectStats {
+        self.stats
+    }
+
+    fn in_op(&self, first: u64, last: u64) -> bool {
+        let t = &self.table;
+        let r = t.addr(first)..t.addr(last);
+        self.ops.iter().any(|o| o.expanded.start < r.end && r.start < o.expanded.end)
+    }
+
+    fn protect(&mut self, r: &Range<u64>, prot: u32) -> bool {
+        self.stats.protect_calls += 1;
+        if protect_raw(r, prot) {
+            return true;
+        }
+        // Spans allocations: one call per region of committed memory.
+        let mut ok = true;
+        for g in regions(r.clone()) {
+            if !g.committed {
+                ok = false;
+                continue;
+            }
+            self.stats.protect_calls += 1;
+            ok &= protect_raw(&g.range, prot);
+        }
+        if !ok {
+            self.stats.protect_failures += 1;
+        }
+        ok
+    }
+
+    /// Looks at the pages of `range` not looked at yet and arms the writable section views among
+    /// them (before the caller reads them: writes after this call fault). Pages inside an open
+    /// operation are left alone (the operation's end reports `range`). Returns the pages armed.
+    ///
+    /// # Safety
+    /// The window's section views must be guest memory the host lets the tracker protect, and
+    /// the host must route write faults to [`Self::hook`] and bracket its own mapping and
+    /// protection changes with [`Self::begin_op`] / [`Self::end_op`].
+    pub unsafe fn sight(&mut self, range: Range<u64>) -> u64 {
+        let t = Arc::clone(&self.table);
+        let Some((first, last)) = t.span(&range) else {
+            return 0;
+        };
+        if words(first, last).all(|(w, m)| t.known[w].load(Ordering::Acquire) & m == m) {
+            return 0;
+        }
+        if self.in_op(first, last) {
+            self.stats.skipped_sightings += 1;
+            let r = t.addr(first)..t.addr(last);
+            for o in &mut self.ops {
+                if o.expanded.start < r.end && r.start < o.expanded.end {
+                    o.skipped.push(r.clone());
+                }
+            }
+            return 0;
+        }
+        // Excluded pages: known and volatile, never armed.
+        for x in self.excluded.clone() {
+            if let Some((xf, xl)) = t.span(&x) {
+                let (xf, xl) = (xf.max(first), xl.min(last));
+                if xf < xl {
+                    self.add_volatile(t.addr(xf)..t.addr(xl));
+                    set_bits(&t.known, xf, xl);
+                }
+            }
+        }
+        let mut armed = 0;
+        for g in regions(t.addr(first)..t.addr(last)) {
+            let (gf, gl) = ((g.range.start - t.base) / PAGE, (g.range.end - t.base) / PAGE);
+            // Runs of not yet known pages.
+            let mut p = gf;
+            while p < gl {
+                if bit(&t.known, p) {
+                    p += 1;
+                    continue;
+                }
+                let s = p;
+                while p < gl && !bit(&t.known, p) {
+                    p += 1;
+                }
+                let n = p - s;
+                match g.armable() {
+                    Some(exec) => {
+                        if exec {
+                            set_bits(&t.exec, s, p);
+                        } else {
+                            clear_bits(&t.exec, s, p);
+                        }
+                        set_bits(&t.armed, s, p);
+                        if self.protect(&(t.addr(s)..t.addr(p)), prot_ro(exec)) {
+                            armed += n;
+                            self.stats.armed_now += n;
+                        } else {
+                            clear_bits(&t.armed, s, p);
+                            self.stats.unarmable_pages += n;
+                        }
+                        set_bits(&t.known, s, p);
+                    }
+                    // Free or reserved: looked at again at the next sighting (it may be mapped by
+                    // then).
+                    None if !g.committed => self.stats.unarmable_pages += n,
+                    None => {
+                        self.stats.unarmable_pages += n;
+                        if g.kind == MEM_PRIVATE {
+                            self.stats.private_pages += n;
+                        }
+                        if g.writable() {
+                            self.add_volatile(t.addr(s)..t.addr(p));
+                        }
+                        set_bits(&t.known, s, p);
+                    }
+                }
+            }
+        }
+        self.stats.armed_pages += armed;
+        armed
+    }
+
+    /// Gives the armed pages of `range` their writable protection back, forgets every page of it
+    /// (a later sighting looks again) and reports the pages that were known. Returns the pages
+    /// disarmed.
+    pub fn disarm(&mut self, range: Range<u64>) -> u64 {
+        let t = Arc::clone(&self.table);
+        let Some((first, last)) = t.span(&range) else {
+            return 0;
+        };
+        let mut n = 0;
+        for (s, e, x) in armed_runs(&t, first, last) {
+            // Writable first, then not armed (module docs).
+            self.protect(&(t.addr(s)..t.addr(e)), prot_rw(x));
+            clear_bits(&t.armed, s, e);
+            n += e - s;
+        }
+        if !self.volatile.is_empty() {
+            self.volatile.remove(t.addr(first)..t.addr(last));
+            self.stats.volatile_now = self.volatile.len_bytes() / PAGE;
+        }
+        // Report what was looked at (cached copies may exist), then forget it.
+        for (w, m) in words(first, last) {
+            let k = t.known[w].fetch_and(!m, Ordering::AcqRel) & m;
+            if k != 0 {
+                t.written[w].fetch_or(k, Ordering::AcqRel);
+                t.summary[w / 64].fetch_or(1 << (w % 64), Ordering::AcqRel);
+            }
+        }
+        t.epoch.fetch_add(1, Ordering::AcqRel);
+        self.stats.armed_now = self.stats.armed_now.saturating_sub(n);
+        self.stats.disarmed_pages += n;
+        n
+    }
+
+    /// Reports `range` (its known pages) as written at the next collect, without touching its
+    /// protection: writes no fault reveals (declared by the host).
+    pub fn mark_written(&mut self, range: Range<u64>) {
+        let t = &self.table;
+        let Some((first, last)) = t.span(&range) else {
+            return;
+        };
+        for (w, m) in words(first, last) {
+            let k = t.known[w].load(Ordering::Acquire) & m;
+            if k != 0 {
+                t.written[w].fetch_or(k, Ordering::AcqRel);
+                t.summary[w / 64].fetch_or(1 << (w % 64), Ordering::AcqRel);
+            }
+        }
+        t.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A mapping or protection change of `range` is about to happen (the host's thread): the
+    /// allocations it touches are disarmed and reported, and stay untouched until
+    /// [`Self::end_op`] with the same range.
+    pub fn begin_op(&mut self, range: Range<u64>) {
+        let mut expanded = range.clone();
+        if !range.is_empty() {
+            if let Some(a) = allocation_span(range.start) {
+                expanded.start = expanded.start.min(a.start);
+                expanded.end = expanded.end.max(a.end);
+            }
+            if let Some(a) = allocation_span(range.end - 1) {
+                expanded.start = expanded.start.min(a.start);
+                expanded.end = expanded.end.max(a.end);
+            }
+        }
+        self.stats.ops += 1;
+        self.disarm(expanded.clone());
+        self.ops.push(Op {
+            range,
+            expanded,
+            skipped: Vec::new(),
+        });
+    }
+
+    /// The change [`Self::begin_op`] announced is done: the range is open for sightings again
+    /// and what was read meanwhile is reported. An end without a begin disarms the range (the
+    /// host announced nothing before).
+    pub fn end_op(&mut self, range: Range<u64>) {
+        match self.ops.iter().rposition(|o| o.range == range) {
+            Some(i) => {
+                let o = self.ops.swap_remove(i);
+                // Nothing was armed meanwhile; this forgets pages looked at as unarmable.
+                self.disarm(o.expanded.clone());
+                for r in o.skipped {
+                    self.mark_skipped(r);
+                }
+            }
+            None => {
+                self.disarm(range);
+            }
+        }
+    }
+
+    fn mark_skipped(&mut self, r: Range<u64>) {
+        let t = &self.table;
+        if let Some((first, last)) = t.span(&r) {
+            t.mark(&t.written, first, last);
+            t.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Operations announced and not ended yet.
+    pub fn open_ops(&self) -> usize {
+        self.ops.len()
+    }
+
+    fn collect_into(&mut self, out: &mut Vec<Range<u64>>) -> CollectStats {
+        let mut st = CollectStats::default();
+        self.stats.collects += 1;
+        let t = Arc::clone(&self.table);
+        let g = t.epoch.load(Ordering::Acquire);
+        if g == self.seen_gen && !self.rescan {
+            self.report_volatile(out, &mut st);
+            return st;
+        }
+        self.seen_gen = g;
+        self.rescan = false;
+        self.stats.scans += 1;
+        let ops: Vec<Range<u64>> = self.ops.iter().map(|o| o.expanded.clone()).collect();
+        let mut report: Option<Range<u64>> = None;
+        let mut prot: Option<(Range<u64>, bool)> = None;
+        let mut reprotect: Vec<(Range<u64>, bool)> = Vec::new();
+        for sw in 0..t.summary.len() {
+            if t.summary[sw].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut s = t.summary[sw].swap(0, Ordering::AcqRel);
+            while s != 0 {
+                let w = sw * 64 + s.trailing_zeros() as usize;
+                s &= s - 1;
+                st.pages_scanned += 64;
+                let mut d = t.dirty[w].swap(0, Ordering::AcqRel);
+                let mut wr = t.written[w].swap(0, Ordering::AcqRel);
+                if d | wr == 0 {
+                    continue;
+                }
+                // Pages inside an open operation keep their bits until it ends.
+                if !ops.is_empty() {
+                    let lo = t.addr(w as u64 * 64);
+                    let mut keep = 0u64;
+                    for o in &ops {
+                        if o.end <= lo || o.start >= lo + 64 * PAGE {
+                            continue;
+                        }
+                        let a = (o.start.max(lo) - lo) / PAGE;
+                        let b = (o.end.min(lo + 64 * PAGE) - lo).div_ceil(PAGE);
+                        keep |= if b - a == 64 { !0 } else { ((1u64 << (b - a)) - 1) << a };
+                    }
+                    if (d | wr) & keep != 0 {
+                        t.dirty[w].fetch_or(d & keep, Ordering::AcqRel);
+                        t.written[w].fetch_or(wr & keep, Ordering::AcqRel);
+                        t.summary[sw].fetch_or(1 << (w % 64), Ordering::AcqRel);
+                        self.rescan = true;
+                        d &= !keep;
+                        wr &= !keep;
+                    }
+                }
+                let armed = t.armed[w].load(Ordering::Acquire);
+                let mut b = d | wr;
+                while b != 0 {
+                    let i = b.trailing_zeros() as u64;
+                    b &= b - 1;
+                    let p = w as u64 * 64 + i;
+                    let a = t.addr(p);
+                    st.dirty_pages += 1;
+                    match &mut report {
+                        Some(r) if r.end == a => r.end = a + PAGE,
+                        _ => {
+                            if let Some(r) = report.replace(a..a + PAGE) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    if d & armed & (1 << i) != 0 {
+                        let e = bit(&t.exec, p);
+                        match &mut prot {
+                            Some((r, pe)) if r.end == a && *pe == e => r.end = a + PAGE,
+                            _ => {
+                                if let Some(x) = prot.replace((a..a + PAGE, e)) {
+                                    reprotect.push(x);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = report {
+            out.push(r);
+        }
+        if let Some(x) = prot {
+            reprotect.push(x);
+        }
+        for (r, e) in reprotect {
+            st.syscalls += 1;
+            self.stats.reprotected_pages += (r.end - r.start) / PAGE;
+            if !self.protect(&r, prot_ro(e)) {
+                // Not committed any more (unmapped without an announcement): forget it.
+                let (f, l) = ((r.start - t.base) / PAGE, (r.end - t.base) / PAGE);
+                for g in regions(r.clone()) {
+                    if !g.committed {
+                        let (gf, gl) = ((g.range.start - t.base) / PAGE, (g.range.end - t.base) / PAGE);
+                        clear_bits(&t.armed, gf.max(f), gl.min(l));
+                        clear_bits(&t.known, gf.max(f), gl.min(l));
+                    }
+                }
+            }
+        }
+        self.stats.reported_pages += st.dirty_pages;
+        self.report_volatile(out, &mut st);
+        st
+    }
+
+    /// Volatile ranges go out with every collect (after the merged runs).
+    fn report_volatile(&mut self, out: &mut Vec<Range<u64>>, st: &mut CollectStats) {
+        for r in self.volatile.ranges() {
+            let n = (r.end - r.start) / PAGE;
+            st.dirty_pages += n;
+            self.stats.volatile_reported += n;
+            out.push(r.clone());
+        }
+    }
+}
+
+impl WriteTracker for ProtectTracker {
+    fn kind(&self) -> TrackerKind {
+        TrackerKind::VirtualProtect
+    }
+
+    /// Arms the writable section views of `range` (see [`Self::sight`]); other pages stay
+    /// unarmed.
+    unsafe fn register(&mut self, range: Range<u64>) -> Result<()> {
+        if self.table.span(&range).is_none() {
+            return Err(Error::OutOfWindow(range));
+        }
+        // SAFETY: forwarded contract.
+        unsafe { self.sight(range) };
+        Ok(())
+    }
+
+    fn unregister(&mut self, range: Range<u64>) -> Result<()> {
+        let t = Arc::clone(&self.table);
+        self.disarm(range.clone());
+        // A deliberate unregistration reports nothing.
+        if let Some((first, last)) = t.span(&range) {
+            clear_bits(&t.written, first, last);
+            clear_bits(&t.dirty, first, last);
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, out: &mut Vec<Range<u64>>) -> Result<CollectStats> {
+        Ok(self.collect_into(out))
+    }
+
+    fn registered_bytes(&self) -> u64 {
+        self.stats.armed_now * PAGE
+    }
+
+    fn signal_faults(&self) -> u64 {
+        self.table.faults.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ProtectTracker {
+    /// Every armed page gets its writable protection back.
+    fn drop(&mut self) {
+        let t = Arc::clone(&self.table);
+        let words = t.armed.len() as u64;
+        let mut w = 0;
+        while w < words {
+            if t.armed[w as usize].load(Ordering::Acquire) == 0 {
+                w += 1;
+                continue;
+            }
+            let s = w;
+            while w < words && t.armed[w as usize].load(Ordering::Acquire) != 0 {
+                w += 1;
+            }
+            let r = t.addr(s * 64)..t.addr((w * 64).min(t.pages));
+            self.disarm(r);
+        }
+    }
+}

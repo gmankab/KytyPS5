@@ -53,7 +53,13 @@ golden pass (like the harness) or per frame (`--unit frame`) for the pass/barrie
 `render::Refusal` is the lane boundary of the renderer: an op that cannot be lowered (no module,
 no facts, image heap without a host heap slot, unsupported draw kind, cap exceeded, refused by the
 host's checks) is not recorded, counted per category, and taints what it writes; later ops that
-read tainted memory or images are refused as upstream-missing (transitive, per frame). Ops with
+read tainted memory or images are refused as upstream-missing (transitive, per frame). A host whose
+GPU-written bytes persist across frames on the GPU (drive mode: persistent arena and targets, guest
+memory never receives GPU results) sets `Lowering::taint_carry` (`TaintCarry`): a refused op's
+writes then stay tainted across frame starts until a rendered op writes them, the CPU writes them
+(`memory_changed`: the arena takes guest memory's bytes there) or the host supplies them
+(`host_provided`); exact readers are refused as `upstream-carried`,
+wildcard readers (page table, image heap) only under `Strict`. Ops with
 `ShaderWork::gpu_dependent` are refused under `GpuDependentPolicy::Refuse` (live default):
 their module was selected from memory the GPU may still change, so they can never run a variant
 chosen from stale data. The offline replay renders them only after its late-memory re-resolve and

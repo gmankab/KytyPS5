@@ -13,7 +13,9 @@
 //!   brings the loaded GPU-written ranges back from the renderer's arena (written back into
 //!   guest memory, as a GPU writes unified memory), resolves it again over those bytes and
 //!   renders it only when the new walk no longer depends on GPU-written memory; ranges whose
-//!   producers did not render this frame are refused. The offline-only shortcuts (late-memory
+//!   producers did not render this frame are refused, unless no op of this frame wrote them
+//!   and no (carried) taint covers them (an earlier frame's rendered bytes in the persistent
+//!   arena; needs `PSVI_RENDER_TAINT_CARRY` 1 or strict). The offline-only shortcuts (late-memory
 //!   re-resolve, oracle module checks, trace seeds) do not exist here.
 //! - `PSVI_RENDER_HEAP=1`: the image heap through a live heap slot (set 1, slot arena, mirror
 //!   batches per resolve call, residency in the renderer); off: heap ops are refused.
@@ -21,8 +23,22 @@
 //! - `PSVI_RENDER_CALL_PROGRAMS=1` (library built with feature `call-link-emit`): call programs
 //!   emitted live; off: refused. SUSPECT: the offline run that reset the GPU ring (LIVE3 d10)
 //!   had two call-program modules running for the first time in its last units.
-//! - `PSVI_RENDER_PIPELINE_WAIT=1`: lowering waits for an op's pipeline compile instead of
-//!   tainting the op's writes (offline evaluation of cold starts; live it stalls first sights).
+//! - `PSVI_RENDER_PIPELINE_WAIT` = `producers` (default), `off` / `0` or `all` / `1`: which ops
+//!   lowering waits for when their pipeline (or call-program module) is still compiling,
+//!   instead of skipping them and tainting their writes. `producers`: the ops whose loss
+//!   outlives the frame (dispatches, draws with side-effect writes, full-screen passes, draws
+//!   into small colour targets: `psvi_backend::render::producer`); ordinary geometry is skipped
+//!   for the frame as with `off`. `all`: every op (the former `=1`). With any mode but `off`
+//!   every pipeline of a segment is requested as soon as the segment is resolved, so the compile
+//!   threads build them in parallel and a wait costs the longest compile, not their sum.
+//!   `PSVI_RENDER_PIPELINE_WAIT_MS` (5000) bounds one op's wait and
+//!   `PSVI_RENDER_PIPELINE_WAIT_FRAME_MS` (10000) all waits of a frame (the guest clock runs
+//!   during the wait and the title's watchdog fires after about 30 s); 0 = unbounded (the former
+//!   `=1` waited without bound); past a bound the op is refused as with `off` and counted.
+//! - `PSVI_RENDER_TAINT_CARRY` = `1` (default), `0` (observe: counted, not refused), `strict`
+//!   or `off` (per frame, the harness's model): the taint of a refused op's writes outlives
+//!   its frame until a rendered op or a reported CPU write writes the bytes (the persistent
+//!   arena and targets keep GPU bytes across frames; guest memory never receives GPU results).
 //! - `PSVI_RENDER_FRAME_WRITEBACK=1` (with `defer`): at each frame end the GPU-written ranges
 //!   of the frame's rendered ops are written back into guest memory too.
 //! - `PSVI_RENDER_UNIT_OPS` = largest planning unit in ops, also inside segments (default 64
@@ -69,8 +85,12 @@ pub struct RenderConfig {
     pub defer: bool,
     /// `PSVI_RENDER_FRAME_WRITEBACK=1`.
     pub frame_writeback: bool,
-    /// `PSVI_RENDER_PIPELINE_WAIT=1`.
-    pub pipeline_wait: bool,
+    /// `PSVI_RENDER_PIPELINE_WAIT` (default `producers`).
+    pub pipeline_wait: PipelineWait,
+    /// `PSVI_RENDER_PIPELINE_WAIT_MS` (5000; 0 = unbounded): longest wait of one op.
+    pub pipeline_wait_op_ms: u64,
+    /// `PSVI_RENDER_PIPELINE_WAIT_FRAME_MS` (10000; 0 = unbounded): all waits of one frame.
+    pub pipeline_wait_frame_ms: u64,
     /// `PSVI_RENDER_HEAP=1`.
     pub heap: bool,
     /// `PSVI_RENDER_CALL_PROGRAMS=1`.
@@ -84,6 +104,30 @@ pub struct RenderConfig {
     pub gold_buffers: Option<std::path::PathBuf>,
     /// When the switch was read (screenshot names carry seconds since then).
     pub started: std::time::Instant,
+}
+
+/// `PSVI_RENDER_PIPELINE_WAIT`: which ops wait for a compiling pipeline (the live entry maps it
+/// to `psvi_backend::render::WaitMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipelineWait {
+    /// Never wait (skip and taint, the behaviour before the switch had modes).
+    Off,
+    /// Wait for the ops whose loss outlives the frame.
+    #[default]
+    Producers,
+    /// Wait for every op.
+    All,
+}
+
+impl PipelineWait {
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "0" | "off" => Some(Self::Off),
+            "producers" => Some(Self::Producers),
+            "1" | "all" => Some(Self::All),
+            _ => None,
+        }
+    }
 }
 
 impl RenderConfig {
@@ -150,6 +194,12 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         .map(std::path::PathBuf::from)
         .ok_or("PSVI_RENDER=1 needs PSVI_RENDER_OUT (pre-submit log and screenshots)")?;
     let shot: f64 = num(&get, "PSVI_RENDER_SHOT_SECONDS", 10.0f64, |s| *s >= 0.0 && s.is_finite())?;
+    let pipeline_wait = match get("PSVI_RENDER_PIPELINE_WAIT").as_deref() {
+        None | Some("") => PipelineWait::default(),
+        Some(v) => PipelineWait::parse(v).ok_or_else(|| {
+            format!("PSVI_RENDER_PIPELINE_WAIT={v}: `producers` (default), `off` / `0` or `all` / `1`")
+        })?,
+    };
     Ok(RenderSwitch::On(RenderConfig {
         unit_ops,
         store,
@@ -165,7 +215,9 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
         urgent_flush: get("PSVI_RENDER_URGENT_FLUSH").as_deref() == Some("1"),
         defer,
         frame_writeback: get("PSVI_RENDER_FRAME_WRITEBACK").as_deref() == Some("1"),
-        pipeline_wait: get("PSVI_RENDER_PIPELINE_WAIT").as_deref() == Some("1"),
+        pipeline_wait,
+        pipeline_wait_op_ms: num(&get, "PSVI_RENDER_PIPELINE_WAIT_MS", 5000u64, |_| true)?,
+        pipeline_wait_frame_ms: num(&get, "PSVI_RENDER_PIPELINE_WAIT_FRAME_MS", 10000u64, |_| true)?,
         heap: get("PSVI_RENDER_HEAP").as_deref() == Some("1"),
         call_programs: get("PSVI_RENDER_CALL_PROGRAMS").as_deref() == Some("1"),
         heap_mib: num(&get, "PSVI_RENDER_HEAP_MIB", 3072u64, |n| (256..=8192).contains(n))?,
@@ -294,6 +346,27 @@ mod tests {
             panic!()
         };
         assert!(d.defer);
+        // Pipeline waits: producers by default, the former boolean spellings kept.
+        assert_eq!((c.pipeline_wait, c.pipeline_wait_op_ms, c.pipeline_wait_frame_ms), (PipelineWait::Producers, 5000, 10000));
+        let base = [("PSVI_RENDER", "1"), ("PSVI_SHADER_STORE", "/x"), ("PSVI_RENDER_OUT", "/o")];
+        let wait = |v: &'static str| {
+            let mut kv = base.to_vec();
+            kv.push(("PSVI_RENDER_PIPELINE_WAIT", v));
+            match parse(env(&kv)) {
+                Ok(RenderSwitch::On(c)) => Some(c.pipeline_wait),
+                _ => None,
+            }
+        };
+        assert_eq!(wait("1"), Some(PipelineWait::All));
+        assert_eq!(wait("all"), Some(PipelineWait::All));
+        assert_eq!(wait("0"), Some(PipelineWait::Off));
+        assert_eq!(wait("off"), Some(PipelineWait::Off));
+        assert_eq!(wait("producers"), Some(PipelineWait::Producers));
+        assert_eq!(wait("yes"), None);
+        let mut kv = base.to_vec();
+        kv.extend([("PSVI_RENDER_PIPELINE_WAIT_MS", "0"), ("PSVI_RENDER_PIPELINE_WAIT_FRAME_MS", "250")]);
+        let RenderSwitch::On(b) = parse(env(&kv)).unwrap() else { panic!() };
+        assert_eq!((b.pipeline_wait_op_ms, b.pipeline_wait_frame_ms), (0, 250));
         assert!(
             parse(env(&[
                 ("PSVI_RENDER", "1"),

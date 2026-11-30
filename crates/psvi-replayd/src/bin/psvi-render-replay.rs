@@ -1211,6 +1211,12 @@ impl FaultBench {
 const DUMP_BEFORE_DONE: &str = "DUMP-BEFORE";
 
 fn main() -> ExitCode {
+    // Before the first module, layout and lowering: this host binds the loop report buffer.
+    eprintln!(
+        "psvi-render-replay: loop report {} ({}; one line per unit in the pre-submit log)",
+        if psvi_pipeline::fuel::host_binds_report() { "on" } else { "off" },
+        psvi_pipeline::fuel::REPORT_ENV
+    );
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: &str| {
         args.iter()
@@ -1685,6 +1691,20 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Diagnostic `PSVI_RR_DUMP=addr:len,..` (hex): the words of the window's guest memory there
+    // (e.g. the indirect records the capture's CPU wrote).
+    if let Ok(spec) = std::env::var("PSVI_RR_DUMP") {
+        let m = Mem(&driven.map);
+        for item in spec.split(',') {
+            let v: Vec<u64> = item.split(':').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect();
+            if let [a, n] = v[..] {
+                let mut b = vec![0u8; n.min(1 << 16) as usize];
+                let ok = m.read(a, &mut b);
+                let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                println!("dump {a:#x}+{n:#x} (read {ok}): {}", w.join(" "));
+            }
+        }
+    }
     // Diagnostic `--writers <hex address>`: every op of the window whose write accesses or
     // render targets cover the address.
     if let Some(addr) = arg("--writers").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
@@ -2024,6 +2044,9 @@ fn main() -> ExitCode {
             }
         }
         r.lower.heap_wildcard = !flag("--heap-target-reads");
+    // Units are whole chunks of passes here: an op that would bring one over the loop budget
+    // is refused (the live host flushes instead).
+    r.lower.loop_budget_hard = true;
         r.lower.precise_arena_reads = !flag("--whole-arena-reads");
         // PSVI_RENDER_MESH_DRY=1 (diagnostics, as in the live path): one [mesh-dry] line per
         // guarded indirect mesh record (the record as guest memory holds it, its groups).

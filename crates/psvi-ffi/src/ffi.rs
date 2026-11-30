@@ -426,6 +426,12 @@ pub unsafe extern "C" fn psvi_ffi_attach_window(ctx: *const PsviFfi, w: *const P
         match started {
             Ok(p) => {
                 c.rt.log(&format!("PSVI: window attached: {:?}", p.info));
+                if crate::present_trace::enabled() {
+                    // PSVI_PRESENT_TRACE=1: one line per rendered-image present attempt.
+                    let log = c.rt.log;
+                    p.set_trace(Some(std::sync::Arc::new(move |s: &str| log.line(s))));
+                    c.rt.log("PSVI: PSVI_PRESENT_TRACE=1: per-flip present trace on (PSVI-PRESENT / PSVI-PRESENT-WIN lines)");
+                }
                 let _ = d.window.set(p);
                 status::OK
             }
@@ -456,16 +462,27 @@ pub unsafe extern "C" fn psvi_ffi_host_counter(ctx: *const PsviFfi, id: u32, val
 
 /// Drive mode: a guest memory event from the emulator, for the coherence registry:
 /// kind 1 = unmapped / released (the registry forgets the range), 2 = streamed data landed
-/// (an AMPR read completed into the range), 3 = streamed pages committed or unmapped.
+/// (an AMPR read, or on Windows a file read, completed into the range), 3 = streamed pages
+/// committed or unmapped. Windows only, handled synchronously on the calling thread: 4 / 5 =
+/// begin / end of a mapping or protection change of the range, 6 = the emulator sends 4 / 5
+/// (once, before the guest runs; the CPU-write source arms nothing before it).
 ///
 /// # Safety
 /// `ctx` null or live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn psvi_ffi_mem_event(ctx: *const PsviFfi, kind: u32, addr: u64, len: u64) {
-    // Ordered with the other hooks (one global sequence, REVIEW-2 D8); the scan thread hands
-    // it to the coherence thread between the batches around it.
     // SAFETY: caller contract.
     if let Some(c) = unsafe { ctx_ref(ctx) } {
+        #[cfg(windows)]
+        if let Some(w) = c.rt.win_writes.as_ref() {
+            let mut consumed = false;
+            guarded(|| consumed = w.mem_event(kind, addr, len));
+            if consumed {
+                return;
+            }
+        }
+        // Ordered with the other hooks (one global sequence, REVIEW-2 D8); the scan thread hands
+        // it to the coherence thread between the batches around it.
         guarded(|| c.rt.intake().mem_event(kind, addr, len));
     }
 }
@@ -575,7 +592,9 @@ pub unsafe extern "C" fn psvi_ffi_mem_region(
 /// Interface v4: called first by the emulator's fault handler (signal context, faulting
 /// thread). Returns 1 when PSVI resolved the fault (a class-E range was fetched and made
 /// accessible again: retry the access), 0 when the address is not PSVI's. Async-signal-safe:
-/// atomics, `clock_gettime`, `mprotect` and the fetch; no allocation, no lock.
+/// atomics, `clock_gettime`, `mprotect` and the fetch; no allocation, no lock. Windows (vectored
+/// exception handler): a write to a page the CPU-write source protected; atomics and
+/// `VirtualProtect` only.
 ///
 /// # Safety
 /// `ctx` null or live.
@@ -588,7 +607,14 @@ pub unsafe extern "C" fn psvi_ffi_fault(ctx: *const PsviFfi, addr: u64, write: i
     {
         return i32::from(coh.shared.fault(addr, write != 0));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    // SAFETY: caller contract.
+    if let Some(c) = unsafe { ctx_ref(ctx) }
+        && let Some(w) = c.rt.win_writes.as_ref()
+    {
+        return i32::from(w.fault(addr, write != 0));
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (ctx, addr, write);
     0
 }

@@ -440,6 +440,137 @@ impl IndirectGuard {
     }
 }
 
+/// `a * b > limit` without overflow (the shader's `product_over`).
+fn product_over(a: u32, b: u32, limit: u32) -> bool {
+    a != 0 && b > limit / a
+}
+
+/// What `indirect_guard.comp` does with `job` over the record words `o` (the CPU mirror of the
+/// shader, for records whose words the CPU knows before the submit, e.g. records the guest's CPU
+/// wrote): the verdict and the executed record (dispatch x y z; draw count instances; mesh
+/// groups instances). A pre-submit log names a record's launch before the GPU runs it.
+#[must_use]
+pub fn predict(job: &GuardJob, o: [u32; 5]) -> (Verdict, [u32; 5]) {
+    let mut r = o;
+    match *job {
+        GuardJob::Dispatch { max, max_total, .. } => {
+            let mut bad = o[0] > max[0] || o[1] > max[1] || o[2] > max[2];
+            if !bad && o[0] != 0 && o[1] != 0 && o[2] != 0 {
+                bad = product_over(o[0], o[1], max_total)
+                    || product_over(o[0].wrapping_mul(o[1]), o[2], max_total);
+            }
+            if bad {
+                r[..3].fill(0);
+            }
+            let zero = r[0] == 0 && o[0] != 0 && o[1] != 0 && o[2] != 0;
+            let same = r[..3] == o[..3];
+            let v = if same { Verdict::Unchanged } else if zero { Verdict::Zeroed } else { Verdict::Clamped };
+            (v, [r[0], r[1], r[2], 0, 0])
+        }
+        GuardJob::Draw {
+            indexed,
+            capacity,
+            max_count,
+            max_instances,
+            max_total,
+            instance_capacity,
+            ..
+        } => {
+            let n = if indexed { 5 } else { 4 };
+            let first = o[2];
+            let first_instance = if indexed { o[4] } else { o[3] };
+            let mut count = o[0].min(max_count);
+            count = count.min(capacity - first.min(capacity));
+            let mut inst = o[1].min(max_instances);
+            inst = inst.min(instance_capacity - first_instance.min(instance_capacity));
+            if count != 0 && product_over(count, inst, max_total) {
+                inst = max_total / count;
+            }
+            if first >= 1 << 28 || first_instance >= 1 << 28 {
+                count = 0;
+            }
+            r[0] = count;
+            r[1] = if count == 0 { 0 } else { inst };
+            let same = r[..n] == o[..n];
+            let zero = r[0] == 0 && o[0] != 0;
+            let v = if same { Verdict::Unchanged } else if zero { Verdict::Zeroed } else { Verdict::Clamped };
+            let mut e = [0; 5];
+            e[..n].copy_from_slice(&r[..n]);
+            (v, e)
+        }
+        GuardJob::Mesh {
+            index_limit,
+            index_size,
+            primitive_size,
+            group_step,
+            max_groups,
+            max_instances,
+            max_total,
+            ..
+        } => {
+            let step = group_step.max(1);
+            let mut vertices = o[0];
+            let mut instances = o[1];
+            if index_size != 0 {
+                vertices = vertices.min(index_limit - o[2].min(index_limit));
+            }
+            if o[2] >= 1 << 28 {
+                vertices = 0;
+            }
+            vertices = vertices.min(1 << 24);
+            if vertices != 0 && product_over(vertices, instances, 1 << 26) {
+                instances = (1 << 26) / vertices;
+            }
+            let mut groups = if vertices < primitive_size { 0 } else { (vertices - primitive_size) / step + 1 };
+            if groups > max_groups || instances > max_instances || product_over(groups, instances, max_total) {
+                groups = 0;
+            }
+            let raw = if o[0] < primitive_size { 0 } else { (o[0] - primitive_size) / step + 1 };
+            let inst = if groups == 0 { 0 } else { instances };
+            let v = if groups == 0 && raw != 0 {
+                Verdict::Zeroed
+            } else if vertices != o[0] || (groups != 0 && inst != o[1]) {
+                Verdict::Clamped
+            } else {
+                Verdict::Unchanged
+            };
+            (v, [groups, inst, 1, 0, 0])
+        }
+    }
+}
+
+/// Groups (dispatch, mesh) or elements x instances (draw) an executed record launches.
+#[must_use]
+pub fn launch(job: &GuardJob, executed: [u32; 5]) -> u64 {
+    let e = executed.map(u64::from);
+    match job {
+        GuardJob::Dispatch { .. } => e[0] * e[1] * e[2],
+        GuardJob::Draw { .. } | GuardJob::Mesh { .. } => e[0] * e[1],
+    }
+}
+
+/// The slots `0..slots` whose executed record launches the most (slot, verdict, executed,
+/// launch), largest first, at most `n`: names the records a hang may come from.
+#[must_use]
+pub fn largest_launches(words: &[u32], slots: u32, n: usize) -> Vec<(u32, Verdict, [u32; 5], u64)> {
+    let mut v: Vec<(u32, Verdict, [u32; 5], u64)> = (0..slots)
+        .filter_map(|s| {
+            let r = decode_slot(words, s)?;
+            let kind = words[s as usize * SLOT_WORDS + 11];
+            let e = r.executed.map(u64::from);
+            let l = match kind {
+                0 => e[0] * e[1] * e[2],
+                u32::MAX => 0,
+                _ => e[0] * e[1],
+            };
+            Some((s, r.verdict, r.executed, l))
+        })
+        .collect();
+    v.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -527,6 +658,76 @@ mod tests {
             _ => 0,
         }).sum();
         assert!(sum <= 1 << 22);
+    }
+
+    #[test]
+    fn predict_mirrors_the_dispatch_limits() {
+        let d = GuardJob::Dispatch {
+            source_word: 0,
+            max: [1 << 22, 65_535, 65_535],
+            max_total: 1 << 22,
+        };
+        // The capture's CPU-written records (run-06 pass 0): launched as they are.
+        assert_eq!(predict(&d, [378, 1, 1, 0, 0]), (Verdict::Unchanged, [378, 1, 1, 0, 0]));
+        assert_eq!(launch(&d, [378, 1, 1, 0, 0]), 378);
+        // Past a per-dimension limit or the total: zeroed (the reference's DispatchArgsGuard).
+        assert_eq!(predict(&d, [1, 65_536, 1, 0, 0]).0, Verdict::Zeroed);
+        assert_eq!(predict(&d, [4096, 4096, 1, 0, 0]), (Verdict::Zeroed, [0; 5]));
+        // Exactly the total: kept; a product that wraps u32 is still over.
+        assert_eq!(predict(&d, [1 << 11, 1 << 11, 1, 0, 0]).0, Verdict::Unchanged);
+        assert_eq!(predict(&d, [1 << 22, 1024, 1024, 0, 0]).0, Verdict::Zeroed);
+        // A zero dimension dispatches nothing and is not a refusal.
+        assert_eq!(predict(&d, [0, 7, 7, 0, 0]).0, Verdict::Unchanged);
+        // Garbage words (e.g. uninitialized memory): zeroed.
+        assert_eq!(predict(&d, [0xdead_beef, 1, 1, 0, 0]).0, Verdict::Zeroed);
+    }
+
+    #[test]
+    fn predict_mirrors_the_draw_and_mesh_clamps() {
+        let draw = GuardJob::Draw {
+            source_word: 0,
+            indexed: false,
+            capacity: 100,
+            max_count: 1 << 24,
+            max_instances: 4,
+            max_total: 1 << 26,
+            instance_capacity: u32::MAX,
+        };
+        assert_eq!(predict(&draw, [90, 2, 0, 0, 0]), (Verdict::Unchanged, [90, 2, 0, 0, 0]));
+        // Past the bound vertices and the instance cap: clamped.
+        assert_eq!(predict(&draw, [500, 9, 10, 0, 0]), (Verdict::Clamped, [90, 4, 10, 0, 0]));
+        // First vertex past the capacity: nothing drawn.
+        assert_eq!(predict(&draw, [5, 1, 100, 0, 0]).0, Verdict::Zeroed);
+        let mesh = GuardJob::Mesh {
+            source_word: 0,
+            index_limit: 0,
+            index_size: 0,
+            primitive_size: 3,
+            group_step: 3,
+            max_groups: 10,
+            max_instances: 2,
+            max_total: 20,
+            index_address: 0,
+        };
+        assert_eq!(predict(&mesh, [9, 2, 0, 0, 0]), (Verdict::Unchanged, [3, 2, 1, 0, 0]));
+        assert_eq!(launch(&mesh, [3, 2, 1, 0, 0]), 6);
+        assert_eq!(predict(&mesh, [300, 1, 0, 0, 0]).0, Verdict::Zeroed);
+    }
+
+    #[test]
+    fn largest_launches_name_the_biggest_slots() {
+        let mut v = initial_slots(3);
+        v[0] = 2; // slot 0: dispatch 2x3x1
+        v[1] = 3;
+        v[2] = 1;
+        v[11] = 0;
+        let s = SLOT_WORDS;
+        v[s] = 100; // slot 1: draw 100 x 2
+        v[s + 1] = 2;
+        v[s + 11] = 1;
+        let l = largest_launches(&v, 3, 2);
+        assert_eq!(l.iter().map(|x| (x.0, x.3)).collect::<Vec<_>>(), vec![(1, 200), (0, 6)]);
+        assert_eq!(largest_launches(&v, 3, 5)[2].1, Verdict::NotRun);
     }
 
     #[test]

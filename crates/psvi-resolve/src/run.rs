@@ -831,8 +831,12 @@ pub fn run(
                     continue;
                 }
                 match apply_cp(&map, w) {
-                    Some((a, n)) if !cfg.cp_writes_gpu => stage.cp_wrote_applied(a, n, data),
-                    Some((a, n)) => stage.cp_wrote(a, n),
+                    Some((a, n)) if !cfg.cp_writes_gpu => {
+                        stage.cp_wrote_applied(a, n, data);
+                    }
+                    Some((a, n)) => {
+                        stage.cp_wrote(a, n);
+                    }
                     None => {
                         // Not applied (copy too large / source unreadable): unknown bytes.
                         if let CpWrite::Copy { dst, bytes, .. } = w {

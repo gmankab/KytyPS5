@@ -208,6 +208,12 @@ typedef struct PsviWindow {
 int32_t psvi_ffi_attach_window(const PsviFfi* ctx, const PsviWindow* window);
 /* Drive mode: a cumulative host counter (id 0 = guest usleep(1000) calls: the title's command-chunk pool ran dry). */
 void psvi_ffi_host_counter(const PsviFfi* ctx, uint32_t id, uint64_t value);
+/* Drive mode: a guest memory event. 1 = unmapped / released, 2 = data landed (an AMPR read; on Windows also a file
+ * read into guest memory), 3 = AMM map / unmap of streamed pages. Windows, handled synchronously on the calling thread
+ * (the CPU-write source protects pages PSVI read): 4 = a mapping or protection change of [addr, addr + len) begins,
+ * 5 = it ended (same range), 6 = the emulator sends 4 / 5 around every such change (once, before the guest runs;
+ * nothing is protected before it). */
+void psvi_ffi_mem_event(const PsviFfi* ctx, uint32_t kind, uint64_t addr, uint64_t len);
 
 /* Version 4. The dynamic-resource lock ring: written by a hook in the title's lock function on game threads
  * (idx = atomic fetch_add(&write, 1); entry idx % capacity filled; tag = idx + 1 stored last); drained by PSVI's

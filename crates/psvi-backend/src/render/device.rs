@@ -25,8 +25,9 @@ use psvi_vk::{
     Buffer, BufferDesc, Context, DeviceContext, Image, ImageDesc, ImageView, MemoryClass, ViewDesc,
 };
 
+use super::hang::{LastUnit, crumb_line, guard_record_line};
 use super::heap::{HeapDevice, HeapHost};
-use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
+use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, LOOP_REPORT, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
 use super::tex::{TexImage, TexSource, TexView, format_aspects};
 
 /// The device's host format for a Z16 target with S8, probed as the reference does
@@ -116,6 +117,11 @@ pub struct UnitReport {
     pub record_worker_ns: u64,
     /// Readback bytes: (target index, aspect, bytes).
     pub readbacks: Vec<(u32, u8, Vec<u8>)>,
+    /// The target whose colour readback went into the present slot
+    /// ([`DeviceHalf::set_present_slot`]): copied on the GPU, not waited for, not read.
+    pub present_slot_target: Option<u32>,
+    /// Time waiting for and reading the host readbacks (ns).
+    pub readback_ns: u64,
     /// The planner's counters of the unit (splits by cause, barrier kinds).
     pub plan_stats: psvi_ir::plan::output::PlanStats,
 }
@@ -177,6 +183,8 @@ pub struct DeviceHalf<'c> {
     heap_host: Option<Box<dyn HeapHost + 'c>>,
     /// The last unit's guard buffer: (buffer, slots, timeline value, pre-submit label).
     last_guard: Option<(Buffer, u32, u64, String)>,
+    /// The last submitted unit, for [`Self::hang_report`].
+    last_unit: Option<LastUnit>,
     pub heap: HeapDevice,
     /// The texture cache's device images and views.
     pub cache: HeapDevice,
@@ -187,7 +195,56 @@ pub struct DeviceHalf<'c> {
     pub tex_host_bytes: u64,
     /// Instruction meter of the calling thread (measurements only).
     pub meter: Option<super::InstrMeter>,
+    /// GPU present: the next unit's colour readback of this target goes into this device
+    /// buffer (taken by the next unit, used or not).
+    present_slot: Option<(u32, Arc<Buffer>)>,
+    /// Host readback buffers of completed units, kept for reuse (same size).
+    readback_spare: Vec<Buffer>,
+    /// Loop report buffers of submitted units, oldest first ([`Self::poll_loop_reports`]).
+    loop_reports: std::collections::VecDeque<LoopReport>,
+    loop_report_spare: Vec<Buffer>,
+    /// Units whose loop report was read / of those, units in which a loop cap fired.
+    pub loop_units_read: u64,
+    pub loop_units_fired: u64,
 }
+
+/// One submitted unit's loop report buffer.
+struct LoopReport {
+    buf: Buffer,
+    /// The unit's last timeline value.
+    value: u64,
+    label: String,
+    /// All rendered ops of the unit / those with loops in a module.
+    ops: usize,
+    loop_tags: Vec<u64>,
+}
+
+/// The line of one unit's loop report (`words`: 0 = a cap fired, 1 = a loop ended without).
+fn loop_report_line(when: &str, r: &LoopReport, words: [u32; 2]) -> String {
+    let verdict = match words {
+        [0, 0] => "no loop exit ran",
+        [0, _] => "loops ran, no cap fired",
+        _ => "LOOP CAP FIRED",
+    };
+    format!(
+        "loop report {when} {}: {verdict} (word0={} word1={}; {} ops, {} with loops: tags {:?})",
+        r.label,
+        words[0],
+        words[1],
+        r.ops,
+        r.loop_tags.len(),
+        r.loop_tags
+    )
+}
+
+fn loop_report_words(b: &Buffer) -> Result<[u32; 2], psvi_vk::VkError> {
+    let bytes = b.read(0, 8)?;
+    let w = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    Ok([w(0), w(4)])
+}
+
+/// Host readback buffers kept for reuse.
+const READBACK_SPARE: usize = 4;
 
 fn srgb_twin(f: vk::Format) -> vk::Format {
     match f {
@@ -243,6 +300,7 @@ impl<'c> DeviceHalf<'c> {
             log,
             heap_host: None,
             last_guard: None,
+            last_unit: None,
             heap: HeapDevice {
                 staging_system_ram,
                 ..HeapDevice::default()
@@ -255,7 +313,43 @@ impl<'c> DeviceHalf<'c> {
             tex_vram_bytes: 0,
             tex_host_bytes: 0,
             meter: None,
+            present_slot: None,
+            readback_spare: Vec::new(),
+            loop_reports: std::collections::VecDeque::new(),
+            loop_report_spare: Vec::new(),
+            loop_units_read: 0,
+            loop_units_fired: 0,
         })
+    }
+
+    /// GPU present (live window): the next unit's colour readback of `target` is copied into
+    /// `buf` (a device buffer the window presenter reads later on the same queue) instead of a
+    /// host readback buffer, and is neither waited for nor read; the unit reports it in
+    /// [`UnitReport::present_slot_target`]. The copy is the planned readback op, so the planner
+    /// orders it against the target's writes and keeps the target's layout. Applies to the next
+    /// unit only (a slot smaller than the readback, or no readback of `target`: not used).
+    pub fn set_present_slot(&mut self, target: u32, buf: Arc<Buffer>) {
+        self.present_slot = Some((target, buf));
+    }
+
+    /// Drops a present slot no unit took (the flush ran nothing): a later unit must not write
+    /// into a slot its flip no longer owns.
+    pub fn clear_present_slot(&mut self) {
+        self.present_slot = None;
+    }
+
+    /// A host readback buffer of `size` bytes: a spare one of a completed unit, or a new one.
+    fn readback_buffer(&mut self, size: u64) -> Result<Buffer, DeviceError> {
+        // `buffer` rounds tiny sizes up to 16 bytes.
+        if let Some(i) = self.readback_spare.iter().position(|b| b.size() == size.max(16)) {
+            return Ok(self.readback_spare.swap_remove(i));
+        }
+        self.buffer(
+            "readback",
+            size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryClass::Readback,
+        )
     }
 
     /// Installs the host's image heap (set 1, element descriptors, slot words).
@@ -273,6 +367,7 @@ impl<'c> DeviceHalf<'c> {
     /// completed (`None` before, or when already taken): read from its host-visible guard
     /// buffer and written to the pre-submit log.
     pub fn guard_summary(&mut self) -> Option<psvi_record::guard::GuardSummary> {
+        self.poll_loop_reports();
         let (_, _, v, _) = self.last_guard.as_ref()?;
         if self.ctx.queue().timeline().completed().ok()? < *v {
             return None;
@@ -288,25 +383,123 @@ impl<'c> DeviceHalf<'c> {
         Some(g)
     }
 
+    /// Reads the loop report of every unit that completed since the last call, one line per
+    /// unit in the pre-submit log ("loop report after <label>: ..."): whether a loop cap fired
+    /// in the unit (word 0), whether any capped loop ended at all (word 1; with 0 and 0 no
+    /// instrumented loop ran, or the binding does not work), and the tags of its ops with
+    /// loops. Returns the units in which a cap fired. Called before every unit and by
+    /// [`Self::guard_summary`].
+    pub fn poll_loop_reports(&mut self) -> u32 {
+        let Ok(done) = self.ctx.queue().timeline().completed() else {
+            return 0;
+        };
+        let mut fired = 0;
+        while self.loop_reports.front().is_some_and(|r| r.value <= done) {
+            let Some(r) = self.loop_reports.pop_front() else {
+                break;
+            };
+            match loop_report_words(&r.buf) {
+                Ok(w) => {
+                    self.loop_units_read += 1;
+                    if w[0] != 0 {
+                        self.loop_units_fired += 1;
+                        fired += 1;
+                    }
+                    self.note(&loop_report_line("after", &r, w));
+                }
+                Err(e) => self.note(&format!("loop report after {}: unreadable: {e}", r.label)),
+            }
+            if self.loop_report_spare.len() < READBACK_SPARE {
+                self.loop_report_spare.push(r.buf);
+            }
+        }
+        fired
+    }
+
+    /// While a unit's wait runs late or after it failed (device lost: host-visible memory stays
+    /// mapped): the running plan node and its ops from the breadcrumbs, and the guard's slots as
+    /// the GPU wrote them so far (verdicts, the largest launches with their op tags). Written to
+    /// the pre-submit log; returns the lines.
+    pub fn hang_report(&mut self, why: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(u) = self.last_unit.clone() else {
+            out.push(format!("hang report ({why}): no unit submitted"));
+            return self.noted(out);
+        };
+        let done = self.ctx.queue().timeline().completed().ok();
+        out.push(format!(
+            "hang report ({why}): {} value {} completed {done:?}",
+            u.label, u.value
+        ));
+        match self.stage.breadcrumbs().map(psvi_vk::Breadcrumbs::read) {
+            Some(Ok(s)) => out.push(crumb_line(&u, s.last_begun, s.last_ended)),
+            Some(Err(e)) => out.push(format!("breadcrumbs unreadable: {e}")),
+            None => out.push("breadcrumbs off".into()),
+        }
+        if let Some((b, n, v, label)) = &self.last_guard
+            && *v == u.value
+        {
+            match b.read(0, u64::from(*n) * psvi_record::guard::SLOT_BYTES) {
+                Ok(bytes) => {
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let g = psvi_record::guard::summarize(&words, *n);
+                    out.push(format!("guard so far in {label}: {g:?}"));
+                    for (slot, verdict, e, l) in psvi_record::guard::largest_launches(&words, *n, 4) {
+                        let tag = u.guard_tags.iter().find(|t| t.0 == slot).map(|t| t.1);
+                        out.push(format!(
+                            "  guard slot {slot} tag {tag:?}: {verdict:?} launched {:?} = {l}",
+                            &e[..3]
+                        ));
+                    }
+                }
+                Err(e) => out.push(format!("guard buffer unreadable: {e}")),
+            }
+        } else if !u.guard_tags.is_empty() {
+            out.push("guard buffer of the unit not kept".into());
+        }
+        // The loop reports of the units not yet read, as the GPU wrote them so far.
+        for r in &self.loop_reports {
+            match loop_report_words(&r.buf) {
+                Ok(w) => out.push(loop_report_line("so far in", r, w)),
+                Err(e) => out.push(format!("loop report of {} unreadable: {e}", r.label)),
+            }
+        }
+        self.noted(out)
+    }
+
+    fn noted(&self, lines: Vec<String>) -> Vec<String> {
+        for l in &lines {
+            self.note(l);
+        }
+        lines
+    }
+
     /// The page faults since the last call ([`super::faults`]): guest pages the translated
     /// shaders read by device address without a page-table entry (they read zeros), and heap
-    /// rows. Scans the host-visible fault bitmap and clears the set bits; the caller waited for
-    /// the submitted work. Nothing is scanned when no unit bound the page table since the last
-    /// call. `None` without a page table (no op used one yet) or when the bitmap cannot be read.
+    /// rows. Scans the host-visible fault bitmap in place and clears the 8-byte words that held a
+    /// set bit. Nothing is scanned when no unit bound the page table since the last call (the
+    /// shaders keep no summary, so a scan reads the whole bitmap: about a millisecond, see
+    /// `faults::scan_sparse`). `None` without a page table (no op used one yet) or when the
+    /// bitmap cannot be read.
+    ///
+    /// The caller need not wait for the submitted work (a live host scans at a frame change,
+    /// with units still running). The clear is not atomic against a running shader: a bit set
+    /// in a word between its read here and its clear is lost, and a bit set after the scan
+    /// passed is found by the next one. A lost bit is not an error: the page still has no
+    /// entry, so its next read faults again and it is entered one scan later.
     pub fn take_page_faults(&mut self) -> Option<super::faults::PageFaults> {
         let pt = self.page_table.as_mut()?;
         let mut out = super::faults::PageFaults::default();
         if !std::mem::take(&mut self.faults_pending) {
             return Some(out);
         }
-        let (mut o, chunk) = (0u64, 1u64 << 20);
-        while o < pt.fault_bytes {
-            let len = chunk.min(pt.fault_bytes - o);
-            let b = pt.faults.read(o, len).ok()?;
-            if super::faults::scan_bitmap(&b, o * 8, &PT, &mut out) {
-                pt.faults.write(o, &vec![0u8; len as usize]).ok()?;
-            }
-            o += len;
+        let mut set = Vec::new();
+        super::faults::scan_sparse(pt.faults.mapped(0, pt.fault_bytes).ok()?, &PT, &mut out, &mut set);
+        for o in set {
+            pt.faults.write(o, &[0u8; 8]).ok()?;
         }
         Some(out)
     }
@@ -445,6 +638,8 @@ impl<'c> DeviceHalf<'c> {
         let i0 = instr(&self.meter);
         let mut rep = UnitReport::default();
         let mut keep: Vec<Buffer> = Vec::new();
+        // The present slot applies to this unit only, whatever happens below.
+        let present_slot = self.present_slot.take();
         // The unit's guard buffer (read back once the unit completed: guard_summary) and the
         // pre-submit line naming its caps.
         let mut guard_buf: Option<(Buffer, u32)> = None;
@@ -597,6 +792,7 @@ impl<'c> DeviceHalf<'c> {
         }
         // ---- indirect guard ----
         let mut guard_address = 0u64;
+        let mut guard_tags: Vec<(u32, u64)> = Vec::new();
         let n_slots = unit
             .needs
             .guard
@@ -650,12 +846,46 @@ impl<'c> DeviceHalf<'c> {
                 let b = g.slot as usize * psvi_record::guard::JOB_WORDS;
                 words[b..b + w.len()].copy_from_slice(&w);
             }
+            // Per record, BEFORE the submit: what the guard will launch if it reads the guest
+            // words of lowering time (records the CPU wrote), so a hang names its record.
+            let lines: Vec<String> = unit
+                .needs
+                .guard
+                .iter()
+                .zip(&jobs)
+                .enumerate()
+                .map(|(i, (g, job))| {
+                    guard_record_line(
+                        g,
+                        job,
+                        unit.needs.guard_source_word,
+                        unit.needs.guard_written.get(i).copied().unwrap_or(false),
+                    )
+                })
+                .collect();
+            let predicted = unit
+                .needs
+                .guard
+                .iter()
+                .zip(&jobs)
+                .map(|(g, job)| {
+                    let (_, e) = psvi_record::guard::predict(job, g.guest_words);
+                    (psvi_record::guard::launch(job, e), g.tag)
+                })
+                .max()
+                .unwrap_or((0, 0));
             guard_note = Some(format!(
-                "guard: {} records ({} mesh), unit caps {:?}, {lowered} record caps lowered",
+                "guard: {} records ({} mesh), unit caps {:?}, {lowered} record caps lowered, \
+                 source window word {} (largest launch from guest words {} groups/elements, tag {})\n  {}",
                 jobs.len(),
                 jobs.iter().filter(|j| matches!(j, psvi_record::guard::GuardJob::Mesh { .. })).count(),
-                low.guard_caps
+                low.guard_caps,
+                unit.needs.guard_source_word,
+                predicted.0,
+                predicted.1,
+                lines.join("\n  ")
             ));
+            guard_tags = unit.needs.guard.iter().map(|g| (g.slot, g.tag)).collect();
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             jbuf.write(0, &bytes)?;
             self.res.set_buffer(
@@ -678,6 +908,33 @@ impl<'c> DeviceHalf<'c> {
             );
             guard_buf = Some((gbuf, n_slots));
             keep.push(jbuf);
+        }
+        // ---- loop report ----
+        // One zeroed host-visible buffer per unit; read once the unit completed.
+        self.poll_loop_reports();
+        let mut report_buf: Option<Buffer> = None;
+        if unit.needs.loop_report {
+            let bytes = psvi_pipeline::fuel::REPORT_BYTES;
+            let mut b = match self.loop_report_spare.pop() {
+                Some(b) => b,
+                None => self.buffer(
+                    "loop-report",
+                    bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryClass::Readback,
+                )?,
+            };
+            b.write(0, &vec![0u8; bytes as usize])?;
+            self.res.set_buffer(
+                LOOP_REPORT,
+                BufferEntry {
+                    raw: b.raw(),
+                    size: bytes,
+                    host_readable: false,
+                    guarded: false,
+                },
+            );
+            report_buf = Some(b);
         }
         // ---- push words with device addresses ----
         for &(pstart, patch) in &unit.needs.push_patches {
@@ -932,12 +1189,23 @@ impl<'c> DeviceHalf<'c> {
         // ---- readbacks ----
         let mut readbacks: Vec<(u32, u8, Buffer)> = Vec::new();
         for &(rid, ti, a, size) in &unit.needs.readbacks {
-            let rb = self.buffer(
-                "readback",
-                size,
-                vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryClass::Readback,
-            )?;
+            if let Some((_, pb)) = present_slot.as_ref().filter(|(pt, pb)| {
+                *pt == ti && a == aspect::COLOR && pb.size() >= size && rep.present_slot_target.is_none()
+            }) {
+                // GPU present: the presenter reads the slot after this unit, on this queue.
+                self.res.set_buffer(
+                    rid,
+                    BufferEntry {
+                        raw: pb.raw(),
+                        size,
+                        host_readable: false,
+                        guarded: false,
+                    },
+                );
+                rep.present_slot_target = Some(ti);
+                continue;
+            }
+            let rb = self.readback_buffer(size)?;
             self.res.set_buffer(
                 rid,
                 BufferEntry {
@@ -1001,6 +1269,7 @@ impl<'c> DeviceHalf<'c> {
             }
         }
         let tr = Instant::now();
+        let crumb0 = self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued);
         let fr = self.stage.run(
             &FrameIn {
                 plan_input: &unit.pi,
@@ -1015,6 +1284,16 @@ impl<'c> DeviceHalf<'c> {
         )?;
         rep.record_ns = tr.elapsed().as_nanos() as u64;
         rep.record_instr = instr(&self.meter) - i2;
+        // What a hang report names of this unit (breadcrumb nodes -> ops, guard slots -> tags).
+        self.last_unit = Some(LastUnit {
+            label: label.to_string(),
+            // The unit's own last timeline value (`rep.batch_values` is filled only below).
+            value: fr.batch_values.last().copied().unwrap_or(0),
+            crumbs: (crumb0, self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued)),
+            nodes: self.plan.nodes.iter().map(|n| (n.ops_start, n.ops_end)).collect(),
+            ops: unit.needs.op_info.clone(),
+            guard_tags,
+        });
         rep.record_worker_ns = fr.worker_ns;
         rep.batch_values = fr.batch_values.clone();
         rep.draws = u64::from(fr.ops.draws);
@@ -1044,15 +1323,31 @@ impl<'c> DeviceHalf<'c> {
         if let (Some((b, n)), Some(v)) = (guard_buf, rep.last_value()) {
             self.last_guard = Some((b, n, v, label.to_string()));
         }
+        if let (Some(buf), Some(value)) = (report_buf, rep.last_value()) {
+            self.loop_reports.push_back(LoopReport {
+                buf,
+                value,
+                label: label.to_string(),
+                ops: unit.needs.tags.len(),
+                loop_tags: unit.needs.loop_tags.clone(),
+            });
+        }
         if !readbacks.is_empty()
             && let Some(v) = rep.last_value()
         {
+            let tw = Instant::now();
             self.ctx.queue().wait(v, Some(Duration::from_secs(20)))?;
             for (ti, a, rb) in readbacks {
                 let n = rb.size();
                 rep.readbacks.push((ti, a, rb.read(0, n)?));
+                // The unit completed: the buffer is free for a later unit's readback.
+                self.readback_spare.push(rb);
             }
+            let extra = self.readback_spare.len().saturating_sub(READBACK_SPARE);
+            self.readback_spare.drain(..extra);
+            rep.readback_ns = tw.elapsed().as_nanos() as u64;
         }
+        drop(present_slot);
         Ok(rep)
     }
 

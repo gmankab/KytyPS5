@@ -265,6 +265,9 @@ impl ModuleFacts {
     }
 }
 
+/// `LayoutBinding::kind` of the loop report buffer (no renderer binding kind: above them).
+pub const KIND_LOOP_REPORT: u32 = BINDING_KIND_COUNT as u32;
+
 /// One set-0 binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LayoutBinding {
@@ -352,6 +355,15 @@ impl PipelineLayoutDesc {
     /// `CreatePipelineLayouts` for `stages` (graphics: VS/LS/mesh, HS, TES, PS order; compute:
     /// one module). Checks the same device limits as the renderer.
     pub fn build(stages: &[&ModuleFacts], limits: &LayoutLimits) -> Result<Self, LayoutError> {
+        Self::build_with(stages, limits, crate::fuel::report_enabled())
+    }
+
+    /// [`Self::build`] with the loop report bindings (`fuel::host_binds_report`) stated.
+    pub fn build_with(
+        stages: &[&ModuleFacts],
+        limits: &LayoutLimits,
+        loop_report: bool,
+    ) -> Result<Self, LayoutError> {
         if stages.is_empty() {
             return Err(LayoutError::NoStages);
         }
@@ -374,6 +386,18 @@ impl PipelineLayoutDesc {
                     count: m.descriptor_counts[kind as usize],
                     stages: bit,
                     kind,
+                });
+            }
+            if loop_report {
+                // The loop report buffer of the stage (fuel::host_binds_report): every stage
+                // has the binding, whether its module has loops or not, so layout and
+                // descriptor writes cannot disagree.
+                bindings.push(LayoutBinding {
+                    binding: crate::fuel::REPORT_BINDING_BASE + m.stage.binding_group(),
+                    class: DescriptorClass::StorageBuffer,
+                    count: 1,
+                    stages: bit,
+                    kind: KIND_LOOP_REPORT,
                 });
             }
             uses_image_heap |= m.uses_image_heap();
@@ -685,6 +709,19 @@ mod tests {
         );
         assert_eq!(d.binding_of(Stage::Pixel, 51).unwrap().count, 3);
         // Vertex-only pipelines still give the fragment stage push access.
+        // The loop report: one storage buffer per stage at its group's report binding.
+        let dr = PipelineLayoutDesc::build_with(&[&vs, &ps], &LayoutLimits::unlimited(32), true)
+            .unwrap();
+        let extra: Vec<_> = dr.bindings.iter().filter(|b| b.kind == KIND_LOOP_REPORT).collect();
+        assert_eq!(dr.bindings.len(), d.bindings.len() + 2);
+        assert_eq!(
+            extra.iter().map(|b| (b.binding, b.stages, b.count, b.class)).collect::<Vec<_>>(),
+            vec![
+                (240, stage_bits::VERTEX, 1, DescriptorClass::StorageBuffer),
+                (241, stage_bits::FRAGMENT, 1, DescriptorClass::StorageBuffer)
+            ]
+        );
+        assert_eq!(dr.descriptor_count(), d.descriptor_count() + 2);
         let d3 = PipelineLayoutDesc::build(&[&vs], &LayoutLimits::unlimited(32)).unwrap();
         assert_eq!(d3.push_stages, stage_bits::VERTEX | stage_bits::FRAGMENT);
         let cs = facts(Stage::Compute, &[(0, 1)], 0);

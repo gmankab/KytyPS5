@@ -121,6 +121,9 @@ impl TraceHost {
                 }
             }
         }));
+        // The schedule is every write there is (pages the trace lacks are served from a capture
+        // that never changes): no copy needs a content watch.
+        m.set_write_cover(Box::new(|_, _| true));
         m
     }
 

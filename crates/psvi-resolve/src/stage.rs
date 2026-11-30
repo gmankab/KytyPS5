@@ -108,6 +108,9 @@ pub struct StageCounters {
     /// Indirect dispatches whose arguments read zero on the CPU but may be GPU-written: executed
     /// (through the indirect clamp) instead of skipped.
     pub zero_work_unknown: u64,
+    /// Thread-dimension dispatches whose arguments, read on the CPU, are GPU-written at the
+    /// op's point of the stream (counted in `gpu_dependent` too).
+    pub gpu_dependent_args: u64,
 }
 
 /// End of the "all guest memory" range a device-address writer is given (48-bit GPU VA).
@@ -138,6 +141,13 @@ pub struct OpResult {
     /// GPU-dependent ops: the walk's loads that overlap the GPU-written set (what a consumer
     /// that defers the op must bring back from the GPU before it resolves the op again).
     pub gpu_loads: Vec<psvi_ir::resolved::GuestRange>,
+    /// With [`ResolveStage::keep_walk`]: every load of the walk inside the GPU-page filter
+    /// (guest ranges, walk order), whether or not it overlapped the GPU-written set. A consumer
+    /// that defers ops judges the walk against its own, stream-ordered set with these.
+    pub loads: Vec<psvi_ir::resolved::GuestRange>,
+    /// With [`ResolveStage::keep_walk`]: the canonical ranges `(start, end)` this walk's writes
+    /// added to the GPU-written set ([`ResolveStage::dirty`]).
+    pub writes: Vec<(u64, u64)>,
 }
 
 /// Call programs linked live (serial).
@@ -264,6 +274,9 @@ pub struct ResolveStage<'p> {
     /// live-linked call programs) counts as writing all guest memory
     /// (`PSVI_RESOLVE_PT_WRITES=all` at construction; measurement of the conservative rule).
     pub pt_writes_everywhere: bool,
+    /// Results carry every load and every write of the walk ([`OpResult::loads`],
+    /// [`OpResult::writes`]); off by default (the deferred resolve of the live entry sets it).
+    pub keep_walk: bool,
     /// A CPU write to a page clears the page's GPU-written state (off by default since
     /// 2026-11-29; `PSVI_RESOLVE_CPU_CLEARS=1` at construction turns it on): a CPU write after
     /// the release does not order the GPU's writes before it, and page-level records cleared
@@ -328,6 +341,7 @@ impl<'p> ResolveStage<'p> {
             ov_settled: Default::default(),
             ov_trust: Default::default(),
             pt_writes_everywhere: std::env::var("PSVI_RESOLVE_PT_WRITES").as_deref() == Ok("all"),
+            keep_walk: false,
             windex: WriteIndex::default(),
             locals: Vec::new(),
         })
@@ -488,7 +502,10 @@ impl<'p> ResolveStage<'p> {
     /// op in the stream). On the live path these land in guest memory only when the batch
     /// completes, after resolve: for the zero-work and GPU-dependence decisions they are
     /// GPU-written like shader stores.
-    pub fn cp_wrote(&mut self, address: u64, bytes: u64) {
+    ///
+    /// Returns whether the range entered the GPU-written set (false: its data is known
+    /// through the overlay).
+    pub fn cp_wrote(&mut self, address: u64, bytes: u64) -> bool {
         if bytes != 0 {
             self.heap_changes
                 .push((address, address.saturating_add(bytes)));
@@ -506,7 +523,7 @@ impl<'p> ResolveStage<'p> {
             );
             if rest.is_empty() {
                 self.counters.cp_known += 1;
-                return;
+                return false;
             }
         }
         self.dirty.add(address, bytes);
@@ -519,6 +536,7 @@ impl<'p> ResolveStage<'p> {
             self.cpu_owned.remove(&c);
             p += 0x1000;
         }
+        true
     }
 
     /// A command-processor write whose bytes the caller's memory view ALREADY holds (applied
@@ -529,15 +547,17 @@ impl<'p> ResolveStage<'p> {
     /// GPU-written memory, or data the GPU produces (timestamps, query results), is
     /// GPU-written as with [`Self::cp_wrote`]. A view that does NOT hold the bytes (the live
     /// path: they land at completion) must keep using [`Self::cp_wrote`].
-    pub fn cp_wrote_applied(&mut self, address: u64, bytes: u64, data: CpData) {
+    ///
+    /// Returns `Some(true)` when the range entered the GPU-written set, `Some(false)` when it
+    /// left it, `None` when the set did not change.
+    pub fn cp_wrote_applied(&mut self, address: u64, bytes: u64, data: CpData) -> Option<bool> {
         let gpu = match data {
             CpData::Known => false,
             CpData::Gpu => true,
             CpData::Copy { src } => self.dirty.overlaps(src, bytes),
         };
         if gpu {
-            self.cp_wrote(address, bytes);
-            return;
+            return self.cp_wrote(address, bytes).then_some(true);
         }
         self.counters.cp_known += 1;
         if bytes != 0 {
@@ -555,6 +575,7 @@ impl<'p> ResolveStage<'p> {
             self.cpu_owned.remove(&c);
             p += 0x1000;
         }
+        Some(false)
     }
 
     /// Keep every snapshot (ignore the segments' retirement watermarks): for harnesses that
@@ -977,6 +998,7 @@ impl<'p> ResolveStage<'p> {
             &emits,
             &ix,
             aliases,
+            self.keep_walk,
             threads,
             out,
             results,
@@ -1111,9 +1133,15 @@ impl<'p> ResolveStage<'p> {
         let order = emits.len() as u32;
         if o.pt_write && self.pt_writes_everywhere {
             bw.push((0, PT_WILDCARD_END, order));
+            if self.keep_walk {
+                res.writes.push((0, PT_WILDCARD_END));
+            }
         }
         for &(a, n) in o.cwrites.get(&w.cwrites) {
             bw.push((a, a + n, order));
+            if self.keep_walk {
+                res.writes.push((a, a + n));
+            }
         }
         res.out = Some(order);
         emits.push(Emit {
@@ -1432,15 +1460,53 @@ impl<'p> ResolveStage<'p> {
                 false
             })
         };
-        let gpu_dependent = !self.dirty.is_empty()
-            && o.marks.get(&w.marks).iter().any(|m| {
-                m.loads
-                    .get(&w.loads)
-                    .iter()
-                    .any(|r| self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r))
-            });
+        // Thread-dimension arguments the walk took from the CPU copy
+        // (`cpu_reads_thread_dimension_args`: the op's kind no longer names them) are a load of
+        // the walk like any other: the renderer dispatches with the bytes guest memory holds, so
+        // GPU-written arguments make the op GPU-dependent (they were in no stage's load list).
+        let cpu_args = (o.indirect_args != 0 && o.args_from_cpu)
+            .then_some(psvi_ir::resolved::GuestRange {
+                address: o.indirect_args,
+                bytes: 12,
+            })
+            .filter(|r| in_gpu_pages(r));
+        let args_dirty = cpu_args.is_some_and(|r| self.dirty.overlaps(r.address, r.bytes));
+        if args_dirty {
+            self.counters.gpu_dependent_args += 1;
+        }
+        let gpu_dependent = args_dirty
+            || !self.dirty.is_empty()
+                && o.marks.get(&w.marks).iter().any(|m| {
+                    m.loads
+                        .get(&w.loads)
+                        .iter()
+                        .any(|r| self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r))
+                });
+        if self.keep_walk {
+            res.loads.extend(cpu_args);
+            for m in o.marks.get(&w.marks) {
+                res.loads
+                    .extend(m.loads.get(&w.loads).iter().filter(|r| in_gpu_pages(r)));
+                for r in m.writes.get(&w.writes) {
+                    let k = res.writes.len();
+                    GpuDirty::clipped_pieces(
+                        self.aliases.as_deref(),
+                        r.address,
+                        r.bytes,
+                        &self.cpu_only,
+                        &mut res.writes,
+                    );
+                    for p in &mut res.writes[k..] {
+                        p.1 += p.0;
+                    }
+                }
+            }
+        }
         if gpu_dependent {
             self.counters.gpu_dependent += 1;
+            if args_dirty {
+                res.gpu_loads.extend(cpu_args);
+            }
             for m in o.marks.get(&w.marks) {
                 for r in m.loads.get(&w.loads) {
                     if self.dirty.overlaps(r.address, r.bytes) && in_gpu_pages(r) {
@@ -1505,6 +1571,9 @@ impl<'p> ResolveStage<'p> {
                 self.cpu_owned.clear();
                 if self.pt_writes_everywhere {
                     self.dirty.add(0, PT_WILDCARD_END);
+                    if self.keep_walk {
+                        res.writes.push((0, PT_WILDCARD_END));
+                    }
                 }
             }
         }
@@ -1730,6 +1799,7 @@ fn output_phase(
     emits: &[Emit],
     ix: &WriteIndex,
     aliases: Option<&psvi_ir::alias::AliasMap>,
+    keep_walk: bool,
     threads: usize,
     out: &mut ResolvedSegment,
     results: &mut [OpResult],
@@ -1756,6 +1826,9 @@ fn output_phase(
                 &mut scratch,
                 Some(&mut r.gpu_loads),
             );
+            if keep_walk {
+                crate::post::walk_loads(v, o, &mut r.loads);
+            }
             n += u64::from(dep);
             crate::post::emit_op(dst, v, o, e, dep, generation, uploads_len);
         }

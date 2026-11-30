@@ -99,6 +99,13 @@ pub struct BindFacts {
     pub samplers: Vec<SamplerFact>,
     pub user_data_registers: Vec<u32>,
     pub rect: Vec<RectParam>,
+    /// Loop iterations one invocation can make at most (`fuel::invocation_bound`: 0 without
+    /// loops, `u64::MAX` uncapped); `None`: not known (hosts that build facts by hand).
+    #[serde(default)]
+    pub loop_bound: Option<u64>,
+    /// Threads per work group of a compute module (0: not known).
+    #[serde(default)]
+    pub local_size: u32,
 }
 
 impl BindFacts {

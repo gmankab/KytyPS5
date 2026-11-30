@@ -29,7 +29,7 @@ enum Source {
 /// Where plans come from, and what was loaded.
 pub struct Programs {
     store: Store,
-    recipes: Option<Recipes>,
+    recipes: Option<Arc<Recipes>>,
     pub profile: HostProfile,
     by_hash: HashMap<u64, Entry>,
     /// (program key hash, XXH3 of the serialized specialization) -> compiled module ids.
@@ -41,7 +41,7 @@ pub struct Programs {
     live: crate::live::Live,
     /// Program key hash -> its first usable recipe and (on first use) that recipe's
     /// translation: emits modules for specializations none of the compiled modules has.
-    recipe_progs: HashMap<u64, (u32, OnceLock<Option<RecipeProgram>>)>,
+    recipe_progs: HashMap<u64, (u32, Arc<RecipeCell>)>,
     /// GPU-side selection (off without a table): programs listed `variant` / `variant-partial`
     /// are translated with the table's flags and walked with the variant plan.
     variants: Option<crate::variant::VariantTable>,
@@ -91,6 +91,38 @@ impl FirstSight {
 
 /// A recipe's translation and its input (module emission for new specializations).
 type RecipeProgram = (psvi_shader::Program, crate::live::LiveInput);
+
+/// A recipe's translation, once made (`None` inside: it failed); background mode: queued on the
+/// translator pool first.
+#[derive(Default)]
+struct RecipeCell {
+    program: OnceLock<Option<RecipeProgram>>,
+    queued: std::sync::atomic::AtomicBool,
+}
+
+impl crate::live::ProgramSource for RecipeCell {
+    fn program(&self) -> Option<(&psvi_shader::Program, &crate::live::LiveInput)> {
+        self.program.get()?.as_ref().map(|(p, i)| (p, i))
+    }
+}
+
+/// Translates recipe `i` (and keeps the input its modules are emitted from).
+fn translate_recipe(rc: &Recipes, i: u32, profile: HostProfile) -> Option<RecipeProgram> {
+    let r = rc.get(i).ok()?;
+    let p = r.translate(profile).ok()?;
+    Some((
+        p,
+        crate::live::LiveInput {
+            code: r.code.to_vec(),
+            back_code: r.back_code.to_vec(),
+            input_info: r.input_info.to_vec(),
+            user_data: r.user_data.to_vec(),
+            user_data_base: r.user_data_base,
+            wave_size: r.wave_size,
+            flags: 0,
+        },
+    ))
+}
 
 // BuildStageStaticKey records the host compute subgroup in word 2, independently
 // of the guest wave size in word 1. Only use it when the stored programs agree.
@@ -387,7 +419,8 @@ impl Programs {
         }
         let recipes = files::locate_recipes(&sp)
             .ok()
-            .and_then(|p| Recipes::open(&p).ok());
+            .and_then(|p| Recipes::open(&p).ok())
+            .map(Arc::new);
         let mut modules = HashMap::default();
         let mut layouts = HashMap::default();
         let mut recipe_progs = HashMap::default();
@@ -410,7 +443,7 @@ impl Programs {
                 }
                 recipe_progs
                     .entry(r.key.packed_hash())
-                    .or_insert_with(|| (i, OnceLock::new()));
+                    .or_insert_with(|| (i, Arc::default()));
                 by_hash
                     .entry(r.key.packed_hash())
                     .or_insert_with(|| entry(r.key.clone(), Source::Recipe(i)));
@@ -453,6 +486,12 @@ impl Programs {
             fg_wait_ns: Default::default(),
             live_translate: std::env::var("PSVI_RESOLVE_LIVE_TRANSLATE").map_or(true, |v| v != "0"),
         })
+    }
+
+    /// Background live translation on `threads` translator threads (0: off, the default;
+    /// [`crate::live`]).
+    pub fn set_live_background(&mut self, threads: usize) {
+        self.live.set_background(threads);
     }
 
     /// Hands in a variant table (GPU-side selection; `None` = off, the default).
@@ -876,29 +915,39 @@ impl Programs {
             }
         }
         let id = if let Some((i, cell)) = self.recipe_progs.get(&key_hash) {
-            let rp = cell.get_or_init(|| {
+            if cell.program.get().is_none() {
                 let rc = self.recipes.as_ref()?;
-                let r = rc.get(*i).ok()?;
-                let p = r.translate(self.profile).ok()?;
-                Some((
-                    p,
-                    crate::live::LiveInput {
-                        code: r.code.to_vec(),
-                        back_code: r.back_code.to_vec(),
-                        input_info: r.input_info.to_vec(),
-                        user_data: r.user_data.to_vec(),
-                        user_data_base: r.user_data_base,
-                        wave_size: r.wave_size,
-                        flags: 0,
-                    },
-                ))
-            });
-            let (p, inp) = rp.as_ref()?;
+                if self.live.background() {
+                    // Background mode: the translator pool translates the recipe; not ready
+                    // until then.
+                    if !cell.queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let (rc, cell2, i) = (Arc::clone(rc), Arc::clone(cell), *i);
+                        let (profile, c) = (self.profile, self.live.counters_handle());
+                        let queued = self.live.spawn(Box::new(move || {
+                            let t = std::time::Instant::now();
+                            cell2
+                                .program
+                                .get_or_init(|| translate_recipe(&rc, i, profile));
+                            c.recipe_job_done(t.elapsed().as_nanos() as u64);
+                        }));
+                        if !queued {
+                            cell.program.get_or_init(|| None);
+                        }
+                    }
+                    if cell.program.get().is_none() {
+                        self.live.note_not_ready();
+                        return None;
+                    }
+                } else {
+                    cell.program
+                        .get_or_init(|| translate_recipe(rc, *i, self.profile));
+                }
+            }
+            cell.program.get()?.as_ref()?;
             self.live.module_of(
                 key_hash,
                 &k,
-                p,
-                inp,
+                cell,
                 specialization,
                 specialization_hash,
                 window,

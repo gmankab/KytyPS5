@@ -17,8 +17,10 @@ pub mod chain_slot;
 pub mod clear;
 pub mod device;
 pub mod faults;
+mod hang;
 pub mod heap;
 pub mod lower;
+pub mod producer;
 pub mod tex;
 
 use std::time::Instant;
@@ -28,9 +30,10 @@ use psvi_record::pipelines::PipelineSource;
 
 pub use device::{DeviceConfig, DeviceError, DeviceHalf, UnitReport, z16_stencil_format};
 pub use lower::{
-    GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn, PipelineDesc, PipelineRequests,
-    Refusal, RegFacts, Unit,
+    CarriedFrame, CarryStats, GpuDependentPolicy, LowerConfig, Lowering, ModuleSource, OpIn,
+    PipelineDesc, PipelineRequests, Refusal, RegFacts, TaintCarry, Unit,
 };
+pub use producer::{WaitBudget, WaitClass, WaitEnd, WaitMode, WaitStats};
 pub use assist::{Assist, GroupOutcome, NoAssist, TargetDecl};
 pub use heap::{HeapElementView, HeapHost, HeapKey};
 pub use tex::{NoSeeds, SeedImage, Seeds};

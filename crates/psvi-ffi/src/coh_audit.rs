@@ -275,7 +275,7 @@ pub struct CohAudit {
 }
 
 /// Guest window covered by the page table (lazily zeroed memory, only touched pages count).
-const WINDOW: Range<u64> = 0x2_0000_0000..0x40_0000_0000;
+pub(crate) const WINDOW: Range<u64> = 0x2_0000_0000..0x40_0000_0000;
 /// Audit arming budget per frame (mode 4).
 const ARM_BUDGET: u64 = 128 << 20;
 
