@@ -356,6 +356,10 @@ pub struct HeapDevice {
     pub host_images: u64,
     /// The upload staging buffer in system RAM ([`MemoryClass::UploadSystem`]).
     pub staging_system_ram: bool,
+    /// Images created in host memory (their bytes count in `host_bytes`).
+    pub(crate) host_resident: HashSet<usize>,
+    /// Images destroyed by [`Self::retire`] (cumulative).
+    pub retired_images: u64,
 }
 
 impl HeapDevice {
@@ -397,6 +401,39 @@ impl HeapDevice {
         r.map(|_| ())
     }
 
+    /// Drops the device objects of retired table images and views (tombstones: the slots stay,
+    /// view ids are positions). Destruction is deferred until submitted GPU work completed
+    /// ([`psvi_vk::Image`]'s drop). `images_made` / `views_made`: the table's sync marks; slots
+    /// not created yet are left to [`Self::sync_table`] (which skips released images).
+    /// Returns the bytes freed.
+    pub fn retire(&mut self, tex: &Textures, images: &[usize], views: &[usize]) -> u64 {
+        for &v in views {
+            if let Some(slot) = self.views.get_mut(v) {
+                *slot = None;
+            }
+        }
+        let mut freed = 0u64;
+        for &i in images {
+            let Some(img) = self.images.get_mut(i).and_then(Option::take) else {
+                continue;
+            };
+            self.failed.remove(&i);
+            self.retired_images += 1;
+            // A target's image is the renderer's (not counted here).
+            if matches!(tex.images.get(i).map(|t| &t.source), Some(TexSource::Target(_))) {
+                continue;
+            }
+            let b = img.memory_bytes();
+            if self.host_resident.remove(&i) {
+                self.host_bytes = self.host_bytes.saturating_sub(b);
+            } else {
+                self.vram_bytes = self.vram_bytes.saturating_sub(b);
+            }
+            freed += b;
+        }
+        freed
+    }
+
     /// [`Self::sync`] over any persistent table (the heap's, the texture cache): creates the
     /// images `[images_made..)` and views `[views_made..)`, uploads deferred contents (linear
     /// bytes are dropped once uploaded). Returns the first new view index.
@@ -415,6 +452,11 @@ impl HeapDevice {
         let first = *images_made;
         for i in first..tex.images.len() {
             let t = &tex.images[i];
+            if tex.is_released(i) {
+                // Retired before its first sync (no unit to run binds it): never created.
+                self.images.push(None);
+                continue;
+            }
             let img = match t.source {
                 TexSource::Target(ti) => target_image(ti),
                 _ => {
@@ -431,6 +473,7 @@ impl HeapDevice {
                     if host {
                         self.host_bytes += im.memory_bytes();
                         self.host_images += 1;
+                        self.host_resident.insert(i);
                     } else {
                         self.vram_bytes += im.memory_bytes();
                     }
@@ -587,6 +630,9 @@ impl HeapDevice {
         let mut bytes_total = 0u64;
         for (i, t) in texs.iter().enumerate().skip(first) {
             let Some(d) = &t.deferred else { continue };
+            if images.get(i).is_none_or(Option::is_none) {
+                continue;
+            }
             let mut parts: Vec<(Vec<u8>, Region)> = Vec::new();
             let mut linear_first = false;
             match d {

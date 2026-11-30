@@ -215,6 +215,30 @@ pub struct Textures {
     /// Frame table: surfaces whose image is a shared heap texture, (address, width, height) ->
     /// (shared slot, the heap image's shape). Kept across frames (the owner refreshes it).
     pub heap_shared: HashMap<(u64, u32, u32), (u32, TexImage)>,
+    /// Images [`Self::invalidate`] dropped from the identity maps: no lookup returns them again
+    /// (indices are never reused; the slots stay as tombstones).
+    retired: std::collections::HashSet<usize>,
+    /// Of `retired`: images handed to the device half for destruction ([`Self::release`]); a
+    /// table sync does not create them (any more).
+    released: std::collections::HashSet<usize>,
+}
+
+/// Images and views a [`Textures::invalidate`] retired (indices into the table).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    pub images: Vec<usize>,
+    pub views: Vec<usize>,
+}
+
+impl Retired {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.views.is_empty()
+    }
+    /// Moves `other`'s indices into `self`.
+    pub fn append(&mut self, other: &mut Retired) {
+        self.images.append(&mut other.images);
+        self.views.append(&mut other.views);
+    }
 }
 
 /// The depth format a depth-compare binding of a colour texture of `f` is held in: the
@@ -333,6 +357,8 @@ impl Textures {
         self.frozen = 0;
         self.frozen_storage.clear();
         self.surfaces.clear();
+        self.retired.clear();
+        self.released.clear();
     }
 
     fn view_for(
@@ -466,18 +492,65 @@ impl Textures {
     }
 
     /// Forgets the images whose guest bytes overlap `[lo, hi)` (their memory changed): the next
-    /// binding reads them again. The device objects stay until the table is dropped.
-    pub fn invalidate(&mut self, lo: u64, hi: u64) -> usize {
+    /// binding reads them again (into a new image of a new index). Returns the images retired
+    /// by this call and their views, each image once over the table's life (an image retired
+    /// earlier is not hit again). Ops prepared before the call may still bind them: the owner
+    /// destroys their device objects only after those ops' unit ([`Self::release`]).
+    pub fn invalidate(&mut self, lo: u64, hi: u64) -> Retired {
         let hit: std::collections::HashSet<usize> = self
             .images
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.address < hi && lo < t.address + t.bytes().max(1))
+            .filter(|(i, t)| {
+                !self.retired.contains(i) && t.address < hi && lo < t.address + t.bytes().max(1)
+            })
             .map(|(i, _)| i)
             .collect();
+        if hit.is_empty() {
+            return Retired::default();
+        }
         self.image_by_key.retain(|_, i| !hit.contains(i));
         self.view_by_key.retain(|k, _| !hit.contains(&k.0));
-        hit.len()
+        self.retired.extend(hit.iter().copied());
+        let mut images: Vec<usize> = hit.into_iter().collect();
+        images.sort_unstable();
+        let views = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| images.binary_search(&v.image).is_ok())
+            .map(|(i, _)| i)
+            .collect();
+        Retired { images, views }
+    }
+
+    /// Whether [`Self::invalidate`] retired image `i`.
+    pub fn is_retired(&self, i: usize) -> bool {
+        self.retired.contains(&i)
+    }
+
+    /// Whether image `i` was handed to the device half for destruction ([`Self::release`]).
+    pub fn is_released(&self, i: usize) -> bool {
+        self.released.contains(&i)
+    }
+
+    /// Images handed to the device half for destruction.
+    pub fn released_count(&self) -> usize {
+        self.released.len()
+    }
+
+    /// A retired image's device objects are destroyed now (no unit still to run binds it): its
+    /// host bytes go, and a later table sync does not create it. Returns false for an image
+    /// not retired or released already (nothing to do).
+    pub fn release(&mut self, i: usize) -> bool {
+        if !self.retired.contains(&i) || !self.released.insert(i) {
+            return false;
+        }
+        if let Some(t) = self.images.get_mut(i) {
+            t.regions = Vec::new();
+            t.deferred = None;
+        }
+        true
     }
 
     /// Materialises one image binding; returns the view index. `targets`: the renderer's
@@ -659,6 +732,8 @@ impl Textures {
             return;
         }
         self.images.truncate(n0);
+        self.retired.retain(|&i| i < n0);
+        self.released.retain(|&i| i < n0);
         let first_bad = self
             .views
             .iter()
@@ -742,8 +817,9 @@ impl Textures {
         // (cascades select slices through LAST_ARRAY): an earlier deferred image of the same
         // surface grows to the larger range.
         if defer
-            && let Some(i) = self.images.iter().position(|t| {
-                t.address == k.address
+            && let Some(i) = self.images.iter().enumerate().position(|(i, t)| {
+                !self.retired.contains(&i)
+                    && t.address == k.address
                     && t.extent[0] == k.width
                     && t.extent[1] == k.height
                     && t.aspect == aspect::COLOR
@@ -1181,5 +1257,104 @@ impl Textures {
         self.sampler_reduction.push(p.reduction);
         self.sampler_by_words.insert(key, i);
         i
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Guest memory of zeros.
+    pub(crate) struct Zeros;
+    impl GuestRead for Zeros {
+        fn read(&self, _addr: u64, out: &mut [u8]) -> bool {
+            out.fill(0);
+            true
+        }
+    }
+
+    /// A linear R8G8B8A8 2D T# of one level (psvi-cache's test layout).
+    pub(crate) fn req(address: u64, w: u32, h: u32) -> ImageReq {
+        let b = address >> 8;
+        let (w1, h1) = (w - 1, h - 1);
+        ImageReq {
+            desc: 0,
+            tsharp: [
+                b as u32,
+                ((b >> 32) as u32 & 0xFF) | (56 << 20) | ((w1 & 3) << 30),
+                (w1 >> 2) | (h1 << 14),
+                0xFAC | (9 << 28),
+                0,
+                0,
+                0,
+                0,
+            ],
+            dword_count: 8,
+            storage: false,
+            mip: 0,
+            resource: Default::default(),
+        }
+    }
+
+    fn cache() -> (Textures, Arena) {
+        let t = Textures {
+            linear: true,
+            ..Textures::default()
+        };
+        (t, Arena::new(256))
+    }
+
+    fn bind(t: &mut Textures, a: &mut Arena, r: &ImageReq) -> usize {
+        t.image(r, a, &Zeros, &[], &[], &NoSeeds).expect("texture")
+    }
+
+    /// Invalidation returns the images over the range and their views, once; lookups never
+    /// return a retired image; a new binding makes a new image of a new index.
+    #[test]
+    fn invalidate_retires_once_and_rebinds_new_index() {
+        let (mut t, mut a) = cache();
+        let (ra, rb) = (req(0x10_0000, 40, 10), req(0x20_0000, 40, 10));
+        let va = bind(&mut t, &mut a, &ra);
+        let vb = bind(&mut t, &mut a, &rb);
+        assert_eq!(bind(&mut t, &mut a, &ra), va, "hit");
+        let ia = t.views[va].image;
+        // Outside both images: nothing.
+        assert!(t.invalidate(0x30_0000, 0x30_1000).is_empty());
+        let r = t.invalidate(0x10_0010, 0x10_0020);
+        assert_eq!(r.images, vec![ia]);
+        assert_eq!(r.views, vec![va]);
+        assert!(t.is_retired(ia) && !t.is_released(ia));
+        // Retired once: the same range again hits nothing.
+        assert!(t.invalidate(0x10_0000, 0x10_1000).is_empty());
+        // Re-created at a new index; the other image is untouched.
+        let va2 = bind(&mut t, &mut a, &ra);
+        let ia2 = t.views[va2].image;
+        assert_ne!(ia2, ia);
+        assert_ne!(va2, va);
+        assert!(!t.is_retired(ia2));
+        assert_eq!(bind(&mut t, &mut a, &ra), va2);
+        assert_eq!(bind(&mut t, &mut a, &rb), vb);
+        // Invalidated and re-created again (same frame): only the second image retires now.
+        let r2 = t.invalidate(0x10_0000, 0x10_0004);
+        assert_eq!(r2.images, vec![ia2]);
+        assert_eq!(r2.views, vec![va2]);
+        assert_eq!(t.images.len(), 3, "tombstones keep their slots");
+    }
+
+    /// Release frees a retired image's host bytes once and only for retired images.
+    #[test]
+    fn release_only_retired_images_once() {
+        let (mut t, mut a) = cache();
+        let r = req(0x10_0000, 40, 10);
+        let v = bind(&mut t, &mut a, &r);
+        let i = t.views[v].image;
+        assert!(matches!(t.images[i].deferred, Some(Deferred::Linear(_))));
+        assert!(!t.release(i), "not retired");
+        t.invalidate(0x10_0000, 0x10_0001);
+        assert!(t.release(i));
+        assert!(!t.release(i), "released already");
+        assert!(t.is_released(i));
+        assert!(t.images[i].deferred.is_none() && t.images[i].regions.is_empty());
+        assert_eq!(t.released_count(), 1);
     }
 }
