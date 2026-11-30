@@ -420,6 +420,7 @@ pub fn lower_gpu_selected_buffers(program: &mut IrProgram) -> usize {
                     match &mut inst.op {
                         IrOp::BufferStore { buffer, .. }
                         | IrOp::BufferAtomic { buffer, .. }
+                        | IrOp::BufferAtomic64 { buffer, .. }
                         | IrOp::BufferStoreFormat { buffer, .. }
                         | IrOp::BufferStoreSubword { buffer, .. }
                         | IrOp::BufferStride { buffer } => {

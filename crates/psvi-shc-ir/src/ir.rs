@@ -551,6 +551,16 @@ pub enum IrOp {
         value: ValueId,
         compare: Option<ValueId>,
     },
+    // a 64-bit buffer atomic (BUFFER_ATOMIC_*_X2): byte-granular address, the value is a VGPR
+    // pair, the old qword comes back as a Vec2U32 (low dword first)
+    // (BufferAtomicIAdd64/UMin64/And64, Memory.cpp:484-509)
+    BufferAtomic64 {
+        buffer: BufferId,
+        byte_offset: ValueId,
+        op: AtomicOp,
+        value_lo: ValueId,
+        value_hi: ValueId,
+    },
 
     // Raw 64-bit device-address access (v0: page-table helper; v1: direct PhysicalStorageBuffer)
     DeviceAddrLoad {
@@ -1048,6 +1058,11 @@ impl IrOp {
                 if let Some(c) = *compare {
                     f(c);
                 }
+            }
+            Self::BufferAtomic64 { byte_offset, value_lo, value_hi, .. } => {
+                f(*byte_offset);
+                f(*value_lo);
+                f(*value_hi);
             }
             Self::DeviceAddrLoadSubword { addr_lo, addr_hi, .. } => {
                 f(*addr_lo);

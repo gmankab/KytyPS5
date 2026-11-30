@@ -283,6 +283,7 @@ pub fn apply(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u32, 
                 IrOp::BufferLoad { buffer, .. }
                 | IrOp::BufferStore { buffer, .. }
                 | IrOp::BufferAtomic { buffer, .. }
+                | IrOp::BufferAtomic64 { buffer, .. }
                 | IrOp::BufferLoadFormat { buffer, .. }
                 | IrOp::BufferStoreFormat { buffer, .. }
                 | IrOp::BufferStoreSubword { buffer, .. }

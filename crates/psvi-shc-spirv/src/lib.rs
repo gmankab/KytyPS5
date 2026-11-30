@@ -469,6 +469,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             if let IrOp::BufferLoad { buffer, .. }
             | IrOp::BufferStore { buffer, .. }
             | IrOp::BufferAtomic { buffer, .. }
+            | IrOp::BufferAtomic64 { buffer, .. }
             | IrOp::BufferLoadFormat { buffer, .. }
             | IrOp::BufferStoreFormat { buffer, .. }
             | IrOp::BufferStoreSubword { buffer, .. }
@@ -636,6 +637,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     // Buffer descriptor variable(s)
     let buf_count = n_buf;
     let mut var_buffers_array: Option<u32> = None;
+    let mut var_buffers_array64: Option<u32> = None;
+    let mut ty_ptr_ssbo_u64: u32 = 0;
     let mut var_v1_buffers: Vec<u32> = Vec::new();
     if buf_count > 0 {
         descriptor_counts[KIND_BUFFERS as usize] = buf_count;
@@ -697,6 +700,16 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     }
                     if bits == 32 {
                         var_buffers_array = Some(var);
+                    }
+                    if bits == 64 {
+                        var_buffers_array64 = Some(var);
+                        let p64 = b.alloc_id();
+                        SpirvBuilder::emit_into(
+                            &mut b.types_globals,
+                            op::TYPE_POINTER,
+                            &[p64, storage::STORAGE_BUFFER, ty_u64],
+                        );
+                        ty_ptr_ssbo_u64 = p64;
                     }
                 }
             }
@@ -2285,6 +2298,84 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
                     cur_label = merge_l;
                     r
+                }
+                IrOp::BufferAtomic64 { buffer, byte_offset, op: atomic_op, value_lo, value_hi } if profile.layout == LayoutVersion::V0 => {
+                    // EmitBufferAtomic64 (spirvEmitterMemory.cpp:2408-2447): the byte address
+                    // selects a qword of the buffer's u64 view; the value is the VGPR pair,
+                    // the old qword returns as a pair (low dword first)
+                    let bi_ = buffer.0 as usize;
+                    let di_ = buf_desc.get(bi_).copied().unwrap_or(u32::MAX) as usize; // SHCBIND: descriptor element
+                    let (Some(var), Some(&off), Some(&len)) = (var_buffers_array64, buf_off.get(di_), buf_len.get(di_)) else {
+                        gaps.insert("64-bit buffer atomic without a buffer binding".into());
+                        let pair = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, pair, c0, c0]);
+                        val_map.insert(inst.id, pair);
+                        continue;
+                    };
+                    let spv_op = match atomic_op {
+                        AtomicOp::Add => op::ATOMIC_I_ADD,
+                        AtomicOp::UMin => op::ATOMIC_U_MIN,
+                        AtomicOp::And => op::ATOMIC_AND,
+                        _ => return Err(SafeReason::SpirvEmit(format!("64-bit buffer atomic {atomic_op:?} has no lowering"))),
+                    };
+                    // the byte address plus the descriptor prefix, saturating on wrap like the
+                    // 32-bit path, then the qword index
+                    let xa = get(*byte_offset, &val_map);
+                    let sum = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, sum, xa, off]);
+                    let ge = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_GREATER_THAN_EQUAL, &[ty_bool, ge, sum, off]);
+                    let cmax = get_const_u32(&mut b, &mut u32_consts, u32::MAX);
+                    let addr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, addr, ge, sum, cmax]);
+                    let c3 = get_const_u32(&mut b, &mut u32_consts, 3);
+                    let elem = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, elem, addr, c3]);
+                    let c1k = get_const_u32(&mut b, &mut u32_consts, 1);
+                    let len_q = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, len_q, len, c1k]);
+                    let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
+                    let inb = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len_q]);
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, inb);
+                    let ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u64, ptr, var, c_buf, c0, elem]);
+                    let pack = |b: &mut SpirvBuilder, lo: u32, hi: u32| -> u32 {
+                        let lo64 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, lo]);
+                        let hi64 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, hi]);
+                        let sh = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, sh, hi64, c32]);
+                        let packed = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, packed, lo64, sh]);
+                        packed
+                    };
+                    let val64 = pack(&mut b, get(*value_lo, &val_map), get(*value_hi, &val_map));
+                    let v = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u64, v, ptr, c1, c0, val64]);
+                    // same trailing barrier as the 32-bit path (EmitAtomicMemoryBarrier,
+                    // spirvEmitterMemoryHelpers.cpp:829-842)
+                    let fsem = get_const_u32(&mut b, &mut u32_consts, 0x48);
+                    SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    let z64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_u64, z64, 0, 0]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u64, r, v, then_l, z64, pre]);
+                    cur_label = merge_l;
+                    // the old qword back as a Vec2U32 (index 0 = low dword)
+                    let lo = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, lo, r]);
+                    let hi_sh = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u64, hi_sh, r, c32]);
+                    let hi = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u32, hi, hi_sh]);
+                    let pair = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, pair, lo, hi]);
+                    pair
                 }
                 IrOp::BufferLoadFormat { buffer, byte_address, components, typed_format, data_bits, component_count } if profile.layout == LayoutVersion::V0 => {
                     let n = u32::from((*components).clamp(1, 4));
@@ -4760,6 +4851,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             IrOp::BufferStore { .. }
                                 | IrOp::BufferStoreFormat { .. }
                                 | IrOp::BufferAtomic { .. }
+                                | IrOp::BufferAtomic64 { .. }
                                 | IrOp::DeviceAddrStore { .. }
                                 | IrOp::ImageStore { .. }
                                 | IrOp::ImageAtomic { .. }

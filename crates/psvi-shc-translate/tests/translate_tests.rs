@@ -1104,3 +1104,57 @@ fn ds_mskor_translates_to_masked_or() {
     let n = ops.iter().filter(|o| matches!(o, IrOp::SharedAtomic { op: AtomicOp::MaskedOr, compare: Some(_), .. })).count();
     assert_eq!(n, 1, "one masked-or with the mask in the compare slot");
 }
+
+#[test]
+fn buffer_atomic64_x2_translate() {
+    use psvi_shc_decode::{Instruction, Opcode, Operand, OperandKind, Program};
+    use psvi_shc_ir::AtomicOp;
+    let op = |kind: OperandKind, reg: u32| {
+        let mut o = Operand::default();
+        o.kind = kind;
+        o.reg = reg;
+        o
+    };
+    let vgpr = |r: u32| op(OperandKind::Vgpr, r);
+    let sgpr = |r: u32| op(OperandKind::Sgpr, r);
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let run = |mut i: Instruction| {
+        i.pc = 0;
+        let program = Program { instructions: vec![i, end.clone()], ..Program::default() };
+        translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Compute, shader_hash: 0xabcd, run_optimizations: false, ..TranslateConfig::default() },
+        )
+    };
+    for (opcode, want) in [
+        (Opcode::BufferAtomicAddX2, AtomicOp::Add),
+        (Opcode::BufferAtomicUminX2, AtomicOp::UMin),
+        (Opcode::BufferAtomicAndX2, AtomicOp::And),
+    ] {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.dst = vgpr(4);
+        i.src1 = sgpr(8);
+        i.glc = true;
+        let ir = run(i).expect("x2 atomic translates");
+        let atomics = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|x| if let IrOp::BufferAtomic64 { op, .. } = x.op { Some(op) } else { None })
+            .collect::<Vec<_>>();
+        assert_eq!(atomics, vec![want], "{opcode:?}");
+        assert!(ir.resources.uses_int64_atomics, "{opcode:?}: the u64 buffer view is needed");
+        // glc: the old qword is written back as a pair of extracts
+        let extracts = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|x| matches!(x.op, IrOp::ExtractElement { .. }))
+            .count();
+        assert!(extracts >= 2, "{opcode:?}: the result pair is extracted, got {extracts}");
+    }
+}

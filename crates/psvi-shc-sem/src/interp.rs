@@ -768,6 +768,40 @@ impl<'a> Wave<'a> {
                 }
                 out
             }
+            IrOp::BufferAtomic64 { buffer, byte_offset, op: aop, value_lo, value_hi } => {
+                // the qword at the byte address is atomically updated; the result is the old
+                // pair as Val::V(2, ..) for ExtractElement (low dword first)
+                let (base, size) = self.buffer_range(buffer.0).map_err(Trap)?;
+                let off = self.get(byte_offset)?.clone();
+                let vlo = self.get(value_lo)?.clone();
+                let vhi = self.get(value_hi)?.clone();
+                let mut out = vec![Val::V(2, [0, 0, 0, 0]); lanes];
+                for l in 0..lanes {
+                    if !active(l) || !self.lane_active(l) {
+                        continue;
+                    }
+                    let byte = u64::from(off[l].u().map_err(|r| Trap(format!("buffer atomic64 at an undefined offset ({r})")))?);
+                    // past the bound range the emitter skips the atomic and returns 0
+                    if byte + 8 > size {
+                        continue;
+                    }
+                    let old_lo = self.env.mem.read_u32(base + byte).unwrap_or(0);
+                    let old_hi = self.env.mem.read_u32(base + byte + 4).unwrap_or(0);
+                    let old = (u64::from(old_hi) << 32) | u64::from(old_lo);
+                    let val = (u64::from(vhi[l].u().unwrap_or(0)) << 32) | u64::from(vlo[l].u().unwrap_or(0));
+                    let new = match aop {
+                        psvi_shc_ir::AtomicOp::Add => old.wrapping_add(val),
+                        psvi_shc_ir::AtomicOp::UMin => old.min(val),
+                        psvi_shc_ir::AtomicOp::And => old & val,
+                        _ => old,
+                    };
+                    self.env.mem.write_u32(base + byte, new as u32);
+                    self.env.mem.write_u32(base + byte + 4, (new >> 32) as u32);
+                    self.writes.push(Write { space: Space::Buffer, lane: l, addr: base + byte, value: new as u32 });
+                    out[l] = Val::V(2, [old as u32, (old >> 32) as u32, 0, 0]);
+                }
+                out
+            }
             // a flattened-SRT word: the walker's read of the slot's address (48-bit, as scalar
             // reads address memory)
             IrOp::SrtRead { slot } => {
