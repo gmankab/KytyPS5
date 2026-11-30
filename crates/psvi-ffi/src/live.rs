@@ -2731,9 +2731,19 @@ impl<'s> LiveRender<'s> {
         // are known from.
         for id in unknown.into_inner() {
             if self.facts_unknown_logged.len() < 24 && self.facts_unknown_logged.insert(id) {
+                let sb = w
+                    .stages
+                    .get(&seg.stages)
+                    .iter()
+                    .find(|sb| sb.module.module_id == Some(id));
                 self.log.line(&format!(
-                    "PSVI-RENDER: no facts for module {id:#018x}: {}",
-                    self.resolve.programs().facts_origin(id)
+                    "PSVI-RENDER: no facts for module {id:#018x}: {} call_link={:#x} call_state={}",
+                    self.resolve.programs().facts_origin(id),
+                    sb.map_or(0, |sb| sb.call_link),
+                    match self.calls.state.get(&id) {
+                        None => "none".to_string(),
+                        Some(s) => format!("{s:?}"),
+                    }
                 ));
             }
         }
