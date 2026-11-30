@@ -402,6 +402,19 @@ pub fn convert_cases() -> Vec<Case> {
         let lane = |s: u32| m::f32_to_f16_rte(b(f(m::f16_to_f32(i[0] >> s)) * f(m::f16_to_f32(i[1] >> s))));
         lane(0) | (lane(16) << 16)
     }));
+    // inline float constants read as 16-bit sources are f16-encoded before OP_SEL picks a lane
+    // (Read16LaneBits, Translate.cpp:546-556): 1.0 is 0x3c00 in the low word, 0 in the high word
+    let ic = "frontend/translate/Translate.cpp:546-556 (inline float at 16-bit width)";
+    let h = |x: u32| f(m::f16_to_f32(x & 0xffff));
+    let pk = |lo: f32, hi: f32| m::f32_to_f16_rte(b(lo)) | (m::f32_to_f16_rte(b(hi)) << 16);
+    // default op_sel_hi [1,1]: the high lane reads the constant's high word (0.0)
+    v.extend(cv("v_pk_add_f16 inline 1.0", "VPkAddF16", ic, "v_pk_add_f16 v10, v1, 1.0", &[1], 10, &[hh], 1, Cmp::Exact, &|i, _| pk(h(i[0]) + 1.0, h(i[0] >> 16) + 0.0)));
+    // op_sel_hi:[1,0]: the high lane of src1 reads the low word too (0.5 on both lanes)
+    v.extend(cv("v_pk_mul_f16 inline 0.5 op_sel_hi", "VPkMulF16", ic, "v_pk_mul_f16 v10, v1, 0.5 op_sel_hi:[1,0]", &[1], 10, &[hh], 1, Cmp::Exact, &|i, _| pk(h(i[0]) * 0.5, h(i[0] >> 16) * 0.5)));
+    // a non-packed f16 source: 2.0 is 0x4000 (the f32 bits' low word would be 0.0)
+    v.extend(cv("v_cvt_f32_f16 inline 2.0", "VCvtF32F16", ic, "v_cvt_f32_f16 v10, 2.0", &[1], 10, &[hh], 1, Cmp::Exact, &|_, _| 2.0f32.to_bits()));
+    // a 16-bit integer lane read of an inline float: v_pack_b32_f16 keeps the f16 bits 0x3c00
+    v.extend(cv("v_pack_b32_f16 inline 1.0", "VPackB32F16", ic, "v_pack_b32_f16 v10, 1.0, v1", &[1], 10, &[hh], 1, Cmp::Exact, &|i, _| 0x3c00 | (i[0] << 16)));
     v.extend(cv("v_pk_add_i16", "VPkAddI16", "frontend/translate/Integer.cpp:53-62 (PackedInteger16Binary)", "v_pk_add_i16 v10, v1, v2", &[1, 2], 10, &[IE, IE], 2, Cmp::Exact, &|i, _| {
         let lane = |s: u32| (i[0] >> s).wrapping_add(i[1] >> s) & 0xffff;
         lane(0) | (lane(16) << 16)
