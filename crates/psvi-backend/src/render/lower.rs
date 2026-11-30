@@ -61,6 +61,12 @@ pub const CACHE_VIEW0: u32 = 1 << 18;
 /// Module facts by module id (the host loads them from its shader store).
 pub trait ModuleSource {
     fn facts(&self, module_id: u64) -> Option<Arc<BindFacts>>;
+    /// Where the module's loop trip count comes from, when it is a flattened-SRT word
+    /// ([`psvi_pipeline::trip::srt_trip`]); hosts that do not read the SPIR-V say `None` and
+    /// the loop budget charges the cap.
+    fn loop_trip(&self, _module_id: u64) -> Option<psvi_pipeline::trip::SrtTrip> {
+        None
+    }
 }
 
 /// Environment: the loop budget of one unit in loop iterations (`0` = off).
@@ -1035,6 +1041,8 @@ pub struct Lowering {
     pub loop_budget_refused: u64,
     pub loop_budget_capped: u64,
     pub loop_budget_alone: u64,
+    /// Stages whose loop budget came from a flattened-SRT trip count ([`ModuleSource::loop_trip`]).
+    pub loop_budget_srt_bounded: u64,
     /// Every stage binds the loop report buffer (`psvi_pipeline::fuel::report_enabled` when
     /// the lowering was made: the layouts carry the binding then).
     pub loop_report: bool,
@@ -1405,6 +1413,7 @@ impl Lowering {
             loop_budget_refused: 0,
             loop_budget_capped: 0,
             loop_budget_alone: 0,
+            loop_budget_srt_bounded: 0,
             loop_report: psvi_pipeline::fuel::report_enabled(),
             mesh_dump: false,
             guard_caps: psvi_record::guard::UnitCaps::default(),
@@ -2731,9 +2740,21 @@ impl Lowering {
             stage_ids[usize::from(sb.slot.min(3))] = mid;
             let m = modules.facts(mid).ok_or(Refusal::NoFacts(mid))?;
             loop_bound = loop_bound.max(m.loop_bound.unwrap_or(UNKNOWN_LOOP_BOUND));
-            budget_bound = budget_bound.max(loop_budget_bound(&m));
-            local_size = local_size.max(m.local_size);
             let view = StageView::of(seg, sb);
+            // A trip count in the flattened SRT bounds the loop with the words bound here.
+            let stage_budget = loop_budget_bound(&m);
+            let stage_budget = match modules
+                .loop_trip(mid)
+                .and_then(|t| t.bound(view.flat_srt))
+            {
+                Some(b) if b < stage_budget && m.loop_bound != Some(0) => {
+                    self.loop_budget_srt_bounded += 1;
+                    b
+                }
+                _ => stage_budget,
+            };
+            budget_bound = budget_bound.max(stage_budget);
+            local_size = local_size.max(m.local_size);
             if m.is_mesh() && w.state.and_then(|s| s.mesh_launch).is_none() {
                 return Err(Refusal::NoMeshLaunch);
             }
@@ -3140,8 +3161,8 @@ impl Lowering {
             let group = u64::from(if local_size == 0 { 1024 } else { local_size });
             let over = |what: String| {
                 Refusal::Lower(format!(
-                    "loop budget: {what} x {budget_bound} loop iterations per invocation is over {limit} per op ({LOOP_BUDGET_ENV}={}, {LOOP_CEILING_ENV}={})",
-                    self.loop_budget, self.loop_ceiling
+                    "loop budget: {what} x {budget_bound} loop iterations per invocation is over {limit} per op ({LOOP_BUDGET_ENV}={}, {LOOP_CEILING_ENV}={}; module {:016x}, {group} threads per group)",
+                    self.loop_budget, self.loop_ceiling, stage_ids[0]
                 ))
             };
             if let Some(g) = p.guard.as_mut() {
@@ -6107,6 +6128,56 @@ mod tests {
         // 262,144 and 131,072 invocations, one cap of 65,536 loop iterations each.
         run(1024);
         run(512);
+    }
+
+    /// A module whose loop runs `srt[2] - 1` times ([`psvi_pipeline::trip::srt_trip`]).
+    struct SrtLoopFacts;
+    impl ModuleSource for SrtLoopFacts {
+        fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+            let mut f = (*Facts.facts(id)?).clone();
+            f.loop_bound = Some(65_536);
+            f.local_size = 32;
+            Some(Arc::new(f))
+        }
+        fn loop_trip(&self, _: u64) -> Option<psvi_pipeline::trip::SrtTrip> {
+            Some(psvi_pipeline::trip::SrtTrip::Srt {
+                word: 2,
+                addend: -1,
+                signed: true,
+            })
+        }
+    }
+
+    /// The world's loop-budget root (gold-1b op 5016): 57,600 groups x 32 threads x one cap of
+    /// 65,536 is over the ceiling; its loop trip count is a flattened-SRT word, so the words
+    /// bound here charge `N + 1` per invocation instead. Without the word the cap stays.
+    #[test]
+    fn loop_budget_reads_a_flattened_srt_trip_count() {
+        let reqs = Reqs::default();
+        let (mut s, _) = dispatch_segment(false, false);
+        let op = Op::Dispatch(DispatchRecord {
+            packet: 0x10,
+            kind: DispatchKind::Direct { x: 57_600, y: 1, z: 1 },
+            initiator: 0,
+            snapshot: SnapshotId(1),
+            user_data: Default::default(),
+        });
+        let start = s.words.len();
+        s.words.extend_from_slice(&[0, 0, 33]);
+        s.stages[0].flat_srt = Span32::new(start as u32, 3);
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let r = l.push(&op_in(&s, &op), &Mem, &SrtLoopFacts, &reqs, &super::super::NoSeeds);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(l.pending_cost(), 57_600 * 32 * 33);
+        assert_eq!((l.loop_budget_srt_bounded, l.loop_budget_refused), (1, 0));
+        // No word 2 in the bound SRT: one cap per invocation, over the ceiling.
+        s.stages[0].flat_srt = Span32::new(start as u32, 2);
+        let mut l = Lowering::new(LowerConfig::default());
+        l.begin_frame(0);
+        let r = l.push(&op_in(&s, &op), &Mem, &SrtLoopFacts, &reqs, &super::super::NoSeeds);
+        assert!(r.is_err());
+        assert_eq!((l.loop_budget_srt_bounded, l.loop_budget_refused), (0, 1));
     }
 
     /// The loop report: every stage of an op binds the unit's report buffer at the stage's

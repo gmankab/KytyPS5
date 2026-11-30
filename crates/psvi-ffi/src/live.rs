@@ -166,6 +166,8 @@ struct StoreFacts<'s> {
     extra: RefCell<HashMap<u64, Arc<BindFacts>>>,
     /// Stored modules that need host data PSVI does not write yet (why).
     unsupported: RefCell<HashMap<u64, &'static str>>,
+    /// Stored modules whose loop trip count is a flattened-SRT word (read with their facts).
+    trips: RefCell<HashMap<u64, psvi_pipeline::trip::SrtTrip>>,
 }
 
 /// Why a module cannot run on PSVI's binding path yet: ray-query modules read the
@@ -199,11 +201,19 @@ impl ModuleSource for StoreFacts<'_> {
                 if let Some(why) = m.info().ok().as_ref().and_then(unsupported_module) {
                     self.unsupported.borrow_mut().insert(id, why);
                 }
+                if let Some(t) = psvi_pipeline::trip::srt_trip(m.spirv()) {
+                    self.trips.borrow_mut().insert(id, t);
+                }
                 facts_of(id, &m)
             })
             .map(Arc::new);
         self.cache.borrow_mut().insert(id, f.clone());
         f
+    }
+
+    fn loop_trip(&self, id: u64) -> Option<psvi_pipeline::trip::SrtTrip> {
+        // Read with the facts (lowering asks for the facts first).
+        self.trips.borrow().get(&id).copied()
     }
 }
 
@@ -1788,6 +1798,7 @@ impl<'s> LiveRender<'s> {
                 cache: RefCell::new(HashMap::new()),
                 extra: RefCell::new(HashMap::new()),
                 unsupported: RefCell::new(HashMap::new()),
+                trips: RefCell::new(HashMap::new()),
             },
             pipes,
             resolved: ResolvedSegment::default(),
@@ -2859,20 +2870,23 @@ impl<'s> LiveRender<'s> {
             self.note_writes(seg, op, false);
             return;
         }
-        // Live translation (resolve): modules resolve emitted for programs the store lacks or
-        // for known programs under a new specialization are served to the store compiler by id
-        // (like call programs); a failed module refuses the op.
-        if let Err(why) = self.serve_live_modules(seg, &w) {
-            let _ = self.renderer.lower.refuse_host(&inp, why);
-            self.note_writes(seg, op, false);
-            return;
-        }
         // Producer waits (PSVI_RENDER_PIPELINE_WAIT): an op whose loss outlives the frame waits
         // for its pipeline (and call-program module) here, bounded by the wait budget; the scan
         // thread lowers ops in stream order, so no later op overtakes a waiting one.
         let class = psvi_backend::render::producer::classify(seg, op, sop, regs.prim_type);
         let wait = self.pipes.op_wait(class, u64::from(op.id.frame));
         self.pipes.begin_op(wait);
+        // Live translation (resolve): modules resolve emitted for programs the store lacks or
+        // for known programs under a new specialization are served to the store compiler by id
+        // (like call programs); a failed module refuses the op, and a waiting op waits for a
+        // module still being checked (spirv-val) as for a call-program module.
+        if let Err(why) = self.serve_live_modules_waiting(seg, &w, wait) {
+            self.pipes.end_op();
+            self.log_pipe_notes();
+            let _ = self.renderer.lower.refuse_host(&inp, why);
+            self.note_writes(seg, op, false);
+            return;
+        }
         // Call programs are linked and compiled live by the reference, never stored: emitted
         // here (feature call-link-emit); the op is refused while its module is being emitted
         // unless it waits (above).
@@ -3306,6 +3320,38 @@ impl<'s> LiveRender<'s> {
                         Some(s) => format!("{s:?}"),
                     }
                 ));
+            }
+        }
+    }
+
+    /// [`Self::serve_live_modules`]; an op that waits (`wait`) waits for modules still being
+    /// checked until its deadline, counted with the call-program waits.
+    fn serve_live_modules_waiting(&mut self, seg: &ResolvedSegment, w: &ShaderWork, wait: OpWait) -> Result<(), String> {
+        let t = Instant::now();
+        let mut waited = false;
+        loop {
+            match self.serve_live_modules(seg, w) {
+                Err(why) if why.ends_with(crate::callprog::LIVE_PENDING) => match wait {
+                    OpWait::Until(deadline) if Instant::now() < deadline => {
+                        waited = true;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    OpWait::Until(_) => {
+                        self.pipes.note_call_wait(WaitEnd::TimedOut(t.elapsed()));
+                        return Err(why);
+                    }
+                    OpWait::Spent => {
+                        self.pipes.note_call_wait(WaitEnd::NoBudget);
+                        return Err(why);
+                    }
+                    OpWait::No => return Err(why),
+                },
+                r => {
+                    if waited {
+                        self.pipes.note_call_wait(WaitEnd::Waited(t.elapsed()));
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -5239,12 +5285,13 @@ impl RenderSide for LiveRender<'_> {
             // half the budget rendered at the end of their unit.
             let lw = &self.renderer.lower;
             format!(
-                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={}",
+                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} srt_bounded={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={}",
                 lw.loop_budget,
                 lw.loop_ceiling,
                 lw.loop_budget_refused,
                 lw.loop_budget_capped,
                 lw.loop_budget_alone,
+                lw.loop_budget_srt_bounded,
                 lw.stats.dims_over_cap,
                 lw.stats.dims_over_cap_upstream,
                 lw.stats.dims_from_gpu,
@@ -5312,7 +5359,7 @@ impl RenderSide for LiveRender<'_> {
             let l = self.resolve.programs().live().stats();
             format!(
                 "{line} | resolve stages={} no_program={} live_programs={} live_new_spec={} live_emit_none={} \
-                 | xlate programs={} translated={} call={} failed={} emitted={} emit_failed={} store_probes={} queued={} finished={} not_ready={} translate_ms={:.0} translate_max_ms={:.0} emit_ms={:.0} emit_max_ms={:.0}",
+                 | xlate programs={} translated={} call={} failed={} emitted={} emit_failed={} store_probes={} queued={} finished={} not_ready={} translate_ms={:.0} translate_max_ms={:.0} emit_ms={:.0} emit_max_ms={:.0} inline={} inline_ms={:.0} inline_refused={}",
                 c.stages,
                 c.no_program,
                 c.live_programs,
@@ -5332,6 +5379,9 @@ impl RenderSide for LiveRender<'_> {
                 l.translate_max_ns as f64 / 1e6,
                 l.emit_ns as f64 / 1e6,
                 l.emit_max_ns as f64 / 1e6,
+                l.inline_runs,
+                l.inline_ns as f64 / 1e6,
+                l.inline_refused,
             )
         };
         let line = {

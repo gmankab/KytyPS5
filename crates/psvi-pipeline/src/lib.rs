@@ -30,6 +30,7 @@ pub mod layout;
 pub mod mesh_outputs;
 pub mod rect_list;
 pub mod task;
+pub mod trip;
 pub mod vk;
 
 pub use ash;
