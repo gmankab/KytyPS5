@@ -1222,6 +1222,12 @@ impl Translator<'_> {
                 [self.const_u32(bits as u32), self.const_u32((bits >> 32) as u32)]
             }
             OperandKind::LiteralConstant => [self.const_u32(op.value), self.zero_u32],
+            // a VGPR pair's high word is the next register (ReadU32Pair, Translate.cpp:486-488)
+            OperandKind::Vgpr => [self.read_vgpr(op.reg), self.read_vgpr(op.reg + 1)],
+            // each aperture limit is its base plus 0xffffffff, with the aperture's high word
+            // (ReadU32Pair, Translate.cpp:470-476; ShaderDecoder.h:14-15)
+            OperandKind::SharedBase | OperandKind::SharedLimit => [self.read_u32(op), self.const_u32(0x8000_0000)],
+            OperandKind::PrivateBase | OperandKind::PrivateLimit => [self.read_u32(op), self.const_u32(0x7000_0000)],
             _ => [self.read_u32(op), self.zero_u32],
         }
     }
@@ -1977,6 +1983,7 @@ impl Translator<'_> {
             }
             OperandKind::M0 => self.m0,
             OperandKind::Null => self.zero_u32,
+            OperandKind::SharedLimit | OperandKind::PrivateLimit => self.const_u32(u32::MAX),
             OperandKind::Scc => {
                 let one = self.const_u32(1);
                 self.ir.emit(
