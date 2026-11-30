@@ -1484,6 +1484,8 @@ struct FaultBench {
     verbose: bool,
     /// Pages appended to the file by this run.
     new_pages: usize,
+    /// Without a file or `--page-faults`: faulted pages seen at the pass ends (zeros read).
+    unseen: usize,
 }
 
 impl FaultBench {
@@ -1495,6 +1497,15 @@ impl FaultBench {
     /// and with a file remembers the new pages (entered into the arena for the units after this).
     fn step(&mut self, r: &mut Renderer<'_>, mem: &dyn GuestRead, label: &str) -> Result<(), String> {
         if !self.on() {
+            // Without `--fault-pages` the reads stay zeros: say so instead of comparing a run
+            // whose ops silently read zeros (pass 34's op 2674 built degenerate boxes that way).
+            if let Some(f) = r.take_page_faults().filter(|f| !f.is_empty()) {
+                self.unseen += f.pages.len();
+                println!(
+                    "  page faults {label}: {} guest pages read by device address had no page-table entry (the shaders read zeros); results are not final: run with --fault-pages FILE",
+                    f.pages.len()
+                );
+            }
             return Ok(());
         }
         let Some(f) = r.take_page_faults() else {
@@ -2040,9 +2051,11 @@ fn main() -> ExitCode {
             for sb in w.stages.get(&seg.stages) {
                 let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
                 let hex = |v: &[u32]| v.iter().take(32).map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" ");
+                let rm = oracle.ops.get(ord as usize).map_or(0, |o| o.slots[usize::from(sb.slot.min(3))].module_id);
                 println!(
-                    "  op-info {ord}: slot {} flat SRT (run data {}) ours [{}] reference [{}]",
+                    "  op-info {ord}: slot {} module {:016x} (reference {rm:016x}) flat SRT (run data {}) ours [{}] reference [{}]",
                     sb.slot,
+                    sb.module.module_id.unwrap_or(0),
                     po.run_data,
                     hex(seg.words.get(a..a + n).unwrap_or(&[])),
                     srt_all.get(&(ord, u32::from(sb.slot))).map_or("-".into(), |r| hex(&r.flat))
@@ -2553,6 +2566,7 @@ fn main() -> ExitCode {
             file: arg("--fault-pages").map(PathBuf::from),
             verbose: flag("--page-faults"),
             new_pages: 0,
+            unseen: 0,
         };
         if let Some(file) = &fault_bench.file {
             let pages: Vec<u64> = std::fs::read_to_string(file)
@@ -4133,6 +4147,12 @@ fn main() -> ExitCode {
             let v = c.queue().timeline().last_submitted();
             let _ = c.queue().wait(v, Some(std::time::Duration::from_secs(20)));
             let _ = c.queue().timeline().collect();
+        }
+        if fault_bench.unseen > 0 {
+            println!(
+                "PAGE FAULTS: {} guest pages read as zeros (no --fault-pages FILE): the comparisons above are not final",
+                fault_bench.unseen
+            );
         }
         if fault_bench.new_pages > 0 {
             return Err(format!(
