@@ -3591,12 +3591,13 @@ impl RenderSide for LiveRender<'_> {
                         // readers must not see the merged extent before the bytes moved over.
                         reserved = true;
                         let mut ranges = Vec::new();
-                        // Ops refused before they bind anything get no arena place (deferred
-                        // resolve re-resolves GPU-dependent walks and reserves the new walk's
-                        // ranges at its turn, so there they keep their place).
-                        let defer = self.cfg.defer;
+                        // Ops refused before they bind anything get no arena place. Under
+                        // deferred resolve a GPU-dependent op gets its place at its turn instead,
+                        // from the walk it is lowered with (a re-resolved walk below, or the first
+                        // walk when it was judged valid): its first walk's V#s were read from
+                        // memory the GPU had not written yet and can name gigabytes.
                         for o in &resolved.ops {
-                            if !defer && self.renderer.lower.refused_up_front(o) {
+                            if self.renderer.lower.refused_up_front(o) {
                                 continue;
                             }
                             if let Some(w) = o.kind.shader_work() {
@@ -3705,6 +3706,19 @@ impl RenderSide for LiveRender<'_> {
                                     // whatever resolve's flag (set against the writes of the
                                     // whole segment's first walks) says.
                                     let mut first = *op;
+                                    if self.cfg.defer
+                                        && self.renderer.lower.refused_up_front(op)
+                                        && let Some(w) = op.kind.shader_work()
+                                    {
+                                        // Left out of the segment's reservation: its place now.
+                                        let mut ranges = Vec::new();
+                                        psvi_backend::render::Lowering::bound_ranges(&resolved, w, &mut ranges);
+                                        if self.renderer.lower.reserve_would_retire(&ranges) {
+                                            self.stats.arena_merge_flushes += 1;
+                                            self.submit("arena extent merge");
+                                        }
+                                        self.renderer.lower.reserve_ranges(&mut ranges, &rd);
+                                    }
                                     if self.cfg.defer
                                         && let ResolvedKind::Draw(w) | ResolvedKind::Dispatch(w) = &mut first.kind
                                     {
