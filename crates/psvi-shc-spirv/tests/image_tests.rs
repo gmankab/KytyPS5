@@ -268,3 +268,39 @@ fn heap_images_get_no_set0_declaration() {
     assert!(!declarations(&m.spirv).contains_key(&native_binding(Stage::Compute, 15)));
     assert!(m.gaps.iter().any(|g| g.contains("heap")));
 }
+
+/// A pixel shader that reads a smooth per-vertex input (BaryCoordKHR weights, a float vec3) and
+/// builds float vec3 image coordinates declares the float vec3 type once: SPIR-V forbids
+/// duplicate non-aggregate type declarations (spirv-val: "Duplicate non-aggregate type
+/// declarations are not allowed. Opcode: TypeVector").
+#[test]
+fn barycentric_input_and_vec3_coords_share_one_vector_type() {
+    use psvi_shc_ir::pixel::PixelInputInfo;
+    let mut ir = program(Stage::Pixel);
+    // input 0 smooth and input 1 flat at location 5: both per-vertex (as in
+    // per_vertex_pixel_inputs_interpolate_from_barycoords)
+    let mut b = vec![0u8; 232];
+    b[0..4].copy_from_slice(&5u32.to_le_bytes());
+    b[4..8].copy_from_slice(&(5u32 | 0x400).to_le_bytes());
+    b[128..132].copy_from_slice(&2u32.to_le_bytes());
+    b[168..172].copy_from_slice(&0xfu32.to_le_bytes());
+    b[172] = 0xe4;
+    ir.pixel = Some(PixelInputInfo::parse(&b).unwrap());
+    let bb = psvi_shc_ir::BlockId(0);
+    ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::LoadInputAttr { location: 0, component: 1 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    spirv_val(&m.spirv, "pixel-bary-vec3");
+    // every OpTypeVector (23) declares a distinct (component type, count)
+    let w = &m.spirv;
+    let mut seen: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut i = 5;
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        if w[i] & 0xffff == 23 {
+            let prev = seen.insert((w[i + 2], w[i + 3]), w[i + 1]);
+            assert!(prev.is_none(), "vector type ({}, {}) declared twice: %{} and %{}", w[i + 2], w[i + 3], prev.unwrap(), w[i + 1]);
+        }
+        i += n.max(1);
+    }
+}

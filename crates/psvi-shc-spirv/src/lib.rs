@@ -1360,8 +1360,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             })
         });
         if reads_smooth_pv {
-            let ty_v3f32 = b.alloc_id();
-            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v3f32, ty_f32, 3]);
+            // through the type cache: image coordinates may need the same float vec3 later, and
+            // SPIR-V forbids declaring a non-aggregate type twice
+            let ty_v3f32 = imgs.types.get(&mut b, op::TYPE_VECTOR, &[ty_f32, 3]);
             let ty_ptr = imgs.types.get(&mut b, op::TYPE_POINTER, &[storage::INPUT, ty_v3f32]);
             let v = b.alloc_id();
             SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr, v, storage::INPUT]);
