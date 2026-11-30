@@ -91,6 +91,11 @@ pub struct Features {
     pub attachment_feedback_loop_dynamic_state: bool,
     pub maintenance5: bool,
     pub maintenance8: bool,
+    /// `VK_KHR_acceleration_structure` accelerationStructure (with deferred host operations).
+    /// Opt-in: enabled only with `DeviceOptions::ray_query`, together with [`Self::ray_query`].
+    pub acceleration_structure: bool,
+    /// `VK_KHR_ray_query` rayQuery (ray-query modules). Opt-in like `acceleration_structure`.
+    pub ray_query: bool,
 }
 
 /// One entry of the feature table.
@@ -388,6 +393,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         false,
         "translated SPIR-V parity with the renderer"
     ),
+    spec!(
+        acceleration_structure,
+        false,
+        "host BVH mirrors for ray-query modules (opt-in)"
+    ),
+    spec!(ray_query, false, "ray-query modules (opt-in)"),
 ];
 
 /// Limits the wrapper and its guards use.
@@ -563,6 +574,8 @@ pub fn to_enable_with(available: &Features, opts: &crate::context::DeviceOptions
     e.robust_buffer_access = e.robust_buffer_access2;
     e.robust_image_access2 &= opts.robust_image_access2;
     e.swapchain &= opts.surfaces != crate::context::SurfaceSupport::None;
+    e.acceleration_structure &= opts.ray_query;
+    e.ray_query &= opts.ray_query;
     e
 }
 
@@ -577,6 +590,7 @@ pub(crate) const EXT_ROBUSTNESS2: &CStr = c"VK_EXT_robustness2";
 pub(crate) const EXT_PIPELINE_EXEC: &CStr = c"VK_KHR_pipeline_executable_properties";
 pub(crate) const EXT_SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
 pub(crate) const EXT_MESH_SHADER: &CStr = c"VK_EXT_mesh_shader";
+pub(crate) const EXT_DEFERRED_HOST_OPS: &CStr = c"VK_KHR_deferred_host_operations";
 
 /// Raw probe result of one physical device.
 pub(crate) struct Probe {
@@ -775,6 +789,12 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
             on("attachment_feedback_loop_dynamic_state");
         available.maintenance5 = on("maintenance5");
         available.maintenance8 = on("maintenance8");
+        // both or neither, and only with deferred host operations (a dependency of
+        // VK_KHR_acceleration_structure)
+        let deferred = extensions.iter().any(|e| e == "VK_KHR_deferred_host_operations");
+        let rt = deferred && on("acceleration_structure") && on("ray_query");
+        available.acceleration_structure = rt;
+        available.ray_query = rt;
         let mem = instance.get_physical_device_memory_properties(pd);
         let heaps: Vec<HeapInfo> = mem
             .memory_heaps_as_slice()

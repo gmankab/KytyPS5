@@ -77,6 +77,10 @@ pub struct DeviceOptions {
     /// Debug object names and command labels. `None`: on with validation or in debug builds,
     /// off otherwise, so release recording pays nothing for them.
     pub debug_markers: Option<bool>,
+    /// Enable `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` (with deferred host
+    /// operations) when the device offers all three; off by default. Ray-query modules and the
+    /// BVH mirror of the GPU test harness need it.
+    pub ray_query: bool,
 }
 
 /// Live memory budget of one heap.
@@ -231,6 +235,7 @@ pub struct DeviceShared {
     pub(crate) swapchain_fn: Option<ash::khr::swapchain::Device>,
     pub(crate) exec_fn: Option<ash::khr::pipeline_executable_properties::Device>,
     pub(crate) mesh_fn: Option<ash::ext::mesh_shader::Device>,
+    pub(crate) accel_fn: Option<ash::khr::acceleration_structure::Device>,
     pub(crate) instance_extensions: Vec<String>,
     pub(crate) allocator: ManuallyDrop<Mutex<gpu_allocator::vulkan::Allocator>>,
     pub(crate) caps: Capabilities,
@@ -811,7 +816,10 @@ fn finish(
         .queue_priorities(&prio)];
     let mut ext_blocks = Vec::new();
     let ext_idx =
-        crate::extfeat::enable_blocks(&probe.ext_features, &mut ext_blocks, &mut dev_exts);
+        crate::extfeat::enable_blocks(&probe.ext_features, &mut ext_blocks, &mut dev_exts, en.ray_query);
+    if en.acceleration_structure {
+        dev_exts.push(caps::EXT_DEFERRED_HOST_OPS.as_ptr());
+    }
     let mut dci = vk::DeviceCreateInfo::default()
         .queue_create_infos(&qci)
         .enabled_extension_names(&dev_exts)
@@ -861,6 +869,9 @@ fn finish(
     let mesh_fn = en
         .mesh_shader
         .then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+    let accel_fn = en
+        .acceleration_structure
+        .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
     let allocator =
         gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
             instance: instance.clone(),
@@ -904,6 +915,7 @@ fn finish(
         swapchain_fn,
         exec_fn,
         mesh_fn,
+        accel_fn,
         instance_extensions,
         allocator: ManuallyDrop::new(Mutex::new(allocator)),
         caps,
@@ -971,6 +983,12 @@ impl Context {
     #[must_use]
     pub fn mesh_shader(&self) -> Option<&ash::ext::mesh_shader::Device> {
         self.shared.mesh_fn.as_ref()
+    }
+
+    /// The acceleration-structure extension functions (`None` unless `DeviceOptions::ray_query`
+    /// was set and the device offers acceleration structures and ray queries).
+    pub fn acceleration_structure(&self) -> Option<&ash::khr::acceleration_structure::Device> {
+        self.shared.accel_fn.as_ref()
     }
 
     /// The selected physical device.

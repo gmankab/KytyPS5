@@ -1,0 +1,33 @@
+#version 460
+// psvi-vk accel test: four rays along -z against one non-opaque triangle in a TLAS. Every
+// candidate is confirmed in the shader (the BVH mirror's geometry is not opaque either).
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 4) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out {
+    uint code[4];
+    float t[4];
+};
+layout(push_constant) uniform P {
+    uint64_t tlas;
+    Out dst;
+} p;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    // rays 0..2 cross the triangle (-1,-1,0) (1,-1,0) (0,1,0) moved to z = -1; ray 3 misses
+    vec2 xy = i == 0u ? vec2(0.0, 0.0) : i == 1u ? vec2(0.0, -0.5) : i == 2u ? vec2(0.2, 0.2) : vec2(5.0, 0.0);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(p.tlas), gl_RayFlagsNoneEXT, 0xffu,
+                          vec3(xy, 5.0), 0.0, vec3(0.0, 0.0, -1.0), 100.0);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    bool hit = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
+    p.dst.code[i] = hit ? 1u + uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) * 16u
+                              + uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) * 256u
+                        : 0u;
+    p.dst.t[i] = hit ? rayQueryGetIntersectionTEXT(q, true) : -1.0;
+}
