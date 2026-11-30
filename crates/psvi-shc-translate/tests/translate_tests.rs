@@ -1104,3 +1104,91 @@ fn ds_mskor_translates_to_masked_or() {
     let n = ops.iter().filter(|o| matches!(o, IrOp::SharedAtomic { op: AtomicOp::MaskedOr, compare: Some(_), .. })).count();
     assert_eq!(n, 1, "one masked-or with the mask in the compare slot");
 }
+
+/// shc-cmp-consts: V_CMP_F/V_CMP_T integer compares are constants and do not read their
+/// sources at all (Vector.cpp:27-35, :79-87; EmitCompareConstant, Compare.cpp:14-18). This
+/// covers the non-X 32-bit forms and the I64 forms; the already-supported X/U64 forms are
+/// regression coverage for the same rule.
+#[test]
+fn integer_constant_compares_lower_without_reading_sources() {
+    use psvi_shc_decode::{Family, Instruction, Opcode, Operand, OperandKind, Program};
+
+    let sgpr = |r: u32| {
+        let mut o = Operand::default();
+        o.kind = OperandKind::Sgpr;
+        o.reg = r;
+        o
+    };
+    let vcc = || {
+        let mut o = Operand::default();
+        o.kind = OperandKind::VccLo;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = Family::Vopc;
+        i.dst = vcc();
+        i.src0 = sgpr(20);
+        i.src1 = sgpr(22);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = Family::Sopp;
+    end.pc = 0x100;
+
+    for (opcode, want) in [
+        (Opcode::VCmpFI32, false),
+        (Opcode::VCmpTI32, true),
+        (Opcode::VCmpFU32, false),
+        (Opcode::VCmpTU32, true),
+        (Opcode::VCmpFI64, false),
+        (Opcode::VCmpTI64, true),
+        (Opcode::VCmpxFI32, false),
+        (Opcode::VCmpxTI32, true),
+        (Opcode::VCmpxFU32, false),
+        (Opcode::VCmpxTU32, true),
+        (Opcode::VCmpFU64, false),
+        (Opcode::VCmpTU64, true),
+        (Opcode::VCmpxFI64, false),
+        (Opcode::VCmpxTI64, true),
+        (Opcode::VCmpxFU64, false),
+        (Opcode::VCmpxTU64, true),
+    ] {
+        let program = Program { instructions: vec![inst(opcode, 0), end.clone()], ..Program::default() };
+        let ir = translate_program(
+            &program,
+            &TranslateConfig { stage: Stage::Vertex, shader_hash: 0xc0de, run_optimizations: false, ..TranslateConfig::default() },
+        )
+        .unwrap_or_else(|e| panic!("{opcode:?}: constant compare must translate: {e:?}"));
+        assert!(
+            !ir.resources.user_data_used.iter().any(|r| (20..=23).contains(r)),
+            "{opcode:?}: constant compare read its source registers: {:?}",
+            ir.resources.user_data_used
+        );
+        let const_id = |value: bool| {
+            ir.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .find_map(|i| matches!(i.op, IrOp::ConstBool(x) if x == value).then_some(i.id))
+                .expect("boolean constant")
+        };
+        let true_id = const_id(true);
+        let false_id = const_id(false);
+        let active = ir.blocks.iter().flat_map(|b| b.insts.iter()).filter_map(|i| match i.op {
+            IrOp::BoolAnd(a, b) => Some((a, b)),
+            _ => None,
+        });
+        let expected = if want {
+            (true_id, true_id)
+        } else {
+            (true_id, false_id)
+        };
+        assert!(
+            active.into_iter().any(|x| x == expected),
+            "{opcode:?}: incoming EXEC and the constant {want} must form the result mask"
+        );
+    }
+}
