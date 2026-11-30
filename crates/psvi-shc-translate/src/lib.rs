@@ -1162,6 +1162,13 @@ impl Translator<'_> {
         [lo, hi]
     }
 
+    /// The ballot word of a per-lane Boolean for the calling lane's 32-lane half
+    /// (reference EmitPermuteU32's ballot_word: ballot(p)[lane >> 5]).
+    fn ballot_half_word(&mut self, b: ValueId, upper: ValueId) -> ValueId {
+        let [lo, hi] = self.ballot_words(b);
+        self.u32_op(IrOp::Select { cond: upper, if_true: hi, if_false: lo })
+    }
+
     /// Mask words of a VALU mask result (reference `VectorMask`, Translate.cpp:127-134: pixel
     /// words exclude helper lanes by AND with the EXEC words).
     fn vector_mask(&mut self, b: ValueId) -> [ValueId; 2] {
@@ -3363,6 +3370,44 @@ impl Translator<'_> {
                 let shuffled = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SubgroupShuffle(val, lane));
                 let active = self.source_lane_active(lane);
                 let r = self.u32_op(IrOp::Select { cond: active, if_true: shuffled, if_false: self.zero_u32 });
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
+            Opcode::DsPermuteB32 => {
+                // DS_PERMUTE_B32: each lane reads src1 from the unique active lane whose
+                // (address >> 2) & 31 equals this lane's index in its 32-lane half; 0 if none
+                // (reference EmitPermuteU32, spirvEmitterMemory.cpp:2400-2444)
+                self.ir.resources.uses_subgroup_ops = true;
+                let val = self.read_u32(&inst.src1);
+                let a0 = self.read_u32(&inst.src0);
+                let coff = self.const_u32(inst.offset);
+                let address = self.u32_op(IrOp::IAdd(a0, coff));
+                let lane = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetSubgroupLocalInvocationId);
+                let c32 = self.const_u32(32);
+                let upper = self.bool_u(IrOp::CmpGeU(lane, c32));
+                let zero = self.zero_u32;
+                let exec = self.exec;
+                let mut writers = self.ballot_half_word(exec, upper);
+                for bit in 0..5u32 {
+                    let cba = self.const_u32(1u32 << (bit + 2));
+                    let address_bit = self.u32_op(IrOp::BitAnd(address, cba));
+                    let pred = self.bool_u(IrOp::CmpNe(address_bit, zero));
+                    let mask = self.ballot_half_word(pred, upper);
+                    let cbl = self.const_u32(1u32 << bit);
+                    let lane_bit = self.u32_op(IrOp::BitAnd(lane, cbl));
+                    let nb = self.bool_u(IrOp::CmpNe(lane_bit, zero));
+                    let notmask = self.u32_op(IrOp::BitNot(mask));
+                    let selected = self.u32_op(IrOp::Select { cond: nb, if_true: mask, if_false: notmask });
+                    writers = self.u32_op(IrOp::BitAnd(writers, selected));
+                }
+                let active = self.bool_u(IrOp::CmpNe(writers, zero));
+                let not31 = self.const_u32(!31u32);
+                let base = self.u32_op(IrOp::BitAnd(lane, not31));
+                let msb = self.u32_op(IrOp::FindUMsb(writers));
+                let srcmsb = self.u32_op(IrOp::BitOr(base, msb));
+                let source = self.u32_op(IrOp::Select { cond: active, if_true: srcmsb, if_false: lane });
+                let shuffled = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SubgroupShuffle(val, source));
+                let r = self.u32_op(IrOp::Select { cond: active, if_true: shuffled, if_false: zero });
                 self.write_operand(&inst.dst, r);
                 Ok(())
             }
