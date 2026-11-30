@@ -907,6 +907,100 @@ pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<
 
 // ---------------------------------------------------------------- the live renderer
 
+/// CPU time of the live render thread's steps (ns, cumulative), finer than resolve / lower /
+/// flush. The `lower_*` fields partition `LiveStats::lower_ns`: each step's time excludes the
+/// units submitted inside it, which count once, in `lower_submit` (and also in `flush_ns`, as
+/// before: lower and flush overlap by exactly `lower_submit`); what no step covers is the rest.
+/// `cpu_writes`, `calls_early` and `upfront` run between resolve and lower and were in no phase.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct StepNs {
+    /// apply_cpu_writes before resolve.
+    pub cpu_writes: u64,
+    /// request_calls_early / request_upfront after resolve.
+    pub calls_early: u64,
+    pub upfront: u64,
+    /// learn_module_facts and the deferred-resolve writer sets of the segment.
+    pub lower_facts: u64,
+    /// The frame change: write-back, toggles, begin_frame, fault frame start, bookkeeping.
+    pub lower_frame_change: u64,
+    /// The segment's arena reservation before its first op.
+    pub lower_reserve: u64,
+    /// Deferred resolve: judging an op at its turn (re-resolves included).
+    pub lower_settle: u64,
+    /// lower_op (with a newer walk's reservation) for every op that renders.
+    pub lower_op: u64,
+    /// Ops refused at their turn (deferred resolve).
+    pub lower_refuse: u64,
+    /// Command-processor writes in the stream (applied or logged).
+    pub lower_cp_write: u64,
+    /// Flips in the stream.
+    pub lower_flip: u64,
+    /// Units submitted from inside lower (frame change, extent merges, full units).
+    pub lower_submit: u64,
+    /// Inside submit, outside flush_ns: the VRAM headroom check and the present after it.
+    pub submit_vram_check: u64,
+    pub submit_present: u64,
+    /// Set while lower runs: submits then add to `lower_submit`.
+    #[serde(skip)]
+    pub in_lower: bool,
+}
+
+impl StepNs {
+    /// The `lower_*` steps other than `lower_submit`.
+    fn lower_parts(&self) -> [(&'static str, u64); 8] {
+        [
+            ("facts", self.lower_facts),
+            ("frame_change", self.lower_frame_change),
+            ("reserve", self.lower_reserve),
+            ("settle", self.lower_settle),
+            ("op", self.lower_op),
+            ("refuse", self.lower_refuse),
+            ("cp_write", self.lower_cp_write),
+            ("flip", self.lower_flip),
+        ]
+    }
+}
+
+/// The PSVI-STEPS line: ms per flip of every step between two snapshots. `lower_ns` is the
+/// lower phase's time over the interval; `rest` is the part of it no step covers.
+fn steps_line(now_s: f64, cur: &StepNs, last: &StepNs, lower_ns: u64, flips: f64) -> String {
+    let ms = |ns: u64| ns as f64 / 1e6 / flips;
+    let parts = cur.lower_parts();
+    let before = last.lower_parts();
+    let mut covered = cur.lower_submit - last.lower_submit;
+    let mut out = format!(
+        "PSVI-STEPS t={now_s:.1} ms/flip cpu_writes={:.2} calls_early={:.2} upfront={:.2} | lower",
+        ms(cur.cpu_writes - last.cpu_writes),
+        ms(cur.calls_early - last.calls_early),
+        ms(cur.upfront - last.upfront),
+    );
+    for ((name, now), (_, then)) in parts.iter().zip(before.iter()) {
+        covered += now - then;
+        out.push_str(&format!(" {name}={:.2}", ms(now - then)));
+    }
+    out.push_str(&format!(
+        " submit={:.2} rest={:.2} | submit vram_check={:.2} present={:.2}",
+        ms(cur.lower_submit - last.lower_submit),
+        ms(lower_ns.saturating_sub(covered)),
+        ms(cur.submit_vram_check - last.submit_vram_check),
+        ms(cur.submit_present - last.submit_present),
+    ));
+    out
+}
+
+/// Runs `$body` and adds its time to `$self.stats.steps.$field`, less the units submitted
+/// inside it (those count in `lower_submit`).
+macro_rules! step {
+    ($self:ident . $field:ident, $body:expr) => {{
+        let t0 = Instant::now();
+        let n0 = $self.stats.steps.lower_submit;
+        let r = $body;
+        let nested = $self.stats.steps.lower_submit - n0;
+        $self.stats.steps.$field += (t0.elapsed().as_nanos() as u64).saturating_sub(nested);
+        r
+    }};
+}
+
 /// Counters of the live path (cumulative).
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct LiveStats {
@@ -932,6 +1026,8 @@ pub struct LiveStats {
     pub resolve_ns: u64,
     pub lower_ns: u64,
     pub flush_ns: u64,
+    /// The steps inside and around those phases (PSVI-STEPS line).
+    pub steps: StepNs,
     pub vram_max_mib: u64,
     /// Times device-local use went over the VRAM headroom fraction and came back under it
     /// before a pause (fewer than VRAM_STOP_CHECKS submits in a row).
@@ -2696,13 +2792,24 @@ impl<'s> LiveRender<'s> {
     }
 
     fn submit(&mut self, label: &str) {
+        let t = Instant::now();
+        self.submit_unit(label);
+        if self.stats.steps.in_lower {
+            self.stats.steps.lower_submit += t.elapsed().as_nanos() as u64;
+        }
+    }
+
+    fn submit_unit(&mut self, label: &str) {
         if self.stopped.is_some() {
             return;
         }
         if self.renderer.pending() == 0 && self.pending_flip.is_none() {
             return;
         }
-        if !self.vram_check(label) {
+        let tv = Instant::now();
+        let room = self.vram_check(label);
+        self.stats.steps.submit_vram_check += tv.elapsed().as_nanos() as u64;
+        if !room {
             return;
         }
         let t = Instant::now();
@@ -2803,6 +2910,7 @@ impl<'s> LiveRender<'s> {
                         }
                     }
                 }
+                let tp = Instant::now();
                 if let Some(pf) = self.pending_flip.take() {
                     if pf.gpu.is_some() && rep.present_slot_target == Some(pf.target) {
                         self.present_gpu(pf);
@@ -2820,6 +2928,7 @@ impl<'s> LiveRender<'s> {
                             .note_cpu(t.elapsed() + Duration::from_nanos(rep.readback_ns));
                     }
                 }
+                self.stats.steps.submit_present += tp.elapsed().as_nanos() as u64;
             }
             Ok(None) => {
                 self.pending_flip = None;
@@ -4758,7 +4867,7 @@ impl RenderSide for LiveRender<'_> {
         let rd = LiveRead { mem: &mem, seq };
         if !barrier_only {
             crate::diag::phase(crate::diag::CPU_WRITES);
-            self.apply_cpu_writes(seq);
+            step!(self.cpu_writes, self.apply_cpu_writes(seq));
         }
         let mut resolved = std::mem::take(&mut self.resolved);
         let first_index = self.op_index;
@@ -4812,13 +4921,18 @@ impl RenderSide for LiveRender<'_> {
         }
         if !barrier_only {
             // Call programs of every op, refused/deferred ones included, emit from now on.
-            self.request_calls_early(&rd, scan, &resolved);
+            step!(
+                self.calls_early,
+                self.request_calls_early(&rd, scan, &resolved)
+            );
         }
         if !barrier_only && self.pipes.mode != WaitMode::Off {
             // Every pipeline of the segment compiles from now on, in parallel.
-            self.request_upfront(scan, &resolved);
+            step!(self.upfront, self.request_upfront(scan, &resolved));
         }
         let t = Instant::now();
+        self.stats.steps.in_lower = true;
+        let tf = Instant::now();
         let mut wk = 0usize;
         let mut alts: Vec<Alt> = Vec::new();
         let mut newest: Newest = HashMap::new();
@@ -4852,6 +4966,8 @@ impl RenderSide for LiveRender<'_> {
                 }
             }
         }
+        // Includes building `later` above (nothing in it submits).
+        self.stats.steps.lower_facts += tf.elapsed().as_nanos() as u64;
         let mut reserved = false;
         for op in &resolved.ops {
             match op.kind {
@@ -4875,6 +4991,7 @@ impl RenderSide for LiveRender<'_> {
                         _ => continue,
                     };
                     crate::diag::phase(crate::diag::FRAME_CHANGE);
+                    let (tb, nb) = (Instant::now(), self.stats.steps.lower_submit);
                     if self.frame != Some(op.id.frame) {
                         if self.renderer.pending() > 0 {
                             let label = format!("frame change to {}", op.id.frame);
@@ -4916,6 +5033,9 @@ impl RenderSide for LiveRender<'_> {
                         self.cp_log.drain(..cl.min(self.cp_log.len()));
                         self.cp_mark = (0, 0);
                     }
+                    let (tr, nr) = (Instant::now(), self.stats.steps.lower_submit);
+                    self.stats.steps.lower_frame_change +=
+                        ((tr - tb).as_nanos() as u64).saturating_sub(nr - nb);
                     crate::diag::phase(crate::diag::RESERVE);
                     if !reserved {
                         // The segment's buffer ranges mapped into the arena's extents before
@@ -4943,6 +5063,8 @@ impl RenderSide for LiveRender<'_> {
                         }
                         self.renderer.lower.reserve_ranges(&mut ranges, &rd);
                     }
+                    self.stats.steps.lower_reserve += (tr.elapsed().as_nanos() as u64)
+                        .saturating_sub(self.stats.steps.lower_submit - nr);
                     crate::diag::phase(crate::diag::OP);
                     let s = op.id.op;
                     self.last_noted = None;
@@ -4957,23 +5079,31 @@ impl RenderSide for LiveRender<'_> {
                         || self.seg_late
                         || !self.seg_changed.is_empty()
                     {
-                        self.settle(
-                            &rd,
-                            scan,
-                            first_index,
-                            s,
-                            &resolved,
-                            op,
-                            &walk0,
-                            &later,
-                            &mut alts,
-                            &mut newest,
+                        step!(
+                            self.lower_settle,
+                            self.settle(
+                                &rd,
+                                scan,
+                                first_index,
+                                s,
+                                &resolved,
+                                op,
+                                &walk0,
+                                &later,
+                                &mut alts,
+                                &mut newest,
+                            )
                         )
                     } else {
                         Ok(Settled::AsIs)
                     };
                     // The walk the lowering gets: the first pass, or the newest re-resolve.
                     let used = newest.get(&s).copied().flatten();
+                    let (tm, nm, refused_turn) = (
+                        Instant::now(),
+                        self.stats.steps.lower_submit,
+                        settled.is_err(),
+                    );
                     match settled {
                         Ok(Settled::Zero) => {
                             self.stats.defer.zero_work += 1;
@@ -5105,6 +5235,15 @@ impl RenderSide for LiveRender<'_> {
                             }
                         }
                     }
+                    {
+                        let ns = (tm.elapsed().as_nanos() as u64)
+                            .saturating_sub(self.stats.steps.lower_submit - nm);
+                        if refused_turn {
+                            self.stats.steps.lower_refuse += ns;
+                        } else {
+                            self.stats.steps.lower_op += ns;
+                        }
+                    }
                     if self.cfg.defer {
                         // The op's writes are GPU-written from here on (rendered or refused:
                         // guest memory does not hold them), from the walk the lowering got.
@@ -5131,7 +5270,7 @@ impl RenderSide for LiveRender<'_> {
                     out.flush = true;
                     if !barrier_only {
                         crate::diag::phase(crate::diag::FLIP);
-                        self.flip(&f);
+                        step!(self.lower_flip, self.flip(&f));
                     }
                 }
                 ResolvedKind::Wait(_) | ResolvedKind::WaitFlipDone { .. } => {
@@ -5143,6 +5282,7 @@ impl RenderSide for LiveRender<'_> {
                     out.flush = true;
                 }
                 ResolvedKind::MemWrite(m) if !barrier_only => {
+                    let tc = Instant::now();
                     // Lands in guest memory only at completion: GPU-written for later walks.
                     self.stats.cp_writes += 1;
                     if let Ok(v) = std::env::var("PSVI_RENDER_TRACE_ADDR")
@@ -5204,6 +5344,7 @@ impl RenderSide for LiveRender<'_> {
                             }
                             self.stats.cp_applied += 1;
                             self.stats.cp_applied_bytes += n;
+                            self.stats.steps.lower_cp_write += tc.elapsed().as_nanos() as u64;
                             continue;
                         }
                     }
@@ -5241,6 +5382,7 @@ impl RenderSide for LiveRender<'_> {
                             src,
                         });
                     }
+                    self.stats.steps.lower_cp_write += tc.elapsed().as_nanos() as u64;
                 }
                 _ => {}
             }
@@ -5254,6 +5396,7 @@ impl RenderSide for LiveRender<'_> {
         self.seg_changed.clear();
         self.seg_late = false;
         self.stats.lower_ns += t.elapsed().as_nanos() as u64;
+        self.stats.steps.in_lower = false;
         crate::diag::phase(crate::diag::IDLE);
         self.resolved = resolved;
         out
@@ -5833,6 +5976,17 @@ impl RenderSide for LiveRender<'_> {
             format!("{line} | setup_parts ms/flip {}", parts.join(" "))
         };
         self.last_upload = up;
+        {
+            let (cur, last) = (&self.stats, &self.last.0);
+            let steps = steps_line(
+                now_s,
+                &cur.steps,
+                &last.steps,
+                cur.lower_ns - last.lower_ns,
+                (cur.flips - last.flips).max(1) as f64,
+            );
+            self.log.line(&steps);
+        }
         self.last = (
             self.stats.clone(),
             refused.clone(),
@@ -6657,6 +6811,55 @@ mod tests {
         // Nothing known yet: nothing happens.
         let mut n = VramHeadroom::new(Duration::ZERO);
         assert_eq!(n.check(at(0), 0, 0, 0.75), Under);
+    }
+
+    #[test]
+    fn steps_line_partitions_lower() {
+        let last = StepNs {
+            lower_op: 1_000_000,
+            lower_submit: 500_000,
+            ..StepNs::default()
+        };
+        let cur = StepNs {
+            cpu_writes: 2_000_000,
+            calls_early: 4_000_000,
+            lower_facts: 1_000_000,
+            lower_settle: 3_000_000,
+            lower_op: 9_000_000,
+            lower_submit: 4_500_000,
+            submit_present: 6_000_000,
+            ..last
+        };
+        // Over 2 flips: lower 20 ms = facts 1 + settle 3 + op 8 + nested submit 4 + 4 not covered.
+        let line = steps_line(12.5, &cur, &last, 20_000_000, 2.0);
+        assert_eq!(
+            line,
+            "PSVI-STEPS t=12.5 ms/flip cpu_writes=1.00 calls_early=2.00 upfront=0.00 \
+             | lower facts=0.50 frame_change=0.00 reserve=0.00 settle=1.50 op=4.00 refuse=0.00 \
+             cp_write=0.00 flip=0.00 submit=2.00 rest=2.00 | submit vram_check=0.00 present=3.00"
+        );
+        // Steps never exceed the phase: the rest stays at zero rather than wrapping.
+        assert!(steps_line(0.0, &cur, &last, 1, 1.0).contains("rest=0.00"));
+    }
+
+    #[test]
+    fn step_macro_excludes_nested_submits() {
+        struct S {
+            stats: LiveStats,
+        }
+        let mut s = S {
+            stats: LiveStats::default(),
+        };
+        let r = step!(s.lower_reserve, {
+            std::thread::sleep(Duration::from_millis(50));
+            // A unit submitted inside the step that took (as counted) 30 ms.
+            s.stats.steps.lower_submit += 30_000_000;
+            7
+        });
+        assert_eq!(r, 7);
+        // At least 50 - 30 ms of its own; far below the 50 ms it took with the submit.
+        let own = s.stats.steps.lower_reserve;
+        assert!((20_000_000..50_000_000).contains(&own), "own time {own} ns");
     }
 
     #[test]
