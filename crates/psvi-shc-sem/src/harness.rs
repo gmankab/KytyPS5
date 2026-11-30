@@ -448,6 +448,17 @@ pub fn check(case: &Case, ir: &IrProgram, st: &FinalState, lowering: Lowering) -
                 if got != *want {
                     mism.push(format!("LDS[{byte:#x}]: expected {want:#010x} got {got:#010x}"));
                 }
+                // The write log names LDS byte offsets (Write::addr): every logged LDS write lies
+                // inside LDS, and the expected dword was logged at its own offset.
+                let lds_bytes = (w.env.lds.len() * 4) as u64;
+                for wr in w.writes.iter().filter(|wr| wr.space == crate::interp::Space::Lds) {
+                    if wr.addr >= lds_bytes {
+                        mism.push(format!("LDS write logged at {:#x}, outside LDS ({lds_bytes:#x} bytes)", wr.addr));
+                    }
+                }
+                if !logged_at(&w, *byte, *want) {
+                    mism.push(format!("LDS[{byte:#x}] = {want:#010x} not in the write log at that offset"));
+                }
             }
             Expect::Mem(addr, want) => {
                 let got = w.env.mem.read_u32(*addr);
@@ -501,4 +512,16 @@ impl Rng {
     pub fn pick(&mut self, v: &[u32]) -> u32 {
         v[(self.next_u64() % v.len() as u64) as usize]
     }
+}
+
+/// Whether the write log holds `value` at LDS byte offset `byte` (or nothing was logged there,
+/// when the expected value is the initial content).
+fn logged_at(w: &crate::interp::Wave<'_>, byte: u32, value: u32) -> bool {
+    let at: Vec<u32> = w
+        .writes
+        .iter()
+        .filter(|wr| wr.space == crate::interp::Space::Lds && wr.addr == u64::from(byte))
+        .map(|wr| wr.value)
+        .collect();
+    at.is_empty() || at.contains(&value)
 }

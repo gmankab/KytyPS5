@@ -1026,7 +1026,7 @@ impl<'a> Wave<'a> {
                     let old = self.env.lds[idx];
                     let new = Self::atomic(aop, old, v[l].u().unwrap_or(0), cmp.as_ref().and_then(|c| c[l].u().ok()));
                     self.env.lds[idx] = new;
-                    self.writes.push(Write { space: Space::Lds, lane: l, addr: u64::from(b & !3), value: new });
+                    self.writes.push(Write { space: Space::Lds, lane: l, addr: (idx as u64) * 4, value: new });
                     out[l] = Val::U(old);
                 }
                 out
