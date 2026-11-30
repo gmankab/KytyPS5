@@ -151,7 +151,7 @@ fn memory_ordering_follows_reference() {
 /// v2u32 composite for the two destination dwords.
 #[test]
 fn lds_cmpst_b64_uses_u64_view() {
-    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    use psvi_shc_ir::{AccessFlags, AtomicOp, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
     let mut ir = IrProgram::new(Stage::Compute, 0x65, 64);
     ir.compute.workgroup_size = [64, 1, 1];
     ir.resources.uses_shared_memory = true;
@@ -165,7 +165,7 @@ fn lds_cmpst_b64_uses_u64_view() {
         bb,
         IrType::Vec2U32,
         Uniformity::Varying,
-        IrOp::SharedAtomic64 { byte_offset: off, value_lo: one, value_hi: two, compare_lo: off, compare_hi: one },
+        IrOp::SharedAtomic64 { byte_offset: off, op: AtomicOp::CmpSwap, value_lo: one, value_hi: two, compare_lo: off, compare_hi: one },
     );
     let lo = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
     let hi = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 1 });
@@ -2037,4 +2037,35 @@ fn float64_alu_and_compare_lower() {
         assert!(has(&is, 166), "{pred:?}: OpLogicalOr");
         assert_eq!(has(&is, 168), negated, "{pred:?}: ordered negates the unordered test");
     }
+}
+
+/// The 64-bit LDS atomics use the u64 view with plain OpAtomicIAdd/Or/UMax — only the
+/// compare-exchange form carries a comparator operand (EmitSharedAtomic64,
+/// spirvEmitterMemory.cpp:2080-2121).
+#[test]
+fn lds_atomic64_lowers_per_op() {
+    use psvi_shc_ir::{AtomicOp, IrOp, IrProgram, IrType, Uniformity};
+    let mut ir = IrProgram::new(Stage::Compute, 0x64, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    ir.resources.uses_shared_memory = true;
+    ir.resources.uses_int64_atomics = true;
+    ir.resources.shared_memory_bytes = 256;
+    let bb = ir.add_block();
+    let off = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let one = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(1));
+    let two = ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(2));
+    for op in [AtomicOp::Add, AtomicOp::Or, AtomicOp::UMax, AtomicOp::CmpSwap] {
+        ir.emit(bb, IrType::Vec2U32, Uniformity::Varying, IrOp::SharedAtomic64 { byte_offset: off, op, value_lo: one, value_hi: two, compare_lo: off, compare_hi: one });
+    }
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let is = insts(&m.spirv);
+    let count = |opcode: u32| is.iter().filter(|(op, _)| *op == opcode).count();
+    assert_eq!(count(234), 1, "one u64 OpAtomicIAdd");
+    assert_eq!(count(241), 1, "one u64 OpAtomicOr");
+    assert_eq!(count(239), 1, "one u64 OpAtomicUMax");
+    assert_eq!(count(230), 1, "one u64 OpAtomicCompareExchange");
+    // the plain atomics have no comparator: ptr, scope, sem, value = 6 operands total
+    let add = is.iter().find(|(op, _)| *op == 234).unwrap();
+    assert_eq!(add.1.len(), 6, "type, id, ptr, scope, semantics, value");
 }

@@ -573,6 +573,7 @@ pub enum IrOp {
     /// result is the old pair as a Vec2U32 (index 0 = low dword).
     SharedAtomic64 {
         byte_offset: ValueId,
+        op: AtomicOp,
         value_lo: ValueId,
         value_hi: ValueId,
         compare_lo: ValueId,
@@ -1041,6 +1042,7 @@ impl IrOp {
             }
             Self::SharedAtomic64 {
                 byte_offset,
+                op: _,
                 value_lo,
                 value_hi,
                 compare_lo,

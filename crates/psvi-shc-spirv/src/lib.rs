@@ -3483,6 +3483,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 }
                 IrOp::SharedAtomic64 {
                     byte_offset,
+                    op: atomic64_op,
                     value_lo,
                     value_hi,
                     compare_lo,
@@ -3522,7 +3523,21 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let cmp64 = pack(&mut b, get(*compare_lo, &val_map), get(*compare_hi, &val_map));
                         let res = b.alloc_id();
                         // same relaxed + trailing barrier shape as the 32-bit path above
-                        SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u64, res, ptr, c2, c0, c0, val64, cmp64]);
+                        match atomic64_op {
+                            psvi_shc_ir::AtomicOp::CmpSwap => {
+                                SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u64, res, ptr, c2, c0, c0, val64, cmp64]);
+                            }
+                            psvi_shc_ir::AtomicOp::Add => {
+                                SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_I_ADD, &[ty_u64, res, ptr, c2, c0, val64]);
+                            }
+                            psvi_shc_ir::AtomicOp::Or => {
+                                SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_OR, &[ty_u64, res, ptr, c2, c0, val64]);
+                            }
+                            psvi_shc_ir::AtomicOp::UMax => {
+                                SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_U_MAX, &[ty_u64, res, ptr, c2, c0, val64]);
+                            }
+                            other => return Err(SafeReason::SpirvEmit(format!("LDS atomic64 {other:?} has no lowering"))),
+                        }
                         let fsem = get_const_u32(&mut b, &mut u32_consts, 0x108);
                         SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c2, fsem]);
                         // the old qword back as a Vec2U32 (index 0 = low dword)

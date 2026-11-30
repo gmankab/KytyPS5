@@ -3522,6 +3522,45 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
+            // 64-bit LDS atomics through the u64 view (Memory.cpp:1065-1109): DS_ADD_U64 and
+            // DS_OR_B64 discard the result, DS_MAX_RTN_U64 returns the old pair.
+            Opcode::DsAddU64 | Opcode::DsOrB64 | Opcode::DsMaxRtnU64 => {
+                self.ir.resources.uses_shared_memory = true;
+                self.ir.resources.uses_int64_atomics = true;
+                let addr = self.read_u32(&inst.src0);
+                let off = self.const_u32(inst.offset);
+                let byte_offset = self
+                    .ir
+                    .emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(addr, off));
+                let hi_op = Operand { reg: inst.src1.reg + 1, ..inst.src1 };
+                let value_lo = self.read_u32(&inst.src1);
+                let value_hi = self.read_u32(&hi_op);
+                let op = match inst.opcode {
+                    Opcode::DsAddU64 => AtomicOp::Add,
+                    Opcode::DsOrB64 => AtomicOp::Or,
+                    _ => AtomicOp::UMax,
+                };
+                let old = self.ir.emit(
+                    bb,
+                    IrType::Vec2U32,
+                    Uniformity::Varying,
+                    IrOp::SharedAtomic64 {
+                        byte_offset,
+                        op,
+                        value_lo,
+                        value_hi,
+                        compare_lo: value_lo,
+                        compare_hi: value_hi,
+                    },
+                );
+                if inst.opcode == Opcode::DsMaxRtnU64 {
+                    let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
+                    let hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 1 });
+                    self.write_operand(&inst.dst, lo);
+                    self.write_operand(&Operand { reg: inst.dst.reg + 1, ..inst.dst }, hi);
+                }
+                Ok(())
+            }
             Opcode::DsCmpstRtnB64 => {
                 // SHC7: 64-bit LDS compare-and-swap through the u64 LDS view
                 // (SharedAtomicCmpSwap64, Memory.cpp:1102; EmitSharedAtomic64
@@ -3549,6 +3588,7 @@ impl Translator<'_> {
                     Uniformity::Varying,
                     IrOp::SharedAtomic64 {
                         byte_offset,
+                        op: AtomicOp::CmpSwap,
                         value_lo,
                         value_hi,
                         compare_lo,

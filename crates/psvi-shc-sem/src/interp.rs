@@ -960,7 +960,7 @@ impl<'a> Wave<'a> {
                 }
                 out
             }
-            IrOp::SharedAtomic64 { byte_offset, value_lo, value_hi, compare_lo, compare_hi } => {
+            IrOp::SharedAtomic64 { byte_offset, op: atomic_op, value_lo, value_hi, compare_lo, compare_hi } => {
                 // SharedAtomicCmpSwap64 (Memory.cpp:1102): the qword at the 8-byte-aligned
                 // address is compared against the compare pair; on a match the value pair is
                 // stored. The result is the old pair as Val::V(2, ..) for ExtractElement.
@@ -987,11 +987,28 @@ impl<'a> Wave<'a> {
                         continue;
                     };
                     let (new_lo, new_hi) = (vlo[l].u().unwrap_or(0), vhi[l].u().unwrap_or(0));
-                    let matched = match (clo[l].u(), chi[l].u()) {
-                        (Ok(c0), Ok(c1)) => old_lo == c0 && old_hi == c1,
-                        _ => false,
+                    let (update, new_lo, new_hi) = match atomic_op {
+                        AtomicOp::CmpSwap => {
+                            let matched = match (clo[l].u(), chi[l].u()) {
+                                (Ok(c0), Ok(c1)) => old_lo == c0 && old_hi == c1,
+                                _ => false,
+                            };
+                            (matched, new_lo, new_hi)
+                        }
+                        AtomicOp::Add => {
+                            let old = (u64::from(old_hi) << 32) | u64::from(old_lo);
+                            let new = old.wrapping_add((u64::from(new_hi) << 32) | u64::from(new_lo));
+                            (true, new as u32, (new >> 32) as u32)
+                        }
+                        AtomicOp::Or => (true, old_lo | new_lo, old_hi | new_hi),
+                        AtomicOp::UMax => {
+                            let old = (u64::from(old_hi) << 32) | u64::from(old_lo);
+                            let new = old.max((u64::from(new_hi) << 32) | u64::from(new_lo));
+                            (true, new as u32, (new >> 32) as u32)
+                        }
+                        _ => (false, new_lo, new_hi),
                     };
-                    if matched {
+                    if update {
                         self.env.lds[i0] = new_lo;
                         self.env.lds[i1] = new_hi;
                         let base = u64::from(b & !7);
