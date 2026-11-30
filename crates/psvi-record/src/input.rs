@@ -139,6 +139,10 @@ pub enum DescKind {
         offset: u64,
         range: u64,
     },
+    /// Null storage buffer descriptor (`VK_EXT_robustness2` `nullDescriptor`: `VK_NULL_HANDLE`,
+    /// offset 0, range `VK_WHOLE_SIZE`; reads return 0, writes are discarded; reference
+    /// `descriptors.cpp:125-128`).
+    NullBuffer,
     /// Sampled image view, in `SHADER_READ_ONLY` / depth read-only / general layout as named.
     SampledImage {
         view: u32,

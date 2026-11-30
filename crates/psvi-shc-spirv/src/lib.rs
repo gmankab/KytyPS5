@@ -648,7 +648,138 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
 
     // Buffer descriptor variable(s)
     let buf_count = n_buf;
+    let hw_bounds = profile.layout == LayoutVersion::V0 && profile.robust_buffer_access;
+    // Reference KYTY_RO_BUFFERS (spirvEmitterModule.cpp:362-393, spirvEmitterMemoryHelpers.cpp:372-378):
+    // descriptor slots that are read and never written/atomically accessed can be read through a
+    // NonWritable variable on the same binding, exposing read-only-ness without altering the layout.
+    let (ro_slot, any_buf_written): (Vec<bool>, bool) = if profile.layout == LayoutVersion::V0
+        && profile.read_only_buffers
+        && buf_count > 0
+    {
+        let n = buf_count as usize;
+        let mut read = vec![false; n];
+        let mut written = vec![false; n];
+        let mut dynamic_write = false;
+        let spec_bufs = ir.specialization.as_ref().map(|s| s.buffers.as_slice());
+        for (bi, buf) in ir.resources.buffers.iter().enumerate() {
+            let di = buf_desc.get(bi).copied().unwrap_or(u32::MAX) as usize;
+            let is_indirect = spec_bufs
+                .and_then(|s| s.get(bi))
+                .is_some_and(|sb| sb.indirect_root != u32::MAX);
+            if buf.access.written || buf.access.atomic {
+                if is_indirect || di >= n {
+                    dynamic_write = true;
+                } else {
+                    written[di] = true;
+                }
+            }
+            if buf.access.read && di < n {
+                read[di] = true;
+            }
+        }
+        // Also scan live IR ops so hand-built IR with incomplete AccessFlags never marks a written slot RO.
+        for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+            match &i.op {
+                IrOp::BufferLoad { buffer, .. } if !scalar_empty(buffer.0) => {
+                    let di = buf_desc.get(buffer.0 as usize).copied().unwrap_or(u32::MAX) as usize;
+                    if di < n {
+                        read[di] = true;
+                    }
+                }
+                IrOp::BufferLoadFormat { buffer, .. } => {
+                    let di = buf_desc.get(buffer.0 as usize).copied().unwrap_or(u32::MAX) as usize;
+                    if di < n {
+                        read[di] = true;
+                    }
+                }
+                IrOp::BufferStore { buffer, .. }
+                | IrOp::BufferStoreFormat { buffer, .. }
+                | IrOp::BufferStoreSubword { buffer, .. }
+                | IrOp::BufferAtomic { buffer, .. }
+                | IrOp::BufferAtomic64 { buffer, .. } => {
+                    let bi = buffer.0 as usize;
+                    let di = buf_desc.get(bi).copied().unwrap_or(u32::MAX) as usize;
+                    let is_indirect = spec_bufs
+                        .and_then(|s| s.get(bi))
+                        .is_some_and(|sb| sb.indirect_root != u32::MAX);
+                    if is_indirect || di >= n {
+                        dynamic_write = true;
+                    } else {
+                        written[di] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let slots: Vec<bool> = (0..n).map(|di| !dynamic_write && read[di] && !written[di]).collect();
+        (slots, dynamic_write || written.iter().any(|&w| w))
+    } else {
+        (Vec::new(), true)
+    };
+    // Per-slot hardware-bounds eligibility: unformatted V0 slots can omit explicit bounds checks
+    // on raw 32-bit loads/stores when `robust_buffer_access` is enabled (the binder truncates
+    // unformatted ranges to `(size + adj) & !3`, or null when `< 4`, so 4-byte accesses never
+    // straddle the end or fall into `robustStorageBufferAccessSizeAlignment` <= 4 padding).
+    // Formatted slots keep exact byte ranges (for sub-dword views) and therefore keep explicit
+    // bounds checks on every op.
+    let slot_hw_bounds: Vec<bool> = if hw_bounds {
+        let mut formatted_slot = vec![false; buf_count as usize];
+        for (bi, buf) in ir.resources.buffers.iter().enumerate() {
+            if buf.formatted {
+                if let Some(&di) = buf_desc.get(bi) {
+                    if let Some(slot) = formatted_slot.get_mut(di as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+            let bi = match &i.op {
+                IrOp::BufferStoreFormat { buffer, .. } | IrOp::BufferStoreSubword { buffer, .. } => {
+                    Some(buffer.0 as usize)
+                }
+                IrOp::BufferLoadFormat { buffer, typed_format, .. } => {
+                    let b_idx = buffer.0 as usize;
+                    let fmt = if *typed_format != 0 {
+                        Some(*typed_format)
+                    } else {
+                        ir.specialization.as_ref().and_then(|s| s.buffers.get(b_idx)).map(|x| x.descriptor_format)
+                    };
+                    if fmt.and_then(format_info).is_some() { Some(b_idx) } else { None }
+                }
+                _ => None,
+            };
+            if let Some(bi) = bi {
+                if let Some(&di) = buf_desc.get(bi) {
+                    if let Some(slot) = formatted_slot.get_mut(di as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        formatted_slot.into_iter().map(|f| !f).collect()
+    } else {
+        vec![false; buf_count as usize]
+    };
+    // Which V0 buffer slots still need their bound dword length loaded at entry.
+    // Under hw_bounds, raw BufferLoad/BufferStore and format-0 BufferLoadFormat on unformatted
+    // slots rely on robustBufferAccess2; formatted slots and atomics keep explicit bounds.
+    let needs_len: Vec<bool> = if profile.layout == LayoutVersion::V0 && hw_bounds {
+        let mut need: Vec<bool> = slot_hw_bounds.iter().map(|&ok| !ok).collect();
+        for i in ir.blocks.iter().flat_map(|blk| blk.insts.iter()) {
+            if let IrOp::BufferAtomic { buffer, .. } | IrOp::BufferAtomic64 { buffer, .. } = &i.op {
+                let di = buf_desc.get(buffer.0 as usize).copied().unwrap_or(u32::MAX) as usize;
+                if let Some(slot) = need.get_mut(di) {
+                    *slot = true;
+                }
+            }
+        }
+        need
+    } else {
+        vec![true; buf_count as usize]
+    };
     let mut var_buffers_array: Option<u32> = None;
+    let mut var_buffers_array_ro: Option<u32> = None;
     let mut var_buffers_array64: Option<u32> = None;
     let mut ty_ptr_ssbo_u64: u32 = 0;
     let mut var_v1_buffers: Vec<u32> = Vec::new();
@@ -661,6 +792,9 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 // live element width, all at the same binding and Aliased when widths are mixed.
                 let c_bufs = get_const_u32(&mut b, &mut u32_consts, buf_count);
                 let aliased = buffer_u8 || buffer_u16 || ir.resources.uses_int64_atomics;
+                let has_ro = ro_slot.iter().any(|&r| r);
+                let all_ro = has_ro && !any_buf_written;
+                let mut ty_ptr_buf_arr_u32: u32 = 0;
                 if buffer_u8 {
                     b.extension("SPV_KHR_8bit_storage");
                     b.capability(cap::STORAGE_BUFFER_8_BIT_ACCESS);
@@ -672,7 +806,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     if !used {
                         continue;
                     }
-                    let (element, runtime, block) = if bits == 32 {
+                    let (_element, _runtime, block) = if bits == 32 {
                         (ty_u32, ty_rt_u32, ty_ssbo_struct)
                     } else {
                         let element = if bits == 64 {
@@ -711,7 +845,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         b.decorate(var, deco::ALIASED, &[]);
                     }
                     if bits == 32 {
+                        ty_ptr_buf_arr_u32 = ty_ptr_buf_arr;
                         var_buffers_array = Some(var);
+                        if all_ro {
+                            b.decorate(var, deco::NON_WRITABLE, &[]);
+                            var_buffers_array_ro = Some(var);
+                        }
                     }
                     if bits == 64 {
                         var_buffers_array64 = Some(var);
@@ -723,6 +862,20 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         );
                         ty_ptr_ssbo_u64 = p64;
                     }
+                }
+                // Mixed read-only + writable slots: declare a NonWritable alias of the u32 array
+                // at the same binding (reference spirvEmitterModule.cpp:385-390).
+                if has_ro && !all_ro {
+                    let var_ro = b.alloc_id();
+                    SpirvBuilder::emit_into(
+                        &mut b.types_globals,
+                        op::VARIABLE,
+                        &[ty_ptr_buf_arr_u32, var_ro, storage::STORAGE_BUFFER],
+                    );
+                    b.decorate(var_ro, deco::DESCRIPTOR_SET, &[0]);
+                    b.decorate(var_ro, deco::BINDING, &[native_binding(ir.stage, KIND_BUFFERS)]);
+                    b.decorate(var_ro, deco::NON_WRITABLE, &[]);
+                    var_buffers_array_ro = Some(var_ro);
                 }
             }
             LayoutVersion::V1 => {
@@ -1403,11 +1556,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                 let sh = get_const_u32(&mut b, &mut u32_consts, (i % 4) * 8);
                 let off = b.alloc_id();
                 SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, off, word, sh, c8]);
-                let size = sd_load(&mut b, &mut u32_consts, memory_size_dword + i);
-                let len = b.alloc_id();
-                SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, len, size, c2]);
                 buf_off.push(off);
-                buf_len.push(len);
+                if needs_len.get(i as usize).copied().unwrap_or(true) {
+                    let size = sd_load(&mut b, &mut u32_consts, memory_size_dword + i);
+                    let len = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, len, size, c2]);
+                    buf_len.push(len);
+                } else {
+                    buf_len.push(0);
+                }
             }
         }
         // (label before the selection, then-label, merge label) of an open PredBegin
@@ -2206,11 +2363,19 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         val_map.insert(inst.id, c0);
                         continue;
                     };
-                    let elem0 = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
+                    // Reference PrepareStorageBufferResourceAccess (spirvEmitterMemoryHelpers.cpp:372-378):
+                    // never-written slots load through the NonWritable alias when enabled.
+                    let load_var = if ro_slot.get(di_).copied().unwrap_or(false) {
+                        var_buffers_array_ro.unwrap_or(var)
+                    } else {
+                        var
+                    };
+                    let (elem0, bounded30) = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
                     let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
+                    let use_hw = slot_hw_bounds.get(di_).copied().unwrap_or(false);
                     let mut parts = Vec::new();
                     for lane in 0..u32::from((*count).max(1)) {
-                        let elem = if lane == 0 {
+                        let mut elem = if lane == 0 {
                             elem0
                         } else {
                             let c = get_const_u32(&mut b, &mut u32_consts, lane);
@@ -2218,22 +2383,38 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
                             e
                         };
-                        // out of the bound range reads 0 (EmitValueOrZeroIfCondition around the
-                        // load, spirvEmitterMemory.cpp:510-520)
-                        let inb = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
-                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
-                        let pre = cur_label;
-                        let (then_l, merge_l) = open_selection(&mut b, inb);
-                        let ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
-                        let v = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
-                        close_selection(&mut b, merge_l);
-                        let r = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
-                        cur_label = merge_l;
-                        parts.push(r);
+                        if use_hw {
+                            // VK_EXT_robustness2 (robustBufferAccess2 + alignment <= 4 + nullDescriptor,
+                            // with unformatted ranges truncated to multiples of 4): each 4-byte scalar
+                            // load is bounds-checked by hardware and returns 0 OOB
+                            // (EmitStorageElementInBounds spirvEmitterMemoryHelpers.cpp:498-506;
+                            // EmitReadConstBuffer 32-bit wrap guard spirvEmitterMemory.cpp:2277-2284).
+                            if !bounded30 || lane > 0 {
+                                elem = clamp_dword_elem(&mut b, &mut u32_consts, elem, ty_u32, glsl_ext, &get_const_u32);
+                            }
+                            let ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                            parts.push(v);
+                        } else {
+                            // out of the bound range reads 0 (EmitValueOrZeroIfCondition around the
+                            // load, spirvEmitterMemory.cpp:510-520)
+                            let inb = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                            begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                            let pre = cur_label;
+                            let (then_l, merge_l) = open_selection(&mut b, inb);
+                            let ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
+                            let v = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                            close_selection(&mut b, merge_l);
+                            let r = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
+                            cur_label = merge_l;
+                            parts.push(r);
+                        }
                     }
                     match parts.len() {
                         1 => parts[0],
@@ -2254,10 +2435,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         gaps.insert("buffer access without a buffer binding".into());
                         continue;
                     };
-                    let elem0 = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
+                    let (elem0, bounded30) = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
                     let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
+                    let use_hw = slot_hw_bounds.get(di_).copied().unwrap_or(false);
                     for (lane, &v) in values.iter().enumerate() {
-                        let elem = if lane == 0 {
+                        let mut elem = if lane == 0 {
                             elem0
                         } else {
                             let c = get_const_u32(&mut b, &mut u32_consts, lane as u32);
@@ -2265,16 +2447,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, elem0, c]);
                             e
                         };
-                        // out of range: no store (spirvEmitterMemory.cpp:700-722)
-                        let inb = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
-                        begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
-                        let (_then_l, merge_l) = open_selection(&mut b, inb);
-                        let ptr = b.alloc_id();
-                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
-                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(v, &val_map)]);
-                        close_selection(&mut b, merge_l);
-                        cur_label = merge_l;
+                        if use_hw {
+                            // VK_EXT_robustness2 (robustBufferAccess2 + alignment <= 4 + nullDescriptor,
+                            // with unformatted ranges truncated to multiples of 4): each 4-byte scalar
+                            // OOB store is discarded without modifying memory
+                            // (StoreWordPrepared spirvEmitterMemory.cpp:786-798).
+                            if !bounded30 || lane > 0 {
+                                elem = clamp_dword_elem(&mut b, &mut u32_consts, elem, ty_u32, glsl_ext, &get_const_u32);
+                            }
+                            let ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(v, &val_map)]);
+                        } else {
+                            // out of range: no store (spirvEmitterMemory.cpp:700-722)
+                            let inb = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                            begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                            let (_then_l, merge_l) = open_selection(&mut b, inb);
+                            let ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, get(v, &val_map)]);
+                            close_selection(&mut b, merge_l);
+                            cur_label = merge_l;
+                        }
                     }
                     0
                 }
@@ -2305,7 +2500,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         // other ops have no lowering: never an integer substitute
                         return Err(SafeReason::SpirvEmit(format!("buffer atomic {atomic_op:?} has no lowering")));
                     };
-                    let elem = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
+                    let (elem, _) = buffer_element(&mut b, &mut u32_consts, &defs, &val_map, *dword_offset, off, ty_u32, ty_bool, c2, &get_const_u32);
                     let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
                     let inb = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
@@ -2444,6 +2639,11 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         val_map.insert(inst.id, z);
                         continue;
                     };
+                    let load_var = if ro_slot.get(di_).copied().unwrap_or(false) {
+                        var_buffers_array_ro.unwrap_or(var)
+                    } else {
+                        var
+                    };
                     let Some(info) = info else {
                         if fmt != Some(0) {
                             gaps.insert(format!("formatted buffer access (format {} not lowered)", fmt.unwrap_or(u32::MAX)));
@@ -2452,9 +2652,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             continue;
                         }
                         // an invalid descriptor format reads raw dwords, each bounds-checked
-                        // (LoadRawBuffer, spirvEmitterMemory.cpp:1439-1449)
+                        // (LoadRawBuffer, spirvEmitterMemory.cpp:1439-1502)
                         let a = get(*byte_address, &val_map);
                         let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
+                        let use_hw = slot_hw_bounds.get(di_).copied().unwrap_or(false);
                         let mut out = Vec::new();
                         for c in 0..n {
                             let byte = if c == 0 {
@@ -2474,20 +2675,29 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, addr, ge, sum, cmax]);
                             let elem = b.alloc_id();
                             SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, elem, addr, c2]);
-                            let inb = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
-                            begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
-                            let pre = cur_label;
-                            let (then_l, merge_l) = open_selection(&mut b, inb);
-                            let ptr = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, elem]);
-                            let v = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
-                            close_selection(&mut b, merge_l);
-                            let r = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
-                            cur_label = merge_l;
-                            out.push(r);
+                            if use_hw {
+                                // elem = addr >> 2 <= 0x3fff_ffff, so elem * 4 cannot wrap 32 bits.
+                                let ptr = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
+                                let v = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                                out.push(v);
+                            } else {
+                                let inb = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, inb, elem, len]);
+                                begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                                let pre = cur_label;
+                                let (then_l, merge_l) = open_selection(&mut b, inb);
+                                let ptr = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, elem]);
+                                let v = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, v, ptr]);
+                                close_selection(&mut b, merge_l);
+                                let r = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, r, v, then_l, c0, pre]);
+                                cur_label = merge_l;
+                                out.push(r);
+                            }
                         }
                         let res = if n == 1 {
                             out[0]
@@ -2575,7 +2785,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                                     let idx = b.alloc_id();
                                     SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, addr, c2]);
                                     let ptr = b.alloc_id();
-                                    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, idx]);
+                                    SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, load_var, c_buf, c0, idx]);
                                     let w = b.alloc_id();
                                     SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, w, ptr]);
                                     (addr, w)
@@ -6407,6 +6617,9 @@ fn begin_loop_body(
 /// address `x` (the access's dword offset is `x >> 2`) becomes `(x + prefix) >> 2`, with an
 /// address that wraps past the prefix out of range; any other dword offset `d` becomes
 /// `d + (prefix >> 2)` (base and offset aligned independently, as scalar buffer reads do).
+///
+/// Returns `(element_id, bounded_30bit)` where `bounded_30bit` is `true` iff the returned dword
+/// index is statically `<= 0x3fff_ffff` (so `element * 4` cannot wrap 32-bit byte offsets).
 #[allow(clippy::too_many_arguments)]
 fn buffer_element(
     b: &mut SpirvBuilder,
@@ -6419,7 +6632,7 @@ fn buffer_element(
     ty_bool: u32,
     c2: u32,
     get_const_u32: &ConstFn<'_>,
-) -> u32 {
+) -> (u32, bool) {
     let get = |v: ValueId| val_map.get(&v).copied();
     if let Some(IrOp::LShr(x, k)) = defs.get(&dword_offset) {
         if matches!(defs.get(k), Some(IrOp::ConstU32(2))) {
@@ -6433,7 +6646,7 @@ fn buffer_element(
                 SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, addr, ge, sum, max]);
                 let e = b.alloc_id();
                 SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, e, addr, c2]);
-                return e;
+                return (e, true);
             }
         }
     }
@@ -6442,7 +6655,24 @@ fn buffer_element(
     SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, q, prefix, c2]);
     let e = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, e, d, q]);
-    e
+    (e, false)
+}
+
+/// Clamps a dword index to `u32::MAX >> 2` (`0x3fff_ffff`) so hardware 32-bit byte-offset
+/// calculation (`elem * 4`) cannot wrap elements `>= 2^30` back into range under
+/// `robustBufferAccess2` (reference `EmitReadConstBuffer`, spirvEmitterMemory.cpp:2277-2284).
+fn clamp_dword_elem(
+    b: &mut SpirvBuilder,
+    consts: &mut HashMap<u32, u32>,
+    elem: u32,
+    ty_u32: u32,
+    glsl_ext: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    let last = get_const_u32(b, consts, u32::MAX >> 2);
+    let clamped = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_u32, clamped, glsl_ext, glsl::U_MIN, elem, last]);
+    clamped
 }
 
 /// Validates basic SPIR-V binary structure (header magic, version, instruction word boundaries,

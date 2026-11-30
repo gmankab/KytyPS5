@@ -110,6 +110,8 @@ pub struct FrameRefs<'a> {
     pub limits: IndirectLimits,
     pub caps: LayoutCaps,
     pub storage_align: u64,
+    /// Device has `VK_EXT_robustness2` `nullDescriptor` (accepts [`DescKind::NullBuffer`]).
+    pub null_descriptor: bool,
     pub draw_indirect_count: bool,
     /// Render area of a pass without attachments (draws that only write storage images or
     /// buffers): the device's `maxFramebufferWidth/Height`; each draw's viewports and scissors
@@ -454,6 +456,17 @@ impl<'f, 'a> OpRecorder<'f, 'a> {
                         buffer: b.raw,
                         offset,
                         range,
+                    };
+                }
+                DescKind::NullBuffer => {
+                    if !self.f.null_descriptor {
+                        self.stats.reject(Reject::Unsupported);
+                        return false;
+                    }
+                    bi[k] = vk::DescriptorBufferInfo {
+                        buffer: vk::Buffer::null(),
+                        offset: 0,
+                        range: vk::WHOLE_SIZE,
                     };
                 }
                 DescKind::SampledImage { view, layout } => {

@@ -30,6 +30,8 @@ pub const MAX_UNION: u64 = 2 << 30;
 /// Cap of an unbounded V# (NUM_RECORDS all ones; the reference clamps those to 256 MiB).
 pub const MAX_UNBOUNDED: u64 = 256 << 20;
 const RUNTIME_STRIDE: u32 = 1 << 31;
+/// `KYTY_SHADER_BUFFER_FORMATTED` bit in `BufferFact::flags` (psvi-shader-sys).
+const BUFFER_FORMATTED: u32 = 1 << 3;
 /// Default storage-buffer binding alignment of [`stage_descs`] (RADV's
 /// `minStorageBufferOffsetAlignment`). Binding offsets are multiples of the recording device's
 /// alignment ([`stage_descs_with`]; NVIDIA: 16); the arena keeps the guest base's low bits, so
@@ -211,6 +213,47 @@ fn binding_size(
     mem.readable_len(addr, size)
 }
 
+/// Device binding capabilities for [`stage_descs_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindOptions {
+    /// Recording device's `minStorageBufferOffsetAlignment` (power of two, at most
+    /// [`MAX_STORAGE_OFFSET_ALIGN`]).
+    pub storage_align: u64,
+    /// Device has `VK_EXT_robustness2` `nullDescriptor`: empty/zero-size buffer slots bind as
+    /// [`DescKind::NullBuffer`] (`VK_NULL_HANDLE`, reads 0, drops writes) instead of a 16-byte
+    /// dummy slice in the upload arena (reference `descriptors.cpp:125-128`).
+    pub null_descriptor: bool,
+    /// Truncate unformatted (`flags & KYTY_SHADER_BUFFER_FORMATTED == 0`) storage-buffer
+    /// descriptor ranges down to complete dwords (`(size + adj) & !3`, or `NullBuffer` when
+    /// `< 4` and `null_descriptor` is enabled). Makes hardware `robustBufferAccess2` 32-bit
+    /// dword bounds match `elem < ((size + adj) >> 2)` identically on both
+    /// `robustStorageBufferAccessSizeAlignment == 4` (RADV) and `== 1` (NVIDIA, where a 4-byte
+    /// load starting inside a non-multiple-of-4 range straddles the end).
+    pub dword_align_unformatted: bool,
+}
+
+impl BindOptions {
+    /// Options for a device where [`crate::device::supports_hw_buffer_bounds`] is `true`.
+    #[must_use]
+    pub const fn hw_buffer_bounds(storage_align: u64) -> Self {
+        Self {
+            storage_align,
+            null_descriptor: true,
+            dword_align_unformatted: true,
+        }
+    }
+}
+
+impl Default for BindOptions {
+    fn default() -> Self {
+        Self {
+            storage_align: STORAGE_OFFSET_ALIGN,
+            null_descriptor: false,
+            dword_align_unformatted: false,
+        }
+    }
+}
+
 /// Materialises one stage.
 pub fn stage_descs(
     sb: &StageView<'_>,
@@ -234,6 +277,30 @@ pub fn stage_descs_with(
     thread_dims: Option<[u32; 3]>,
     storage_align: u64,
 ) -> Result<StageDescs, BindError> {
+    stage_descs_with_options(
+        sb,
+        m,
+        arena,
+        mem,
+        thread_dims,
+        BindOptions {
+            storage_align,
+            null_descriptor: false,
+            dword_align_unformatted: false,
+        },
+    )
+}
+
+/// [`stage_descs_with`] with explicit [`BindOptions`] (storage alignment and `nullDescriptor`).
+pub fn stage_descs_with_options(
+    sb: &StageView<'_>,
+    m: &BindFacts,
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    thread_dims: Option<[u32; 3]>,
+    opts: BindOptions,
+) -> Result<StageDescs, BindError> {
+    let storage_align = opts.storage_align;
     if !storage_align.is_power_of_two() || storage_align > MAX_STORAGE_OFFSET_ALIGN {
         return Err(BindError::StorageAlign(storage_align));
     }
@@ -308,12 +375,22 @@ pub fn stage_descs_with(
         // One place per guest byte: an offset into the arena extent holding the range
         // (granules not yet on the GPU are read from guest memory, unreadable ones are zero).
         // `size` is clamped to readable memory already (binding_size).
-        let (off, range, _) = arena.guest(bb.range.address, size, &mut |a, o| mem.read(a, o));
+        let (off, _backed, _) = arena.guest(bb.range.address, size, &mut |a, o| mem.read(a, o));
         // An unaligned guest base binds at the aligned offset below it; the shader adds the
-        // remainder from its memory-offset byte, and the size word covers it
-        // (descriptors.cpp NativeStorageBuffer / RebindBuffers).
+        // remainder from its memory-offset byte, and both the descriptor range and the size word
+        // carry the exact `size + adj` (descriptors.cpp:150 NativeStorageBuffer / RebindBuffers).
+        // Do not pass `_backed` (min 16 bytes for extent allocation): hardware robustBufferAccess2
+        // bounds-checks against the descriptor range.
         let adj = off % storage_align;
-        buf_desc[idx as usize] = Some((off - adj, range + adj));
+        let formatted = b.flags & BUFFER_FORMATTED != 0;
+        let desc_range = if opts.dword_align_unformatted && !formatted {
+            (size + adj) & !3
+        } else {
+            size + adj
+        };
+        if desc_range != 0 {
+            buf_desc[idx as usize] = Some((off - adj, desc_range));
+        }
         if adj != 0
             && let Some(w) = shader_data.get_mut(mem_off + idx as usize / 4)
         {
@@ -350,18 +427,26 @@ pub fn stage_descs_with(
         match kind {
             KIND_BUFFERS => {
                 for e in 0..count {
-                    let (offset, range) = match buf_desc.get(e as usize).copied().flatten() {
-                        Some(r) => r,
-                        None => arena.put(&[0u8; 16]),
-                    };
-                    out.descs.push(Desc {
-                        binding,
-                        element: e as u16,
-                        kind: DescKind::Buffer {
+                    let kind = match buf_desc.get(e as usize).copied().flatten() {
+                        Some((offset, range)) => DescKind::Buffer {
                             res: ARENA,
                             offset,
                             range,
                         },
+                        None if opts.null_descriptor => DescKind::NullBuffer,
+                        None => {
+                            let (offset, range) = arena.put(&[0u8; 16]);
+                            DescKind::Buffer {
+                                res: ARENA,
+                                offset,
+                                range,
+                            }
+                        }
+                    };
+                    out.descs.push(Desc {
+                        binding,
+                        element: e as u16,
+                        kind,
                     });
                 }
             }
@@ -832,5 +917,103 @@ mod tests {
                 "descriptor range must equal size + adj for addr={addr:#x} size={size}"
             );
         }
+    }
+
+    /// With `null_descriptor: true` (`VK_EXT_robustness2` `nullDescriptor`), empty/zero-size
+    /// buffer slots bind as `DescKind::NullBuffer` (`VK_NULL_HANDLE`, reads 0, drops writes;
+    /// descriptors.cpp:125-128) instead of a 16-byte writable dummy slice in the arena.
+    #[test]
+    fn null_buffer_binds_null_descriptor_when_enabled() {
+        let bufs = [BufferBinding {
+            vsharp: [0x2000, 0, 64, 0],
+            range: psvi_ir::resolved::GuestRange {
+                address: 0x2000,
+                bytes: 64,
+            },
+            access: Default::default(),
+        }];
+        let sb = StageView {
+            slot: 0,
+            user_data: &[0xaa, 0xbb],
+            buffers: &bufs,
+            images: &[],
+            samplers: &[],
+            flat_srt: &[1, 2, 3],
+            vertex_resources: &[],
+        };
+        let mut a = Arena::new(256);
+        let d = stage_descs_with_options(
+            &sb,
+            &facts(),
+            &mut a,
+            &Mem,
+            None,
+            BindOptions::hw_buffer_bounds(16),
+        )
+        .unwrap();
+        // Element 0 is unbound (null), element 1 is bound.
+        assert_eq!(d.descs[0].kind, DescKind::NullBuffer);
+        assert!(matches!(
+            d.descs[1].kind,
+            DescKind::Buffer { range: 64, .. }
+        ));
+        // Without null_descriptor, element 0 falls back to a 16-byte dummy buffer.
+        let mut a2 = Arena::new(256);
+        let d2 = stage_descs_with(&sb, &facts(), &mut a2, &Mem, None, 16).unwrap();
+        assert!(matches!(
+            d2.descs[0].kind,
+            DescKind::Buffer { range: 16, .. }
+        ));
+    }
+
+    /// Under `BindOptions::hw_buffer_bounds`, unformatted buffers truncate descriptor ranges down
+    /// to complete dwords (`(size + adj) & !3`, or `NullBuffer` when `< 4`) so hardware
+    /// `robustBufferAccess2` matches `elem < ((size + adj) >> 2)` on both alignment-4 and
+    /// alignment-1 drivers, while formatted buffers keep exact byte ranges `size + adj`.
+    #[test]
+    fn hw_buffer_bounds_dword_aligns_unformatted_only() {
+        let make_sb = |addr: u64, size: u64| {
+            vec![BufferBinding {
+                vsharp: [addr as u32, 0, size as u32, 0],
+                range: psvi_ir::resolved::GuestRange {
+                    address: addr,
+                    bytes: size,
+                },
+                access: Default::default(),
+            }]
+        };
+        let opts = BindOptions::hw_buffer_bounds(4);
+
+        // 6-byte unformatted buffer (aligned) -> range truncated to 4; shader_data size stays 6.
+        let bufs6 = make_sb(0x2000, 6);
+        let sb6 = StageView {
+            slot: 0,
+            user_data: &[0xaa, 0xbb],
+            buffers: &bufs6,
+            images: &[],
+            samplers: &[],
+            flat_srt: &[1, 2, 3],
+            vertex_resources: &[],
+        };
+        let mut a = Arena::new(256);
+        let d = stage_descs_with_options(&sb6, &facts(), &mut a, &Mem, None, opts).unwrap();
+        assert!(matches!(d.descs[1].kind, DescKind::Buffer { range: 4, .. }));
+
+        // 2-byte unformatted buffer (aligned, < 4 bytes -> 0 complete dwords) -> NullBuffer.
+        let bufs2 = make_sb(0x2000, 2);
+        let sb2 = StageView {
+            buffers: &bufs2,
+            ..sb6
+        };
+        let mut a = Arena::new(256);
+        let d = stage_descs_with_options(&sb2, &facts(), &mut a, &Mem, None, opts).unwrap();
+        assert_eq!(d.descs[1].kind, DescKind::NullBuffer);
+
+        // 6-byte formatted buffer -> keeps exact byte range 6 for sub-dword views.
+        let mut f_fmt = facts();
+        f_fmt.buffers[0].flags |= BUFFER_FORMATTED;
+        let mut a = Arena::new(256);
+        let d = stage_descs_with_options(&sb6, &f_fmt, &mut a, &Mem, None, opts).unwrap();
+        assert!(matches!(d.descs[1].kind, DescKind::Buffer { range: 6, .. }));
     }
 }

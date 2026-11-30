@@ -185,6 +185,7 @@ pub struct RecordStage<'c> {
     limits: IndirectLimits,
     caps: LayoutCaps,
     storage_align: u64,
+    null_descriptor: bool,
     draw_indirect_count: bool,
     no_attachment_extent: ash::vk::Extent2D,
 }
@@ -216,6 +217,7 @@ impl<'c> RecordStage<'c> {
                 separate_depth_stencil: caps.enabled.separate_depth_stencil_layouts,
             },
             storage_align: caps.limits.min_storage_buffer_offset_alignment.max(1),
+            null_descriptor: caps.enabled.null_descriptor,
             draw_indirect_count: caps.enabled.draw_indirect_count,
             no_attachment_extent: ash::vk::Extent2D {
                 width: caps.limits.max_framebuffer_width,
@@ -291,6 +293,7 @@ impl<'c> RecordStage<'c> {
             limits: self.limits,
             caps: self.caps,
             storage_align: self.storage_align,
+            null_descriptor: self.null_descriptor,
             draw_indirect_count: self.draw_indirect_count,
             no_attachment_extent: self.no_attachment_extent,
             timer: if self.config.timing { timer } else { None },

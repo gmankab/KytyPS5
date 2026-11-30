@@ -2542,6 +2542,14 @@ fn robust_buffer_access_keeps_explicit_bounds_for_atomics_formatted_and_subword(
         Uniformity::Varying,
         IrOp::BufferStoreSubword { buffer: b0, byte_address: off, value: a32, bits: 8 },
     );
+    // Raw load on a formatted buffer slot MUST also keep explicit bounds (its descriptor keeps
+    // exact byte range `size + adj`, not truncated to `& !3`).
+    let _raw_on_fmt = ir.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Varying,
+        IrOp::BufferLoad { buffer: b0, dword_offset: off, count: 1, unchecked_bounds: false },
+    );
 
     let p_sw = HostProfile { robust_buffer_access: false, ..HostProfile::default() };
     let p_hw = HostProfile { robust_buffer_access: true, ..HostProfile::default() };
@@ -2553,7 +2561,136 @@ fn robust_buffer_access_keeps_explicit_bounds_for_atomics_formatted_and_subword(
     let is_sw = insts(&m_sw.spirv);
     let is_hw = insts(&m_hw.spirv);
     let count = |is: &[(u32, Vec<u32>)], opc: u32| is.iter().filter(|(op, _)| *op == opc).count();
-    assert_eq!(count(&is_hw, 247), count(&is_sw, 247), "all 5 non-raw/atomic ops keep OpSelectionMerge");
-    assert_eq!(count(&is_hw, 176), count(&is_sw, 176), "all 5 non-raw/atomic ops keep OpULessThan");
-    assert_eq!(count(&is_hw, 247), 5);
+    assert_eq!(count(&is_hw, 247), count(&is_sw, 247), "all 6 ops on formatted/atomic slot keep OpSelectionMerge");
+    assert_eq!(count(&is_hw, 176), count(&is_sw, 176), "all 6 ops on formatted/atomic slot keep OpULessThan");
+    assert_eq!(count(&is_hw, 247), 6);
+}
+
+/// Read-only buffer alias (`HostProfile::read_only_buffers`, reference `KYTY_RO_BUFFERS`,
+/// `spirvEmitterModule.cpp:362-393`, `spirvEmitterMemoryHelpers.cpp:372-378`):
+/// - Mixed read-only + read-write buffers: a second `NonWritable` variable aliases the same
+///   `KIND_BUFFERS` binding; loads from read-only slots target the `NonWritable` variable while
+///   writable slots stay on the writable array.
+/// - All read-only buffers: the single `KIND_BUFFERS` variable itself is decorated `NonWritable`.
+/// - Default (`read_only_buffers: false`) emits no `NonWritable` decoration on `KIND_BUFFERS`.
+/// - Any indirect written buffer disables `NonWritable` aliasing.
+#[test]
+fn read_only_buffers_uses_nonwritable_alias() {
+    use psvi_shc_ir::spec::{BufferSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+
+    let build_mixed = |indirect_write: bool| {
+        let mut ir = IrProgram::new(Stage::Compute, 0xd2, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let b_ro = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            false,
+        );
+        let b_rw = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 4, dwords: 4 },
+            AccessFlags::READ_WRITE,
+            false,
+            false,
+        );
+        if indirect_write {
+            ir.specialization = Some(Specialization {
+                buffers: vec![
+                    BufferSpec::default(),
+                    BufferSpec { indirect_root: 1, ..BufferSpec::default() },
+                ],
+                ..Specialization::default()
+            });
+        }
+        let bb = ir.add_block();
+        let tid = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(0));
+        let v_ro = ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferLoad { buffer: b_ro, dword_offset: tid, count: 1, unchecked_bounds: false },
+        );
+        let v_rw = ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferLoad { buffer: b_rw, dword_offset: tid, count: 1, unchecked_bounds: false },
+        );
+        let sum = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(v_ro, v_rw));
+        ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStore { buffer: b_rw, dword_offset: tid, values: vec![sum] });
+        ir
+    };
+
+    let buf_vars = |w: &[u32]| -> Vec<(u32, bool)> {
+        let is = insts(w);
+        let has_deco = |id: u32, d: u32, val: Option<u32>| {
+            is.iter().any(|(op, a)| {
+                *op == 71 && a.first() == Some(&id) && a.get(1) == Some(&d) && val.is_none_or(|v| a.get(2) == Some(&v))
+            })
+        };
+        is.iter()
+            .filter(|(op, a)| *op == 59 && a.get(2) == Some(&12)) // OpVariable StorageBuffer
+            .filter(|(_, a)| has_deco(a[1], 34, Some(0)) && has_deco(a[1], 33, Some(KIND_BUFFERS)))
+            .map(|(_, a)| (a[1], has_deco(a[1], 24, None))) // (var_id, NonWritable)
+            .collect()
+    };
+
+    // 1. Default off: single writable variable
+    let ir_mixed = build_mixed(false);
+    let m_def = emit_spirv(&ir_mixed, &HostProfile::default()).unwrap();
+    assert_eq!(buf_vars(&m_def.spirv).len(), 1);
+    assert!(!buf_vars(&m_def.spirv)[0].1, "default keeps KIND_BUFFERS writable");
+
+    // 2. Mixed RO + RW with read_only_buffers: one writable + one NonWritable alias on same binding
+    let p_ro = HostProfile { read_only_buffers: true, robust_buffer_access: true, ..HostProfile::default() };
+    let m_ro = emit_spirv(&ir_mixed, &p_ro).unwrap();
+    verify_spirv_structure(&m_ro.spirv).unwrap();
+    run_spirv_val(&m_ro.spirv, "ro-mixed");
+    let vars = buf_vars(&m_ro.spirv);
+    assert_eq!(vars.len(), 2, "mixed RO+RW emits writable array + NonWritable alias: {vars:?}");
+    let var_rw = vars.iter().find(|&&(_, nw)| !nw).map(|&(id, _)| id).expect("writable var");
+    let var_ro = vars.iter().find(|&&(_, nw)| nw).map(|&(id, _)| id).expect("NonWritable var");
+    // AccessChains: slot 0 load uses var_ro; slot 1 load & store use var_rw
+    let is_ro = insts(&m_ro.spirv);
+    let consts: std::collections::HashMap<u32, u32> =
+        is_ro.iter().filter(|(op, a)| *op == 43 && a.len() == 3).map(|(_, a)| (a[1], a[2])).collect();
+    let acs: Vec<(u32, Option<u32>)> = is_ro
+        .iter()
+        .filter(|(op, a)| *op == 65 && (a.get(2) == Some(&var_ro) || a.get(2) == Some(&var_rw)))
+        .map(|(_, a)| (a[2], consts.get(&a[3]).copied()))
+        .collect();
+    assert!(acs.contains(&(var_ro, Some(0))), "slot 0 reads via NonWritable alias: {acs:?}");
+    assert!(!acs.iter().any(|&(v, _)| v == var_ro && acs.iter().any(|&(v2, s)| v2 == var_ro && s == Some(1))));
+    assert!(acs.iter().filter(|&&(v, s)| v == var_rw && s == Some(1)).count() == 2, "slot 1 load+store use writable var: {acs:?}");
+
+    // 3. All read-only buffers: single variable decorated NonWritable directly
+    let mut ir_all_ro = IrProgram::new(Stage::Compute, 0xd3, 64);
+    ir_all_ro.compute.workgroup_size = [64, 1, 1];
+    let b0 = ir_all_ro.resources.get_or_insert_buffer(
+        ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+        AccessFlags::READ,
+        false,
+        false,
+    );
+    let bb = ir_all_ro.add_block();
+    let zero = ir_all_ro.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(0));
+    let _v = ir_all_ro.emit(
+        bb,
+        IrType::U32,
+        Uniformity::Varying,
+        IrOp::BufferLoad { buffer: b0, dword_offset: zero, count: 1, unchecked_bounds: false },
+    );
+    let m_all_ro = emit_spirv(&ir_all_ro, &p_ro).unwrap();
+    verify_spirv_structure(&m_all_ro.spirv).unwrap();
+    run_spirv_val(&m_all_ro.spirv, "ro-all");
+    let vars_all = buf_vars(&m_all_ro.spirv);
+    assert_eq!(vars_all.len(), 1, "all-RO needs only one variable");
+    assert!(vars_all[0].1, "all-RO variable is decorated NonWritable");
+
+    // 4. Indirect written buffer disables RO aliasing (spirvEmitterModule.cpp:371-384)
+    let m_ind = emit_spirv(&build_mixed(true), &p_ro).unwrap();
+    let vars_ind = buf_vars(&m_ind.spirv);
+    assert_eq!(vars_ind.len(), 1, "indirect write disables RO alias");
+    assert!(!vars_ind[0].1, "indirect write leaves KIND_BUFFERS writable");
 }
