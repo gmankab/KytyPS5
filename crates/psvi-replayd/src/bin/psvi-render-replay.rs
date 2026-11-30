@@ -2624,6 +2624,18 @@ fn main() -> ExitCode {
             println!("trace word {a:#x}: canonical {c:#x}; aliases of its page {al:x?}");
             c
         });
+        // `PSVI_RR_CANON=ADDR:LEN,..` (hex, diagnostics): the canonical pieces of each range
+        // (more than one: the arena keys a binding of it by its guest address, alias-split).
+        if let Ok(spec) = std::env::var("PSVI_RR_CANON") {
+            for item in spec.split(',') {
+                let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
+                if let Some((a, n)) = item.split_once(':').and_then(|(a, n)| Some((hex(a)?, hex(n)?))) {
+                    let mut v = Vec::new();
+                    amap.canonical(a, n.max(1), &mut v);
+                    println!("canon {a:#x}+{n:#x}: {} pieces {:x?}", v.len(), &v[..v.len().min(24)]);
+                }
+            }
+        }
         if !flag("--no-alias-arena") {
             r.lower.set_aliases(Some(Arc::clone(&amap)));
         }
@@ -4411,13 +4423,15 @@ fn main() -> ExitCode {
             );
         }
         println!(
-            "arena: frame region {} KiB in use; {} live extents, {:.1} MiB, extent region high water {:.1} MiB (mode {}); {} alias-split bindings, {} extents retired mid-unit",
+            "arena: frame region {} KiB in use; {} live extents, {:.1} MiB, extent region high water {:.1} MiB (mode {}); {} alias-split bindings (homes copied in {:.1} MiB, written back {:.1} MiB), {} extents retired mid-unit",
             r.lower.arena.end().saturating_sub(r.lower.arena.frame_base()) / 1024,
             r.lower.arena.guest_copies().len(),
             r.lower.arena.extent_bytes() as f64 / 1048576.0,
             r.lower.arena.extent_high_water() as f64 / 1048576.0,
             if r.lower.arena.persistent() { "persistent" } else { "per frame" },
             last.alias_split,
+            last.alias_sync_in_bytes as f64 / 1048576.0,
+            last.alias_sync_out_bytes as f64 / 1048576.0,
             last.mid_unit_retires
         );
         println!("skipped passes (harness rule): {skipped_passes}");
