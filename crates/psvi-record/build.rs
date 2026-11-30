@@ -34,9 +34,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLSLC");
     println!("cargo:rerun-if-env-changed=GLSLANG");
     let glslc = std::env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
-    let glslang = std::env::var("GLSLANG").unwrap_or_else(|_| {
-        r"F:\Users\Snake\Downloads\gtavips5\anyps5\tools\glslang\bin\glslang.exe".to_string()
-    });
+    let glslang = std::env::var("GLSLANG").unwrap_or_else(|_| "glslang".to_string());
     let shaders: &[&str] = &["indirect_guard"];
     for n in shaders {
         let p = src.join(format!("{n}.comp"));
