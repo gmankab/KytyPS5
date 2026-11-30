@@ -4131,7 +4131,12 @@ impl RenderSide for LiveRender<'_> {
                         if let Some(d) = known.filter(|_| self.mem.overlay_enabled() && n > 0 && n <= (16 << 20)) {
                             let mut cur = vec![0u8; d.len()];
                             let ok = rd.bytes(m.dst, &mut cur);
-                            self.write_back(m.dst, &d, ok.then_some(&cur[..]));
+                            // Over GPU-written bytes the memory can hold the same bytes as the
+                            // write while the arena holds the GPU's: the write goes whole (a
+                            // difference against the memory would skip those bytes; gold-1d
+                            // pass 34, the V# count at 0x10a46a5868).
+                            let gpu = self.gpu_written().overlaps(m.dst, n);
+                            self.write_back(m.dst, &d, (ok && !gpu).then_some(&cur[..]));
                             // Resolve's rule: data in the packet / copies from CPU-known
                             // memory are not GPU-written.
                             // (While a segment is lowered the copy's source was judged
