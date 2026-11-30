@@ -223,6 +223,12 @@ pub struct HostProfile {
     pub lds_lane_sync: bool,
     pub image_heap_capacity: u32,
     pub layout: LayoutVersion,
+    /// `VkPhysicalDeviceFloatControlsProperties::shaderDenormFlushToZeroFloat32`: the device can
+    /// flush 32-bit denormals to zero natively, so the emitter declares the SPIR-V
+    /// `DenormFlushToZero` execution mode instead of emitting the flush-to-zero emulation
+    /// (the reference's `EmitterState::profile.relaxed_float` also skips the emulation,
+    /// spirvEmitterAluHelpers.cpp:163-175). Default `false`: keep the emulation.
+    pub denorm_flush_to_zero: bool,
 }
 
 impl Default for HostProfile {
@@ -237,6 +243,7 @@ impl Default for HostProfile {
             lds_lane_sync: true,
             image_heap_capacity: 262_144,
             layout: LayoutVersion::V0,
+            denorm_flush_to_zero: false,
         }
     }
 }

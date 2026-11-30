@@ -117,6 +117,73 @@ fn emit_guest_min_max(
     id
 }
 
+/// Guest flush-to-zero that the translator emulates around the inputs of V_RCP / V_RSQ /
+/// V_SQRT / V_LOG: `select(|a| < FLT_MIN, a * 0, a)` (EmitFlushF32DenormToSignedZero,
+/// spirvEmitterAluHelpers.cpp:163-175; the callers, spirvEmitterAlu.cpp:355-388). With a device
+/// that flushes 32-bit denormals natively ([`HostProfile::denorm_flush_to_zero`]) the
+/// `DenormFlushToZero` execution mode does the same, so these instructions are not emitted.
+/// Returns, per instruction not to emit, the value that replaces it (`None`: no result needed).
+fn denorm_flush_elisions(ir: &IrProgram) -> HashMap<ValueId, Option<ValueId>> {
+    let mut defs: HashMap<ValueId, &IrOp> = HashMap::new();
+    let mut uses: HashMap<ValueId, u32> = HashMap::new();
+    for blk in &ir.blocks {
+        for i in &blk.insts {
+            defs.insert(i.id, &i.op);
+            i.op.for_each_operand(|v| *uses.entry(v).or_insert(0) += 1);
+        }
+        if let IrTerminator::CondBranch { cond, .. } = &blk.terminator {
+            *uses.entry(*cond).or_insert(0) += 1;
+        }
+    }
+    // a helper used by anything else stays
+    let elide = |out: &mut HashMap<ValueId, Option<ValueId>>, v: ValueId| {
+        if uses.get(&v).copied().unwrap_or(0) == 1 {
+            out.entry(v).or_insert(None);
+        }
+    };
+    let mut out = HashMap::new();
+    let mut seen: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    for blk in &ir.blocks {
+        for i in &blk.insts {
+            if let Some((source, helpers)) = denorm_flush_source(&i.op, &defs, &uses, &seen) {
+                out.insert(i.id, Some(source));
+                for h in helpers {
+                    elide(&mut out, h);
+                }
+            }
+            seen.insert(i.id);
+        }
+    }
+    out
+}
+
+fn is_f32_const(defs: &HashMap<ValueId, &IrOp>, v: &ValueId, bits: u32) -> bool {
+    matches!(defs.get(v), Some(IrOp::ConstF32(b)) if *b == bits)
+}
+
+/// The source `a` of one flush-to-zero emulation in `op` and the helper values it alone uses:
+/// `select(|a| < FLT_MIN, a * 0, a)` with every helper referenced once.
+fn denorm_flush_source(
+    op: &IrOp,
+    defs: &HashMap<ValueId, &IrOp>,
+    uses: &HashMap<ValueId, u32>,
+    seen: &std::collections::HashSet<ValueId>,
+) -> Option<(ValueId, [ValueId; 5])> {
+    let IrOp::Select { cond, if_true, if_false } = op else { return None };
+    let (IrOp::FCmpLt(mag, min), IrOp::FMul(x, y)) = (defs.get(cond)?, defs.get(if_true)?) else {
+        return None;
+    };
+    let IrOp::FAbs(a) = defs.get(mag)? else { return None };
+    let zero = if x == a { y } else if y == a { x } else { return None };
+    let flush = if_false == a
+        && seen.contains(a)
+        && is_f32_const(defs, min, 0x0080_0000)
+        && is_f32_const(defs, zero, 0)
+        && uses.get(cond).copied() == Some(1)
+        && uses.get(if_true).copied() == Some(1);
+    flush.then_some((*a, [*cond, *if_true, *mag, *min, *zero]))
+}
+
 pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule, SafeReason> {
     if ir.stage == Stage::Mesh {
         return mesh::emit(ir, profile); // mesh stage (SHCMESH)
@@ -941,6 +1008,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     if ir.resources.uses_float64 {
         b.execution_mode(fn_main, 4461, &[64]);
     }
+    if profile.denorm_flush_to_zero {
+        // The device flushes fp32 denormals natively
+        // (VkPhysicalDeviceFloatControlsProperties::shaderDenormFlushToZeroFloat32): the
+        // execution mode replaces the translator's `select(|a| < FLT_MIN, a * 0, a)` on the
+        // inputs of V_RCP/V_RSQ/V_SQRT/V_LOG, and `denorm_flush_elisions` drops those
+        // instructions (EmitFlushF32DenormToSignedZero, spirvEmitterAluHelpers.cpp:163-175).
+        b.capability(4465); // DenormFlushToZero
+        b.execution_mode(fn_main, 4460, &[32]);
+    }
     if ir.stage == Stage::Compute {
         let [sx, sy, sz] = ir.compute.workgroup_size;
         // SHCWAVE: two guest lanes per host invocation (spirvEmitterModule.cpp:925-931)
@@ -998,6 +1074,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let mut buf_off: Vec<u32> = Vec::new();
     let mut buf_len: Vec<u32> = Vec::new();
     let mut mesh_slots = mesh::MeshSlots::default(); // mesh stage (SHCMESH)
+    // FTZ: instructions the native DenormFlushToZero execution mode replaces
+    let denorm_flush = if profile.denorm_flush_to_zero { denorm_flush_elisions(ir) } else { HashMap::new() };
 
     for (bi, block) in ir.blocks.iter().enumerate() {
         SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[block_labels[bi]]);
@@ -1027,6 +1105,16 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             if half != cur_half {
                 std::mem::swap(&mut val_map, &mut val_map_other);
                 cur_half = half;
+            }
+            // FTZ: the flush-to-zero emulation is the execution mode's job (see
+            // `denorm_flush_elisions`); alias the select to its source and skip the helpers.
+            if let Some(repl) = denorm_flush.get(&inst.id) {
+                if let Some(v) = repl {
+                    if let Some(&x) = val_map.get(v) {
+                        val_map.insert(inst.id, x);
+                    }
+                }
+                continue;
             }
             match &inst.op {
                 IrOp::PredBegin(cond) => {
