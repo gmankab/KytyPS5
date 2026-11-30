@@ -910,3 +910,38 @@ fn ds_64bit_atomics_translate_with_op() {
     assert_eq!(n(AtomicOp::UMax), 1, "umax64");
     assert!(ir.resources.uses_int64_atomics, "int64 atomics capability flagged");
 }
+
+/// shc-msad-u8: four byte-lane differences, each masked by its nonzero reference byte.
+#[test]
+fn msad_u8_accumulates_masked_byte_diffs() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let mut i = Instruction::default();
+    i.opcode = Opcode::VMsadU8;
+    i.family = psvi_shc_decode::Family::Vop3;
+    i.dst = vgpr(10);
+    i.src0 = vgpr(1);
+    i.src1 = vgpr(2);
+    i.src2 = vgpr(3);
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program { instructions: vec![i, end], decoded_words: 8, has_swap_pc: false };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0xad, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    let extracts = ops.iter().filter(|o| matches!(o, IrOp::BitFieldExtractU { .. })).count();
+    assert_eq!(extracts, 8, "4 lhs + 4 rhs byte extracts");
+    let smaxes = ops.iter().filter(|o| matches!(o, IrOp::SMax(_, _))).count();
+    assert_eq!(smaxes, 4, "one abs per byte");
+    let selects = ops.iter().filter(|o| matches!(o, IrOp::Select { .. })).count();
+    assert!(selects >= 4, "zero-byte masking");
+    let adds = ops.iter().filter(|o| matches!(o, IrOp::IAdd(_, _))).count();
+    assert!(adds >= 4, "accumulation chain");
+}
