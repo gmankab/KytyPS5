@@ -783,6 +783,9 @@ pub struct LiveStats {
     pub live_modules: u64,
     /// Ops refused for a module that needs host data PSVI does not write (ray query).
     pub ops_unsupported_module: u64,
+    /// Ops refused because one of their modules ran over the wait probe (1 s) on the GPU
+    /// before (`PSVI_RENDER_SLOW_MODULE_GUARD`).
+    pub ops_slow_module: u64,
     /// Dispatches lowered with a uniform buffer fill fact (resolve).
     pub ops_fill: u64,
     /// Flips not presented: the display buffer was last rendered in an earlier frame / a
@@ -1079,6 +1082,10 @@ pub struct LiveRender<'s> {
     refused_dirty: Vec<(u64, u64)>,
     /// `PSVI_RENDER_CHAIN_EXPIRE=1`: [`Self::refused_dirty`] leaves the set at frame ends.
     chain_expire: bool,
+    /// Modules a "still running" hang report found running (`PSVI_RENDER_SLOW_MODULE_GUARD`,
+    /// default on, `0` off): ops using them are refused from then on.
+    slow_modules: HashSet<u64>,
+    slow_guard: bool,
 }
 
 /// Golden per-pass GPU-written buffer ranges (offline ground truth).
@@ -1573,6 +1580,8 @@ impl<'s> LiveRender<'s> {
             last_noted: None,
             refused_dirty: Vec::new(),
             chain_expire,
+            slow_modules: HashSet::new(),
+            slow_guard: std::env::var("PSVI_RENDER_SLOW_MODULE_GUARD").as_deref() != Ok("0"),
         })
     }
 
@@ -2192,6 +2201,20 @@ impl<'s> LiveRender<'s> {
                         if !probe.is_zero() && matches!(r, Err(psvi_vk::VkError::Timeout(_))) {
                             if let Some(d) = self.renderer.device.as_mut() {
                                 d.hang_report(&format!("still running {} ms after the submit", probe.as_millis()));
+                                // The running node's modules are not run again in this process:
+                                // in the live world runs the same compute pair ran for seconds
+                                // at every world entry, and repeating it preceded a full reset.
+                                if self.slow_guard {
+                                    let m = d.running_modules();
+                                    if !m.is_empty() {
+                                        self.log.line(&format!(
+                                            "PSVI-RENDER: modules {:016x?} ran over {} ms: their ops are refused from now on",
+                                            m,
+                                            probe.as_millis()
+                                        ));
+                                        self.slow_modules.extend(m);
+                                    }
+                                }
                             }
                             r = self.ctx.queue().wait(v, Some(Duration::from_secs(10) - probe));
                         }
@@ -2394,6 +2417,20 @@ impl<'s> LiveRender<'s> {
             self.stats.ops_fill += 1;
         }
         self.learn_module_facts(seg, &w);
+        // Modules that ran over the wait probe on the GPU are not run again.
+        if !self.slow_modules.is_empty()
+            && let Some(id) = w
+                .stages
+                .get(&seg.stages)
+                .iter()
+                .filter_map(|sb| sb.module.module_id)
+                .find(|m| self.slow_modules.contains(m))
+        {
+            self.stats.ops_slow_module += 1;
+            let _ = self.renderer.lower.refuse_host(&inp, format!("module {id:016x} ran over the wait probe before"));
+            self.note_writes(seg, op, false);
+            return;
+        }
         // Modules that need host data PSVI does not write (ray query) are refused.
         if let Some((id, why)) = self.unsupported_stage(seg, &w) {
             self.stats.ops_unsupported_module += 1;

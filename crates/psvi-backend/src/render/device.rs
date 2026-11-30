@@ -25,7 +25,7 @@ use psvi_vk::{
     Buffer, BufferDesc, Context, DeviceContext, Image, ImageDesc, ImageView, MemoryClass, ViewDesc,
 };
 
-use super::hang::{LastUnit, crumb_line, guard_record_line};
+use super::hang::{LastUnit, crumb_line, guard_record_line, running_modules};
 use super::heap::{HeapDevice, HeapHost};
 use super::lower::{GUARD, GUARD_JOBS, GUARD_KEY, LOOP_REPORT, Lowering, PushPatch, TEX_IMG0, TargetSlot, Unit};
 use super::tex::{TexImage, TexSource, TexView, format_aspects};
@@ -422,6 +422,15 @@ impl<'c> DeviceHalf<'c> {
     /// mapped): the running plan node and its ops from the breadcrumbs, and the guard's slots as
     /// the GPU wrote them so far (verdicts, the largest launches with their op tags). Written to
     /// the pre-submit log; returns the lines.
+    /// The modules of the last unit's node the breadcrumbs show running now (empty: none runs,
+    /// or no breadcrumbs).
+    pub fn running_modules(&self) -> Vec<u64> {
+        match (&self.last_unit, self.stage.breadcrumbs().map(psvi_vk::Breadcrumbs::read)) {
+            (Some(u), Some(Ok(s))) => running_modules(u, s.last_begun, s.last_ended),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn hang_report(&mut self, why: &str) -> Vec<String> {
         let mut out = Vec::new();
         let Some(u) = self.last_unit.clone() else {
