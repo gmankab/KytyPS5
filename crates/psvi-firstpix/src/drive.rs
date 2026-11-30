@@ -677,12 +677,13 @@ fn drive_late_in<'c, 's, 'e>(
     // loads on first sight as before (one the pool is loading at that moment is waited for).
     // The pool stops when the drive returns.
     // `PSVI_DRIVE_WARM_THREADS=N`: pool threads (default: the machine's hardware threads
-    // less this one; 0: off).
+    // less three, at least one: with this thread that leaves two hardware threads free on any
+    // machine, so it stays usable; 0: off).
     let warm_threads = std::env::var("PSVI_DRIVE_WARM_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1))
+            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(3).max(1))
         });
     let warm_pool = warm_threads > 0;
     if warm_pool {

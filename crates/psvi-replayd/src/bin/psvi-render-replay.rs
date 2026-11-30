@@ -588,9 +588,11 @@ fn run_cmp(j: CmpJob) -> CmpDone {
     }
 }
 
-/// Worker threads for [`CmpJob`]s: as many as the machine has hardware threads
-/// (`std::thread::available_parallelism`; `PSVI_COMPARE_THREADS=N` overrides, 0 = on the render
-/// thread as before). Results come back in submission order, so the output reads as before.
+/// Worker threads for [`CmpJob`]s: the machine's hardware threads less three, at least one
+/// (`std::thread::available_parallelism`; with the render thread that leaves two hardware
+/// threads free on any machine, so it stays usable; `PSVI_COMPARE_THREADS=N` overrides, 0 = on
+/// the render thread as before). Results come back in submission order, so the output reads as
+/// before.
 struct CmpPool {
     tx: Option<std::sync::mpsc::SyncSender<(usize, CmpJob)>>,
     rx: std::sync::mpsc::Receiver<(usize, CmpDone)>,
@@ -613,7 +615,9 @@ impl CmpPool {
             std::env::var("PSVI_COMPARE_THREADS")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(3).max(1))
+                })
         };
         // The queue is bounded: a job holds two images, and a render thread that is ahead of
         // the workers waits instead of piling them up.
@@ -2762,8 +2766,8 @@ fn main() -> ExitCode {
         let mut refused_ops = 0u32;
         let mut module_refusals = 0u32;
         let mut pending_cmp: Vec<(u32, GoldenTarget, u32)> = Vec::new();
-        // Target comparisons run on every hardware thread (on this thread in a measurement
-        // repeat, where nothing else may load the CPU).
+        // Target comparisons run on the hardware threads but two (on this thread in a
+        // measurement repeat, where nothing else may load the CPU).
         let mut cmp_pool = CmpPool::new(repeat > 0);
         let mut iso_rows: Vec<String> = Vec::new();
         // golden/buffers comparison after every pass that has a record (on by default).

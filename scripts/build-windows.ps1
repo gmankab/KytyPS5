@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([ValidateRange(1, 64)][int]$Jobs = 12)
+# Jobs: the machine's hardware threads less two (it stays usable while building), 1 to 64.
+param([ValidateRange(1, 64)][int]$Jobs = [Math]::Min(64, [Math]::Max(1, [Environment]::ProcessorCount - 2)))
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot

@@ -252,9 +252,10 @@ impl<'c> RecordStage<'c> {
             }
         }
         let pipelines = PipelineTable::new(&f.input.pipelines);
-        // First-use driver compiles take seconds each: resolve the unit's pipelines on every
-        // core before recording instead of one by one as the recorder meets them
-        // (`PSVI_COMPILE_THREADS`, 1 = off; a source that is already compiled returns at once).
+        // First-use driver compiles take seconds each: resolve the unit's pipelines on the
+        // hardware threads but two (so the machine stays usable) before recording instead of
+        // one by one as the recorder meets them (`PSVI_COMPILE_THREADS`, 1 = off; a source that
+        // is already compiled returns at once).
         let threads = std::env::var("PSVI_COMPILE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
