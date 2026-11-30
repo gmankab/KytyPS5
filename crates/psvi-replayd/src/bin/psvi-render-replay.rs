@@ -281,6 +281,20 @@ fn untaint_target_writes(lower: &mut psvi_backend::render::Lowering, ops: &[OpIn
 
 /// `--isolate`: of the bytes where the run (`got`) differs from the reference (`want`), how many
 /// the run left as its input memory held them (`input`, the pass's input bytes). Returns
+/// `Some((record bytes, records))` when `got` and `want` hold the same multiset of records of
+/// 4, 8, 16 or 32 bytes in another order (an atomic append list), smallest size first.
+fn reordered_records(got: &[u8], want: &[u8]) -> Option<(usize, u64)> {
+    if got.len() != want.len() || got == want {
+        return None;
+    }
+    [4usize, 8, 16, 32].into_iter().filter(|&r| got.len() >= 2 * r).find_map(|r| {
+        match psvi_trace::gold::compare_records(got, want, r) {
+            psvi_trace::gold::RecordCompare::Reordered { records } => Some((r, records)),
+            _ => None,
+        }
+    })
+}
+
 /// (differing, unwritten). All differing bytes unwritten means no op of the run changed them:
 /// either the reference's ops wrote there and ours did not, or the reference's buffer started
 /// from other bytes than the run's memory (frame start: GPU state the capture does not hold).
@@ -1213,7 +1227,12 @@ impl<'t> ReplayAssist<'t> {
                     let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
                     let ours = seg.words.get(a..a + n)?;
                     if own {
-                        let (accepted, bad) = psvi_firstpix::srt::pointer_diff_own_words(ours, f, mapped);
+                        // A pointer-like pair only in our words that the op never addresses
+                        // is data the GPU computed (gold-1d op 2164: counts `37a 10`).
+                        let acc = seg.op_accesses(w);
+                        let (accepted, bad) = psvi_firstpix::srt::pointer_diff_own_words_addressed(ours, f, mapped, &|p| {
+                            psvi_backend::render::assist::op_addresses(acc, p)
+                        });
                         if accepted > 0
                             && let Some(d) = psvi_firstpix::srt::pointer_diff(ours, f, mapped)
                         {
@@ -1975,6 +1994,18 @@ fn main() -> ExitCode {
                     a.usage, a.range.address, a.range.bytes, a.read, a.write, po.late, w.gpu_dependent
                 );
             }
+            // The flattened SRT per stage, ours and the reference's (the SRT guard's inputs).
+            for sb in w.stages.get(&seg.stages) {
+                let (a, n) = (sb.flat_srt.start as usize, sb.flat_srt.len as usize);
+                let hex = |v: &[u32]| v.iter().take(32).map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" ");
+                println!(
+                    "  op-info {ord}: slot {} flat SRT (run data {}) ours [{}] reference [{}]",
+                    sb.slot,
+                    po.run_data,
+                    hex(seg.words.get(a..a + n).unwrap_or(&[])),
+                    srt_all.get(&(ord, u32::from(sb.slot))).map_or("-".into(), |r| hex(&r.flat))
+                );
+            }
         }
     }
     // Diagnostic `PSVI_RR_READABLE=addr:len,..` (hex): readable prefix and mapped pages.
@@ -2704,7 +2735,8 @@ fn main() -> ExitCode {
                     Some(gpu_resolve::OpIo { ordinal: po.ordinal, loads, writes, group: ci, refused, stale })
                 })
                 .collect();
-            let d = gpu_resolve::plan(&io, rw, atomic);
+            // `--isolate`: earlier passes' words are the reference's (golden), not this run's.
+            let d = gpu_resolve::plan_with(&io, rw, atomic, isolate);
             // Diagnostic `--op-info`: the walk's loads and their newest earlier writer
             // (`+`: the word is in FILE).
             for ord in arg("--op-info")
@@ -3598,6 +3630,10 @@ fn main() -> ExitCode {
                         let (mut eq, mut ne, mut absent, mut supplied) = (0u32, 0u32, 0u32, 0u64);
                         let (mut reordered, mut unwritten) = (0u32, 0u32);
                         let mut first: Option<String> = None;
+                        // Every range that is not equal, by its first writer op (the earliest
+                        // real difference is the one to explain first).
+                        let mut classes: Vec<(u64, String)> = Vec::new();
+                        let first_writer = |x: &psvi_trace::gold::GoldenBufferRange| x.writer_ops.iter().min().copied().unwrap_or(u64::MAX);
                         for (x, g) in gb.ranges.iter().zip(&got) {
                             let Some(w) = trace.golden_bytes(&x.data).filter(|_| x.status == DataStatus::Ok) else {
                                 continue;
@@ -3610,7 +3646,18 @@ fn main() -> ExitCode {
                                         Some(psvi_trace::gold::RecordCompare::Reordered { .. })
                                     ) =>
                                 {
-                                    reordered += 1
+                                    reordered += 1;
+                                    classes.push((first_writer(x), format!("{:#x}+{:#x}: reordered (--append-list)", x.address, x.size)));
+                                }
+                                Some(g) if reordered_records(g, w).is_some() => {
+                                    // Without `--append-list`: the same multiset of records of
+                                    // some size (an append list filled in another order).
+                                    reordered += 1;
+                                    let (rec, n) = reordered_records(g, w).unwrap_or_default();
+                                    classes.push((
+                                        first_writer(x),
+                                        format!("{:#x}+{:#x}: reordered (same {n} records of {rec} bytes, other order)", x.address, x.size),
+                                    ));
                                 }
                                 Some(g) => {
                                     ne += 1;
@@ -3625,6 +3672,22 @@ fn main() -> ExitCode {
                                     if nd > 0 && nu == nd {
                                         unwritten += 1;
                                     }
+                                    let k = g.iter().zip(w).position(|(p, q)| p != q).unwrap_or(0) & !3;
+                                    let word = |b: &[u8]| {
+                                        b.get(k..k + 4).map_or(0, |c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                    };
+                                    classes.push((
+                                        first_writer(x),
+                                        format!(
+                                            "{:#x}+{:#x}: {} ({nd} bytes differ, {nu} unwritten; first at +{k:#x}: ours {:08x} reference {:08x}) writers {:?}",
+                                            x.address,
+                                            x.size,
+                                            if nd > 0 && nu == nd { "only unwritten" } else { "REAL" },
+                                            word(g),
+                                            word(w),
+                                            &x.writer_ops[..x.writer_ops.len().min(12)]
+                                        ),
+                                    ));
                                     if first.is_none() {
                                         let k = g.iter().zip(w).position(|(p, q)| p != q).unwrap_or(0) & !3;
                                         let words = |b: &[u8]| -> String {
@@ -3654,6 +3717,10 @@ fn main() -> ExitCode {
                         // Device-address stores are in the record too: the "all memory" taint
                         // of a refused page-table writer is covered.
                         r.lower.host_provided_page_table();
+                        classes.sort_by_key(|c| c.0);
+                        for (fw, c) in &classes {
+                            println!("    ISO range pass {} first writer {fw}: {c}", chain[ci].pass);
+                        }
                         iso_rows.push(format!(
                             "ISO pass {:3} ops {:5}..={:5} {:4} ops {:4} refused{}: ranges {:3} compared {:3} equal {:3} differ ({:3} only unwritten) {:2} absent{}{}",
                             chain[ci].pass,
@@ -4025,7 +4092,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{gold_granules, unit_len, unwritten_diffs};
+    use super::{gold_granules, reordered_records, unit_len, unwritten_diffs};
 
     #[test]
     fn unit_ends_before_an_op_reading_a_page_changed_inside_it() {
@@ -4047,6 +4114,16 @@ mod tests {
     }
 
     const G: u64 = 64 << 10;
+
+    #[test]
+    fn reordered_records_finds_append_lists() {
+        let w = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(reordered_records(&w(&[0x36, 0x64, 0x37, 0xd]), &w(&[0x64, 0x36, 0x37, 0xd])), Some((4, 4)));
+        // Pairs of dwords swapped as a whole: 8-byte records (4-byte multiset equal too).
+        assert_eq!(reordered_records(&w(&[1, 2, 3, 4]), &w(&[3, 4, 1, 2])), Some((4, 4)));
+        assert_eq!(reordered_records(&w(&[1, 2]), &w(&[1, 2])), None);
+        assert_eq!(reordered_records(&w(&[1, 2]), &w(&[1, 3])), None);
+    }
 
     #[test]
     fn unwritten_diffs_counts_bytes_the_run_left_as_input() {

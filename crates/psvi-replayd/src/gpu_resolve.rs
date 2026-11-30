@@ -190,6 +190,16 @@ pub fn load_writers(ops: &[OpIo<'_>], ord: u64) -> Vec<(u64, Option<u64>)> {
 /// semantics), so everything the pass writes is missing for later readers.
 #[must_use]
 pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
+    plan_with(ops, have, atomic, false)
+}
+
+/// [`plan`]; `isolated`: every pass (`OpIo::group`) starts on the reference's memory (the
+/// replay's `--isolate`: the golden bytes of the earlier passes replace the run's), so only
+/// writers of the op's OWN pass make its words this run's (an earlier pass's words come from
+/// the golden data, not from a read-back).
+#[must_use]
+pub fn plan_with(ops: &[OpIo<'_>], have: &RunWords, atomic: bool, isolated: bool) -> Deferral {
+    let new_group = |i: usize| isolated && i > 0 && ops[i].group != ops[i - 1].group;
     let mut newest = Newest::default();
     let mut d = Deferral::default();
     let mut off = vec![false; ops.len()];
@@ -199,6 +209,9 @@ pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
     {
         let mut nw = Newest::default();
         for (i, op) in ops.iter().enumerate() {
+            if new_group(i) {
+                nw = Newest::default();
+            }
             pending[i] = op.refused
                 && op.stale
                 && op.loads.iter().any(|&a| !have.covers(op.ordinal, a & !3) && nw.of(a & !3).is_some());
@@ -213,6 +226,9 @@ pub fn plan(ops: &[OpIo<'_>], have: &RunWords, atomic: bool) -> Deferral {
         if atomic { (0..ops.len()).filter(|&i| refused(i)).map(|i| ops[i].group).collect() } else { HashSet::new() };
     let mut i = 0;
     while i < ops.len() {
+        if new_group(i) {
+            newest = Newest::default();
+        }
         let op = &ops[i];
         if refused(i) || skipped.contains(&op.group) {
             off[i] = true;
@@ -324,6 +340,18 @@ mod tests {
 
     fn op(ordinal: u64, loads: &'static [u64], writes: &[(u64, u64)]) -> OpIo<'static> {
         OpIo { ordinal, loads, writes: writes.to_vec(), group: 0, refused: false, stale: false }
+    }
+
+    #[test]
+    fn isolated_passes_need_only_their_own_writers() {
+        let mut a = op(1, &[], &[(0x100, 0x104)]);
+        a.group = 0;
+        let mut b = op(2, &[0x100], &[]);
+        b.group = 1;
+        let ops = [a, b];
+        let have = RunWords::default();
+        assert_eq!(plan(&ops, &have, true).at, Some((1, 2)));
+        assert_eq!(plan_with(&ops, &have, true, true).at, None);
     }
 
     #[test]
