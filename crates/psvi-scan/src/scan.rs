@@ -1074,9 +1074,9 @@ impl<M: CommandMemory> Pass<'_, M> {
         let cc = &mut self.q.consumed;
         if !dispatch && cc.cx_key != Some(color_slots) {
             cc.cx.copy_from_slice(&self.tables.cx_all);
-            for s in 0..8 {
+            for (s, slot_mask) in self.tables.cx_slot.iter().enumerate().take(8) {
                 if color_slots & (1 << s) == 0 {
-                    for (w, m) in cc.cx.iter_mut().zip(&self.tables.cx_slot[s]) {
+                    for (w, m) in cc.cx.iter_mut().zip(slot_mask) {
                         *w &= !m;
                     }
                 }

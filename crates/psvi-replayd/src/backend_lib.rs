@@ -76,6 +76,7 @@ pub struct BackendLib {
     copies: u64,
     /// Keep the loaded copy on disk (profilers need the file to resolve symbols); removed on
     /// drop either way.
+    #[cfg_attr(not(unix), allow(dead_code))]
     keep_copy: bool,
     pub last_load_time: Duration,
 }

@@ -2763,9 +2763,9 @@ impl Planner {
                             }
                         }
                         seg.r_stage = keep;
-                        for r in 0..stage::COUNT {
+                        for (r, ord) in seg.r_ord.iter_mut().enumerate().take(stage::COUNT) {
                             if keep & (1 << r) == 0 {
-                                seg.r_ord[r] = 0;
+                                *ord = 0;
                             }
                         }
                         seg.written = true;

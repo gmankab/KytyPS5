@@ -21,7 +21,7 @@ pub fn render_targets(
     let mut rt = RenderTargets::default();
     let mut extent = [u32::MAX; 2];
     let mask = f.cx(reg::CB_TARGET_MASK);
-    for slot in 0..8usize {
+    for (slot, color) in rt.color.iter_mut().enumerate() {
         if (mask >> (slot * 4)) & 0xf == 0 {
             continue;
         }
@@ -52,7 +52,7 @@ pub fn render_targets(
         };
         extent[0] = extent[0].min(t.width);
         extent[1] = extent[1].min(t.height);
-        rt.color[slot] = Some(ColorAttachment {
+        *color = Some(ColorAttachment {
             slot: slot as u8,
             image,
             window,

@@ -423,8 +423,8 @@ impl<'a> Lw<'a> {
         let c = Operand::Const;
         if o == op::PHI {
             let mut known = false;
-            for k in 0..ins.args.len() {
-                let a = self.arg_of(idx, ins.args[k]);
+            for &arg in &ins.args {
+                let a = self.arg_of(idx, arg);
                 self.push_arg(idx, a);
                 known |= a != Operand::Unknown;
             }
@@ -517,8 +517,8 @@ impl<'a> Lw<'a> {
         if !is_uniform_op(o) || o == op::CompositeConstructU32x2 {
             return Operand::Unknown;
         }
-        for k in 0..ins.args.len() {
-            let a = self.arg_of(idx, ins.args[k]);
+        for &arg in &ins.args {
+            let a = self.arg_of(idx, arg);
             self.push_arg(idx, a);
             if a == Operand::Unknown {
                 return Operand::Unknown;
@@ -884,8 +884,8 @@ pub fn lower(p: &Plan) -> Result<Program, Coverage> {
         if gates[s].is_empty() {
             continue;
         }
-        for w in 0..d.dword_count as usize {
-            let o = lw.evaluate(d.dwords[w], 0).0;
+        for &word in d.dwords.iter().take(d.dword_count as usize) {
+            let o = lw.evaluate(word, 0).0;
             descriptors[s].push(o);
         }
     }

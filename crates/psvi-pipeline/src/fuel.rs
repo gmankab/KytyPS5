@@ -616,13 +616,12 @@ fn check_cycles(m: &Module<'_>) -> Result<(), FuelError> {
                         color[s] = 1;
                         stack.push((s, 0));
                     }
-                    1 => {
-                        if f.blocks[s].loop_merge.is_none() || !f.dominates(s, b) {
-                            return Err(FuelError::Cycle {
-                                block: f.blocks[s].label,
-                            });
-                        }
+                    1 if f.blocks[s].loop_merge.is_none() || !f.dominates(s, b) => {
+                        return Err(FuelError::Cycle {
+                            block: f.blocks[s].label,
+                        });
                     }
+                    1 => {}
                     _ => {}
                 }
             } else {
