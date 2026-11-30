@@ -2,9 +2,9 @@
 //!
 //! The persistent upload arena reads a guest range once and afterwards takes guest memory's
 //! bytes again only where the CPU-write source reports a write (`Lowering::memory_changed`).
-//! Without a source covering the range (Linux with coherence below 2: no source at all; the
-//! extended memory outside the Linux window), per-frame constants keep the bytes of their first
-//! upload. Live run l2_a51diag (world entry): the depth-pyramid initialisation (module
+//! Without a source covering the range (before `crate::lin_writes`, Linux with coherence below
+//! 2 had no source at all; now: `PSVI_WRITE_TRACK=0` or userfaultfd unavailable), per-frame
+//! constants keep the bytes of their first upload. Live run l2_a51diag (world entry): the depth-pyramid initialisation (module
 //! e9f3d59e4c64d0f0) read its 16-byte dimension constants (1024, 512, 2560, 1440 in guest
 //! memory) as `424b793e 1 0 0` from the arena; with 1/0 its loop bounds became infinite and the
 //! dispatch ran into the loop cap for over a second on every world entry.

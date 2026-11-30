@@ -72,6 +72,8 @@ pub mod record;
 pub mod trace_host;
 #[cfg(windows)]
 pub mod win_writes;
+#[cfg(target_os = "linux")]
+pub mod lin_writes;
 mod worker;
 
 pub use worker::{FrameStat, ORIGIN_RESYNC, hash_segment, reg_writes};
@@ -228,6 +230,10 @@ pub struct Runtime {
     /// Drive mode with live rendering, Windows: the CPU-write source (page protection).
     #[cfg(windows)]
     pub win_writes: Option<Arc<win_writes::WinWrites>>,
+    /// Drive mode with live rendering, Linux: the CPU-write source (asynchronous write-protect)
+    /// unless coherence mode >= 2 brought the audit's source.
+    #[cfg(target_os = "linux")]
+    pub lin_writes: Option<Arc<lin_writes::LinWrites>>,
     log: HostLog,
     published: Arc<Mutex<Published>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -315,10 +321,11 @@ impl Runtime {
             .is_some()
             .then(|| coh_audit::CohAudit::start(cfg.coherence, drive.clone()).map(Arc::new))
             .flatten();
-        // Live CPU-write detection (coherence modes 2-4) feeds the renderer's arena, texture
-        // cache and resolve's GPU-written set, unless the host brought its own source (a trace
-        // replay's page versions). Linux only: on Windows the audit has no class B tracker, so
-        // an empty write list would claim "nothing changed".
+        // Coherence modes 2-4 (audits) bring their own CPU-write source for the renderer's arena,
+        // texture cache and resolve's GPU-written set, unless the host brought one (a trace
+        // replay's page versions). It is collected once per title frame (not before each
+        // segment); without these modes `lin_writes` below is the source. Linux only: on Windows
+        // the audit has no class B tracker, so an empty write list would claim "nothing changed".
         #[cfg(target_os = "linux")]
         if let Some(c) = &coh
             && cfg.coherence >= 2
@@ -339,9 +346,24 @@ impl Runtime {
             let on = false;
             if on { win_writes::start(&mem, log) } else { None }
         };
+        // Linux: asynchronous write-protect of what PSVI reads (default with live rendering;
+        // PSVI_WRITE_TRACK=0 off), the counterpart of Windows' page protection.
+        #[cfg(target_os = "linux")]
+        let lin_writes = {
+            #[cfg(feature = "render")]
+            let on = render_on.is_some() && !mem.has_write_source();
+            #[cfg(not(feature = "render"))]
+            let on = false;
+            if on {
+                let i = Arc::clone(&intake);
+                lin_writes::start(&mem, Box::new(move || i.seq.load(Relaxed)), log)
+            } else {
+                None
+            }
+        };
         // Without a CPU-write source the persistent arena never re-reads guest memory the title
         // rewrites (per-frame constants, CPU-built vertex data): its GPU copies stay as first
-        // read. Linux has one with coherence >= 2, Windows unless PSVI_WRITE_TRACK=0.
+        // read. Linux and Windows have one unless PSVI_WRITE_TRACK=0.
         #[cfg(feature = "render")]
         if let Some((rc, _)) = render_on.as_ref()
             && rc.arena_persist_mib > 0
@@ -401,6 +423,8 @@ impl Runtime {
             coh,
             #[cfg(windows)]
             win_writes,
+            #[cfg(target_os = "linux")]
+            lin_writes,
             log,
             published,
             thread: Mutex::new(Some(thread)),

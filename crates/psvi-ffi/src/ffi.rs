@@ -481,6 +481,10 @@ pub unsafe extern "C" fn psvi_ffi_mem_event(ctx: *const PsviFfi, kind: u32, addr
                 return;
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(w) = c.rt.lin_writes.as_ref() {
+            guarded(|| w.mem_event(kind, addr, len));
+        }
         // Ordered with the other hooks (one global sequence, REVIEW-2 D8); the scan thread hands
         // it to the coherence thread between the batches around it.
         guarded(|| c.rt.intake().mem_event(kind, addr, len));

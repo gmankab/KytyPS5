@@ -279,6 +279,62 @@ impl UffdTracker {
         )
     }
 
+    /// The written pages of `range`, write-protected again (as [`Self::scan_written`] with
+    /// re-protection), through the kernel's fast path: with `PM_SCAN_WP_MATCHING` the kernel
+    /// skips every VMA not registered for asynchronous write-protect by itself, so the category
+    /// mask can be exactly `PAGE_IS_WRITTEN`, which selects the per-PTE loop that only tests the
+    /// protection bit (measured ~4x faster than with `PAGE_IS_WPALLOWED` in the mask). Returns
+    /// the ioctls issued.
+    pub fn collect_written(&mut self, range: Range<u64>, out: &mut Vec<Range<u64>>) -> Result<u64> {
+        pagemap_scan(
+            &self.pagemap,
+            range,
+            PM_SCAN_WP_MATCHING,
+            PAGE_IS_WRITTEN,
+            PAGE_IS_WRITTEN,
+            &mut self.buf,
+            out,
+        )
+    }
+
+    /// The mapped pages of `range` whose VMA is NOT registered for asynchronous write-protect
+    /// (with any userfaultfd): appended to `out` as merged runs. Registered VMAs are skipped at
+    /// VMA level (no page-table walk), holes between mappings report nothing, so on a range
+    /// that is fully registered the call costs one ioctl. Used to find mappings that replaced a
+    /// registered one (a new VMA does not inherit the registration). Returns the ioctls issued.
+    pub fn scan_unregistered(&mut self, range: Range<u64>, out: &mut Vec<Range<u64>>) -> Result<u64> {
+        let mut cur = range.start;
+        let mut calls = 0;
+        while cur < range.end {
+            let mut a = PmScanArg {
+                size: std::mem::size_of::<PmScanArg>() as u64,
+                flags: 0,
+                start: cur,
+                end: range.end,
+                vec: self.buf.as_mut_ptr() as u64,
+                vec_len: self.buf.len() as u64,
+                category_inverted: PAGE_IS_WPALLOWED,
+                category_mask: PAGE_IS_WPALLOWED,
+                return_mask: PAGE_IS_WPALLOWED,
+                ..Default::default()
+            };
+            // SAFETY: `a` is a valid pm_scan_arg; `vec` points to `vec_len` writable page_regions.
+            let n = unsafe { libc::ioctl(self.pagemap.as_raw_fd(), PAGEMAP_SCAN, &mut a) };
+            calls += 1;
+            if n < 0 {
+                return Err(Error::Os("PAGEMAP_SCAN", std::io::Error::last_os_error()));
+            }
+            for r in &self.buf[..n as usize] {
+                crate::ranges::push_page_run(out, r.start..r.end);
+            }
+            if a.walk_end <= cur {
+                break;
+            }
+            cur = a.walk_end;
+        }
+        Ok(calls)
+    }
+
     fn writeprotect(&self, r: &Range<u64>, on: bool) -> Result<()> {
         let mut wp = UffdioWriteprotect {
             range: UffdioRange {

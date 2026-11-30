@@ -13,9 +13,10 @@
 //! **Coherence** (a mapped page's GPU copy must follow CPU writes): an entered page is read
 //! through [`LiveMemory`] like every other arena copy, so the memory's CPU-write source reports
 //! writes to it and `LiveRender::apply_cpu_writes` hands them to the arena. On Windows that is
-//! the page-protection tracker, whose windows hold both ranges guest pages can be in (the user
-//! range and the extended range at 0x0800_0000_0000: [`crate::win_writes`]). A page the source
-//! does not cover ([`LiveMemory::writes_covered`]: Linux's coherence window ends at
+//! the page-protection tracker, on Linux asynchronous write-protect; their windows hold both
+//! ranges guest pages can be in (the user range and the extended range at 0x0800_0000_0000:
+//! `win_writes`, `lin_writes`). A page the source does not cover
+//! ([`LiveMemory::writes_covered`]: the coherence audit's source (modes 2-4) ends at
 //! 0x40_0000_0000, a tracker that never became active, no source at all) is *watched* instead:
 //! [`Watched`] keeps its last content, and `LiveMemory::cpu_writes` compares it at every segment
 //! and reports the pages that differ as written (16 KiB read and compared per watched page and
