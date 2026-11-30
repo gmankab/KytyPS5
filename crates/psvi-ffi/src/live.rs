@@ -1101,6 +1101,9 @@ pub struct LiveRender<'s> {
     /// refresh, GPU-written set) before they are lowered ([`Self::trace_module_inputs`]).
     trace_modules: HashSet<u64>,
     trace_modules_left: u32,
+    /// Indirect thread-dimension dispatches take their arguments from the GPU's bytes
+    /// ([`Self::thread_dims_from_gpu`]); `PSVI_RENDER_THREAD_DIMS=guest` reads guest memory.
+    dims_from_gpu: bool,
     /// The next submitted unit holds a traced op: its submit-to-completion wait is logged.
     trace_time_next: bool,
     /// Small uniform buffers outside the CPU-write cover, re-read when their bytes changed
@@ -1254,6 +1257,25 @@ fn hits(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
 }
 
 /// `PSVI_RENDER_TRACE_MODULE`: `<hex id>,<hex id>..[:N]` -> (ids, N; default 2, at most 16).
+/// `PSVI_RENDER_THREAD_DIMS`: where indirect thread-dimension dispatches read their arguments
+/// (with the direct variant the reference's store holds): `arena` the GPU's bytes read back
+/// ([`LiveRender::thread_dims_from_gpu`]), `guest` guest memory; unset: [`DIMS_FROM_GPU_DEFAULT`].
+/// (`gpu` keeps them indirect, see `LiveRender::new`.)
+fn dims_source_gpu() -> bool {
+    dims_source_gpu_from(std::env::var("PSVI_RENDER_THREAD_DIMS").ok().as_deref())
+}
+
+/// Indirect thread-dimension dispatches read the GPU's argument words unless switched off.
+const DIMS_FROM_GPU_DEFAULT: bool = false;
+
+fn dims_source_gpu_from(v: Option<&str>) -> bool {
+    match v {
+        Some("arena") => true,
+        Some("guest") => false,
+        _ => DIMS_FROM_GPU_DEFAULT,
+    }
+}
+
 fn parse_trace_modules(v: &str) -> (HashSet<u64>, u32) {
     let (ids, n) = match v.rsplit_once(':') {
         Some((ids, n)) => (ids, n.trim().parse::<u32>().unwrap_or(2)),
@@ -1687,6 +1709,7 @@ impl<'s> LiveRender<'s> {
             slow_guard: std::env::var("PSVI_RENDER_SLOW_MODULE_GUARD").as_deref() != Ok("0"),
             trace_modules: trace_module_ids.0,
             trace_modules_left: trace_module_ids.1,
+            dims_from_gpu: dims_cpu && !dry && dims_source_gpu(),
             trace_time_next: false,
             ubo_recheck,
         })
@@ -2642,7 +2665,9 @@ impl<'s> LiveRender<'s> {
             self.trace_module_inputs(rd, seg, &w);
             self.trace_time_next = true;
         }
+        self.renderer.lower.dims_from_gpu = self.thread_dims_from_gpu(sop);
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
+        self.renderer.lower.dims_from_gpu = None;
         self.pipes.end_op();
         self.log_pipe_notes();
         self.log_carry_examples();
@@ -3450,6 +3475,38 @@ impl<'s> LiveRender<'s> {
             self.log.line(&format!("[trace-module]     guest({gok}) {}", hex_words(&g)));
             self.log.line(&format!("[trace-module]     arena {arena}"));
         }
+    }
+
+    /// The arguments of an indirect thread-dimension dispatch as the GPU holds them: the open
+    /// unit is submitted and every submitted unit waited for, then the three words are read
+    /// back from the upload arena. The reference's command processor reads these words on the
+    /// CPU from guest memory; the GPU's writes of them (often through the address page table,
+    /// which the CPU-side taint does not see) are not in guest memory yet, so a guest read gives
+    /// last frame's counts or unrelated bytes (gold-1b: 29 ops over the cap on float words
+    /// whose arena words were plausible counts). The direct dispatch the reference's store
+    /// holds the module for then runs with these counts. `None` (guest memory is read): not
+    /// such an op, switched off, the wait failed or the words are in no arena extent.
+    fn thread_dims_from_gpu(&mut self, sop: &Op) -> Option<(u64, [u32; 3])> {
+        if !self.dims_from_gpu {
+            return None;
+        }
+        let Op::Dispatch(d) = sop else { return None };
+        if d.initiator & (1 << 5) == 0 {
+            return None;
+        }
+        let a = match d.kind {
+            psvi_ir::DispatchKind::Indirect { base, offset } => base.wrapping_add(u64::from(offset)),
+            psvi_ir::DispatchKind::IndirectAddress { address } => address,
+            psvi_ir::DispatchKind::Direct { .. } => return None,
+        };
+        if a % 4 != 0 {
+            return None;
+        }
+        self.submit("thread dims readback");
+        self.wait_idle().ok()?;
+        let b = self.renderer.read_back_guest(a, 12)?.into_iter().next()?;
+        let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        (b.len() == 12).then(|| (a, [w(0), w(1), w(2)]))
     }
 
     fn wait_idle(&mut self) -> Result<(), &'static str> {
@@ -4742,14 +4799,16 @@ impl RenderSide for LiveRender<'_> {
             // half the budget rendered at the end of their unit.
             let lw = &self.renderer.lower;
             format!(
-                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} | thread_dims over_cap={} over_cap_upstream={}",
+                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={}",
                 lw.loop_budget,
                 lw.loop_ceiling,
                 lw.loop_budget_refused,
                 lw.loop_budget_capped,
                 lw.loop_budget_alone,
                 lw.stats.dims_over_cap,
-                lw.stats.dims_over_cap_upstream
+                lw.stats.dims_over_cap_upstream,
+                lw.stats.dims_from_gpu,
+                lw.stats.dims_from_gpu_differ
             )
         };
         let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));
@@ -5677,6 +5736,14 @@ mod tests {
         assert_eq!((m[1].va, m[1].len, m[1].phys), (0x10_5000_0000, 0x10_0000, 0x40_0000));
         let a = psvi_ir::alias::AliasMap::from_mappings(m);
         assert_eq!(a.canonical_addr(0x10_5000_0010), 0x10_0000_0010);
+    }
+
+    #[test]
+    fn thread_dims_source_switch() {
+        assert!(dims_source_gpu_from(Some("arena")));
+        assert!(!dims_source_gpu_from(Some("guest")));
+        assert_eq!(dims_source_gpu_from(None), DIMS_FROM_GPU_DEFAULT);
+        assert_eq!(dims_source_gpu_from(Some("x")), DIMS_FROM_GPU_DEFAULT);
     }
 
     #[test]

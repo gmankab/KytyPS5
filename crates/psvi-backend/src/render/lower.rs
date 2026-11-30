@@ -540,6 +540,11 @@ pub struct LowerStats {
     /// and those of them refused as a consequence of a refused producer of the arguments.
     pub dims_over_cap: u64,
     pub dims_over_cap_upstream: u64,
+    /// Indirect thread-dimension dispatches whose arguments came from the GPU's bytes
+    /// ([`Lower::dims_from_gpu`]), and those of them whose guest-memory words differed (the
+    /// CPU read would have dispatched stale or garbage counts).
+    pub dims_from_gpu: u64,
+    pub dims_from_gpu_differ: u64,
 
 }
 
@@ -964,6 +969,13 @@ pub struct Lowering {
     /// from guest memory (the reference's command processor; resolve configured with
     /// `cpu_reads_thread_dimension_args`).
     pub thread_dims_from_memory: bool,
+    /// The arguments of the NEXT op's indirect thread-dimension dispatch as the GPU holds them
+    /// (argument address, words), set by the host just before it pushes the op: after every
+    /// earlier op completed, the words read back from the upload arena (where any GPU write of
+    /// them lands, also through the address page table, whose writes the taint does not see).
+    /// Taken by that op (any op clears it); an address other than the op's is ignored, and the
+    /// op then reads guest memory as before.
+    pub dims_from_gpu: Option<(u64, [u32; 3])>,
     /// Buffer descriptors are checked before an op is lowered ([`descriptor_insane`]): a V#
     /// whose base is not readable guest memory, or whose extent is implausible, refuses the op
     /// (a walk that read stale or wrong descriptor words; a GPU run on such words wrote to
@@ -1337,6 +1349,7 @@ impl Lowering {
             precise_arena_reads: false,
             rendered_tags: Vec::new(),
             thread_dims_from_memory: false,
+            dims_from_gpu: None,
             descriptor_guard: true,
             indirect_cap: None,
             loop_budget: loop_budget_from_env(),
@@ -2503,14 +2516,29 @@ impl Lowering {
         // too: its walk selected the direct variant from them; GPU-written arguments make the
         // walk GPU-dependent, so the host brought the GPU's bytes back first) and dispatched
         // directly.
+        // With `dims_from_gpu` set for this op's argument address, those words (the GPU's)
+        // replace the guest-memory read.
+        let gpu_dims = self.dims_from_gpu.take();
+        let mut dims_or_gpu = |a: u64| -> Result<[u32; 3], Refusal> {
+            match gpu_dims {
+                Some((ga, words)) if ga == a => {
+                    self.stats.dims_from_gpu += 1;
+                    if read_dims(mem, a).ok() != Some(words) {
+                        self.stats.dims_from_gpu_differ += 1;
+                    }
+                    Ok(words)
+                }
+                _ => read_dims(mem, a),
+            }
+        };
         let thread_dims = match op.scan {
             Op::Dispatch(d) if d.initiator & (1 << 5) != 0 => match d.kind {
                 DispatchKind::Direct { x, y, z } => Some([x, y, z]),
                 DispatchKind::Indirect { base, offset } if self.thread_dims_from_memory => {
-                    Some(read_dims(mem, base.wrapping_add(u64::from(offset)))?)
+                    Some(dims_or_gpu(base.wrapping_add(u64::from(offset)))?)
                 }
                 DispatchKind::IndirectAddress { address } if self.thread_dims_from_memory => {
-                    Some(read_dims(mem, address)?)
+                    Some(dims_or_gpu(address)?)
                 }
                 _ => None,
             },
@@ -6690,6 +6718,50 @@ mod tests {
                 assert_eq!(l.stats.dims_over_cap_upstream, 1);
             }
         }
+    }
+
+    /// The GPU's argument words (`dims_from_gpu`, the host's arena readback) replace the guest
+    /// read of an indirect thread-dimension dispatch: guest memory (`Mem`: 0x01010101 words)
+    /// is over the caps, the GPU's [968, 1, 1] threads launch ceil(968 / 64) groups; it is
+    /// taken by one op only, and words for another address are ignored.
+    #[test]
+    fn thread_dims_from_the_gpu_replace_the_guest_read() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (s, _) = dispatch_segment(false, true);
+        let op = Op::Dispatch(DispatchRecord {
+            packet: 0x10,
+            kind: DispatchKind::Indirect { base: 0x3000, offset: 0x40 },
+            initiator: 1 << 5,
+            snapshot: SnapshotId(1),
+            user_data: Default::default(),
+        });
+        let regs = RegFacts { num_threads: [64, 1, 1], ..RegFacts::default() };
+        let mut l = Lowering::new(LowerConfig::default());
+        l.thread_dims_from_memory = true;
+        l.begin_frame(0);
+        l.dims_from_gpu = Some((0x3040, [968, 1, 1]));
+        l.push(&OpIn { tag: 1, regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n).unwrap();
+        assert_eq!(l.preps.last().and_then(|p| p.dispatch), Some([16, 1, 1]));
+        assert!(l.preps.last().is_some_and(|p| p.guard.is_none()), "dispatched directly");
+        assert_eq!((l.stats.dims_from_gpu, l.stats.dims_from_gpu_differ), (1, 1));
+        assert_eq!(l.dims_from_gpu, None, "taken by the op");
+        // Not set again: the next op reads guest memory (over the cap).
+        let r = l.push(&OpIn { tag: 2, regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+        assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("over the cap")), "{r:?}");
+        // Words of another address are not this op's.
+        l.dims_from_gpu = Some((0x3000, [968, 1, 1]));
+        let r = l.push(&OpIn { tag: 3, regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+        // Over the cap again (a consequence of tag 2's refusal, whose writes it reads).
+        assert_eq!(r, Err(Refusal::Upstream(2)));
+        assert_eq!(l.stats.dims_from_gpu, 1);
+        // Words equal to guest memory's are counted, not as differing.
+        let mut l = Lowering::new(LowerConfig::default());
+        l.thread_dims_from_memory = true;
+        l.begin_frame(0);
+        l.dims_from_gpu = Some((0x3040, [0x0101_0101; 3]));
+        let _ = l.push(&OpIn { tag: 4, regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+        assert_eq!((l.stats.dims_from_gpu, l.stats.dims_from_gpu_differ), (1, 0));
     }
 
     /// An op whose own staging would overfill the frame region (here: a buffer that does not
