@@ -468,6 +468,270 @@ pub fn sampler_table_sources(program: &IrProgram) -> Vec<Option<(u32, u32, Vec<u
     table_sources(program, &ids, false)
 }
 
+/// Border-clamp bits of sampler dword 0 (ResourceTracking.cpp:31): when none is set, dword 3
+/// is unused and the reference's MakeSource replaces it with literal 0 (:1457-1462).
+const SAMPLER_BORDER_CLAMP: u32 = (1 << 2) | (1 << 5) | (1 << 8);
+/// Canonical-id sentinel for literal 0 when the program has no `ConstU32(0)` to canonicalize
+/// to; value ids never reach it.
+const ZERO_SENT: u32 = u32::MAX - 6;
+
+/// The canonical id of literal 0 for [`normalized_sampler_ids`]: the canonical representative
+/// of a `ConstU32(0)` instruction, or [`ZERO_SENT`] when the program has none.
+pub fn sampler_zero(canon: &mut Canon<'_>, program: &IrProgram) -> u32 {
+    for b in &program.blocks {
+        for i in &b.insts {
+            if matches!(i.op, IrOp::ConstU32(0)) {
+                return canon.get(i.id.0);
+            }
+        }
+    }
+    ZERO_SENT
+}
+
+/// Canonical ids of a sampler identity's four dwords after the border-clamp normalization
+/// (ResourceTracking.cpp:1457-1462).
+pub fn normalized_sampler_ids(canon: &mut Canon<'_>, zero: u32, ids: &[u32]) -> Vec<u32> {
+    let nids: Vec<u32> = ids.iter().map(|&v| canon.get(v)).collect();
+    if nids.len() == 4 {
+        if let Some(IrOp::ConstU32(c0)) = canon.op(nids[0]) {
+            if *c0 & SAMPLER_BORDER_CLAMP == 0 {
+                let mut n = nids.clone();
+                n[3] = zero;
+                return n;
+            }
+        }
+    }
+    nids
+}
+
+/// The literal descriptor `[u32; 4]` of a sampler identity when every normalized dword is a
+/// constant (dword 3 forced to 0 by the border rule counts), else `None`.
+pub fn sampler_literal(canon: &mut Canon<'_>, zero: u32, ids: &[u32]) -> Option<[u32; 4]> {
+    let n = normalized_sampler_ids(canon, zero, ids);
+    if n.len() != 4 {
+        return None;
+    }
+    let mut q = [0u32; 4];
+    for (w, &v) in n.iter().enumerate() {
+        q[w] = if v == ZERO_SENT {
+            0
+        } else {
+            match canon.op(v) {
+                Some(IrOp::ConstU32(c)) => *c,
+                _ => return None,
+            }
+        };
+    }
+    Some(q)
+}
+
+/// Finite sampler descriptors (TryMakeFiniteDescriptor, ResourceTracking.cpp:4869-5008),
+/// restricted to samplers: when a sampler handle's four dwords are not all valid runtime
+/// values and every invalid dword is a `Select` or `Phi` choice whose arms lead, through
+/// further choices, to descriptors of four literal U32 dwords, the reference interns one
+/// finite source whose leaf list (in discovery order) is the sampler's identity — handles
+/// with the same ordered leaf set merge into one root sampler whose `indirect_resources`
+/// are the leaf samplers (AddSampler :5879-5904). Returns per sampler the ordered leaf
+/// literal descriptors (`[u32; 4]` constant dwords), or `None` when the reference would not
+/// plan it finitely. Divergence notes: lane reads (`ReadFirstLane`) never occur in our IR,
+/// switch-edge impossibility and `AvailableBefore` anchor ordering are not modelled, and the
+/// adjusted-sample (`image_sample_*_a`) use restriction is not tracked.
+pub fn sampler_finite_sources(program: &IrProgram) -> Vec<Option<Vec<[u32; 4]>>> {
+    let n = program.resources.samplers.len();
+    let mut out = vec![None; n];
+    if n == 0 {
+        return out;
+    }
+    // Every use of the handle must be a plain sample (ImageSampleRaw); gathers and LOD
+    // queries keep the ordinary planning path (ResourceTracking.cpp:4874-4879).
+    let mut sample_only = vec![true; n];
+    for b in &program.blocks {
+        for i in &b.insts {
+            match &i.op {
+                IrOp::ImageGather4 { sampler, .. } | IrOp::ImageQueryLod { sampler, .. }
+                    if (sampler.0 as usize) < n =>
+                {
+                    sample_only[sampler.0 as usize] = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    let block_of: HashMap<u32, usize> = program
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(bi, b)| b.insts.iter().map(move |i| (i.id.0, bi)))
+        .collect();
+    let mut canon = Canon::new(program);
+    let zero = sampler_zero(&mut canon, program);
+    let mut val = Validity::new(program, &mut canon);
+    for (idx, s) in program.resources.samplers.iter().enumerate() {
+        let id = &s.identity;
+        if !sample_only[idx] || id.len() != 4 || id.is_empty() {
+            continue;
+        }
+        let nids = normalized_sampler_ids(val.canon(), zero, id);
+        let Ok(nids) = <[u32; 4]>::try_from(nids.as_slice()) else { continue };
+        let mut w = FiniteWalk {
+            val: Validity::new(program, val.canon()),
+            block_of: &block_of,
+            nodes: Vec::new(),
+            seen: HashMap::new(),
+            leaves: Vec::new(),
+            leaf_set: HashSet::new(),
+        };
+        // a fully valid descriptor is never a finite plan (the reference's visit returns a
+        // lone leaf and TryMakeFiniteDescriptor rejects it, :4962)
+        if (0..4).all(|k| w.dvalid(nids[k])) {
+            continue;
+        }
+        if let Some(root) = w.visit(nids) {
+            if root != 0 || w.nodes[root as usize].leaf {
+                continue;
+            }
+            out[idx] = Some(w.leaves);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FiniteKind {
+    Select,
+    Phi,
+}
+
+struct FiniteNode {
+    leaf: bool,
+    children: Vec<u32>,
+}
+
+/// The choice-tree enumeration of [`sampler_finite_sources`] (the `visit` lambda of
+/// TryMakeFiniteDescriptor, :4889-4958).
+struct FiniteWalk<'c, 'a> {
+    val: Validity<'c, 'a>,
+    block_of: &'c HashMap<u32, usize>,
+    nodes: Vec<FiniteNode>,
+    seen: HashMap<[u32; 4], u32>,
+    leaves: Vec<[u32; 4]>,
+    leaf_set: HashSet<[u32; 4]>,
+}
+
+impl FiniteWalk<'_, '_> {
+    fn dvalid(&mut self, v: u32) -> bool {
+        v == ZERO_SENT || self.val.valid(v)
+    }
+
+    fn literal(&mut self, v: u32) -> Option<u32> {
+        if v == ZERO_SENT {
+            return Some(0);
+        }
+        match self.val.canon().op(v) {
+            Some(IrOp::ConstU32(c)) => Some(*c),
+            _ => None,
+        }
+    }
+
+    /// Returns the choice index for descriptor dwords `d`, or `None` when the reference
+    /// would reject the plan (`UINT32_MAX` propagates to the root).
+    fn visit(&mut self, d: [u32; 4]) -> Option<u32> {
+        if let Some(&i) = self.seen.get(&d) {
+            return Some(i);
+        }
+        if self.nodes.len() >= 4096 {
+            return None;
+        }
+        let idx = self.nodes.len() as u32;
+        self.seen.insert(d, idx);
+        self.nodes.push(FiniteNode { leaf: false, children: Vec::new() });
+        let bad = (0..4).find(|&w| !self.dvalid(d[w]));
+        let Some(bad) = bad else {
+            let mut quad = [0u32; 4];
+            for w in 0..4 {
+                quad[w] = self.literal(d[w])?;
+            }
+            if self.leaf_set.insert(quad) {
+                self.leaves.push(quad);
+            }
+            self.nodes[idx as usize].leaf = true;
+            return Some(idx);
+        };
+        let b = d[bad];
+        let (kind, count) = match self.val.canon().op(b) {
+            Some(IrOp::Select { .. }) => (FiniteKind::Select, 2usize),
+            Some(IrOp::Phi { incoming }) if !incoming.is_empty() => (FiniteKind::Phi, incoming.len()),
+            _ => return None,
+        };
+        let bblock = *self.block_of.get(&b)?;
+        // the non-value operand every selected word must share: the select condition, or
+        // (for Phis) only the arm count and parent block are constrained (:4918-4930)
+        let bcond = match (kind, self.val.canon().op(b)) {
+            (FiniteKind::Select, Some(IrOp::Select { cond, .. })) => self.val.canon().get(cond.0),
+            _ => 0,
+        };
+        let b_arms: Vec<(u32, u32)> = match (kind, self.val.canon().op(b)) {
+            (FiniteKind::Phi, Some(IrOp::Phi { incoming })) => {
+                incoming.iter().map(|(blk, v)| (blk.0, v.0)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut selected = [false; 4];
+        for w in 0..4 {
+            let dw = d[w];
+            let same = match (kind, self.val.canon().op(dw)) {
+                (FiniteKind::Select, Some(IrOp::Select { cond, .. })) => {
+                    self.block_of.get(&dw) == Some(&bblock) && {
+                        let c = self.val.canon().get(cond.0);
+                        c == bcond
+                    }
+                }
+                (FiniteKind::Phi, Some(IrOp::Phi { incoming })) => {
+                    self.block_of.get(&dw) == Some(&bblock) && incoming.len() == count
+                }
+                _ => false,
+            };
+            if same {
+                selected[w] = true;
+            } else if !self.dvalid(dw) {
+                return None;
+            }
+        }
+        let mut children = Vec::with_capacity(count);
+        for arm in 0..count {
+            let mut child = d;
+            for w in 0..4 {
+                if !selected[w] {
+                    continue;
+                }
+                let sw = d[w];
+                let nv = match kind {
+                    FiniteKind::Select => {
+                        let (t, f) = match self.val.canon().op(sw) {
+                            Some(IrOp::Select { if_true, if_false, .. }) => (*if_true, *if_false),
+                            _ => return None,
+                        };
+                        self.val.canon().get(if arm == 0 { t.0 } else { f.0 })
+                    }
+                    FiniteKind::Phi => {
+                        let want = b_arms.get(arm).map(|a| a.0)?;
+                        let inc = match self.val.canon().op(sw) {
+                            Some(IrOp::Phi { incoming }) => incoming,
+                            _ => return None,
+                        };
+                        let found = inc.iter().find(|(blk, _)| blk.0 == want).map(|(_, v)| v.0)?;
+                        self.val.canon().get(found)
+                    }
+                };
+                child[w] = nv;
+            }
+            children.push(self.visit(child)?);
+        }
+        self.nodes[idx as usize].children = children;
+        Some(idx)
+    }
+}
+
 fn table_sources(program: &IrProgram, ids: &[Vec<u32>], with_key: bool) -> Vec<Option<(u32, u32, Vec<u32>)>> {
     let mut canon = Canon::new(program);
     let mut consts: HashMap<u32, u32> = HashMap::new();

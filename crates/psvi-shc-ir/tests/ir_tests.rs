@@ -196,3 +196,99 @@ fn structurize_multi_exit_loop() {
     let covered: usize = g.blocks.iter().map(|b| b.inst_end - b.inst_begin).sum();
     assert_eq!(covered, prog.instructions.len());
 }
+
+#[test]
+fn finite_sampler_descriptors_merge_into_root_and_literal_leaves() {
+    use psvi_shc_ir::ir::SamplerResource;
+    use psvi_shc_ir::types::{BlockId, SamplerId, ValueId};
+    use psvi_shc_ir::{ImageDimension, compact_resources, merge_equivalent_resources};
+
+    let mut prog = IrProgram::new(Stage::Compute, 0x1234, 64);
+    let b0 = prog.add_block();
+    let b1 = prog.add_block();
+    let bj = prog.add_block();
+    let leaf = |prog: &mut IrProgram, b: BlockId, base: u32| -> Vec<ValueId> {
+        (0..4)
+            .map(|i| prog.emit(b, IrType::U32, Uniformity::Uniform, IrOp::ConstU32(base + i)))
+            .collect()
+    };
+    // two literal leaf descriptors selected by Phis in the join block
+    let a = leaf(&mut prog, b0, 0xA0);
+    let c = leaf(&mut prog, b1, 0xB0);
+    let phis = |prog: &mut IrProgram| -> Vec<ValueId> {
+        (0..4)
+            .map(|i| {
+                prog.emit(
+                    bj,
+                    IrType::U32,
+                    Uniformity::Uniform,
+                    IrOp::Phi { incoming: vec![(b0, a[i]), (b1, c[i])] },
+                )
+            })
+            .collect()
+    };
+    let p1 = phis(&mut prog);
+    let p2 = phis(&mut prog); // structurally identical: must merge with p1's sampler
+    let image = prog.resources.get_or_insert_image(
+        ResourceSource::Fixed(0),
+        AccessFlags { read: true, written: false, atomic: false },
+        ImageDimension::Dim2D,
+        false,
+        false,
+        false,
+        false,
+    );
+    let half = prog.emit(bj, IrType::F32, Uniformity::Uniform, IrOp::ConstF32(0x3f00_0000));
+    let add_sampler = |prog: &mut IrProgram, identity: Vec<u32>| {
+        let id = SamplerId(prog.resources.samplers.len() as u32);
+        prog.resources.samplers.push(SamplerResource {
+            identity,
+            id,
+            source: ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+            is_depth_compare: false,
+            indirect: None,
+            finite_leaves: Vec::new(),
+            literal: None,
+        });
+        id
+    };
+    let s1 = add_sampler(&mut prog, p1.iter().map(|v| v.0).collect());
+    let s2 = add_sampler(&mut prog, p2.iter().map(|v| v.0).collect());
+    // a direct literal sampler equal to leaf A: must dedup with the expanded leaf entry
+    let s3 = add_sampler(&mut prog, a.iter().map(|v| v.0).collect());
+    let sample = |prog: &mut IrProgram, s: SamplerId| {
+        prog.emit(
+            bj,
+            IrType::Vec4F32,
+            Uniformity::Varying,
+            IrOp::ImageSample { image, sampler: s, coords: vec![half], lod: None, bias: None, dref: None, offset: None, grad: vec![] },
+        );
+    };
+    sample(&mut prog, s1);
+    sample(&mut prog, s2);
+    sample(&mut prog, s3);
+
+    merge_equivalent_resources(&mut prog);
+    compact_resources(&mut prog);
+
+    // one finite root plus its two literal leaves; the literal sampler shares leaf A's entry
+    assert_eq!(prog.resources.samplers.len(), 3);
+    let samplers = &prog.resources.samplers;
+    assert!(samplers.iter().any(|s| matches!(s.source, ResourceSource::Literal { dwords: [0xA0, 0xA1, 0xA2, 0xA3] })));
+    assert!(samplers.iter().any(|s| matches!(s.source, ResourceSource::Literal { dwords: [0xB0, 0xB1, 0xB2, 0xB3] })));
+    let leaf_a = samplers
+        .iter()
+        .position(|s| matches!(s.source, ResourceSource::Literal { dwords: [0xA0, 0xA1, 0xA2, 0xA3] }))
+        .unwrap() as u32;
+    let used: Vec<u32> = prog
+        .blocks[bj.0 as usize]
+        .insts
+        .iter()
+        .filter_map(|i| match i.op {
+            IrOp::ImageSample { sampler, .. } => Some(sampler.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(used, vec![0, 0, leaf_a]);
+    assert!(prog.gaps.iter().any(|g| g.contains("finite descriptor")));
+}

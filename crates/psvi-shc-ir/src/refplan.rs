@@ -404,7 +404,15 @@ pub fn apply(ir: &mut IrProgram, refs: &ReferenceResources, pcs: &BTreeMap<u32, 
         .enumerate()
         .map(|(n, s)| {
             let (source, identity) = src(&ssrc[n]);
-            SamplerResource { identity, id: SamplerId(n as u32), source, is_depth_compare: s.depth_compare, indirect: None }
+            SamplerResource {
+                identity,
+                id: SamplerId(n as u32),
+                source,
+                is_depth_compare: s.depth_compare,
+                indirect: None,
+                finite_leaves: Vec::new(),
+                literal: None,
+            }
         })
         .collect();
     ir.resources.sampled_pairs = refs.sampled_pairs.iter().map(|&(i, s)| (ImageId(i), SamplerId(s))).collect();

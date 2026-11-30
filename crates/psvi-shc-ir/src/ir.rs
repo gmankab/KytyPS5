@@ -40,6 +40,9 @@ pub enum ResourceSource {
     },
     /// Synthetic / fixed binding (e.g. GDS, flattened SRT, shader data).
     Fixed(u32),
+    /// A literal descriptor of four constant dwords: a finite-descriptor leaf candidate or
+    /// an inline sampler (ResourceTracking.cpp:4963-4974 interns leaf sources).
+    Literal { dwords: [u32; 4] },
 }
 
 /// A descriptor as the translator found it: where the walker reads it from, and its identity
@@ -184,6 +187,17 @@ pub struct SamplerResource {
     /// Descriptor-table selection (SHC7): set when this sampler is the root of one.
     #[serde(default)]
     pub indirect: Option<IndirectSampler>,
+    /// Finite-descriptor leaves of a root sampler (TryMakeFiniteDescriptor,
+    /// ResourceTracking.cpp:4869-5008): the ordered literal leaf descriptors, in discovery
+    /// order. Set by `merge_equivalent_resources`; `compact_resources` expands every leaf
+    /// into a sibling literal sampler entry (AddSampler :5879-5904).
+    #[serde(default)]
+    pub finite_leaves: Vec<[u32; 4]>,
+    /// Literal descriptor of a sampler whose four dwords are constants after the
+    /// border-clamp normalization (ResourceTracking.cpp:1457-1462): direct literal samplers
+    /// and finite leaf candidates share it, as the reference dedups descriptor sources.
+    #[serde(default)]
+    pub literal: Option<[u32; 4]>,
 }
 
 /// All resources discovered during translation and analysis.
@@ -316,6 +330,8 @@ impl ResourceTable {
             source,
             is_depth_compare,
             indirect: None,
+            finite_leaves: Vec::new(),
+            literal: None,
         });
         id
     }

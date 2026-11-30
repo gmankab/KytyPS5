@@ -379,6 +379,7 @@ impl<'a> Wave<'a> {
                     .collect()
             }
             ResourceSource::Fixed(k) => Err(format!("fixed resource {k} not modelled")),
+            ResourceSource::Literal { dwords } => Ok(dwords.to_vec()),
         }
     }
 
