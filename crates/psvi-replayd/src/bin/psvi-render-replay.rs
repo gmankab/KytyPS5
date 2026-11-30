@@ -505,6 +505,237 @@ impl Assist for RefuseRest {
     }
 }
 
+/// One target's comparison with its golden image (the bytes, the harness's metrics, the picture
+/// and the raw dumps). It runs on a worker thread, so the render thread goes on with the next
+/// pass meanwhile.
+struct CmpJob {
+    pass: u32,
+    t: GoldenTarget,
+    got: Vec<u8>,
+    want: Vec<u8>,
+    pcfg: psvi_firstpix::frame::RunConfig,
+    final_pass: bool,
+    /// Picture name prefix: the run's identity (replay, frame, assisted or strict).
+    picture_prefix: String,
+    out: Option<PathBuf>,
+}
+
+/// What a [`CmpJob`] found: its output lines and the meter's figures.
+struct CmpDone {
+    pass: u32,
+    same: bool,
+    diff_bytes: u64,
+    lines: Vec<String>,
+    busy: std::time::Duration,
+}
+
+fn run_cmp(j: CmpJob) -> CmpDone {
+    let t0 = Instant::now();
+    let (pass, t, got) = (j.pass, &j.t, &j.got[..]);
+    let want = psvi_firstpix::gold::Texels {
+        format: t.format,
+        layout: t.layout,
+        bytes: &j.want,
+    };
+    let n = want.bytes.len().min(got.len());
+    let same = got.len() >= want.bytes.len() && got[..n] == want.bytes[..n];
+    let diff = if same {
+        0
+    } else {
+        got[..n].iter().zip(&want.bytes[..n]).filter(|(a, b)| a != b).count()
+    };
+    let mut lines = vec![format!(
+        "  pass {pass} {}{} {}: {} ({} of {} bytes differ from golden)",
+        t.role.name(),
+        t.slot,
+        t.aspect.name(),
+        if same { "IDENTICAL" } else { "DIFFERENT" },
+        diff,
+        n
+    )];
+    // The harness's own metrics on our bytes (same tolerance policy and lines).
+    if let Ok(cr) = psvi_firstpix::report::compare_target(&j.pcfg, t, got, &want, None, j.final_pass) {
+        for l in cr.lines.iter().take(2) {
+            lines.push(format!("    {l}"));
+        }
+        if let Some(p) = &cr.png {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let q = p.with_file_name(format!("{}{name}", j.picture_prefix));
+            if std::fs::rename(p, &q).is_ok() {
+                lines.push(format!(
+                    "    PICTURE{}: {}",
+                    if j.final_pass { " (FINAL PASS)" } else { "" },
+                    q.display()
+                ));
+            }
+        }
+    }
+    if let Some(o) = &j.out {
+        let stem = format!("pass{pass:03}-{}{}-{}", t.role.name(), t.slot, t.aspect.name());
+        let _ = std::fs::write(o.join(format!("{stem}.raw")), &got[..n]);
+        let _ = std::fs::write(o.join(format!("{stem}.golden.raw")), want.bytes);
+        lines.push(format!(
+            "    target vk format {} (view {}), {}x{}",
+            t.format, t.view_format, t.layout.width, t.layout.height
+        ));
+    }
+    CmpDone {
+        pass,
+        same,
+        diff_bytes: diff as u64,
+        lines,
+        busy: t0.elapsed(),
+    }
+}
+
+/// Worker threads for [`CmpJob`]s: as many as the machine has hardware threads
+/// (`std::thread::available_parallelism`; `PSVI_COMPARE_THREADS=N` overrides, 0 = on the render
+/// thread as before). Results come back in submission order, so the output reads as before.
+struct CmpPool {
+    tx: Option<std::sync::mpsc::SyncSender<(usize, CmpJob)>>,
+    rx: std::sync::mpsc::Receiver<(usize, CmpDone)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    threads: usize,
+    submitted: usize,
+    next: usize,
+    ready: std::collections::BTreeMap<usize, CmpDone>,
+    /// Work done by the jobs (summed over threads) and time the render thread waited for them.
+    busy: std::time::Duration,
+    waited: std::time::Duration,
+}
+
+impl CmpPool {
+    /// `inline`: no threads (measurement repeats: nothing else may load the CPU).
+    fn new(inline: bool) -> Self {
+        let threads = if inline {
+            0
+        } else {
+            std::env::var("PSVI_COMPARE_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        };
+        // The queue is bounded: a job holds two images, and a render thread that is ahead of
+        // the workers waits instead of piling them up.
+        let (tx, jobs) = std::sync::mpsc::sync_channel::<(usize, CmpJob)>(threads.max(1));
+        let (done, rx) = std::sync::mpsc::channel::<(usize, CmpDone)>();
+        let jobs = Arc::new(Mutex::new(jobs));
+        let workers = (0..threads)
+            .filter_map(|i| {
+                let (jobs, done) = (Arc::clone(&jobs), done.clone());
+                std::thread::Builder::new()
+                    .name(format!("psvi-compare-{i}"))
+                    .spawn(move || {
+                        loop {
+                            let next = jobs.lock().ok().and_then(|q| q.recv().ok());
+                            let Some((k, j)) = next else { break };
+                            let pass = j.pass;
+                            let d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cmp(j)))
+                                .unwrap_or_else(|_| CmpDone {
+                                    pass,
+                                    same: false,
+                                    diff_bytes: 0,
+                                    lines: vec![format!("  pass {pass}: the comparison of a target panicked (counted as differing)")],
+                                    busy: Default::default(),
+                                });
+                            if done.send((k, d)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        Self {
+            tx: Some(tx),
+            rx,
+            threads: workers.len(),
+            workers,
+            submitted: 0,
+            next: 0,
+            ready: Default::default(),
+            busy: Default::default(),
+            waited: Default::default(),
+        }
+    }
+
+    fn submit(&mut self, j: CmpJob) {
+        let k = self.submitted;
+        self.submitted += 1;
+        if self.threads == 0 {
+            self.ready.insert(k, run_cmp(j));
+            return;
+        }
+        let t0 = Instant::now();
+        if let Some(tx) = &self.tx {
+            if let Err(e) = tx.send((k, j)) {
+                // No worker left: on this thread.
+                let (_, j) = e.0;
+                self.ready.insert(k, run_cmp(j));
+            }
+        }
+        self.waited += t0.elapsed();
+    }
+
+    /// The finished comparisons, in submission order; `all`: waits for every submitted one.
+    fn take(&mut self, all: bool) -> Vec<CmpDone> {
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        loop {
+            while let Ok((k, d)) = self.rx.try_recv() {
+                self.ready.insert(k, d);
+            }
+            while let Some(d) = self.ready.remove(&self.next) {
+                self.next += 1;
+                self.busy += d.busy;
+                out.push(d);
+            }
+            if !all || self.next == self.submitted {
+                break;
+            }
+            match self.rx.recv() {
+                Ok((k, d)) => {
+                    self.ready.insert(k, d);
+                }
+                Err(_) => break,
+            }
+        }
+        if all {
+            self.waited += t0.elapsed();
+        }
+        out
+    }
+}
+
+impl Drop for CmpPool {
+    fn drop(&mut self) {
+        self.tx = None;
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+/// Prints finished comparisons and enters them into the meter.
+fn apply_cmp(done: Vec<CmpDone>, meter: &mut [PassMeter], all_ok: &mut bool) {
+    use std::io::Write;
+    let mut o = std::io::stdout().lock();
+    for d in done {
+        *all_ok &= d.same;
+        if let Some(m) = meter.iter_mut().find(|m| m.pass == d.pass) {
+            if d.same {
+                m.identical += 1;
+            } else {
+                m.differing += 1;
+                m.diff_bytes += d.diff_bytes;
+            }
+        }
+        for l in &d.lines {
+            let _ = writeln!(o, "{l}");
+        }
+    }
+}
+
 /// Per pass of the meter.
 #[derive(Default, Clone)]
 struct PassMeter {
@@ -2531,6 +2762,9 @@ fn main() -> ExitCode {
         let mut refused_ops = 0u32;
         let mut module_refusals = 0u32;
         let mut pending_cmp: Vec<(u32, GoldenTarget, u32)> = Vec::new();
+        // Target comparisons run on every hardware thread (on this thread in a measurement
+        // repeat, where nothing else may load the CPU).
+        let mut cmp_pool = CmpPool::new(repeat > 0);
         let mut iso_rows: Vec<String> = Vec::new();
         // golden/buffers comparison after every pass that has a record (on by default).
         let compare_buffers = !flag("--no-compare-buffers");
@@ -3426,32 +3660,8 @@ fn main() -> ExitCode {
                     let Some(want) = psvi_firstpix::gold::expected(&trace, &t) else {
                         continue;
                     };
-                    let n = want.bytes.len().min(got.len());
-                    let same = got.len() >= want.bytes.len() && got[..n] == want.bytes[..n];
-                    let diff = got[..n]
-                        .iter()
-                        .zip(&want.bytes[..n])
-                        .filter(|(a, b)| a != b)
-                        .count();
-                    all_ok &= same;
-                    if let Some(m) = meter.iter_mut().find(|m| m.pass == pass) {
-                        if same {
-                            m.identical += 1;
-                        } else {
-                            m.differing += 1;
-                            m.diff_bytes += diff as u64;
-                        }
-                    }
-                    println!(
-                        "  pass {pass} {}{} {}: {} ({} of {} bytes differ from golden)",
-                        t.role.name(),
-                        t.slot,
-                        t.aspect.name(),
-                        if same { "IDENTICAL" } else { "DIFFERENT" },
-                        diff,
-                        n
-                    );
-                    // The harness's own metrics on our bytes (same tolerance policy and lines).
+                    // The comparison itself (bytes, metrics, picture, raw dumps) runs on the
+                    // compare threads; its lines are printed in this order when it is done.
                     let pcfg = psvi_firstpix::frame::RunConfig {
                         pass,
                         out: pictures.clone(),
@@ -3475,52 +3685,34 @@ fn main() -> ExitCode {
                         split_ops: 0,
                     };
                     let final_pass = chain.last().is_some_and(|c| c.pass == pass);
-                    if let Ok(cr) =
-                        psvi_firstpix::report::compare_target(&pcfg, &t, got, &want, None, final_pass)
-                    {
-                        for l in cr.lines.iter().take(2) {
-                            println!("    {l}");
-                        }
-                        // Pictures carry the run's identity: replay, frame, assisted or strict.
-                        if let Some(p) = &cr.png {
-                            let tag = if shortcut_free && skipped_passes == 0 { "STRICT" } else { "assisted" };
-                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let q = p.with_file_name(format!("render-replay-frame{}-{tag}-{name}", frame.unwrap_or(0)));
-                            if std::fs::rename(p, &q).is_ok() {
-                                println!("    PICTURE{}: {}", if final_pass { " (FINAL PASS)" } else { "" }, q.display());
-                            }
-                        }
-                    }
-                    if let Some(o) = &out {
-                        let _ = std::fs::write(
-                            o.join(format!(
-                                "pass{pass:03}-{}{}-{}.raw",
-                                t.role.name(),
-                                t.slot,
-                                t.aspect.name()
-                            )),
-                            &got[..n],
-                        );
-                        let _ = std::fs::write(
-                            o.join(format!(
-                                "pass{pass:03}-{}{}-{}.golden.raw",
-                                t.role.name(),
-                                t.slot,
-                                t.aspect.name()
-                            )),
-                            want.bytes,
-                        );
-                        println!(
-                            "    target vk format {} (view {}), {}x{}",
-                            t.format, t.view_format, t.layout.width, t.layout.height
-                        );
-                    }
+                    // Pictures carry the run's identity: replay, frame, assisted or strict.
+                    let tag = if shortcut_free && skipped_passes == 0 { "STRICT" } else { "assisted" };
+                    cmp_pool.submit(CmpJob {
+                        pass,
+                        t,
+                        got: got.clone(),
+                        want: want.bytes.to_vec(),
+                        pcfg,
+                        final_pass,
+                        picture_prefix: format!("render-replay-frame{}-{tag}-", frame.unwrap_or(0)),
+                        out: out.clone(),
+                    });
                 }
             } else {
                 pending_cmp.clear();
             }
+            // Comparisons that are done by now (in order); a measurement repeat waits for all.
+            apply_cmp(cmp_pool.take(false), &mut meter, &mut all_ok);
         }
         }
+        apply_cmp(cmp_pool.take(true), &mut meter, &mut all_ok);
+        println!(
+            "compare: {} targets on {} threads: {:.1} s of work, the render thread waited {:.1} s for it",
+            cmp_pool.submitted,
+            cmp_pool.threads.max(1),
+            cmp_pool.busy.as_secs_f64(),
+            cmp_pool.waited.as_secs_f64()
+        );
         let cpu_s = t_cpu.elapsed().as_secs_f64();
         if repeat > 0 {
             perf_ctl("disable");
