@@ -562,6 +562,25 @@ pub enum IrOp {
         byte_offset: i32,
         values: Vec<ValueId>,
     },
+    // a sub-dword flat/device-address load (FLAT_LOAD_UBYTE/SBYTE/USHORT/SSHORT and the SHORT_D16
+    // forms): one byte or short at byte granularity, zero- or sign-widened to 32 bits
+    // (LoadAddressU8/U16 + WidenSubdword, Memory.cpp:1153-1181)
+    DeviceAddrLoadSubword {
+        addr_lo: ValueId,
+        addr_hi: ValueId,
+        byte_offset: i32,
+        bits: u8,
+        sign_extend: bool,
+    },
+    // a sub-dword flat/device-address store (FLAT_STORE_BYTE/SHORT): the value is already
+    // narrowed to `bits` (StoreAddressU8/U16 + NarrowSubdword, Memory.cpp:1183-1216)
+    DeviceAddrStoreSubword {
+        addr_lo: ValueId,
+        addr_hi: ValueId,
+        byte_offset: i32,
+        bits: u8,
+        value: ValueId,
+    },
 
     // Shared memory (LDS)
     SharedLoad { byte_offset: ValueId },
@@ -842,6 +861,7 @@ impl IrOp {
                 | Self::BufferStoreFormat { .. }
                 | Self::BufferAtomic { .. }
                 | Self::DeviceAddrStore { .. }
+                | Self::DeviceAddrStoreSubword { .. }
                 | Self::SharedStore { .. }
                 | Self::SharedAtomic { .. }
                 | Self::SharedAtomic64 { .. }
@@ -1025,6 +1045,15 @@ impl IrOp {
                 if let Some(c) = *compare {
                     f(c);
                 }
+            }
+            Self::DeviceAddrLoadSubword { addr_lo, addr_hi, .. } => {
+                f(*addr_lo);
+                f(*addr_hi);
+            }
+            Self::DeviceAddrStoreSubword { addr_lo, addr_hi, value, .. } => {
+                f(*addr_lo);
+                f(*addr_hi);
+                f(*value);
             }
             Self::DeviceAddrStore { addr_lo, addr_hi, values, .. } => {
                 f(*addr_lo);
