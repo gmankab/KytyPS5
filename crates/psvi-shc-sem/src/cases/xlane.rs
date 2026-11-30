@@ -203,6 +203,35 @@ pub fn cases() -> Vec<Case> {
                 .want(Expect::Vgpr(10, want, Cmp::Exact)),
         );
     }
+    // ds_swizzle_b32 (frontend/translate/Memory.cpp:864-868; EmitSwizzleU32
+    // backend/spirv/spirvEmitterMemory.cpp:2391-2398; target lane EmitDsSwizzleTargetLane
+    // spirvEmitterMemoryHelpers.cpp:929-982; read as :49-63, inactive source -> 0)
+    {
+        let exec = 0xffff_fff0_ffff_ffffu64;
+        let read = |t: usize| if exec >> t & 1 != 0 { src[t] } else { 0 };
+        let rot = |mask: usize, delta: usize| move |l: usize| (l & !31) | ((l & 31) & mask) | (((l & 31) + delta) & 31 & !mask);
+        // (control, name, source lane of l)
+        let modes: [(u32, &str, Box<dyn Fn(usize) -> usize>); 4] = [
+            // quad permute 0x8000 | [3,2,1,0]: reverse each quad
+            (0x801b, "quad reverse", Box::new(|l: usize| (l & !3) | (3 - (l & 3)))),
+            // bit mask: and 0x1e, or 0, xor 1: swap neighbours within 32 lanes
+            (0x041e, "bitmask swap pairs", Box::new(|l: usize| (l & !31) | (((l & 31) & 0x1e) ^ 1))),
+            // rotate left by 4 keeping the low 2 bits
+            (0xc083, "rotate left", Box::new(rot(3, 4))),
+            // 0x400: rotate right by 4 = left by 28
+            (0xc483, "rotate right", Box::new(rot(3, 28))),
+        ];
+        for (control, name, from) in modes {
+            let want: Vec<u32> = (0..LANES).map(|l| if exec >> l & 1 == 0 { 0 } else { read(from(l)) }).collect();
+            v.push(
+                Case::new(format!("ds_swizzle_b32 {name}"), Class::CrossLane, "DsSwizzleB32", "frontend/translate/Memory.cpp:864-868; backend/spirv/spirvEmitterMemoryHelpers.cpp:929-982")
+                    .asm_s(vec![format!("ds_swizzle_b32 v10, v1 offset:{control:#x}")])
+                    .vin(1, src.clone())
+                    .exec(exec)
+                    .want(Expect::Vgpr(10, want, Cmp::Exact)),
+            );
+        }
+    }
 
     // ---- lane masks / EXEC ----
     let se = "frontend/translate/Control.cpp:48-89 (S_*_SAVEEXEC: saved = old EXEC words, EXEC = op(EXEC, src), SCC = EXEC != 0)";

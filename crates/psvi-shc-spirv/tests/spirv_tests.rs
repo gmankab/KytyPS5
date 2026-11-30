@@ -2225,3 +2225,40 @@ fn spirv_val(words: &[u32], tag: &str) {
     let _ = std::fs::remove_file(&path);
     assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
 }
+
+/// DS_SWIZZLE_B32 in each mode translates to a subgroup shuffle with the EXEC-masked source
+/// read (EmitSwizzleU32 spirvEmitterMemory.cpp:2391-2398, EmitDsMaskedLaneRead :49-63) and
+/// emits valid SPIR-V in both layouts.
+#[test]
+fn ds_swizzle_emits_a_masked_subgroup_shuffle() {
+    // buffer_store_dword v10, v0, s[8:11], 0 offen keeps the result live
+    let bstore0 = (0x38u32 << 26) | (0x1c << 18) | (1 << 12);
+    let bstore1 = (128u32 << 24) | (2 << 16) | (10 << 8);
+    for control in [0x801bu32, 0x041e, 0xc083, 0xc483] {
+        // ds_swizzle_b32 v10, v1 offset:<control>
+        let words = [0xd8d4_0000 | control, 0x0a00_0001, bstore0, bstore1, S_ENDPGM];
+        let decoded = decode_program(&words).unwrap();
+        let ir = translate_program(&decoded, &TranslateConfig { stage: Stage::Compute, shader_hash: 0x55, ..TranslateConfig::default() })
+            .unwrap_or_else(|e| panic!("{control:#x}: {e:?}"));
+        for layout in [LayoutVersion::V0, LayoutVersion::V1] {
+            let m = emit_spirv(&ir, &HostProfile { layout, ..HostProfile::default() }).unwrap();
+            verify_spirv_structure(&m.spirv).unwrap();
+            check_spirv_val(&m.spirv, &format!("swizzle-{control:#x}-{layout:?}"));
+            // OpGroupNonUniformShuffle 345
+            assert!(insts(&m.spirv).iter().any(|(op, _)| *op == 345), "{control:#x} {layout:?}: shuffle");
+        }
+    }
+}
+
+fn check_spirv_val(words: &[u32], tag: &str) {
+    let Ok(out) = std::process::Command::new("spirv-val").arg("--version").output() else { return };
+    if !out.status.success() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("psvi-shc-spirv-swz-{}-{tag}", std::process::id()));
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let r = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(r.status.success(), "spirv-val ({tag}): {}", String::from_utf8_lossy(&r.stderr));
+}

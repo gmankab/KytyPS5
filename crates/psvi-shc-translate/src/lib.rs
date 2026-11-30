@@ -3263,6 +3263,67 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
+            Opcode::DsSwizzleB32 => {
+                // DS_SWIZZLE_B32 (Memory.cpp:864-868, EmitSwizzleU32 spirvEmitterMemory.cpp:2391-2398):
+                // the offset field is a constant control word selecting the source lane
+                // (EmitDsSwizzleTargetLane spirvEmitterMemoryHelpers.cpp:929-982); the value is
+                // read like DS_BPERMUTE (EmitDsMaskedLaneRead :49-63): an EXEC-disabled source
+                // reads 0. FFT mode (offset >= 0xe000) is refused by the decoder.
+                self.ir.resources.uses_subgroup_ops = true;
+                let val = self.read_u32(&inst.src0);
+                let control = inst.offset & 0xffff;
+                let me = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetSubgroupLocalInvocationId);
+                let k = |t: &mut Self, v: u32| t.const_u32(v);
+                let lane = if control & 0xc000 == 0xc000 {
+                    // rotate: lanes outside the mask move by the rotate amount within 32 lanes
+                    let mask = control & 0x1f;
+                    let rotate = (control >> 5) & 0x1f;
+                    let delta = if control & 0x400 != 0 { 32u32.wrapping_sub(rotate) & 0x1f } else { rotate };
+                    let c31 = k(self, 31);
+                    let l = self.u32_op(IrOp::BitAnd(me, c31));
+                    let cd = k(self, delta);
+                    let sum = self.u32_op(IrOp::IAdd(l, cd));
+                    let rotated = self.u32_op(IrOp::BitAnd(sum, c31));
+                    let cm = k(self, mask);
+                    let kept = self.u32_op(IrOp::BitAnd(l, cm));
+                    let cnm = k(self, !mask & 31);
+                    let moved = self.u32_op(IrOp::BitAnd(rotated, cnm));
+                    let combined = self.u32_op(IrOp::BitOr(kept, moved));
+                    let chi = k(self, 0xffff_ffe0);
+                    let base = self.u32_op(IrOp::BitAnd(me, chi));
+                    self.u32_op(IrOp::BitOr(base, combined))
+                } else if control & 0x8000 != 0 {
+                    // quad permute: lane (l & 3) takes control bits [2*(l&3) +: 2]
+                    let c3 = k(self, 3);
+                    let q = self.u32_op(IrOp::BitAnd(me, c3));
+                    let c1 = k(self, 1);
+                    let sh = self.u32_op(IrOp::Shl(q, c1));
+                    let cc = k(self, control);
+                    let p0 = self.u32_op(IrOp::LShr(cc, sh));
+                    let perm = self.u32_op(IrOp::BitAnd(p0, c3));
+                    let cq = k(self, 0xffff_fffc);
+                    let base = self.u32_op(IrOp::BitAnd(me, cq));
+                    self.u32_op(IrOp::BitOr(base, perm))
+                } else {
+                    // bit mask: ((l & and_mask) | or_mask) ^ xor_mask within 32 lanes
+                    let c31 = k(self, 31);
+                    let l = self.u32_op(IrOp::BitAnd(me, c31));
+                    let ca = k(self, control & 0x1f);
+                    let masked = self.u32_op(IrOp::BitAnd(l, ca));
+                    let co = k(self, (control >> 5) & 0x1f);
+                    let ored = self.u32_op(IrOp::BitOr(masked, co));
+                    let cx = k(self, (control >> 10) & 0x1f);
+                    let xored = self.u32_op(IrOp::BitXor(ored, cx));
+                    let chi = k(self, 0xffff_ffe0);
+                    let base = self.u32_op(IrOp::BitAnd(me, chi));
+                    self.u32_op(IrOp::BitOr(base, xored))
+                };
+                let shuffled = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::SubgroupShuffle(val, lane));
+                let active = self.source_lane_active(lane);
+                let r = self.u32_op(IrOp::Select { cond: active, if_true: shuffled, if_false: self.zero_u32 });
+                self.write_operand(&inst.dst, r);
+                Ok(())
+            }
             Opcode::DsBpermuteB32 => {
                 self.ir.resources.uses_subgroup_ops = true;
                 let addr = self.read_u32(&inst.src0);
