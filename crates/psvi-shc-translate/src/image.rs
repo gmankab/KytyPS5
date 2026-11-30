@@ -8,7 +8,7 @@
 // image's fragment index follows its coordinates).
 
 use crate::Translator;
-use psvi_shc_decode::{ImageDimension, Instruction, Opcode, image_address_component_layout, image_sample_flag as f};
+use psvi_shc_decode::{ImageDimension, Instruction, image_address_component_layout, image_sample_flag as f};
 use psvi_shc_ir::{IrOp, IrType, Uniformity, ValueId};
 
 /// The address operands of one MIMG instruction (32-bit values; 16-bit components converted).
@@ -134,9 +134,6 @@ impl Translator<'_> {
     pub(crate) fn mimg_texel_address(&mut self, inst: &Instruction, mip: bool) -> MimgAddress {
         let dim = inst.image_dimension;
         self.mimg_gaps(inst);
-        if matches!(inst.opcode, Opcode::ImageAtomicFmin | Opcode::ImageAtomicFmax) {
-            self.ir.gaps.insert("float image atomic min/max (integer used)".into());
-        }
         let mut n = coordinate_components(dim);
         if matches!(dim, ImageDimension::Dim2DMsaa | ImageDimension::Dim2DMsaaArray) {
             n += 1;

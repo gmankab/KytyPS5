@@ -2857,31 +2857,63 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         let coord = imgs.coord_u32(&mut b, &mut u32_consts, &s, &guest);
                         let texel_ptr = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_TEXEL_POINTER, &[ty_ptr_img_u32, texel_ptr, ptr, coord, c0]);
-                        let id = b.alloc_id();
                         let val_id = get(*value, &val_map);
-                        if *aop == AtomicOp::CmpSwap {
-                            let cmp_id = compare.map_or(c0, |v| get(v, &val_map));
-                            SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, id, texel_ptr, c1, c0, c0, val_id, cmp_id]);
+                        let result = if matches!(aop, AtomicOp::FMin | AtomicOp::FMax) {
+                            // Float image atomic min/max: OpAtomicCompareExchange loop over the
+                            // texel pointer with the reference's float ordering
+                            // (EmitFloatAtomicReplacement spirvEmitterMemoryHelpers.cpp:866-887,
+                            // AtomicUpdate spirvEmitterInternal.h:736-776)
+                            let pre = b.alloc_id();
+                            let header = b.alloc_id();
+                            let cont = b.alloc_id();
+                            let merge = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[pre]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[pre]);
+                            let init = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_LOAD, &[ty_u32, init, texel_ptr, c1, c0]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[header]);
+                            let (observed, exchanged) = (b.alloc_id(), b.alloc_id());
+                            SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, observed, init, pre, exchanged, cont]);
+                            let k = |b: &mut SpirvBuilder, c: &mut HashMap<u32, u32>, v: u32| get_const_u32(b, c, v);
+                            let new = float_atomic_replacement(&mut b, &mut u32_consts, &k, ty_u32, ty_bool, observed, val_id, *aop == AtomicOp::FMax);
+                            SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, exchanged, texel_ptr, c1, c0, c0, new, observed]);
+                            let done = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, done, exchanged, observed]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LOOP_MERGE, &[merge, cont, 0]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[done, merge, cont]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[cont]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[merge]);
+                            cur_label = merge;
+                            observed
                         } else {
-                            let spv_op = match aop {
-                                AtomicOp::Add => op::ATOMIC_I_ADD,
-                                AtomicOp::Sub => op::ATOMIC_I_SUB,
-                                AtomicOp::Swap => op::ATOMIC_EXCHANGE,
-                                AtomicOp::SMin => op::ATOMIC_S_MIN,
-                                AtomicOp::UMin => op::ATOMIC_U_MIN,
-                                AtomicOp::SMax => op::ATOMIC_S_MAX,
-                                AtomicOp::UMax => op::ATOMIC_U_MAX,
-                                AtomicOp::And => op::ATOMIC_AND,
-                                AtomicOp::Or => op::ATOMIC_OR,
-                                _ => op::ATOMIC_XOR,
-                            };
-                            SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, texel_ptr, c1, c0, val_id]);
-                        }
+                            let id = b.alloc_id();
+                            if *aop == AtomicOp::CmpSwap {
+                                let cmp_id = compare.map_or(c0, |v| get(v, &val_map));
+                                SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, id, texel_ptr, c1, c0, c0, val_id, cmp_id]);
+                            } else {
+                                let spv_op = match aop {
+                                    AtomicOp::Add => op::ATOMIC_I_ADD,
+                                    AtomicOp::Sub => op::ATOMIC_I_SUB,
+                                    AtomicOp::Swap => op::ATOMIC_EXCHANGE,
+                                    AtomicOp::SMin => op::ATOMIC_S_MIN,
+                                    AtomicOp::UMin => op::ATOMIC_U_MIN,
+                                    AtomicOp::SMax => op::ATOMIC_S_MAX,
+                                    AtomicOp::UMax => op::ATOMIC_U_MAX,
+                                    AtomicOp::And => op::ATOMIC_AND,
+                                    AtomicOp::Or => op::ATOMIC_OR,
+                                    _ => op::ATOMIC_XOR,
+                                };
+                                SpirvBuilder::emit_into(&mut b.functions, spv_op, &[ty_u32, id, texel_ptr, c1, c0, val_id]);
+                            }
+                            id
+                        };
                         // SHCWAVE: OpMemoryBarrier(Device, AcquireRelease | ImageMemory)
                         // (spirvEmitterMemoryHelpers.cpp:829-842)
                         let fsem = get_const_u32(&mut b, &mut u32_consts, 0x808);
                         SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
-                        id
+                        result
                     } else {
                         if imgs.slots.get(image.0 as usize) == Some(&Err(images::NoSlot::Heap)) {
                             gaps.insert("heap image (emitter)".into());
@@ -3870,6 +3902,64 @@ fn ds_float_replacement(b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, k:
     r = sel(b, r_snan, sq, r);
     let oq = bin(b, op::BITWISE_OR, ty_u32, old, c_quiet);
     sel(b, l_snan, oq, r)
+}
+
+/// The value a float image atomic min/max stores over `old`
+/// (EmitFloatAtomicReplacement, spirvEmitterMemoryHelpers.cpp:866-887, with FloatOrderKey
+/// :854-862 and EmitClassifyF32Bits spirvEmitterAluHelpers.cpp:19-24): operands are ordered
+/// by a sign-magnitude key, NaN never replaces, and +0/-0 are unordered (keep the old).
+#[allow(clippy::too_many_arguments)]
+fn float_atomic_replacement(
+    b: &mut SpirvBuilder,
+    u32_consts: &mut HashMap<u32, u32>,
+    k: &ConstFn,
+    ty_u32: u32,
+    ty_bool: u32,
+    old: u32,
+    src: u32,
+    max: bool,
+) -> u32 {
+    let c_sign = k(b, u32_consts, 0x8000_0000);
+    let c_exp = k(b, u32_consts, 0x7f80_0000);
+    let c_abs_mask = k(b, u32_consts, 0x7fff_ffff);
+    let c_zero = k(b, u32_consts, 0);
+    let bin = |b: &mut SpirvBuilder, opc: u16, ty: u32, a: u32, c: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, a, c]);
+        id
+    };
+    let sel = |b: &mut SpirvBuilder, c: u32, a: u32, d: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, id, c, a, d]);
+        id
+    };
+    // EmitClassifyF32Bits: nan = |x| >u 0x7f800000, zero = |x| == 0
+    let classify = |b: &mut SpirvBuilder, bits: u32| {
+        let abs = bin(b, op::BITWISE_AND, ty_u32, bits, c_abs_mask);
+        let is_nan = bin(b, op::U_GREATER_THAN, ty_bool, abs, c_exp);
+        let is_zero = bin(b, op::I_EQUAL, ty_bool, abs, c_zero);
+        // FloatOrderKey: sign ? ~bits : bits ^ sign
+        let neg = bin(b, op::BITWISE_AND, ty_u32, bits, c_sign);
+        let is_neg = bin(b, op::I_NOT_EQUAL, ty_bool, neg, c_zero);
+        let inv_id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::NOT, &[ty_u32, inv_id, bits]);
+        let pos = bin(b, op::BITWISE_XOR, ty_u32, bits, c_sign);
+        (is_nan, is_zero, sel(b, is_neg, inv_id, pos))
+    };
+    let (s_nan, s_zero, s_key) = classify(b, src);
+    let (o_nan, o_zero, o_key) = classify(b, old);
+    let nan_or = bin(b, op::LOGICAL_OR, ty_bool, s_nan, o_nan);
+    let both_zero = bin(b, op::LOGICAL_AND, ty_bool, s_zero, o_zero);
+    let unordered = bin(b, op::LOGICAL_OR, ty_bool, nan_or, both_zero);
+    let unordered_not = {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_NOT, &[ty_bool, id, unordered]);
+        id
+    };
+    let cmp_op = if max { op::U_GREATER_THAN } else { op::U_LESS_THAN };
+    let compare = bin(b, cmp_op, ty_bool, s_key, o_key);
+    let take = bin(b, op::LOGICAL_AND, ty_bool, unordered_not, compare);
+    sel(b, take, src, old)
 }
 
 /// Interns a u32 constant (the emitter's constant cache).
