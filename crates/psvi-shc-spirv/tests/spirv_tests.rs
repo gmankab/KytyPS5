@@ -1514,3 +1514,53 @@ fn flattened_srt_read_binds_and_loads() {
     }
     assert!(found, "flattened SRT binding 55 missing");
 }
+
+/// shc-buffer-swizzle: a buffer whose packed stride carries the swizzle or ADD_TID bits no
+/// longer gaps: the address emission is the reference's CalculateBufferAddress
+/// (spirvEmitterMemory.cpp:72-133) — ADD_TID adds the lane before scaling, the swizzle
+/// spreads the element index over stride-sized rows of `1 << (index_stride + 3)` dwords.
+#[test]
+fn buffer_address_lowers_swizzle_and_add_tid() {
+    use psvi_shc_ir::spec::{BufferSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let module = |packed_stride: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x71, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let buf = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            false,
+        );
+        let index = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(3));
+        let offset = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(12));
+        let addr = ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferAddress { buffer: buf, index: Some(index), offset, soffset: None },
+        );
+        let two = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(2));
+        let dword = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(addr, two));
+        ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferLoad { buffer: buf, dword_offset: dword, count: 1, unchecked_bounds: false });
+        ir.specialization = Some(Specialization {
+            buffers: vec![BufferSpec { packed_stride, ..BufferSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // swizzled, index_stride 0, static stride 16: no gap, valid SPIR-V, the rows constant 8
+    let m = emit_spirv(&module(16 | (1 << 14)), &HostProfile::default()).expect("emit swizzled");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+    assert!(m.spirv.contains(&8), "the swizzle rows constant 1 << (0 + 3) missing");
+    // ADD_TID, static stride 8: no gap, valid, reads the lane built-in
+    let m = emit_spirv(&module(8 | (1 << 20)), &HostProfile::default()).expect("emit add_tid");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+    // a plain stride composes the plain product (no swizzle rows constant, no gap)
+    let m = emit_spirv(&module(16), &HostProfile::default()).expect("emit plain");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+}
