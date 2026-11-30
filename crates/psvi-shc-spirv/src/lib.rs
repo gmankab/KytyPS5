@@ -16,7 +16,7 @@ pub mod mesh; // mesh/primitive stage (SHCMESH)
 
 use builder::{SPIRV_MAGIC, SpirvBuilder, builtin, cap, deco, exec_mode, exec_model, glsl, op, storage};
 use psvi_shc_ir::{
-    AtomicOp, BlockId, DeviceAddressAccess, HostProfile, IrOp, IrProgram, IrTerminator, LayoutVersion,
+    AtomicOp, BlockId, DeviceAddressAccess, F64Cmp, F64Op, HostProfile, IrOp, IrProgram, IrTerminator, LayoutVersion,
     PixelInputInfo, SafeReason, Stage, ValueId,
 };
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,17 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FLOAT, &[ty_f32, 32]);
     let ty_v2u32 = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v2u32, ty_u32, 2]);
+    // double-precision vector ALU (F64Alu / F64Compare): the Float64 capability and type are only
+    // declared for programs that use them
+    let uses_f64 = ir.blocks.iter().flat_map(|blk| blk.insts.iter()).any(|i| matches!(i.op, IrOp::F64Alu { .. } | IrOp::F64Compare { .. }));
+    let ty_f64 = if uses_f64 {
+        b.capability(cap::FLOAT64);
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_FLOAT, &[id, 64]);
+        id
+    } else {
+        0
+    };
     let ty_v2f32 = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_VECTOR, &[ty_v2f32, ty_f32, 2]);
     let ty_v3u32 = b.alloc_id();
@@ -2763,6 +2774,195 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     close_selection(&mut b, merge_l);
                     cur_label = merge_l;
                     0
+                }
+                IrOp::F64Alu { op: f64op, args } => {
+                    // doubles live as (low, high) u32 words in the IR; each pair is packed into an
+                    // f64, operated on, and unpacked (reference FPAdd64/FPMul64/FPFma64/FPMin64/
+                    // FPMax64/FPRecip64/FPFloor64/FPCeil64/FPTrunc64/FPFract64 and the F64
+                    // conversions, spirvEmitterAlu.cpp, spirvEmitterInstructions.h:179-208)
+                    let pair = |b: &mut SpirvBuilder, k: usize| -> (u32, u32) {
+                        let v2 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, v2, get(args[2 * k], &val_map), get(args[2 * k + 1], &val_map)]);
+                        let d = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f64, d, glsl_ext, glsl::PACK_DOUBLE_2X32, v2]);
+                        (v2, d)
+                    };
+                    let unary_ext = |b: &mut SpirvBuilder, ty: u32, inst: u32, x: u32| {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty, id, glsl_ext, inst, x]);
+                        id
+                    };
+                    let sel = |b: &mut SpirvBuilder, ty: u32, c: u32, t: u32, f: u32| {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty, id, c, t, f]);
+                        id
+                    };
+                    let bin = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32, y: u32| {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x, y]);
+                        id
+                    };
+                    let f64_const = |b: &mut SpirvBuilder, lo: u32, hi: u32| {
+                        let id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_f64, id, lo, hi]);
+                        id
+                    };
+                    let flush_f32 = |b: &mut SpirvBuilder, u32_consts: &mut HashMap<u32, u32>, a: u32| {
+                        // select(|a| < FLT_MIN, a * 0, a) (EmitFlushF32DenormToSignedZero,
+                        // spirvEmitterAluHelpers.cpp:163-175)
+                        let abs = unary_ext(b, ty_f32, glsl::F_ABS, a);
+                        let min_bits = get_const_u32(b, u32_consts, 0x0080_0000);
+                        let min = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, min, min_bits]);
+                        let lt = bin(b, op::F_ORD_LESS_THAN, ty_bool, abs, min);
+                        let zero_bits = get_const_u32(b, u32_consts, 0);
+                        let zero = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, zero, zero_bits]);
+                        let flushed = bin(b, op::F_MUL, ty_f32, a, zero);
+                        sel(b, ty_f32, lt, flushed, a)
+                    };
+                    let (result_f64, scalar_f32): (u32, Option<u32>) = match f64op {
+                        F64Op::Add | F64Op::Mul => {
+                            let (_, x) = pair(&mut b, 0);
+                            let (_, y) = pair(&mut b, 1);
+                            (bin(&mut b, if *f64op == F64Op::Add { op::F_ADD } else { op::F_MUL }, ty_f64, x, y), None)
+                        }
+                        F64Op::Min | F64Op::Max => {
+                            // EmitMinMaxF64 (spirvEmitterAlu.cpp:16-37): ordered compare picks the
+                            // operand, equal values merge their bits (min -0, max +0), a NaN rhs
+                            // selects lhs
+                            let max = *f64op == F64Op::Max;
+                            let (xv, x) = pair(&mut b, 0);
+                            let (yv, y) = pair(&mut b, 1);
+                            let ordered = bin(&mut b, if max { op::F_ORD_GREATER_THAN } else { op::F_ORD_LESS_THAN }, ty_bool, x, y);
+                            let r = sel(&mut b, ty_f64, ordered, x, y);
+                            let equal = bin(&mut b, op::F_ORD_EQUAL, ty_bool, x, y);
+                            let eq_bits = bin(&mut b, if max { op::BITWISE_AND } else { op::BITWISE_OR }, ty_v2u32, xv, yv);
+                            let eq_val = unary_ext(&mut b, ty_f64, glsl::PACK_DOUBLE_2X32, eq_bits);
+                            let r = sel(&mut b, ty_f64, equal, eq_val, r);
+                            let rnan = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::IS_NAN, &[ty_bool, rnan, y]);
+                            (sel(&mut b, ty_f64, rnan, x, r), None)
+                        }
+                        F64Op::Fma => {
+                            let (_, x) = pair(&mut b, 0);
+                            let (_, y) = pair(&mut b, 1);
+                            let (_, z) = pair(&mut b, 2);
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f64, id, glsl_ext, glsl::FMA, x, y, z]);
+                            (id, None)
+                        }
+                        F64Op::Rcp => {
+                            let (_, x) = pair(&mut b, 0);
+                            let one = f64_const(&mut b, 0, 0x3ff0_0000);
+                            (bin(&mut b, op::F_DIV, ty_f64, one, x), None)
+                        }
+                        F64Op::Fract => {
+                            // x - floor(x) rounds to 1.0 for a tiny negative x: v_fract returns the
+                            // largest double below one instead (V_FRACT, Float.cpp:124-132)
+                            let (_, x) = pair(&mut b, 0);
+                            let r = unary_ext(&mut b, ty_f64, glsl::FRACT, x);
+                            let below_one = f64_const(&mut b, 0xffff_ffff, 0x3fef_ffff);
+                            let above = bin(&mut b, op::F_ORD_GREATER_THAN, ty_bool, r, below_one);
+                            (sel(&mut b, ty_f64, above, below_one, r), None)
+                        }
+                        F64Op::Trunc | F64Op::Ceil | F64Op::Floor => {
+                            let (_, x) = pair(&mut b, 0);
+                            let inst = match f64op {
+                                F64Op::Trunc => glsl::TRUNC,
+                                F64Op::Ceil => glsl::CEIL,
+                                _ => glsl::FLOOR,
+                            };
+                            (unary_ext(&mut b, ty_f64, inst, x), None)
+                        }
+                        F64Op::FromI32 | F64Op::FromU32 => {
+                            let id = b.alloc_id();
+                            let opc = if *f64op == F64Op::FromI32 { op::CONVERT_S_TO_F } else { op::CONVERT_U_TO_F };
+                            SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_f64, id, get(args[0], &val_map)]);
+                            (id, None)
+                        }
+                        F64Op::FromF32 => {
+                            let flushed = flush_f32(&mut b, &mut u32_consts, get(args[0], &val_map));
+                            let id = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::F_CONVERT, &[ty_f64, id, flushed]);
+                            (id, None)
+                        }
+                        F64Op::ToF32 => {
+                            // ConvertF32F64 (spirvEmitterAlu.cpp:245-258): a double beyond the f32
+                            // range saturates to the largest finite f32 of its sign, then a denormal
+                            // result flushes to signed zero
+                            let (v2, x) = pair(&mut b, 0);
+                            let converted = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::F_CONVERT, &[ty_f32, converted, x]);
+                            let hi = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, hi, v2, 1]);
+                            let c_exp = get_const_u32(&mut b, &mut u32_consts, 0x7ff0_0000);
+                            let exponent = bin(&mut b, op::BITWISE_AND, ty_u32, hi, c_exp);
+                            let c_big = get_const_u32(&mut b, &mut u32_consts, 0x47e0_0000);
+                            let gt = bin(&mut b, op::U_GREATER_THAN, ty_bool, exponent, c_big);
+                            let lt = bin(&mut b, op::U_LESS_THAN, ty_bool, exponent, c_exp);
+                            let overflow = bin(&mut b, op::LOGICAL_AND, ty_bool, gt, lt);
+                            let c_sign = get_const_u32(&mut b, &mut u32_consts, 0x8000_0000);
+                            let sign = bin(&mut b, op::BITWISE_AND, ty_u32, hi, c_sign);
+                            let c_max = get_const_u32(&mut b, &mut u32_consts, 0x7f7f_ffff);
+                            let clamped_bits = bin(&mut b, op::BITWISE_OR, ty_u32, sign, c_max);
+                            let clamped = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, clamped, clamped_bits]);
+                            let chosen = sel(&mut b, ty_f32, overflow, clamped, converted);
+                            let flushed = flush_f32(&mut b, &mut u32_consts, chosen);
+                            let bits = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, bits, flushed]);
+                            (0, Some(bits))
+                        }
+                    };
+                    match scalar_f32 {
+                        Some(bits) => bits,
+                        None => unary_ext(&mut b, ty_v2u32, glsl::UNPACK_DOUBLE_2X32, result_f64),
+                    }
+                }
+                IrOp::F64Compare { pred, a, b: rhs } => {
+                    let pack = |b: &mut SpirvBuilder, w: &[ValueId; 2]| -> u32 {
+                        let v2 = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v2u32, v2, get(w[0], &val_map), get(w[1], &val_map)]);
+                        let d = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f64, d, glsl_ext, glsl::PACK_DOUBLE_2X32, v2]);
+                        d
+                    };
+                    let x = pack(&mut b, a);
+                    let y = pack(&mut b, rhs);
+                    let id = b.alloc_id();
+                    let opc = match pred {
+                        F64Cmp::OrdEq => Some(op::F_ORD_EQUAL),
+                        F64Cmp::OrdNe => Some(op::F_ORD_NOT_EQUAL),
+                        F64Cmp::OrdLt => Some(op::F_ORD_LESS_THAN),
+                        F64Cmp::OrdLe => Some(op::F_ORD_LESS_THAN_EQUAL),
+                        F64Cmp::OrdGt => Some(op::F_ORD_GREATER_THAN),
+                        F64Cmp::OrdGe => Some(op::F_ORD_GREATER_THAN_EQUAL),
+                        F64Cmp::UnordEq => Some(op::F_UNORD_EQUAL),
+                        F64Cmp::UnordNe => Some(op::F_UNORD_NOT_EQUAL),
+                        F64Cmp::UnordLt => Some(op::F_UNORD_LESS_THAN),
+                        F64Cmp::UnordLe => Some(op::F_UNORD_LESS_THAN_EQUAL),
+                        F64Cmp::UnordGt => Some(op::F_UNORD_GREATER_THAN),
+                        F64Cmp::UnordGe => Some(op::F_UNORD_GREATER_THAN_EQUAL),
+                        F64Cmp::Ordered | F64Cmp::Unordered => None,
+                    };
+                    match opc {
+                        Some(opc) => SpirvBuilder::emit_into(&mut b.functions, opc, &[ty_bool, id, x, y]),
+                        None => {
+                            // EmitFloatOrderedCompare (Compare.cpp:63-77): unordered = isnan(lhs) | isnan(rhs)
+                            let (nx, ny) = (b.alloc_id(), b.alloc_id());
+                            SpirvBuilder::emit_into(&mut b.functions, op::IS_NAN, &[ty_bool, nx, x]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::IS_NAN, &[ty_bool, ny, y]);
+                            if *pred == F64Cmp::Unordered {
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_OR, &[ty_bool, id, nx, ny]);
+                            } else {
+                                let u = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_OR, &[ty_bool, u, nx, ny]);
+                                SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_NOT, &[ty_bool, id, u]);
+                            }
+                        }
+                    }
+                    id
                 }
                 IrOp::BufferStoreSubword { buffer, byte_address, value, bits } if profile.layout == LayoutVersion::V0 => {
                     let bi_ = buffer.0 as usize;

@@ -8,6 +8,53 @@ use crate::types::{
 use psvi_shc_decode::ImageDimension;
 use serde::{Deserialize, Serialize};
 
+/// A double-precision vector ALU operation (V_*_F64, V_CVT_*_F64). Operands are the u32 words of
+/// the guest registers (low word first for every double operand), so no 64-bit value crosses
+/// the IR: the emitter packs each pair into an `f64`, computes, and unpacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum F64Op {
+    Add,
+    Mul,
+    Min,
+    Max,
+    Fma,
+    Rcp,
+    Fract,
+    Trunc,
+    Ceil,
+    Floor,
+    /// One signed 32-bit word to a double.
+    FromI32,
+    /// One unsigned 32-bit word to a double.
+    FromU32,
+    /// One f32 bit pattern to a double (flushing a denormal input, ConvertF64F32).
+    FromF32,
+    /// A double to its f32 bit pattern (saturating overflow, flushing a denormal result,
+    /// ConvertF32F64); the only operation with a one-word result.
+    ToF32,
+}
+
+/// A double-precision comparison (the FPOrd*/FPUnord*/FPIsNan 64 opcodes of the reference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum F64Cmp {
+    OrdEq,
+    OrdNe,
+    OrdLt,
+    OrdLe,
+    OrdGt,
+    OrdGe,
+    UnordEq,
+    UnordNe,
+    UnordLt,
+    UnordLe,
+    UnordGt,
+    UnordGe,
+    /// Neither operand is NaN.
+    Ordered,
+    /// Either operand is NaN.
+    Unordered,
+}
+
 /// Atomic operation kind for buffer, image, and shared memory atomics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AtomicOp {
@@ -478,6 +525,12 @@ pub enum IrOp {
         dword_offset: ValueId,
         values: Vec<ValueId>,
     },
+    /// A double-precision operation over word pairs ([`F64Op`]); `args` holds the u32 words
+    /// (low, high per double operand; one word for FromI32/FromU32/FromF32). The result is a
+    /// `Vec2U32` (low, high) except [`F64Op::ToF32`], a `U32` bit pattern.
+    F64Alu { op: F64Op, args: Vec<ValueId> },
+    /// A double-precision comparison of two (low, high) pairs; result `Bool`.
+    F64Compare { pred: F64Cmp, a: [ValueId; 2], b: [ValueId; 2] },
     // a raw byte/short buffer store (BUFFER_STORE_BYTE/SHORT and their D16_HI forms): the
     // value is already narrowed to `bits`; neighboring lanes share the host dword, so the
     // emitter merges with a compare-exchange loop (StoreSubwordInBounds,
@@ -943,6 +996,17 @@ impl IrOp {
                 for &v in values {
                     f(v);
                 }
+            }
+            Self::F64Alu { args, .. } => {
+                for &v in args {
+                    f(v);
+                }
+            }
+            Self::F64Compare { a, b, .. } => {
+                f(a[0]);
+                f(a[1]);
+                f(b[0]);
+                f(b[1]);
             }
             Self::BufferStoreSubword { byte_address, value, .. } => {
                 f(*byte_address);
