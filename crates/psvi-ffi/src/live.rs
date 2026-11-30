@@ -1238,6 +1238,13 @@ impl<'s> LiveRender<'s> {
         let mut resolve = ResolveStage::new(programs, host_cfg)
             .map_err(|e| format!("resolve stage: {e}"))?;
         resolve.threads = cfg.resolve_threads.max(1);
+        // Drive mode walks with the Rust walker unless PSVI_WALK says otherwise: it reads its
+        // walk programs from the walk cache (no C plan load on a first sight) and matched the C
+        // walker on every stage of the gold captures (walk_verify: 0 differences).
+        if std::env::var_os("PSVI_WALK").is_none() {
+            resolve.walk = psvi_resolve::rwalk::WalkMode::Rust;
+        }
+        log.line(&format!("PSVI-RENDER: walker {:?} (PSVI_WALK=c|rust|verify)", resolve.walk));
         resolve.direct_reads = false;
         // The deferred resolve judges every walk itself: it needs all loads and writes.
         resolve.keep_walk = cfg.defer;

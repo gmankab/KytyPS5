@@ -560,14 +560,13 @@ impl Programs {
             }
             Err(e) => n.push(format!("WARNING: shader store {file}: no header info ({e})")),
         }
-        let walk = std::env::var("PSVI_WALK").unwrap_or_else(|_| "c".into());
         match (self.store_stamp, &self.walk_cache) {
             _ if std::env::var("PSVI_WALK_CACHE").as_deref() == Ok("0") => {
                 n.push("walk cache off (PSVI_WALK_CACHE=0)".into())
             }
             (None, _) => n.push("walk cache unavailable: the store has no stamp".into()),
             (Some(_), Some(c)) => n.push(format!(
-                "walk cache: {} programs (used with PSVI_WALK=rust; PSVI_WALK={walk})",
+                "walk cache: {} programs (used by the Rust walker)",
                 c.len()
             )),
             (Some(st), None) => {
