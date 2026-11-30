@@ -1179,6 +1179,13 @@ impl<'a> Wave<'a> {
                 out
             }
             IrOp::Bvh8IntersectRay { .. } | IrOp::Bvh8Extract { .. } => self.all(Val::X("BVH8 intersection not modelled")),
+            IrOp::RayQueryValid { .. }
+            | IrOp::RayQueryInitialize { .. }
+            | IrOp::RayQueryProceed { .. }
+            | IrOp::RayQueryCandidate { .. }
+            | IrOp::RayQueryCandidateInstance { .. }
+            | IrOp::RayQueryCandidateFrontFace { .. }
+            | IrOp::RayQueryConfirm { .. } => self.all(Val::X("ray query not modelled")),
             IrOp::DsBvhStackPushPop { .. } => return Err(Trap("DS BVH stack not modelled".into())),
             IrOp::ExportPosition(v) | IrOp::ExportParam { values: v, .. } | IrOp::ExportColor { values: v, .. } => {
                 for x in v {

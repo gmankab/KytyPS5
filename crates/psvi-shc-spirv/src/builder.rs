@@ -139,6 +139,19 @@ pub mod op {
     pub const ATOMIC_S_MAX: u16 = 238;
     pub const ATOMIC_U_MAX: u16 = 239;
     pub const ATOMIC_AND: u16 = 240;
+    // SPV_KHR_ray_query / SPV_KHR_ray_tracing (Khronos SPIRV-Headers spirv.hpp)
+    pub const CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR: u16 = 4447;
+    pub const TYPE_RAY_QUERY_KHR: u16 = 4472;
+    pub const RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+    pub const RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
+    pub const RAY_QUERY_PROCEED_KHR: u16 = 4477;
+    pub const TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+    pub const RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+    pub const RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+    pub const RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR: u16 = 6021;
+    pub const RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
+    pub const RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
+    pub const RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
     pub const ATOMIC_OR: u16 = 241;
     pub const ATOMIC_XOR: u16 = 242;
     pub const PHI: u16 = 245;
@@ -212,6 +225,7 @@ pub mod cap {
     pub const FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
     pub const STORAGE_BUFFER_16_BIT_ACCESS: u32 = 4433;
     pub const STORAGE_BUFFER_8_BIT_ACCESS: u32 = 4448;
+    pub const RAY_QUERY_KHR: u32 = 4472;
 }
 
 /// SPIR-V storage classes.

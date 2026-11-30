@@ -64,6 +64,9 @@ pub struct EmittedModule {
     /// where the dispatch thread extent would start (= `memory_offset_dword` when not used)
     #[serde(default)]
     pub dispatch_thread_dword: u32,
+    /// where ray-query context 64-bit addresses start in shader data (spirvEmitterModule.cpp:296-300)
+    #[serde(default)]
+    pub ray_query_dword: u32,
     /// Places where the module does not compute what the reference computes (see
     /// `IrProgram::gaps`; the translator's and the emitter's, merged).
     #[serde(default)]
@@ -279,6 +282,19 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         .iter()
         .flat_map(|blk| blk.insts.iter())
         .any(|i| matches!(i.op, IrOp::BvhIntersectRay { .. }));
+    let uses_ray_query = ir.ray_query_count > 0
+        || ir.blocks.iter().flat_map(|blk| blk.insts.iter()).any(|i| {
+            matches!(
+                i.op,
+                IrOp::RayQueryValid { .. }
+                    | IrOp::RayQueryInitialize { .. }
+                    | IrOp::RayQueryProceed { .. }
+                    | IrOp::RayQueryCandidate { .. }
+                    | IrOp::RayQueryCandidateInstance { .. }
+                    | IrOp::RayQueryCandidateFrontFace { .. }
+                    | IrOp::RayQueryConfirm { .. }
+            )
+        });
     let has_bda_ops = uses_bvh
         || ir.blocks.iter().flat_map(|blk| blk.insts.iter()).any(|i| {
             matches!(
@@ -302,7 +318,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         b.capability(cap::INT64);
         b.capability(cap::INT64_ATOMICS);
     }
-    if uses_bda_psb || has_heap {
+    if uses_ray_query {
+        // spirvEmitterModule.cpp:904-907
+        b.capability(cap::RAY_QUERY_KHR);
+        b.extension("SPV_KHR_ray_query");
+    }
+    if uses_bda_psb || has_heap || uses_ray_query {
         b.capability(cap::INT64);
         b.capability(cap::PHYSICAL_STORAGE_BUFFER_ADDRESSES);
         b.extension("SPV_KHR_physical_storage_buffer");
@@ -370,14 +391,14 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             &[ptr_psb, storage::PHYSICAL_STORAGE_BUFFER, psb_struct],
         );
         (u64_id, ptr_psb)
-    } else if has_heap || uses_lds_u64 || ir.resources.uses_int64_atomics {
+    } else if has_heap || uses_lds_u64 || ir.resources.uses_int64_atomics || uses_ray_query {
         let u64_id = b.alloc_id();
         SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_INT, &[u64_id, 64, 0]);
         (u64_id, 0)
     } else {
         (0, 0)
     };
-    let ty_ptr_psb_elem_u32 = if uses_bda_psb || has_heap {
+    let ty_ptr_psb_elem_u32 = if uses_bda_psb || has_heap || uses_ray_query {
         let id = b.alloc_id();
         SpirvBuilder::emit_into(
             &mut b.types_globals,
@@ -388,6 +409,33 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     } else {
         0
     };
+    let (ty_ptr_psb_elem_u64, ty_ray_query, ty_ptr_priv_ray_query, ty_accel_struct, rq_c_u64_0, rq_c_u64_16, rq_c_u64_24, rq_c_f32_0, rq_c_f32_inf, rq_c_v4u32_0) =
+        if uses_ray_query {
+            let p64 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[p64, storage::PHYSICAL_STORAGE_BUFFER, ty_u64]);
+            let rq = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_RAY_QUERY_KHR, &[rq]);
+            let prq = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_POINTER, &[prq, storage::PRIVATE, rq]);
+            let acc = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_ACCELERATION_STRUCTURE_KHR, &[acc]);
+            let u64_0 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_u64, u64_0, 0, 0]);
+            let u64_16 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_u64, u64_16, 16, 0]);
+            let u64_24 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_u64, u64_24, 24, 0]);
+            let f32_0 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_f32, f32_0, 0]);
+            let f32_inf = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT, &[ty_f32, f32_inf, 0x7f80_0000]);
+            let v4_0 = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_NULL, &[ty_v4u32, v4_0]);
+            (p64, rq, prq, acc, u64_0, u64_16, u64_24, f32_0, f32_inf, v4_0)
+        } else {
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        };
+    let _ = ty_ray_query;
 
     // Common constants
     let const_true = b.alloc_id();
@@ -562,8 +610,10 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
     let uses_dispatch_threads =
         ir.blocks.iter().any(|blk| blk.insts.iter().any(|i| matches!(i.op, IrOp::GetDispatchThreadExtent(_))));
     let dispatch_dwords = if uses_dispatch_threads { 3 } else { 0 };
+    // spirvEmitterModule.cpp:296-300: 2 dwords per ray-query context address
+    let ray_query_dwords = if uses_ray_query { 2 * ir.ray_query_count.max(1) } else { 0 };
     let shader_data_dwords =
-        user_regs.len() as u32 + dispatch_dwords + n_buf.div_ceil(4) + n_buf + n_buf.div_ceil(2);
+        user_regs.len() as u32 + dispatch_dwords + ray_query_dwords + n_buf.div_ceil(4) + n_buf + n_buf.div_ceil(2);
     let [win_begin, win_end] = if ir.push_window == [0, 0] { [0, PUSH_DWORDS] } else { ir.push_window };
     let push_start: Option<u32> = if profile.layout == LayoutVersion::V1 {
         Some(0)
@@ -650,7 +700,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         id
     };
     let dispatch_thread_dword = user_regs.len() as u32;
-    let memory_offset_dword = dispatch_thread_dword + dispatch_dwords;
+    let ray_query_dword = dispatch_thread_dword + dispatch_dwords;
+    let memory_offset_dword = ray_query_dword + ray_query_dwords;
     let memory_size_dword = memory_offset_dword + n_buf.div_ceil(4);
     let buffer_stride_dword = memory_size_dword + n_buf;
     let mut info_flags = 0u64;
@@ -1474,6 +1525,22 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             }
         }
     }
+
+    // One OpTypeRayQueryKHR Private variable per lane half (spirvEmitterRayQuery.cpp:9-17).
+    let ray_query_vars = if uses_ray_query {
+        let v0 = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_priv_ray_query, v0, storage::PRIVATE]);
+        let v1 = if halves {
+            let v = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.types_globals, op::VARIABLE, &[ty_ptr_priv_ray_query, v, storage::PRIVATE]);
+            v
+        } else {
+            v0
+        };
+        [v0, v1]
+    } else {
+        [0, 0]
+    };
 
     // SPIR-V 1.4+: the entry point interface must list every module-scope variable it uses
     // (storage buffers, push constants, images, samplers, workgroup memory), not only Input/Output.
@@ -5565,6 +5632,243 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &ops);
                     id
                 }
+                IrOp::RayQueryValid { query_index } => {
+                    // EmitRayQueryValid (spirvEmitterRayQuery.cpp:39-47)
+                    let lo = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index);
+                    let hi = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index + 1);
+                    let lo64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, lo]);
+                    let hi64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, hi]);
+                    let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                    let hi_sh = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, hi_sh, hi64, c32]);
+                    let addr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, addr, lo64, hi_sh]);
+                    let present = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, present, addr, rq_c_u64_0]);
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, present);
+                    let ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_elem_u32, ptr, addr]);
+                    let valid_w = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u32, valid_w, ptr, 2, 4]);
+                    let valid = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, valid, valid_w, c0]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_bool, r, valid, then_l, const_false, pre]);
+                    cur_label = merge_l;
+                    r
+                }
+                IrOp::RayQueryInitialize {
+                    query_index,
+                    ray_origin,
+                    ray_dir,
+                    ray_t_max,
+                    cull_mask,
+                    active,
+                } => {
+                    // EmitRayQueryInitialize (spirvEmitterRayQuery.cpp:59-91)
+                    let lo = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index);
+                    let hi = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index + 1);
+                    let lo64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, lo]);
+                    let hi64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, hi]);
+                    let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                    let hi_sh = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, hi_sh, hi64, c32]);
+                    let addr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, addr, lo64, hi_sh]);
+                    let present = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, present, addr, rq_c_u64_0]);
+                    let rq_var = ray_query_vars[half as usize];
+                    let ty_v3f32 = imgs.types.get(&mut b, op::TYPE_VECTOR, &[ty_f32, 3]);
+                    let raw = [
+                        get(ray_origin[0], &val_map),
+                        get(ray_origin[1], &val_map),
+                        get(ray_origin[2], &val_map),
+                        get(ray_dir[0], &val_map),
+                        get(ray_dir[1], &val_map),
+                        get(ray_dir[2], &val_map),
+                        get(*ray_t_max, &val_map),
+                    ];
+                    let act_v = get(*active, &val_map);
+                    let mask_v = get(*cull_mask, &val_map);
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let (_then_l, merge_l) = open_selection(&mut b, present);
+                    let mut ray_f = [0u32; 7];
+                    for i in 0..7 {
+                        let f = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, f, raw[i]]);
+                        ray_f[i] = f;
+                    }
+                    let ge0 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_GREATER_THAN_EQUAL, &[ty_bool, ge0, ray_f[6], rq_c_f32_0]);
+                    let mut traced = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, traced, ge0, act_v]);
+                    for &rf in &ray_f[..6] {
+                        let abs_v = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_f32, abs_v, glsl_ext, glsl::F_ABS, rf]);
+                        let fin = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::F_ORD_LESS_THAN, &[ty_bool, fin, abs_v, rq_c_f32_inf]);
+                        let next_t = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, next_t, traced, fin]);
+                        traced = next_t;
+                    }
+                    for rf in &mut ray_f {
+                        let sel = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_f32, sel, traced, *rf, rq_c_f32_0]);
+                        *rf = sel;
+                    }
+                    let orig_v3 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v3f32, orig_v3, ray_f[0], ray_f[1], ray_f[2]]);
+                    let dir_v3 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v3f32, dir_v3, ray_f[3], ray_f[4], ray_f[5]]);
+                    let acc_at = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, acc_at, addr, rq_c_u64_16]);
+                    let acc_ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_elem_u64, acc_ptr, acc_at]);
+                    let acc_u64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u64, acc_u64, acc_ptr, 2, 8]);
+                    let accel = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, &[ty_accel_struct, accel, acc_u64]);
+                    let sel_mask = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, sel_mask, traced, mask_v, c0]);
+                    SpirvBuilder::emit_into(
+                        &mut b.functions,
+                        op::RAY_QUERY_INITIALIZE_KHR,
+                        &[rq_var, accel, c0, sel_mask, orig_v3, rq_c_f32_0, dir_v3, ray_f[6]],
+                    );
+                    close_selection(&mut b, merge_l);
+                    cur_label = merge_l;
+                    0
+                }
+                IrOp::RayQueryProceed { query_index, active } => {
+                    // EmitRayQueryProceed (spirvEmitterRayQuery.cpp:95-101)
+                    let lo = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index);
+                    let hi = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index + 1);
+                    let lo64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, lo]);
+                    let hi64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, hi]);
+                    let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                    let hi_sh = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, hi_sh, hi64, c32]);
+                    let addr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, addr, lo64, hi_sh]);
+                    let present = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_NOT_EQUAL, &[ty_bool, present, addr, rq_c_u64_0]);
+                    let rq_var = ray_query_vars[half as usize];
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, present);
+                    let proc = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_PROCEED_KHR, &[ty_bool, proc, rq_var]);
+                    close_selection(&mut b, merge_l);
+                    let proceeded = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_bool, proceeded, proc, then_l, const_false, pre]);
+                    cur_label = merge_l;
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, r, get(*active, &val_map), proceeded]);
+                    r
+                }
+                IrOp::RayQueryCandidate { active } => {
+                    // EmitRayQueryCandidate (spirvEmitterRayQuery.cpp:104-130)
+                    let rq_var = ray_query_vars[half as usize];
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, get(*active, &val_map));
+                    let bary_f = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR, &[ty_v2f32, bary_f, rq_var, c0]);
+                    let bary_u = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v2u32, bary_u, bary_f]);
+                    let u = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, u, bary_u, 0]);
+                    let v = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, v, bary_u, 1]);
+                    let sbt = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR, &[ty_u32, sbt, rq_var, c0]);
+                    let prim = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR, &[ty_u32, prim, rq_var, c0]);
+                    let rec = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, rec, sbt, prim]);
+                    let tf = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_GET_INTERSECTION_T_KHR, &[ty_f32, tf, rq_var, c0]);
+                    let tu = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_u32, tu, tf]);
+                    let cand = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, cand, tu, u, v, rec]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_v4u32, r, cand, then_l, rq_c_v4u32_0, pre]);
+                    cur_label = merge_l;
+                    r
+                }
+                IrOp::RayQueryCandidateInstance { query_index, active } => {
+                    // EmitRayQueryCandidateInstance (spirvEmitterRayQuery.cpp:133-143)
+                    let lo = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index);
+                    let hi = sd_load(&mut b, &mut u32_consts, ray_query_dword + 2 * *query_index + 1);
+                    let lo64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, lo64, lo]);
+                    let hi64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, hi64, hi]);
+                    let c32 = get_const_u32(&mut b, &mut u32_consts, 32);
+                    let hi_sh = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, hi_sh, hi64, c32]);
+                    let addr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u64, addr, lo64, hi_sh]);
+                    let rq_var = ray_query_vars[half as usize];
+                    let c7 = get_const_u32(&mut b, &mut u32_consts, 7);
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, get(*active, &val_map));
+                    let cidx = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR, &[ty_u32, cidx, rq_var, c0]);
+                    let cidx64 = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_CONVERT, &[ty_u64, cidx64, cidx]);
+                    let off = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u64, off, cidx64, c7]);
+                    let base_at = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, base_at, addr, rq_c_u64_24]);
+                    let base_ptr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_PTR, &[ty_ptr_psb_elem_u64, base_ptr, base_at]);
+                    let base = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::LOAD, &[ty_u64, base, base_ptr, 2, 8]);
+                    let inst_addr = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u64, inst_addr, base, off]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u64, r, inst_addr, then_l, rq_c_u64_0, pre]);
+                    cur_label = merge_l;
+                    r
+                }
+                IrOp::RayQueryCandidateFrontFace { active } => {
+                    // EmitRayQueryCandidateFrontFace (spirvEmitterRayQuery.cpp:145-152)
+                    let rq_var = ray_query_vars[half as usize];
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, get(*active, &val_map));
+                    let ff = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR, &[ty_bool, ff, rq_var, c0]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_bool, r, ff, then_l, const_false, pre]);
+                    cur_label = merge_l;
+                    r
+                }
+                IrOp::RayQueryConfirm { active } => {
+                    // EmitRayQueryConfirm (spirvEmitterRayQuery.cpp:154-159)
+                    let rq_var = ray_query_vars[half as usize];
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let (_then_l, merge_l) = open_selection(&mut b, get(*active, &val_map));
+                    SpirvBuilder::emit_into(&mut b.functions, op::RAY_QUERY_CONFIRM_INTERSECTION_KHR, &[rq_var]);
+                    close_selection(&mut b, merge_l);
+                    cur_label = merge_l;
+                    0
+                }
                 IrOp::DsBvhStackPushPop {
                     addr,
                     data0,
@@ -6195,6 +6499,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         shader_data_dwords,
         memory_offset_dword,
         dispatch_thread_dword,
+        ray_query_dword: if uses_ray_query { ray_query_dword } else { 0 },
         gaps: gaps.into_iter().collect(),
     })
 }

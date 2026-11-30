@@ -6,6 +6,7 @@
 
 pub mod bvh_model; // CPU model of the 4-wide BVH node intersection
 pub mod bvh_walk; // BVH walk recognition (perf-hw-raytracing step 1)
+pub mod ray_query; // BVH walk -> RayQueryKHR lowering (shc-rt-ray-query-step2)
 pub mod cfg;
 pub mod descriptor; // SHC5: descriptor equivalence and runtime validity
 pub mod indirect; // SHC7: heap / descriptor-table facts for the emitter

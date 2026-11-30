@@ -810,6 +810,35 @@ pub enum IrOp {
     /// private copy per invocation; the module epilogue writes invocation i's copy to vertex /
     /// primitive i (reference mesh_data_variable, spirvEmitterMesh.cpp:80-88, :152-252).
     MeshExport { slot: u32, values: [ValueId; 4] },
+    // ---- inline ray query (SPV_KHR_ray_query; spirvEmitterRayQuery.cpp:39-159) ----
+    /// Whether ray-query context `query_index` in shader data is non-null and valid
+    /// (EmitRayQueryValid, spirvEmitterRayQuery.cpp:39-47). Result: `IrType::Bool`.
+    RayQueryValid { query_index: u32 },
+    /// Initializes the per-lane-half `OpTypeRayQueryKHR` variable for `query_index`
+    /// (EmitRayQueryInitialize, spirvEmitterRayQuery.cpp:59-91). Result: `IrType::Void`.
+    RayQueryInitialize {
+        query_index: u32,
+        ray_origin: [ValueId; 3],
+        ray_dir: [ValueId; 3],
+        ray_t_max: ValueId,
+        cull_mask: ValueId,
+        active: ValueId,
+    },
+    /// Advances the ray query and masks the result with `active`
+    /// (EmitRayQueryProceed, spirvEmitterRayQuery.cpp:95-101). Result: `IrType::Bool`.
+    RayQueryProceed { query_index: u32, active: ValueId },
+    /// Reads candidate intersection `(t_bits, bary_u_bits, bary_v_bits, sbt_offset + prim_idx)`
+    /// (EmitRayQueryCandidate, spirvEmitterRayQuery.cpp:104-130). Result: `IrType::Vec4U32`.
+    RayQueryCandidate { active: ValueId },
+    /// Reads candidate guest instance record address `instances_base + (custom_index << 7)`
+    /// (EmitRayQueryCandidateInstance, spirvEmitterRayQuery.cpp:133-143). Result: `IrType::U64`.
+    RayQueryCandidateInstance { query_index: u32, active: ValueId },
+    /// Reads candidate intersection front-face flag
+    /// (EmitRayQueryCandidateFrontFace, spirvEmitterRayQuery.cpp:145-152). Result: `IrType::Bool`.
+    RayQueryCandidateFrontFace { active: ValueId },
+    /// Confirms the candidate intersection when `active` is true
+    /// (EmitRayQueryConfirm, spirvEmitterRayQuery.cpp:154-159). Result: `IrType::Void`.
+    RayQueryConfirm { active: ValueId },
 }
 
 /// A walker-computable 32-bit value: how a flattened-SRT slot's address is formed from user data,
@@ -924,6 +953,9 @@ impl IrOp {
                 | Self::PredEnd
                 | Self::DescriptorUse(_)
                 | Self::MeshExport { .. } // mesh stage (SHCMESH)
+                | Self::RayQueryInitialize { .. }
+                | Self::RayQueryProceed { .. }
+                | Self::RayQueryConfirm { .. }
         )
     }
 
@@ -1250,6 +1282,27 @@ impl IrOp {
                 f(*exec);
             }
             Self::Bvh8Extract { result, .. } => f(*result),
+            Self::RayQueryValid { .. } => {}
+            Self::RayQueryInitialize {
+                ray_origin,
+                ray_dir,
+                ray_t_max,
+                cull_mask,
+                active,
+                ..
+            } => {
+                for &v in ray_origin.iter().chain(ray_dir) {
+                    f(v);
+                }
+                f(*ray_t_max);
+                f(*cull_mask);
+                f(*active);
+            }
+            Self::RayQueryProceed { active, .. }
+            | Self::RayQueryCandidate { active }
+            | Self::RayQueryCandidateInstance { active, .. }
+            | Self::RayQueryCandidateFrontFace { active }
+            | Self::RayQueryConfirm { active } => f(*active),
             Self::DsBvhStackPushPop {
                 addr, data0, data1, ..
             } => {
@@ -1444,6 +1497,10 @@ pub struct IrProgram {
     /// sampler source)); their dynamic values stay live until `crate::indirect` resolves them.
     #[serde(default)]
     pub key_sources: std::collections::BTreeMap<u32, (Option<KeySource>, Option<KeySource>)>,
+    /// Number of ray-query contexts lowered by `crate::ray_query::lower_bvh_walks` (each uses
+    /// two shader-data dwords for its 64-bit context address, spirvEmitterModule.cpp:296-300).
+    #[serde(default)]
+    pub ray_query_count: u32,
 }
 
 impl IrProgram {
