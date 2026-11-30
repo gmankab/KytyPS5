@@ -2015,6 +2015,20 @@ fn main() -> ExitCode {
         Vec::new()
     };
     if let Some(a) = trace_word {
+        // The window's ops whose accesses (resolved) cover the word.
+        for po in &driven.ops {
+            let Some(seg) = &po.contract else { continue };
+            for w in seg.ops.iter().filter_map(|o| o.kind.shader_work()) {
+                for x in seg.op_accesses(w) {
+                    if x.range.address <= a && a < x.range.address.saturating_add(x.range.bytes) {
+                        println!(
+                            "trace word {a:#x}: op {} {:?} {:#x}+{:#x} read {} write {}",
+                            po.ordinal, x.usage, x.range.address, x.range.bytes, x.read, x.write
+                        );
+                    }
+                }
+            }
+        }
         for w in driven.cp_written.iter().filter(|w| w.address <= a && a < w.address.saturating_add(w.bytes)) {
             println!(
                 "trace word {a:#x}: command-processor write {:#x}+{:#x} seen by op {}{}",
@@ -2568,6 +2582,16 @@ fn main() -> ExitCode {
         // One arena place per physical guest byte (aliased pages under their home address);
         // --no-alias-arena keys the arena by guest address.
         let amap = Arc::new(psvi_guestmap::alias_map(&cap));
+        // The trace word's canonical (arena) address.
+        let trace_canon: Option<u64> = trace_word.map(|a| {
+            let mut v = Vec::new();
+            amap.canonical(a, 4, &mut v);
+            let c = v.first().map_or(a, |x| x.0);
+            let mut al = Vec::new();
+            amap.aliases(a & !4095, &mut al);
+            println!("trace word {a:#x}: canonical {c:#x}; aliases of its page {al:x?}");
+            c
+        });
         if !flag("--no-alias-arena") {
             r.lower.set_aliases(Some(Arc::clone(&amap)));
         }
@@ -3236,9 +3260,10 @@ fn main() -> ExitCode {
                 pass_inputs.retain(|op| !assist.omit.contains(&op.tag));
             }
             // `--gpu-resolve` deferral point in this pass: only the ops before it run; the run
-            // stops after them (below).
+            // stops after them (below). A `--dump-before` op that is no rendered op of the pass
+            // (a wait, a command-processor write) stops before the next one that is.
             let stop_here = it == 0
-                && stop_before.is_some_and(|d| match pass_inputs.iter().position(|op| op.tag == d) {
+                && stop_before.is_some_and(|d| match pass_inputs.iter().position(|op| op.tag >= d) {
                     Some(p) => {
                         pass_inputs.truncate(p);
                         true
@@ -3292,6 +3317,12 @@ fn main() -> ExitCode {
                         r.lower.memory_changed(pg, pg + 4096);
                         let mut canon = Vec::new();
                         amap.canonical(pg, 4096, &mut canon);
+                        if let Some(c) = trace_canon.filter(|c| pg != c & !4095 && canon.iter().any(|&(c0, cn)| c0 <= *c && *c < c0 + cn)) {
+                            println!(
+                                "trace word {c:#x}: CPU-only page {pg:#x} (an alias) changed, seen by op {}: its canonical bytes re-read before op {to}",
+                                mem_events[ev_next].0
+                            );
+                        }
                         for &(c0, cn) in &canon {
                             r.lower.memory_changed(c0, c0 + cn);
                         }
