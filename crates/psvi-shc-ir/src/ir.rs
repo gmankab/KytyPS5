@@ -623,10 +623,14 @@ pub enum IrOp {
     /// address: the format's components decoded and swizzled into `components` dwords (one U32,
     /// else a Vec4U32). `typed_format` is the instruction's `(nfmt << 4) | dfmt` for TBUFFER
     /// (DecodeTBufferFormat), 0 for the descriptor's format (reference LoadBuffer /
-    /// LoadFormattedPrepared, spirvEmitterMemory.cpp:974-1033, 1496-1520).
-    BufferLoadFormat { buffer: BufferId, byte_address: ValueId, components: u8, typed_format: u32 },
-    /// A formatted buffer store (StoreFormattedPrepared, spirvEmitterMemory.cpp:1034-1117).
-    BufferStoreFormat { buffer: BufferId, byte_address: ValueId, values: Vec<ValueId>, typed_format: u32 },
+    /// LoadFormattedPrepared, spirvEmitterMemory.cpp:974-1033, 1496-1520). `data_bits` is the
+    /// guest data width (32, or 16 for the *_FORMAT_D16_* forms whose VGPRs pack two 16-bit
+    /// components per dword) and `component_count` the instruction's 16-bit component count
+    /// (MemoryInfo.component_count, Memory.cpp:72-73).
+    BufferLoadFormat { buffer: BufferId, byte_address: ValueId, components: u8, typed_format: u32, data_bits: u8, component_count: u8 },
+    /// A formatted buffer store (StoreFormattedPrepared, spirvEmitterMemory.cpp:1034-1117);
+    /// `data_bits`/`component_count` as on [`IrOp::BufferLoadFormat`].
+    BufferStoreFormat { buffer: BufferId, byte_address: ValueId, values: Vec<ValueId>, typed_format: u32, data_bits: u8, component_count: u8 },
     // ---- mesh/primitive stage (SHCMESH; see `crate::mesh`) ----
     /// Draw parameter dword `n` of a mesh draw: push dwords 0..4 = vertices, base vertex, index
     /// size, index address lo/hi (reference `MeshDrawParameter`, spirvEmitterFlow.cpp:748-766).
