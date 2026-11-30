@@ -34,7 +34,9 @@
 //!
 //! Memory as of the op (default; `--window-end-memory` off): pages no op of the window writes
 //! are read as the unit's first op saw them (the drive's page versions) and reported changed
-//! between units. Image-heap textures beyond `PSVI_HEAP_VRAM_MIB` (6144) of VRAM go to host
+//! between units. Pages GPU ops of the window write start in the arena as the window's first
+//! op saw them (not as the window end, which holds the reference's results of the window's own
+//! ops written back); later only the CPU's changes are entered. Image-heap textures beyond `PSVI_HEAP_VRAM_MIB` (6144) of VRAM go to host
 //! memory, so every element is resident (`PSVI_HEAP_BUDGET_MIB`, 16384). Passes with GPU-written
 //! buffer ranges in the capture (golden/buffers) compare them with the arena after the pass.
 
@@ -101,6 +103,13 @@ struct FcMem<'a, 'c> {
     /// return each page as the op `cur` saw it instead of the window-end memory.
     versions: Option<&'a psvi_firstpix::drive::MemVersions>,
     cur: std::cell::Cell<u64>,
+    /// Page versions of pages GPU ops of the window write (kept apart from `versions`: their
+    /// later versions hold the reference's GPU results written back). Read as of `cur` only
+    /// while `gpu_start` is set: the arena's first copies of the window's buffer ranges (and of
+    /// the fault pages) take the window start's bytes, not the window end's; every other read
+    /// (walks, guards) keeps the map's own (window-end) bytes.
+    gpu_versions: Option<&'a psvi_firstpix::drive::MemVersions>,
+    gpu_start: std::cell::Cell<bool>,
     /// `--isolate`: golden bytes of GPU-written buffer ranges of earlier passes (start, end,
     /// bytes of exactly that span), sorted and disjoint; they win over every other source.
     gold: RefCell<Vec<(u64, u64, &'a [u8])>>,
@@ -153,30 +162,36 @@ impl FcMem<'_, '_> {
         *v = out;
     }
 }
+/// Overwrites the parts of `out` (guest bytes at `addr`) on pages `v` versions with the newest
+/// version the op `cur` sees; a page whose newest seen version is the last one (the map's own)
+/// is left as read.
+fn as_of_version(v: &psvi_firstpix::drive::MemVersions, cur: u64, addr: u64, out: &mut [u8]) {
+    let end = addr.saturating_add(out.len() as u64);
+    let mut page = addr & !4095;
+    while page < end {
+        if let Some(list) = v.get(&page) {
+            let k = list.partition_point(|e| e.0 <= cur);
+            if k < list.len() {
+                let src = &list[k.saturating_sub(1)].1;
+                let (lo, hi) = (page.max(addr), (page + 4096).min(end));
+                let o = (lo - addr) as usize;
+                let po = (lo - page) as usize;
+                let n = (hi - lo) as usize;
+                out[o..o + n].copy_from_slice(&src[po..po + n]);
+            }
+        }
+        page += 4096;
+    }
+}
+
 impl GuestRead for FcMem<'_, '_> {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
         if !self.base.read(addr, out) {
             return false;
         }
-        if let Some(v) = self.versions {
-            let end = addr.saturating_add(out.len() as u64);
-            let cur = self.cur.get();
-            let mut page = addr & !4095;
-            while page < end {
-                if let Some(list) = v.get(&page) {
-                    // The newest version the op `cur` sees; the last one is the map's own.
-                    let k = list.partition_point(|e| e.0 <= cur);
-                    if k < list.len() {
-                        let src = &list[k.saturating_sub(1)].1;
-                        let (lo, hi) = (page.max(addr), (page + 4096).min(end));
-                        let o = (lo - addr) as usize;
-                        let po = (lo - page) as usize;
-                        let n = (hi - lo) as usize;
-                        out[o..o + n].copy_from_slice(&src[po..po + n]);
-                    }
-                }
-                page += 4096;
-            }
+        let gpu = self.gpu_versions.filter(|_| self.gpu_start.get());
+        for v in [self.versions, gpu].into_iter().flatten() {
+            as_of_version(v, self.cur.get(), addr, out);
         }
         let end = addr.saturating_add(out.len() as u64);
         for &(a, b) in self.zero.iter().filter(|r| r.0 < end && addr < r.1) {
@@ -2410,6 +2425,8 @@ fn main() -> ExitCode {
         ranges: RefCell::new(Vec::new()),
         versions: as_of_op.then_some(&driven.versions),
         cur: std::cell::Cell::new(ops_range.start),
+        gpu_versions: as_of_op.then_some(&gpu_versions),
+        gpu_start: std::cell::Cell::new(as_of_op),
         gold: RefCell::new(Vec::new()),
         zero: arg("--zero-start")
             .unwrap_or_default()
@@ -2811,6 +2828,14 @@ fn main() -> ExitCode {
                 st.extent_bytes >> 10,
                 st.unmapped,
                 st.over_cap
+            );
+        }
+        // From here on reads of GPU-written pages are the map's own again (the arena's copies
+        // hold the window start; CPU changes are entered as they come).
+        if mem.gpu_start.replace(false) {
+            println!(
+                "memory as of op: the arena's first copies of {} GPU-written pages with versions took the window start's bytes (not the window end's)",
+                gpu_versions.len()
             );
         }
         // Image-heap residency over every element of the window's packets.
@@ -4563,7 +4588,29 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{cp_word, gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit, without_writebacks};
+    use super::{as_of_version, cp_word, gold_granules, reordered_records, unit_len, unwritten_diffs, whole_pass_unit, without_writebacks};
+
+    #[test]
+    fn as_of_version_reads_the_page_as_the_op_saw_it() {
+        // One page with three versions: before the window (op 0), after a change op 2621 sees,
+        // and the window end (op 2789, the map's own: the reference's results written back).
+        let page = |b: u8| Box::new([b; 4096]);
+        let mut v = psvi_firstpix::drive::MemVersions::default();
+        v.insert(0x8000, vec![(0, page(1)), (2621, page(2)), (2789, page(3))]);
+        // The map's own bytes (window end) as read before the versions are applied.
+        let read = |cur: u64, addr: u64, n: usize| {
+            let mut out = vec![3u8; n];
+            as_of_version(&v, cur, addr, &mut out);
+            out
+        };
+        // The window start sees the version before any change: not the window end's results.
+        assert_eq!(read(2001, 0x8000, 8), vec![1u8; 8]);
+        assert_eq!(read(2621, 0x8ff8, 8), vec![2u8; 8]);
+        // From the last version on the map's own bytes stay.
+        assert_eq!(read(2789, 0x8000, 8), vec![3u8; 8]);
+        // A read across the page end: only the versioned page's part is replaced.
+        assert_eq!(read(2001, 0x8ffc, 8), [vec![1u8; 4], vec![3u8; 4]].concat());
+    }
 
     #[test]
     fn cp_word_takes_the_newest_write_the_op_sees() {
