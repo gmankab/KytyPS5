@@ -94,6 +94,25 @@ pub enum Deferred {
     Linear(Vec<u8>),
 }
 
+/// The bytes of each region of a linear upload (`regions` index into `linear` by
+/// `arena_offset`): a region runs to the next region's start (or the end of `linear`). The
+/// returned regions start at offset 0 of their blob.
+pub fn region_blobs(regions: &[Region], linear: &[u8]) -> Vec<(Region, Vec<u8>)> {
+    let mut starts: Vec<u64> = regions.iter().map(|r| r.arena_offset).collect();
+    starts.push(linear.len() as u64);
+    starts.sort_unstable();
+    starts.dedup();
+    regions
+        .iter()
+        .map(|r| {
+            let a = (r.arena_offset as usize).min(linear.len());
+            let i = starts.partition_point(|&x| x <= r.arena_offset);
+            let b = starts.get(i).map_or(linear.len(), |&e| (e as usize).min(linear.len())).max(a);
+            (Region { arena_offset: 0, ..*r }, linear[a..b].to_vec())
+        })
+        .collect()
+}
+
 impl TexImage {
     /// Device bytes of the image's contents (heap budget accounting; the harness's rule).
     pub fn bytes(&self) -> u64 {
@@ -374,6 +393,14 @@ pub struct Textures {
     /// staging buffers (the renderer's frame table: a frame's seed textures filled the frame
     /// region, 1.1 GiB on gold-1b frame 0).
     pub stage_seeds: bool,
+    /// CPU-written (guest) textures of the frame table keep their detiled bytes in the image
+    /// as well (`Deferred::Bytes`, one blob per copy region) and go up through the same
+    /// unit-local staging buffers, instead of the arena's frame region. On gold-1b frame 0 their
+    /// texels filled the frame region (336 of 384 MiB at op 5549): the ops after that were
+    /// refused "frame region full" (101 roots), and their consequences in frame 1 included a
+    /// page-table writer whose refusal tainted all memory. Only with [`Self::stage_seeds`]
+    /// and without [`Self::linear`] (the persistent cache keeps `Deferred::Linear`).
+    pub stage_guest: bool,
     /// Images `[0, frozen)` exist on the device already; `frozen_storage[i]`: created with
     /// storage usage.
     pub frozen: usize,
@@ -1607,7 +1634,11 @@ impl Textures {
         }
         let lin = layout.linear();
         let mut linear = Vec::new();
-        let base = if self.linear && layout.linear_identity() {
+        // Frame-table guest textures staged per unit (`stage_guest`): detiled into `linear`,
+        // handed over as one blob per region below.
+        let staged = !self.linear && self.stage_seeds && self.stage_guest;
+        let in_vec = self.linear || staged;
+        let base = if in_vec && layout.linear_identity() {
             // The guest bytes are the packed linear layout already: kept as they are (no
             // second buffer, no detile).
             self.identity_bytes += lin.size;
@@ -1615,7 +1646,7 @@ impl Textures {
             linear.truncate(lin.size as usize);
             0
         } else {
-            let (base, dst) = if self.linear {
+            let (base, dst) = if in_vec {
                 linear.resize(lin.size as usize, 0u8);
                 (0, &mut linear[..])
             } else {
@@ -1644,7 +1675,12 @@ impl Textures {
                     r.image_extent.depth,
                 ],
             })
-            .collect();
+            .collect::<Vec<Region>>();
+        let deferred = if staged {
+            Some(Deferred::Bytes(region_blobs(&regions, &linear)))
+        } else {
+            self.linear.then_some(Deferred::Linear(linear))
+        };
         Ok(TexImage {
             address: k.address,
             format: host.format,
@@ -1656,7 +1692,7 @@ impl Textures {
             cube: !desc.volume && k.layers >= 6 && k.layers % 6 == 0 && k.width == k.height,
             regions,
             source: TexSource::Guest,
-            deferred: self.linear.then_some(Deferred::Linear(linear)),
+            deferred,
         })
     }
 
@@ -1826,6 +1862,52 @@ pub(crate) mod tests {
         assert!(t.identity_bytes > 0, "an unpadded surface was kept as read");
         assert!(t.linear_bytes > 0, "a padded surface was row-copied");
         assert_eq!(t.detiled_bytes, 0);
+    }
+
+    /// Frame-table guest textures with `stage_guest`: the detiled bytes stay with the image
+    /// (one blob per region, the cache's linear bytes in order) and the arena's frame region
+    /// does not grow; without it they are put in the arena as before.
+    #[test]
+    fn staged_frame_textures_keep_their_bytes_out_of_the_arena() {
+        for (n, (w, h)) in [(64u32, 16u32), (40, 10), (256, 3)].into_iter().enumerate() {
+            let r = req(0x10_0000 * (n as u64 + 1), w, h);
+            let (mut c, mut ca) = cache();
+            let v = c.image(&r, &mut ca, &Pattern, &[], &[], &NoSeeds).expect("cache texture");
+            let Some(Deferred::Linear(want)) = c.images[c.views[v].image].deferred.clone() else {
+                panic!("{w}x{h}: no linear bytes");
+            };
+            let mut t = Textures { stage_seeds: true, stage_guest: true, ..Textures::default() };
+            let mut a = Arena::new(256);
+            let v = t.image(&r, &mut a, &Pattern, &[], &[], &NoSeeds).expect("frame texture");
+            assert_eq!(a.bytes.len(), 0, "{w}x{h}: nothing in the frame region");
+            let img = &t.images[t.views[v].image];
+            let Some(Deferred::Bytes(blobs)) = &img.deferred else {
+                panic!("{w}x{h}: not staged");
+            };
+            assert_eq!(blobs.len(), img.regions.len());
+            let got: Vec<u8> = blobs.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+            assert!(got == want, "{w}x{h}");
+            assert!(blobs.iter().all(|(r, _)| r.arena_offset == 0));
+            // Off: the arena holds the texels (the old rule).
+            let mut t = Textures { stage_seeds: true, ..Textures::default() };
+            let mut a = Arena::new(256);
+            let v = t.image(&r, &mut a, &Pattern, &[], &[], &NoSeeds).expect("frame texture");
+            assert!(t.images[t.views[v].image].deferred.is_none());
+            assert!(a.bytes.len() >= want.len());
+        }
+    }
+
+    /// Region blobs: each region runs to the next region's start; out-of-order regions and a
+    /// short buffer are cut safely.
+    #[test]
+    fn region_blobs_split_at_region_starts() {
+        let reg = |o: u64, mip: u32| Region { arena_offset: o, mip, layer: 0, layers: 1, extent: [1, 1, 1] };
+        let lin: Vec<u8> = (0..100u8).collect();
+        let b = region_blobs(&[reg(64, 1), reg(0, 0), reg(96, 2)], &lin);
+        assert_eq!(b.iter().map(|(r, v)| (r.mip, v.len(), v.first().copied())).collect::<Vec<_>>(),
+            vec![(1, 32, Some(64)), (0, 64, Some(0)), (2, 4, Some(96))]);
+        let b = region_blobs(&[reg(0, 0), reg(200, 1)], &lin);
+        assert_eq!((b[0].1.len(), b[1].1.len()), (100, 0));
     }
 
     /// Release frees a retired image's host bytes once and only for retired images.

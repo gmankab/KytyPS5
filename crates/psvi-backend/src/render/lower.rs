@@ -1345,6 +1345,7 @@ impl Lowering {
             textures: {
                 let mut t = Textures::default();
                 t.stage_seeds = true;
+                t.stage_guest = true;
                 t
             },
             targets: Vec::new(),
