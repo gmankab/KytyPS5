@@ -1674,6 +1674,30 @@ impl<'p> ResolveStage<'p> {
         res
     }
 
+    /// The program key hashes of one draw/dispatch's stages, appended to `out`: derivation
+    /// only, with memory as of now (no program is loaded, nothing is walked, the stage's
+    /// state is unchanged apart from the snapshot lookup). A harness that resolves ops one at
+    /// a time ([`Self::resolve_op`]) collects the keys of all its ops first and loads those
+    /// programs on every thread ([`Programs::warm`]) instead of serially on first sight. A hint:
+    /// an op whose memory differs when it is resolved may use another key. Call it after
+    /// [`Self::add_segment`] of the op's segment, as for `resolve_op`.
+    pub fn program_keys(&mut self, mem: &dyn StageMemory, inp: &OpInput<'_>, out: &mut Vec<u64>) {
+        let Some(item) = self.item(
+            OpId::new(0, inp.index, inp.queue, 0),
+            inp.index,
+            inp.op,
+            inp.snapshot,
+            inp.user_data,
+            UserDataRef {
+                start: 0,
+                counts: inp.counts,
+            },
+        ) else {
+            return;
+        };
+        crate::work::program_keys(&item, &self.host, &self.shaders, &self.hashes, mem, out);
+    }
+
     /// Resolves one draw/dispatch (legacy interface: a batch of one, old output types).
     pub fn resolve_op(&mut self, mem: &dyn StageMemory, inp: &OpInput<'_>) -> OpOutcome {
         self.resolve_op_at(mem, inp, None)

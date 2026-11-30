@@ -454,6 +454,33 @@ pub trait LateWords {
     fn name(&self, point: usize) -> String;
 }
 
+/// What the drive's op loop shares with the threads that load programs ahead of it
+/// ([`Programs::warm`]): the plans of all keys first, then their recipe translations, each
+/// list in the order the loop meets the programs.
+#[derive(Default)]
+struct WarmState {
+    jobs: std::sync::OnceLock<Vec<(u64, bool)>>,
+    next: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl WarmState {
+    /// One pool thread: loads until the list ends or the drive is over (a load in flight is
+    /// finished).
+    fn work(&self, programs: &Programs) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(jobs) = self.jobs.get() else { return };
+        while !self.stop.load(Relaxed) {
+            let Some(&(key, recipe)) = jobs.get(self.next.fetch_add(1, Relaxed)) else {
+                break;
+            };
+            programs.warm(key, recipe);
+            self.done.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// [`drive_with`] with extra late-memory points before the frame end ([`LateWords`]).
 #[allow(clippy::too_many_arguments)]
 pub fn drive_late<'c>(
@@ -467,6 +494,44 @@ pub fn drive_late<'c>(
     run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
     reference_srts: Option<&crate::srt::ReferenceSrts>,
     late_words: Option<&dyn LateWords>,
+) -> Result<Driven<'c>, Error> {
+    // The program warm-up pool lives in this scope: it is stopped when the drive returns and
+    // joined when the scope ends.
+    let warm = WarmState::default();
+    std::thread::scope(|sc| {
+        let r = drive_late_in(
+            cap,
+            oracle_ops,
+            want,
+            programs,
+            resolve_prefix,
+            heap,
+            late_memory,
+            run_words,
+            reference_srts,
+            late_words,
+            &warm,
+            sc,
+        );
+        warm.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        r
+    })
+}
+/// [`drive_late`] inside the scope of its warm-up pool (`warm`, `sc`).
+#[allow(clippy::too_many_arguments)]
+fn drive_late_in<'c, 's, 'e>(
+    cap: &'c Capture,
+    oracle_ops: &[psvi_oracle::OpRecord],
+    want: std::ops::Range<u64>,
+    programs: &'e Programs,
+    resolve_prefix: bool,
+    heap: Option<&HeapDrive<'_>>,
+    late_memory: bool,
+    run_words: Option<&HashMap<u64, Vec<(u64, u32)>>>,
+    reference_srts: Option<&crate::srt::ReferenceSrts>,
+    late_words: Option<&dyn LateWords>,
+    warm_state: &'e WarmState,
+    sc: &'s std::thread::Scope<'s, 'e>,
 ) -> Result<Driven<'c>, Error> {
     let mut notes = Vec::new();
     let n_words = late_words.map_or(0, LateWords::points);
@@ -602,6 +667,85 @@ pub fn drive_late<'c>(
         GuestMap::new(cap, first_call).map_err(|e| Error::Stage(format!("guest map: {e}")))?;
     let _ = psvi_shader::install_walker_fault_handler();
     phase_s.push(("resolve stage and guest map", t_phase.elapsed().as_secs_f64()));
+    // ---- program warm-up (the other hardware threads, while the loop below runs) ----
+    // The loop resolves one op at a time (each op has its own memory state), so every
+    // program's first sight (store plan load, recipe translation) used to run on this thread:
+    // 14 of 17 s of the drive of a 3951-op frame. Here the ops' program keys are derived
+    // first (derivation only, memory as of now: a hint), in the order the loop meets them,
+    // and a pool loads those programs ahead of the loop: all plans first, then the recipe
+    // translations. The loop never waits for the pool: a program the pool has not reached
+    // loads on first sight as before (one the pool is loading at that moment is waited for).
+    // The pool stops when the drive returns.
+    // `PSVI_DRIVE_WARM_THREADS=N`: pool threads (default: the machine's hardware threads
+    // less this one; 0: off).
+    let warm_threads = std::env::var("PSVI_DRIVE_WARM_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1))
+        });
+    let warm_pool = warm_threads > 0;
+    if warm_pool {
+        let mut warm = ResolveStage::new(programs, programs.capture_host())
+            .map_err(|e| Error::Stage(format!("warm-up stage: {e}")))?;
+        for m in registry.maps.values() {
+            warm.register_shader(*m);
+        }
+        let want_idx: std::collections::HashSet<usize> = targets.iter().map(|t| t.1).collect();
+        let reader = MapReader(&map);
+        let mut keys: Vec<u64> = Vec::new();
+        let mut next_seg = 0usize;
+        let mut n = 0usize;
+        // Op by op, each with its segment's snapshots added first (as the loop below).
+        for (i, op) in ops.iter().enumerate().take(last + 1) {
+            while next_seg < segs.len() && segs[next_seg].0 <= i {
+                warm.add_segment(&segs[next_seg].1);
+                next_seg += 1;
+            }
+            if !(want_idx.contains(&i)
+                || (resolve_prefix && op.frame == target_frame && i < first_target))
+            {
+                continue;
+            }
+            n += 1;
+            let inp = OpInput {
+                index: i as u32,
+                queue: op.queue,
+                op: &op.op,
+                snapshot: op.snapshot,
+                user_data: &ud[op.ud_start..op.ud_start + op.ud.total() as usize],
+                counts: op.ud.counts,
+            };
+            warm.program_keys(&reader, &inp, &mut keys);
+            // Thread-dimension dispatches are also resolved as the direct variant (below).
+            if let Op::Dispatch(d) = &op.op
+                && d.initiator & (1 << 5) != 0
+                && !matches!(d.kind, psvi_ir::DispatchKind::Direct { .. })
+            {
+                warm.host.cpu_reads_thread_dimension_args = true;
+                warm.program_keys(&reader, &inp, &mut keys);
+                warm.host.cpu_reads_thread_dimension_args = false;
+            }
+        }
+        // First use first.
+        let mut seen: std::collections::HashSet<u64> = Default::default();
+        keys.retain(|k| seen.insert(*k));
+        notes.push(format!(
+            "program warm-up: {} programs of {n} ops queued for {warm_threads} pool threads ({:.2} s to derive the keys; PSVI_DRIVE_WARM_THREADS)",
+            keys.len(),
+            t_phase.elapsed().as_secs_f64() - phase_s.last().map_or(0.0, |p| p.1)
+        ));
+        // Plans only: translating every program's recipe ahead (most are never needed) cost
+        // more at exit than it saved in the loop (run-06 frame 0: 1261 programs).
+        let jobs: Vec<(u64, bool)> = keys.iter().map(|k| (*k, false)).collect();
+        let workers = warm_threads.min(jobs.len());
+        let _ = warm_state.jobs.set(jobs);
+        for i in 0..workers {
+            let _ = std::thread::Builder::new()
+                .name(format!("psvi-drive-warm{i}"))
+                .spawn_scoped(sc, move || warm_state.work(programs));
+        }
+    }    phase_s.push(("program warm-up", t_phase.elapsed().as_secs_f64()));
     // Late memory (harness shortcut for GPU-dependent walks): the words a GPU-dependent walk
     // loaded are overlaid with the capture's memory as of the end of the targets' frame (what
     // the reference effectively read: the GPU had produced them by then), following path
@@ -1618,7 +1762,15 @@ pub fn drive_late<'c>(
             slowest.iter().take(8).map(|s| (s.0 / 1_000_000, s.1, s.2)).collect::<Vec<_>>()
         ));
     }
-    out_ops.sort_by_key(|o| o.ordinal);
+    if warm_pool {
+        use std::sync::atomic::Ordering::Relaxed;
+        warm_state.stop.store(true, Relaxed);
+        notes.push(format!(
+            "program warm-up: the pool had done {} of {} loads when the op loop ended",
+            warm_state.done.load(Relaxed),
+            warm_state.jobs.get().map_or(0, Vec::len)
+        ));
+    }    out_ops.sort_by_key(|o| o.ordinal);
     Ok(Driven {
         ops: out_ops,
         map,

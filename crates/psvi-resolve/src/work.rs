@@ -360,6 +360,100 @@ fn live_input(
     })
 }
 
+/// The program key hashes of one draw/dispatch's stages, by derivation only (as
+/// [`Shared::resolve`] forms them): no program is loaded and nothing is walked. For hosts that
+/// load the programs of many ops ahead on several threads (`Programs::warm`). Memory is read
+/// as of now (shader code hashes, CPU-read dispatch arguments), so a key may differ from the
+/// one the op has when it is resolved: the caller treats the list as a hint.
+pub(crate) fn program_keys(
+    it: &Item<'_>,
+    host: &HostConfig,
+    shaders: &FxHashMap<u64, ShaderMapping>,
+    hashes: &FxHashMap<u64, Option<u64>>,
+    mem: &dyn StageMemory,
+    out: &mut Vec<u64>,
+) {
+    let regs = &*it.regs;
+    let kind = match *it.op {
+        Op::Dispatch(d) => {
+            let (groups, args) = match d.kind {
+                DispatchKind::Direct { x, y, z } => ([x, y, z], 0u64),
+                DispatchKind::Indirect { base, offset } => {
+                    ([0; 3], base.wrapping_add(u64::from(offset)))
+                }
+                DispatchKind::IndirectAddress { address } => ([0; 3], address),
+            };
+            let mut g = groups;
+            let mut indirect_args = args;
+            if args != 0 && host.cpu_reads_thread_dimension_args && d.initiator & (1 << 5) != 0 {
+                let mut a = [0u32; 3];
+                let _ = TableReader::read_dwords(mem, args, &mut a);
+                g = a;
+                indirect_args = 0;
+            }
+            if g.contains(&0) && args == 0 {
+                return;
+            }
+            OpKind::Dispatch {
+                initiator: d.initiator,
+                groups: g,
+                indirect_args,
+            }
+        }
+        Op::Draw(d) => {
+            let (indirect, offsets) = match d.kind {
+                DrawKind::Indirect {
+                    vertex_offset_reg,
+                    instance_offset_reg,
+                    ..
+                } => indirect_offsets(vertex_offset_reg, instance_offset_reg, None)
+                    .map_or((false, (0xff, 0xff)), |o| (true, o)),
+                DrawKind::IndexIndirect {
+                    vertex_offset_reg,
+                    instance_offset_reg,
+                    index_offset_reg,
+                    ..
+                } => indirect_offsets(vertex_offset_reg, instance_offset_reg, index_offset_reg)
+                    .map_or((false, (0xff, 0xff)), |o| (true, o)),
+                _ => (false, (0xff, 0xff)),
+            };
+            OpKind::Draw { indirect, offsets }
+        }
+        _ => return,
+    };
+    let mut new = Vec::new();
+    let mut lookup = Lookup {
+        maps: shaders,
+        hashes,
+        new: &mut new,
+        mem,
+    };
+    let stages = match kind {
+        OpKind::Dispatch { .. } => {
+            derive::derive_compute(regs, it.user(UdStage::Cs), kind, host, &mut lookup)
+                .map(|s| vec![s])
+        }
+        OpKind::Draw { .. } => derive::derive_graphics(
+            regs,
+            it.user(UdStage::Gs),
+            it.user(UdStage::Ps),
+            kind,
+            host,
+            &mut lookup,
+            mem,
+        )
+        .map(|g| g.stages),
+    };
+    for sd in stages.unwrap_or_default() {
+        out.push(ProgramKey::packed_hash_of(
+            sd.stage,
+            sd.code_hash,
+            sd.user_data.len() as u32,
+            &sd.static_state,
+        ));
+    }
+}
+
 struct Lookup<'a> {
     maps: &'a FxHashMap<u64, ShaderMapping>,
     hashes: &'a FxHashMap<u64, Option<u64>>,

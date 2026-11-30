@@ -721,6 +721,26 @@ impl Programs {
         }
     }
 
+    /// A program's first-sight work done ahead, on any thread: its plan (`recipe` false) or,
+    /// when it has a recipe and live translation runs on the calling thread, the recipe's
+    /// translation (`recipe` true: what [`Self::module_new_spec`] needs for a specialization
+    /// the store has no module for). Both are once-cells keyed by the program: a later first
+    /// sight finds them done, one at the same moment waits for this one.
+    pub fn warm(&self, key_hash: u64, recipe: bool) {
+        if !recipe {
+            let _ = self.plan(key_hash);
+            return;
+        }
+        if self.live_translate
+            && !self.live.background()
+            && let Some((i, cell)) = self.recipe_progs.get(&key_hash)
+            && let Some(rc) = self.recipes.as_ref()
+        {
+            cell.program
+                .get_or_init(|| translate_recipe(rc, *i, self.profile));
+        }
+    }
+
     /// Whether the program's plan is loaded (or known to fail).
     pub fn plan_loaded(&self, key_hash: u64) -> bool {
         self.by_hash
