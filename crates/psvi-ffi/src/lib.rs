@@ -258,7 +258,7 @@ impl Runtime {
         drive: Option<drive::DriveHost>,
     ) -> Result<Self, Error> {
         #[cfg(feature = "render")]
-        let mut render_on: Option<(render::RenderConfig, Arc<psvi_vk::Context>)> = None;
+        let mut render_on: Option<(Box<render::RenderConfig>, Arc<psvi_vk::Context>)> = None;
         if cfg.mode == Mode::Drive {
             if drive.is_none() {
                 return Err(Error::Config("drive mode needs the drive table".into()));
@@ -393,7 +393,7 @@ impl Runtime {
             #[cfg(any(target_os = "linux", windows))]
             coh: coh.clone(),
             #[cfg(feature = "render")]
-            render: render_on,
+            render: render_on.map(|(rc, ctx)| (*rc, ctx)),
         };
         let (fi, flog, fdrive) = (intake.clone(), log, cfg_drive);
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));

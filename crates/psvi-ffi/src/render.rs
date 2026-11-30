@@ -149,7 +149,7 @@ impl RenderConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderSwitch {
     Off,
-    On(RenderConfig),
+    On(Box<RenderConfig>),
 }
 
 /// What the live path lacks today for rendering, each a hard precondition of `PSVI_RENDER=1`.
@@ -209,7 +209,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
             format!("PSVI_RENDER_PIPELINE_WAIT={v}: `producers` (default), `off` / `0` or `all` / `1`")
         })?,
     };
-    Ok(RenderSwitch::On(RenderConfig {
+    Ok(RenderSwitch::On(Box::new(RenderConfig {
         unit_ops,
         store,
         out,
@@ -235,7 +235,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Result<RenderSwitch, String> {
             .or_else(|| get("PSVI_RENDER_GOLD_BUFFERS").filter(|s| !s.is_empty()))
             .map(std::path::PathBuf::from),
         started: std::time::Instant::now(),
-    }))
+    })))
 }
 
 /// Kernel-log lines that mean GPU trouble (GPU rule 6): in the last two minutes, or, when the

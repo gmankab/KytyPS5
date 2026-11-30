@@ -236,7 +236,8 @@ pub fn cases() -> Vec<Case> {
         let read = |t: usize| if exec >> t & 1 != 0 { src[t] } else { 0 };
         let rot = |mask: usize, delta: usize| move |l: usize| (l & !31) | ((l & 31) & mask) | (((l & 31) + delta) & 31 & !mask);
         // (control, name, source lane of l)
-        let modes: [(u32, &str, Box<dyn Fn(usize) -> usize>); 4] = [
+        type LaneMode = (u32, &'static str, Box<dyn Fn(usize) -> usize>);
+        let modes: [LaneMode; 4] = [
             // quad permute 0x8000 | [3,2,1,0]: reverse each quad
             (0x801b, "quad reverse", Box::new(|l: usize| (l & !3) | (3 - (l & 3)))),
             // bit mask: and 0x1e, or 0, xor 1: swap neighbours within 32 lanes
@@ -270,8 +271,8 @@ pub fn cases() -> Vec<Case> {
                 let target = (l & 31) as u32;
                 let half = l & !31;
                 let mut best = None;
-                for t in half..half + 32 {
-                    if exec >> t & 1 != 0 && ((addr[t] >> 2) & 31) == target {
+                for (t, &a) in addr.iter().enumerate().skip(half).take(32) {
+                    if exec >> t & 1 != 0 && ((a >> 2) & 31) == target {
                         best = Some(t);
                     }
                 }

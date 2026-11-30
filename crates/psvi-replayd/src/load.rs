@@ -131,6 +131,7 @@ impl Load {
         };
         #[cfg(target_os = "linux")]
         let mut saved = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut targets: Vec<Option<usize>> = vec![None; n as usize];
         #[cfg(target_os = "linux")]
         if n > 0 {

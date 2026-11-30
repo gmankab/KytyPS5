@@ -341,9 +341,9 @@ pub fn compare(
                 // Peak needs every reference value even on identical rows.
                 for x in 0..bw {
                     let ta = f.decode(&row_a[(x * f.bytes) as usize..]);
-                    for i in 0..n {
-                        if ta.value[i].is_finite() {
-                            peak = peak.max(ta.value[i].abs());
+                    for &v in ta.value.iter().take(n) {
+                        if v.is_finite() {
+                            peak = peak.max(v.abs());
                         }
                     }
                 }

@@ -4601,7 +4601,7 @@ impl Translator<'_> {
             // leading bit index is the trailing index of the bit-reversed swapped words, and a
             // missing bit stays ~0 via the OR-ed 32.
             Opcode::SFlbitI32I64 => {
-                let [mut lo, mut hi] = self.read_pair(&inst.src0);
+                let [lo, mut hi] = self.read_pair(&inst.src0);
                 if inst.src0.kind == OperandKind::LiteralConstant {
                     let c31 = self.const_u32(31);
                     hi = self.u32_op(IrOp::AShr(lo, c31));
@@ -6376,27 +6376,6 @@ impl Translator<'_> {
                 Ok(())
             }
 
-            // Constant vector compares (EmitCompareConstant, Compare.cpp): no operand reads,
-            // the mask becomes all-false or all-true.
-            Opcode::VCmpFI32
-            | Opcode::VCmpTI32
-            | Opcode::VCmpFU32
-            | Opcode::VCmpTU32
-            | Opcode::VCmpFI64
-            | Opcode::VCmpTI64
-            | Opcode::VCmpxFI64
-            | Opcode::VCmpxTI64 => {
-                use Opcode as O;
-                let is_true = matches!(inst.opcode, O::VCmpTI32 | O::VCmpTU32 | O::VCmpTI64 | O::VCmpxTI64);
-                let c = if is_true { self.true_val } else { self.false_val };
-                if matches!(inst.opcode, O::VCmpxFI64 | O::VCmpxTI64) {
-                    self.write_cmpx(c);
-                } else {
-                    self.write_vector_mask(&inst.dst, c);
-                }
-                Ok(())
-            }
-
             // V_MSAD_U8 (Integer.cpp:299-315): per-byte absolute differences of src0/src1,
             // zeroed where the src1 reference byte is zero, accumulated onto src2.
             Opcode::VMsadU8 => {
@@ -6699,7 +6678,7 @@ impl Translator<'_> {
                     self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldExtractU { base: v, offset: off_v, count: cnt_v })
                 };
                 self.ir.emit(bb, IrType::Void, Uniformity::Varying, IrOp::BufferStoreSubword { buffer: buf, byte_address: addr, value, bits: bits as u8 });
-                return Ok(());
+                Ok(())
             }
             Opcode::BufferStoreDword
             | Opcode::BufferStoreDwordx2
@@ -6870,7 +6849,7 @@ impl Translator<'_> {
                     let lo = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 0 });
                     let hi = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: old, index: 1 });
                     self.write_operand(&inst.dst, lo);
-                    let hi_dst = Operand { reg: inst.dst.reg + 1, ..inst.dst.clone() };
+                    let hi_dst = Operand { reg: inst.dst.reg + 1, ..inst.dst };
                     self.write_operand(&hi_dst, hi);
                 }
                 Ok(())

@@ -591,8 +591,7 @@ fn graphics_state<R>(
         })
         .collect();
     let mut attrs = Vec::with_capacity(na);
-    for a in 0..na {
-        let at = &vi.attributes[a];
+    for (a, at) in vi.attributes.iter().enumerate().take(na) {
         let used = u32::from(
             vertex
                 .facts

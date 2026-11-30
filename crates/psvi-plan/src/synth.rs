@@ -185,7 +185,7 @@ pub fn frame_targets(p: &FrameProfile) -> Vec<TargetSet> {
             _ => 4,
         };
         let mut used = Vec::new();
-        for slot in 0..n {
+        for color in ts.color.iter_mut().take(n) {
             let mut r = if k % 9 == 4 {
                 RT_MIPPED + rng.below(16) as u32
             } else {
@@ -195,7 +195,7 @@ pub fn frame_targets(p: &FrameProfile) -> Vec<TargetSet> {
                 r = RT_COLOR + rng.below(80) as u32;
             }
             used.push(r);
-            ts.color[slot] = Some(Attachment {
+            *color = Some(Attachment {
                 res: r,
                 range: ImageRange::color(0, 1),
                 resolve: None,
@@ -731,7 +731,7 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
         let mut ts = TargetSet::default();
         let n = rng.below(3) as usize;
         let mut used = Vec::new();
-        for slot in 0..n {
+        for color in ts.color.iter_mut().take(n) {
             let r = C + rng.below(4) as u32;
             if used.contains(&r) {
                 continue;
@@ -755,7 +755,7 @@ pub fn random_stream(seed: u64, o: RandomOpts) -> PlanInput {
             } else {
                 None
             };
-            ts.color[slot] = Some(Attachment {
+            *color = Some(Attachment {
                 res: r,
                 range,
                 resolve,
