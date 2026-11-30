@@ -1,7 +1,7 @@
 // GPL-2.0-only. Control-flow graph construction and analysis.
 // Ported from KytyPS5: src/graphics/shader/recompiler/frontend/cfg/ShaderCFG.{h,cpp}.
 
-use psvi_shc_decode::{Opcode, Program, is_conditional_branch, is_direct_branch};
+use psvi_shc_decode::{Operand, OperandKind, Opcode, Program, is_conditional_branch, is_direct_branch};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -139,6 +139,89 @@ const fn branch_condition(opcode: Opcode) -> BranchCondition {
     }
 }
 
+/// Scalar register code an operand denotes. Ref: `ShaderCFG.cpp:L1717-L1727` (`ScalarOperandCode`).
+fn scalar_code(op: &Operand) -> Option<u32> {
+    match op.kind {
+        OperandKind::Sgpr => Some(op.reg),
+        OperandKind::VccLo => Some(106),
+        OperandKind::VccHi => Some(107),
+        OperandKind::M0 => Some(124),
+        OperandKind::ExecLo => Some(126),
+        OperandKind::ExecHi => Some(127),
+        _ => None,
+    }
+}
+
+/// Operand denotes exactly `code`. Ref: `ShaderCFG.cpp:L73-L76` (`IsScalarCode`).
+fn is_scalar_code(op: &Operand, code: u32) -> bool {
+    scalar_code(op) == Some(code)
+}
+
+/// Unsigned immediate value of an operand. Ref: `ShaderCFG.cpp:L78-L86` (`IsImmediate`).
+fn immediate(op: &Operand) -> Option<u32> {
+    match op.kind {
+        OperandKind::IntegerInlineConstant | OperandKind::LiteralConstant | OperandKind::FloatInlineConstant => {
+            Some(op.value)
+        }
+        _ => None,
+    }
+}
+
+/// Statically-known target PC of the `S_SETPC_B64` / `S_SWAPPC_B64` at `index`, when its PC
+/// operand is a register whose value is `s_getpc_b64`'s result, optionally offset by one
+/// immediate add/sub. `None` when the PC is a runtime value (no statically-known block).
+/// Ref: `ShaderCFG.cpp:L486-L525` (`ResolveSetpcTarget`, the constant-target forms).
+fn resolve_pc_target(program: &Program, index: usize) -> Option<u32> {
+    let code = scalar_code(&program.instructions[index].src0)?;
+    let end_pc = |i: usize| {
+        let x = &program.instructions[i];
+        x.pc.wrapping_add(x.word_count * 4)
+    };
+    // s_getpc_b64 code; <add/sub> code, imm; setpc/swappc code
+    if index >= 2 {
+        let arith = &program.instructions[index - 1];
+        let getpc = &program.instructions[index - 2];
+        if getpc.opcode == Opcode::SGetpcB64
+            && is_scalar_code(&getpc.dst, code)
+            && is_scalar_code(&arith.dst, code)
+        {
+            let adds = matches!(arith.opcode, Opcode::SAddU32 | Opcode::SAddI32);
+            let subs = matches!(arith.opcode, Opcode::SSubU32 | Opcode::SSubI32);
+            let imm = if adds {
+                if is_scalar_code(&arith.src0, code) {
+                    immediate(&arith.src1)
+                } else if is_scalar_code(&arith.src1, code) {
+                    immediate(&arith.src0)
+                } else {
+                    None
+                }
+            } else if subs {
+                // the PC register is the minuend, the immediate the subtrahend
+                if is_scalar_code(&arith.src0, code) {
+                    immediate(&arith.src1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(imm) = imm {
+                let base = end_pc(index - 2);
+                let target = if adds { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
+                return Some(target & !3);
+            }
+        }
+    }
+    // s_getpc_b64 code; setpc/swappc code
+    if index >= 1 {
+        let getpc = &program.instructions[index - 1];
+        if getpc.opcode == Opcode::SGetpcB64 && is_scalar_code(&getpc.dst, code) {
+            return Some(end_pc(index - 1) & !3);
+        }
+    }
+    None
+}
+
 /// Builds a CFG with dominators, back-edges, natural loops, and structured merge hints
 /// from a decoded guest [`Program`].
 /// Ref: `ShaderCFG.cpp` (`BuildGraph`).
@@ -159,6 +242,8 @@ pub fn build_graph(program: &Program) -> Graph {
     // Collect block leader instruction indices.
     let mut leaders: BTreeSet<usize> = BTreeSet::new();
     leaders.insert(0);
+    // PC of a constant-target S_SETPC_B64 / S_SWAPPC_B64, keyed by instruction index.
+    let mut setpc_targets: BTreeMap<usize, u32> = BTreeMap::new();
 
     for (i, inst) in program.instructions.iter().enumerate() {
         let is_term = is_direct_branch(inst.opcode)
@@ -176,6 +261,13 @@ pub fn build_graph(program: &Program) -> Graph {
                     inst.pc, inst.branch_target
                 );
                 return graph;
+            }
+        } else if matches!(inst.opcode, Opcode::SSetpcB64 | Opcode::SSwappcB64) {
+            if let Some(target) = resolve_pc_target(program, i) {
+                if let Some(&target_idx) = pc_to_inst.get(&target) {
+                    leaders.insert(target_idx);
+                    setpc_targets.insert(i, target);
+                }
             }
         }
         if is_term && i + 1 < program.instructions.len() {
@@ -230,7 +322,16 @@ pub fn build_graph(program: &Program) -> Graph {
                 succs.push(ft_bb);
             }
         } else if matches!(last.opcode, Opcode::SSetpcB64 | Opcode::SSwappcB64) {
-            term.kind = TerminatorKind::IndirectBranch;
+            match setpc_targets.get(&(inst_end - 1)) {
+                Some(&target) => {
+                    let target_bb = inst_to_block[&pc_to_inst[&target]];
+                    term.kind = TerminatorKind::Branch;
+                    term.condition = BranchCondition::Always;
+                    term.true_block = Some(target_bb);
+                    succs.push(target_bb);
+                }
+                None => term.kind = TerminatorKind::IndirectBranch,
+            }
         } else if let Some(ft_bb) = fallthrough {
             term.kind = TerminatorKind::Branch;
             term.condition = BranchCondition::Always;

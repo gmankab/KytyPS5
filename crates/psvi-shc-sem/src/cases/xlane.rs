@@ -513,6 +513,32 @@ pub fn cases() -> Vec<Case> {
             .exec(0x7fff_ffff_ffff_ffff)
             .want(Expect::Sgpr(30, 2)),
     );
+    // computed-PC control flow: a constant target (s_getpc_b64 + immediate offset) is a known
+    // block, so it lowers to a branch; the dynamic case stays refused (see tests/semantics.rs).
+    let spc = "frontend/cfg/ShaderCFG.cpp:486-525 (ResolveSetpcTarget: getpc-relative constant target) + frontend/translate/Scalar.cpp:14 (S_SWAPPC_B64 stores the return PC)";
+    v.push(
+        Case::new("s_setpc_b64 to a constant target block", Class::ControlFlow, "SSetpcB64", spc)
+            .asm(&[
+                "s_getpc_b64 s[0:1]",
+                "s_add_u32 s0, s0, 12",
+                "s_setpc_b64 s0",
+                "s_mov_b32 s30, 1",
+                "s_mov_b32 s30, 2",
+            ])
+            .want(Expect::Sgpr(30, 2)),
+    );
+    v.push(
+        Case::new("s_swappc_b64 to a constant target block", Class::ControlFlow, "SSwappcB64", spc)
+            .asm(&[
+                "s_getpc_b64 s[0:1]",
+                "s_add_u32 s0, s0, 12",
+                "s_swappc_b64 s[30:31], s[0:1]",
+                "s_mov_b32 s32, 1",
+                "s_mov_b32 s32, 2",
+            ])
+            .want(Expect::Sgpr(30, 12))
+            .want(Expect::Sgpr(32, 2)),
+    );
     v.extend(movrel_cases());
     v
 }

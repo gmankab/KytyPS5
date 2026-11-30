@@ -66,6 +66,17 @@ fn harness_self_check() {
     let _ = lanes(&[1]);
 }
 
+/// A dynamic computed-PC jump stays refused: the PC register is user data (not an
+/// `s_getpc_b64` result), so no block is statically known and the CFG keeps it an indirect branch.
+#[test]
+fn dynamic_setpc_is_refused() {
+    use psvi_shc_sem::harness::{Case, Class};
+    let c = Case::new("s_setpc_b64 dynamic", Class::ControlFlow, "SSetpcB64", "-")
+        .asm(&["s_setpc_b64 s6"])
+        .user(6, 0x10);
+    assert!(matches!(harness::run(&c).emitter, Outcome::NoTranslate(_)), "dynamic S_SETPC_B64 must not translate");
+}
+
 /// Models agree with known values from the reference's own reasoning (spot checks).
 #[test]
 fn model_spot_checks() {
