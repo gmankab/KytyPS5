@@ -85,6 +85,8 @@ use std::time::{Duration, Instant};
 
 /// VRAM above which rendering stops (GPU rule 8).
 const VRAM_LIMIT: u64 = 12 << 30;
+/// `PSVI_DIAG_PTW=1`: at most this many lines naming refused page-table writers.
+const DIAG_PTW_LINES: u32 = 400;
 
 // ---------------------------------------------------------------- guest memory adapters
 
@@ -1161,6 +1163,8 @@ pub struct LiveRender<'s> {
     /// rendered ops, command-processor writes.
     unrendered: crate::defer_deps::WriteList,
     unrendered_all: bool,
+    /// `PSVI_DIAG_PTW` lines logged so far (at most [`DIAG_PTW_LINES`]).
+    diag_ptw_lines: u32,
     /// write_back is writing bytes read back from the arena (no arena refresh).
     from_gpu: bool,
     /// PSVI_RENDER_SUBMIT_WAIT=1: wait for every unit after its submit.
@@ -2000,6 +2004,7 @@ impl<'s> LiveRender<'s> {
             cfg,
             unrendered: crate::defer_deps::WriteList::new(),
             unrendered_all: false,
+            diag_ptw_lines: 0,
             from_gpu: false,
             submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() != Ok("0"),
             writes_seq: 0,
@@ -3712,6 +3717,7 @@ impl<'s> LiveRender<'s> {
         let Some(w) = op.kind.shader_work() else {
             return;
         };
+        let cause = if !rendered { self.defer_cause.clone() } else { None };
         if !rendered && self.roots.is_some() {
             self.note_root(seg, w);
         }
@@ -3740,7 +3746,7 @@ impl<'s> LiveRender<'s> {
         {
             let mut r = Vec::new();
             let all = op_writes(seg, w, &mut r);
-            if all || hits(&r, x, x + 1) {
+            if hits(&r, x, x + 1) || (all && !rendered) {
                 let ord = self.oracle.as_ref().and_then(|g| g.ordinal(op.id.op));
                 let mods: Vec<String> = w
                     .stages
@@ -3748,8 +3754,13 @@ impl<'s> LiveRender<'s> {
                     .iter()
                     .map(|sb| format!("{:016x?}", sb.module.module_id))
                     .collect();
+                let why = if rendered {
+                    String::new()
+                } else {
+                    psvi_backend::render::lower::DIAG_LAST_REFUSAL.lock().map(|g| g.clone()).unwrap_or_default()
+                };
                 eprintln!(
-                    "[trace-addr {x:#x}] tag {} oracle op {ord:?} rendered {rendered} page-table {all} modules {mods:?} ranges {:x?}",
+                    "[trace-addr {x:#x}] tag {} oracle op {ord:?} rendered {rendered} page-table {all} modules {mods:?} ranges {:x?} cause {cause:x?} refusal {why}",
                     self.tag,
                     r.iter().filter(|(a, b)| *a <= x && x < *b).collect::<Vec<_>>()
                 );
@@ -3778,11 +3789,13 @@ impl<'s> LiveRender<'s> {
             all
         } && self.renderer.lower.writes_anywhere(seg, w)
         {
-            // PSVI_DIAG_PTW=1: the frame's first page-table writer that did not render, and why
-            // (from then on every GPU-written piece of the frame is refused under defer).
-            if !self.unrendered_all
+            // PSVI_DIAG_PTW=1: every page-table writer that did not render (at most
+            // DIAG_PTW_LINES), and why; the frame's first is its all-memory root (from then on
+            // every GPU-written piece of the frame is refused under defer).
+            if self.diag_ptw_lines < DIAG_PTW_LINES
                 && psvi_backend::render::lower::DIAG_LAST_REFUSAL_ON.load(std::sync::atomic::Ordering::Relaxed)
             {
+                self.diag_ptw_lines += 1;
                 let why = psvi_backend::render::lower::DIAG_LAST_REFUSAL
                     .lock()
                     .map(|g| g.clone())
@@ -3791,12 +3804,31 @@ impl<'s> LiveRender<'s> {
                     .stages
                     .get(&seg.stages)
                     .iter()
-                    .map(|sb| format!("stage {} module {:016x?}", sb.stage, sb.module.module_id))
+                    .map(|sb| {
+                        // Written buffers whose V# resolve could not place (stray descriptors).
+                        let stray: Vec<String> = sb
+                            .buffers
+                            .get(&seg.buffers)
+                            .iter()
+                            .filter(|b| {
+                                (b.access.written || b.access.atomic)
+                                    && b.range.address != 0
+                                    && b.range.bytes != 0
+                                    && (b.range.bytes > 1 << 32
+                                        || b.range.address.checked_add(b.range.bytes).is_none_or(|e| e > 1 << 44))
+                            })
+                            .map(|b| format!("{:08x?} {:#x}+{:#x}", b.vsharp, b.range.address, b.range.bytes))
+                            .collect();
+                        format!("stage {} module {:016x?} stray {stray:?}", sb.stage, sb.module.module_id)
+                    })
                     .collect();
                 self.log.line(&format!(
-                    "DIAG-PTW frame {:?}: first page-table writer not rendered ({}, {}); last refusal: {why}",
+                    "DIAG-PTW frame {:?} op {}: {} page-table writer not rendered ({}, {:?}, {}); cause {cause:x?}; last refusal: {why}",
                     self.frame,
+                    self.tag,
+                    if self.unrendered_all { "another" } else { "first" },
                     if matches!(op.kind, ResolvedKind::Draw(_)) { "draw" } else { "dispatch" },
+                    self.renderer.lower.page_table_writes(seg, w),
                     mods.join(", ")
                 ));
             }
