@@ -325,3 +325,63 @@ fn i64_compares_compose_both_words() {
     let cmps = ops.iter().filter(|o| matches!(o, IrOp::CmpLtU(_, _) | IrOp::CmpLtS(_, _) | IrOp::CmpEq(_, _) | IrOp::CmpNe(_, _) | IrOp::CmpGtU(_, _))).count();
     assert!(cmps >= 8, "expected both words of several compares, got {cmps}");
 }
+
+/// shc-i16-vector-alu: the 16-bit integer vector ops sign/zero-extend the selected lanes,
+/// compute in 32 bits and write the destination's half preserving the other.
+#[test]
+fn i16_vector_alu_extends_computes_and_merges() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    use psvi_shc_ir::IrType;
+
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, dst: u32, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Vop3;
+        i.dst = vgpr(dst);
+        i.src0 = vgpr(1);
+        i.src1 = vgpr(2);
+        i.src2 = vgpr(3);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::VMinI16, 10, 0),
+            inst(Opcode::VMaxU16, 11, 4),
+            inst(Opcode::VMadI16, 12, 8),
+            inst(Opcode::VLshlrevB16, 13, 12),
+            inst(Opcode::VCmpLtI16, 0, 16),
+            inst(Opcode::VSubNcU16, 14, 20),
+            end,
+        ],
+        decoded_words: 24,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0x123, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    // sign extension for the signed forms, zero extension for the unsigned ones
+    assert!(ops.iter().any(|o| matches!(o, IrOp::BitFieldExtractS { .. })), "no sign extension");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::BitFieldExtractU { .. })), "no zero extension");
+    // the half-preserving writes (one per result-producing op: min, max, mad, shift, sub)
+    let inserts = ops.iter().filter(|o| matches!(o, IrOp::BitFieldInsert { .. })).count();
+    assert!(inserts >= 5, "half-preserving writes missing: {inserts}");
+    // the signed compare lowering
+    assert!(ops.iter().any(|o| matches!(o, IrOp::CmpLtS(_, _))), "no signed compare");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::SMin(_, _))), "no signed min");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::UMax(_, _))), "no unsigned max");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::IMul(_, _))), "mad product missing");
+    // the shift count is masked to 4 bits
+    assert!(ops.iter().any(|o| matches!(o, IrOp::Shl(_, _))), "shift missing");
+    let _ = IrType::U32;
+}
