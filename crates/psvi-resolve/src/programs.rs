@@ -34,8 +34,16 @@ pub struct Programs {
     by_hash: HashMap<u64, Entry>,
     /// (program key hash, XXH3 of the serialized specialization) -> compiled module ids.
     modules: HashMap<(u64, u64), Vec<u64>>,
-    /// Module id -> facts from the store's module info (every module id the recipes know).
+    /// Module id -> facts from the store's module info (every module id the store or the
+    /// recipes know; loaded once).
     layouts: HashMap<u64, OnceLock<Option<ModuleFacts>>>,
+    /// Program key hash -> the ids of the store's modules of that program (the push-data starts
+    /// a stored module of the program can have, for [`Self::module_new_spec`]'s store probe).
+    store_modules: HashMap<u64, Vec<u64>>,
+    /// [`Self::module_new_spec`]'s store probe per (program key hash, specialization hash,
+    /// window): the stored module with the key formula's id, or none (the reader's view of the
+    /// store does not change).
+    probed: std::sync::RwLock<HashMap<ProbeKey, Option<u64>>>,
     /// Programs neither store nor recipes know, translated live, and their emitted modules
     /// ([`crate::live`]).
     live: crate::live::Live,
@@ -66,6 +74,9 @@ pub struct Programs {
     /// it off: such stages stay "no program").
     pub live_translate: bool,
 }
+
+/// (program key hash, specialization hash, push window begin, end).
+type ProbeKey = (u64, u64, u32, u32);
 
 /// First-sight cost counters (count, ns, max ns) per kind.
 #[derive(Default)]
@@ -403,8 +414,20 @@ impl Programs {
             cached: OnceLock::new(),
         };
         let mut depth_formats = Vec::new();
+        let mut layouts = HashMap::default();
+        let mut store_modules: HashMap<u64, Vec<u64>> = HashMap::default();
         for i in 0..info.record_count {
             let r = store.record(i)?;
+            if r.kind == RecordKind::Module {
+                // Every stored module's facts are loaded once (a store without recipes, e.g. one
+                // PSVI's live translations filled, would otherwise load the module for every
+                // lookup).
+                layouts.entry(r.module_id).or_insert_with(OnceLock::new);
+                let ids = store_modules.entry(r.key.packed_hash()).or_default();
+                if !ids.contains(&r.module_id) {
+                    ids.push(r.module_id);
+                }
+            }
             if r.kind == RecordKind::Module && r.plan_size > 0 {
                 by_hash
                     .entry(r.key.packed_hash())
@@ -424,7 +447,6 @@ impl Programs {
             .and_then(|p| Recipes::open(&p).ok())
             .map(Arc::new);
         let mut modules = HashMap::default();
-        let mut layouts = HashMap::default();
         let mut recipe_progs = HashMap::default();
         if let Some(rc) = &recipes {
             let ri = rc.info()?;
@@ -465,6 +487,8 @@ impl Programs {
             by_hash,
             modules,
             layouts,
+            store_modules,
+            probed: Default::default(),
             live: crate::live::Live::default(),
             recipe_progs,
             variants: None,
@@ -1027,8 +1051,7 @@ impl Programs {
             .map(|f| (f.push_start, f.shader_data_dwords))
     }
 
-    /// Facts of a stored module (from its compiled info; loaded once for the modules the recipes
-    /// know, read from the store every time for others).
+    /// Facts of a stored or live module (a stored module's from its compiled info, loaded once).
     pub fn facts(&self, module_id: u64) -> Option<ModuleFacts> {
         let load = || {
             self.store
@@ -1097,27 +1120,27 @@ impl Programs {
             return None;
         }
         let k = key();
-        if stage != 2 {
-            for start in [window.0, u32::MAX] {
-                let Ok(id) = k.module_id(start, specialization) else {
-                    continue;
-                };
-                if self.store.find_module(id).is_err() {
-                    continue;
-                }
-                if let Some(f) = self.facts(id) {
-                    let size = f.shader_data_dwords;
-                    let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
-                        u32::MAX
-                    } else {
-                        window.0
-                    };
-                    if f.push_start == expected {
-                        self.live.note_store_probe();
-                        return Some((id, Some(f)));
-                    }
-                }
+        let mk = (key_hash, specialization_hash, window.0, window.1);
+        let probed = self
+            .probed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&mk)
+            .copied();
+        let stored = match probed {
+            Some(id) => id,
+            None => {
+                let id = self.probe_store(key_hash, &k, stage, window, specialization);
+                self.probed
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(mk, id);
+                id
             }
+        };
+        if let Some(id) = stored {
+            self.live.note_store_probe();
+            return Some((id, self.facts(id)));
         }
         let id = if let Some((i, cell)) = self.recipe_progs.get(&key_hash) {
             if cell.program.get().is_none() {
@@ -1184,6 +1207,52 @@ impl Programs {
             return None;
         };
         Some((id, self.facts(id)))
+    }
+
+    /// The stored module a FindModule miss resolves to: the key formula's id under each push-data
+    /// start the stage's module can have (the window's begin or none, and every start of the
+    /// program's stored modules: a pixel module's data sits at the window's end) whose module is
+    /// in the store and takes its push data where this window puts it (as
+    /// [`Self::module_and_facts`] selects). `None`: the reference would compile a new one.
+    fn probe_store(
+        &self,
+        key_hash: u64,
+        key: &ProgramKey,
+        stage: u32,
+        window: (u32, u32),
+        specialization: &[u8],
+    ) -> Option<u64> {
+        let mut starts = vec![window.0, u32::MAX];
+        let ids = self
+            .store_modules
+            .get(&key_hash)
+            .map_or(&[][..], Vec::as_slice);
+        for &id in ids {
+            if let Some(f) = self.facts(id)
+                && !starts.contains(&f.push_start)
+            {
+                starts.push(f.push_start);
+            }
+        }
+        starts.into_iter().find_map(|start| {
+            let id = key.module_id(start, specialization).ok()?;
+            self.store.find_module(id).ok()?;
+            let f = self.facts(id)?;
+            let size = f.shader_data_dwords;
+            let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
+                u32::MAX
+            } else if stage == 2 {
+                window.1 - size
+            } else {
+                window.0
+            };
+            (f.push_start == expected).then_some(id)
+        })
+    }
+
+    /// Store probes remembered (diagnostics, tests).
+    pub fn store_probes_cached(&self) -> usize {
+        self.probed.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Push-data start of the stored module with this id (needed for module ids).
