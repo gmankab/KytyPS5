@@ -1204,6 +1204,41 @@ fn op_writes(seg: &ResolvedSegment, w: &ShaderWork, out: &mut Vec<(u64, u64)>) -
     all
 }
 
+/// Records refused op `tag` in `roots` from `defer_cause` (deferred resolve) or
+/// `lower.last_refusal` (lowering / host refusals). Returns a `DIAG-ROOTS example:` line when
+/// this is one of the first examples for a new original root reason.
+fn record_refused_root(
+    roots: &mut crate::diag_roots::Roots,
+    lower: &mut psvi_backend::render::Lowering,
+    tag: u64,
+    defer_cause: Option<crate::diag_roots::Cause>,
+    seg: &ResolvedSegment,
+    w: &ShaderWork,
+) -> Option<String> {
+    use crate::diag_roots::{Cause, reason_key};
+    use psvi_backend::render::Refusal;
+    let last = lower.last_refusal.take().filter(|(t, _)| *t == tag).map(|x| x.1);
+    let mut example = None;
+    let cause = match (defer_cause, last) {
+        (Some(c), _) => c,
+        (None, Some(Refusal::Upstream(t))) => Cause::Tag(t),
+        (None, Some(Refusal::Carried(t))) => Cause::Carried(t, "upstream-carried"),
+        (None, Some(r)) => {
+            let raw = r.to_string();
+            let key = reason_key(&raw);
+            if roots.wants_example(&key) {
+                example = Some(format!("DIAG-ROOTS example: op {tag}: {raw}"));
+            }
+            Cause::Own(key)
+        }
+        (None, None) => Cause::Own("refused (reason not recorded)".into()),
+    };
+    let mut writes = Vec::new();
+    let all = op_writes(seg, w, &mut writes) && lower.writes_anywhere(seg, w);
+    roots.refused(tag, cause, &writes, all);
+    example
+}
+
 fn hits(list: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     list.iter().any(|&(a, b)| a < hi && lo < b)
 }
@@ -3077,15 +3112,19 @@ impl<'s> LiveRender<'s> {
         c.examples_logged = c.examples.len();
     }
 
-    /// Records an op's writes of this frame (rendered or not) for the deferred resolve.
+    /// Records an op's writes of this frame (rendered or not) for `PSVI_DIAG_ROOTS` and the
+    /// deferred resolve.
     fn note_writes(&mut self, seg: &ResolvedSegment, op: &ResolvedOp, rendered: bool) {
         self.last_noted = Some(rendered);
-        if !self.cfg.defer {
-            return;
-        }
         let Some(w) = op.kind.shader_work() else {
             return;
         };
+        if !rendered && self.roots.is_some() {
+            self.note_root(seg, w);
+        }
+        if !self.cfg.defer {
+            return;
+        }
         if !rendered && self.capture_assist.is_some() {
             let mut ranges = Vec::new();
             let all = op_writes(seg, w, &mut ranges) && self.renderer.lower.writes_anywhere(seg, w);
@@ -3131,9 +3170,6 @@ impl<'s> LiveRender<'s> {
                 self.writer_log.push((a, b, self.tag, ord));
             }
         }
-        if !rendered && self.roots.is_some() {
-            self.note_root(seg, w);
-        }
         if rendered {
             op_writes(seg, w, &mut self.rendered_writes);
             self.write_seq += 1;
@@ -3170,28 +3206,18 @@ impl<'s> LiveRender<'s> {
     /// `PSVI_DIAG_ROOTS`: records the refused op (tag `self.tag`) as a root or as chained to
     /// the root whose taint refused it.
     fn note_root(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
-        use crate::diag_roots::{reason_key, Cause};
-        use psvi_backend::render::Refusal;
-        let tag = self.tag;
-        let last = self.renderer.lower.last_refusal.take().filter(|(t, _)| *t == tag).map(|x| x.1);
-        let cause = match (self.defer_cause.take(), last) {
-            (Some(c), _) => c,
-            (None, Some(Refusal::Upstream(t))) => Cause::Tag(t),
-            (None, Some(Refusal::Carried(t))) => Cause::Carried(t, "upstream-carried"),
-            (None, Some(r)) => {
-                let raw = r.to_string();
-                let key = reason_key(&raw);
-                if self.roots.as_mut().is_some_and(|x| x.wants_example(&key)) {
-                    self.log.line(&format!("DIAG-ROOTS example: op {tag}: {raw}"));
-                }
-                Cause::Own(key)
-            }
-            (None, None) => Cause::Own("refused (reason not recorded)".into()),
+        let Some(r) = self.roots.as_mut() else {
+            return;
         };
-        let mut writes = Vec::new();
-        let all = op_writes(seg, w, &mut writes) && self.renderer.lower.writes_anywhere(seg, w);
-        if let Some(r) = self.roots.as_mut() {
-            r.refused(tag, cause, &writes, all);
+        if let Some(example) = record_refused_root(
+            r,
+            &mut self.renderer.lower,
+            self.tag,
+            self.defer_cause.take(),
+            seg,
+            w,
+        ) {
+            self.log.line(&example);
         }
     }
 
@@ -5660,5 +5686,128 @@ mod tests {
         let b = std::fs::read(&p).unwrap();
         assert_eq!(&b[1..4], b"PNG");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PSVI_DIAG_ROOTS=1` in non-defer (`refuse`) mode: a `GpuDependent` refusal from
+    /// `Lowering::push` becomes an original root, an in-frame `Upstream` refusal chains to it,
+    /// and a next-frame `Carried` refusal traces back to the same original root.
+    #[test]
+    fn diag_roots_records_refusals_from_lowering() {
+        use psvi_backend::render::{Lowering, Refusal, TaintCarry};
+        use psvi_ir::resolved::{AccessUsage, GuestAccess};
+        use psvi_ir::{DispatchKind, DispatchRecord, OpId, SnapshotId, Span32, UserDataRef};
+
+        struct EmptyMem;
+        impl psvi_record::bind::GuestRead for EmptyMem {
+            fn read(&self, _addr: u64, _out: &mut [u8]) -> bool {
+                false
+            }
+        }
+        struct EmptyMods;
+        impl ModuleSource for EmptyMods {
+            fn facts(&self, _id: u64) -> Option<Arc<BindFacts>> {
+                None
+            }
+        }
+        struct NoPipes;
+        impl PipelineRequests for NoPipes {
+            fn request(&self, _desc: &PipelineDesc) -> u64 {
+                0
+            }
+        }
+
+        let make_dispatch = |frame: u32, gpu_dependent: bool, accesses: &[GuestAccess]| {
+            let mut seg = ResolvedSegment::default();
+            seg.accesses.extend_from_slice(accesses);
+            let w = ShaderWork {
+                snapshot: SnapshotId::default(),
+                stages: Span32::EMPTY,
+                accesses: Span32 {
+                    start: 0,
+                    len: accesses.len() as u32,
+                },
+                uploads: Span32::EMPTY,
+                indirect: None,
+                targets: None,
+                state: None,
+                gpu_dependent,
+            };
+            let op = ResolvedOp {
+                id: OpId { frame, queue: 0, segment: 0, op: 0 },
+                packet: 0,
+                kind: ResolvedKind::Dispatch(w),
+                safe: None,
+                reasons: Span32::EMPTY,
+            };
+            let scan = Op::Dispatch(DispatchRecord {
+                packet: 0,
+                snapshot: SnapshotId::default(),
+                kind: DispatchKind::Direct { x: 1, y: 1, z: 1 },
+                initiator: 0,
+                user_data: UserDataRef::default(),
+            });
+            (seg, op, w, scan)
+        };
+        let buf = |address: u64, bytes: u64, read: bool, write: bool| GuestAccess {
+            range: GuestRange { address, bytes },
+            read,
+            write,
+            usage: AccessUsage::StorageBuffer,
+            stages: 0,
+            host_only: false,
+            image: None,
+        };
+
+        let mut lower = Lowering::new(LowerConfig {
+            gpu_dependent: GpuDependentPolicy::Refuse,
+            ..Default::default()
+        });
+        lower.keep_last_refusal = true;
+        lower.taint_carry = TaintCarry::Refuse;
+        let mut roots = crate::diag_roots::Roots::default();
+
+        // Frame 0, op 1: refused by policy (gpu_dependent), writes 0x1000..0x1100.
+        lower.begin_frame(0);
+        let (seg1, op1, w1, scan1) = make_dispatch(0, true, &[buf(0x1000, 0x100, false, true)]);
+        let inp1 = OpIn { tag: 1, seg: &seg1, op: &op1, scan: &scan1, regs: RegFacts::default(), fill: None };
+        assert_eq!(
+            lower.push(&inp1, &EmptyMem, &EmptyMods, &NoPipes, &NoSeeds),
+            Err(Refusal::GpuDependent)
+        );
+        let ex1 = record_refused_root(&mut roots, &mut lower, 1, None, &seg1, &w1);
+        assert!(ex1.as_deref().is_some_and(|s| s.contains("DIAG-ROOTS example: op 1:")), "{ex1:?}");
+
+        // Frame 0, op 2: reads 0x1000..0x1040 (tainted by op 1) and writes 0x2000..0x2100.
+        let (seg2, op2, w2, scan2) = make_dispatch(
+            0,
+            false,
+            &[buf(0x1000, 0x40, true, false), buf(0x2000, 0x100, false, true)],
+        );
+        let inp2 = OpIn { tag: 2, seg: &seg2, op: &op2, scan: &scan2, regs: RegFacts::default(), fill: None };
+        assert_eq!(
+            lower.push(&inp2, &EmptyMem, &EmptyMods, &NoPipes, &NoSeeds),
+            Err(Refusal::Upstream(1))
+        );
+        assert_eq!(record_refused_root(&mut roots, &mut lower, 2, None, &seg2, &w2), None);
+
+        let f0 = roots.end_frame(Some(0)).expect("frame 0 root summary");
+        assert!(f0.contains("original_roots=1 chained_same=1 from_earlier=0"), "{f0}");
+        assert!(f0.contains("op 1 down=1 [walk depends on GPU-written memory (gpu_dependent): refused by policy]"), "{f0}");
+
+        // Frame 1, op 3: reads 0x2000..0x2040 (carried taint of op 2, which chained to root 1).
+        lower.begin_frame(1);
+        let (seg3, op3, w3, scan3) = make_dispatch(1, false, &[buf(0x2000, 0x40, true, false)]);
+        let inp3 = OpIn { tag: 3, seg: &seg3, op: &op3, scan: &scan3, regs: RegFacts::default(), fill: None };
+        assert_eq!(
+            lower.push(&inp3, &EmptyMem, &EmptyMods, &NoPipes, &NoSeeds),
+            Err(Refusal::Carried(2))
+        );
+        assert_eq!(record_refused_root(&mut roots, &mut lower, 3, None, &seg3, &w3), None);
+
+        let f1 = roots.end_frame(Some(1)).expect("frame 1 root summary");
+        assert!(f1.contains("original_roots=0 chained_same=0 from_earlier=1 untraced=0"), "{f1}");
+        assert!(f1.contains("previous frame's roots in this frame: op 1 next=1"), "{f1}");
+        let tot = roots.summary(4);
+        assert!(tot.contains("frames=2 original_roots=1 chained=2 untraced=[] unattributed=0"), "{tot}");
     }
 }
