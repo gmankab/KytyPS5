@@ -926,6 +926,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             ty_bool,
             ty_u32,
             ty_u64,
+            ty_v2u32,
             ty_ssbo_struct,
             ty_ptr_ssbo_u32,
             ty_ptr_psb_u32,

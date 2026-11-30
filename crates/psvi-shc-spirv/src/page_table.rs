@@ -49,6 +49,9 @@ pub struct PageTableDecls {
     pub ty_ptr_psb_elem_u32: u32,
     pub ty_u64: u32,
     pub ty_u32: u32,
+    /// uvec2: a 64-bit entry is broadcast as two 32-bit lanes, because a u64 subgroup op
+    /// needs shaderSubgroupExtendedTypes (VUID-RuntimeSpirv-None-06275), which not every device has.
+    pub ty_v2u32: u32,
     pub ty_bool: u32,
     pub c0_u32: u32,
     pub c1_u32: u32,
@@ -105,6 +108,7 @@ impl PageTableDecls {
         ty_bool: u32,
         ty_u32: u32,
         ty_u64: u32,
+        ty_v2u32: u32,
         ty_ssbo_u32_struct: u32,
         ty_ptr_ssbo_u32: u32,
         ty_ptr_psb_u32: u32,
@@ -214,6 +218,7 @@ impl PageTableDecls {
             ty_ptr_psb_elem_u32,
             ty_u64,
             ty_u32,
+            ty_v2u32,
             ty_bool,
             c0_u32,
             c1_u32,
@@ -392,12 +397,18 @@ impl PageTableDecls {
                 op::PHI,
                 &[self.ty_u64, entry_phi, loaded, then_l, self.c0_u64, pre_label],
             );
-            let bcast = b.alloc_id();
+            // Broadcast as uvec2: a u64 OpGroupNonUniformBroadcastFirst needs
+            // shaderSubgroupExtendedTypes (VUID-RuntimeSpirv-None-06275).
+            let halves = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[self.ty_v2u32, halves, entry_phi]);
+            let bcast_halves = b.alloc_id();
             SpirvBuilder::emit_into(
                 &mut b.functions,
                 op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
-                &[self.ty_u64, bcast, self.c3_u32, entry_phi],
+                &[self.ty_v2u32, bcast_halves, self.c3_u32, halves],
             );
+            let bcast = b.alloc_id();
+            SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[self.ty_u64, bcast, bcast_halves]);
             bcast
         } else {
             let entry_ptr = b.alloc_id();

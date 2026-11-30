@@ -333,6 +333,16 @@ fn v0_bda_wave_uniform_lookup_uses_elect_and_broadcast_first() {
         ins.iter().any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST),
         "wave-uniform lookup must broadcast page entry with OpGroupNonUniformBroadcastFirst"
     );
+    // The entry is broadcast as uvec2: a 64-bit subgroup op needs shaderSubgroupExtendedTypes
+    // (VUID-RuntimeSpirv-None-06275), which not every device enables.
+    let int64_types: Vec<u32> =
+        ins.iter().filter(|(op, a)| *op == 21 && a.get(1) == Some(&64)).map(|(_, a)| a[0]).collect();
+    assert!(
+        ins.iter()
+            .filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST)
+            .all(|(_, a)| !int64_types.contains(&a[0])),
+        "no OpGroupNonUniformBroadcastFirst on a 64-bit integer"
+    );
 }
 
 /// Loop-invariant wave-uniform BDA lookup is hoisted out of the loop into the dominating
