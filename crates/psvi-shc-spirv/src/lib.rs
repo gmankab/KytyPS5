@@ -2119,9 +2119,20 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     let di_ = buf_desc.get(bi_).copied().unwrap_or(u32::MAX) as usize; // SHCBIND: descriptor element
                     let spec = ir.specialization.as_ref().and_then(|sp| sp.buffers.get(bi_)).copied();
                     let fmt = if *typed_format != 0 { Some(*typed_format) } else { spec.map(|x| x.descriptor_format) };
-                    // stores of 32-bit integer/float components only (sub-dword stores need the
-                    // reference's atomic merge, StoreSubwordInBounds)
-                    let mut info = fmt.and_then(format_info).filter(|i| !i.packed && i.bits[..i.count as usize].iter().all(|&x| x == 32) && i.raw32());
+                    // components are encoded (EncodeFormattedStoreComponent,
+                    // spirvEmitterMemoryHelpers.cpp:670-739); sub-dword components are merged
+                    // into their dword with the reference's compare-exchange loop
+                    // (StoreSubwordInBounds, spirvEmitterMemory.cpp:658-692) and packed bitfield
+                    // components are inserted into one dword (spirvEmitterMemory.cpp:1050-1072)
+                    let mut info = fmt.and_then(format_info).filter(|i| {
+                        i.bits[..i.count as usize].iter().all(|&x| {
+                            if i.packed {
+                                i.kind <= 5
+                            } else {
+                                (x == 32 && i.raw32()) || ((x == 8 || x == 16) && i.kind <= 5)
+                            }
+                        })
+                    });
                     // an invalid descriptor format stores the raw dwords (spirvEmitterMemory.cpp
                     // store path: StoreRaw for an Unknown format type)
                     let raw = fmt == Some(0);
@@ -2152,39 +2163,126 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, fits, last, len]);
                     let inb = b.alloc_id();
                     SpirvBuilder::emit_into(&mut b.functions, op::LOGICAL_AND, &[ty_bool, inb, no_wrap, fits]);
-                    let c3n = get_const_u32(&mut b, &mut u32_consts, !3u32);
+                    // the format's own alignment (PrepareFormattedMemory, spirvEmitterMemory.cpp:923-925)
+                    let align = get_const_u32(&mut b, &mut u32_consts, !(info.byte_size.min(4) - 1));
                     let base = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, base, start, c3n]);
-                    let idx0 = b.alloc_id();
-                    SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx0, base, c2]);
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, base, start, align]);
                     let c_buf = get_const_u32(&mut b, &mut u32_consts, di_ as u32);
                     begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
-                    let (_then_l, merge_l) = open_selection(&mut b, inb);
-                    // the entire format is written, missing VGPRs as zero (:1034-1046)
+                    let (then_l, merge_l) = open_selection(&mut b, inb);
+                    let mut store_label = then_l;
+                    let mut packed_word = c0;
+                    // the entire format is written, missing VGPRs as zero (spirvEmitterMemory.cpp:1034-1046)
                     for k in 0..info.count {
-                        let v = values.get(k as usize).map_or(c0, |&v| get(v, &val_map));
-                        let idx = if k == 0 {
-                            idx0
+                        let comp = k as usize;
+                        let v = encode_store_component(
+                            &mut b,
+                            &mut u32_consts,
+                            &info,
+                            comp,
+                            values.get(comp).map_or(c0, |&v| get(v, &val_map)),
+                            ty_u32,
+                            ty_i32,
+                            ty_f32,
+                            ty_bool,
+                            glsl_ext,
+                            &get_const_u32,
+                        );
+                        if info.packed {
+                            // packed bitfield: every component inserts into the one format dword
+                            // (spirvEmitterMemory.cpp:1050-1058), stored whole at the end (:1069-1072)
+                            let c_off = get_const_u32(&mut b, &mut u32_consts, info.bit_offset[comp]);
+                            let c_bits = get_const_u32(&mut b, &mut u32_consts, info.bits[comp]);
+                            let ins = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_INSERT, &[ty_u32, ins, packed_word, v, c_off, c_bits]);
+                            packed_word = ins;
+                            continue;
+                        }
+                        // FormattedComponentAddress (spirvEmitterMemory.cpp:928-943): components advance
+                        // sequentially from the aligned base
+                        let byte_off = info.bit_offset[comp] / 8;
+                        let addr = if byte_off == 0 {
+                            base
                         } else {
-                            let ck = get_const_u32(&mut b, &mut u32_consts, k);
+                            let c_off = get_const_u32(&mut b, &mut u32_consts, byte_off);
                             let x = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, x, idx0, ck]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::I_ADD, &[ty_u32, x, base, c_off]);
                             x
                         };
-                        // raw dwords: each its own bounds check (the formatted span was checked whole)
-                        let inner = if raw {
-                            let ok = b.alloc_id();
-                            SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, ok, idx, len]);
-                            Some(open_selection(&mut b, ok).1)
-                        } else {
-                            None
-                        };
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, addr, c2]);
+                        let bits = info.bits[comp];
+                        if bits == 32 {
+                            // a whole dword: one store, each its own bounds check for raw
+                            let inner = if raw {
+                                let ok = b.alloc_id();
+                                SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, ok, idx, len]);
+                                Some(open_selection(&mut b, ok).1)
+                            } else {
+                                None
+                            };
+                            let ptr = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, idx]);
+                            SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, v]);
+                            if let Some(m) = inner {
+                                close_selection(&mut b, m);
+                            }
+                            continue;
+                        }
+                        // StoreSubwordInBounds: shift/mask within the dword, then a compare-exchange
+                        // merge because neighboring lanes share the dword and out-of-range atomics
+                        // are undefined (spirvEmitterMemory.cpp:658-692, AtomicUpdate
+                        // spirvEmitterInternal.h:736-776)
+                        let c3 = get_const_u32(&mut b, &mut u32_consts, 3);
+                        let in_dword = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, in_dword, addr, c3]);
+                        let sh = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, sh, in_dword, c3]);
+                        let c_maskbits = get_const_u32(&mut b, &mut u32_consts, (1u32 << bits) - 1);
+                        let mask = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, mask, c_maskbits, sh]);
+                        let dv = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, dv, v, c_maskbits]);
+                        let val = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_LEFT_LOGICAL, &[ty_u32, val, dv, sh]);
                         let ptr = b.alloc_id();
                         SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, idx]);
-                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, v]);
-                        if let Some(m) = inner {
-                            close_selection(&mut b, m);
-                        }
+                        let init = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_LOAD, &[ty_u32, init, ptr, c1, c0]);
+                        let (header, body, cont, cas_merge) = (b.alloc_id(), b.alloc_id(), b.alloc_id(), b.alloc_id());
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[header]);
+                        let (old_v, res) = (b.alloc_id(), b.alloc_id());
+                        SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_u32, old_v, init, store_label, res, cont]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LOOP_MERGE, &[cas_merge, cont, 0]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[body]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[body]);
+                        let nmask = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::NOT, &[ty_u32, nmask, mask]);
+                        let keep = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, keep, old_v, nmask]);
+                        let next = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_OR, &[ty_u32, next, keep, val]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::ATOMIC_COMPARE_EXCHANGE, &[ty_u32, res, ptr, c1, c0, c0, next, old_v]);
+                        let done = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::I_EQUAL, &[ty_bool, done, res, old_v]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH_CONDITIONAL, &[done, cas_merge, cont]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[cont]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::BRANCH, &[header]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::LABEL, &[cas_merge]);
+                        // EmitAtomicMemoryBarrier for a buffer (spirvEmitterMemoryHelpers.cpp:829-842)
+                        let fsem = get_const_u32(&mut b, &mut u32_consts, 0x48);
+                        SpirvBuilder::emit_into(&mut b.functions, op::MEMORY_BARRIER, &[c1, fsem]);
+                        store_label = cas_merge;
+                    }
+                    if info.packed {
+                        // the assembled format dword is stored whole at the first component's
+                        // index (spirvEmitterMemory.cpp:1069-1072)
+                        let idx = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SHIFT_RIGHT_LOGICAL, &[ty_u32, idx, base, c2]);
+                        let ptr = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::ACCESS_CHAIN, &[ty_ptr_ssbo_u32, ptr, var, c_buf, c0, idx]);
+                        SpirvBuilder::emit_into(&mut b.functions, op::STORE, &[ptr, packed_word]);
                     }
                     close_selection(&mut b, merge_l);
                     cur_label = merge_l;
@@ -3884,6 +3982,98 @@ fn normalize_format_component(
         }
         _ => raw,
     }
+}
+
+/// EncodeFormattedStoreComponent (spirvEmitterMemoryHelpers.cpp:670-739) for stores whose data is
+/// 32 bits per component (D16 stores never reach `BufferStoreFormat`): unsigned integer and
+/// 32-bit float pass through, signed integers clamp to the component width, normalized and scaled
+/// components run the reference's float conversion chain.
+#[allow(clippy::too_many_arguments)]
+fn encode_store_component(
+    b: &mut SpirvBuilder,
+    consts: &mut HashMap<u32, u32>,
+    info: &FmtInfo,
+    component: usize,
+    data: u32,
+    ty_u32: u32,
+    ty_i32: u32,
+    ty_f32: u32,
+    ty_bool: u32,
+    glsl_ext: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    let bits = info.bits[component];
+    let kind = info.kind;
+    let un = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x]);
+        id
+    };
+    let bin = |b: &mut SpirvBuilder, opc: u16, ty: u32, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, opc, &[ty, id, x, y]);
+        id
+    };
+    let ext = |b: &mut SpirvBuilder, num: u32, ty: u32, xs: &[u32]| {
+        let id = b.alloc_id();
+        let mut args = vec![ty, id, glsl_ext, num];
+        args.extend_from_slice(xs);
+        SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &args);
+        id
+    };
+    let f32c = |b: &mut SpirvBuilder, consts: &mut HashMap<u32, u32>, v: f32| {
+        let u = get_const_u32(b, consts, v.to_bits());
+        un(b, op::BITCAST, ty_f32, u)
+    };
+    if kind == 1 && bits < 32 {
+        // signed integer: clamp to [-2^(bits-1), 2^(bits-1)-1], then mask (spirvEmitterMemoryHelpers.cpp:690-696)
+        let maximum = (1u32 << (bits - 1)) - 1;
+        let di = un(b, op::BITCAST, ty_i32, data);
+        let lo_c = get_const_u32(b, consts, !maximum);
+        let lo = un(b, op::BITCAST, ty_i32, lo_c);
+        let hi_c = get_const_u32(b, consts, maximum);
+        let hi = un(b, op::BITCAST, ty_i32, hi_c);
+        let smax = ext(b, glsl::S_MAX, ty_i32, &[di, lo]);
+        let clamped = ext(b, glsl::S_MIN, ty_i32, &[smax, hi]);
+        let u = un(b, op::BITCAST, ty_u32, clamped);
+        let mask_c = get_const_u32(b, consts, (1u32 << bits) - 1);
+        return bin(b, op::BITWISE_AND, ty_u32, u, mask_c);
+    }
+    if (2..=5).contains(&kind) {
+        // unorm / snorm / uscaled / sscaled: NaN becomes zero, clamp, scale and round for the
+        // normalized kinds (spirvEmitterMemoryHelpers.cpp:697-735)
+        let is_signed = bits != 2 && matches!(kind, 3 | 5);
+        let max_u = (1u32 << (bits - is_signed as u32)) - 1;
+        let max_value = max_u as f32;
+        let lower = if matches!(kind, 2 | 4) {
+            if is_signed { -max_value - 1.0 } else { 0.0 }
+        } else {
+            if is_signed { -1.0 } else { 0.0 }
+        };
+        let upper = if matches!(kind, 2 | 3) { 1.0 } else { max_value };
+        let fv_bits = un(b, op::BITCAST, ty_f32, data);
+        let isnan = un(b, op::IS_NAN, ty_bool, fv_bits);
+        let zero = f32c(b, consts, 0.0);
+        let sel = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_f32, sel, isnan, zero, fv_bits]);
+        let lo_c = f32c(b, consts, lower);
+        let hi_c = f32c(b, consts, upper);
+        let clamped = ext(b, glsl::F_CLAMP, ty_f32, &[sel, lo_c, hi_c]);
+        let mut out = clamped;
+        if matches!(kind, 2 | 3) {
+            let m = f32c(b, consts, max_value);
+            out = bin(b, op::F_MUL, ty_f32, out, m);
+            out = ext(b, glsl::ROUND_EVEN, ty_f32, &[out]);
+        }
+        let conv = un(
+            b,
+            if is_signed { op::CONVERT_F_TO_S } else { op::CONVERT_F_TO_U },
+            if is_signed { ty_i32 } else { ty_u32 },
+            out,
+        );
+        return if is_signed { un(b, op::BITCAST, ty_u32, conv) } else { conv };
+    }
+    data
 }
 
 /// Starts a structured selection on `cond`: returns (then label, merge label); the caller emits
