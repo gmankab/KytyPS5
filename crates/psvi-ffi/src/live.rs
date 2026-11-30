@@ -2472,7 +2472,10 @@ impl<'s> LiveRender<'s> {
             let id = sb.module.module_id.ok_or("no module id")?;
             match self.calls.state.get(&id) {
                 Some(CallState::Ready) => {}
-                Some(CallState::Pending) => pending = true,
+                Some(CallState::Pending) => {
+                    pending = true;
+                    self.calls.promote(id);
+                }
                 Some(CallState::Failed(e)) => {
                     self.calls.stats.ops_failed += 1;
                     return Err(e.clone());
@@ -2626,6 +2629,10 @@ impl<'s> LiveRender<'s> {
     /// call-program and served live modules ([`StoreFacts::extra`]), then resolve's module
     /// records (live-emitted modules, then the store). A module without a record stays unknown.
     fn learn_module_facts(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
+        // Facts of finished emissions and of call programs loaded from the side file.
+        for (id, f) in self.calls.poll() {
+            self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+        }
         let extra = &self.facts.extra;
         let programs = self.resolve.programs();
         self.renderer.lower.note_module_facts(seg, w, |id| {
@@ -4236,6 +4243,20 @@ impl RenderSide for LiveRender<'_> {
                 b[0], b[1], b[2], b[3], s[0], s[1], s[2]
             )
         };
+        let line = {
+            // Cumulative: call programs across runs (side file beside the store).
+            let c = &self.calls.stats;
+            format!(
+                "{line} | callprog loaded={} rejected={} prewarmed={} prewarm_failed={} emitted_live={} persisted={} failed={}",
+                c.loaded,
+                c.load_rejected,
+                c.prewarmed,
+                c.prewarm_failed,
+                c.emitted_live,
+                self.calls.persisted(),
+                c.failed
+            )
+        };
         let line = match self.pipes.persist {
             // Cumulative: the prewarm of the listed pipelines, new ones listed, cache saves.
             Some(p) => {
@@ -4630,6 +4651,30 @@ pub fn with_live<R>(
             });
         let mut calls = crate::callprog::CallPrograms::new(emit_threads, translator);
         calls.dump = Some(rc.out.join("callprog"));
+        // Call programs across runs: the side file beside the store, keyed by its stamp
+        // (PSVI_CALLPROG_PERSIST=0: off).
+        let persist_calls = rc.call_programs
+            && cfg!(feature = "call-link-emit")
+            && std::env::var("PSVI_CALLPROG_PERSIST").ok().as_deref() != Some("0");
+        match (persist_calls, store_file.parent(), programs.store_stamp) {
+            (true, Some(dir), Some(stamp)) => {
+                let path = psvi_compile::callpersist::path(dir, stamp);
+                let (keys, warning) = calls.load(&path, stamp);
+                let marked = keys.iter().filter(|k| programs.preclassify_call(k)).count();
+                if let Some(w) = warning {
+                    log.line(&format!("PSVI-RENDER: warning: {w}"));
+                }
+                log.line(&format!(
+                    "PSVI-RENDER: call programs across runs: {}: {} loaded ({} rejected), {} keys marked, prewarm queued",
+                    path.display(),
+                    calls.stats.loaded,
+                    calls.stats.load_rejected,
+                    marked
+                ));
+            }
+            (true, _, None) => log.line("PSVI-RENDER: call programs across runs: off (the store has no stamp)"),
+            _ => log.line("PSVI-RENDER: call programs across runs: off"),
+        }
         let service = Arc::new(Service::new(
             compiler,
             ServiceConfig {

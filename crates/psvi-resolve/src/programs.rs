@@ -1041,6 +1041,11 @@ impl Programs {
             .then(|| self.live.program(key_hash, 0, key, input, self.profile))
     }
 
+    /// [`crate::live::Live::preclassify_call`] when live translation is on (`false` otherwise).
+    pub fn preclassify_call(&self, key: &ProgramKey) -> bool {
+        self.live_translate && self.live.preclassify_call(key)
+    }
+
     /// The module of a known program under a specialization for which FindModule found no
     /// compiled module (the reference compiles one then): a stored module with the key
     /// formula's id when the push-data start fits, else a module emitted live from the

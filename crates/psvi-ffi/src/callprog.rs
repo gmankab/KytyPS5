@@ -18,10 +18,20 @@
 //! ([`CallPrograms::serve_live`]). A check of a large module takes seconds; on the frame path a
 //! few of them in one frame stopped the renderer long enough for the title's GPU watchdog to end
 //! it.
+//!
+//! Across runs (`psvi_compile::callpersist`): every call program emitted here is appended to a
+//! side file beside the store (keyed by the store's stamp) by a writer thread. At the next start
+//! [`CallPrograms::load`] reads it: each module's binding facts are known at once (the renderer
+//! bounds a refused op's page-table writes with them), its program key is marked as a call
+//! program for resolve (no classification on the translator pool), and its check (the module id
+//! formula over the stored function code, then `spirv-val` when [`CallPrograms::dump`] is set)
+//! is queued on the emission workers behind every live request (prewarm). Once checked, the
+//! module is `Ready` exactly like one emitted in this run; an op that sees it still queued moves
+//! its check to the front.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use psvi_compile::service::SafeLaneReason;
@@ -77,11 +87,57 @@ enum Job {
     Emit(Box<EmitJob>, Option<std::path::PathBuf>),
     /// Check a module resolve translated live (already emitted) in the directory.
     Validate(Box<Emitted>, std::path::PathBuf),
+    /// Check a call program an earlier run emitted (side file): the id formula over its
+    /// function code, then `spirv-val` (when set).
+    Prewarm(Box<psvi_compile::callpersist::CallRecord>, Option<std::path::PathBuf>),
+}
+
+/// Where a finished job came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A call program emitted in this run.
+    Emitted,
+    /// A module resolve translated live, checked.
+    Live,
+    /// A call program from the side file, checked.
+    Prewarm,
 }
 
 impl Job {
+    fn id(&self) -> u64 {
+        match self {
+            Job::Emit(j, _) => j.id,
+            Job::Validate(e, _) => e.id,
+            Job::Prewarm(r, _) => r.id(),
+        }
+    }
+
     fn run(self) -> Emitted {
         match self {
+            Job::Prewarm(r, dump) => {
+                let t = Instant::now();
+                let r = *r;
+                let id = r.id();
+                let result = check_record(&r).and_then(|()| match &dump {
+                    Some(dir) => validate_spirv(dir, id, &r.spirv),
+                    None => Ok(()),
+                });
+                let psvi_compile::callpersist::CallRecord {
+                    request,
+                    function_code,
+                    facts,
+                    bind,
+                    spirv,
+                } = r;
+                Emitted {
+                    id,
+                    result: result.map(|()| (bind, (Arc::new(spirv), facts))),
+                    ns: t.elapsed().as_nanos() as u64,
+                    request: Arc::new(request),
+                    function_code: Some(function_code),
+                    origin: Origin::Prewarm,
+                }
+            }
             Job::Emit(job, dump) => {
                 let t = Instant::now();
                 let request = Arc::new(TranslateRequest {
@@ -105,6 +161,8 @@ impl Job {
                     result,
                     ns: t.elapsed().as_nanos() as u64,
                     request,
+                    function_code: Some(job.function_code),
+                    origin: Origin::Emitted,
                 }
             }
             Job::Validate(e, dir) => {
@@ -118,9 +176,61 @@ impl Job {
                     result,
                     ns: t.elapsed().as_nanos() as u64,
                     request,
+                    function_code: None,
+                    origin: Origin::Live,
                 }
             }
         }
+    }
+}
+
+/// The module id formula over a stored call program's key, push start, specialization and
+/// function code must give the record's id (a record is never trusted by its own word).
+#[cfg(feature = "call-link-emit")]
+fn check_record(r: &psvi_compile::callpersist::CallRecord) -> Result<(), String> {
+    if !r.consistent() {
+        return Err("stored call program inconsistent".into());
+    }
+    let q = &r.request;
+    let id = q
+        .key
+        .module_id_with_code(q.window.0, &q.specialization, &r.function_code)
+        .map_err(|e| format!("module id: {e}"))?;
+    if id != q.module_id {
+        return Err(format!(
+            "stored call program: formula gives {id:016x}, record {:016x}",
+            q.module_id
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "call-link-emit"))]
+fn check_record(_r: &psvi_compile::callpersist::CallRecord) -> Result<(), String> {
+    Err("call programs need feature call-link-emit".into())
+}
+
+/// The workers' queue: live requests first, prewarm checks behind them.
+#[derive(Default)]
+struct Queue {
+    high: VecDeque<Job>,
+    low: VecDeque<Job>,
+    closed: bool,
+}
+
+type SharedQueue = Arc<(Mutex<Queue>, Condvar)>;
+
+fn next_job(q: &SharedQueue) -> Option<Job> {
+    let (m, cv) = &**q;
+    let mut g = m.lock().ok()?;
+    loop {
+        if let Some(j) = g.high.pop_front().or_else(|| g.low.pop_front()) {
+            return Some(j);
+        }
+        if g.closed {
+            return None;
+        }
+        g = cv.wait(g).ok()?;
     }
 }
 
@@ -130,6 +240,9 @@ pub struct Emitted {
     pub result: Result<(BindFacts, LiveSpirv), String>,
     pub ns: u64,
     pub request: Arc<TranslateRequest>,
+    /// The linked function code of a call program (what the side file keeps).
+    pub function_code: Option<Vec<u32>>,
+    pub origin: Origin,
 }
 
 /// What the renderer knows about a call-program module.
@@ -153,13 +266,26 @@ pub struct CallStats {
     pub ops_pending: u64,
     pub ops_failed: u64,
     pub ops_ready: u64,
+    /// Side file: call programs read at start, rejected there (inconsistent records), checked
+    /// by the prewarm and ready, prewarm checks failed, emitted in this run.
+    pub loaded: u64,
+    pub load_rejected: u64,
+    pub prewarmed: u64,
+    pub prewarm_failed: u64,
+    pub emitted_live: u64,
     pub examples: Vec<String>,
 }
 
 /// Emission workers, module states and the shared tables the store compiler and the renderer
 /// read.
 pub struct CallPrograms {
-    tx: Option<mpsc::Sender<Job>>,
+    queue: SharedQueue,
+    /// Prewarm checks still in the low queue (an op that needs one moves it forward).
+    low_ids: HashSet<u64>,
+    /// Binding facts of loaded modules, handed to the renderer by the next [`Self::poll`].
+    early_facts: Vec<(u64, BindFacts)>,
+    /// The side file's writer (`None`: persistence off).
+    writer: Option<psvi_compile::callpersist::Writer>,
     rx: mpsc::Receiver<Emitted>,
     workers: Vec<std::thread::JoinHandle<()>>,
     pub state: HashMap<u64, CallState>,
@@ -197,23 +323,15 @@ fn validate_spirv(dir: &std::path::Path, id: u64, words: &[u32]) -> Result<(), S
 
 impl CallPrograms {
     pub fn new(threads: usize, translator: CallTranslator) -> Self {
-        let (tx, jobs) = mpsc::channel::<Job>();
+        let queue: SharedQueue = Arc::default();
         let (done, rx) = mpsc::channel::<Emitted>();
-        let jobs = Arc::new(Mutex::new(jobs));
         let workers = (0..threads.max(1))
             .map(|i| {
-                let (jobs, done) = (Arc::clone(&jobs), done.clone());
+                let (q, done) = (Arc::clone(&queue), done.clone());
                 std::thread::Builder::new()
                     .name(format!("psvi-callemit{i}"))
                     .spawn(move || {
-                        loop {
-                            let job = match jobs.lock() {
-                                Ok(g) => match g.recv() {
-                                    Ok(j) => j,
-                                    Err(_) => return,
-                                },
-                                Err(_) => return,
-                            };
+                        while let Some(job) = next_job(&q) {
                             if done.send(job.run()).is_err() {
                                 return;
                             }
@@ -223,8 +341,17 @@ impl CallPrograms {
             })
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
+        if workers.is_empty() {
+            // No worker: every queued job fails at once (as a closed channel did).
+            if let Ok(mut g) = queue.0.lock() {
+                g.closed = true;
+            }
+        }
         Self {
-            tx: Some(tx),
+            queue,
+            low_ids: HashSet::new(),
+            early_facts: Vec::new(),
+            writer: None,
             rx,
             workers,
             state: HashMap::new(),
@@ -244,21 +371,120 @@ impl CallPrograms {
     }
 
     fn queue(&mut self, id: u64, job: Job) {
+        self.push(id, job, false);
+    }
+
+    fn push(&mut self, id: u64, job: Job, low: bool) {
         self.state.insert(id, CallState::Pending);
-        if self.tx.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
+        let (m, cv) = &*self.queue;
+        let ok = match m.lock() {
+            Ok(mut g) if !g.closed => {
+                if low {
+                    g.low.push_back(job);
+                } else {
+                    g.high.push_back(job);
+                }
+                true
+            }
+            _ => false,
+        };
+        if ok {
+            if low {
+                self.low_ids.insert(id);
+            }
+            cv.notify_one();
+        } else {
             self.state
                 .insert(id, CallState::Failed("emission workers gone".into()));
         }
     }
 
+    /// An op needs this module now: its prewarm check (if still queued) moves to the front.
+    pub fn promote(&mut self, id: u64) {
+        if !self.low_ids.remove(&id) {
+            return;
+        }
+        if let Ok(mut g) = self.queue.0.lock()
+            && let Some(i) = g.low.iter().position(|j| j.id() == id)
+            && let Some(j) = g.low.remove(i)
+        {
+            g.high.push_front(j);
+        }
+    }
+
+    /// Starts the side file at `path` (persistence on): reads it, hands every consistent call
+    /// program to the prewarm (low priority) and its binding facts to the next [`Self::poll`],
+    /// and starts the writer that appends what this run emits. Returns the program keys of the
+    /// loaded modules (for resolve: `Programs::preclassify_call`) and a warning (an ignored
+    /// file, a cut tail, a file that cannot be written).
+    pub fn load(
+        &mut self,
+        path: &std::path::Path,
+        stamp: u64,
+    ) -> (Vec<psvi_shader::ProgramKey>, Option<String>) {
+        use psvi_compile::callpersist as cp;
+        let loaded = cp::read(path, stamp);
+        let mut warning = loaded.warning.clone();
+        match cp::Writer::start(path, stamp, &loaded) {
+            Ok(w) => self.writer = Some(w),
+            Err(e) => {
+                warning = Some(format!(
+                    "{}call-program file {} not writable: {e}",
+                    warning.map(|w| format!("{w}; ")).unwrap_or_default(),
+                    path.display()
+                ));
+            }
+        }
+        self.stats.load_rejected += loaded.rejected;
+        let mut keys = Vec::new();
+        for r in loaded.entries {
+            let id = r.id();
+            if self.state.contains_key(&id) {
+                continue;
+            }
+            self.stats.loaded += 1;
+            keys.push(r.request.key.clone());
+            self.early_facts.push((id, r.bind.clone()));
+            let dump = self.dump.clone();
+            self.push(id, Job::Prewarm(Box::new(r), dump), true);
+        }
+        (keys, warning)
+    }
+
+    /// Records appended to the side file so far.
+    pub fn persisted(&self) -> u64 {
+        self.writer.as_ref().map_or(0, |w| {
+            w.stats.written.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Finished emissions: (module id, binding facts) of the new ready modules.
     pub fn poll(&mut self) -> Vec<(u64, BindFacts)> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.early_facts);
         while let Ok(e) = self.rx.try_recv() {
             self.stats.emit_ns += e.ns;
+            if e.origin == Origin::Prewarm {
+                self.low_ids.remove(&e.id);
+            }
             match e.result {
                 Ok((facts, spirv)) => {
                     self.stats.emitted += 1;
+                    match e.origin {
+                        Origin::Emitted => self.stats.emitted_live += 1,
+                        Origin::Prewarm => self.stats.prewarmed += 1,
+                        Origin::Live => {}
+                    }
+                    if e.origin == Origin::Emitted
+                        && let (Some(w), Some(code)) = (&self.writer, &e.function_code)
+                    {
+                        w.offer(psvi_compile::callpersist::CallRecord {
+                            request: (*e.request).clone(),
+                            function_code: code.clone(),
+                            facts: spirv.1.clone(),
+                            bind: facts.clone(),
+                            spirv: spirv.0.as_ref().clone(),
+                        });
+                    }
                     if let Ok(mut g) = self.translator.modules.lock() {
                         g.insert(e.id, spirv);
                     }
@@ -267,6 +493,15 @@ impl CallPrograms {
                     }
                     self.state.insert(e.id, CallState::Ready);
                     out.push((e.id, facts));
+                }
+                Err(why) if e.origin == Origin::Prewarm => {
+                    // A stored module that fails its check is forgotten: the op's first sight
+                    // emits it as in a run without the file.
+                    self.stats.prewarm_failed += 1;
+                    if self.stats.examples.len() < 12 {
+                        self.stats.examples.push(format!("{:016x}: prewarm: {why}", e.id));
+                    }
+                    self.state.remove(&e.id);
                 }
                 Err(why) => {
                     self.stats.failed += 1;
@@ -327,6 +562,8 @@ impl CallPrograms {
                 result: Ok((facts.clone(), spirv.clone())),
                 ns: 0,
                 request: Arc::clone(request),
+                function_code: None,
+                origin: Origin::Live,
             };
             let dir = dir.clone();
             self.stats.jobs += 1;
@@ -363,7 +600,12 @@ pub const LIVE_PENDING: &str = "module being checked (spirv-val)";
 
 impl Drop for CallPrograms {
     fn drop(&mut self) {
-        self.tx = None;
+        if let Ok(mut g) = self.queue.0.lock() {
+            g.closed = true;
+            // Prewarm checks nobody waits for are dropped; live work still finishes.
+            g.low.clear();
+        }
+        self.queue.1.notify_all();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -522,6 +764,8 @@ mod tests {
         };
         Emitted {
             id,
+            function_code: None,
+            origin: Origin::Live,
             result: Ok((BindFacts::default(), (Arc::new(words), facts))),
             ns: 0,
             request: Arc::new(TranslateRequest {
@@ -565,6 +809,77 @@ mod tests {
         assert!(ready.is_empty(), "a module that fails the check is never handed out");
         assert!(matches!(calls.state.get(&id), Some(CallState::Failed(_))));
         assert!(calls.translator.modules.lock().unwrap().get(&id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn stored(id: u64, key: psvi_shader::ProgramKey, code: Vec<u32>, spec: Vec<u8>) -> psvi_compile::callpersist::CallRecord {
+        let mut e = checked(id, vec![0x0723_0203, 0x0001_0600, 0, 64, 0]);
+        let Ok((mut bind, (spirv, facts))) = e.result else { unreachable!() };
+        bind.module_id = id;
+        bind.has_address_writes = false;
+        let mut request = Arc::get_mut(&mut e.request).unwrap().clone();
+        request.key = key;
+        request.specialization = spec;
+        request.window = (2, 18);
+        psvi_compile::callpersist::CallRecord {
+            request,
+            function_code: code,
+            facts,
+            bind,
+            spirv: spirv.as_ref().clone(),
+        }
+    }
+
+    /// A call program from the side file: its facts are known at once, it becomes Ready after
+    /// the prewarm check without any emission, and the translator hook and the request table
+    /// serve it; a record whose id the formula does not give is forgotten (emitted live later).
+    #[test]
+    fn loaded_call_program_is_ready_without_emission() {
+        let key = psvi_shader::ProgramKey {
+            stage: 5,
+            user_data_count: 16,
+            hash: 0x1111_2222_3333_4444,
+            static_state: vec![0; 4],
+        };
+        let (code, spec) = (vec![0xbf81_0000u32; 8], Vec::new());
+        let id = match key.module_id_with_code(2, &spec, &code) { Ok(id) => id, Err(e) => {
+            eprintln!("skipped: module id formula unavailable: {e}");
+            return;
+        }};
+        let dir = std::env::temp_dir().join(format!("psvi-callprog-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = psvi_compile::callpersist::path(&dir, 9);
+        let good = stored(id, key.clone(), code.clone(), spec.clone());
+        let bad = stored(id ^ 1, key.clone(), code, spec);
+        {
+            let w = psvi_compile::callpersist::Writer::start(&path, 9, &Default::default()).unwrap();
+            w.offer(good);
+            w.offer(bad);
+        }
+        let mut calls = CallPrograms::new(1, CallTranslator::default());
+        let (keys, warning) = calls.load(&path, 9);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(calls.stats.loaded, 2);
+        // Facts before any check: the renderer bounds a refused op's page-table writes with them.
+        let mut facts: HashMap<u64, BindFacts> = calls.poll().into_iter().collect();
+        assert_eq!(facts.get(&id).map(|f| f.has_address_writes), Some(false));
+        let t = Instant::now();
+        while calls.state.values().any(|s| matches!(s, CallState::Pending)) {
+            assert!(t.elapsed().as_secs() < 30, "prewarm never finished");
+            facts.extend(calls.poll());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(calls.state.get(&id), Some(CallState::Ready)));
+        assert!(!calls.state.contains_key(&(id ^ 1)), "a record the formula refutes is forgotten");
+        assert_eq!((calls.stats.jobs, calls.stats.emitted_live, calls.stats.prewarmed), (0, 0, 1));
+        assert_eq!(calls.stats.prewarm_failed, 1);
+        assert!(calls.translator.modules.lock().unwrap().contains_key(&id));
+        assert!(calls.requests.lock().unwrap().contains_key(&id));
+        // Nothing loaded is appended again.
+        drop(calls);
+        assert_eq!(psvi_compile::callpersist::read(&path, 9).entries.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -18,6 +18,8 @@
 mod sync;
 
 #[cfg(not(loom))]
+pub mod callpersist;
+#[cfg(not(loom))]
 pub mod facts;
 #[cfg(not(loom))]
 pub mod persist;

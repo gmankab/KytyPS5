@@ -337,6 +337,29 @@ impl Live {
         Arc::clone(&self.counters)
     }
 
+    /// Marks `key` as a program with GPU-selected calls without translating it (a call program
+    /// an earlier run emitted, from the side file beside the store): the first stage with this
+    /// key goes to the call linker at once instead of waiting for its classification on the
+    /// translator pool. A key already known is left as it is; `false` then. A key that is not
+    /// a call program after all fails its link (no program), as an unknown key would.
+    pub fn preclassify_call(&self, key: &ProgramKey) -> bool {
+        let lp = Arc::new(LiveProgram {
+            key: key.clone(),
+            kind: OnceLock::new(),
+            fast: OnceLock::new(),
+            queued: AtomicBool::new(true),
+        });
+        let _ = lp.kind.set(LiveKind::Call);
+        let mut g = write(&self.programs);
+        match g.entry((key.packed_hash(), 0)) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(lp);
+                true
+            }
+        }
+    }
+
     /// The live program of this key, classified and translated on first use (by the calling
     /// thread, concurrent callers of the same key wait for it; background mode: by the
     /// translator pool, the program is pending until then). `input` builds the translation
@@ -723,4 +746,33 @@ fn emit(
         },
         formula == Some(info.module_id),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key marked as a call program (side file) is answered as one at once: no translation
+    /// input is built and nothing is queued; a known key is left as it is.
+    #[test]
+    fn preclassified_call_needs_no_translation() {
+        let live = Live::default();
+        let key = ProgramKey {
+            stage: 5,
+            user_data_count: 16,
+            hash: 0xabcd,
+            static_state: vec![1, 2],
+        };
+        assert!(live.preclassify_call(&key));
+        assert!(!live.preclassify_call(&key));
+        let lp = live.program(
+            key.packed_hash(),
+            0,
+            || unreachable!("the key is known"),
+            || unreachable!("no translation input for a marked call program"),
+            HostProfile::default(),
+        );
+        assert!(lp.is_call() && !lp.is_pending());
+        assert_eq!(live.stats().programs, 0);
+    }
 }
