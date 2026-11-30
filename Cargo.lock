@@ -470,6 +470,7 @@ name = "psvi-compile"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "postcard",
  "psvi-pipeline",
  "psvi-shader",
  "serde",

@@ -207,6 +207,22 @@ impl StoreCompiler {
         self.index.contains_key(&id)
     }
 
+    /// Whether every module `req` needs is in the store (a later run can build it without the
+    /// frame that asked for it; translate inputs are not needed then).
+    #[must_use]
+    pub fn rebuildable(&self, req: &PipelineRequest) -> bool {
+        match req {
+            PipelineRequest::Compute { module_id, .. } => self.has_module(*module_id),
+            PipelineRequest::Graphics { key, .. } => {
+                key.stage_ids.iter().any(|&id| id != 0)
+                    && key
+                        .stage_ids
+                        .iter()
+                        .all(|&id| id == 0 || self.has_module(id))
+            }
+        }
+    }
+
     fn module(
         &self,
         id: u64,
@@ -369,5 +385,15 @@ impl Compiler for StoreCompiler {
 
     fn has_fast_mode(&self) -> bool {
         true
+    }
+}
+
+impl crate::persist::Persisted for StoreCompiler {
+    fn rebuildable(&self, req: &PipelineRequest) -> bool {
+        StoreCompiler::rebuildable(self, req)
+    }
+
+    fn persist_driver_cache(&self) -> Result<u64, String> {
+        self.save_driver_cache()
     }
 }
