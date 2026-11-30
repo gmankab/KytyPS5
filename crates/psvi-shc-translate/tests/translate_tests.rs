@@ -864,3 +864,41 @@ fn constant_compares_emit_const_masks() {
     let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
     assert!(!ops.iter().any(|o| matches!(o, IrOp::CmpEq(_, _) | IrOp::CmpLtU(_, _) | IrOp::CmpLtS(_, _))), "constant compares read nothing");
 }
+
+/// DS_WRITE_B8_D16_HI stores the source register's high half like the B16 form.
+#[test]
+fn ds_write_b8_d16_hi_uses_high_half() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Ds;
+        i.dst = vgpr(10);
+        i.src0 = vgpr(1);
+        i.src1 = vgpr(2);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![inst(Opcode::DsWriteB8D16Hi, 0), end],
+        decoded_words: 4,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0xd8, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    // the high-half shift and the byte-preserving atomic pair
+    assert!(ops.iter().any(|o| matches!(o, IrOp::LShr(_, _))), "no high-half shift");
+    let atomics = ops.iter().filter(|o| matches!(o, IrOp::SharedAtomic { .. })).count();
+    assert_eq!(atomics, 2, "clear+set atomic pair");
+}
