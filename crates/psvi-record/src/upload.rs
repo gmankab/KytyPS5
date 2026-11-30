@@ -90,8 +90,12 @@ pub struct ArenaStats {
     /// Guest bindings served by an existing extent.
     pub shared: u64,
     /// Bindings whose canonical ranges are not contiguous (aliased memory showing pages of
-    /// several homes): kept at their guest addresses, not coherent with the homes.
+    /// several homes): kept at their guest addresses, made coherent with the homes by copies
+    /// (homes into the binding before the op, a written binding back into its homes after).
     pub alias_split: u64,
+    /// Bytes of those coherence copies: homes into alias-split bindings, and back.
+    pub alias_sync_in_bytes: u64,
+    pub alias_sync_out_bytes: u64,
     /// Extents grown in place (merges without a copy of the largest extent).
     pub grown_in_place: u64,
     /// Extents retired while ops of the open unit were prepared (hazard for page-table readers
@@ -148,6 +152,9 @@ pub struct Arena {
     scratch: Vec<(u64, u64)>,
     /// Undo record of the op being prepared ([`Self::begin_op`]).
     journal: Option<Box<Journal>>,
+    /// Alias-split bindings made since [`Self::take_split_writebacks`]: (guest address,
+    /// bytes, written by the op).
+    split_bound: Vec<(u64, u64, bool)>,
     /// Ranges [`Self::reserve_union`] left unmapped because the extent region had no room and
     /// a transient extent would have filled the frame region past 7/8, and their bytes
     /// (cumulative; the ops binding them map them, or are refused, on their own).
@@ -167,6 +174,7 @@ struct Journal {
     extents: usize,
     pending: usize,
     gpu_copies: usize,
+    split_bound: usize,
     retiring: usize,
     pnext: u64,
     full: bool,
@@ -300,6 +308,7 @@ impl Arena {
         self.flushed = 0;
         self.frame += 1;
         self.gpu_copies.clear();
+        self.split_bound.clear();
         if !self.persistent() || self.full {
             if !self.live.is_empty() {
                 self.generation += 1;
@@ -406,6 +415,7 @@ impl Arena {
             extents: self.extents.len(),
             pending: self.pending.len(),
             gpu_copies: self.gpu_copies.len(),
+            split_bound: self.split_bound.len(),
             retiring: self.retiring.len(),
             pnext: self.pnext,
             full: self.full,
@@ -445,6 +455,7 @@ impl Arena {
         }
         self.pending.truncate(j.pending);
         self.gpu_copies.truncate(j.gpu_copies);
+        self.split_bound.truncate(j.split_bound);
         self.retiring.truncate(j.retiring);
         self.pnext = j.pnext;
         if let Some(f) = j.free {
@@ -660,7 +671,7 @@ impl Arena {
             Some(c) => c,
             None => {
                 self.stats.alias_split += 1;
-                address
+                return self.guest_split(address, n, read);
             }
         };
         if let Some(i) = self.containing(key, n) {
@@ -670,6 +681,118 @@ impl Arena {
         }
         let e = self.create(key, n, read);
         (e.off + (key - e.lo), n, false)
+    }
+
+    /// The pieces of alias-split guest `[address, address + n)` whose home is elsewhere:
+    /// (offset in the range, home address, bytes).
+    fn split_homes(&self, address: u64, n: u64) -> Vec<(u64, u64, u64)> {
+        let mut pieces = Vec::new();
+        if let Some(m) = &self.aliases {
+            m.canonical(address, n, &mut pieces);
+        }
+        let mut out = Vec::new();
+        let mut g = 0u64;
+        for (h, l) in pieces {
+            if address.checked_add(g) != Some(h) {
+                out.push((g, h, l));
+            }
+            g += l;
+        }
+        out
+    }
+
+    /// Arena offset of canonical `[c, c + n)` when one live extent holds it.
+    fn held(&self, c: u64, n: u64) -> Option<u64> {
+        self.containing(c, n).map(|i| {
+            let e = &self.extents[i as usize];
+            e.off + (c - e.lo)
+        })
+    }
+
+    /// [`Self::guest`] of a range whose canonical form is split over several homes. The
+    /// binding needs contiguous bytes, so its extent is keyed by the guest address; the
+    /// pieces shown from homes elsewhere are a second copy of those bytes. The homes get
+    /// extents of their own (every other binding of the same bytes uses them, and the page
+    /// table maps the pages there), and the second copy is refreshed from them before the op
+    /// (queue-ordered copies). A binding the op writes is copied back into the homes after the
+    /// op ([`Self::split_written`], [`Self::take_split_writebacks`]). Without this an op
+    /// writing an alias-split range and a later op reading the same bytes through a binding
+    /// of one home saw two different copies (the reader got the guest memory's old bytes).
+    fn guest_split(
+        &mut self,
+        address: u64,
+        n: u64,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    ) -> (u64, u64, bool) {
+        let homes = self.split_homes(address, n);
+        // Homes first: the binding's own extent, made after them, takes over any home that
+        // overlaps its key range (keys agree there: a home address shows itself).
+        for &(_, h, l) in &homes {
+            self.guest(h, l, read);
+        }
+        let (off, shared) = match self.held(address, n) {
+            Some(o) => {
+                self.stats.shared += 1;
+                (o, true)
+            }
+            None => {
+                let e = self.create(address, n, read);
+                (e.off + (address - e.lo), false)
+            }
+        };
+        for &(g, h, l) in &homes {
+            if let Some(src) = self.held(h, l)
+                && src != off + g
+            {
+                self.gpu_copies.push(ArenaCopy {
+                    src,
+                    dst: off + g,
+                    len: l,
+                });
+                self.stats.alias_sync_in_bytes += l;
+            }
+        }
+        self.split_bound.push((address, n, false));
+        (off, n, shared)
+    }
+
+    /// The op being prepared writes through its binding of guest `[address, ..)`: when that
+    /// binding was alias-split, its bytes go back into their homes after the op.
+    pub fn split_written(&mut self, address: u64) {
+        for b in self.split_bound.iter_mut().filter(|b| b.0 == address) {
+            b.2 = true;
+        }
+    }
+
+    /// The copies that bring the alias-split bindings the op wrote back into their homes
+    /// (queue-ordered, after the op), clearing the record of the op's alias-split bindings.
+    /// Call once per op after it was prepared; a refused op's copies are dropped by the caller.
+    pub fn take_split_writebacks(&mut self) -> Vec<ArenaCopy> {
+        let bound = std::mem::take(&mut self.split_bound);
+        let mut out = Vec::new();
+        let mut done: Vec<(u64, u64)> = Vec::new();
+        for (address, n, written) in bound {
+            if !written || done.contains(&(address, n)) {
+                continue;
+            }
+            done.push((address, n));
+            let Some(off) = self.held(address, n) else {
+                continue;
+            };
+            for (g, h, l) in self.split_homes(address, n) {
+                if let Some(dst) = self.held(h, l)
+                    && dst != off + g
+                {
+                    out.push(ArenaCopy {
+                        src: off + g,
+                        dst,
+                        len: l,
+                    });
+                    self.stats.alias_sync_out_bytes += l;
+                }
+            }
+        }
+        out
     }
 
     /// Creates the extent over `[c, c + n)` merged with every extent it overlaps.
@@ -1066,6 +1189,8 @@ impl Arena {
         mut read: impl FnMut(u64, &mut [u8]) -> bool,
     ) -> (usize, u64) {
         ranges.sort_unstable();
+        // Ranges mapped ahead are no op's bindings: nothing of them is written back.
+        let split_mark = self.split_bound.len();
         let mut merged: Vec<(u64, u64)> = Vec::new();
         for &(a, n) in ranges.iter() {
             if a == 0 || n == 0 {
@@ -1107,6 +1232,7 @@ impl Arena {
                 bytes += n;
             }
         }
+        self.split_bound.truncate(split_mark);
         (made, bytes)
     }
 
@@ -1329,6 +1455,76 @@ mod tests {
         let (o, _, _) = a.guest(0x2000_0000, 2 * G, &mut mem);
         assert_eq!(a.take_stats().alias_split, 1);
         assert_eq!(a.find_guest(0x2000_0000, 2 * G), Some(o));
+    }
+
+    /// Two homes (0x0800_0000, 0x1000_0000) shown contiguously at 0x2000_0000: the
+    /// alias-split binding's extent and the homes' extents are kept coherent by queue-ordered
+    /// copies (gold-1d pass 34: op 2106 wrote an alias-split vertex range, op 2257 read one
+    /// home of it and got the guest memory's zeros).
+    #[test]
+    fn alias_split_bindings_copy_from_and_back_to_their_homes() {
+        let m = AliasMap::from_mappings([
+            PhysMapping {
+                va: 0x1000_0000,
+                len: G,
+                phys: 0x10_0000,
+            },
+            PhysMapping {
+                va: 0x0800_0000,
+                len: G,
+                phys: 0x90_0000,
+            },
+            PhysMapping {
+                va: 0x2000_0000,
+                len: G,
+                phys: 0x10_0000,
+            },
+            PhysMapping {
+                va: 0x2000_0000 + G,
+                len: G,
+                phys: 0x90_0000,
+            },
+        ]);
+        let mut a = Arena::with_regions(256, 64 * G, 1 << 20);
+        a.set_aliases(Some(Arc::new(m)));
+        // A home already on the GPU (an op may have written it).
+        let (h1, _, _) = a.guest(0x1000_0000, G, &mut mem);
+        assert!(a.take_gpu_copies().is_empty());
+        let (o, _, _) = a.guest(0x2000_0000, 2 * G, &mut mem);
+        // The other home got its own extent; both are copied into the binding before the op.
+        let h2 = a.find_guest(0x0800_0000, G).expect("second home mapped");
+        let mut c = a.take_gpu_copies();
+        c.sort_by_key(|c| c.dst);
+        assert_eq!(
+            c,
+            vec![
+                ArenaCopy { src: h1, dst: o, len: G },
+                ArenaCopy { src: h2, dst: o + G, len: G },
+            ]
+        );
+        // Read only: nothing goes back.
+        assert!(a.take_split_writebacks().is_empty());
+        // Written: both pieces go back after the op.
+        a.guest(0x2000_0000, 2 * G, &mut mem);
+        a.split_written(0x2000_0000);
+        let mut w = a.take_split_writebacks();
+        w.sort_by_key(|c| c.src);
+        assert_eq!(
+            w,
+            vec![
+                ArenaCopy { src: o, dst: h1, len: G },
+                ArenaCopy { src: o + G, dst: h2, len: G },
+            ]
+        );
+        assert!(a.take_split_writebacks().is_empty());
+        // A reader of one home reads the home's extent (where the write-back lands).
+        assert_eq!(a.find_guest(0x1000_0000, 0x3000), Some(h1));
+        // Ranges mapped ahead are no op's bindings.
+        a.guest(0x2000_0000, 2 * G, &mut mem);
+        let _ = a.take_split_writebacks();
+        a.reserve_union(&mut [(0x2000_0000, 2 * G)], |_, n| n, mem);
+        a.split_written(0x2000_0000);
+        assert!(a.take_split_writebacks().is_empty());
     }
 
     #[test]

@@ -376,6 +376,10 @@ pub fn stage_descs_with_options(
         // (granules not yet on the GPU are read from guest memory, unreadable ones are zero).
         // `size` is clamped to readable memory already (binding_size).
         let (off, _backed, _) = arena.guest(bb.range.address, size, &mut |a, o| mem.read(a, o));
+        if b.flags & buffer_flags::WRITTEN != 0 {
+            // An alias-split binding the op writes goes back into its homes after the op.
+            arena.split_written(bb.range.address);
+        }
         // An unaligned guest base binds at the aligned offset below it; the shader adds the
         // remainder from its memory-offset byte, and both the descriptor range and the size word
         // carry the exact `size + adj` (descriptors.cpp:150 NativeStorageBuffer / RebindBuffers).

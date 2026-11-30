@@ -2562,9 +2562,14 @@ impl Lowering {
         }
         // Copies the op's bindings caused (retired copies moved over) go before it either way.
         self.queue_arena_copies();
+        // Alias-split bindings the op writes: back into their homes after it (a refused op
+        // wrote nothing).
+        let split_backs = self.arena.take_split_writebacks();
         match r {
             Ok(p) => {
                 self.preps.push(p);
+                let pos = self.preps.len();
+                self.arena_copies.extend(split_backs.into_iter().map(|c| (pos, c)));
                 self.stats.prepared += 1;
                 // A host that drops the op after all (rollback, pipeline not ready) refuses it
                 // with [`Self::refuse_host`], which taints these writes again.
