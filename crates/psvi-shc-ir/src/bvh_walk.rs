@@ -1,7 +1,9 @@
 // GPL-2.0-only. BVH walk recognition (analysis only, nothing is rewritten).
 //
 // A guest ray walk is an ordinary shader loop around IMAGE_BVH_INTERSECT_RAY /
-// IMAGE_BVH64_INTERSECT_RAY (`IrOp::BvhIntersectRay`): each iteration intersects the ray with one
+// IMAGE_BVH64_INTERSECT_RAY (`IrOp::BvhIntersectRay`) or IMAGE_BVH8_INTERSECT_RAY
+// (`IrOp::Bvh8IntersectRay`, whose node is an offset from a 64-bit base and which also rewrites
+// the ray registers for an instance node, Memory.cpp:918-938): each iteration intersects the ray with one
 // node and the next node pointer comes from that result, either directly (the child pointers the
 // instruction returns, `bvh_intersect` in spirvEmitterBvh.cpp:245-353) or through a short stack
 // the loop pushes the children to and pops the next node from (LDS, DS_BVH_STACK_PUSH8_POP1, or
@@ -12,9 +14,9 @@
 // narrower forms).
 //
 // Loops are natural loops of the IR CFG (back edges to a dominating header). Data slices follow
-// value operands only: the EXEC/lane condition of `Select` is not followed, because every VALU
-// register write is `Select(exec, new, old)` (Translate.cpp:325-338) and following the mask would
-// tie every loop value to every compare.
+// value operands only: the EXEC/lane condition of `Select` (and the EXEC operand of a BVH8
+// intersect) is not followed, because every VALU register write is `Select(exec, new, old)`
+// (Translate.cpp:325-338) and following the mask would tie every loop value to every compare.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -45,7 +47,9 @@ pub enum InputClass {
     LoopCarried,
 }
 
-/// Ray inputs of one intersect (each the worst class of its components).
+/// Ray inputs of one intersect (each the worst class of its components). BVH8 has no inverse
+/// direction operand (the intersection derives it from the direction), so its `inv_dir` is the
+/// class of `dir`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RayInputs {
     pub extent: InputClass,
@@ -99,8 +103,6 @@ impl WalkLoop {
 /// Why an intersect is not in a recognised walk loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotWalkReason {
-    /// IMAGE_BVH8_INTERSECT_RAY: its operand layout and outputs are not modelled by the IR op.
-    Bvh8NotModelled,
     /// The intersect is not inside any loop.
     NotInLoop,
     /// The node pointer does not depend on any value a surrounding loop carries.
@@ -113,7 +115,6 @@ pub enum NotWalkReason {
 impl fmt::Display for NotWalkReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Bvh8NotModelled => "BVH8 operand layout not modelled",
             Self::NotInLoop => "not in a loop",
             Self::NodeNotLoopCarried => "node pointer not loop-carried",
             Self::NoNodeRecurrence => "node pointer not fed by an intersect result",
@@ -219,14 +220,54 @@ struct Ctx<'a> {
     loops: Vec<Loop>,
 }
 
-/// Value operands, without the condition of a `Select` (see the module comment).
+/// Value operands, without the condition of a `Select` or the EXEC of a BVH8 intersect (see the
+/// module comment).
 fn data_operands(op: &IrOp, mut f: impl FnMut(ValueId)) {
     match op {
         IrOp::Select { if_true, if_false, .. } => {
             f(*if_true);
             f(*if_false);
         }
+        IrOp::Bvh8IntersectRay { exec, .. } => op.for_each_operand(|v| {
+            if v != *exec {
+                f(v);
+            }
+        }),
         _ => op.for_each_operand(f),
+    }
+}
+
+/// The inputs of an intersect the walk analysis classifies.
+struct IntersectInputs {
+    /// Values the next node comes through: the node pointer (4-wide), or the node and the
+    /// 64-bit base (BVH8).
+    node: Vec<ValueId>,
+    extent: ValueId,
+    origin: [ValueId; 3],
+    dir: [ValueId; 3],
+    inv_dir: [ValueId; 3],
+    is_bvh8: bool,
+}
+
+fn intersect_inputs(op: &IrOp) -> Option<IntersectInputs> {
+    match *op {
+        IrOp::BvhIntersectRay { node_ptr_lo, node_ptr_hi, ray_extent, ray_origin, ray_dir, ray_inv_dir } => Some(IntersectInputs {
+            node: vec![node_ptr_lo, node_ptr_hi],
+            extent: ray_extent,
+            origin: ray_origin,
+            dir: ray_dir,
+            inv_dir: ray_inv_dir,
+            is_bvh8: false,
+        }),
+        IrOp::Bvh8IntersectRay { base, extent, origin, dir, node, .. } => Some(IntersectInputs {
+            node: vec![node, base[0], base[1]],
+            extent,
+            origin,
+            dir,
+            inv_dir: dir,
+            is_bvh8: true,
+        }),
+        _ => None,
     }
 }
 
@@ -427,7 +468,7 @@ impl<'a> Ctx<'a> {
         l.body
             .iter()
             .flat_map(|&bi| self.ir.blocks[bi].insts.iter())
-            .filter(|i| matches!(i.op, IrOp::BvhIntersectRay { .. }))
+            .filter(|i| intersect_inputs(&i.op).is_some())
             .map(|i| i.id)
             .collect()
     }
@@ -521,7 +562,7 @@ impl<'a> Ctx<'a> {
             }
             for &(bi, inst) in self.users.get(&v).map(Vec::as_slice).unwrap_or(&[]) {
                 if v == result {
-                    if let IrOp::ExtractElement { index, .. } = inst.op {
+                    if let IrOp::ExtractElement { index, .. } | IrOp::Bvh8Extract { index, .. } = inst.op {
                         channels |= 1u32 << index.min(31);
                     }
                 }
@@ -549,19 +590,16 @@ impl<'a> Ctx<'a> {
     }
 
     fn site(&self, bi: usize, inst: &IrInst) -> WalkStatus {
-        let IrOp::BvhIntersectRay { node_ptr_lo, node_ptr_hi, ray_extent, ray_origin, ray_dir, ray_inv_dir, is_bvh8 } = &inst.op else {
+        let Some(input) = intersect_inputs(&inst.op) else {
             return WalkStatus::NotRecognised(NotWalkReason::NotInLoop);
         };
-        if *is_bvh8 {
-            return WalkStatus::NotRecognised(NotWalkReason::Bvh8NotModelled);
-        }
         let around: Vec<&Loop> = self.loops.iter().filter(|l| l.body.contains(&bi)).collect();
         if around.is_empty() {
             return WalkStatus::NotRecognised(NotWalkReason::NotInLoop);
         }
         let mut node_carried = false;
         for (steps, l) in around.iter().enumerate() {
-            let (_, node_phis, _) = self.slice(l, &[*node_ptr_lo, *node_ptr_hi]);
+            let (_, node_phis, _) = self.slice(l, &input.node);
             if node_phis.is_empty() {
                 continue;
             }
@@ -580,10 +618,10 @@ impl<'a> Ctx<'a> {
                 recurrence,
                 stack: feed.stack,
                 ray: RayInputs {
-                    extent: self.class_of(l, *ray_extent),
-                    origin: self.worst(l, ray_origin),
-                    dir: self.worst(l, ray_dir),
-                    inv_dir: self.worst(l, ray_inv_dir),
+                    extent: self.class_of(l, input.extent),
+                    origin: self.worst(l, &input.origin),
+                    dir: self.worst(l, &input.dir),
+                    inv_dir: self.worst(l, &input.inv_dir),
                 },
                 hit_channels,
                 hit_state_phis,
@@ -600,8 +638,8 @@ pub fn analyze_bvh_walks(ir: &IrProgram) -> BvhWalkReport {
     let mut sites = Vec::new();
     for (bi, b) in ir.blocks.iter().enumerate() {
         for inst in &b.insts {
-            if let IrOp::BvhIntersectRay { is_bvh8, .. } = inst.op {
-                sites.push(IntersectSite { value: inst.id, block: b.id, is_bvh8, status: ctx.site(bi, inst) });
+            if let Some(input) = intersect_inputs(&inst.op) {
+                sites.push(IntersectSite { value: inst.id, block: b.id, is_bvh8: input.is_bvh8, status: ctx.site(bi, inst) });
             }
         }
     }

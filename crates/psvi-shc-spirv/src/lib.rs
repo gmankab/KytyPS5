@@ -451,7 +451,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
             IrOp::ImageGather4 { .. } => Some("image operation: gather4 (results not verified against the reference without a GPU)"),
             IrOp::ImageQuerySize { .. } => Some("image operation: query size (results not verified against the reference without a GPU)"),
             IrOp::ImageQueryLod { .. } => Some("image operation: query lod (results not verified against the reference without a GPU)"),
-            IrOp::BvhIntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
+            IrOp::BvhIntersectRay { .. } | IrOp::Bvh8IntersectRay { .. } | IrOp::DsBvhStackPushPop { .. } => Some("BVH operation"),
             // SHC7: our read-first-lane carries no EXEC; with halves the lower half's first
             // active host invocation is taken (the reference: first lane of the combined EXEC
             // ballot, EmitReadFirstLane spirvEmitterFlow.cpp:933-937)
@@ -1612,6 +1612,8 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
         }
         // (label before the selection, then-label, merge label) of an open PredBegin
         let mut pred_open: Option<(u32, u32, u32)> = None;
+        // IMAGE_BVH8 result struct type and its null constant, declared on first use
+        let mut ty_bvh8: Option<(u32, u32)> = None;
         let mut pred_inner: Option<(ValueId, psvi_shc_ir::IrType)> = None;
         let mut loop_merge_done = false;
 
@@ -5529,6 +5531,81 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                         );
                         id
                     }
+                }
+                IrOp::Bvh8IntersectRay { origin, dir, node, exec, .. } => {
+                    // EmitBvh8Intersect (spirvEmitterTrinityBvh.cpp:488-505): lanes outside EXEC
+                    // get the null result, the others the shared intersection function. That
+                    // function (node fetch, box/triangle/instance tests and the child sort,
+                    // :16-465) is not emitted here: every lane gets the reference's result for a
+                    // node it cannot fetch (:369-376; dwords 0-9 ~0, a triangle node's slots a
+                    // miss at t = +inf, the ray passed through, not an instance), so guest walk
+                    // loops end. The module carries the "BVH operation" gap.
+                    let (ty_res, null_res) = match ty_bvh8 {
+                        Some(t) => t,
+                        None => {
+                            // TypeBvh8Result (:5-11): {uvec4, uvec4, uvec4, uvec4, uint}
+                            let t = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.types_globals, op::TYPE_STRUCT, &[t, ty_v4u32, ty_v4u32, ty_v4u32, ty_v4u32, ty_u32]);
+                            let null = b.alloc_id();
+                            SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_NULL, &[t, null]);
+                            ty_bvh8 = Some((t, null));
+                            (t, null)
+                        }
+                    };
+                    begin_loop_body(&mut b, block, &block_labels, &mut loop_merge_done, &mut cur_label);
+                    let pre = cur_label;
+                    let (then_l, merge_l) = open_selection(&mut b, get(*exec, &val_map));
+                    let all_ones = get_const_u32(&mut b, &mut u32_consts, u32::MAX);
+                    let c7 = get_const_u32(&mut b, &mut u32_consts, 7);
+                    let kind = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITWISE_AND, &[ty_u32, kind, get(*node, &val_map), c7]);
+                    let triangle = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::U_LESS_THAN, &[ty_bool, triangle, kind, c2]);
+                    // per triangle slot: t = +inf, 1.0, ~0, 0; other nodes ~0 (invalid[], :369-375)
+                    let mut slot = [0u32; 3];
+                    for (s, x) in slot.iter_mut().zip([0x7f80_0000u32, 0x3f80_0000, 0]) {
+                        let x = get_const_u32(&mut b, &mut u32_consts, x);
+                        *s = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_u32, *s, triangle, x, all_ones]);
+                    }
+                    let [t, one, zero] = slot;
+                    let o = origin.map(|v| get(v, &val_map));
+                    let d = dir.map(|v| get(v, &val_map));
+                    let mut groups = [0u32; 4];
+                    for (id, g) in groups.iter_mut().zip([
+                        [t, one, all_ones, zero],
+                        [t, one, all_ones, zero],
+                        [all_ones, all_ones, o[0], o[1]],
+                        [o[2], d[0], d[1], d[2]],
+                    ]) {
+                        *id = b.alloc_id();
+                        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, *id, g[0], g[1], g[2], g[3]]);
+                    }
+                    // Result (:84-90): the four groups and the instance flag 0
+                    let value = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_res, value, groups[0], groups[1], groups[2], groups[3], c0]);
+                    close_selection(&mut b, merge_l);
+                    let r = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::PHI, &[ty_res, r, value, then_l, null_res, pre]);
+                    cur_label = merge_l;
+                    r
+                }
+                IrOp::Bvh8Extract { result, index } => {
+                    // EmitBvh8Extract (spirvEmitterTrinityBvh.cpp:475-486): dword i is member i/4,
+                    // component i%4; dword 16 is member 4
+                    let index = u32::from(*index);
+                    if index > 16 {
+                        return Err(SafeReason::SpirvEmit("invalid BVH8 result component".into()));
+                    }
+                    let id = b.alloc_id();
+                    let mut ops = vec![ty_u32, id, get(*result, &val_map)];
+                    if index == 16 {
+                        ops.push(4);
+                    } else {
+                        ops.extend([index / 4, index % 4]);
+                    }
+                    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &ops);
+                    id
                 }
                 IrOp::DsBvhStackPushPop {
                     addr,

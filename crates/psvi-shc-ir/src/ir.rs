@@ -694,7 +694,6 @@ pub enum IrOp {
         ray_origin: [ValueId; 3],
         ray_dir: [ValueId; 3],
         ray_inv_dir: [ValueId; 3],
-        is_bvh8: bool,
     },
     /// IMAGE_BVH8_INTERSECT_RAY (op 0xe5, `Bvh8Intersect`, Memory.cpp:918-938): the T# dwords,
     /// and the 11 ray address dwords (MakeImageAddress, Memory.cpp:277-299; 10 NSA addresses,

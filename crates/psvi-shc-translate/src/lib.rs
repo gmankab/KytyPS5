@@ -294,6 +294,10 @@ pub fn translate_program_with_state(
                 if inst.opcode == Opcode::VMovreldB32 && inst.dst.kind == OperandKind::Vgpr {
                     vg.extend(inst.dst.reg..vector_limit.max(inst.dst.reg + 1));
                 }
+                // IMAGE_BVH8 also writes the origin and direction registers (Memory.cpp:931-937)
+                if inst.opcode == Opcode::ImageBvh8IntersectRay {
+                    vg.extend(bvh8_ray_registers(inst));
+                }
             }
             (sg, vg)
         })
@@ -7431,28 +7435,88 @@ impl Translator<'_> {
                 }
                 Ok(())
             }
-            Opcode::ImageBvhIntersectRay | Opcode::ImageBvh8IntersectRay => {
+            Opcode::ImageBvh8IntersectRay => {
+                // IMAGE_BVH8 (Memory.cpp:918-938): the reference marks the program as using
+                // device memory (ShaderInfoCollection.cpp:526).
+                self.ir.resources.device_address_access = self
+                    .ir
+                    .resources
+                    .device_address_access
+                    .merge(DeviceAddressAccess::ReadOnly);
+                // Address dword i (0..=10): NSA address i-1 for i in 1..=10 when encoded (BVH8
+                // uses 10 NSA addresses, the decoder spreads origin, direction and node over
+                // 3..=9; Memory.cpp:285-286, ImageOps.cpp:440-450), else vaddr + i.
+                let nsa = inst.image_nsa_dwords != 0;
+                let addr = |i: u32| -> u32 {
+                    if nsa && i != 0 && i <= 10 {
+                        inst.image_nsa_addr[i as usize - 1]
+                    } else {
+                        inst.src0.reg + i
+                    }
+                };
+                // previous destination values, read before anything is written (:919-921)
+                let previous: Vec<ValueId> = (0..10).map(|i| self.read_vgpr(inst.dst.reg + i)).collect();
+                // ConstructU32x4(src1, 4): the T# dwords
+                let descriptor = [0u32, 1, 2, 3].map(|i| self.read_u32(&Operand { reg: inst.src1.reg + i, ..inst.src1 }));
+                let a: Vec<ValueId> = (0..11).map(|i| self.read_vgpr(addr(i))).collect();
+                let exec = self.exec;
+                let result = self.ir.emit(
+                    bb,
+                    IrType::Bvh8Result,
+                    Uniformity::Varying,
+                    IrOp::Bvh8IntersectRay {
+                        descriptor,
+                        base: [a[0], a[1]],
+                        extent: a[2],
+                        mask: a[3],
+                        origin: [a[4], a[5], a[6]],
+                        dir: [a[7], a[8], a[9]],
+                        node: a[10],
+                        exec,
+                    },
+                );
+                let get = |t: &mut Self, index: u8| t.emit_u32(IrOp::Bvh8Extract { result, index });
+                let flag = get(self, 16);
+                let zero = self.const_u32(0);
+                let instance = self.emit_bool(IrOp::CmpNe(flag, zero));
+                for i in 0..10u32 {
+                    let mut value = get(self, i as u8);
+                    // an instance node keeps the previous dwords 0, 1, 4, 5, 8, 9 (:927-930)
+                    if matches!(i, 0 | 1 | 4 | 5 | 8 | 9) {
+                        value = self.emit_u32(IrOp::Select { cond: instance, if_true: previous[i as usize], if_false: value });
+                    }
+                    self.set_vgpr(inst.dst.reg + i, value);
+                }
+                // an instance node rewrites the ray (object space) in its own registers; the
+                // other nodes leave them as they are (:931-937)
+                for (i, reg) in (0u8..).zip(bvh8_ray_registers(inst)) {
+                    let ray = get(self, 10 + i);
+                    let old = self.read_vgpr(reg);
+                    let value = self.emit_u32(IrOp::Select { cond: instance, if_true: ray, if_false: old });
+                    self.set_vgpr(reg, value);
+                }
+                Ok(())
+            }
+            Opcode::ImageBvhIntersectRay => {
                 self.ir.resources.device_address_access = self
                     .ir
                     .resources
                     .device_address_access
                     .merge(DeviceAddressAccess::ReadOnly);
                 let base_v = inst.src0.reg;
-                let is_bvh8 = inst.opcode == Opcode::ImageBvh8IntersectRay;
                 // Address dword i: NSA byte i-1 when encoded, else vaddr + i (MakeImageAddress,
                 // Memory.cpp:277-299). The node pointer takes `components - 10` words (1 for
                 // op 0xe6, 2 for 0xe7; Memory.cpp:952-955); a 1-word node is zero-extended and
-                // the ray follows the node words (spirvEmitterBvh.cpp:358-373). BVH8 keeps the
-                // earlier fixed layout (its own translation is not modelled here).
+                // the ray follows the node words (spirvEmitterBvh.cpp:358-373).
                 let nsa = (inst.image_nsa_dwords as usize * 4).min(inst.image_nsa_addr.len());
                 let addr = |i: u32| -> u32 {
-                    if !is_bvh8 && i != 0 && (i as usize - 1) < nsa {
+                    if i != 0 && (i as usize - 1) < nsa {
                         inst.image_nsa_addr[i as usize - 1]
                     } else {
                         base_v + i
                     }
                 };
-                let node_words = if is_bvh8 { 2 } else { inst.image_address_components.saturating_sub(10).clamp(1, 2) };
+                let node_words = inst.image_address_components.saturating_sub(10).clamp(1, 2);
                 let node_ptr_lo = self.read_vgpr(addr(0));
                 let node_ptr_hi = if node_words == 2 {
                     self.read_vgpr(addr(1))
@@ -7487,7 +7551,6 @@ impl Translator<'_> {
                         ray_origin,
                         ray_dir,
                         ray_inv_dir,
-                        is_bvh8,
                     },
                 );
                 for ch in 0..4u8 {
@@ -8072,6 +8135,12 @@ impl Translator<'_> {
     }
 }
 
+
+/// The origin and direction registers IMAGE_BVH8_INTERSECT_RAY rewrites for an instance node:
+/// NSA addresses 3..=8 (spread by the decoder), else vaddr + 4..=9 (Memory.cpp:931-933).
+fn bvh8_ray_registers(inst: &Instruction) -> [u32; 6] {
+    std::array::from_fn(|i| if inst.image_nsa_dwords != 0 { inst.image_nsa_addr[3 + i] } else { inst.src0.reg + 4 + i as u32 })
+}
 
 /// Registers an instruction may write at its destination (an over-approximation used to find
 /// the registers a loop body writes).

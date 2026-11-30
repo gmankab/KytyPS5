@@ -692,7 +692,6 @@ fn v0_bda_bvh_uses_inline_page_table_and_all_ones_missing() {
             ray_origin: [zf, zf, zf],
             ray_dir: [zf, zf, zf],
             ray_inv_dir: [zf, zf, zf],
-            is_bvh8: false,
         },
     );
     let c0 = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ExtractElement { composite: bvh, index: 0 });

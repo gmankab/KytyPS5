@@ -50,7 +50,7 @@ fn ray(ir: &mut IrProgram, b: BlockId) -> Ray {
     Ray { extent: k(0x4000_0000), origin: [k(1), k(2), k(3)], dir: [k(4), k(5), k(6)], inv: [k(7), k(8), k(9)] }
 }
 
-fn bvh(ir: &mut IrProgram, b: BlockId, node: ValueId, r: &Ray, is_bvh8: bool) -> ValueId {
+fn bvh(ir: &mut IrProgram, b: BlockId, node: ValueId, r: &Ray) -> ValueId {
     let hi = c(ir, b, 0);
     v(
         ir,
@@ -63,7 +63,6 @@ fn bvh(ir: &mut IrProgram, b: BlockId, node: ValueId, r: &Ray, is_bvh8: bool) ->
             ray_origin: r.origin,
             ray_dir: r.dir,
             ray_inv_dir: r.inv,
-            is_bvh8,
         },
     )
 }
@@ -101,7 +100,7 @@ fn direct_walk_with_exec_select_and_hit_state() {
     let node = phi(&mut ir, b1);
     let t = phi(&mut ir, b1);
     r.extent = t; // the closest hit so far bounds the ray
-    let x = bvh(&mut ir, b2, node, &r, false);
+    let x = bvh(&mut ir, b2, node, &r);
     let child = ext(&mut ir, b2, x, 0);
     let hit_t = ext(&mut ir, b2, x, 1);
     let lane = v(&mut ir, b2, IrType::Bool, IrOp::ConstBool(true));
@@ -138,7 +137,7 @@ fn stack_walk(kind: Recurrence) -> WalkStatus {
     let zero = c(&mut ir, b0, 0);
     let node = phi(&mut ir, b1);
     let sp = phi(&mut ir, b1);
-    let x = bvh(&mut ir, b2, node, &r, false);
+    let x = bvh(&mut ir, b2, node, &r);
     let c0 = ext(&mut ir, b2, x, 0);
     let c1 = ext(&mut ir, b2, x, 1);
     let popped = match kind {
@@ -204,7 +203,7 @@ fn nested(inner_carries: bool) -> (IrProgram, WalkStatus, [BlockId; 6]) {
     if inner_carries {
         let node = phi(&mut ir, b2);
         let blas_root = v(&mut ir, b1, IrType::U32, IrOp::IAdd(root, instance));
-        let x = bvh(&mut ir, b3, node, &r, false);
+        let x = bvh(&mut ir, b3, node, &r);
         let child = ext(&mut ir, b3, x, 0);
         let more = ne_null(&mut ir, b3, child);
         term(&mut ir, b3, cond_br(more, b2, b4));
@@ -213,7 +212,7 @@ fn nested(inner_carries: bool) -> (IrProgram, WalkStatus, [BlockId; 6]) {
         let tries2 = v(&mut ir, b3, IrType::U32, IrOp::IAdd(tries, one));
         set_phi(&mut ir, tries, &[(b1, zero), (b3, tries2)]);
     } else {
-        let x = bvh(&mut ir, b3, outer_node, &r, false);
+        let x = bvh(&mut ir, b3, outer_node, &r);
         let tries2 = v(&mut ir, b3, IrType::U32, IrOp::IAdd(tries, one));
         let again = v(&mut ir, b3, IrType::Bool, IrOp::CmpLtU(tries2, one));
         term(&mut ir, b3, cond_br(again, b2, b4));
@@ -258,7 +257,7 @@ fn counter_loop_is_not_a_walk() {
     let six = c(&mut ir, b1, 6);
     let off = v(&mut ir, b1, IrType::U32, IrOp::Shl(i, six));
     let node = v(&mut ir, b1, IrType::U32, IrOp::IAdd(root, off));
-    let x = bvh(&mut ir, b2, node, &r, false);
+    let x = bvh(&mut ir, b2, node, &r);
     let child = ext(&mut ir, b2, x, 0);
     let hit = ne_null(&mut ir, b2, child);
     let one = c(&mut ir, b2, 1);
@@ -284,7 +283,7 @@ fn invariant_node_in_loop_is_not_a_walk() {
     let zero = c(&mut ir, b0, 0);
     let node = phi(&mut ir, b1);
     let i = phi(&mut ir, b1);
-    let x = bvh(&mut ir, b2, node, &r, false);
+    let x = bvh(&mut ir, b2, node, &r);
     let child = ext(&mut ir, b2, x, 0);
     let lane = ne_null(&mut ir, b2, child);
     let same = v(&mut ir, b2, IrType::U32, IrOp::Select { cond: lane, if_true: node, if_false: node });
@@ -307,7 +306,7 @@ fn carried_ray_is_reported() {
     let ox = phi(&mut ir, b1);
     let first_x = r.origin[0];
     r.origin[0] = ox;
-    let x = bvh(&mut ir, b2, node, &r, false);
+    let x = bvh(&mut ir, b2, node, &r);
     let child = ext(&mut ir, b2, x, 0);
     let ox2 = v(&mut ir, b2, IrType::U32, IrOp::IAdd(ox, child));
     let more = ne_null(&mut ir, b2, child);
@@ -327,7 +326,7 @@ fn intersect_outside_a_loop() {
     let b0 = ir.add_block();
     let r = ray(&mut ir, b0);
     let root = c(&mut ir, b0, 0x25);
-    bvh(&mut ir, b0, root, &r, false);
+    bvh(&mut ir, b0, root, &r);
     assert_eq!(only(&ir), WalkStatus::NotRecognised(NotWalkReason::NotInLoop));
 }
 
