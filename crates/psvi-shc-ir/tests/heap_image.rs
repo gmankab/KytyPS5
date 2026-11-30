@@ -28,7 +28,8 @@ fn heap_program() -> (IrProgram, psvi_shc_ir::types::ValueId) {
         b,
         IrType::Vec4F32,
         Uniformity::Varying,
-        IrOp::ImageSample { image, sampler, coords: vec![half, half], lod: None, bias: None, dref: None, offset: None, grad: vec![] },
+        IrOp::ImageSample { image, sampler, coords: vec![half, half], lod: None, bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,},
     );
     ir.key_sources.insert(v.0, (Some(KeySource { dynamic: soffset, immediate: 0x40, buffer_table: true }), None));
     // the specialization: image 0 is a heap root (mapping at flattened-SRT word 7); images 1 and

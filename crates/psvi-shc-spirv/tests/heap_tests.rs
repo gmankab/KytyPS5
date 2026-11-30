@@ -271,7 +271,8 @@ fn build_example_heap_ir(two_kinds: bool, mapping_offset: u32, constant_key: Opt
             dref: None,
             offset: None,
             grad: vec![],
-        },
+        
+                clamp: None,},
     );
     if constant_key.is_some() {
         ir.image_keys.insert(v.0, soffset);
@@ -490,7 +491,8 @@ fn non_heap_module_has_no_psb_and_is_deterministic() {
             dref: None,
             offset: None,
             grad: vec![],
-        },
+        
+                clamp: None,},
     );
     ir.specialization = Some(Specialization {
         buffers: vec![],
@@ -575,7 +577,8 @@ fn heap_lower_all_ops_one_and_two_kinds() {
                 dref: None,
                 offset: None,
                 grad: vec![],
-            },
+            
+                clamp: None,},
         );
         let v_load = ir.emit(
             b,
@@ -595,7 +598,8 @@ fn heap_lower_all_ops_one_and_two_kinds() {
                 dref: None,
                 offset: None,
                 lod: None,
-            },
+            
+                horizontal: false,},
         );
         let v_qsize = ir.emit(
             b,

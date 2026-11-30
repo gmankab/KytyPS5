@@ -261,7 +261,8 @@ fn finite_sampler_descriptors_merge_into_root_and_literal_leaves() {
             bj,
             IrType::Vec4F32,
             Uniformity::Varying,
-            IrOp::ImageSample { image, sampler: s, coords: vec![half], lod: None, bias: None, dref: None, offset: None, grad: vec![] },
+            IrOp::ImageSample { image, sampler: s, coords: vec![half], lod: None, bias: None, dref: None, offset: None, grad: vec![],
+                clamp: None,},
         );
     };
     sample(&mut prog, s1);

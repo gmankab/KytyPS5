@@ -538,6 +538,10 @@ pub enum IrOp {
         offset: Option<ValueId>,
         #[serde(default)]
         grad: Vec<ValueId>,
+        /// the `_cl` clamp operand: a lower bound for the computed LOD
+        /// (spirvEmitterImage.cpp:1264-1269)
+        #[serde(default)]
+        clamp: Option<ValueId>,
     },
     ImageQuerySize { image: ImageId, lod: ValueId },
     ImageGather4 {
@@ -551,6 +555,10 @@ pub enum IrOp {
         offset: Option<ValueId>,
         #[serde(default)]
         lod: Option<ValueId>,
+        /// horizontal gather: four constant x offsets (-1..2, 0) replace the texel offset,
+        /// and a 1D image's rows are not remapped (spirvEmitterImage.cpp:1209-1240)
+        #[serde(default)]
+        horizontal: bool,
     },
     ImageQueryLod {
         image: ImageId,
