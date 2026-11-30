@@ -1,7 +1,7 @@
 // GPL-2.0-only. SALU tables: eight independent instructions per program (s0..s15 inputs, results
 // in s30..s37), SCC after each captured with s_cselect_b32 into s40..s47.
 
-use crate::harness::{Case, Class, Expect};
+use crate::harness::{Case, Class, Cmp, Expect, lanes};
 use crate::model as m;
 
 const P: &[u32] = &[0, 1, 2, 31, 32, 33, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0xffff_fffe, 0x1234_5678, 0x0010_0005];
@@ -256,6 +256,15 @@ pub fn cases() -> Vec<Case> {
             .asm(&["s_bfm_b64 s[30:31], s0, s1"])
             .want(Expect::Sgpr(30, (((1u64 << 40) - 1) << 8) as u32))
             .want(Expect::Sgpr(31, ((((1u64 << 40) - 1) << 8) >> 32) as u32)),
+    );
+    // S_TTRACEDATA: Void trace-data op, no GPR/SCC/EXEC write -> lowers to nothing, state unchanged
+    v.push(
+        Case::new("s_ttracedata", Class::Salu, "STtracedata", "frontend/translate/Control.cpp:195-196 (TtraceData is Void; no GPR/SCC/EXEC write)")
+            .vin(10, lanes(&[0x1234_5678]))
+            .scc_in(true)
+            .asm(&["s_ttracedata 0"])
+            .want(Expect::Vgpr(10, lanes(&[0x1234_5678]), Cmp::Exact))
+            .want(Expect::Scc(true)),
     );
     v
 }
