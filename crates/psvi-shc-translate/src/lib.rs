@@ -3389,6 +3389,44 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, packed);
                 Ok(())
             }
+            // Constant integer compares (reference EmitCompareConstant, Compare.cpp:14-18;
+            // Vector.cpp:27-35, :79-87): F is false and T is true for the I32/U32/I64/U64
+            // forms; the sources are not read.
+            Opcode::VCmpFI32
+            | Opcode::VCmpFU32
+            | Opcode::VCmpFI64
+            | Opcode::VCmpFU64
+            | Opcode::VCmpTI32
+            | Opcode::VCmpTU32
+            | Opcode::VCmpTI64
+            | Opcode::VCmpTU64
+            | Opcode::VCmpxFI32
+            | Opcode::VCmpxFU32
+            | Opcode::VCmpxFI64
+            | Opcode::VCmpxFU64
+            | Opcode::VCmpxTI32
+            | Opcode::VCmpxTU32
+            | Opcode::VCmpxTI64
+            | Opcode::VCmpxTU64 => {
+                use Opcode as O;
+                let c = if matches!(
+                    inst.opcode,
+                    O::VCmpTI32 | O::VCmpTU32 | O::VCmpTI64 | O::VCmpTU64 | O::VCmpxTI32 | O::VCmpxTU32 | O::VCmpxTI64 | O::VCmpxTU64
+                ) {
+                    self.true_val
+                } else {
+                    self.false_val
+                };
+                if matches!(
+                    inst.opcode,
+                    O::VCmpFI32 | O::VCmpFU32 | O::VCmpFI64 | O::VCmpFU64 | O::VCmpTI32 | O::VCmpTU32 | O::VCmpTI64 | O::VCmpTU64
+                ) {
+                    self.write_vector_mask(&inst.dst, c);
+                } else {
+                    self.write_cmpx(c);
+                }
+                Ok(())
+            }
             // 64-bit integer vector compares (reference EmitIntegerCompare, Compare.cpp): the
             // words compare separately — the high word signed for the I64 forms — and combine as
             // lt = hi<hi | (hi==hi & lo<lo unsigned), le/ge via the strict form and equality.
@@ -3398,28 +3436,24 @@ impl Translator<'_> {
             | Opcode::VCmpGtI64
             | Opcode::VCmpNeI64
             | Opcode::VCmpGeI64
-            | Opcode::VCmpFU64
             | Opcode::VCmpLtU64
             | Opcode::VCmpEqU64
             | Opcode::VCmpLeU64
             | Opcode::VCmpGtU64
             | Opcode::VCmpNeU64
             | Opcode::VCmpGeU64
-            | Opcode::VCmpTU64
             | Opcode::VCmpxLtI64
             | Opcode::VCmpxEqI64
             | Opcode::VCmpxLeI64
             | Opcode::VCmpxGtI64
             | Opcode::VCmpxNeI64
             | Opcode::VCmpxGeI64
-            | Opcode::VCmpxFU64
             | Opcode::VCmpxLtU64
             | Opcode::VCmpxEqU64
             | Opcode::VCmpxLeU64
             | Opcode::VCmpxGtU64
             | Opcode::VCmpxNeU64
-            | Opcode::VCmpxGeU64
-            | Opcode::VCmpxTU64 => {
+            | Opcode::VCmpxGeU64 => {
                 use Opcode as O;
                 let signed = matches!(
                     inst.opcode,
@@ -3444,8 +3478,6 @@ impl Translator<'_> {
                 let eq_lo = self.bool_u(IrOp::CmpEq(a_lo, b_lo));
                 let eq_hi = self.bool_u(IrOp::CmpEq(a_hi, b_hi));
                 let eq = self.emit_bool(IrOp::BoolAnd(eq_lo, eq_hi));
-                let is_f = matches!(inst.opcode, O::VCmpFU64 | O::VCmpxFU64);
-                let is_t = matches!(inst.opcode, O::VCmpTU64 | O::VCmpxTU64);
                 let lt = matches!(inst.opcode, O::VCmpLtI64 | O::VCmpLtU64 | O::VCmpxLtI64 | O::VCmpxLtU64);
                 let le = matches!(inst.opcode, O::VCmpLeI64 | O::VCmpLeU64 | O::VCmpxLeI64 | O::VCmpxLeU64);
                 let gt = matches!(inst.opcode, O::VCmpGtI64 | O::VCmpGtU64 | O::VCmpxGtI64 | O::VCmpxGtU64);
@@ -3465,11 +3497,7 @@ impl Translator<'_> {
                 } else {
                     None
                 };
-                let c = if is_f {
-                    self.false_val
-                } else if is_t {
-                    self.true_val
-                } else if is_eq {
+                let c = if is_eq {
                     eq
                 } else if is_ne {
                     let ne_lo = self.bool_u(IrOp::CmpNe(a_lo, b_lo));
@@ -3484,8 +3512,8 @@ impl Translator<'_> {
                 if matches!(
                     inst.opcode,
                     O::VCmpLtI64 | O::VCmpEqI64 | O::VCmpLeI64 | O::VCmpGtI64 | O::VCmpNeI64 | O::VCmpGeI64
-                        | O::VCmpFU64 | O::VCmpLtU64 | O::VCmpEqU64 | O::VCmpLeU64 | O::VCmpGtU64 | O::VCmpNeU64
-                        | O::VCmpGeU64 | O::VCmpTU64
+                        | O::VCmpLtU64 | O::VCmpEqU64 | O::VCmpLeU64 | O::VCmpGtU64 | O::VCmpNeU64
+                        | O::VCmpGeU64
                 ) {
                     self.write_vector_mask(&inst.dst, c);
                 } else {
@@ -5874,38 +5902,28 @@ impl Translator<'_> {
             | Opcode::VCmpxGtU32
             | Opcode::VCmpxGeU32
             | Opcode::VCmpxNeU32
-            | Opcode::VCmpxFU32
-            | Opcode::VCmpxTU32
             | Opcode::VCmpxLtI32
             | Opcode::VCmpxEqI32
             | Opcode::VCmpxLeI32
             | Opcode::VCmpxGtI32
             | Opcode::VCmpxGeI32
-            | Opcode::VCmpxNeI32
-            | Opcode::VCmpxFI32
-            | Opcode::VCmpxTI32 => {
+            | Opcode::VCmpxNeI32 => {
                 let a = self.read_u32(&inst.src0);
                 let b = self.read_u32(&inst.src1);
-                let c = match inst.opcode {
-                    Opcode::VCmpxFU32 | Opcode::VCmpxFI32 => {
-                        self.ir.emit(bb, IrType::Bool, Uniformity::Uniform, IrOp::ConstBool(false))
-                    }
-                    Opcode::VCmpxTU32 | Opcode::VCmpxTI32 => self.true_val,
-                    _ => {
-                        let op = match inst.opcode {
-                            Opcode::VCmpLtU32 | Opcode::VCmpxLtU32 => IrOp::CmpLtU(a, b),
-                            Opcode::VCmpEqU32 | Opcode::VCmpEqI32 | Opcode::VCmpxEqU32 | Opcode::VCmpxEqI32 => IrOp::CmpEq(a, b),
-                            Opcode::VCmpLeU32 | Opcode::VCmpxLeU32 => IrOp::CmpLeU(a, b),
-                            Opcode::VCmpGtU32 | Opcode::VCmpxGtU32 => IrOp::CmpGtU(a, b),
-                            Opcode::VCmpGeU32 | Opcode::VCmpxGeU32 => IrOp::CmpGeU(a, b),
-                            Opcode::VCmpNeU32 | Opcode::VCmpNeI32 | Opcode::VCmpxNeU32 | Opcode::VCmpxNeI32 => IrOp::CmpNe(a, b),
-                            Opcode::VCmpLtI32 | Opcode::VCmpxLtI32 => IrOp::CmpLtS(a, b),
-                            Opcode::VCmpLeI32 | Opcode::VCmpxLeI32 => IrOp::CmpLeS(a, b),
-                            Opcode::VCmpGtI32 | Opcode::VCmpxGtI32 => IrOp::CmpGtS(a, b),
-                            _ => IrOp::CmpGeS(a, b),
-                        };
-                        self.ir.emit(bb, IrType::Bool, Uniformity::Varying, op)
-                    }
+                let c = {
+                    let op = match inst.opcode {
+                        Opcode::VCmpLtU32 | Opcode::VCmpxLtU32 => IrOp::CmpLtU(a, b),
+                        Opcode::VCmpEqU32 | Opcode::VCmpEqI32 | Opcode::VCmpxEqU32 | Opcode::VCmpxEqI32 => IrOp::CmpEq(a, b),
+                        Opcode::VCmpLeU32 | Opcode::VCmpxLeU32 => IrOp::CmpLeU(a, b),
+                        Opcode::VCmpGtU32 | Opcode::VCmpxGtU32 => IrOp::CmpGtU(a, b),
+                        Opcode::VCmpGeU32 | Opcode::VCmpxGeU32 => IrOp::CmpGeU(a, b),
+                        Opcode::VCmpNeU32 | Opcode::VCmpNeI32 | Opcode::VCmpxNeU32 | Opcode::VCmpxNeI32 => IrOp::CmpNe(a, b),
+                        Opcode::VCmpLtI32 | Opcode::VCmpxLtI32 => IrOp::CmpLtS(a, b),
+                        Opcode::VCmpLeI32 | Opcode::VCmpxLeI32 => IrOp::CmpLeS(a, b),
+                        Opcode::VCmpGtI32 | Opcode::VCmpxGtI32 => IrOp::CmpGtS(a, b),
+                        _ => IrOp::CmpGeS(a, b),
+                    };
+                    self.ir.emit(bb, IrType::Bool, Uniformity::Varying, op)
                 };
                 if matches!(
                     inst.opcode,
