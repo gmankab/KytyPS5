@@ -6091,6 +6091,27 @@ impl Translator<'_> {
                 Ok(())
             }
 
+            // Constant vector compares (EmitCompareConstant, Compare.cpp): no operand reads,
+            // the mask becomes all-false or all-true.
+            Opcode::VCmpFI32
+            | Opcode::VCmpTI32
+            | Opcode::VCmpFU32
+            | Opcode::VCmpTU32
+            | Opcode::VCmpFI64
+            | Opcode::VCmpTI64
+            | Opcode::VCmpxFI64
+            | Opcode::VCmpxTI64 => {
+                use Opcode as O;
+                let is_true = matches!(inst.opcode, O::VCmpTI32 | O::VCmpTU32 | O::VCmpTI64 | O::VCmpxTI64);
+                let c = if is_true { self.true_val } else { self.false_val };
+                if matches!(inst.opcode, O::VCmpxFI64 | O::VCmpxTI64) {
+                    self.write_cmpx(c);
+                } else {
+                    self.write_vector_mask(&inst.dst, c);
+                }
+                Ok(())
+            }
+
             // SMEM: scalar constant buffer loads & SRT pointer/descriptor loads
             Opcode::SBufferLoadDword
             | Opcode::SBufferLoadDwordx2

@@ -822,3 +822,45 @@ fn float64_vector_ops_translate() {
         assert_eq!(got, want, "{opcode:?}");
     }
 }
+
+/// shc-cmp-const-compare: constant compares emit a constant mask with no operand reads.
+#[test]
+fn constant_compares_emit_const_masks() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Vopc;
+        i.dst = vgpr(0);
+        i.src0 = vgpr(2);
+        i.src1 = vgpr(4);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::VCmpFI32, 0),
+            inst(Opcode::VCmpTU32, 4),
+            inst(Opcode::VCmpTI64, 8),
+            inst(Opcode::VCmpxFI64, 12),
+            end,
+        ],
+        decoded_words: 20,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0xc31, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    // translates without UnsupportedOpcode and produces no arithmetic compares at all
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    assert!(!ops.iter().any(|o| matches!(o, IrOp::CmpEq(_, _) | IrOp::CmpLtU(_, _) | IrOp::CmpLtS(_, _))), "constant compares read nothing");
+}
