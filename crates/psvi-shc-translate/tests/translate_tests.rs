@@ -499,3 +499,59 @@ fn scalar_64bit_ops_lower_per_reference() {
     let sels = ops.iter().filter(|o| matches!(o, IrOp::Select { .. })).count();
     assert!(sels >= 2, "per-word selects missing: {sels}");
 }
+
+/// shc-f16-convert-fma: f16<->16-bit-int conversions, f16 FMA forms and the f16 dot2 accumulate.
+#[test]
+fn f16_convert_fma_and_dot2_lower_per_reference() {
+    use psvi_shc_decode::{Instruction, Opcode, Program};
+
+    let vgpr = |r: u32| {
+        let mut o = psvi_shc_decode::Operand::default();
+        o.kind = psvi_shc_decode::OperandKind::Vgpr;
+        o.reg = r;
+        o
+    };
+    let inst = |opcode: Opcode, pc: u32| {
+        let mut i = Instruction::default();
+        i.opcode = opcode;
+        i.family = psvi_shc_decode::Family::Vop3;
+        i.dst = vgpr(10);
+        i.src0 = vgpr(1);
+        i.src1 = vgpr(2);
+        i.src2 = vgpr(3);
+        i.pc = pc;
+        i
+    };
+    let mut end = Instruction::default();
+    end.opcode = Opcode::SEndpgm;
+    end.family = psvi_shc_decode::Family::Sopp;
+    end.pc = 0x100;
+    let program = Program {
+        instructions: vec![
+            inst(Opcode::VCvtF16I16, 0),
+            inst(Opcode::VCvtF16U16, 4),
+            inst(Opcode::VCvtI16F16, 8),
+            inst(Opcode::VCvtU16F16, 12),
+            inst(Opcode::VFmacF16, 16),
+            inst(Opcode::VFmaakF16, 20),
+            inst(Opcode::VFmamkF16, 24),
+            inst(Opcode::VDot2cF32F16, 28),
+            end,
+        ],
+        decoded_words: 32,
+        has_swap_pc: false,
+    };
+    let cfg = TranslateConfig { stage: Stage::Compute, shader_hash: 0xf16, run_optimizations: false, ..TranslateConfig::default() };
+    let ir = translate_program(&program, &cfg).unwrap();
+    let ops: Vec<&IrOp> = ir.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)).collect();
+    assert!(ops.iter().any(|o| matches!(o, IrOp::I32ToF32(_))), "signed int->f16 missing");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::U32ToF32(_))), "unsigned int->f16 missing");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::F32ToI32(_))), "f16->int missing");
+    assert!(ops.iter().any(|o| matches!(o, IrOp::F32ToU32(_))), "f16->uint missing");
+    // 3 fma forms + dot2's two
+    let fmas = ops.iter().filter(|o| matches!(o, IrOp::FFma(_, _, _))).count();
+    assert_eq!(fmas, 5, "fma count");
+    // the 16-bit results merge into the destination half
+    let inserts = ops.iter().filter(|o| matches!(o, IrOp::BitFieldInsert { .. })).count();
+    assert_eq!(inserts, 7, "half-preserving writes: 2 cvt->f16, 2 cvt->int, 3 fma");
+}
