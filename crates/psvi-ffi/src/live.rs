@@ -605,13 +605,17 @@ fn display_target(
     if !at_address {
         return Err("not-rendered");
     }
+    if !targets.iter().any(|t| is_display_buffer(t, fb)) {
+        return Err("attributes-differ");
+    }
     let Some((i, t)) = targets
         .iter()
         .enumerate()
         .filter(|(_, t)| t.defined && is_display_buffer(t, fb))
         .max_by_key(|(_, t)| t.last_frame)
     else {
-        return Err("attributes-differ");
+        // Declared for this frame's draws but not yet defined on the device.
+        return Err("not-rendered");
     };
     if t.last_frame != frame {
         return Err("stale");
@@ -4947,6 +4951,9 @@ mod tests {
             assert_eq!(display_target(&ts, &flip(), 7, |_| false), Err("stale"));
             let ts = vec![tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 7)];
             assert_eq!(display_target(&ts, &flip(), 7, |a| a == FB), Err("incomplete"));
+            let mut t = tgt(FB, 1920, 1080, F::R8G8B8A8_UNORM, 7);
+            t.defined = false;
+            assert_eq!(display_target(&[t], &flip(), 7, |_| false), Err("not-rendered"));
         }
 
         #[test]
