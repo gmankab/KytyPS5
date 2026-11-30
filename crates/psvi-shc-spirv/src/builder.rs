@@ -96,6 +96,7 @@ pub mod op {
     pub const F_ORD_EQUAL: u16 = 180;
     pub const F_UNORD_NOT_EQUAL: u16 = 183;
     pub const F_ORD_NOT_EQUAL: u16 = 182;
+    pub const DOT: u16 = 148;
     pub const F_ORD_LESS_THAN: u16 = 184;
     pub const F_ORD_GREATER_THAN: u16 = 186;
     pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;

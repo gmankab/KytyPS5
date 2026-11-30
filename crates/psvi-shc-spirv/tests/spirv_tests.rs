@@ -961,3 +961,72 @@ fn image_srgb_decode_pow_curve() {
     let m = emit_spirv(&prog(129), &HostProfile { r8_srgb_views: true, ..HostProfile::default() }).unwrap();
     assert!(m.spirv.contains(&2.4f32.to_bits()), "8_8 decode missing without r8g8 views");
 }
+
+/// Fetched texels of packed conversion formats extract and normalize the components from the
+/// packed dword (UnpackImageTexel bitfield path, spirvEmitterImage.cpp:444-506).
+#[test]
+fn image_packed_conversion_fetch_extracts_components() {
+    use psvi_shc_ir::spec::{ImageSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let prog = |conversion: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x55, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        // a uint-class image: the conversion backing view is raw integer storage
+        let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageLoad { image: img, coords: vec![c, c], lod: None });
+        ir.specialization = Some(Specialization {
+            images: vec![ImageSpec { numeric_class: 2, dimension: 3, conversion_format: conversion, shader_swizzle: 0xfac, ..ImageSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // format 34 = k11_11_10UInt: extracts at offsets 0/11/22 with widths 11/11/10
+    let m = emit_spirv(&prog(34), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let xs: Vec<_> = insts(&m.spirv).into_iter().filter(|(opc, _)| *opc == 203).collect();
+    assert!(xs.len() >= 3, "expected bitfield extracts, got {xs:?}");
+    // operands: [ty, id, packed, offset_id, width_id]; the offsets/widths are constants - just count
+    // format 30 = k11_11_10UNorm: normalization divides by the format maximum (2047.0 for 11 bits)
+    let m = emit_spirv(&prog(30), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(m.spirv.contains(&2047.0f32.to_bits()), "missing the 2047.0 unorm divisor");
+}
+
+
+/// A direct 2D sample_lz of a k11_11_10UNorm conversion image is bilinear-filtered by hand:
+/// one gather, fractional weights from the image size, dot products per component
+/// (SamplePackedUnormLz, spirvEmitterImage.cpp:538-607).
+#[test]
+fn image_packed_unorm_sample_filters_by_hand() {
+    use psvi_shc_ir::spec::{ImageSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, ImageDimension, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let prog = |conversion: u32, pixel: bool| {
+        let mut ir = IrProgram::new(if pixel { Stage::Pixel } else { Stage::Compute }, 0x57, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let img = ir.resources.get_or_insert_image(ResourceSource::UserData { start_sgpr: 0, dwords: 8 }, AccessFlags::READ, ImageDimension::Dim2D, false, false, false, false);
+        let smp = ir.resources.get_or_insert_sampler(ResourceSource::UserData { start_sgpr: 8, dwords: 4 }, false);
+        let c = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(0));
+        ir.emit(bb, IrType::Vec4F32, Uniformity::Varying, IrOp::ImageSample { image: img, sampler: smp, coords: vec![c, c], lod: Some(c), bias: None, dref: None, offset: None, grad: vec![] });
+        ir.specialization = Some(Specialization {
+            images: vec![ImageSpec { numeric_class: 1, dimension: 3, conversion_format: conversion, shader_swizzle: 0xfac, ..ImageSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // format 30 = k11_11_10UNorm with a zero LOD: gather + size query + dot product filtering
+    let m = emit_spirv(&prog(30, false), &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    let ops: Vec<u32> = insts(&m.spirv).iter().map(|(opc, _)| *opc).collect();
+    assert!(ops.contains(&96), "missing OpImageGather: {ops:?}");
+    assert!(ops.contains(&103), "missing OpImageQuerySizeLod");
+    assert!(ops.contains(&148), "missing OpDot");
+    // scale by 1/2047 for the 11-bit components
+    assert!(m.spirv.contains(&(1.0f32 / 2047.0).to_bits()), "missing the inverse maximum");
+    // no conversion format: no manual filtering
+    let m = emit_spirv(&prog(0, false), &HostProfile::default()).unwrap();
+    let ops: Vec<u32> = insts(&m.spirv).iter().map(|(opc, _)| *opc).collect();
+    assert!(!ops.contains(&148), "dot product without a conversion format");
+}

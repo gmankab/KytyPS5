@@ -2889,7 +2889,12 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             imgs.caps.insert(images::cap::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
                         }
                         SpirvBuilder::emit_into(&mut b.functions, opc, &ops);
-                        imgs.texel_to_bits(b, f32_consts, &s, id)
+                        if !s.depth && format_info(s.conversion_format).is_some_and(|i| i.packed && matches!(i.kind, 0 | 2)) {
+                            let info = format_info(s.conversion_format).unwrap();
+                            convert_packed_texel(b, u32_consts, &info, s.shader_swizzle, id, ty_u32, ty_i32, ty_f32, ty_v2f32, ty_v4f32, ty_v4u32, ty_bool, glsl_ext, &get_const_u32)
+                        } else {
+                            imgs.texel_to_bits(b, f32_consts, &s, id)
+                        }
                     };
                     let heap_ind = ir
                         .resources
@@ -3108,6 +3113,7 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                     // (EmitImageSample, spirvEmitterImage.cpp; CoordF32 :150-175): implicit LOD
                     // only in the pixel stage, depth compare returns (d, 0, 0, 0)
                     let guest: Vec<u32> = coords.iter().map(|v| get(*v, &val_map)).collect();
+                    let lod_zero = lod.is_some_and(|l| matches!(defs.get(&l), Some(IrOp::ConstU32(0))));
                     let (lod, bias, dref) = (lod.map(|v| get(v, &val_map)), bias.map(|v| get(v, &val_map)), dref.map(|v| get(v, &val_map)));
                     let offset_const = offset.and_then(|o| match defs.get(&o) {
                         Some(IrOp::ConstU32(c)) => Some(*c),
@@ -3140,6 +3146,15 @@ pub fn emit_spirv(ir: &IrProgram, profile: &HostProfile) -> Result<EmittedModule
                             id
                         };
                         let implicit = ir.stage == Stage::Pixel && lod.is_none() && grad.is_empty();
+                        // packed UNorm conversion on a direct 2D sample_lz: bilinear filtering by
+                        // hand (spirvEmitterImage.cpp:1057-1070); other shapes keep the raw path
+                        let lz = grad.is_empty()
+                            && bias.is_none()
+                            && (lod_zero || (lod.is_none() && ir.stage != Stage::Pixel));
+                        if !is_heap && !s.depth && s.dimension == images::dim::D2 && lz && format_info(s.conversion_format).is_some_and(|i| i.packed && i.kind == 2) {
+                            let info = format_info(s.conversion_format).unwrap();
+                            return sample_packed_unorm_lz(b, imgs, u32_consts, &info, s.shader_swizzle, combined, img_val, coord, ty_f32, ty_u32, ty_v4f32, ty_v4u32, glsl_ext, &get_const_u32);
+                        }
                         let mut operands: Vec<u32> = Vec::new();
                         // image operands in mask-bit order: Bias, Lod, Grad, ConstOffset/Offset
                         let mut mask = if implicit {
@@ -4414,6 +4429,164 @@ fn ufloat_to_f32_bits(
     let result = b.alloc_id();
     SpirvBuilder::emit_into(&mut b.functions, op::SELECT, &[ty_f32, result, special_exp, special, finite]);
     un(b, op::BITCAST, ty_u32, result)
+}
+
+/// SamplePackedUnormLz (spirvEmitterImage.cpp:538-607): bilinear filtering of a k11_11_10UNorm
+/// conversion image by hand - one gather of the packed texels, fractional weights from the
+/// unnormalized coordinate, a dot product per component scaled by the format maximum and the
+/// shader swizzle with float constants. Level-zero only: the guest instruction is sample_lz.
+#[allow(clippy::too_many_arguments)]
+fn sample_packed_unorm_lz(
+    b: &mut SpirvBuilder,
+    imgs: &mut images::ImageDecls,
+    u32c: &mut HashMap<u32, u32>,
+    info: &FmtInfo,
+    swizzle: u32,
+    combined: u32,
+    img_val: u32,
+    coord: u32,
+    ty_f32: u32,
+    ty_u32: u32,
+    ty_v4f32: u32,
+    ty_v4u32: u32,
+    glsl_ext: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    b.capability(cap::IMAGE_QUERY);
+    let c0 = get_const_u32(b, u32c, 0);
+    // one gather of component 0: the packed dwords of the four surrounding texels
+    let gathered = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_GATHER, &[ty_v4u32, gathered, combined, coord, c0]);
+    // fractions = fract(coord * size - 0.5) per axis (2D)
+    let ty_v2u32 = imgs.types.get(b, op::TYPE_VECTOR, &[ty_u32, 2]);
+    let ty_v2f32 = imgs.types.get(b, op::TYPE_VECTOR, &[ty_f32, 2]);
+    let size = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::IMAGE_QUERY_SIZE_LOD, &[ty_v2u32, size, img_val, c0]);
+    let size_f = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_F, &[ty_v2f32, size_f, size]);
+    let half = get_const_u32(b, u32c, 0.5f32.to_bits());
+    let half_f = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, half_f, half]);
+    let halves = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.types_globals, op::CONSTANT_COMPOSITE, &[ty_v2f32, halves, half_f, half_f]);
+    let scaled = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[ty_v2f32, scaled, coord, size_f]);
+    let sub = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::F_SUB, &[ty_v2f32, sub, scaled, halves]);
+    let fractions = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::EXT_INST, &[ty_v2f32, fractions, glsl_ext, glsl::FRACT, sub]);
+    let one_u = get_const_u32(b, u32c, 1.0f32.to_bits());
+    let one_f = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, one_f, one_u]);
+    let mut fraction = [0u32; 2];
+    let mut complement = [0u32; 2];
+    for axis in 0..2u32 {
+        let f = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_f32, f, fractions, axis]);
+        fraction[axis as usize] = f;
+        let c = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::F_SUB, &[ty_f32, c, one_f, f]);
+        complement[axis as usize] = c;
+    }
+    // gather order is (x0, y1), (x1, y1), (x1, y0), (x0, y0)
+    let fmul = |b: &mut SpirvBuilder, x: u32, y: u32| {
+        let id = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[ty_f32, id, x, y]);
+        id
+    };
+    let w0 = fmul(b, complement[0], fraction[1]);
+    let w1 = fmul(b, fraction[0], fraction[1]);
+    let w2 = fmul(b, fraction[0], complement[1]);
+    let w3 = fmul(b, complement[0], complement[1]);
+    let weights = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, weights, w0, w1, w2, w3]);
+    let sw = if swizzle == 0 { 0xfac } else { swizzle };
+    let zero_u = get_const_u32(b, u32c, 0);
+    let zero_f = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, zero_f, zero_u]);
+    let mut decoded: [Option<u32>; 4] = [None; 4];
+    let mut selected = [zero_f; 4];
+    for component in 0..4u32 {
+        let selector = (sw >> (component * 3)) & 7;
+        if selector == 1 {
+            selected[component as usize] = one_f;
+        } else if selector >= 4 {
+            let physical = ((selector - 4) % info.count) as usize;
+            let value = match decoded[physical] {
+                Some(v) => v,
+                None => {
+                    let off = get_const_u32(b, u32c, info.bit_offset[physical]);
+                    let width = get_const_u32(b, u32c, info.bits[physical]);
+                    let extracted = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_v4u32, extracted, gathered, off, width]);
+                    let texels = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::CONVERT_U_TO_F, &[ty_v4f32, texels, extracted]);
+                    let dot = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::DOT, &[ty_f32, dot, texels, weights]);
+                    let invmax = get_const_u32(b, u32c, (1.0f32 / ((1u32 << info.bits[physical]) - 1) as f32).to_bits());
+                    let invmax_f = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_f32, invmax_f, invmax]);
+                    let scaled = b.alloc_id();
+                    SpirvBuilder::emit_into(&mut b.functions, op::F_MUL, &[ty_f32, scaled, dot, invmax_f]);
+                    decoded[physical] = Some(scaled);
+                    scaled
+                }
+            };
+            selected[component as usize] = value;
+        }
+    }
+    let id = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4f32, id, selected[0], selected[1], selected[2], selected[3]]);
+    id
+}
+
+/// The bitfield path of UnpackImageTexel (spirvEmitterImage.cpp:444-506) for a fetched texel of
+/// a packed conversion format: components extracted from the packed dword, normalized, replicated
+/// modulo the component count and swizzle-selected with integer constants. Sampled texels of
+/// packed conversions need the reference's manual filtering and are not lowered.
+#[allow(clippy::too_many_arguments)]
+fn convert_packed_texel(
+    b: &mut SpirvBuilder,
+    consts: &mut HashMap<u32, u32>,
+    info: &FmtInfo,
+    swizzle: u32,
+    texel: u32,
+    ty_u32: u32,
+    ty_i32: u32,
+    ty_f32: u32,
+    ty_v2f32: u32,
+    ty_v4f32: u32,
+    ty_v4u32: u32,
+    ty_bool: u32,
+    glsl_ext: u32,
+    get_const_u32: &ConstFn<'_>,
+) -> u32 {
+    let packed = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_EXTRACT, &[ty_u32, packed, texel, 0]);
+    let mut comps = [0u32; 4];
+    for c in 0..info.count as usize {
+        let off = get_const_u32(b, consts, info.bit_offset[c]);
+        let width = get_const_u32(b, consts, info.bits[c]);
+        let raw = b.alloc_id();
+        SpirvBuilder::emit_into(&mut b.functions, op::BIT_FIELD_U_EXTRACT, &[ty_u32, raw, packed, off, width]);
+        comps[c] = normalize_format_component(b, consts, info, info.bits[c], raw, ty_u32, ty_i32, ty_f32, ty_v2f32, ty_bool, glsl_ext, get_const_u32);
+    }
+    for c in info.count as usize..4 {
+        comps[c] = comps[c % info.count as usize];
+    }
+    let zero = get_const_u32(b, consts, 0);
+    let one = get_const_u32(b, consts, if info.kind == 0 { 1 } else { 1.0f32.to_bits() });
+    let sw = if swizzle == 0 { 0xfac } else { swizzle };
+    let mut selected = [zero; 4];
+    for (c, slot) in selected.iter_mut().enumerate() {
+        let selector = (sw >> (c as u32 * 3)) & 7;
+        *slot = if selector == 1 { one } else if selector >= 4 { comps[(selector - 4) as usize] } else { zero };
+    }
+    let v = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::COMPOSITE_CONSTRUCT, &[ty_v4u32, v, selected[0], selected[1], selected[2], selected[3]]);
+    let id = b.alloc_id();
+    SpirvBuilder::emit_into(&mut b.functions, op::BITCAST, &[ty_v4f32, id, v]);
+    id
 }
 
 /// A raw format component as its guest dword (NormalizeFormatComponent,
