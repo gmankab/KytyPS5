@@ -471,6 +471,10 @@ pub fn drive_late<'c>(
     let mut notes = Vec::new();
     let n_words = late_words.map_or(0, LateWords::points);
     let mut word_picks: Vec<u64> = vec![0; n_words];
+    // Where the drive's time goes (one note at the end).
+    let t_phase = std::time::Instant::now();
+    let mut phase_s: Vec<(&str, f64)> = Vec::new();
+    let (mut advance_ns, mut cp_ns, mut resolve_all_ns) = (0u64, 0u64, 0u64);
     // ---- scan ----
     let events =
         psvi_scan::capture::intake_events(cap).map_err(|e| Error::Stage(format!("intake: {e}")))?;
@@ -520,6 +524,7 @@ pub fn drive_late<'c>(
     })
     .map_err(|e| Error::Stage(format!("scan: {e}")))?;
     notes.push(crate::safety::rss_line(&format!("after scan ({} ops, {} segments)", ops.len(), segs.len())));
+    phase_s.push(("scan", t_phase.elapsed().as_secs_f64()));
 
     // ---- oracle ordinal -> scan op (identity only) ----
     let mut by_packet: HashMap<u64, VecDeque<usize>> = HashMap::new();
@@ -569,6 +574,7 @@ pub fn drive_late<'c>(
     let waits = memory_waits(cap);
     let no_waits = Vec::new();
     notes.push(crate::safety::rss_line("after chain scan"));
+    phase_s.push(("chain scan", t_phase.elapsed().as_secs_f64()));
 
     // ---- resolve ----
     let registry = Registry::from_capture(cap);
@@ -593,6 +599,7 @@ pub fn drive_late<'c>(
     let mut map =
         GuestMap::new(cap, first_call).map_err(|e| Error::Stage(format!("guest map: {e}")))?;
     let _ = psvi_shader::install_walker_fault_handler();
+    phase_s.push(("resolve stage and guest map", t_phase.elapsed().as_secs_f64()));
     // Late memory (harness shortcut for GPU-dependent walks): the words a GPU-dependent walk
     // loaded are overlaid with the capture's memory as of the end of the targets' frame (what
     // the reference effectively read: the GPU had produced them by then), following path
@@ -687,6 +694,7 @@ pub fn drive_late<'c>(
             None => op.call,
         };
         let record_ord = target.filter(|_| versions_bytes < VERSION_BYTES_MAX);
+        let t_adv = std::time::Instant::now();
         if want_call > map.ordinal() {
             let old_ord = map.ordinal();
             let pages = map
@@ -713,6 +721,8 @@ pub fn drive_late<'c>(
                 heap_written(h, &map, &pages);
             }
         }
+        advance_ns += t_adv.elapsed().as_nanos() as u64;
+        let t_cp = std::time::Instant::now();
         if let Some(si) = site_of[i] {
             while next_cp < chain.cp_writes.len() && chain.cp_writes[next_cp].before_site <= si {
                 // Pages the write will touch: their contents before it (first change only).
@@ -764,6 +774,7 @@ pub fn drive_late<'c>(
                 next_cp += 1;
             }
         }
+        cp_ns += t_cp.elapsed().as_nanos() as u64;
         // Words the run's own GPU produced for this op's walk (read back at a deferral point of
         // an earlier process of the same run, `--gpu-resolve`): written over the release-time
         // memory for this op only.
@@ -1192,6 +1203,7 @@ pub fn drive_late<'c>(
             }
         }
         let resolve_ns = t_op.elapsed().as_nanos() as u64;
+        resolve_all_ns += resolve_ns;
         let use_map: &GuestMap<'_> = &map;
         let reader = MapReader(use_map);
         let load = |a| use_map.guard_load(a);
@@ -1553,6 +1565,22 @@ pub fn drive_late<'c>(
         map.populated_pages().len(),
         map.populated_bytes() >> 20
     )));
+    {
+        let mut prev = 0.0;
+        let mut parts: Vec<String> = Vec::new();
+        for (name, at) in &phase_s {
+            parts.push(format!("{name} {:.1} s", at - prev));
+            prev = *at;
+        }
+        notes.push(format!(
+            "drive timing: {}, op loop {:.1} s (memory advance {:.1} s, command-processor writes {:.1} s, resolve {:.1} s)",
+            parts.join(", "),
+            t_phase.elapsed().as_secs_f64() - prev,
+            advance_ns as f64 / 1e9,
+            cp_ns as f64 / 1e9,
+            resolve_all_ns as f64 / 1e9
+        ));
+    }
     out_ops.sort_by_key(|o| o.ordinal);
     Ok(Driven {
         ops: out_ops,
