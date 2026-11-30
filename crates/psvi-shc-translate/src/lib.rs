@@ -623,6 +623,7 @@ pub fn translate_program_with_state(
                         | IrOp::BufferLoadFormat { .. }
                         | IrOp::BufferStoreFormat { .. }
                         | IrOp::BufferStride { .. }
+                        | IrOp::BufferAddress { .. }
                         | IrOp::ImageLoad { .. }
                         | IrOp::ImageStore { .. }
                         | IrOp::ImageAtomic { .. }
@@ -1105,6 +1106,19 @@ impl Translator<'_> {
             let word = self.u32_op(IrOp::BitOr(w, fb));
             // a per-wave value: uniform within the wave
             self.sgpr.insert(reg, word);
+        }
+        // lanes of the last wave past the workgroup start inactive, but only when the guest
+        // wave runs as 32-lane halves: a full-width host wave spawns exactly the workgroup's
+        // threads (reference frontend Translate.cpp:1146-1157). The halves emitter lowers the
+        // flattened index per half, so each half drops its own lanes past the end.
+        if wave == 64 && ci.host_subgroup_size == 32 && total % 64 != 0 {
+            let idx = self
+                .ir
+                .emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(3));
+            let total_c = self.const_u32(total);
+            let lt = self.bool_u(IrOp::CmpLtU(idx, total_c));
+            let e = self.exec;
+            self.exec = self.bool_u(IrOp::BoolAnd(e, lt));
         }
         if ci.dispatch_thread_dimensions {
             let mut exec = self.exec;
@@ -3523,13 +3537,15 @@ impl Translator<'_> {
                 self.write_operand(&inst.dst, bits);
                 Ok(())
             }
-            // Sub-dword MUBUF loads (BufferLoadUshort/Sshort/Ubyte/Sbyte)
+            // Sub-dword MUBUF loads (BufferLoadUshort/Sshort/Ubyte/Sbyte and the D16 forms)
             Opcode::BufferLoadUbyte
             | Opcode::BufferLoadUbyteD16
             | Opcode::BufferLoadUbyteD16Hi
             | Opcode::BufferLoadSbyte
             | Opcode::BufferLoadSbyteD16
             | Opcode::BufferLoadSbyteD16Hi
+            | Opcode::BufferLoadShortD16
+            | Opcode::BufferLoadShortD16Hi
             | Opcode::BufferLoadUshort
             | Opcode::BufferLoadSshort => {
                 let source = self.resolve_resource_source(inst.src1.reg, 4);
@@ -3539,9 +3555,6 @@ impl Translator<'_> {
                     false,
                     false,
                 );
-                if !matches!(inst.opcode, Opcode::BufferLoadUbyte | Opcode::BufferLoadSbyte | Opcode::BufferLoadUshort | Opcode::BufferLoadSshort) {
-                    self.ir.gaps.insert("D16 sub-dword buffer load (register half not preserved)".into());
-                }
                 let byte = self.compute_mubuf_byte_address(inst, buf);
                 let two = self.const_u32(2);
                 let off = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(byte, two));
@@ -3561,7 +3574,13 @@ impl Translator<'_> {
                 let low = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitAnd(byte, three));
                 let shift = self.const_u32(3);
                 let bit = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::Shl(low, shift));
-                let width = if matches!(inst.opcode, Opcode::BufferLoadUshort | Opcode::BufferLoadSshort) {
+                let width = if matches!(
+                    inst.opcode,
+                    Opcode::BufferLoadUshort
+                        | Opcode::BufferLoadSshort
+                        | Opcode::BufferLoadShortD16
+                        | Opcode::BufferLoadShortD16Hi
+                ) {
                     16u32
                 } else {
                     8u32
@@ -3592,7 +3611,33 @@ impl Translator<'_> {
                         }
                     },
                 );
-                self.set_vgpr(inst.dst.reg, val);
+                // the D16 forms write the widened value into the destination's selected 16-bit
+                // half and preserve the other half (the decoder sets sdwa_sel 4/5 and the
+                // default sdwa_dst_unused=2 merge, WriteRawU32 Translate.cpp:278-320)
+                let d16 = matches!(
+                    inst.opcode,
+                    Opcode::BufferLoadUbyteD16
+                        | Opcode::BufferLoadUbyteD16Hi
+                        | Opcode::BufferLoadSbyteD16
+                        | Opcode::BufferLoadSbyteD16Hi
+                        | Opcode::BufferLoadShortD16
+                        | Opcode::BufferLoadShortD16Hi
+                );
+                if d16 {
+                    let bit_off = if inst.dst.sdwa_sel == 5 { 16 } else { 0 };
+                    let off_v = self.const_u32(bit_off);
+                    let cnt_v = self.const_u32(16);
+                    let old = self.read_vgpr(inst.dst.reg);
+                    let merged = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BitFieldInsert {
+                        base: old,
+                        insert: val,
+                        offset: off_v,
+                        count: cnt_v,
+                    });
+                    self.set_vgpr(inst.dst.reg, merged);
+                } else {
+                    self.set_vgpr(inst.dst.reg, val);
+                }
                 Ok(())
             }
             // S_NAND_B64, S_NOR_B64 (S_ORN2_* already handled below)
@@ -6869,27 +6914,29 @@ impl Translator<'_> {
     /// ReadBufferAddress, Memory.cpp, and CalculateBufferAddress / BufferByteAddress,
     /// spirvEmitterMemory.cpp:72-133): `index * stride + offset + soffset + imm`, where the
     /// index is the first address VGPR with `idxen`, the offset the next one with `offen`.
-    /// Swizzled and ADD_TID addressing are left to the emitter's gap check on the stride.
+    /// The decomposition is one IR op so the emitter applies the stride's swizzled and
+    /// ADD_TID addressing of the specialization.
     fn compute_mubuf_byte_address(&mut self, inst: &Instruction, buf: psvi_shc_ir::BufferId) -> ValueId {
         let bb = self.cur_bb;
         let mut vreg = inst.src0.reg;
-        let mut byte = self.const_u32(inst.offset);
-        if inst.idxen {
-            let index = self.read_vgpr(vreg);
+        let index = if inst.idxen {
+            let i = self.read_vgpr(vreg);
             vreg += 1;
-            let stride = self.ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::BufferStride { buffer: buf });
-            let scaled = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IMul(index, stride));
-            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(scaled, byte));
-        }
+            Some(i)
+        } else {
+            None
+        };
+        let mut offset = self.const_u32(inst.offset);
         if inst.offen {
             let off = self.read_vgpr(vreg);
-            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte, off));
+            offset = if inst.offset == 0 {
+                off
+            } else {
+                self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(offset, off))
+            };
         }
-        if inst.src2.kind != OperandKind::Null {
-            let s = self.read_u32(&inst.src2);
-            byte = self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::IAdd(byte, s));
-        }
-        byte
+        let soffset = (inst.src2.kind != OperandKind::Null).then(|| self.read_u32(&inst.src2));
+        self.ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferAddress { buffer: buf, index, offset, soffset })
     }
 
     /// The dword offset of a MUBUF access: its byte address `>> 2` (the emitter recognises the

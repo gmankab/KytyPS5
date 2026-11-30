@@ -616,6 +616,17 @@ pub enum IrOp {
     /// The byte stride of a buffer for index addressing (`idxen`): the specialization's static
     /// stride, or the run-time stride from shader data (spirvEmitterMemory.cpp:118-133).
     BufferStride { buffer: BufferId },
+    /// The byte address of a buffer access within its buffer, from the address decomposition
+    /// (`index` the `idxen` VGPR, `offset` the `offen` VGPR plus the instruction immediate,
+    /// `soffset` the SGPR): `index * stride + offset` with the swizzled and ADD_TID addressing
+    /// of the buffer's packed stride, the soffset added outside the swizzle (reference
+    /// CalculateBufferAddress / BufferByteAddress, spirvEmitterMemory.cpp:72-133).
+    BufferAddress {
+        buffer: BufferId,
+        index: Option<ValueId>,
+        offset: ValueId,
+        soffset: Option<ValueId>,
+    },
     /// The dispatch's thread extent on one axis, from shader data (reference
     /// GetDispatchThreadExtent, Translate.cpp:1158-1166, spirvEmitterFlow.cpp:782-788).
     GetDispatchThreadExtent(u8),
@@ -778,6 +789,10 @@ impl IrOp {
             | Self::GetDispatchThreadExtent(_)
             | Self::MeshDrawParameter(_) // mesh stage (SHCMESH)
             | Self::Discard => {}
+            Self::BufferAddress { index, offset, soffset, .. } => {
+                index.iter().chain(soffset.iter()).copied().for_each(&mut f);
+                f(*offset);
+            }
             Self::PredBegin(a) => f(*a),
             Self::DescriptorUse(v) => v.iter().copied().for_each(&mut f),
             Self::BitNot(a)

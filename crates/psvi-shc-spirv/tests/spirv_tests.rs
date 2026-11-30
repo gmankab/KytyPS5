@@ -1375,79 +1375,211 @@ fn per_vertex_pixel_inputs_interpolate_from_barycoords() {
     assert!(!list.iter().any(|(o, a)| *o == 17 && a.first() == Some(&5284)), "barycentric capability without per-vertex inputs");
     assert!(!list.iter().any(|(o, a)| *o == 71 && a.get(1) == Some(&5285)), "PerVertexKHR without per-vertex inputs");
 }
-
-/// SHCBIND: pixel export lowering (ExportVector, spirvEmitterFlow.cpp:296-375): the
-/// target_export_mapping swizzle, compressed 16-bit pair unpacking by output mode, and
-/// partial enable masks.
 #[test]
-fn export_vector_mapping_swizzle_and_compression() {
+fn export_mapping_and_compression() {
     use psvi_shc_ir::pixel::PixelInputInfo;
     use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
 
-    let pixel_info = |fill: &dyn Fn(&mut [u8])| {
+    let pixel_info = |mapping: u8, uint_mask: u8, output_mode: u8| {
         let mut b = vec![0u8; 232];
+        b[160] = output_mode;
         b[168..172].copy_from_slice(&0xfu32.to_le_bytes()); // target_shader_mask: target 0
-        b[172] = 0xe4; // mapping[0]: identity
-        fill(&mut b);
+        b[172] = mapping;
+        b[181] = uint_mask;
         PixelInputInfo::parse(&b).unwrap()
     };
-    let prog = |info: PixelInputInfo, exports: &[(u32, u32, bool)]| {
-        let mut ir = IrProgram::new(Stage::Pixel, 0x77, 64);
+    let prog = |info: PixelInputInfo, en: u32, compr: bool| {
+        let mut ir = IrProgram::new(Stage::Pixel, 0x79, 64);
         ir.pixel = Some(info);
         let bb = ir.add_block();
         let vals: Vec<_> = [0.25f32, 0.5, 1.0, 0.0]
             .iter()
             .map(|&v| ir.emit(bb, IrType::F32, Uniformity::Varying, IrOp::ConstF32(v.to_bits())))
             .collect();
-        for &(target, en, compr) in exports {
-            ir.emit(
-                bb,
-                IrType::Void,
-                Uniformity::Varying,
-                IrOp::ExportColor { target, values: [vals[0], vals[1], vals[2], vals[3]], en, compr },
-            );
-        }
+        ir.emit(
+            bb,
+            IrType::Void,
+            Uniformity::Varying,
+            IrOp::ExportColor { target: 0, values: [vals[0], vals[1], vals[2], vals[3]], en, compr },
+        );
         ir
     };
+    let count_op = |spirv: &[u32], opcode: u16| -> usize {
+        let mut n = 0;
+        let mut i = 5;
+        while i < spirv.len() {
+            let word = spirv[i];
+            let wc = (word >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if word as u16 == opcode {
+                n += 1;
+            }
+            i += wc;
+        }
+        n
+    };
+    let has_ext_inst = |spirv: &[u32], inst: u32| {
+        insts(spirv).iter().any(|(op, a)| *op == 12 && a.get(3) == Some(&inst))
+    };
+    const OP_STORE: u16 = 62;
+    const OP_VECTOR_SHUFFLE: u16 = 79;
+    const OP_EXT_INST: u16 = 12;
+    const OP_BITFIELD_S_EXTRACT: u16 = 202;
+    const OP_BITFIELD_U_EXTRACT: u16 = 203;
+    const GLSL_UNPACK_SNORM_2X16: u32 = 60;
+    const GLSL_UNPACK_UNORM_2X16: u32 = 61;
+    const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
-    // non-identity mapping (bgra reverse, 0xc6): VectorShuffle with the mapped literals, no gap
-    let info = pixel_info(&|b| b[172] = 0xc6);
-    let m = emit_spirv(&prog(info, &[(0, 0xf, false)]), &HostProfile::default()).unwrap();
+    // non-identity mapping: exactly one swizzle with the mapping's component order, no gap
+    let m = emit_spirv(&prog(pixel_info(0xc6, 0, 0), 0xf, false), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_VECTOR_SHUFFLE), 1);
     let shuffles: Vec<_> = insts(&m.spirv).into_iter().filter(|(op, _)| *op == 79).collect();
-    assert!(shuffles.iter().any(|(_, a)| a.len() >= 8 && a[4] == 2 && a[5] == 1 && a[6] == 0 && a[7] == 3), "missing mapping shuffle: {shuffles:?}");
-    assert!(!m.gaps.iter().any(|g| g.contains("mapping")), "{:?}", m.gaps);
+    assert!(
+        shuffles.iter().any(|(_, a)| a.len() >= 8 && a[4] == 2 && a[5] == 1 && a[6] == 0 && a[7] == 3),
+        "missing mapped component order: {shuffles:?}"
+    );
+    assert!(!m.gaps.iter().any(|g| g.contains("mapping") || g.contains("compression")), "{:?}", m.gaps);
 
-    // compressed float export, mode 0: half unpack through GLSL ext inst 62, no gap
-    let info = pixel_info(&|_| {});
-    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
+    // identity mapping: no swizzle
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0xf, false), &HostProfile::default()).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_VECTOR_SHUFFLE), 0);
+
+    // compressed float export: half unpack by default, unorm/snorm for modes 5/6
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0xf, true), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
-    assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 12 && a.len() >= 4 && a[3] == 62), "no half unpack");
-    assert!(!m.gaps.iter().any(|g| g.contains("compression")), "{:?}", m.gaps);
+    assert!(count_op(&m.spirv, OP_EXT_INST) >= 2, "two unpack pairs expected");
+    assert!(has_ext_inst(&m.spirv, GLSL_UNPACK_HALF_2X16), "no half unpack");
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 5), 0xf, true), &HostProfile::default()).unwrap();
+    assert!(has_ext_inst(&m.spirv, GLSL_UNPACK_UNORM_2X16), "no unorm unpack");
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 6), 0xf, true), &HostProfile::default()).unwrap();
+    assert!(has_ext_inst(&m.spirv, GLSL_UNPACK_SNORM_2X16), "no snorm unpack");
 
-    // mode 5 picks the unorm unpack (61), mode 6 the snorm one (60)
-    let info = pixel_info(&|b| b[160] = 5);
-    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
-    assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 12 && a.len() >= 4 && a[3] == 61), "no unorm unpack");
-    let info = pixel_info(&|b| b[160] = 6);
-    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
-    assert!(insts(&m.spirv).iter().any(|(op, a)| *op == 12 && a.len() >= 4 && a[3] == 60), "no snorm unpack");
-
-    // compressed uint target: bitfield extracts of the 16-bit lanes, no gap
-    let info = pixel_info(&|b| b[181] = 1);
-    let m = emit_spirv(&prog(info, &[(0, 0xf, true)]), &HostProfile::default()).unwrap();
+    // compressed integer export: unsigned bitfield extracts, no signed extract or unpack
+    let m = emit_spirv(&prog(pixel_info(0xe4, 1, 0), 0xf, true), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
-    assert!(insts(&m.spirv).iter().any(|(op, _)| *op == 203), "no bitfield extract");
-    assert!(!m.gaps.iter().any(|g| g.contains("compression")), "{:?}", m.gaps);
+    assert!(count_op(&m.spirv, OP_BITFIELD_U_EXTRACT) > 0, "uint output uses unsigned extract");
+    assert_eq!(count_op(&m.spirv, OP_BITFIELD_S_EXTRACT), 0, "uint output must not use signed extract");
 
-    // partial enable mask on a float target: lanes read from the export, no gap
-    let info = pixel_info(&|_| {});
-    let m = emit_spirv(&prog(info, &[(0, 0x5, false)]), &HostProfile::default()).unwrap();
-    verify_spirv_structure(&m.spirv).unwrap();
-    assert!(!m.gaps.iter().any(|g| g.contains("partial component mask")), "{:?}", m.gaps);
+    // en == 0: nothing stored
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0, false), &HostProfile::default()).unwrap();
+    assert_eq!(count_op(&m.spirv, OP_STORE), 0);
 
-    // en == 0 stores nothing (spirvEmitterFlow.cpp:530-532)
-    let info = pixel_info(&|_| {});
-    let m = emit_spirv(&prog(info, &[(0, 0, false)]), &HostProfile::default()).unwrap();
+    // partial mask is lowered, no gap
+    let m = emit_spirv(&prog(pixel_info(0xe4, 0, 0), 0x5, false), &HostProfile::default()).unwrap();
     verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("compression") || g.contains("partial")), "{:?}", m.gaps);
+}
+
+/// SHCWAVE end-to-end: a wave64 compute program on a 32-lane host with a partial last wave
+/// carries no gap — the translator clamps the initial EXEC to the thread count
+/// (frontend Translate.cpp:1146-1157) and the halves lower the comparison per half.
+#[test]
+fn partial_wave_halves_emit_without_gap() {
+    use psvi_shc_ir::ComputeInputs;
+    let vadd = (0x25u32 << 25) | (1 << 17) | 4;
+    let decoded = decode_program(&[vadd, S_ENDPGM]).unwrap();
+    let ir = translate_program(
+        &decoded,
+        &TranslateConfig {
+            stage: Stage::Compute,
+            shader_hash: 0x9a,
+            wave_size: 64,
+            compute: psvi_shc_ir::ComputeMeta {
+                workgroup_size: [48, 1, 1],
+                inputs: Some(ComputeInputs {
+                    host_subgroup_size: 32,
+                    wave_size: 64,
+                    thread_ids_num: 3,
+                    group_id: [false; 3],
+                    workgroup_register: 2,
+                    tg_size_en: false,
+                    dispatch_thread_dimensions: false,
+                }),
+                ..psvi_shc_ir::ComputeMeta::default()
+            },
+            ..TranslateConfig::default()
+        },
+    )
+    .unwrap();
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("partial wave")), "gapped: {:?}", m.gaps);
+}
+#[test]
+fn flattened_srt_read_binds_and_loads() {
+    use psvi_shc_ir::{IrOp, IrProgram, IrType, Uniformity};
+    // a flattened-SRT slot read without any image heap still binds the table and loads
+    let mut ir = IrProgram::new(Stage::Compute, 0x7a, 64);
+    ir.compute.workgroup_size = [64, 1, 1];
+    let bb = ir.add_block();
+    ir.emit(bb, IrType::U32, Uniformity::Uniform, IrOp::SrtRead { slot: 2 });
+    let m = emit_spirv(&ir, &HostProfile::default()).unwrap();
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("SRT") || g.contains("srt")), "gaps: {:?}", m.gaps);
+    // binding 55 (flattened SRT) present among the decorations
+    let mut found = false;
+    let mut i = 5;
+    while i < m.spirv.len() {
+        let word = m.spirv[i];
+        let wc = (word >> 16) as usize;
+        if wc == 0 { break; }
+        if word as u16 == 71 && wc >= 4 && m.spirv[i + 2] == 33 && m.spirv[i + 3] == 55 {
+            found = true; // OpDecorate x Binding 55
+        }
+        i += wc;
+    }
+    assert!(found, "flattened SRT binding 55 missing");
+}
+
+/// shc-buffer-swizzle: a buffer whose packed stride carries the swizzle or ADD_TID bits no
+/// longer gaps: the address emission is the reference's CalculateBufferAddress
+/// (spirvEmitterMemory.cpp:72-133) — ADD_TID adds the lane before scaling, the swizzle
+/// spreads the element index over stride-sized rows of `1 << (index_stride + 3)` dwords.
+#[test]
+fn buffer_address_lowers_swizzle_and_add_tid() {
+    use psvi_shc_ir::spec::{BufferSpec, Specialization};
+    use psvi_shc_ir::{AccessFlags, IrOp, IrProgram, IrType, ResourceSource, Uniformity};
+    let module = |packed_stride: u32| {
+        let mut ir = IrProgram::new(Stage::Compute, 0x71, 64);
+        ir.compute.workgroup_size = [64, 1, 1];
+        let bb = ir.add_block();
+        let buf = ir.resources.get_or_insert_buffer(
+            ResourceSource::UserData { start_sgpr: 0, dwords: 4 },
+            AccessFlags::READ,
+            false,
+            false,
+        );
+        let index = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::GetLocalInvocationId(3));
+        let offset = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(12));
+        let addr = ir.emit(
+            bb,
+            IrType::U32,
+            Uniformity::Varying,
+            IrOp::BufferAddress { buffer: buf, index: Some(index), offset, soffset: None },
+        );
+        let two = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::ConstU32(2));
+        let dword = ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::LShr(addr, two));
+        ir.emit(bb, IrType::U32, Uniformity::Varying, IrOp::BufferLoad { buffer: buf, dword_offset: dword, count: 1, unchecked_bounds: false });
+        ir.specialization = Some(Specialization {
+            buffers: vec![BufferSpec { packed_stride, ..BufferSpec::default() }],
+            ..Specialization::default()
+        });
+        ir
+    };
+    // swizzled, index_stride 0, static stride 16: no gap, valid SPIR-V, the rows constant 8
+    let m = emit_spirv(&module(16 | (1 << 14)), &HostProfile::default()).expect("emit swizzled");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+    assert!(m.spirv.contains(&8), "the swizzle rows constant 1 << (0 + 3) missing");
+    // ADD_TID, static stride 8: no gap, valid, reads the lane built-in
+    let m = emit_spirv(&module(8 | (1 << 20)), &HostProfile::default()).expect("emit add_tid");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
+    // a plain stride composes the plain product (no swizzle rows constant, no gap)
+    let m = emit_spirv(&module(16), &HostProfile::default()).expect("emit plain");
+    verify_spirv_structure(&m.spirv).unwrap();
+    assert!(!m.gaps.iter().any(|g| g.contains("swizzle") || g.contains("ADD_TID")), "{:?}", m.gaps);
 }

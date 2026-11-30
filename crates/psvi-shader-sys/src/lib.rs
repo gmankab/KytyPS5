@@ -985,6 +985,39 @@ pub mod abi_1_6 {
     }
 }
 
+/// The memory-walk guard's default (`Spirv::SetWalkLoopIterationLimitDefault`, a C++ function
+/// without a C entry point; `KYTY_SHADER_WALK_LIMIT` overrides it in the library). The emulator
+/// sets it at device creation (`EmulatorWalkLoopIterationLimit`); the library's default is 0. It
+/// is a constant in modules with a walk loop and part of the store's switch key, so a library
+/// running inside the emulator must set the same value. Bound by its Itanium name when build.rs
+/// found it in the archive (cfg `kyty_walk_limit_setter`); otherwise [`AVAILABLE`](walk_limit::AVAILABLE)
+/// is false and the setter does nothing.
+pub mod walk_limit {
+    /// The emulator's value (`Spirv::EmulatorWalkLoopIterationLimit`, SpirvEmitter.h).
+    pub const EMULATOR: u32 = 1 << 18;
+
+    /// True when the setter is linked.
+    pub const AVAILABLE: bool = cfg!(all(kyty_walk_limit_setter, not(kyty_shader_stub)));
+
+    #[cfg(all(kyty_walk_limit_setter, not(kyty_shader_stub)))]
+    unsafe extern "C" {
+        #[link_name = "_ZN4Libs8Graphics16ShaderRecompiler5Spirv32SetWalkLoopIterationLimitDefaultEj"]
+        fn set_walk_loop_iteration_limit_default_cpp(limit: u32);
+    }
+
+    /// Sets the library's walk-loop limit default (stores an atomic; thread-safe). No effect
+    /// when [`AVAILABLE`] is false.
+    pub fn set_default(limit: u32) {
+        #[cfg(all(kyty_walk_limit_setter, not(kyty_shader_stub)))]
+        // SAFETY: `void f(uint32_t)` with the Itanium C++ ABI, which for this signature is the C
+        // calling convention; the function only stores an atomic.
+        unsafe {
+            set_walk_loop_iteration_limit_default_cpp(limit)
+        };
+        let _ = limit;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

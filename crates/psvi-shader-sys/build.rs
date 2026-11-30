@@ -12,6 +12,10 @@ use std::env;
 use std::path::PathBuf;
 
 const BINDINGS_ABI_MAJOR: u32 = 1;
+/// Itanium name of `Libs::Graphics::ShaderRecompiler::Spirv::SetWalkLoopIterationLimitDefault(unsigned)`
+/// (the same string is the `link_name` in src/lib.rs).
+const WALK_LIMIT_SETTER: &str =
+    "_ZN4Libs8Graphics16ShaderRecompiler5Spirv32SetWalkLoopIterationLimitDefaultEj";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=KYTY_SHADER_LIB_DIR");
@@ -19,6 +23,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(kyty_shader_stub)");
     println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_5)");
     println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_6)");
+    println!("cargo:rustc-check-cfg=cfg(kyty_walk_limit_setter)");
     // ABI 1.5 entry points (kyty_shader_call_link_emit) are bound when the header given by
     // KYTY_SHADER_INCLUDE_DIR declares minor >= 5 (or the `abi-1-5` feature forces them); older
     // bundles build with the stubs, which return KYTY_SHADER_ERROR_UNSUPPORTED. The same for ABI
@@ -73,6 +78,21 @@ fn main() {
     }
     if have_lib && abi_1_6 {
         println!("cargo:rustc-cfg=kyty_abi_1_6");
+    }
+
+    // The memory-walk guard's default (Spirv::SetWalkLoopIterationLimitDefault) has no C entry
+    // point; the emulator sets it at device creation, so a library in the same process must set
+    // it too or its modules and the store's keyed stamp differ from the emulator's. Bound by its
+    // Itanium name when the archive has it (older bundles do not).
+    if have_lib
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+        && let Some(a) = archive.as_ref()
+        && std::fs::read(a).is_ok_and(|bytes| {
+            let name = WALK_LIMIT_SETTER.as_bytes();
+            bytes.windows(name.len()).any(|w| w == name)
+        })
+    {
+        println!("cargo:rustc-cfg=kyty_walk_limit_setter");
     }
 
     if have_lib {

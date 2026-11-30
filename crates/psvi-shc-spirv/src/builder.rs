@@ -84,8 +84,6 @@ pub mod op {
     pub const LOGICAL_AND: u16 = 167;
     pub const LOGICAL_NOT: u16 = 168;
     pub const SELECT: u16 = 169;
-    pub const BITFIELD_S_EXTRACT: u16 = 202;
-    pub const BITFIELD_U_EXTRACT: u16 = 203;
     pub const I_EQUAL: u16 = 170;
     pub const I_NOT_EQUAL: u16 = 171;
     pub const U_GREATER_THAN: u16 = 172;

@@ -324,6 +324,47 @@ pub fn cases() -> Vec<Case> {
     v.push(bl(Case::new("buffer_load_dword idxen+offen", Class::Buffer, "BufferLoadDword", mb).asm(&["buffer_load_dword v10, v[2:3], s[4:7], 0 idxen offen"]).vin(2, lane_ids()).vin(3, (0..LANES as u32).map(|l| l % 2 * 8).collect()), vsharp(BUF, 12, 64)).want(Expect::Vgpr(10, (0..LANES).map(|l| bufd[3 * l + (l % 2) * 2]).collect(), Cmp::Exact)));
     v.push(bl(Case::new("buffer_load_dword raw out of range -> 0", Class::Buffer, "BufferLoadDword", mb).asm(&["buffer_load_dword v10, v2, s[4:7], 0 offen"]).vin(2, addr4.clone()), vsharp(BUF, 0, 32 * 4)).want(Expect::Vgpr(10, (0..LANES).map(|l| if l < 32 { bufd[l] } else { 0 }).collect(), Cmp::Exact)));
     v.push(bl(Case::new("buffer_load_dword idxen index out of range -> 0", Class::Buffer, "BufferLoadDword", mb).asm(&["buffer_load_dword v10, v3, s[4:7], 0 idxen"]).vin(3, lane_ids()), vsharp(BUF, 8, 40)).want(Expect::Vgpr(10, (0..LANES).map(|l| if l < 40 { bufd[2 * l] } else { 0 }).collect(), Cmp::Exact)));
+    // shc-buffer-swizzle: ADD_TID adds the lane to the index (V# dword3 bit 23,
+    // shaderBindings.h:51) before scaling; swizzled addressing (dword1 bit 31, index stride
+    // dword3 [22:21]) spreads the element index over stride-sized rows of
+    // `1 << (index_stride + 3)` dwords (CalculateBufferAddress, spirvEmitterMemory.cpp:72-133).
+    let ca = "backend/spirv/spirvEmitterMemory.cpp:72-133 (CalculateBufferAddress: ADD_TID index += lane; swizzle msb/lsb spread)";
+    let add_tid = {
+        let mut d = vsharp(BUF, 8, 256);
+        d[3] |= 1 << 23;
+        d
+    };
+    v.push(bl(
+        Case::new("buffer_load_dword idxen ADD_TID", Class::Buffer, "BufferLoadDword", ca)
+            .asm(&["buffer_load_dword v10, v3, s[4:7], 0 idxen"])
+            .vin(3, vec![0; LANES]),
+        add_tid,
+    )
+    .want(Expect::Vgpr(10, (0..LANES).map(|l| bufd[2 * l]).collect(), Cmp::Exact)));
+    let swizzled = |index_stride: u32| {
+        let mut d = vsharp(BUF, 16, 256);
+        d[1] |= 1 << 31;
+        d[3] |= index_stride << 21;
+        d
+    };
+    v.push(bl(
+        Case::new("buffer_load_dword idxen swizzle index_stride 0", Class::Buffer, "BufferLoadDword", ca)
+            .asm(&["buffer_load_dword v10, v3, s[4:7], 0 idxen"])
+            .vin(3, lane_ids()),
+        swizzled(0),
+    )
+    .want(Expect::Vgpr(10, (0..LANES).map(|l| bufd[(l >> 3) * 32 + (l & 7)]).collect(), Cmp::Exact)));
+    {
+        let mut d = swizzled(2);
+        d[1] = (d[1] & !(0x3fff << 16)) | (8 << 16);
+        v.push(bl(
+            Case::new("buffer_load_dword idxen swizzle index_stride 2 stride 8", Class::Buffer, "BufferLoadDword", ca)
+                .asm(&["buffer_load_dword v10, v3, s[4:7], 0 idxen"])
+                .vin(3, lane_ids()),
+            d,
+        )
+        .want(Expect::Vgpr(10, (0..LANES).map(|l| bufd[(l >> 5) * 64 + (l & 31)]).collect(), Cmp::Exact)));
+    }
     v.push(bl(Case::new("buffer_load_dwordx4 offen", Class::Buffer, "BufferLoadDwordx4", mb).asm(&["buffer_load_dwordx4 v[10:13], v2, s[4:7], 0 offen"]).vin(2, (0..LANES as u32).map(|l| l * 16 % 1024).collect()), vs).want(Expect::Vgpr(10, (0..LANES).map(|l| bufd[(4 * l) % 256]).collect(), Cmp::Exact)).want(Expect::Vgpr(13, (0..LANES).map(|l| bufd[(4 * l) % 256 + 3]).collect(), Cmp::Exact)));
     v.push(bl(Case::new("buffer_load_dwordx3 offen", Class::Buffer, "BufferLoadDwordx3", mb).asm(&["buffer_load_dwordx3 v[10:12], v2, s[4:7], 0 offen"]).vin(2, addr4.clone()), vs).want(Expect::Vgpr(12, (0..LANES).map(|l| bufd[l + 2]).collect(), Cmp::Exact)));
     v.push(bl(Case::new("buffer_load_ushort / ubyte / sbyte", Class::Buffer, "BufferLoadUshort", mb).asm(&["buffer_load_ushort v10, v2, s[4:7], 0 offen", "buffer_load_ubyte v11, v2, s[4:7], 0 offen offset:1", "buffer_load_sbyte v12, v2, s[4:7], 0 offen offset:3"]).vin(2, addr4.clone()), vs)
