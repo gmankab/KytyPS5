@@ -200,6 +200,7 @@ impl Registry {
                         num_input_semantics: s.num_input_semantics,
                         code_size_bytes: s.code_size_bytes,
                         scratch_size_dwords: s.scratch_size_dwords,
+                        code_hash: s.code_hash,
                     },
                 );
             }

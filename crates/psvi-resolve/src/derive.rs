@@ -339,6 +339,10 @@ pub struct ShaderMapping {
     pub num_input_semantics: u32,
     pub code_size_bytes: u32,
     pub scratch_size_dwords: u32,
+    /// The code hash taken when the guest registered the shader (`ShaderMapUserData`), when the
+    /// host recorded it: the reference keeps using that hash even after the guest frees or
+    /// reuses the code memory (issue 123). `None`: hash guest memory as before.
+    pub code_hash: Option<u64>,
 }
 
 /// Guest memory for the derivation (shader code, headers, vertex tables).
@@ -377,8 +381,17 @@ pub fn program_size(binary_tail: &[u8; 0x30], size: u32) -> u32 {
     end as u32
 }
 
-/// The code hash of a registered shader, read from guest memory.
+/// The code hash of a registered shader: the one taken at registration when known, else read
+/// from guest memory.
 pub fn compute_code_hash(m: &ShaderMapping, mem: &dyn GuestBytes) -> Option<u64> {
+    if m.code_hash.is_some() {
+        return m.code_hash;
+    }
+    hash_guest_code(m, mem)
+}
+
+/// The code hash of a registered shader read from guest memory now (`ShaderCodeHash`).
+pub fn hash_guest_code(m: &ShaderMapping, mem: &dyn GuestBytes) -> Option<u64> {
     let size = m.code_size_bytes;
     if size == 0 || size % 4 != 0 || size > 64 << 20 {
         return None;
@@ -1446,6 +1459,29 @@ mod tests {
         assert_eq!(program_size(&t, 0x40), 0x40); // footer claims more than fits
         t[0] = b'x';
         assert_eq!(program_size(&t, 0x1000), 0x1000);
+    }
+
+    /// Issue 123: the registration-time hash wins over memory that the guest freed (zeros at
+    /// frame time); without one, memory is hashed as before.
+    #[test]
+    fn code_hash_prefers_the_registration_hash() {
+        struct Zeros;
+        impl GuestBytes for Zeros {
+            fn read(&self, _: u64, out: &mut [u8]) -> bool {
+                out.fill(0);
+                true
+            }
+        }
+        let mut m = ShaderMapping {
+            address: 0x9_0a41_ff00,
+            code_size_bytes: 400,
+            ..Default::default()
+        };
+        let zeros = xxhash_rust::xxh3::xxh3_64(&[0u8; 400]);
+        assert_eq!(compute_code_hash(&m, &Zeros), Some(zeros));
+        m.code_hash = Some(0x9ccc_0a7a_e820_9510);
+        assert_eq!(compute_code_hash(&m, &Zeros), Some(0x9ccc_0a7a_e820_9510));
+        assert_eq!(hash_guest_code(&m, &Zeros), Some(zeros), "memory as it is now");
     }
 
     #[test]

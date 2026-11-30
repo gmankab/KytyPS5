@@ -129,8 +129,9 @@ fn opens_and_reads_records() {
     }
     match cap.call(0).unwrap().call() {
         Call::Shader(s) => assert_eq!(
-            (s.address, s.shader_type, s.code_size_bytes),
-            (0x2_0000_1000, 1, 256)
+            (s.address, s.shader_type, s.code_size_bytes, s.code_hash),
+            (0x2_0000_1000, 1, 256, None),
+            "a capture without the 8th argument has no registration hash"
         ),
         c => panic!("{c:?}"),
     }
@@ -448,4 +449,27 @@ fn random_deltas_match_reference_model_multithreaded() {
             });
         }
     });
+}
+
+/// Issue 123: a Shader call with an 8th argument carries the registration-time code hash.
+#[test]
+fn shader_calls_carry_the_registration_hash() {
+    let dir = tmp("shader-hash");
+    let cache = dir.join("cache");
+    let mut s = basic();
+    let hash = 0x9ccc_0a7a_e820_9510u64;
+    s.calls.insert(1, SynthCall::ShaderHashed([0x2_0000_2000, 0, 0, 0, 0, 400, 0, hash as i64]));
+    s.write(&dir.join("cap")).unwrap();
+    let cap = Capture::open_with(dir.join("cap"), &opts(&cache)).unwrap();
+    let shaders: Vec<_> = cap
+        .calls()
+        .filter_map(|c| match c.unwrap().call() {
+            Call::Shader(m) => Some((m.address, m.code_size_bytes, m.code_hash)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shaders,
+        vec![(0x2_0000_1000, 256, None), (0x2_0000_2000, 400, Some(hash))]
+    );
 }

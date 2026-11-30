@@ -22,6 +22,8 @@ pub enum SynthCall {
     Start(u64),
     End,
     Shader([i64; 7]),
+    /// A Shader call with the registration-time code hash (8th argument).
+    ShaderHashed([i64; 8]),
     VideoOut {
         kind: i64,
         args: Vec<i64>,
@@ -145,6 +147,7 @@ impl SynthCapture {
                 SynthCall::Start(f) => (CallKind::Start, vec![*f as i64], vec![], vec![]),
                 SynthCall::End => (CallKind::End, vec![], vec![], vec![]),
                 SynthCall::Shader(a) => (CallKind::Shader, a.to_vec(), vec![], vec![]),
+                SynthCall::ShaderHashed(a) => (CallKind::Shader, a.to_vec(), vec![], vec![]),
                 SynthCall::VideoOut { kind, args, blob } => {
                     let mut a = vec![*kind];
                     a.extend_from_slice(args);

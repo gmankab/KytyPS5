@@ -43,6 +43,8 @@ pub struct ShaderMapping {
     pub num_input_semantics: u32,
     pub code_size_bytes: u32,
     pub scratch_size_dwords: u32,
+    /// `ShaderCodeHash` taken at registration (8th argument; captures before it lack it).
+    pub code_hash: Option<u64>,
 }
 
 /// A call record, decoded by kind.
@@ -213,6 +215,7 @@ impl<'a> CallRecord<'a> {
                     num_input_semantics: a(4).unwrap() as u32,
                     code_size_bytes: a(5).unwrap() as u32,
                     scratch_size_dwords: a(6).unwrap() as u32,
+                    code_hash: a(7).map(|h| h as u64),
                 })
             }
             CallKind::Unknown(_) => other,

@@ -3417,7 +3417,7 @@ impl RenderSide for LiveRender<'_> {
         if rec.user_data == 0 && rec.input_semantics == 0 && rec.num_input_semantics == 0 {
             self.stats.shaders_without_record += 1;
         }
-        let m = ShaderMapping {
+        let mut m = ShaderMapping {
             address: rec.code_address,
             binary_type: rec.shader_type,
             user_data: rec.user_data,
@@ -3425,7 +3425,16 @@ impl RenderSide for LiveRender<'_> {
             num_input_semantics: rec.num_input_semantics,
             code_size_bytes: rec.code_size_bytes,
             scratch_size_dwords: rec.scratch_size_dwords,
+            code_hash: None,
         };
+        // The code hash as of the registration, like the reference's `ShaderMapUserData`: the
+        // guest may free or reuse the code memory before a frame uses the shader (issue 123).
+        // Unreadable now: hashed at first use as before.
+        {
+            let mem = Arc::clone(&self.mem);
+            let rd = LiveRead { mem: &mem, seq: self.seq() };
+            m.code_hash = psvi_resolve::derive::hash_guest_code(&m, &rd);
+        }
         self.shader_maps.insert(m.address, m);
         self.resolve.register_shader(m);
     }
