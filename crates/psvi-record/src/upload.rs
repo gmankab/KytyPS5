@@ -730,16 +730,15 @@ impl Arena {
         &self.live
     }
 
-    /// Arena offset of a guest range that is already in the arena (one extent).
+    /// Arena offset of a guest range that is already in the arena (one extent). The key is the
+    /// one [`Self::guest`] used: the canonical address, or the guest address itself for a range
+    /// whose canonical form is split over several pieces.
     pub fn find_guest(&self, address: u64, len: u64) -> Option<u64> {
         let key = match &self.aliases {
             Some(m) if m.may_alias(address, len) => {
                 let mut v = Vec::new();
                 m.canonical(address, len.max(1), &mut v);
-                if v.len() != 1 {
-                    return None;
-                }
-                v[0].0
+                if v.len() == 1 { v[0].0 } else { address }
             }
             _ => address,
         };
@@ -1092,6 +1091,39 @@ mod tests {
         assert!(s);
         assert_eq!(o1, o2);
         assert_eq!(a.locate(0x2000_0100, 0x10), Some(vec![(o1, 0x10)]));
+    }
+
+    #[test]
+    fn alias_split_ranges_are_found_where_guest_put_them() {
+        // 0x2000_0000.. shows two physical pieces whose homes are not adjacent: its canonical
+        // form is split, so `guest` keys the extent by the guest address.
+        let m = AliasMap::from_mappings([
+            PhysMapping {
+                va: 0x1000_0000,
+                len: G,
+                phys: 0x10_0000,
+            },
+            PhysMapping {
+                va: 0x0800_0000,
+                len: G,
+                phys: 0x90_0000,
+            },
+            PhysMapping {
+                va: 0x2000_0000,
+                len: G,
+                phys: 0x10_0000,
+            },
+            PhysMapping {
+                va: 0x2000_0000 + G,
+                len: G,
+                phys: 0x90_0000,
+            },
+        ]);
+        let mut a = Arena::with_regions(256, P, 1 << 20);
+        a.set_aliases(Some(Arc::new(m)));
+        let (o, _, _) = a.guest(0x2000_0000, 2 * G, &mut mem);
+        assert_eq!(a.take_stats().alias_split, 1);
+        assert_eq!(a.find_guest(0x2000_0000, 2 * G), Some(o));
     }
 
     #[test]

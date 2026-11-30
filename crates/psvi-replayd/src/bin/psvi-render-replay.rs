@@ -3760,6 +3760,12 @@ fn main() -> ExitCode {
             red.iter().filter(|x| **x == Some(1)).count(),
             red.iter().filter(|x| **x == Some(2)).count()
         );
+        println!(
+            "target reloads after buffer writes: {} reloaded, {} stale not reloaded{}",
+            r.lower.target_reloads,
+            r.lower.target_reload_skipped,
+            if r.lower.target_reload { "" } else { " (off: PSVI_TARGET_RELOAD=0)" }
+        );
         let s = &r.stats;
         let ops = s.rendered_ops.max(1) as f64;
         println!(

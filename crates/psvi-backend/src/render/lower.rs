@@ -266,6 +266,12 @@ pub struct TargetSlot {
     pub last_frame: u32,
     /// False once retired (the slot may be reused).
     pub alive: bool,
+    /// Guest tile mode (raw SW_MODE) of the attachment that bound it; `None`: not known (the
+    /// target cannot be reloaded from guest memory).
+    pub tile: Option<u8>,
+    /// Buffer writes of the frame (`Lowering::target_writes`) the image has seen: later ones
+    /// over its memory make it stale.
+    pub synced: usize,
 }
 
 /// One prepared op.
@@ -684,6 +690,15 @@ pub struct Lowering {
     /// Guest buffers written by rendered ops of the frame: address -> (unit, max bytes) (DCC
     /// metadata writers).
     written: HashMap<u64, (u64, u64)>,
+    /// Buffer writes of rendered ops of the frame in queue order: (guest lo, hi, unit). A
+    /// render target whose memory a later write overlaps is reloaded before its next use.
+    target_writes: Vec<(u64, u64, u64)>,
+    /// Reload stale targets (`PSVI_TARGET_RELOAD=0` turns it off: comparison runs).
+    pub target_reload: bool,
+    /// Targets reloaded from the arena after buffer writes over their memory; stale targets
+    /// not reloaded (written in the same unit, not in the arena, no guest layout).
+    pub target_reloads: u64,
+    pub target_reload_skipped: u64,
     /// Seed availability per surface (seeds are static per frame).
     seeded: HashMap<(u64, u32, u32), bool>,
     pub dcc_cleared: u64,
@@ -1002,6 +1017,10 @@ impl Lowering {
             cache_retire_open: Default::default(),
             cache_retire_ready: Default::default(),
             written: HashMap::new(),
+            target_writes: Vec::new(),
+            target_reload: std::env::var_os("PSVI_TARGET_RELOAD").is_none_or(|v| v != "0"),
+            target_reloads: 0,
+            target_reload_skipped: 0,
             seeded: HashMap::new(),
             dcc_cleared: 0,
             dcc_checked: 0,
@@ -1396,6 +1415,10 @@ impl Lowering {
             .collect();
         self.textures.reset_frame();
         self.written.clear();
+        self.target_writes.clear();
+        for t in &mut self.targets {
+            t.synced = 0;
+        }
         self.seeded.clear();
         self.images_made = 0;
         self.views_made = 0;
@@ -1605,6 +1628,8 @@ impl Lowering {
             storage: false,
             last_frame: frame,
             alive: true,
+            tile: None,
+            synced: 0,
         };
         self.stats.targets_created += 1;
         if let Some(i) = self.targets.iter().position(|t| !t.alive) {
@@ -1749,20 +1774,23 @@ impl Lowering {
                         f,
                         true,
                     )?;
+                    self.targets[i as usize].tile = Some(c.image.tile_mode);
                     if color_bound(seg, u32::from(c.slot), w.state.as_ref()) {
                         tset.color[usize::from(c.slot.min(7))] = Some(i);
                     }
                 }
                 if let Some(d) = rt.depth.as_ref().filter(|d| depth_bound(d, w.state.as_ref())) {
                     let f = vk::Format::from_raw(d.view_format);
-                    tset.depth = Some(self.target(
+                    let i = self.target(
                         d.image.address,
                         seg.canonical_base(d.image.address),
                         d.image.width,
                         d.image.height,
                         f,
                         false,
-                    )?);
+                    )?;
+                    self.targets[i as usize].tile = Some(d.image.tile_mode);
+                    tset.depth = Some(i);
                 }
             }
         }
@@ -3379,6 +3407,62 @@ impl Lowering {
                 emit_content(pi, ri, needs, &mut staging, &self.targets, &contents[next_content]);
                 next_content += 1;
             }
+            // Render targets whose guest memory a buffer write changed since the image last saw
+            // it: reloaded from the arena before this use (the reference's texture cache reads
+            // the image from the GPU-written memory again). A write of this unit has not run
+            // yet: not readable here, counted.
+            {
+                let unit_no = self.stats.units;
+                let mut used: Vec<u32> = p.targets.color.iter().flatten().copied().chain(p.targets.depth).collect();
+                for &(v, _) in &p.views {
+                    if let Some(tv) = self.textures.views.get(v)
+                        && let Some(&TexSource::Target(ti)) = self.textures.images.get(tv.image).map(|i| &i.source)
+                    {
+                        used.push(ti);
+                    }
+                }
+                used.sort_unstable();
+                used.dedup();
+                if !self.target_reload {
+                    used.clear();
+                }
+                for ti in used {
+                    let Some(t) = self.targets.get(ti as usize).filter(|t| t.alive) else {
+                        continue;
+                    };
+                    let layout = target_guest_layout(t);
+                    let size = layout.as_ref().map_or(1, |(l, _)| l.total_size.max(1));
+                    let ranges = [(t.address, t.address + size), (t.canon, t.canon + size)];
+                    let n = self.target_writes.len();
+                    let Some(w) = stale_by(&self.target_writes, t.synced, &ranges) else {
+                        continue;
+                    };
+                    let w = self.target_writes[w];
+                    self.targets[ti as usize].synced = n;
+                    let t = &self.targets[ti as usize];
+                    let reload = (w.2 != unit_no)
+                        .then_some(())
+                        .and(layout)
+                        .and_then(|(l, a)| {
+                            let off = reload_offset(&self.arena, t, size, w)?;
+                            let tiled = arena_access.as_deref_mut()?.read(off, size)?;
+                            let mut lin = vec![0u8; usize::try_from(l.linear().size).ok()?];
+                            psvi_detile::Detiler::detile(&psvi_detile::CpuDetiler::default(), &l, &tiled, &mut lin)
+                                .ok()?;
+                            Some((a, lin))
+                        });
+                    match reload {
+                        Some((a, lin)) => {
+                            emit_content(pi, ri, needs, &mut staging, &self.targets, &(pidx, ti, a, lin));
+                            self.target_reloads += 1;
+                        }
+                        None => self.target_reload_skipped += 1,
+                    }
+                }
+                for b in p.buffers.iter().filter(|b| b.written) {
+                    self.target_writes.push((b.guest, b.guest + b.bytes, unit_no));
+                }
+            }
             if let Some(g) = &p.guard
                 && !hoist
             {
@@ -4115,6 +4199,59 @@ pub const VIEW_FRAME_BASE: u32 = 0;
 
 /// The planner settings of the renderer: heap-wildcard reads use the preferred sampled layouts
 /// (the heap's element descriptors name `SHADER_READ_ONLY` / `DEPTH_STENCIL_READ_ONLY`).
+/// The newest buffer write in `writes[since..]` ((lo, hi, unit)) that overlaps one of `ranges`
+/// ([lo, hi) each): the write that makes a render target over those ranges stale.
+fn stale_by(writes: &[(u64, u64, u64)], since: usize, ranges: &[(u64, u64)]) -> Option<usize> {
+    let since = since.min(writes.len());
+    (since..writes.len())
+        .rev()
+        .find(|&i| ranges.iter().any(|&(lo, hi)| writes[i].0 < hi && lo < writes[i].1))
+}
+
+/// A render target's level-0 guest layout and the aspect its bytes are (colour, or the depth
+/// plane; stencil planes are not reloaded). `None` for an unknown tile mode or a format whose
+/// host bytes are not the guest's (packed formats with a colour transform).
+fn target_guest_layout(t: &TargetSlot) -> Option<(psvi_detile::SurfaceLayout, u8)> {
+    use vk::Format as F;
+    let mode = psvi_detile::Mode::from_raw(t.tile?)?;
+    let (bytes, a) = if t.aspects == aspect::COLOR {
+        if matches!(
+            t.format,
+            F::B10G11R11_UFLOAT_PACK32
+                | F::A2B10G10R10_UNORM_PACK32
+                | F::A2R10G10B10_UNORM_PACK32
+                | F::A2B10G10R10_UINT_PACK32
+                | F::A2R10G10B10_UINT_PACK32
+        ) {
+            return None;
+        }
+        (super::tex::texel_bytes(t.format)?, aspect::COLOR)
+    } else if t.aspects & aspect::DEPTH != 0 {
+        match t.format {
+            F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => (4, aspect::DEPTH),
+            F::D16_UNORM | F::D16_UNORM_S8_UINT => (2, aspect::DEPTH),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let d = psvi_detile::SurfaceDesc::new_2d(bytes, 1, mode, t.width, t.height, 1, 1);
+    Some((psvi_detile::surface_layout(&d).ok()?, a))
+}
+
+/// Arena offset of a stale target's guest bytes `[address, address + size)`: inside the
+/// extent of the write `w` that made it stale when the write covers it (that extent is keyed
+/// the way the write's binding was: an alias-split range by its guest address), else the
+/// target's own range.
+fn reload_offset(arena: &Arena, t: &TargetSlot, size: u64, w: (u64, u64, u64)) -> Option<u64> {
+    for base in [t.address, t.canon] {
+        if w.0 <= base && base + size <= w.1 {
+            return arena.find_guest(w.0, w.1 - w.0).map(|o| o + (base - w.0));
+        }
+    }
+    arena.find_guest(t.address, size)
+}
+
 pub fn plan_config() -> psvi_plan::Config {
     psvi_plan::Config {
         heap_preferred_layouts: true,
@@ -4157,6 +4294,60 @@ mod tests {
     use psvi_pipeline::bind_facts::{BufferFact, buffer_flags};
     use psvi_pipeline::layout::{self as pl, KIND_BUFFERS, KIND_SHADER_DATA, Stage};
     use std::sync::Mutex;
+
+    fn slot(address: u64, canon: u64, format: vk::Format, aspects: u8, tile: Option<u8>) -> TargetSlot {
+        TargetSlot {
+            address,
+            width: 64,
+            height: 64,
+            format,
+            aspects,
+            id: TARGET_ID0,
+            canon,
+            defined: true,
+            storage: false,
+            last_frame: 0,
+            alive: true,
+            tile,
+            synced: 0,
+        }
+    }
+
+    #[test]
+    fn buffer_writes_over_target_memory_make_it_stale_until_reloaded() {
+        let t = slot(0x10_0000, 0x20_0000, vk::Format::R8G8B8A8_UNORM, aspect::COLOR, Some(0x1b));
+        let (l, a) = target_guest_layout(&t).unwrap();
+        assert_eq!(a, aspect::COLOR);
+        assert!(l.total_size >= 64 * 64 * 4);
+        assert_eq!(l.linear().size, 64 * 64 * 4);
+        let ranges = [(t.address, t.address + l.total_size), (t.canon, t.canon + l.total_size)];
+        // A write next to the target does not touch it; one over its guest or canonical
+        // address does; the newest overlapping write is the one to reload from.
+        let mut w = vec![(0x0, 0x10_0000, 1)];
+        assert_eq!(stale_by(&w, 0, &ranges), None);
+        w.push((0x20_0000, 0x21_0000, 2));
+        w.push((0xf_0000, 0x10_0010, 3));
+        assert_eq!(stale_by(&w, 0, &ranges), Some(2));
+        // Once reloaded (synced past them) earlier writes no longer count; a later one does.
+        assert_eq!(stale_by(&w, w.len(), &ranges), None);
+        w.push((0x10_1000, 0x10_1004, 4));
+        assert_eq!(stale_by(&w, 3, &ranges), Some(3));
+        // A stale index past the log (frame reset) is harmless.
+        assert_eq!(stale_by(&w, 99, &ranges), None);
+    }
+
+    #[test]
+    fn reloadable_targets_have_a_known_guest_layout() {
+        let d = slot(0x10_0000, 0x10_0000, vk::Format::D32_SFLOAT_S8_UINT, aspect::DEPTH | aspect::STENCIL, Some(0x18));
+        let (l, a) = target_guest_layout(&d).unwrap();
+        assert_eq!((a, l.desc.element_bytes), (aspect::DEPTH, 4));
+        // Unknown tile mode, colour formats the host stores differently: not reloaded.
+        assert!(target_guest_layout(&slot(0, 0, vk::Format::R8G8B8A8_UNORM, aspect::COLOR, None)).is_none());
+        assert!(
+            target_guest_layout(&slot(0, 0, vk::Format::B10G11R11_UFLOAT_PACK32, aspect::COLOR, Some(0x1b)))
+                .is_none()
+        );
+    }
 
     struct Mem;
     impl GuestRead for Mem {
