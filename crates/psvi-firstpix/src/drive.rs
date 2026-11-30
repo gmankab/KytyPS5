@@ -475,6 +475,8 @@ pub fn drive_late<'c>(
     let t_phase = std::time::Instant::now();
     let mut phase_s: Vec<(&str, f64)> = Vec::new();
     let (mut advance_ns, mut cp_ns, mut resolve_all_ns) = (0u64, 0u64, 0u64);
+    let (mut first_ns, mut late_ns, mut late_read_ns) = (0u64, 0u64, 0u64);
+    let mut slowest: Vec<(u64, u64, [u64; 4])> = Vec::new();
     // ---- scan ----
     let events =
         psvi_scan::capture::intake_events(cap).map_err(|e| Error::Stage(format!("intake: {e}")))?;
@@ -805,10 +807,19 @@ pub fn drive_late<'c>(
             counts: op.ud.counts,
         };
         let t_op = std::time::Instant::now();
+        let ph0 = stage.phase_ns;
         let out = WalkerGuard::scoped(map.guard_counts(), &load, || {
             stage.resolve_op(&reader, &inp)
         })
         .map_err(|e| Error::Stage(format!("walker guard: {e}")))?;
+        let first_parts = [
+            (stage.phase_ns[0] - ph0[0]) / 1_000_000,
+            (stage.phase_ns[1] - ph0[1]) / 1_000_000,
+            (stage.phase_ns[2] - ph0[2]) / 1_000_000,
+            out.heap_ns / 1_000_000,
+        ];
+        first_ns += t_op.elapsed().as_nanos() as u64;
+        let t_late = std::time::Instant::now();
         // GPU-dependent walk: take the late-memory resolve (counted; changed = the bindings or
         // a module differ from the release-time result).
         let gpu_dependent = out.segment.as_ref().is_some_and(|seg| {
@@ -958,8 +969,11 @@ pub fn drive_late<'c>(
                         } else {
                             let pg = a & !4095;
                             let page = cache.entry(pg).or_insert_with(|| {
+                                let t_rd = std::time::Instant::now();
                                 let mut b = Box::new([0u8; 4096]);
-                                cap.memory_at(end).read(pg, &mut b[..]).ok().map(|_| b)
+                                let r = cap.memory_at(end).read(pg, &mut b[..]).ok().map(|_| b);
+                                late_read_ns += t_rd.elapsed().as_nanos() as u64;
+                                r
                             });
                             let Some(page) = page.as_ref() else { continue };
                             let o = (a - pg) as usize;
@@ -1097,6 +1111,7 @@ pub fn drive_late<'c>(
             }
             late_changed += u64::from(changed_late);
         }
+        late_ns += t_late.elapsed().as_nanos() as u64;
         // `--gpu-resolve` diagnostics: an op walked on the run's own GPU words whose modules are
         // not the reference's (refused later). Its run words that differ from the capture's
         // frame-end memory are noted (address, run word, frame-end word): the reference's GPU
@@ -1204,6 +1219,7 @@ pub fn drive_late<'c>(
         }
         let resolve_ns = t_op.elapsed().as_nanos() as u64;
         resolve_all_ns += resolve_ns;
+        slowest.push((resolve_ns, target.unwrap_or(u64::MAX), first_parts));
         let use_map: &GuestMap<'_> = &map;
         let reader = MapReader(use_map);
         let load = |a| use_map.guard_load(a);
@@ -1573,12 +1589,24 @@ pub fn drive_late<'c>(
             prev = *at;
         }
         notes.push(format!(
-            "drive timing: {}, op loop {:.1} s (memory advance {:.1} s, command-processor writes {:.1} s, resolve {:.1} s)",
+            "drive timing: {}, op loop {:.1} s (memory advance {:.1} s, command-processor writes {:.1} s, resolve {:.1} s: first walk {:.1} s, late memory {:.1} s of which late page reads {:.1} s)",
             parts.join(", "),
             t_phase.elapsed().as_secs_f64() - prev,
             advance_ns as f64 / 1e9,
             cp_ns as f64 / 1e9,
-            resolve_all_ns as f64 / 1e9
+            resolve_all_ns as f64 / 1e9,
+            first_ns as f64 / 1e9,
+            late_ns as f64 / 1e9,
+            late_read_ns as f64 / 1e9
+        ));
+        slowest.sort_unstable_by(|a, b| b.cmp(a));
+        let over = slowest.iter().filter(|s| s.0 > 10_000_000).count();
+        notes.push(format!(
+            "drive timing: {} of {} resolved ops took over 10 ms ({:.1} s together); slowest (ms, op, [parallel phase, post-pass, serial redos, heap] ms): {:?}",
+            over,
+            slowest.len(),
+            slowest.iter().take(over).map(|s| s.0).sum::<u64>() as f64 / 1e9,
+            slowest.iter().take(8).map(|s| (s.0 / 1_000_000, s.1, s.2)).collect::<Vec<_>>()
         ));
     }
     out_ops.sort_by_key(|o| o.ordinal);
