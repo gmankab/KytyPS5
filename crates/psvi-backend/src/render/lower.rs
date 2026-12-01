@@ -1842,6 +1842,28 @@ impl Lowering {
         }
     }
 
+    /// [`Self::memory_changed`] for every range of one collect of CPU writes: the same effect as
+    /// one call per range, with the texture cache searched once for all of them
+    /// ([`super::tex::Textures::invalidate_ranges`]) instead of once per range.
+    pub fn memory_changed_ranges(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut r = self.cache.invalidate_ranges(ranges);
+        self.cache_stats.invalidated += r.images.len() as u64;
+        self.cache_unlive(&r.images);
+        self.cache_retire_open.append(&mut r);
+        for &(lo, hi) in ranges {
+            self.arena.memory_changed(lo, hi);
+            if !self.carried.ranges.is_empty() {
+                self.carry_stats.healed_cpu_bytes += self.carried.remove_range(lo, hi);
+            }
+            if !self.expired.ranges.is_empty() {
+                self.expired.remove_range(lo, hi);
+            }
+        }
+    }
+
     /// The host supplies the bytes of guest range `[lo, hi)` (canonical addresses) that a refused
     /// op should have written (offline shortcut: a pass kept off the GPU whose outputs come from
     /// the capture's write-back): the range is no longer tainted and the arena re-reads it from

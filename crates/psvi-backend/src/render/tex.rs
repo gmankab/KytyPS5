@@ -158,6 +158,22 @@ fn apply_mip_drop(t: &mut TexImage, d: u32, floor: u32) {
     }
 }
 
+/// `ranges` (`[lo, hi)`, empty ones included) sorted by start, with ranges that touch or
+/// overlap merged: as a hit test (`address < hi && lo < end`) the result hits exactly what one
+/// of the inputs hits (an empty `[x, x)` inside or at the edge of another range adds nothing).
+pub fn merge_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = ranges.iter().map(|&(a, b)| (a, b.max(a))).collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some((_, h)) if a <= *h => *h = (*h).max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// Bytes of `regions` (offsets into a linear layout of `total` bytes): each region runs to the
 /// next region's offset, the last to `total`.
 fn kept_region_bytes(regions: &[Region], total: u64) -> u64 {
@@ -749,12 +765,43 @@ impl Textures {
     /// earlier is not hit again). Ops prepared before the call may still bind them: the owner
     /// destroys their device objects only after those ops' unit ([`Self::release`]).
     pub fn invalidate(&mut self, lo: u64, hi: u64) -> Retired {
+        self.invalidate_ranges(&[(lo, hi)])
+    }
+
+    /// [`Self::invalidate`] for several ranges at once (the CPU writes of one collect): the
+    /// images that one of the ranges hits, retired in one pass over the table. The same images
+    /// as one [`Self::invalidate`] per range: an image is hit when `address < hi` and
+    /// `lo < address + max(bytes, 1)` for some range. Ranges are sorted and merged first
+    /// (merging two ranges that touch or overlap hits exactly the images either one hits), so
+    /// an image costs one binary search instead of one test per range (a world frame reports
+    /// about 300 ranges over a table of about 1,700 images).
+    pub fn invalidate_ranges(&mut self, ranges: &[(u64, u64)]) -> Retired {
+        // Inverted ranges (`hi < lo`) keep their literal test (no caller makes them).
+        let inverted: Vec<(u64, u64)> = ranges.iter().copied().filter(|r| r.0 > r.1).collect();
+        let merged = if inverted.is_empty() {
+            merge_ranges(ranges)
+        } else {
+            merge_ranges(&ranges.iter().copied().filter(|r| r.0 <= r.1).collect::<Vec<_>>())
+        };
+        if merged.is_empty() && inverted.is_empty() {
+            return Retired::default();
+        }
+        let top = if inverted.is_empty() { merged.last().map_or(0, |r| r.1) } else { u64::MAX };
         let hit: std::collections::HashSet<usize> = self
             .images
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                !self.retired.contains(i) && t.address < hi && lo < t.address + t.bytes().max(1)
+                if t.address >= top {
+                    return false;
+                }
+                let end = || t.address + t.bytes().max(1);
+                // The first range ending above the image's start; earlier ones end at or below
+                // it, later ones start at or above this one's start.
+                let k = merged.partition_point(|r| r.1 <= t.address);
+                (merged.get(k).is_some_and(|r| r.0 < end())
+                    || inverted.iter().any(|&(lo, hi)| t.address < hi && lo < end()))
+                    && !self.retired.contains(i)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1803,6 +1850,130 @@ pub(crate) mod tests {
         assert_eq!(r2.images, vec![ia2]);
         assert_eq!(r2.views, vec![va2]);
         assert_eq!(t.images.len(), 3, "tombstones keep their slots");
+    }
+
+    /// A table of `n` images at pseudo-random addresses (some overlapping), and the same table
+    /// built again (both bind the same requests in the same order).
+    fn many(n: usize, seed: u64) -> ((Textures, Arena), Vec<ImageReq>) {
+        let mut s = seed;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let reqs: Vec<ImageReq> = (0..n)
+            .map(|_| {
+                let a = 0x10_0000 + (next() % 0x4000) * 0x400;
+                req(a, 8 + (next() % 64) as u32 * 4, 4 + (next() % 32) as u32)
+            })
+            .collect();
+        let (mut t, mut a) = cache();
+        for r in &reqs {
+            bind(&mut t, &mut a, r);
+        }
+        ((t, a), reqs)
+    }
+
+    /// One `invalidate_ranges` over a collect's ranges retires exactly the images (and views)
+    /// that one `invalidate` per range retires, in tables with images retired earlier, ranges
+    /// that touch, overlap, are empty or lie outside every image.
+    #[test]
+    fn invalidate_ranges_matches_one_call_per_range() {
+        for seed in 1..40u64 {
+            let ((mut t1, _), _) = many(200, seed);
+            let ((mut t2, _), _) = many(200, seed);
+            assert_eq!(t1.images.len(), t2.images.len());
+            let mut s = seed * 7919;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            for round in 0..6 {
+                let ranges: Vec<(u64, u64)> = (0..(1 + next() % 40))
+                    .map(|_| {
+                        let lo = 0x10_0000 + next() % 0x110_0000;
+                        match next() % 9 {
+                            0 => (lo, lo),
+                            1 | 2 => (lo, lo + 4096),
+                            3 | 4 => (lo, lo + next() % 0x2_0000),
+                            5 => (lo, lo - next() % 0x400),
+                            _ => (lo, lo + next() % 0x400),
+                        }
+                    })
+                    .collect();
+                let mut one = Retired::default();
+                for &(lo, hi) in &ranges {
+                    let mut r = t1.invalidate(lo, hi);
+                    one.append(&mut r);
+                }
+                let all = t2.invalidate_ranges(&ranges);
+                let (mut i1, mut v1) = (one.images.clone(), one.views.clone());
+                i1.sort_unstable();
+                v1.sort_unstable();
+                assert_eq!((i1, v1), (all.images, all.views), "seed {seed} round {round}");
+            }
+        }
+    }
+
+    /// Cost of a world collect (about 1,700 cache images, 320 ranges): one pass per range (the
+    /// old way) against one pass for all. `cargo test -p psvi-backend --release -- --ignored
+    /// --nocapture invalidate_ranges_cost`.
+    #[test]
+    #[ignore = "timing"]
+    fn invalidate_ranges_cost() {
+        let ((mut t1, _), _) = many(1700, 3);
+        let ((mut t2, _), _) = many(1700, 3);
+        // Most of the cache's images are retired tombstones in a live run (alive ~80 of ~1,700).
+        let retire: Vec<usize> = (0..t1.images.len()).filter(|i| i % 20 != 0).collect();
+        t1.retire_images(&retire);
+        t2.retire_images(&retire);
+        let ranges: Vec<(u64, u64)> = (0..320u64)
+            .map(|i| {
+                let lo = 0x4000_0000 + i * 0x2_0000;
+                (lo, lo + 0x1_0000)
+            })
+            .collect();
+        // The scan `invalidate` did before (the retired set asked first, for every image).
+        let t0 = std::time::Instant::now();
+        let mut old_hits = 0usize;
+        for &(lo, hi) in &ranges {
+            old_hits += t1
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| {
+                    !t1.retired.contains(i) && t.address < hi && lo < t.address + t.bytes().max(1)
+                })
+                .count();
+        }
+        let old = t0.elapsed();
+        let t0 = std::time::Instant::now();
+        for &(lo, hi) in &ranges {
+            t1.invalidate(lo, hi);
+        }
+        let per_range = t0.elapsed();
+        eprintln!("invalidate: old scan {:.2} ms ({old_hits} hits)", old.as_secs_f64() * 1e3);
+        let t0 = std::time::Instant::now();
+        t2.invalidate_ranges(&ranges);
+        let batched = t0.elapsed();
+        eprintln!(
+            "invalidate: {} images x {} ranges: per range {:.2} ms, batched {:.3} ms",
+            t1.images.len(),
+            ranges.len(),
+            per_range.as_secs_f64() * 1e3,
+            batched.as_secs_f64() * 1e3
+        );
+    }
+
+    #[test]
+    fn merge_ranges_sorts_and_joins() {
+        assert_eq!(
+            merge_ranges(&[(10, 20), (0, 5), (5, 5), (20, 30), (40, 40), (18, 19)]),
+            vec![(0, 5), (10, 30), (40, 40)]
+        );
     }
 
     /// Budget eviction retires named images like an invalidation: once, with their views,
