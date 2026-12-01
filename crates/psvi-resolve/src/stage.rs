@@ -2293,6 +2293,59 @@ mod tests {
     }
 
     #[test]
+    fn host_emitted_facts_bound_call_program_writers_once_known() {
+        use crate::emitted::EmittedFacts;
+        use crate::work::stage_pt_reach;
+        use psvi_pipeline::bind_facts::BindFacts;
+        let reg = EmittedFacts::default();
+        let reach = |id: u64| {
+            stage_pt_reach(PageTableUse::Unknown, Some(id), None, |m| {
+                reg.address_writes(m)
+            })
+        };
+        // Walked before the emission finished: unknown, the wildcard.
+        assert_eq!(reach(7), PtReach::Unbounded);
+        // The host emitted it: a module without address writes is bounded by its ranges...
+        reg.insert(
+            7,
+            Arc::new(BindFacts {
+                has_address_writes: false,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(reach(7), PtReach::Bounded);
+        // ...one with address writes stays unbounded.
+        reg.insert(
+            8,
+            Arc::new(BindFacts {
+                has_address_writes: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(reach(8), PtReach::Unbounded);
+        // The walk's own facts come first; read-only page-table use never looks.
+        assert_eq!(
+            stage_pt_reach(PageTableUse::Unknown, Some(9), Some(false), |_| Some(true)),
+            PtReach::Bounded
+        );
+        assert_eq!(
+            stage_pt_reach(PageTableUse::ReadOnly, Some(8), None, |_| panic!(
+                "looked up"
+            )),
+            PtReach::None
+        );
+        // A wildcard that entered before the facts arrived stays: later readers are flagged.
+        let mut d = GpuDirty::default();
+        let mut p = Vec::new();
+        wildcard_pieces(None, &[], &mut p);
+        for &(a, b) in &p {
+            d.add_wildcard_canonical(a, b - a);
+        }
+        assert_eq!(reach(7), PtReach::Bounded);
+        assert!(d.overlaps(0x4000_0000, 4));
+    }
+
+    #[test]
     fn wildcard_is_all_gpu_memory_but_cpu_only_ranges() {
         let mut p = Vec::new();
         wildcard_pieces(None, &[], &mut p);

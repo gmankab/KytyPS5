@@ -259,6 +259,26 @@ pub fn pt_reach(
     }
 }
 
+/// [`pt_reach`] of a walked stage: the address-write fact comes from the facts the walk found
+/// (`walk_facts`), else from every record known now (`lookup`: `Programs::address_writes`, which
+/// includes the call-program modules the host emitted), looked up only for stages that may
+/// write through the page table. A module whose facts are not known yet is unbounded for this
+/// walk, also if they arrive later.
+pub fn stage_pt_reach(
+    page_table: PageTableUse,
+    module_id: Option<u64>,
+    walk_facts: Option<bool>,
+    lookup: impl Fn(u64) -> Option<bool>,
+) -> PtReach {
+    let addr_writes = match page_table {
+        PageTableUse::ReadWrite | PageTableUse::Unknown => {
+            module_id.and_then(|m| walk_facts.or_else(|| lookup(m)))
+        }
+        PageTableUse::None | PageTableUse::ReadOnly => None,
+    };
+    pt_reach(page_table, module_id, addr_writes)
+}
+
 /// The guest range a written V# can reach on the GPU: the descriptor's range clipped to what the
 /// lowering binds of it (`psvi_ir::resolved::buffer_cap`); a shader cannot store beyond its
 /// binding. Returns the range and whether the cap clipped it.
@@ -1391,7 +1411,16 @@ impl Shared<'_> {
                 (false, Some(f)) if f.address_writes => PageTableUse::ReadWrite,
                 _ => PageTableUse::ReadOnly,
             };
-            match pt_reach(page_table, module_id, facts.map(|f| f.address_writes)) {
+            // The module's address-write fact from every record known now (also call-program
+            // modules the host emitted: `Programs::emitted`); looked up only for stages that
+            // may write through the page table.
+            let reach = stage_pt_reach(
+                page_table,
+                module_id,
+                facts.map(|f| f.address_writes),
+                |m| self.programs.address_writes(m),
+            );
+            match reach {
                 PtReach::None => {}
                 PtReach::Bounded => op.counters.pt_bounded += 1,
                 PtReach::NoModule => op.counters.pt_no_module += 1,

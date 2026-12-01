@@ -47,6 +47,9 @@ pub struct Programs {
     /// Programs neither store nor recipes know, translated live, and their emitted modules
     /// ([`crate::live`]).
     live: crate::live::Live,
+    /// Binding facts of the modules the host emits (call programs), shared with the host
+    /// ([`Self::emitted`]).
+    emitted: Arc<crate::emitted::EmittedFacts>,
     /// Program key hash -> its first usable recipe and (on first use) that recipe's
     /// translation: emits modules for specializations none of the compiled modules has.
     recipe_progs: HashMap<u64, (u32, Arc<RecipeCell>)>,
@@ -490,6 +493,7 @@ impl Programs {
             store_modules,
             probed: Default::default(),
             live: crate::live::Live::default(),
+            emitted: Arc::default(),
             recipe_progs,
             variants: None,
             first_sight: FirstSight::default(),
@@ -740,6 +744,21 @@ impl Programs {
     /// The live translations and their module table.
     pub fn live(&self) -> &crate::live::Live {
         &self.live
+    }
+
+    /// The registry of host-emitted modules' binding facts (the host keeps a clone and inserts
+    /// what it emits; resolve reads it, [`Self::address_writes`]).
+    pub fn emitted(&self) -> &Arc<crate::emitted::EmittedFacts> {
+        &self.emitted
+    }
+
+    /// Whether module `id` stores through device addresses, from every record known now: the
+    /// host-emitted modules ([`Self::emitted`]), then the live-emitted and stored ones
+    /// ([`Self::facts`]). `None`: unknown (no record yet).
+    pub fn address_writes(&self, id: u64) -> Option<bool> {
+        self.emitted
+            .address_writes(id)
+            .or_else(|| self.facts(id).map(|f| f.address_writes))
     }
 
     /// A module that is not in the store but was emitted live (a program translated live), by

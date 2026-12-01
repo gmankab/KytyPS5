@@ -11,6 +11,7 @@ pub mod census;
 pub mod chain;
 pub mod derive;
 pub mod dirty;
+pub mod emitted;
 pub mod draw_state;
 pub mod fill;
 pub mod heap;

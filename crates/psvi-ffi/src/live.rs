@@ -164,8 +164,9 @@ impl psvi_record::bind::GuestRead for LiveRead<'_> {
 struct StoreFacts<'s> {
     store: &'s psvi_shader::Store,
     cache: RefCell<HashMap<u64, Option<Arc<BindFacts>>>>,
-    /// Call-program modules emitted live (not in the store).
-    extra: RefCell<HashMap<u64, Arc<BindFacts>>>,
+    /// Call-program modules emitted live (not in the store): resolve's registry
+    /// (`Programs::emitted`), so its page-table bound sees them too.
+    extra: Arc<psvi_resolve::emitted::EmittedFacts>,
     /// Stored modules that need host data PSVI does not write yet (why).
     unsupported: RefCell<HashMap<u64, &'static str>>,
     /// Stored modules whose loop trip count is a flattened-SRT word (read with their facts).
@@ -188,8 +189,8 @@ pub(crate) fn facts_of(id: u64, m: &psvi_shader::Module) -> Option<BindFacts> {
 
 impl ModuleSource for StoreFacts<'_> {
     fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
-        if let Some(f) = self.extra.borrow().get(&id) {
-            return Some(Arc::clone(f));
+        if let Some(f) = self.extra.get(id) {
+            return Some(f);
         }
         if let Some(f) = self.cache.borrow().get(&id) {
             return f.clone();
@@ -2166,7 +2167,7 @@ impl<'s> LiveRender<'s> {
             facts: StoreFacts {
                 store: programs.store(),
                 cache: RefCell::new(HashMap::new()),
-                extra: RefCell::new(HashMap::new()),
+                extra: Arc::clone(programs.emitted()),
                 unsupported: RefCell::new(HashMap::new()),
                 trips: RefCell::new(HashMap::new()),
             },
@@ -3586,7 +3587,7 @@ impl<'s> LiveRender<'s> {
     ) -> Result<(), String> {
         use crate::callprog::CallState;
         for (id, f) in self.calls.poll() {
-            self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+            self.facts.extra.insert(id, Arc::new(f));
         }
         let mut need: Vec<(u8, u64)> = Vec::new();
         let mut pending = false;
@@ -3650,7 +3651,7 @@ impl<'s> LiveRender<'s> {
                 let t = Instant::now();
                 loop {
                     for (id, f) in self.calls.poll() {
-                        self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+                        self.facts.extra.insert(id, Arc::new(f));
                     }
                     let mut pending = false;
                     for sb in w.stages.get(&seg.stages) {
@@ -3719,14 +3720,14 @@ impl<'s> LiveRender<'s> {
     fn learn_module_facts(&mut self, seg: &ResolvedSegment, w: &ShaderWork) {
         // Facts of finished emissions and of call programs loaded from the side file.
         for (id, f) in self.calls.poll() {
-            self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+            self.facts.extra.insert(id, Arc::new(f));
         }
         let extra = &self.facts.extra;
         let programs = self.resolve.programs();
         let unknown = RefCell::new(Vec::new());
         self.renderer.lower.note_module_facts(seg, w, |id| {
-            if let Some(f) = extra.borrow().get(&id) {
-                return Some(f.has_address_writes);
+            if let Some(w) = extra.address_writes(id) {
+                return Some(w);
             }
             let f = programs.facts(id).map(|f| f.address_writes);
             if f.is_none() {
@@ -3793,7 +3794,7 @@ impl<'s> LiveRender<'s> {
     fn serve_live_modules(&mut self, seg: &ResolvedSegment, w: &ShaderWork) -> Result<(), String> {
         // Modules checked meanwhile (spirv-val on the emission workers) are ready now.
         for (id, f) in self.calls.poll() {
-            self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+            self.facts.extra.insert(id, Arc::new(f));
         }
         for sb in w.stages.get(&seg.stages).iter().filter(|sb| sb.call_link == 0) {
             let Some(id) = sb.module.module_id else { continue };
@@ -3801,7 +3802,7 @@ impl<'s> LiveRender<'s> {
             match self.calls.serve_live(&lm) {
                 Ok(Some(f)) => {
                     self.stats.live_modules += 1;
-                    self.facts.extra.borrow_mut().insert(id, Arc::new(f));
+                    self.facts.extra.insert(id, Arc::new(f));
                 }
                 Ok(None) => {}
                 Err(why) => return Err(format!("live translation {id:016x}: {why}")),
@@ -5004,6 +5005,11 @@ impl RenderSide for LiveRender<'_> {
                 self.seg_changed.clear();
                 self.seg_late = false;
                 self.stats.defer.pre_clone_ns += t.elapsed().as_nanos() as u64;
+            }
+            // Facts of finished call-program emissions (and side-file entries) before the walks:
+            // resolve bounds their device-address writes by them.
+            for (id, f) in self.calls.poll() {
+                self.facts.extra.insert(id, Arc::new(f));
             }
             crate::diag::phase(crate::diag::RESOLVE);
             let res = self.resolve.run(&rd, scan, self.op_index, &mut resolved);
