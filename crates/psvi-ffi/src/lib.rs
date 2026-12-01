@@ -42,6 +42,8 @@ pub mod drive;
 pub mod drive_run;
 pub mod render;
 #[cfg(feature = "render")]
+pub mod cpu_write_diag;
+#[cfg(feature = "render")]
 pub mod live;
 pub mod live_faults;
 #[cfg(feature = "render")]

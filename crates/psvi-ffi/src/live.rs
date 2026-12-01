@@ -1367,6 +1367,8 @@ pub struct LiveRender<'s> {
     writes_seq: u64,
     /// PSVI_RENDER_CPU_WRITES=0: the memory's CPU-write source is ignored (diagnostics).
     cpu_writes_off: bool,
+    /// PSVI_DIAG_CPU_WRITES=1: the `cpu_writes` step's breakdown (`PSVI-CPUW`).
+    cpu_write_steps: Option<crate::cpu_write_diag::CpuWriteSteps>,
     rendered_writes: crate::defer_deps::WriteList,
     /// Stream position (write sequence number) of each `rendered_writes` entry.
     rendered_seq: Vec<u64>,
@@ -2211,6 +2213,7 @@ impl<'s> LiveRender<'s> {
             submit_wait: std::env::var("PSVI_RENDER_SUBMIT_WAIT").as_deref() != Ok("0"),
             writes_seq: 0,
             cpu_writes_off: std::env::var("PSVI_RENDER_CPU_WRITES").as_deref() == Ok("0"),
+            cpu_write_steps: crate::cpu_write_diag::CpuWriteSteps::from_env(),
             rendered_writes: crate::defer_deps::WriteList::new(),
             rendered_seq: Vec::new(),
             write_seq: 0,
@@ -3179,15 +3182,26 @@ impl<'s> LiveRender<'s> {
         if seq <= self.writes_seq || self.cpu_writes_off {
             return;
         }
+        let t0 = Instant::now();
         let mut w = Vec::new();
         let had = self.mem.cpu_writes(self.writes_seq, seq, &mut w);
         self.writes_seq = seq;
         if !had || w.is_empty() {
             return;
         }
+        let t1 = Instant::now();
+        let (arena_bytes, images0) = match self.cpu_write_steps {
+            Some(_) => (
+                w.iter().map(|&(a, b)| self.renderer.lower.arena.covered(a, b - a)).sum(),
+                self.renderer.lower.cache_stats.invalidated,
+            ),
+            None => (0, 0),
+        };
+        // One texture-cache pass for the whole collect.
+        self.renderer.lower.memory_changed_ranges(&w);
+        let t2 = Instant::now();
         let mut pages = Vec::new();
         for &(a, b) in &w {
-            self.renderer.lower.memory_changed(a, b);
             self.mem.overlay_clear(a, b);
             self.stats.cpu_write_ranges += 1;
             self.stats.cpu_write_bytes += b - a;
@@ -3199,7 +3213,15 @@ impl<'s> LiveRender<'s> {
         }
         pages.sort_unstable();
         pages.dedup();
+        let t3 = Instant::now();
         self.resolve.cpu_wrote(&pages);
+        if let Some(d) = self.cpu_write_steps.as_mut() {
+            let images = self.renderer.lower.cache_stats.invalidated - images0;
+            d.note([t0, t1, t2, t3, Instant::now()], &w, arena_bytes, images);
+            if let Some(l) = d.line() {
+                self.log.line(&l);
+            }
+        }
     }
 
     /// Lowers one resolved draw/dispatch into the open unit (refusals taint its writes).
