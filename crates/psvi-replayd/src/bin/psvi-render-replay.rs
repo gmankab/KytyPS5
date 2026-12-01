@@ -2577,7 +2577,8 @@ fn main() -> ExitCode {
                             threads: 4,
                             split_draws: 256,
                             breadcrumbs: true,
-                            timing: false,
+                            // Per-node GPU time, [gpu-time] lines in the summary.
+                            timing: env_on("PSVI_GPU_TIME"),
                             submit: true,
                         },
                         ..Default::default()
@@ -4513,6 +4514,29 @@ fn main() -> ExitCode {
             s.record_instr as f64 / ops_all,
             s.record_worker_ns as f64 / ops_all
         );
+        // GPU time per category and program (PSVI_GPU_TIME=1): every unit's stamps once the
+        // queue drained; one window over the whole run, `repeat + 1` frames.
+        if let Some(d) = r.device.as_mut()
+            && d.gpu_time.is_some()
+        {
+            let v = d.context().queue().timeline().last_submitted();
+            if v > 0 && let Err(e) = d.wait(v, std::time::Duration::from_secs(20)) {
+                println!("[gpu-time] not all units completed: {e}");
+            }
+            if let Some(gt) = d.gpu_time_report(cpu_s, u64::from(repeat) + 1, cpu_s) {
+                for l in gt.lines().filter(|l| !l.is_empty()) {
+                    println!("{l}");
+                }
+            }
+            if let Some(t) = d.gpu_time.as_ref() {
+                println!(
+                    "[gpu-time] units read {}, unreadable {}, still pending {} (node stamps; breadcrumbs on: a full barrier per node)",
+                    t.units_read,
+                    t.unreadable,
+                    t.pending()
+                );
+            }
+        }
         let last = r.lower.arena.take_stats();
         print_arena(&last, repeat);
         {

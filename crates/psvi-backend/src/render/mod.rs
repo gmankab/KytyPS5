@@ -17,6 +17,7 @@ pub mod chain_slot;
 pub mod clear;
 pub mod device;
 pub mod faults;
+pub mod gputime;
 mod hang;
 pub mod heap;
 pub mod lower;

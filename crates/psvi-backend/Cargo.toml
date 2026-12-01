@@ -21,6 +21,8 @@ render = [
     "dep:psvi-pipeline",
     "dep:psvi-detile",
     "dep:psvi-cache",
+    "dep:psvi-gputime",
+    "psvi-record/gputime",
 ]
 
 [dependencies]
@@ -38,6 +40,7 @@ psvi-pipeline = { path = "../psvi-pipeline", optional = true }
 psvi-desc.workspace = true
 psvi-detile = { workspace = true, optional = true }
 psvi-cache = { path = "../psvi-cache", optional = true }
+psvi-gputime = { path = "../psvi-gputime", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 xxhash-rust.workspace = true
