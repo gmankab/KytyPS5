@@ -816,3 +816,213 @@ fn title_scale_cost() {
         t.stats()
     );
 }
+
+// ---- watched pages (steady CPU-written memory off the fault path) ----
+
+/// Demoted pages: writable, no faults, every collect reports exactly the pages whose content
+/// changed; promoted pages fault again; cold pages are promoted by collect; operations drop
+/// watched pages and report them like armed ones.
+#[test]
+fn watched_pages_compare_instead_of_faulting() {
+    let _serial = serial();
+    let len = 1 << 20;
+    let s = Section::new(len, false);
+    let b = s.base();
+    let mut t = ProtectTracker::new(b..b + len, PAGE);
+    let _i = install(&t);
+    unsafe { t.sight(b..b + len) };
+    write_u64(b + 3 * PAGE, 1);
+    write_u64(b + 4 * PAGE, 2);
+    assert_eq!(collect(&mut t), vec![pages(b, 3..5)]);
+    // Page 3 is written (dirty, writable) again before the demotion: still reported once.
+    write_u64(b + 3 * PAGE + 8, 7);
+    assert_eq!(unsafe { t.demote(pages(b, 0..8)) }, 8);
+    assert_eq!(t.stats().watched_now, 8);
+    assert_eq!(prot(b + 4 * PAGE), PAGE_READWRITE);
+    assert_eq!(collect(&mut t), vec![pages(b, 3..4)], "the dirty bit of before");
+    let f0 = t.signal_faults();
+    write_u64(b + 3 * PAGE, 11); // changed
+    write_u64(b + 5 * PAGE, read_u64(b + 5 * PAGE)); // the same bytes: nothing to report
+    write_u64(b + 6 * PAGE + 4000, 12); // changed
+    assert_eq!(t.signal_faults(), f0, "no fault on watched pages");
+    assert_eq!(collect(&mut t), vec![pages(b, 3..4), pages(b, 6..7)]);
+    assert!(collect(&mut t).is_empty(), "reported once");
+    // Armed pages next to them still fault.
+    write_u64(b + 10 * PAGE, 3);
+    assert_eq!(collect(&mut t), vec![pages(b, 10..11)]);
+    // A write just before the promotion is seen by its compare; one after faults.
+    write_u64(b + 2 * PAGE, 13);
+    assert_eq!(t.promote(pages(b, 0..8)), 8);
+    assert_eq!(prot(b + 2 * PAGE), PAGE_READONLY);
+    assert_eq!(t.stats().watched_now, 0);
+    write_u64(b + 4 * PAGE, 14);
+    assert_eq!(collect(&mut t), vec![pages(b, 2..3), pages(b, 4..5)]);
+    // Cold pages go back to the fault path by themselves.
+    t.set_watch_cold(2);
+    assert_eq!(unsafe { t.demote(pages(b, 20..24)) }, 4);
+    assert!(collect(&mut t).is_empty());
+    assert!(collect(&mut t).is_empty());
+    assert_eq!(t.stats().watched_now, 0, "promoted after two quiet collects");
+    assert_eq!(prot(b + 20 * PAGE), PAGE_READONLY);
+    write_u64(b + 21 * PAGE, 15);
+    assert_eq!(collect(&mut t), vec![pages(b, 21..22)]);
+    // An operation drops watched pages; they are reported with the view's known pages.
+    t.set_watch_cold(64);
+    assert_eq!(unsafe { t.demote(pages(b, 30..32)) }, 2);
+    assert!(collect(&mut t).is_empty());
+    t.begin_op(b + 30 * PAGE..b + 31 * PAGE);
+    t.end_op(b + 30 * PAGE..b + 31 * PAGE);
+    assert_eq!(t.stats().watched_now, 0);
+    let got = collect(&mut t);
+    assert_eq!(got, vec![b..b + len], "the whole view was known");
+    assert!(!t.is_watched(b + 30 * PAGE));
+    // Not armed (forgotten), so not demoted; sighted again, armed again.
+    assert_eq!(unsafe { t.demote(pages(b, 30..32)) }, 0);
+    unsafe { t.sight(b..b + len) };
+    write_u64(b + 30 * PAGE, 16);
+    assert_eq!(collect(&mut t), vec![pages(b, 30..31)]);
+    let st = t.stats();
+    assert_eq!((st.demoted_pages, st.promoted_pages), (14, 12));
+    assert_eq!(t.hook().fault_counts().2, 0);
+}
+
+/// The concurrency test with the hot pages watched: demoted, promoted and demoted again while
+/// six writers run; a shadow refreshed only over reported pages stays equal to memory.
+#[test]
+fn no_missed_write_with_watched_pages() {
+    let _serial = serial();
+    const LEN: u64 = 16 << 20;
+    let s = Section::new(LEN, false);
+    let b = s.base();
+    let mut t = ProtectTracker::new(b..b + LEN, PAGE);
+    t.set_watch_cold(3);
+    let _i = install(&t);
+    unsafe { t.sight(b..b + LEN) };
+    let words = (LEN / 8) as usize;
+    let mut shadow = vec![0u64; words];
+    let stop = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(AtomicU64::new(0));
+    let writers: Vec<_> = (0..6u64)
+        .map(|id| {
+            let stop = stop.clone();
+            let writes = writes.clone();
+            std::thread::spawn(move || {
+                let mut x = 0x2545_f491_4f6c_dd1du64 ^ (id << 7);
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let page = if x % 4 == 0 { x % (LEN / PAGE) } else { x % 128 };
+                    let w = (x >> 20) % 512;
+                    write_u64(b + page * PAGE + w * 8, x);
+                    n += 1;
+                }
+                writes.fetch_add(n, Ordering::Relaxed);
+            })
+        })
+        .collect();
+    let refresh = |shadow: &mut [u64], got: &[Range<u64>]| {
+        for r in got {
+            let (lo, hi) = (((r.start - b) / 8) as usize, ((r.end - b) / 8) as usize);
+            for (i, w) in shadow[lo..hi].iter_mut().enumerate() {
+                *w = read_u64(r.start + i as u64 * 8);
+            }
+        }
+    };
+    let t0 = Instant::now();
+    let mut rounds = 0u64;
+    while t0.elapsed() < Duration::from_millis(1500) {
+        rounds += 1;
+        if rounds % 7 == 0 {
+            unsafe { t.demote(b..b + 128 * PAGE) };
+        }
+        if rounds % 23 == 0 {
+            t.promote(b + 32 * PAGE..b + 96 * PAGE);
+        }
+        if rounds % 50 == 0 {
+            let r = b + (rounds % 64) * KIB64..b + (rounds % 64 + 1) * KIB64;
+            t.begin_op(r.clone());
+            t.end_op(r);
+        }
+        unsafe { t.sight(b..b + LEN) };
+        let got = collect(&mut t);
+        refresh(&mut shadow, &got);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.join().unwrap();
+    }
+    unsafe { t.sight(b..b + LEN) };
+    let got = collect(&mut t);
+    refresh(&mut shadow, &got);
+    let mut missed = 0;
+    for (i, w) in shadow.iter().enumerate() {
+        if *w != read_u64(b + i as u64 * 8) {
+            missed += 1;
+        }
+    }
+    let st = t.stats();
+    eprintln!(
+        "watched concurrency: {} writes, {rounds} collects, faults {}, stats {st:?}",
+        writes.load(Ordering::Relaxed),
+        t.signal_faults()
+    );
+    assert!(st.demoted_pages > 0 && st.compare_changed > 0);
+    assert_eq!(missed, 0, "words differing from the shadow");
+}
+
+/// Cost per steadily rewritten page and frame: fault + re-protect against compare (2,048 of
+/// 4,096 pages rewritten per round, scattered: separate runs).
+#[test]
+fn watched_against_fault_cost() {
+    let _serial = serial();
+    const N: u64 = 4096;
+    const ROUNDS: u64 = 20;
+    let s = Section::new(N * PAGE, false);
+    let b = s.base();
+    for p in 0..N {
+        write_u64(b + p * PAGE, 0);
+    }
+    let mut t = ProtectTracker::new(b..b + N * PAGE, PAGE);
+    let _i = install(&t);
+    unsafe { t.sight(b..b + N * PAGE) };
+    let round = |t: &mut ProtectTracker, k: u64| {
+        let t0 = Instant::now();
+        for p in (0..N).step_by(2) {
+            write_u64(b + p * PAGE + 128, k * N + p + 1);
+        }
+        let w = t0.elapsed();
+        let t0 = Instant::now();
+        let got = collect(t);
+        (w, t0.elapsed(), got.len())
+    };
+    let (mut fw, mut fc) = (Duration::ZERO, Duration::ZERO);
+    for k in 0..ROUNDS {
+        let (w, c, n) = round(&mut t, k);
+        assert_eq!(n as u64, N / 2);
+        fw += w;
+        fc += c;
+    }
+    assert_eq!(unsafe { t.demote(b..b + N * PAGE) }, N);
+    let (mut ww, mut wc) = (Duration::ZERO, Duration::ZERO);
+    let f0 = t.signal_faults();
+    for k in ROUNDS..2 * ROUNDS {
+        let (w, c, n) = round(&mut t, k);
+        assert_eq!(n as u64, N / 2);
+        ww += w;
+        wc += c;
+    }
+    assert_eq!(t.signal_faults(), f0);
+    let us = |d: Duration| d.as_secs_f64() * 1e6 / (ROUNDS * N / 2) as f64;
+    eprintln!(
+        "per written page: faulting writes {:.2} us + collect {:.2} us; watched writes {:.3} us + \
+         collect (compare of {N} pages) {:.2} us; collect per round {:.2} ms vs {:.2} ms",
+        us(fw),
+        us(fc),
+        us(ww),
+        us(wc),
+        fc.as_secs_f64() * 1e3 / ROUNDS as f64,
+        wc.as_secs_f64() * 1e3 / ROUNDS as f64
+    );
+}

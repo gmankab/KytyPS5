@@ -38,6 +38,20 @@
 //! armed or re-protected, and their bits wait for the end. [`ProtectTracker::disarm`] alone
 //! covers hosts that only announce an unmap.
 //!
+//! Watched pages ([`ProtectTracker::demote`]): an armed page the owner knows the CPU rewrites
+//! steadily (every frame) can leave the fault path: its content is copied, it is made writable
+//! again (copy first, then unprotect: a write in between faults and is reported) and from then
+//! on every collect compares it with the copy and reports it when it differs. No fault on the
+//! title's threads, no re-protect per frame. A write of the bytes a page already holds is not
+//! reported: the owner demotes only pages whose consumer copies can never differ from guest
+//! memory other than by a CPU write (memory the GPU cannot write). [`ProtectTracker::promote`]
+//! arms a watched page again (armed and protected first, then compared: a write before is seen
+//! by the compare, one after faults); collect promotes pages that stayed unchanged for
+//! [`ProtectTracker::set_watch_cold`] collects; operations and disarming drop watched pages like
+//! armed ones (reported as known pages). Collect compares in place (the host brackets every
+//! unmap, so a watched page stays mapped while the owner's lock is held); demotion and promotion
+//! read with `ReadProcessMemory`, and a page they cannot read is reported and forgotten.
+//!
 //! Address-space queries: `VirtualQuery` sizes the uniform-protection run by walking the page
 //! table entries from the address, so a query inside a large view costs O(rest of the view)
 //! (sighting 2.17 GiB in 10,000 ranges of a 4 GiB section took minutes). Allocation (view)
@@ -491,6 +505,14 @@ pub struct ProtectStats {
     /// Sightings skipped because an operation was open over them.
     pub skipped_sightings: u64,
     pub disarmed_pages: u64,
+    /// Watched pages now ([`ProtectTracker::demote`]), pages demoted and promoted in all, pages
+    /// compared by collects, of those reported changed, and the ns the compares took.
+    pub watched_now: u64,
+    pub demoted_pages: u64,
+    pub promoted_pages: u64,
+    pub compared_pages: u64,
+    pub compare_changed: u64,
+    pub compare_ns: u64,
 }
 
 struct Op {
@@ -516,6 +538,72 @@ pub struct ProtectTracker {
     /// Armable `VirtualQuery` regions by start (module docs: valid for the region's pages not
     /// looked at yet; dropped by operations).
     armable: BTreeMap<u64, CachedRegion>,
+    /// Watched pages by address: the content last seen and the collects since it changed.
+    watched: BTreeMap<u64, Watch>,
+    /// Collects a watched page may stay unchanged before it is armed again.
+    watch_cold: u32,
+}
+
+/// A watched page ([`ProtectTracker::demote`]).
+#[derive(Debug)]
+struct Watch {
+    seen: Box<[u8]>,
+    quiet: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ReadProcessMemory(
+        process: *mut c_void,
+        base: *const c_void,
+        buf: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+}
+
+/// Copies guest bytes without touching them through a pointer: false when some page of the
+/// range is not readable (unmapped meanwhile) instead of an access violation.
+fn read_guest(addr: u64, out: &mut [u8]) -> bool {
+    let mut n = 0usize;
+    // SAFETY: the current process (pseudo-handle -1); `out` is valid for `out.len()` bytes; the
+    // kernel validates the source range.
+    unsafe {
+        ReadProcessMemory(
+            usize::MAX as *mut c_void,
+            addr as *const c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut n,
+        ) != 0
+            && n == out.len()
+    }
+}
+
+/// Threads for comparing many watched pages: `PSVI_WATCH_THREADS` (1-8), default 1 (the compare
+/// is bound by memory bandwidth: four threads gained 0-35% over one on the i5-10500).
+fn compare_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("PSVI_WATCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(1)
+    })
+}
+
+/// Consecutive page addresses of `keys` (ascending) as runs `[start, end)`, at most `max` bytes
+/// each.
+fn page_runs(keys: impl Iterator<Item = u64>, max: u64) -> Vec<Range<u64>> {
+    let mut v: Vec<Range<u64>> = Vec::new();
+    for k in keys {
+        match v.last_mut() {
+            Some(r) if r.end == k && r.end - r.start < max => r.end = k + PAGE,
+            _ => v.push(k..k + PAGE),
+        }
+    }
+    v
 }
 
 /// An armable region of a section view as `VirtualQuery` returned it.
@@ -541,6 +629,8 @@ impl ProtectTracker {
             volatile: RangeSet::new(),
             excluded: Vec::new(),
             armable: BTreeMap::new(),
+            watched: BTreeMap::new(),
+            watch_cold: 64,
         }
     }
 
@@ -830,6 +920,15 @@ impl ProtectTracker {
             self.volatile.remove(t.addr(first)..t.addr(last));
             self.stats.volatile_now = self.volatile.len_bytes() / PAGE;
         }
+        // Watched pages are writable already; known, so reported below like the armed ones.
+        if !self.watched.is_empty() {
+            let gone: Vec<u64> =
+                self.watched.range(t.addr(first)..t.addr(last)).map(|(&a, _)| a).collect();
+            for a in &gone {
+                self.watched.remove(a);
+            }
+            self.stats.watched_now = self.watched.len() as u64;
+        }
         // Report what was looked at (cached copies may exist), then forget it.
         for (w, m) in words(first, last) {
             let k = t.known[w].fetch_and(!m, Ordering::AcqRel) & m;
@@ -927,6 +1026,9 @@ impl ProtectTracker {
     fn collect_into(&mut self, out: &mut Vec<Range<u64>>) -> CollectStats {
         let mut st = CollectStats::default();
         self.stats.collects += 1;
+        if !self.watched.is_empty() {
+            self.compare_watched(out, &mut st);
+        }
         let t = Arc::clone(&self.table);
         let g = t.epoch.load(Ordering::Acquire);
         if g == self.seen_gen && !self.rescan {
@@ -1030,6 +1132,216 @@ impl ProtectTracker {
         self.stats.reported_pages += st.dirty_pages;
         self.report_volatile(out, &mut st);
         st
+    }
+
+    /// Collects a watched page may stay unchanged before collect arms it again (default 64).
+    pub fn set_watch_cold(&mut self, collects: u32) {
+        self.watch_cold = collects.max(1);
+    }
+
+    /// The watched pages as merged ranges, ascending.
+    pub fn watched_ranges(&self) -> Vec<Range<u64>> {
+        page_runs(self.watched.keys().copied(), u64::MAX)
+    }
+
+    /// Is the page at `addr` watched?
+    pub fn is_watched(&self, addr: u64) -> bool {
+        self.watched.contains_key(&(addr & !(PAGE - 1)))
+    }
+
+    /// Takes the armed pages of `range` off the fault path: their content is copied, they are
+    /// made writable again and every collect compares them with the copy from now on (module
+    /// docs: only for memory the consumer's copies cannot hold other bytes of). Pages inside an
+    /// open operation, not armed, or not readable are left as they are. Returns the pages
+    /// demoted.
+    ///
+    /// # Safety
+    /// [`Self::sight`]'s contract, and collects compare watched pages in place: the host must
+    /// not unmap or decommit them except inside a [`Self::begin_op`] / [`Self::end_op`] bracket
+    /// (operations drop watched pages first, under the owner's lock).
+    pub unsafe fn demote(&mut self, range: Range<u64>) -> u64 {
+        let t = Arc::clone(&self.table);
+        let Some((first, last)) = t.span(&range) else {
+            return 0;
+        };
+        if self.in_op(first, last) {
+            return 0;
+        }
+        let mut n = 0;
+        for (s, e, x) in armed_runs(&t, first, last) {
+            let r = t.addr(s)..t.addr(e);
+            // The copy first: the pages are read-only (or writable with their dirty bit set by
+            // the hook), so a write after the copy faults or shows in the compare.
+            let mut buf = vec![0u8; (r.end - r.start) as usize];
+            if !read_guest(r.start, &mut buf) {
+                continue;
+            }
+            // Writable first, then not armed (module docs).
+            if !self.protect(&r, prot_rw(x)) {
+                // Some pages may be writable now: report the run (collect re-protects it).
+                t.mark(&t.dirty, s, e);
+                t.epoch.fetch_add(1, Ordering::AcqRel);
+                continue;
+            }
+            clear_bits(&t.armed, s, e);
+            for (i, c) in buf.chunks(PAGE as usize).enumerate() {
+                self.watched.insert(
+                    r.start + i as u64 * PAGE,
+                    Watch {
+                        seen: c.into(),
+                        quiet: 0,
+                    },
+                );
+            }
+            n += e - s;
+        }
+        self.stats.armed_now = self.stats.armed_now.saturating_sub(n);
+        self.stats.demoted_pages += n;
+        self.stats.watched_now = self.watched.len() as u64;
+        n
+    }
+
+    /// Arms the watched pages of `range` again: armed and protected first, then compared with
+    /// their copy (a write before the protection shows in the compare and is reported at the
+    /// next collect; one after it faults). A page that cannot be protected or read any more is
+    /// reported and forgotten (a later sighting looks at it again). Returns the pages promoted.
+    pub fn promote(&mut self, range: Range<u64>) -> u64 {
+        if range.end <= range.start || self.watched.is_empty() {
+            return 0;
+        }
+        let t = Arc::clone(&self.table);
+        let keys: Vec<u64> = self.watched.range(range).map(|(&a, _)| a).collect();
+        let mut n = 0;
+        // Runs of one exec bit.
+        let mut runs: Vec<(Range<u64>, bool)> = Vec::new();
+        for k in keys {
+            let Some(p) = t.page(k) else { continue };
+            let e = bit(&t.exec, p);
+            match runs.last_mut() {
+                Some((r, x)) if r.end == k && *x == e => r.end = k + PAGE,
+                _ => runs.push((k..k + PAGE, e)),
+            }
+        }
+        let mut cur = Vec::new();
+        for (r, x) in runs {
+            let (s, e) = ((r.start - t.base) / PAGE, (r.end - t.base) / PAGE);
+            set_bits(&t.armed, s, e);
+            let ok = self.protect(&r, prot_ro(x));
+            cur.clear();
+            cur.resize((r.end - r.start) as usize, 0);
+            let read = ok && read_guest(r.start, &mut cur);
+            if !read {
+                // Not protectable or not readable any more: protection given back, the pages
+                // reported and forgotten (a later sighting looks at them again).
+                let _ = self.protect(&r, prot_rw(x));
+                clear_bits(&t.armed, s, e);
+                clear_bits(&t.known, s, e);
+                t.mark(&t.written, s, e);
+                t.epoch.fetch_add(1, Ordering::AcqRel);
+                self.forget_regions(&r);
+                let mut a = r.start;
+                while a < r.end {
+                    self.watched.remove(&a);
+                    a += PAGE;
+                }
+                continue;
+            }
+            let mut changed = false;
+            for (i, c) in cur.chunks(PAGE as usize).enumerate() {
+                let a = r.start + i as u64 * PAGE;
+                if let Some(w) = self.watched.remove(&a)
+                    && w.seen[..] != c[..]
+                {
+                    t.mark(&t.written, s + i as u64, s + i as u64 + 1);
+                    changed = true;
+                }
+            }
+            if changed {
+                t.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            n += e - s;
+        }
+        self.stats.armed_now += n;
+        self.stats.promoted_pages += n;
+        self.stats.watched_now = self.watched.len() as u64;
+        n
+    }
+
+    /// Compares every watched page with its copy: changed ones go to `out` (merged runs) and
+    /// their copy is updated; pages unchanged for `watch_cold` collects are armed again.
+    ///
+    /// The pages are compared in place (no copy of the guest bytes first: a third less memory
+    /// traffic than a copy and a compare); on [`compare_threads`] threads when many are watched.
+    fn compare_watched(&mut self, out: &mut Vec<Range<u64>>, st: &mut CollectStats) {
+        let t0 = std::time::Instant::now();
+        let cold_after = self.watch_cold;
+        let mut pages: Vec<(&u64, &mut Watch)> = self.watched.iter_mut().collect();
+        let n = pages.len();
+        let threads = if n >= 1024 { compare_threads() } else { 1 };
+        // One page: Some(changed) (the copy updated), counted quiet otherwise.
+        let one = |a: u64, w: &mut Watch| -> bool {
+            // SAFETY: a watched page is a committed section view outside every open operation
+            // (operations drop watched pages under the owner's lock, which the caller holds), so
+            // it stays mapped and readable for the compare (`demote`'s contract); concurrent
+            // writes by the title's threads only make the compare see old or new bytes, and a
+            // byte changed after it is seen at the next collect (the copy keeps what was read).
+            let g = unsafe { std::slice::from_raw_parts(a as *const u8, PAGE as usize) };
+            if w.seen[..] == g[..] {
+                w.quiet += 1;
+                false
+            } else {
+                w.seen.copy_from_slice(g);
+                w.quiet = 0;
+                true
+            }
+        };
+        let mut changed_at: Vec<u64> = Vec::new();
+        if threads <= 1 {
+            for (a, w) in pages.iter_mut() {
+                if one(**a, w) {
+                    changed_at.push(**a);
+                }
+            }
+        } else {
+            let per = n.div_ceil(threads);
+            let parts: Vec<Vec<u64>> = std::thread::scope(|s| {
+                let hs: Vec<_> = pages
+                    .chunks_mut(per)
+                    .map(|c| {
+                        s.spawn(move || {
+                            let mut v = Vec::new();
+                            for (a, w) in c.iter_mut() {
+                                if one(**a, w) {
+                                    v.push(**a);
+                                }
+                            }
+                            v
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            for p in parts {
+                changed_at.extend(p);
+            }
+        }
+        let cold: Vec<u64> = pages
+            .iter()
+            .filter(|(_, w)| w.quiet >= cold_after)
+            .map(|(a, _)| **a)
+            .collect();
+        drop(pages);
+        let changed = changed_at.len() as u64;
+        st.dirty_pages += changed;
+        out.extend(page_runs(changed_at.into_iter(), u64::MAX));
+        for r in page_runs(cold.into_iter(), u64::MAX) {
+            self.promote(r);
+        }
+        self.stats.compared_pages += n as u64;
+        self.stats.compare_changed += changed;
+        self.stats.reported_pages += changed;
+        self.stats.watched_now = self.watched.len() as u64;
+        self.stats.compare_ns += t0.elapsed().as_nanos() as u64;
     }
 
     /// Volatile ranges go out with every collect (after the merged runs).
