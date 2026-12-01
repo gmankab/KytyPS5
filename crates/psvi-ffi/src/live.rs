@@ -6348,7 +6348,10 @@ pub fn with_live<R>(
     // The memory-walk guard as the emulator sets it at device creation: PSVI's copy of the
     // translator otherwise keeps the library default (0), so its live modules lack the guard and
     // its keyed stamp differs from the store's (live translations were never written back).
-    let walk_limit = psvi_shader::set_walk_loop_limit_default(psvi_shader::EMULATOR_WALK_LOOP_LIMIT);
+    // The value comes from the library when it has the ABI 1.8 entry points.
+    let emulator_walk_limit = psvi_shader::library_emulator_walk_loop_limit()
+        .unwrap_or(psvi_shader::EMULATOR_WALK_LOOP_LIMIT);
+    let walk_limit = psvi_shader::set_walk_loop_limit_default(emulator_walk_limit);
     let mut programs = Programs::open(&rc.store).map_err(|e| format!("shader store: {e}"))?;
     // Live translations off the resolving thread: the title cannot wait for them (its GPU
     // watchdog ends it after about 30 s without GPU progress); a stage whose program or module
@@ -6372,8 +6375,14 @@ pub fn with_live<R>(
     ));
     log.line(&match walk_limit {
         Ok(()) => format!(
-            "PSVI-RENDER: translator walk-loop limit default {} (as the emulator's)",
-            psvi_shader::EMULATOR_WALK_LOOP_LIMIT
+            "PSVI-RENDER: translator walk-loop limit default {emulator_walk_limit} (as the emulator's; {}){}",
+            psvi_shader::walk_loop_limit_binding().map_or("?".into(), |b| b.to_string()),
+            match psvi_shader::walk_loop_limit() {
+                Some(now) if now != emulator_walk_limit => {
+                    format!(", effective {now} (KYTY_SHADER_WALK_LIMIT)")
+                }
+                _ => String::new(),
+            }
         ),
         Err(e) => format!(
             "PSVI-RENDER: WARNING: translator walk-loop limit not set ({e}): live modules differ from the emulator's"

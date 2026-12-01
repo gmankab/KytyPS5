@@ -206,21 +206,78 @@ pub fn init(ballot_guards_default: bool, quiet_log: bool) -> Result<()> {
 /// The emulator's memory-walk loop limit (`Spirv::EmulatorWalkLoopIterationLimit`).
 pub const EMULATOR_WALK_LOOP_LIMIT: u32 = sys::walk_limit::EMULATOR;
 
+/// How [`set_walk_loop_limit_default`] reaches the translator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkLimitBinding {
+    /// `kyty_shader_set_walk_loop_iteration_limit_default` (ABI 1.8).
+    CEntryPoint,
+    /// The C++ setter by its Itanium name (bundles before ABI 1.8, not on MSVC).
+    MangledName,
+}
+
+impl std::fmt::Display for WalkLimitBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            WalkLimitBinding::CEntryPoint => "C entry point, ABI 1.8",
+            WalkLimitBinding::MangledName => "C++ setter by its Itanium name",
+        })
+    }
+}
+
+/// The binding [`set_walk_loop_limit_default`] uses: the ABI 1.8 C entry point when this build
+/// has it, else the C++ setter by its mangled name, else `None` (stub build, or an older bundle
+/// on MSVC).
+pub fn walk_loop_limit_binding() -> Option<WalkLimitBinding> {
+    if !sys::AVAILABLE {
+        None
+    } else if sys::abi_1_8::AVAILABLE {
+        Some(WalkLimitBinding::CEntryPoint)
+    } else if sys::walk_limit::AVAILABLE {
+        Some(WalkLimitBinding::MangledName)
+    } else {
+        None
+    }
+}
+
 /// Sets the translator's memory-walk loop limit default as the emulator does at device creation
 /// ([`EMULATOR_WALK_LOOP_LIMIT`]; the library's own default is 0, and `KYTY_SHADER_WALK_LIMIT`
 /// still overrides both). A process translating for the emulator's shader store must call it
 /// before the first translation: the limit is a constant in modules with a walk loop and part of
-/// the store's keyed stamp. `Err(Unsupported)` when the bundle has no such setter.
+/// the store's keyed stamp. Uses [`walk_loop_limit_binding`]; `Err(Unsupported)` when the bundle
+/// has no such setter.
 pub fn set_walk_loop_limit_default(limit: u32) -> Result<()> {
     need_lib()?;
-    if !sys::walk_limit::AVAILABLE {
-        return Err(Error::Library {
-            status: Status::Unsupported,
-            message: "the translator bundle has no SetWalkLoopIterationLimitDefault".into(),
-        });
+    match walk_loop_limit_binding() {
+        // SAFETY: stores an atomic; thread-safe, no pointers.
+        Some(WalkLimitBinding::CEntryPoint) => unsafe {
+            sys::abi_1_8::kyty_shader_set_walk_loop_iteration_limit_default(limit)
+        },
+        Some(WalkLimitBinding::MangledName) => sys::walk_limit::set_default(limit),
+        None => {
+            return Err(Error::Library {
+                status: Status::Unsupported,
+                message: "the translator bundle has no SetWalkLoopIterationLimitDefault                           (C entry point from ABI 1.8)"
+                    .into(),
+            });
+        }
     }
-    sys::walk_limit::set_default(limit);
     Ok(())
+}
+
+/// The memory-walk loop limit translations use now (`KYTY_SHADER_WALK_LIMIT` when set, else the
+/// default). `None` without the ABI 1.8 entry points (the C++ fallback has no getter).
+pub fn walk_loop_limit() -> Option<u32> {
+    // SAFETY: an atomic load (and a once-read environment variable); thread-safe.
+    (sys::AVAILABLE && sys::abi_1_8::AVAILABLE)
+        .then(|| unsafe { sys::abi_1_8::kyty_shader_walk_loop_iteration_limit() })
+}
+
+/// The emulator's memory-walk loop limit as the library knows it
+/// (`Spirv::EmulatorWalkLoopIterationLimit`). `None` without the ABI 1.8 entry points.
+pub fn library_emulator_walk_loop_limit() -> Option<u32> {
+    // SAFETY: returns a constant.
+    (sys::AVAILABLE && sys::abi_1_8::AVAILABLE)
+        .then(|| unsafe { sys::abi_1_8::kyty_shader_emulator_walk_loop_iteration_limit() })
 }
 
 /// The translator's default host profile.

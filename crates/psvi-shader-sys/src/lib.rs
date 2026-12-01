@@ -73,6 +73,8 @@ pub const KYTY_SHADER_CAP_FAULT_HANDLER: u64 = 1 << 5;
 pub const KYTY_SHADER_CAP_STORE_WRITER: u64 = 1 << 6;
 /// ABI 1.7: `kyty_shader_vertex_input_info` / `kyty_shader_pixel_input_info`.
 pub const KYTY_SHADER_CAP_GRAPHICS_INPUT_INFO: u64 = 1 << 7;
+/// ABI 1.8: `kyty_shader_set_walk_loop_iteration_limit_default` and its getters.
+pub const KYTY_SHADER_CAP_WALK_LOOP_LIMIT: u64 = 1 << 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -987,13 +989,51 @@ pub mod abi_1_6 {
     }
 }
 
-/// The memory-walk guard's default (`Spirv::SetWalkLoopIterationLimitDefault`, a C++ function
-/// without a C entry point; `KYTY_SHADER_WALK_LIMIT` overrides it in the library). The emulator
+/// ABI 1.8 additions (the memory-walk loop limit default as C entry points): bound when the header
+/// (KYTY_SHADER_INCLUDE_DIR) declares ABI >= 1.8 or the `abi-1-8` feature forces it (cfg
+/// `kyty_abi_1_8`, set by build.rs); otherwise [`AVAILABLE`](abi_1_8::AVAILABLE) is false, the
+/// setter does nothing and the getters return 0 (callers fall back to [`walk_limit`]).
+pub mod abi_1_8 {
+    /// True when the C entry points are linked.
+    pub const AVAILABLE: bool = cfg!(all(kyty_abi_1_8, not(kyty_shader_stub)));
+
+    #[cfg(all(kyty_abi_1_8, not(kyty_shader_stub)))]
+    unsafe extern "C" {
+        /// `Spirv::SetWalkLoopIterationLimitDefault` (an atomic store; thread-safe).
+        pub fn kyty_shader_set_walk_loop_iteration_limit_default(limit: u32);
+        /// The limit translations use now (`KYTY_SHADER_WALK_LIMIT` when set, else the default).
+        pub fn kyty_shader_walk_loop_iteration_limit() -> u32;
+        /// The emulator's value (`Spirv::EmulatorWalkLoopIterationLimit`).
+        pub fn kyty_shader_emulator_walk_loop_iteration_limit() -> u32;
+    }
+
+    /// Stub mode or an older bundle: nothing to set.
+    #[cfg(any(not(kyty_abi_1_8), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_set_walk_loop_iteration_limit_default(limit: u32) {
+        let _ = limit;
+    }
+
+    /// Stub mode or an older bundle: 0 (unknown; check [`AVAILABLE`]).
+    #[cfg(any(not(kyty_abi_1_8), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_walk_loop_iteration_limit() -> u32 {
+        0
+    }
+
+    /// Stub mode or an older bundle: 0 (unknown; check [`AVAILABLE`]).
+    #[cfg(any(not(kyty_abi_1_8), kyty_shader_stub))]
+    pub unsafe extern "C" fn kyty_shader_emulator_walk_loop_iteration_limit() -> u32 {
+        0
+    }
+}
+
+/// The memory-walk guard's default for bundles before ABI 1.8 (`Spirv::SetWalkLoopIterationLimitDefault`,
+/// a C++ function without a C entry point there; ABI 1.8 has one, [`abi_1_8`], which callers
+/// prefer; `KYTY_SHADER_WALK_LIMIT` overrides it in the library). The emulator
 /// sets it at device creation (`EmulatorWalkLoopIterationLimit`); the library's default is 0. It
 /// is a constant in modules with a walk loop and part of the store's switch key, so a library
 /// running inside the emulator must set the same value. Bound by its Itanium name when build.rs
-/// found it in the archive (cfg `kyty_walk_limit_setter`); otherwise [`AVAILABLE`](walk_limit::AVAILABLE)
-/// is false and the setter does nothing.
+/// found it in the archive (cfg `kyty_walk_limit_setter`; never on MSVC, whose mangling differs);
+/// otherwise [`AVAILABLE`](walk_limit::AVAILABLE) is false and the setter does nothing.
 pub mod walk_limit {
     /// The emulator's value (`Spirv::EmulatorWalkLoopIterationLimit`, SpirvEmitter.h).
     pub const EMULATOR: u32 = 1 << 18;

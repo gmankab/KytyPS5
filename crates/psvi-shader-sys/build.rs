@@ -25,14 +25,17 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_6)");
     println!("cargo:rustc-check-cfg=cfg(kyty_walk_limit_setter)");
     println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_7)");
+    println!("cargo:rustc-check-cfg=cfg(kyty_abi_1_8)");
     // ABI 1.5 entry points (kyty_shader_call_link_emit) are bound when the header given by
     // KYTY_SHADER_INCLUDE_DIR declares minor >= 5 (or the `abi-1-5` feature forces them); older
     // bundles build with the stubs, which return KYTY_SHADER_ERROR_UNSUPPORTED. The same for ABI
-    // 1.6 (the shader store writer: minor >= 6 or the `abi-1-6` feature) and ABI 1.7 (graphics
-    // input info: minor >= 7 or the `abi-1-7` feature).
+    // 1.6 (the shader store writer: minor >= 6 or the `abi-1-6` feature), ABI 1.7 (graphics
+    // input info: minor >= 7 or the `abi-1-7` feature) and ABI 1.8 (the memory-walk limit
+    // default: minor >= 8 or the `abi-1-8` feature).
     let mut abi_1_5 = env::var_os("CARGO_FEATURE_ABI_1_5").is_some();
     let mut abi_1_6 = env::var_os("CARGO_FEATURE_ABI_1_6").is_some();
     let mut abi_1_7 = env::var_os("CARGO_FEATURE_ABI_1_7").is_some();
+    let mut abi_1_8 = env::var_os("CARGO_FEATURE_ABI_1_8").is_some();
 
     let lib_dir = env::var_os("KYTY_SHADER_LIB_DIR").map(PathBuf::from);
     let archive_name = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -69,6 +72,9 @@ fn main() {
                 if major == Some(BINDINGS_ABI_MAJOR) && minor.is_some_and(|m| m >= 7) {
                     abi_1_7 = true;
                 }
+                if major == Some(BINDINGS_ABI_MAJOR) && minor.is_some_and(|m| m >= 8) {
+                    abi_1_8 = true;
+                }
                 match major {
                     Some(m) if m == BINDINGS_ABI_MAJOR => {}
                     Some(m) => panic!(
@@ -92,11 +98,15 @@ fn main() {
     if have_lib && abi_1_7 {
         println!("cargo:rustc-cfg=kyty_abi_1_7");
     }
+    if have_lib && abi_1_8 {
+        println!("cargo:rustc-cfg=kyty_abi_1_8");
+    }
 
-    // The memory-walk guard's default (Spirv::SetWalkLoopIterationLimitDefault) has no C entry
-    // point; the emulator sets it at device creation, so a library in the same process must set
-    // it too or its modules and the store's keyed stamp differ from the emulator's. Bound by its
-    // Itanium name when the archive has it (older bundles do not).
+    // The memory-walk guard's default (Spirv::SetWalkLoopIterationLimitDefault): ABI 1.8 has a C
+    // entry point for it (above). Bundles before 1.8 have only the C++ function; the emulator sets
+    // it at device creation, so a library in the same process must set it too or its modules and
+    // the store's keyed stamp differ from the emulator's. Fallback for those bundles: bound by its
+    // Itanium name when the archive has it (never on MSVC, whose mangling differs).
     if have_lib
         && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
         && let Some(a) = archive.as_ref()
