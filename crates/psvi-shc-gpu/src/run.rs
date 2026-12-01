@@ -300,6 +300,19 @@ impl Gpu {
     /// shader data (user data, binding offsets 0, bound sizes, run-time strides, dispatch
     /// threads) in the push window or the shader-data binding. Refuses images and samplers.
     pub fn setup(&self, r: &Reflection, ours: &Reflection, facts: &RefFacts, id: u64, groups: [u32; 3]) -> Result<Setup> {
+        self.setup_for(r, ours, facts, id, groups, vk::ShaderStageFlags::COMPUTE)
+    }
+
+    /// [`Gpu::setup`] for the bindings of `stages` (a pixel module: `FRAGMENT`, no groups).
+    pub fn setup_for(
+        &self,
+        r: &Reflection,
+        ours: &Reflection,
+        facts: &RefFacts,
+        id: u64,
+        groups: [u32; 3],
+        stages: vk::ShaderStageFlags,
+    ) -> Result<Setup> {
         if facts.image_count != 0 || facts.sampler_count != 0 {
             return Err(Error::Refused(format!("{} images / {} samplers (buffers only in this step)", facts.image_count, facts.sampler_count)));
         }
@@ -310,7 +323,7 @@ impl Gpu {
             return Err(Error::Refused("bindings outside set 0".into()));
         }
         let push_bytes = r.push_bytes.max(ours.push_bytes).min(self.ctx.caps().limits.max_push_constants_size);
-        let layout = self.layout(r, facts, vk::ShaderStageFlags::COMPUTE, push_bytes)?;
+        let layout = self.layout(r, facts, stages, push_bytes)?;
         let local = r.local_size;
         let threads = [groups[0] * local[0], groups[1] * local[1], groups[2] * local[2]];
         // ---- buffer sizes ----
@@ -418,38 +431,7 @@ impl Gpu {
     /// GPU nanoseconds of the dispatch when timed.
     pub fn dispatch(&mut self, what: &str, p: &ComputePipeline, s: &mut Setup, ts: Option<&TimestampPool>) -> Result<Option<f64>> {
         Self::reset(s)?;
-        let mut sizes: Vec<vk::DescriptorPoolSize> = Vec::new();
-        for b in &s.bound {
-            let ty = vk_type(b.kind)?;
-            match sizes.iter_mut().find(|x| x.ty == ty) {
-                Some(x) => x.descriptor_count += 1,
-                None => sizes.push(vk::DescriptorPoolSize { ty, descriptor_count: 1 }),
-            }
-        }
-        let dpool;
-        let mut sets: Vec<DescriptorSet> = Vec::new();
-        if !s.set_layouts.is_empty() {
-            if sizes.is_empty() {
-                sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 });
-            }
-            dpool = DescriptorPool::new(&self.ctx, "shc-gpu.dpool", s.set_layouts.len() as u32, &sizes, false)?;
-            for l in &s.set_layouts {
-                sets.push(dpool.allocate(l, None)?);
-            }
-            let ds: Vec<Descriptor<'_>> = s
-                .bound
-                .iter()
-                .map(|b| {
-                    let d = if b.kind == DescKind::UniformBuffer {
-                        Descriptor::uniform(b.binding, &b.buf, 0, b.buf.size())
-                    } else {
-                        Descriptor::storage(b.binding, &b.buf, 0, b.buf.size())
-                    };
-                    d.at(b.element)
-                })
-                .collect();
-            sets[0].write(&ds)?;
-        }
+        let (_dpool, sets) = self.sets(s)?;
         if let Some(t) = ts {
             t.reset(0, 2)?;
         }
@@ -476,7 +458,16 @@ impl Gpu {
             dst_access: vk::AccessFlags2::HOST_READ,
         });
         let list = rec.finish()?;
-        self.note(&format!("submit {what} groups {:?}", s.groups))?;
+        self.submit_checked(what, list, &format!("groups {:?}", s.groups))?;
+        Ok(match ts {
+            Some(t) => t.region(0)?.map(|r| r.nanoseconds),
+            None => None,
+        })
+    }
+
+    /// Submits one list and waits for it (timeout: a hang), with pre-submit log lines.
+    fn submit_checked(&mut self, what: &str, list: psvi_vk::CommandList, detail: &str) -> Result<()> {
+        self.note(&format!("submit {what} {detail}"))?;
         let t0 = std::time::Instant::now();
         let v = self
             .ctx
@@ -490,14 +481,106 @@ impl Gpu {
         let dt = t0.elapsed();
         if dt > SLOW_DISPATCH {
             self.note(&format!("SLOW {what}: {} ms", dt.as_millis()))?;
-            return Err(Error::Hang(format!("{what}: dispatch took {} ms", dt.as_millis())));
+            return Err(Error::Hang(format!("{what}: took {} ms", dt.as_millis())));
         }
         self.note(&format!("done {what}"))?;
-        self.vram_check()?;
-        Ok(match ts {
-            Some(t) => t.region(0)?.map(|r| r.nanoseconds),
-            None => None,
-        })
+        self.vram_check()
+    }
+
+    /// One draw of `p` (a full-screen triangle, [`crate::gfx`]) into `targets` cleared to
+    /// [`crate::gfx::CLEAR`], on the setup's inputs; the targets' bytes.
+    pub fn draw(
+        &mut self,
+        what: &str,
+        p: &psvi_vk::GraphicsPipeline,
+        s: &mut Setup,
+        targets: &[psvi_vk::OffscreenTarget],
+    ) -> Result<Vec<Vec<u8>>> {
+        Self::reset(s)?;
+        let (_dpool, sets) = self.sets(s)?;
+        let extent = targets.first().map(psvi_vk::OffscreenTarget::extent).ok_or(Error::Input("no target".into()))?;
+        let mut rec = self.pool.begin_primary()?;
+        let to_att: Vec<psvi_vk::ImageTransition> =
+            targets.iter().map(psvi_vk::OffscreenTarget::to_attachment_from_undefined).collect();
+        rec.transition_images(&to_att);
+        let atts: Vec<psvi_vk::ColorAttachment> =
+            targets.iter().map(|t| t.attachment(psvi_vk::LoadOp::Clear(crate::gfx::CLEAR))).collect();
+        rec.begin_rendering(&atts, extent, false);
+        rec.set_viewport_scissor(extent);
+        rec.bind_graphics(p);
+        if !sets.is_empty() {
+            let refs: Vec<&DescriptorSet> = sets.iter().collect();
+            rec.bind_descriptor_sets(vk::PipelineBindPoint::GRAPHICS, &s.layout, 0, &refs, &[])?;
+        }
+        if !s.push.is_empty() {
+            rec.push_constants(&s.layout, 0, &s.push)?;
+        }
+        rec.draw(3, 1, 0, 0)?;
+        rec.end_rendering();
+        let list = rec.finish()?;
+        let detail = format!("draw {}x{} into {} targets", extent.width, extent.height, targets.len());
+        self.submit_checked(what, list, &detail)?;
+        let mut out = Vec::new();
+        for t in targets {
+            out.push(t.readback(&self.ctx, &mut self.pool, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?);
+        }
+        Ok(out)
+    }
+
+    /// Reference pipeline twice, Rust pipeline twice into the same targets on the same inputs;
+    /// the images compared ([`crate::gfx::compare`]).
+    pub fn differential_draw(
+        &mut self,
+        id: u64,
+        rp: &psvi_vk::GraphicsPipeline,
+        op: &psvi_vk::GraphicsPipeline,
+        s: &mut Setup,
+        targets: &[psvi_vk::OffscreenTarget],
+    ) -> Result<crate::gfx::DrawOutcome> {
+        let r1 = self.draw(&format!("{id:016x} reference #1"), rp, s, targets)?;
+        let o1 = self.draw(&format!("{id:016x} rust #1"), op, s, targets)?;
+        let r2 = self.draw(&format!("{id:016x} reference #2"), rp, s, targets)?;
+        let o2 = self.draw(&format!("{id:016x} rust #2"), op, s, targets)?;
+        let width = targets.first().map_or(1, |t| t.extent().width);
+        Ok(crate::gfx::compare(&r1, &r2, &o1, &o2, width))
+    }
+
+    /// The setup's descriptor sets (set 0 written with every bound buffer) and their pool.
+    fn sets(&self, s: &Setup) -> Result<(Option<DescriptorPool>, Vec<DescriptorSet>)> {
+        let mut sizes: Vec<vk::DescriptorPoolSize> = Vec::new();
+        for b in &s.bound {
+            let ty = vk_type(b.kind)?;
+            match sizes.iter_mut().find(|x| x.ty == ty) {
+                Some(x) => x.descriptor_count += 1,
+                None => sizes.push(vk::DescriptorPoolSize { ty, descriptor_count: 1 }),
+            }
+        }
+        let mut dpool = None;
+        let mut sets: Vec<DescriptorSet> = Vec::new();
+        if !s.set_layouts.is_empty() {
+            if sizes.is_empty() {
+                sizes.push(vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 });
+            }
+            let pool = DescriptorPool::new(&self.ctx, "shc-gpu.dpool", s.set_layouts.len() as u32, &sizes, false)?;
+            let dpool = dpool.insert(pool);
+            for l in &s.set_layouts {
+                sets.push(dpool.allocate(l, None)?);
+            }
+            let ds: Vec<Descriptor<'_>> = s
+                .bound
+                .iter()
+                .map(|b| {
+                    let d = if b.kind == DescKind::UniformBuffer {
+                        Descriptor::uniform(b.binding, &b.buf, 0, b.buf.size())
+                    } else {
+                        Descriptor::storage(b.binding, &b.buf, 0, b.buf.size())
+                    };
+                    d.at(b.element)
+                })
+                .collect();
+            sets[0].write(&ds)?;
+        }
+        Ok((dpool, sets))
     }
 
     /// Reads back every bound buffer.

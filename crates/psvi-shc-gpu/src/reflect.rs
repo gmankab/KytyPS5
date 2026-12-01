@@ -32,6 +32,32 @@ pub struct Binding {
     pub count: u32,
 }
 
+/// Scalar type of a stage input or output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scalar {
+    Float(u32),
+    Int(u32),
+    Uint(u32),
+}
+
+/// One located stage input or output (`Input` / `Output` storage class, built-ins left out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub location: u32,
+    pub component: u32,
+    pub scalar: Scalar,
+    /// Components (1 for a scalar).
+    pub comps: u32,
+    /// Array length (0: not an array).
+    pub array: u32,
+    pub flat: bool,
+    pub no_perspective: bool,
+    pub centroid: bool,
+    pub sample: bool,
+    /// `PerVertexKHR` (fragment shader barycentric inputs).
+    pub per_vertex: bool,
+}
+
 /// What a module declares.
 #[derive(Clone, Debug, Default)]
 pub struct Reflection {
@@ -41,6 +67,11 @@ pub struct Reflection {
     pub bindings: BTreeMap<(u32, u32), Binding>,
     /// Bytes of the push-constant block (0: none).
     pub push_bytes: u32,
+    /// Located stage inputs / outputs, by (location, component). Types the reflection cannot
+    /// read (structs, matrices, 64-bit vectors, ...) are in `unreadable_io`.
+    pub inputs: Vec<Interface>,
+    pub outputs: Vec<Interface>,
+    pub unreadable_io: u32,
 }
 
 const OP_ENTRY_POINT: u32 = 15;
@@ -68,6 +99,37 @@ const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BINDING: u32 = 33;
 const DEC_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_BUILTIN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
+const DEC_FLAT: u32 = 14;
+const DEC_CENTROID: u32 = 16;
+const DEC_SAMPLE: u32 = 17;
+const DEC_LOCATION: u32 = 30;
+const DEC_COMPONENT: u32 = 31;
+const DEC_PER_VERTEX: u32 = 5285;
+const SC_INPUT: u32 = 1;
+const SC_OUTPUT: u32 = 3;
+
+/// The (scalar, components, array length) of a located interface variable's type.
+fn io_type(t: u32, types: &HashMap<u32, Vec<u32>>, consts: &HashMap<u32, u32>) -> Option<(Scalar, u32, u32)> {
+    let scalar = |s: u32| match types.get(&s).map(Vec::as_slice) {
+        Some([OP_TYPE_FLOAT, w, ..]) => Some(Scalar::Float(*w)),
+        Some([OP_TYPE_INT, w, 1, ..]) => Some(Scalar::Int(*w)),
+        Some([OP_TYPE_INT, w, 0, ..]) => Some(Scalar::Uint(*w)),
+        _ => None,
+    };
+    let vector = |v: u32| match types.get(&v).map(Vec::as_slice) {
+        Some([OP_TYPE_VECTOR, e, n, ..]) => scalar(*e).map(|s| (s, *n)),
+        _ => scalar(v).map(|s| (s, 1)),
+    };
+    match types.get(&t).map(Vec::as_slice) {
+        Some([OP_TYPE_ARRAY, e, len, ..]) => {
+            let (s, n) = vector(*e)?;
+            Some((s, n, consts.get(len).copied().filter(|&l| l > 0)?))
+        }
+        _ => vector(t).map(|(s, n)| (s, n, 0)),
+    }
+}
 
 /// Reflects a module (words).
 #[must_use]
@@ -153,9 +215,35 @@ pub fn reflect(spv: &[u32]) -> Reflection {
                 let sz = type_size(pointee, &types, &consts, &member_off, &deco, 0);
                 out.push_bytes = out.push_bytes.max(sz.next_multiple_of(4));
             }
+            SC_INPUT | SC_OUTPUT if !has(id, DEC_BUILTIN) => {
+                let Some(location) = get(id, DEC_LOCATION) else { continue };
+                let Some((scalar, comps, array)) = io_type(pointee, &types, &consts) else {
+                    out.unreadable_io += 1;
+                    continue;
+                };
+                let io = Interface {
+                    location,
+                    component: get(id, DEC_COMPONENT).unwrap_or(0),
+                    scalar,
+                    comps,
+                    array,
+                    flat: has(id, DEC_FLAT),
+                    no_perspective: has(id, DEC_NO_PERSPECTIVE),
+                    centroid: has(id, DEC_CENTROID),
+                    sample: has(id, DEC_SAMPLE),
+                    per_vertex: has(id, DEC_PER_VERTEX),
+                };
+                if sc == SC_INPUT {
+                    out.inputs.push(io);
+                } else {
+                    out.outputs.push(io);
+                }
+            }
             _ => {}
         }
     }
+    out.inputs.sort_by_key(|x| (x.location, x.component));
+    out.outputs.sort_by_key(|x| (x.location, x.component));
     out
 }
 
@@ -228,6 +316,63 @@ mod tests {
         assert_eq!(r.local_size, [64, 1, 1]);
         assert_eq!(r.bindings[&(0, 3)], Binding { kind: DescKind::StorageBuffer, count: 7 });
         assert_eq!(r.push_bytes, 20);
+    }
+
+    #[test]
+    fn fragment_inputs_and_outputs() {
+        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        w.extend(inst(OP_ENTRY_POINT, &[4, 1, 0]));
+        // %50 flat ivec2 at location 2 component 1; %51 vec4 at location 0 (noperspective);
+        // %52 float[3] per-vertex at location 3; %53 vec4 output at location 0; %54 built-in input.
+        w.extend(inst(OP_DECORATE, &[50, DEC_LOCATION, 2]));
+        w.extend(inst(OP_DECORATE, &[50, DEC_COMPONENT, 1]));
+        w.extend(inst(OP_DECORATE, &[50, DEC_FLAT]));
+        w.extend(inst(OP_DECORATE, &[51, DEC_LOCATION, 0]));
+        w.extend(inst(OP_DECORATE, &[51, DEC_NO_PERSPECTIVE]));
+        w.extend(inst(OP_DECORATE, &[52, DEC_LOCATION, 3]));
+        w.extend(inst(OP_DECORATE, &[52, DEC_PER_VERTEX]));
+        w.extend(inst(OP_DECORATE, &[53, DEC_LOCATION, 0]));
+        w.extend(inst(OP_DECORATE, &[54, DEC_BUILTIN, 15]));
+        w.extend(inst(OP_TYPE_FLOAT, &[2, 32]));
+        w.extend(inst(OP_TYPE_INT, &[3, 32, 1]));
+        w.extend(inst(OP_TYPE_VECTOR, &[4, 2, 4]));
+        w.extend(inst(OP_TYPE_VECTOR, &[5, 3, 2]));
+        w.extend(inst(OP_TYPE_INT, &[6, 32, 0]));
+        w.extend(inst(OP_CONSTANT, &[6, 7, 3]));
+        w.extend(inst(OP_TYPE_ARRAY, &[8, 2, 7]));
+        w.extend(inst(OP_TYPE_POINTER, &[10, SC_INPUT, 5]));
+        w.extend(inst(OP_TYPE_POINTER, &[11, SC_INPUT, 4]));
+        w.extend(inst(OP_TYPE_POINTER, &[12, SC_INPUT, 8]));
+        w.extend(inst(OP_TYPE_POINTER, &[13, SC_OUTPUT, 4]));
+        w.extend(inst(OP_VARIABLE, &[10, 50, SC_INPUT]));
+        w.extend(inst(OP_VARIABLE, &[11, 51, SC_INPUT]));
+        w.extend(inst(OP_VARIABLE, &[12, 52, SC_INPUT]));
+        w.extend(inst(OP_VARIABLE, &[13, 53, SC_OUTPUT]));
+        w.extend(inst(OP_VARIABLE, &[11, 54, SC_INPUT]));
+        let r = reflect(&w);
+        assert_eq!(r.exec_model, 4);
+        let plain = |location, scalar, comps| Interface {
+            location,
+            component: 0,
+            scalar,
+            comps,
+            array: 0,
+            flat: false,
+            no_perspective: false,
+            centroid: false,
+            sample: false,
+            per_vertex: false,
+        };
+        assert_eq!(
+            r.inputs,
+            vec![
+                Interface { no_perspective: true, ..plain(0, Scalar::Float(32), 4) },
+                Interface { component: 1, flat: true, ..plain(2, Scalar::Int(32), 2) },
+                Interface { array: 3, per_vertex: true, ..plain(3, Scalar::Float(32), 1) },
+            ]
+        );
+        assert_eq!(r.outputs, vec![plain(0, Scalar::Float(32), 4)]);
+        assert_eq!(r.unreadable_io, 0);
     }
 
     #[test]

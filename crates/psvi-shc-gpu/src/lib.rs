@@ -8,6 +8,7 @@
 
 pub mod bvh_mirror;
 pub mod data;
+pub mod gfx;
 pub mod real;
 pub mod realgpu;
 pub mod reflect;
