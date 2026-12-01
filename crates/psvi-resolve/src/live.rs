@@ -47,7 +47,7 @@
 //! [`crate::storewrite::LiveStore`], which appends it to the shader store in the background, so the
 //! next run finds it there instead of translating it again.
 
-use crate::programs::ModuleFacts;
+use crate::programs::{ModuleFacts, Ready};
 use psvi_shader::{HostProfile, Module, Plan, Program, ProgramKey, PushWindow, TranslateInput};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,6 +106,8 @@ pub struct LiveProgram {
     fast: OnceLock<Option<Arc<psvi_walk::fast::Fast>>>,
     /// Background mode: the classification was handed to the translator pool.
     queued: AtomicBool,
+    /// Background mode: the lowering was handed to the translator pool.
+    lower_queued: AtomicBool,
 }
 
 impl LiveProgram {
@@ -352,6 +354,9 @@ pub struct Live {
     inline: Option<InlineBudget>,
     /// Lowers the plan of every program translated here into the walk cache (`None`: off).
     walk_sink: Option<Arc<crate::walkcache::LiveBuild>>,
+    /// Background mode: a classification job also lowers the plan for the Rust walker
+    /// ([`Self::set_lower_in_jobs`]).
+    lower_in_jobs: AtomicBool,
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -448,6 +453,38 @@ impl Live {
         }
     }
 
+    /// Background mode: the classification jobs lower each translated plan for the Rust walker
+    /// right away (a lowering takes ~6 ms, up to ~150 ms; it is not done on the resolving
+    /// thread, [`Self::fast_ready`]). For walkers that use the lowered programs.
+    pub fn set_lower_in_jobs(&self, on: bool) {
+        self.lower_in_jobs.store(on, Ordering::Relaxed);
+    }
+
+    /// The lowered walk program of a translated live program: background mode never lowers on
+    /// the calling thread; a lowering not done yet is handed to the pool (once) and answered
+    /// [`Ready::Pending`]. Without the pool, as [`LiveProgram::fast`].
+    pub fn fast_ready<'a>(
+        &self,
+        lp: &'a Arc<LiveProgram>,
+    ) -> Ready<Option<&'a Arc<psvi_walk::fast::Fast>>> {
+        if let Some(f) = lp.fast.get() {
+            return Ready::Done(f.as_ref());
+        }
+        if lp.plan().is_none() || self.pool.is_none() {
+            return Ready::Done(lp.fast());
+        }
+        if !lp.lower_queued.swap(true, Ordering::AcqRel) {
+            let job_lp = Arc::clone(lp);
+            if !self.spawn(Box::new(move || {
+                job_lp.fast();
+            })) {
+                return Ready::Done(lp.fast());
+            }
+        }
+        self.note_not_ready();
+        Ready::Pending
+    }
+
     pub(crate) fn note_not_ready(&self) {
         self.counters.not_ready.fetch_add(1, Ordering::Relaxed);
     }
@@ -467,6 +504,7 @@ impl Live {
             kind: OnceLock::new(),
             fast: OnceLock::new(),
             queued: AtomicBool::new(true),
+            lower_queued: AtomicBool::new(false),
         });
         let _ = lp.kind.set(LiveKind::Call);
         let mut g = write(&self.programs);
@@ -504,6 +542,7 @@ impl Live {
                         kind: OnceLock::new(),
                         fast: OnceLock::new(),
                         queued: AtomicBool::new(false),
+                        lower_queued: AtomicBool::new(false),
                     })
                 })
                 .clone()
@@ -537,11 +576,16 @@ impl Live {
                 let inp = input();
                 let (job_lp, c) = (Arc::clone(&lp), Arc::clone(&self.counters));
                 let walk = self.walk_sink.clone().filter(|_| flags == 0);
+                let lower = self.lower_in_jobs.load(Ordering::Relaxed);
                 let queued = self.spawn(Box::new(move || {
                     let kind = job_lp
                         .kind
                         .get_or_init(|| classify_counted(&c, &job_lp.key, || inp, profile));
                     offer_walk(walk.as_deref(), key_hash, kind);
+                    // Lowered here, not by the first walk on a resolving thread.
+                    if lower && !job_lp.lower_queued.swap(true, Ordering::AcqRel) {
+                        job_lp.fast();
+                    }
                     c.finished.fetch_add(1, Ordering::Relaxed);
                 }));
                 if !queued {

@@ -8,6 +8,7 @@ use crate::{Error, Result};
 use psvi_shader::{HostProfile, Plan, ProgramKey, Recipes, RecordKind, Store, files};
 use rustc_hash::FxHashMap as HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 struct Entry {
@@ -18,6 +19,108 @@ struct Entry {
     fast: OnceLock<Option<Arc<psvi_walk::fast::Fast>>>,
     /// The walk program from the persistent cache (`crate::walkcache`).
     cached: OnceLock<Option<Arc<crate::walkcache::CachedWalk>>>,
+    /// First-sight loader: the plan load / the lowering was queued.
+    plan_queued: AtomicBool,
+    lower_queued: AtomicBool,
+}
+
+/// An answer that may not be loaded yet ([`Programs::start_first_sight_loader`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready<T> {
+    Done(T),
+    /// Being loaded off the frame path: ask again later (the stage is not ready this frame).
+    Pending,
+}
+
+impl<T> Ready<T> {
+    /// The answer, `None` while pending.
+    pub fn done(self) -> Option<T> {
+        match self {
+            Ready::Done(t) => Some(t),
+            Ready::Pending => None,
+        }
+    }
+}
+
+/// A stored (or recipe-listed) module's facts, loaded once.
+struct FactsCell {
+    facts: OnceLock<Option<ModuleFacts>>,
+    /// The module's store record (index, SPIR-V words); `None`: a recipe lists the id, the store
+    /// lacks the module (the cell is set to `None` at open).
+    record: Option<(u32, u32)>,
+    /// First-sight loader: a lookup queued the load.
+    queued: AtomicBool,
+}
+
+impl FactsCell {
+    fn new(record: Option<(u32, u32)>) -> Self {
+        let facts = OnceLock::new();
+        if record.is_none() {
+            let _ = facts.set(None);
+        }
+        Self {
+            facts,
+            record,
+            queued: AtomicBool::new(false),
+        }
+    }
+}
+
+/// A stored module's facts from its record (decompresses and decodes the whole record).
+fn load_facts(store: &Store, index: u32) -> Option<ModuleFacts> {
+    store
+        .load_module(index)
+        .ok()
+        .and_then(|m| module_facts(&m))
+}
+
+/// What loading a plan needs (shared with the first-sight loader's jobs).
+struct PlanSource {
+    store: Arc<Store>,
+    recipes: Option<Arc<Recipes>>,
+    profile: HostProfile,
+    first_sight: Arc<FirstSight>,
+}
+
+impl PlanSource {
+    /// Loads (store) or translates (recipe) an entry's plan and offers it to the walk-cache
+    /// builder.
+    fn load(
+        &self,
+        e: &Entry,
+        walk_build: Option<&crate::walkcache::LiveBuild>,
+    ) -> Option<Arc<Plan>> {
+        let t = std::time::Instant::now();
+        let recipe = matches!(e.src, Source::Recipe(_));
+        let r = match e.src {
+            Source::Store(i) => self.store.load_plan(i).ok(),
+            Source::Recipe(i) => self
+                .recipes
+                .as_ref()
+                .and_then(|rc| rc.get(i).ok())
+                .and_then(|r| r.translate(self.profile).ok())
+                .and_then(|p| p.plan().ok()),
+        }
+        .map(Arc::new);
+        self.first_sight
+            .note(usize::from(recipe), t.elapsed().as_nanos() as u64);
+        if let (Some(b), Some(p)) = (walk_build, &r) {
+            b.offer(e.key.packed_hash(), p);
+        }
+        r
+    }
+
+    /// Lowers an entry's plan for the Rust walker (once).
+    fn lower<'e>(&self, e: &'e Entry, plan: &Plan) -> Option<&'e Arc<psvi_walk::fast::Fast>> {
+        e.fast
+            .get_or_init(|| {
+                let t = std::time::Instant::now();
+                let r = crate::rwalk::lower_plan(plan).map(Arc::new);
+                self.first_sight.note(2, t.elapsed().as_nanos() as u64);
+                r
+            })
+            .as_ref()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -31,12 +134,12 @@ pub struct Programs {
     store: Arc<Store>,
     recipes: Option<Arc<Recipes>>,
     pub profile: HostProfile,
-    by_hash: HashMap<u64, Entry>,
+    by_hash: Arc<HashMap<u64, Entry>>,
     /// (program key hash, XXH3 of the serialized specialization) -> compiled module ids.
     modules: HashMap<(u64, u64), Vec<u64>>,
     /// Module id -> facts from the store's module info (every module id the store or the
-    /// recipes know; loaded once).
-    layouts: HashMap<u64, OnceLock<Option<ModuleFacts>>>,
+    /// recipes know; loaded once, or read from the facts file at open: `crate::factscache`).
+    layouts: Arc<HashMap<u64, FactsCell>>,
     /// Program key hash -> the ids of the store's modules of that program (the push-data starts
     /// a stored module of the program can have, for [`Self::module_new_spec`]'s store probe).
     store_modules: HashMap<u64, Vec<u64>>,
@@ -56,7 +159,11 @@ pub struct Programs {
     /// GPU-side selection (off without a table): programs listed `variant` / `variant-partial`
     /// are translated with the table's flags and walked with the variant plan.
     variants: Option<crate::variant::VariantTable>,
-    first_sight: FirstSight,
+    plan_source: Arc<PlanSource>,
+    /// Loads first sights off the frame path (`None`: on the calling thread;
+    /// [`Self::start_first_sight_loader`]).
+    loader: Option<crate::firstsight::Loader>,
+    loader_stats: Arc<crate::firstsight::LoaderStats>,
     /// The persistent walk-program cache (`None`: absent, stale or `PSVI_WALK_CACHE=0`).
     walk_cache: Option<Arc<crate::walkcache::WalkCache>>,
     /// Builds / extends the walk cache from the plans loaded live ([`Self::start_walk_cache_build`]).
@@ -77,6 +184,9 @@ pub struct Programs {
     /// it off: such stages stay "no program").
     pub live_translate: bool,
 }
+
+/// A program's plan and (when asked for) its compiled walk program.
+pub type PlanAndFast<'a> = (&'a Arc<Plan>, Option<&'a Arc<psvi_walk::fast::Fast>>);
 
 /// (program key hash, specialization hash, push window begin, end).
 type ProbeKey = (u64, u64, u32, u32);
@@ -415,17 +525,28 @@ impl Programs {
             plan: OnceLock::new(),
             fast: OnceLock::new(),
             cached: OnceLock::new(),
+            plan_queued: AtomicBool::new(false),
+            lower_queued: AtomicBool::new(false),
         };
         let mut depth_formats = Vec::new();
         let mut layouts = HashMap::default();
         let mut store_modules: HashMap<u64, Vec<u64>> = HashMap::default();
+        // SPIR-V words per record (the facts file entries are checked against the record the
+        // store serves for the id).
+        let mut spirv_words = Vec::with_capacity(info.record_count as usize);
         for i in 0..info.record_count {
             let r = store.record(i)?;
+            spirv_words.push(r.spirv_words);
             if r.kind == RecordKind::Module {
                 // Every stored module's facts are loaded once (a store without recipes, e.g. one
                 // PSVI's live translations filled, would otherwise load the module for every
-                // lookup).
-                layouts.entry(r.module_id).or_insert_with(OnceLock::new);
+                // lookup); the record is the one the store serves for the id.
+                if !layouts.contains_key(&r.module_id)
+                    && let Ok(at) = store.find_module(r.module_id)
+                {
+                    let words = spirv_words.get(at as usize).copied().unwrap_or(r.spirv_words);
+                    layouts.insert(r.module_id, FactsCell::new(Some((at, words))));
+                }
                 let ids = store_modules.entry(r.key.packed_hash()).or_default();
                 if !ids.contains(&r.module_id) {
                     ids.push(r.module_id);
@@ -464,7 +585,9 @@ impl Programs {
                 if !ids.contains(&r.module_id) {
                     ids.push(r.module_id);
                 }
-                layouts.entry(r.module_id).or_insert_with(OnceLock::new);
+                layouts
+                    .entry(r.module_id)
+                    .or_insert_with(|| FactsCell::new(None));
                 if r.code.is_empty() || !r.input_info_usable {
                     continue;
                 }
@@ -483,20 +606,45 @@ impl Programs {
         for v in by_code.values_mut() {
             v.sort_unstable();
         }
+        // Stored modules' facts from the facts file (PSVI_MODULE_FACTS_FILE=0: not read).
+        let loader_stats = Arc::new(crate::firstsight::LoaderStats::default());
+        if let Some(st) = stamp
+            && std::env::var("PSVI_MODULE_FACTS_FILE").as_deref() != Ok("0")
+            && let Some(entries) = crate::factscache::read(&crate::factscache::path(&sp, st), st)
+        {
+            let mut n = 0u64;
+            for e in entries {
+                if let Some(cell) = layouts.get(&e.id)
+                    && cell.record.is_some_and(|(_, words)| words == e.spirv_words)
+                    && cell.facts.set(Some(e.facts)).is_ok()
+                {
+                    n += 1;
+                }
+            }
+            loader_stats.facts_from_file.store(n, Ordering::Relaxed);
+        }
+        let plan_source = Arc::new(PlanSource {
+            store: Arc::clone(&store),
+            recipes: recipes.clone(),
+            profile: info.profile,
+            first_sight: Arc::default(),
+        });
         Ok(Self {
             store,
             recipes,
             profile: info.profile,
-            by_hash,
+            by_hash: Arc::new(by_hash),
             modules,
-            layouts,
+            layouts: Arc::new(layouts),
             store_modules,
             probed: Default::default(),
             live: crate::live::Live::default(),
             emitted: Arc::default(),
             recipe_progs,
             variants: None,
-            first_sight: FirstSight::default(),
+            plan_source,
+            loader: None,
+            loader_stats,
             walk_cache: stamp.and_then(|st| {
                 (std::env::var("PSVI_WALK_CACHE").as_deref() != Ok("0"))
                     .then(|| {
@@ -856,24 +1004,7 @@ impl Programs {
             .plan
             .get_or_init(|| {
                 ran = true;
-                let t = std::time::Instant::now();
-                let recipe = matches!(e.src, Source::Recipe(_));
-                let r = match e.src {
-                    Source::Store(i) => self.store.load_plan(i).ok(),
-                    Source::Recipe(i) => self
-                        .recipes
-                        .as_ref()
-                        .and_then(|rc| rc.get(i).ok())
-                        .and_then(|r| r.translate(self.profile).ok())
-                        .and_then(|p| p.plan().ok()),
-                }
-                .map(Arc::new);
-                self.first_sight
-                    .note(usize::from(recipe), t.elapsed().as_nanos() as u64);
-                if let (Some(b), Some(p)) = (&self.walk_build, &r) {
-                    b.offer(e.key.packed_hash(), p);
-                }
-                r
+                self.plan_source.load(e, self.walk_build.as_deref())
             })
             .as_ref();
         if fg {
@@ -900,7 +1031,9 @@ impl Programs {
                 if r.is_some() {
                     self.cache_hits
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.first_sight.note(3, t.elapsed().as_nanos() as u64);
+                    self.plan_source
+                        .first_sight
+                        .note(3, t.elapsed().as_nanos() as u64);
                 }
                 r
             })
@@ -974,7 +1107,7 @@ impl Programs {
     /// First-sight costs so far: (count, total ns, max ns) for store plan loads, recipe
     /// translations, Rust walk-program lowerings.
     pub fn first_sight(&self) -> [(u64, u64, u64); 4] {
-        self.first_sight.get()
+        self.plan_source.first_sight.get()
     }
 
     /// The compiled Rust walk program of the program's plan (built on first use; `None` when
@@ -1007,38 +1140,47 @@ impl Programs {
             let Some((start, size)) = self.layout(id) else {
                 return false;
             };
-            let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
-                u32::MAX
-            } else if stage == 2 {
-                window.1 - size
-            } else {
-                window.0
-            };
-            start == expected
+            start == expected_start(size, stage, window)
         })
     }
 
     /// [`Self::module_for`] with the selected module's facts (one facts lookup per candidate).
+    /// [`Ready::Pending`] when a candidate before the first fitting one has facts still loading
+    /// (the first-sight loader): the candidates are tried in their order, as FindModule does.
     pub fn module_and_facts(
         &self,
         key_hash: u64,
         stage: u32,
         window: (u32, u32),
         specialization_hash: u64,
-    ) -> Option<(u64, Option<ModuleFacts>)> {
-        let ids = self.modules.get(&(key_hash, specialization_hash))?;
-        ids.iter().find_map(|&id| {
-            let f = self.facts(id)?;
-            let (start, size) = (f.push_start, f.shader_data_dwords);
-            let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
-                u32::MAX
-            } else if stage == 2 {
-                window.1 - size
-            } else {
-                window.0
+    ) -> Ready<Option<(u64, Option<ModuleFacts>)>> {
+        let Some(ids) = self.modules.get(&(key_hash, specialization_hash)) else {
+            return Ready::Done(None);
+        };
+        let mut pending = false;
+        for &id in ids {
+            let f = match self.facts_ready(id) {
+                Ready::Done(Some(f)) => f,
+                Ready::Done(None) => continue,
+                // (Every candidate's load is queued before answering.)
+                Ready::Pending => {
+                    pending = true;
+                    continue;
+                }
             };
-            (start == expected).then_some((id, Some(f)))
-        })
+            if f.push_start == expected_start(f.shader_data_dwords, stage, window) {
+                return if pending {
+                    Ready::Pending
+                } else {
+                    Ready::Done(Some((id, Some(f))))
+                };
+            }
+        }
+        if pending {
+            Ready::Pending
+        } else {
+            Ready::Done(None)
+        }
     }
 
     /// The plan and (when `fast`) the compiled walk program of a program, one map lookup.
@@ -1050,18 +1192,84 @@ impl Programs {
         let e = self.by_hash.get(&key_hash)?;
         let plan = self.entry_plan(e)?;
         let f = if fast {
-            e.fast
-                .get_or_init(|| {
-                    let t = std::time::Instant::now();
-                    let r = crate::rwalk::lower_plan(plan).map(Arc::new);
-                    self.first_sight.note(2, t.elapsed().as_nanos() as u64);
-                    r
-                })
-                .as_ref()
+            self.plan_source.lower(e, plan)
         } else {
             None
         };
         Some((plan, f))
+    }
+
+    /// [`Self::plan_and_fast`] that never loads on the calling thread while the first-sight
+    /// loader runs: a plan (or, with `fast`, a lowering) not loaded yet is queued on the loader
+    /// ahead of its preload and answered [`Ready::Pending`]. Without the loader, as
+    /// [`Self::plan_and_fast`].
+    pub fn plan_and_fast_ready(
+        &self,
+        key_hash: u64,
+        fast: bool,
+    ) -> Ready<Option<PlanAndFast<'_>>> {
+        let Some(loader) = &self.loader else {
+            return Ready::Done(self.plan_and_fast(key_hash, fast));
+        };
+        let Some(e) = self.by_hash.get(&key_hash) else {
+            return Ready::Done(None);
+        };
+        match e.plan.get() {
+            None => {}
+            Some(None) => return Ready::Done(None),
+            Some(Some(plan)) if !fast => return Ready::Done(Some((plan, None))),
+            Some(Some(plan)) => {
+                if let Some(f) = e.fast.get() {
+                    return Ready::Done(Some((plan, f.as_ref())));
+                }
+            }
+        }
+        self.queue_plan(loader, key_hash, e, fast);
+        self.loader_stats.not_ready.fetch_add(1, Ordering::Relaxed);
+        Ready::Pending
+    }
+
+    /// [`Self::plan`] that never loads on the calling thread while the first-sight loader runs
+    /// (see [`Self::plan_and_fast_ready`]).
+    pub fn plan_ready(&self, key_hash: u64) -> Ready<Option<&Arc<Plan>>> {
+        match self.plan_and_fast_ready(key_hash, false) {
+            Ready::Done(r) => Ready::Done(r.map(|(p, _)| p)),
+            Ready::Pending => Ready::Pending,
+        }
+    }
+
+    /// Queues the load of an entry's plan (and with `fast` its lowering) on the loader, once
+    /// each, ahead of the preload.
+    fn queue_plan(&self, loader: &crate::firstsight::Loader, key_hash: u64, e: &Entry, fast: bool) {
+        let plan_loaded = e.plan.get().is_some();
+        let want_plan = !plan_loaded && !e.plan_queued.swap(true, Ordering::AcqRel);
+        let want_lower = fast && e.fast.get().is_none() && !e.lower_queued.swap(true, Ordering::AcqRel);
+        if !want_plan && !want_lower {
+            return;
+        }
+        let (map, src, stats) = (
+            Arc::clone(&self.by_hash),
+            Arc::clone(&self.plan_source),
+            Arc::clone(&self.loader_stats),
+        );
+        let walk_build = self.walk_build.clone();
+        loader.urgent(Box::new(move || {
+            let Some(e) = map.get(&key_hash) else { return };
+            let mut loaded = false;
+            let plan = e.plan.get_or_init(|| {
+                loaded = true;
+                src.load(e, walk_build.as_deref())
+            });
+            if loaded {
+                stats.plans.fetch_add(1, Ordering::Relaxed);
+            }
+            if want_lower && let Some(p) = plan {
+                if e.fast.get().is_none() {
+                    stats.lowered.fetch_add(1, Ordering::Relaxed);
+                }
+                src.lower(e, p);
+            }
+        }));
     }
 
     /// (push-data start, shader-data dwords) of a stored module.
@@ -1071,20 +1279,111 @@ impl Programs {
     }
 
     /// Facts of a stored or live module (a stored module's from its compiled info, loaded once).
+    /// While the first-sight loader runs, a stored module's facts that are not loaded yet are
+    /// queued on it and answered `None` (unknown) here: [`Self::facts_ready`] tells the two
+    /// apart.
     pub fn facts(&self, module_id: u64) -> Option<ModuleFacts> {
-        let load = || {
-            self.store
-                .find_module(module_id)
-                .ok()
-                .and_then(|i| self.store.load_module(i).ok())
-                .and_then(|m| module_facts(&m))
+        self.facts_ready(module_id).done().flatten()
+    }
+
+    /// Facts of a stored or live module: [`Ready::Pending`] while the first-sight loader loads a
+    /// stored module's facts (queued ahead of its preload by this call); without the loader the
+    /// calling thread loads them (once).
+    pub fn facts_ready(&self, module_id: u64) -> Ready<Option<ModuleFacts>> {
+        // Every module of the store has a cell (`Self::open`): an id without one is live, a
+        // call program or unknown.
+        let Some(cell) = self.layouts.get(&module_id) else {
+            return Ready::Done(self.live.facts(module_id));
         };
-        match self.layouts.get(&module_id) {
+        if let Some(f) = cell.facts.get() {
             // A recipe lists the id but the store may lack the module: then the live emission
             // has it (the cached store answer stays `None`, the store read does not change).
-            Some(cell) => cell.get_or_init(load).or_else(|| self.live.facts(module_id)),
-            None => self.live.facts(module_id).or_else(load),
+            return Ready::Done(f.or_else(|| self.live.facts(module_id)));
         }
+        // Emitted live under the same id: the same module (ids hash what the module is made of).
+        if let Some(f) = self.live.facts(module_id) {
+            return Ready::Done(Some(f));
+        }
+        let Some((index, _)) = cell.record else {
+            return Ready::Done(None);
+        };
+        let Some(loader) = &self.loader else {
+            return Ready::Done(*cell.facts.get_or_init(|| load_facts(&self.store, index)));
+        };
+        if !cell.queued.swap(true, Ordering::AcqRel) {
+            let (map, store, stats) = (
+                Arc::clone(&self.layouts),
+                Arc::clone(&self.store),
+                Arc::clone(&self.loader_stats),
+            );
+            loader.urgent(Box::new(move || {
+                load_facts_job(&map, &store, &stats, module_id, index)
+            }));
+        }
+        self.loader_stats.not_ready.fetch_add(1, Ordering::Relaxed);
+        Ready::Pending
+    }
+
+    /// Starts the first-sight loader on `threads` threads (0: off; lookups load on the calling
+    /// thread, as before): from now on a lookup of a stored module's facts, a stored program's
+    /// plan or its lowering that is not loaded yet never loads on the calling thread; it is
+    /// queued on the loader and answered "not ready" ([`Ready::Pending`]). With `preload`, the
+    /// facts of every stored module the facts file did not have are preloaded behind those
+    /// lookups, and the facts file is written when that pass loaded any (`crate::factscache`;
+    /// not without a store stamp, or with `PSVI_MODULE_FACTS_FILE=0`). Returns (facts read from
+    /// the file, facts queued for the preload).
+    pub fn start_first_sight_loader(&mut self, threads: usize, preload: bool) -> (u64, usize) {
+        let from_file = self.loader_stats.facts_from_file.load(Ordering::Relaxed);
+        if threads == 0 {
+            self.loader = None;
+            return (from_file, 0);
+        }
+        let loader = crate::firstsight::Loader::start(threads, Arc::clone(&self.loader_stats));
+        let mut missing: Vec<(u64, u32)> = self
+            .layouts
+            .iter()
+            .filter(|_| preload)
+            .filter(|(_, c)| c.facts.get().is_none())
+            .filter_map(|(&id, c)| c.record.map(|(index, _)| (id, index)))
+            .collect();
+        // Store order: the file is read front to back.
+        missing.sort_unstable_by_key(|&(_, index)| index);
+        let n = missing.len();
+        let file = self
+            .store_stamp
+            .filter(|_| std::env::var("PSVI_MODULE_FACTS_FILE").as_deref() != Ok("0"))
+            .map(|st| (crate::factscache::path(&self.store_file, st), st));
+        // The preload job that finishes last writes the facts file (the others may still be
+        // loading when the last one is taken).
+        let file = Arc::new(file);
+        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(n));
+        let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(n);
+        for (id, index) in missing {
+            let (map, store, stats) = (
+                Arc::clone(&self.layouts),
+                Arc::clone(&self.store),
+                Arc::clone(&self.loader_stats),
+            );
+            let (file, remaining) = (Arc::clone(&file), Arc::clone(&remaining));
+            jobs.push(Box::new(move || {
+                load_facts_job(&map, &store, &stats, id, index);
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && let Some((path, stamp)) = &*file
+                {
+                    write_facts_file(&map, &stats, path, *stamp);
+                }
+            }));
+        }
+        loader.preload(jobs);
+        self.loader = Some(loader);
+        (from_file, n)
+    }
+
+    /// The first-sight loader's counters and jobs still queued (`None`: not started).
+    pub fn first_sight_loader(&self) -> Option<(&crate::firstsight::LoaderStats, usize)> {
+        self.loader
+            .as_ref()
+            .map(|l| (&*self.loader_stats, l.pending()))
     }
 
     /// Where module `module_id` is known from (diagnostics for modules without facts): listed
@@ -1148,17 +1447,25 @@ impl Programs {
             .copied();
         let stored = match probed {
             Some(id) => id,
-            None => {
-                let id = self.probe_store(key_hash, &k, stage, window, specialization);
-                self.probed
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(mk, id);
-                id
-            }
+            None => match self.probe_store(key_hash, &k, stage, window, specialization) {
+                Ready::Done(id) => {
+                    self.probed
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(mk, id);
+                    id
+                }
+                // Facts the probe needs are loading (first-sight loader): not ready; nothing
+                // is remembered.
+                Ready::Pending => {
+                    self.live.note_not_ready();
+                    return None;
+                }
+            },
         };
         if let Some(id) = stored {
             self.live.note_store_probe();
+            // (The probe accepted the module by its facts: they are loaded.)
             return Some((id, self.facts(id)));
         }
         let id = if let Some((i, cell)) = self.recipe_progs.get(&key_hash) {
@@ -1233,6 +1540,8 @@ impl Programs {
     /// program's stored modules: a pixel module's data sits at the window's end) whose module is
     /// in the store and takes its push data where this window puts it (as
     /// [`Self::module_and_facts`] selects). `None`: the reference would compile a new one.
+    /// [`Ready::Pending`] while facts it needs are loading (first-sight loader; every missing
+    /// one is queued by this call, so the next probe has them together).
     fn probe_store(
         &self,
         key_hash: u64,
@@ -1240,33 +1549,42 @@ impl Programs {
         stage: u32,
         window: (u32, u32),
         specialization: &[u8],
-    ) -> Option<u64> {
+    ) -> Ready<Option<u64>> {
         let mut starts = vec![window.0, u32::MAX];
         let ids = self
             .store_modules
             .get(&key_hash)
             .map_or(&[][..], Vec::as_slice);
+        let mut pending = false;
         for &id in ids {
-            if let Some(f) = self.facts(id)
-                && !starts.contains(&f.push_start)
-            {
-                starts.push(f.push_start);
+            match self.facts_ready(id) {
+                Ready::Done(Some(f)) if !starts.contains(&f.push_start) => {
+                    starts.push(f.push_start)
+                }
+                Ready::Done(_) => {}
+                Ready::Pending => pending = true,
             }
         }
-        starts.into_iter().find_map(|start| {
-            let id = key.module_id(start, specialization).ok()?;
-            self.store.find_module(id).ok()?;
-            let f = self.facts(id)?;
-            let size = f.shader_data_dwords;
-            let expected = if size == 0 || size > window.1.saturating_sub(window.0) {
-                u32::MAX
-            } else if stage == 2 {
-                window.1 - size
-            } else {
-                window.0
+        if pending {
+            return Ready::Pending;
+        }
+        for start in starts {
+            let Ok(id) = key.module_id(start, specialization) else {
+                continue;
             };
-            (f.push_start == expected).then_some(id)
-        })
+            if self.store.find_module(id).is_err() {
+                continue;
+            }
+            let f = match self.facts_ready(id) {
+                Ready::Done(Some(f)) => f,
+                Ready::Done(None) => continue,
+                Ready::Pending => return Ready::Pending,
+            };
+            if f.push_start == expected_start(f.shader_data_dwords, stage, window) {
+                return Ready::Done(Some(id));
+            }
+        }
+        Ready::Done(None)
     }
 
     /// Store probes remembered (diagnostics, tests).
@@ -1277,6 +1595,67 @@ impl Programs {
     /// Push-data start of the stored module with this id (needed for module ids).
     pub fn push_start(&self, module_id: u64) -> Option<u32> {
         self.facts(module_id).map(|f| f.push_start)
+    }
+}
+
+/// The push-data start `Window::StartFor` gives a module with `size` shader-data dwords in
+/// `window` (the pixel stage takes the window's end; `u32::MAX`: none).
+fn expected_start(size: u32, stage: u32, window: (u32, u32)) -> u32 {
+    if size == 0 || size > window.1.saturating_sub(window.0) {
+        u32::MAX
+    } else if stage == 2 {
+        window.1 - size
+    } else {
+        window.0
+    }
+}
+
+/// A loader job: one stored module's facts.
+fn load_facts_job(
+    map: &HashMap<u64, FactsCell>,
+    store: &Store,
+    stats: &crate::firstsight::LoaderStats,
+    id: u64,
+    index: u32,
+) {
+    let Some(cell) = map.get(&id) else { return };
+    let mut loaded = false;
+    cell.facts.get_or_init(|| {
+        loaded = true;
+        load_facts(store, index)
+    });
+    if loaded {
+        stats.facts_loaded.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A loader job: the facts file from every stored module's facts known now.
+fn write_facts_file(
+    map: &HashMap<u64, FactsCell>,
+    stats: &crate::firstsight::LoaderStats,
+    path: &Path,
+    stamp: u64,
+) {
+    let mut entries: Vec<crate::factscache::Stored> = map
+        .iter()
+        .filter_map(|(&id, c)| {
+            let (_, spirv_words) = c.record?;
+            let facts = (*c.facts.get()?)?;
+            Some(crate::factscache::Stored {
+                id,
+                spirv_words,
+                facts,
+            })
+        })
+        .collect();
+    match crate::factscache::write(path, stamp, &mut entries) {
+        Ok(()) => stats
+            .facts_written
+            .store(entries.len() as u64, Ordering::Relaxed),
+        Err(e) => eprintln!(
+            "psvi-resolve: module facts {} not written: {e}",
+            path.display()
+        ),
     }
 }
 

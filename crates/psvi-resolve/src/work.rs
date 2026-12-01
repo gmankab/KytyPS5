@@ -20,7 +20,7 @@ use crate::heap::{
     HeapAnswer, HeapEntry, HeapSource, RecordingHeap, RecordingRows, RowEntry, RowSource,
     TableReader,
 };
-use crate::programs::Programs;
+use crate::programs::{Programs, Ready};
 use crate::regs::RegFile;
 use crate::resolve::{ResolvedStage, vsharp_range};
 use crate::rwalk::{self, WalkMode};
@@ -204,6 +204,9 @@ pub struct OpCounters {
     /// to the C walker (the C plan loaded then).
     pub cache_hits: u32,
     pub cache_plan_loads: u32,
+    /// Stages not ready because a stored program's plan, lowering or module facts were still
+    /// loading on the first-sight loader (`crate::firstsight`).
+    pub first_sight_pending: u32,
     /// `PSVI_WALK`: stages the Rust walker resolved / left to the C walker (uncovered, too
     /// deep) / compared with the C walker (verify) / found different.
     pub rust_walks: u32,
@@ -972,7 +975,28 @@ impl Shared<'_> {
             let stored = if cached.is_some() {
                 None
             } else {
-                self.programs.plan_and_fast(key_hash, want_fast)
+                match self.programs.plan_and_fast_ready(key_hash, want_fast) {
+                    Ready::Done(s) => s,
+                    // A stored program whose plan (or lowering) the first-sight loader is
+                    // loading: not ready this frame, like a program still translating.
+                    Ready::Pending => {
+                        op.counters.first_sight_pending += 1;
+                        w.arena.reasons.push(SafeReason::NoProgram);
+                        if self.detail {
+                            w.details.push(StageDetail {
+                                key: key(),
+                                key_hash,
+                                desc: sd,
+                                walk: None,
+                                plan: None,
+                                heap: Vec::new(),
+                                live_call: false,
+                                checks: 0,
+                            });
+                        }
+                        continue;
+                    }
+                }
             };
             // Variant table: translate flags of a call program the table selects.
             let call_flags = self
@@ -1007,8 +1031,16 @@ impl Shared<'_> {
                         p
                     }
                     (None, Some(p)) => {
-                        if want_fast {
-                            fast = live.as_ref().and_then(|l| l.fast());
+                        if want_fast && let Some(l) = &live {
+                            match self.programs.live().fast_ready(l) {
+                                Ready::Done(f) => fast = f,
+                                // Lowering on the translator pool: not ready this frame.
+                                Ready::Pending => {
+                                    op.counters.first_sight_pending += 1;
+                                    w.arena.reasons.push(SafeReason::NoProgram);
+                                    continue;
+                                }
+                            }
                         }
                         op.counters.live_programs += 1;
                         p
@@ -1176,16 +1208,23 @@ impl Shared<'_> {
             } else {
                 // (A cached program whose Rust walk fell back: its C plan now.)
                 let p = match plan {
-                    Some(p) => Some(p),
+                    Some(p) => Ready::Done(Some(p)),
                     None => {
                         op.counters.cache_plan_loads += 1;
-                        self.programs.plan(key_hash)
+                        self.programs.plan_ready(key_hash)
                     }
                 };
                 let t_walk = slow_walk_ms().map(|_| std::time::Instant::now());
                 let c = match p {
-                    Some(p) => w.scratch.walk(p, &input),
-                    None => Err(psvi_shader::Error::Argument("no plan".into())),
+                    Ready::Done(Some(p)) => w.scratch.walk(p, &input),
+                    Ready::Done(None) => Err(psvi_shader::Error::Argument("no plan".into())),
+                    // (The first-sight loader loads it: the stage fails this frame.)
+                    Ready::Pending => {
+                        op.counters.first_sight_pending += 1;
+                        Err(psvi_shader::Error::Argument(
+                            "plan loading (first sight)".into(),
+                        ))
+                    }
                 };
                 if let (Some(t), Some(lim)) = (t_walk, slow_walk_ms()) {
                     log_slow_walk("c", t, lim, it.index, sd.code_hash, key_hash, c.is_ok());
@@ -1243,7 +1282,8 @@ impl Shared<'_> {
                 Ok(o) => o,
                 Err(e) => {
                     if relog_failed_walk(speculative && !use_rust, op.serial, true)
-                        && let Some(p) = plan.or_else(|| self.programs.plan(key_hash))
+                        && let Some(p) =
+                            plan.or_else(|| self.programs.plan_ready(key_hash).done().flatten())
                     {
                         // A speculative walk that is not redone: walk again unflagged, so the
                         // translator logs why it failed (same inputs, same result).
@@ -1336,6 +1376,7 @@ impl Shared<'_> {
                 }
                 // Translated live: the module is emitted for this specialization on first use.
                 (None, Some(lp)) => {
+                    // (A live id is in the live table: its facts never wait for the loader.)
                     let m = self.programs.live().module(
                         key_hash,
                         lp,
@@ -1356,13 +1397,19 @@ impl Shared<'_> {
                     sd.push_window,
                     spec_hash,
                 ) {
-                    Some((m, f)) => (Some(m), f),
-                    None if wait_for_pixel => {
+                    Ready::Done(Some((m, f))) => (Some(m), f),
+                    // The candidates' facts are loading (first-sight loader): not ready.
+                    Ready::Pending => {
+                        op.counters.first_sight_pending += 1;
+                        self.programs.live().note_not_ready();
+                        (None, None)
+                    }
+                    Ready::Done(None) if wait_for_pixel => {
                         self.programs.live().note_not_ready();
                         (None, None)
                     }
                     // No compiled module for this specialization: the reference compiles one.
-                    None => {
+                    Ready::Done(None) => {
                         let r = self.programs.module_new_spec(
                             key_hash,
                             key,

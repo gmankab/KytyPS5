@@ -89,6 +89,9 @@ pub struct StageCounters {
     /// Walk-cache hits / C plans loaded for a cached program's C fallback.
     pub cache_hits: u64,
     pub cache_plan_loads: u64,
+    /// Stages not ready: a stored program's plan, lowering or module facts still loading on
+    /// the first-sight loader.
+    pub first_sight_pending: u64,
     /// Command-processor writes with CPU-known data (not GPU-written).
     pub cp_known: u64,
     /// CP overlay entries collected from scan segments.
@@ -1205,6 +1208,7 @@ impl<'p> ResolveStage<'p> {
         c.variant_stages += u64::from(o.counters.variant_stages);
         c.cache_hits += u64::from(o.counters.cache_hits);
         c.cache_plan_loads += u64::from(o.counters.cache_plan_loads);
+        c.first_sight_pending += u64::from(o.counters.first_sight_pending);
         c.rust_walks += u64::from(o.counters.rust_walks);
         c.rust_fallback += u64::from(o.counters.rust_fallback);
         c.verify_compared += u64::from(o.counters.verify_compared);
@@ -1515,6 +1519,7 @@ impl<'p> ResolveStage<'p> {
         self.counters.variant_stages += u64::from(o.counters.variant_stages);
         self.counters.cache_hits += u64::from(o.counters.cache_hits);
         self.counters.cache_plan_loads += u64::from(o.counters.cache_plan_loads);
+        self.counters.first_sight_pending += u64::from(o.counters.first_sight_pending);
         self.counters.rust_walks += u64::from(o.counters.rust_walks);
         self.counters.rust_fallback += u64::from(o.counters.rust_fallback);
         self.counters.verify_compared += u64::from(o.counters.verify_compared);

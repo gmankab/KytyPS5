@@ -1984,6 +1984,12 @@ impl<'s> LiveRender<'s> {
             resolve.walk = psvi_resolve::rwalk::WalkMode::Rust;
         }
         log.line(&format!("PSVI-RENDER: walker {:?} (PSVI_WALK=c|rust|verify)", resolve.walk));
+        // Live translations are lowered for the Rust walker on the translator pool, not by
+        // their first walk on a resolve worker.
+        resolve
+            .programs()
+            .live()
+            .set_lower_in_jobs(resolve.walk != psvi_resolve::rwalk::WalkMode::C);
         resolve.direct_reads = false;
         // The deferred resolve judges every walk itself: it needs all loads and writes.
         resolve.keep_walk = cfg.defer;
@@ -5968,6 +5974,32 @@ impl RenderSide for LiveRender<'_> {
             )
         };
         let line = {
+            // Cumulative: store first sights on the loader (lookups answered "not ready", jobs
+            // a lookup queued / preloaded / done / still queued, the longest job), what they
+            // loaded, and the stages resolve refused for them.
+            let p = self.resolve.programs();
+            match p.first_sight_loader() {
+                Some((f, pending)) => {
+                    use psvi_resolve::firstsight::LoaderStats as L;
+                    format!(
+                        "{line} | firstsight not_ready={} stages={} urgent={} preload={} done={} pending={pending} max_ms={:.1} facts_file={} facts_loaded={} facts_written={} plans={} lowered={}",
+                        L::get(&f.not_ready),
+                        self.resolve.counters.first_sight_pending,
+                        L::get(&f.urgent),
+                        L::get(&f.preload),
+                        L::get(&f.done),
+                        L::get(&f.max_ns) as f64 / 1e6,
+                        L::get(&f.facts_from_file),
+                        L::get(&f.facts_loaded),
+                        L::get(&f.facts_written),
+                        L::get(&f.plans),
+                        L::get(&f.lowered),
+                    )
+                }
+                None => format!("{line} | firstsight off"),
+            }
+        };
+        let line = {
             // Cumulative: call programs across runs (side file beside the store).
             let c = &self.calls.stats;
             format!(
@@ -6358,6 +6390,28 @@ pub fn with_live<R>(
             "PSVI-RENDER: live translations are not written to the shader store: {why}"
         )),
     }
+    // Store first sights (module facts, plans, lowerings) load on their own threads, never on
+    // a resolve worker or this thread: a lookup that is not loaded yet is not ready this frame.
+    // The facts of every stored module come from the facts file beside the store, the rest
+    // are preloaded (PSVI_RESOLVE_FIRST_SIGHT_THREADS, default 2; 0: off).
+    let fs_threads = psvi_resolve::firstsight::threads_from_env();
+    let (facts_file, facts_preload) = programs.start_first_sight_loader(fs_threads, true);
+    log.line(&if fs_threads == 0 {
+        "PSVI-RENDER: WARNING: first-sight loader off (PSVI_RESOLVE_FIRST_SIGHT_THREADS=0): \
+         store first sights load on the resolving threads"
+            .to_string()
+    } else {
+        format!(
+            "PSVI-RENDER: first-sight loader {fs_threads} threads: module facts {facts_file} from the facts file, {facts_preload} preloaded{}",
+            match programs.store_stamp {
+                Some(st) if facts_preload > 0 => format!(
+                    " (then written to {})",
+                    psvi_resolve::factscache::path(&programs.store_file, st).display()
+                ),
+                _ => String::new(),
+            }
+        )
+    });
     // An empty store (reset by a translator change) or a missing walk cache is said loudly.
     for n in programs.startup_notes() {
         log.line(&format!("PSVI-RENDER: {n}"));
