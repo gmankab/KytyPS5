@@ -2418,10 +2418,9 @@ impl<'s> LiveRender<'s> {
         let pool = (|| {
             let base = rd(G.base, 8)?;
             let total = rd(G.total_u64, 8)?;
-            let count = rd(G.count_u32, 4)?;
-            let size = rd(G.chunk_size_u32, 4)?;
-            let bytes = if total != 0 { total } else { count * size };
-            (base != 0 && bytes != 0 && bytes < (1 << 32)).then_some((base, bytes))
+            let count = rd(G.count_u32, 4)? as u32;
+            let size = rd(G.chunk_size_u32, 4)? as u32;
+            psvi_title::pool_extent(base, total, count, size)
         })();
         if let Some((base, bytes)) = pool {
             self.resolve.cpu_only = vec![(base, base + bytes)];

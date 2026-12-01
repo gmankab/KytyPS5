@@ -99,6 +99,19 @@ pub const POOL_GLOBALS: PoolGlobals = PoolGlobals {
     total_u64: va::POOL_TOTAL,
 };
 
+/// The command-chunk pool's guest range `(base, bytes)` from the values of its globals
+/// ([`POOL_GLOBALS`]): the total, else count x chunk size; `None` before the title created it
+/// (or for values that are not a pool). The one rule the live renderer and the offline tools
+/// use to mark the pool CPU-only (memory class A: no shader writes it).
+pub fn pool_extent(base: u64, total: u64, count: u32, chunk_size: u32) -> Option<(u64, u64)> {
+    let bytes = if total != 0 {
+        total
+    } else {
+        u64::from(count) * u64::from(chunk_size)
+    };
+    (base != 0 && bytes != 0 && bytes < (1 << 32)).then_some((base, bytes))
+}
+
 /// Bindless descriptor pools, created once by device init (0x8517ca0 at 0x851a3b4-0x851a4d4):
 /// descriptors (count x element bytes) followed by a u32 free list; edited in place by the
 /// texture streamer and texture create/free (LIFO slot reuse). Read the globals at run time.
@@ -272,6 +285,15 @@ impl Default for ScanProfile {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pool_extent_takes_the_total_else_count_times_size() {
+        assert_eq!(pool_extent(0x1000, 0x2000, 4, 0x100), Some((0x1000, 0x2000)));
+        assert_eq!(pool_extent(0x1000, 0, 4, 0x100), Some((0x1000, 0x400)));
+        assert_eq!(pool_extent(0, 0x2000, 4, 0x100), None);
+        assert_eq!(pool_extent(0x1000, 0, 0, 0x100), None);
+        assert_eq!(pool_extent(0x1000, 1 << 32, 0, 0), None);
+    }
     use super::*;
 
     #[test]

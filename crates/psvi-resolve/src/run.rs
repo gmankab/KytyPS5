@@ -697,7 +697,8 @@ pub fn run(
     if !cfg.gpu_writes_pool
         && let Some(p) = crate::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call))
     {
-        stage.cpu_only.push((p.base, p.base + p.total));
+        stage.cpu_only.push(p.cpu_only());
+        println!("command-chunk pool {:#x}+{:#x} is cpu_only (class A)", p.base, p.total);
     }
     if std::env::var_os("PSVI_DEP_LOG").is_some() {
         stage.write_log = Some(Vec::new());

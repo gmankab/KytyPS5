@@ -683,7 +683,7 @@ fn drive_late_in<'c, 's, 'e>(
     if let Some(p) =
         psvi_resolve::census::PoolBounds::read(cap, ops.first().map_or(0, |o| o.call))
     {
-        stage.cpu_only.push((p.base, p.base + p.total));
+        stage.cpu_only.push(p.cpu_only());
     }
     let mut snaps = SnapshotStore::default();
     let first_call = ops.first().map_or(0, |o| o.call);

@@ -501,6 +501,10 @@ fn analyse(a: &Args) -> Result<(), String> {
             .collect();
     stage.gpu_pages = Some(wb_pages.iter().copied().collect());
     stage.verify = true;
+    // The command-chunk pool is CPU-only, as live (the same rule: psvi_title::pool_extent).
+    if let Some(p) = psvi_resolve::census::PoolBounds::read(&cap, ops.first().map_or(0, |o| o.call)) {
+        stage.cpu_only.push(p.cpu_only());
+    }
     for m in registry.maps.values() {
         stage.register_shader(*m);
     }

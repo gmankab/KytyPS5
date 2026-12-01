@@ -17,19 +17,46 @@ pub struct PoolBounds {
 }
 
 impl PoolBounds {
+    /// The pool from the title's globals in the capture's memory as of call `ordinal`, else
+    /// from `PSVI_CHUNK_POOL=<base>+<bytes>` (hex; captures that do not hold the title's data
+    /// pages read the globals as zero: give the range the live log names, "command-chunk pool
+    /// ... is cpu_only").
     pub fn read(cap: &Capture, ordinal: u32) -> Option<Self> {
+        Self::from_globals(cap, ordinal).or_else(Self::from_env)
+    }
+
+    fn from_env() -> Option<Self> {
+        let v = std::env::var("PSVI_CHUNK_POOL").ok()?;
+        let (b, n) = v.split_once('+')?;
+        let hex = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let (base, total) = psvi_title::pool_extent(hex(b)?, hex(n)?, 0, 0)?;
+        Some(Self {
+            base,
+            total,
+            count: 0,
+            chunk_size: 0,
+        })
+    }
+
+    fn from_globals(cap: &Capture, ordinal: u32) -> Option<Self> {
         let m = cap.memory_at(ordinal);
         let g = psvi_title::POOL_GLOBALS;
         let base = m.read_u64(psvi_title::guest(g.base)).ok()?;
         let total = m.read_u64(psvi_title::guest(g.total_u64)).ok()?;
         let count = m.read_u32(psvi_title::guest(g.count_u32)).ok()?;
         let chunk_size = m.read_u32(psvi_title::guest(g.chunk_size_u32)).ok()?;
-        (base != 0 && total != 0).then_some(Self {
+        let (base, total) = psvi_title::pool_extent(base, total, count, chunk_size)?;
+        Some(Self {
             base,
             total,
             count,
             chunk_size,
         })
+    }
+
+    /// The pool as a CPU-only range `(start, end)` (`ResolveStage::cpu_only`).
+    pub fn cpu_only(&self) -> (u64, u64) {
+        (self.base, self.base + self.total)
     }
 
     pub fn contains(&self, addr: u64) -> bool {
