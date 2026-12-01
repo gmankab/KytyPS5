@@ -55,6 +55,7 @@ pub mod dgc;
 mod error;
 mod extfeat;
 pub mod format;
+pub mod host_import;
 mod image;
 pub mod indirect;
 pub mod lifetime;
@@ -84,6 +85,7 @@ pub use descriptor::{
 };
 pub use error::VkError;
 pub use format::{FormatSupport, ImageFormatLimits};
+pub use host_import::HostBuffer;
 pub use image::{
     Image, ImageDesc, ImageKind, ImageView, OffscreenTarget, ViewDesc, full_mip_count, mip_extent,
 };

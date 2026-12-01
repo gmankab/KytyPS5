@@ -760,6 +760,7 @@ fn finish(
         (robustness2, caps::EXT_ROBUSTNESS2),
         (en.pipeline_executable_properties, caps::EXT_PIPELINE_EXEC),
         (en.swapchain, caps::EXT_SWAPCHAIN),
+        (en.external_memory_host, caps::EXT_EXTERNAL_MEMORY_HOST),
     ] {
         if on {
             dev_exts.push(name.as_ptr());

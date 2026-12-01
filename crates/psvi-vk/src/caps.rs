@@ -96,6 +96,10 @@ pub struct Features {
     pub acceleration_structure: bool,
     /// `VK_KHR_ray_query` rayQuery (ray-query modules). Opt-in like `acceleration_structure`.
     pub ray_query: bool,
+    /// `VK_EXT_external_memory_host`: host memory (guest memory) imported as device memory, read
+    /// by the GPU in place ([`crate::host_import`]).
+    #[serde(default)]
+    pub external_memory_host: bool,
 }
 
 /// One entry of the feature table.
@@ -399,6 +403,11 @@ pub const FEATURES: &[FeatureSpec] = &[
         "host BVH mirrors for ray-query modules (opt-in)"
     ),
     spec!(ray_query, false, "ray-query modules (opt-in)"),
+    spec!(
+        external_memory_host,
+        false,
+        "GPU reads of CPU-written guest memory in place, no upload copy"
+    ),
 ];
 
 /// Limits the wrapper and its guards use.
@@ -458,6 +467,9 @@ pub struct Limits {
     pub max_viewport_dimensions: [u32; 2],
     /// `maxFramebufferWidth`, `maxFramebufferHeight`.
     pub max_framebuffer_extent: [u32; 2],
+    /// VK_EXT_external_memory_host `minImportedHostPointerAlignment` (0 without the extension):
+    /// imported host pointers and sizes are multiples of it.
+    pub min_imported_host_pointer_alignment: u64,
     /// VK_EXT_mesh_shader limits (all zero without the extension).
     pub mesh: MeshLimits,
 }
@@ -591,6 +603,7 @@ pub(crate) const EXT_PIPELINE_EXEC: &CStr = c"VK_KHR_pipeline_executable_propert
 pub(crate) const EXT_SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
 pub(crate) const EXT_MESH_SHADER: &CStr = c"VK_EXT_mesh_shader";
 pub(crate) const EXT_DEFERRED_HOST_OPS: &CStr = c"VK_KHR_deferred_host_operations";
+pub(crate) const EXT_EXTERNAL_MEMORY_HOST: &CStr = c"VK_EXT_external_memory_host";
 
 /// Raw probe result of one physical device.
 pub(crate) struct Probe {
@@ -638,6 +651,7 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
         let mut p_rob2 = vk::PhysicalDeviceRobustness2PropertiesEXT::default();
         let mut p_gpl = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut p_mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+        let mut p_host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut p12)
             .push_next(&mut p13)
@@ -654,6 +668,9 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
         }
         if has(EXT_GPL) {
             p2 = p2.push_next(&mut p_gpl);
+        }
+        if has(EXT_EXTERNAL_MEMORY_HOST) {
+            p2 = p2.push_next(&mut p_host);
         }
         instance.get_physical_device_properties2(pd, &mut p2);
         let props = p2.properties;
@@ -760,6 +777,7 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
             swapchain: has(EXT_SWAPCHAIN),
             separate_depth_stencil_layouts: b(f12.separate_depth_stencil_layouts),
             depth_clamp: b(f10.depth_clamp),
+            external_memory_host: has(EXT_EXTERNAL_MEMORY_HOST),
             ..Features::default()
         };
         let ext_features = crate::extfeat::probe(instance, pd, &has);
@@ -886,6 +904,11 @@ pub(crate) unsafe fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> 
                 max_compute_shared_memory_size: lim.max_compute_shared_memory_size,
                 max_viewport_dimensions: lim.max_viewport_dimensions,
                 max_framebuffer_extent: [lim.max_framebuffer_width, lim.max_framebuffer_height],
+                min_imported_host_pointer_alignment: if has(EXT_EXTERNAL_MEMORY_HOST) {
+                    p_host.min_imported_host_pointer_alignment
+                } else {
+                    0
+                },
                 mesh: MeshLimits {
                     max_mesh_work_group_invocations: p_mesh.max_mesh_work_group_invocations,
                     max_mesh_work_group_size: p_mesh.max_mesh_work_group_size,

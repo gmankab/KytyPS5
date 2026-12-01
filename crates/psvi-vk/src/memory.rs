@@ -173,6 +173,24 @@ impl Buffer {
         Ok(buf)
     }
 
+    /// A buffer bound to memory its owner manages (a host import, [`crate::host_import`]): the
+    /// drop retires the buffer only.
+    pub(crate) fn from_raw_unowned_memory(
+        shared: &Arc<DeviceShared>,
+        raw: vk::Buffer,
+        size: u64,
+        address: Option<u64>,
+    ) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            raw,
+            alloc: None,
+            size,
+            address,
+            coherent: true,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn raw(&self) -> vk::Buffer {
