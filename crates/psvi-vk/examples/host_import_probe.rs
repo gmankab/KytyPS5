@@ -7,20 +7,205 @@
 //! GPU copy out of an import checks that the GPU reads the bytes as they are when the work runs
 //! (a CPU write after the import is seen) and measures the bus read rate.
 //!
-//! No rendering; one device, a few copies. Run on the reference machine:
+//! The Linux probe compares anonymous memory and a shared view of a sealed memory
+//! file at a nonzero offset. It checks the device address and copies data from each
+//! successful import twice, with a CPU write before each copy.
+//!
+//! The probe uses one device and a few copies. Run it with:
 //!
 //! `PSVI_ALLOW_REAL_GPU=1 cargo run --release --locked -p psvi-vk --example host_import_probe`
 //!
-//! Prints one `HOST-IMPORT` line per case and a `HOST-IMPORT-SUMMARY` JSON line.
+//! Each platform prints a `HOST-IMPORT` line per case. Windows also prints a
+//! `HOST-IMPORT-SUMMARY` JSON line.
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("host_import_probe: Windows only (the emulator's memory kinds)");
+    eprintln!("host_import_probe: supported on Windows and Linux");
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    linux::run()
 }
 
 #[cfg(windows)]
 fn main() {
     win::main();
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ptr::NonNull;
+    use std::time::Duration;
+
+    use psvi_vk::host_import::{HostBuffer, import_alignment};
+    use psvi_vk::{
+        Batch, Buffer, BufferDesc, CommandPool, Context, ContextConfig, DevicePolicy, MemoryClass,
+        vk,
+    };
+
+    struct Mapping(NonNull<u8>, usize);
+
+    impl Mapping {
+        fn new(len: usize, flags: i32, fd: i32, offset: libc::off_t) -> io::Result<Self> {
+            // SAFETY: the kernel chooses the address. Successful mappings are owned by Self.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    flags,
+                    fd,
+                    offset,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(NonNull::new(ptr.cast()).expect("mmap address"), len))
+        }
+
+        fn aligned(&self, alignment: usize) -> *mut u8 {
+            self.0
+                .as_ptr()
+                .map_addr(|addr| (addr + alignment - 1) & !(alignment - 1))
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this is the address and length returned by the owning mmap.
+            unsafe { libc::munmap(self.0.as_ptr().cast(), self.1) };
+        }
+    }
+
+    fn sealed_file(len: usize) -> io::Result<OwnedFd> {
+        // SAFETY: the file name is a NUL-terminated static string.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"psvi-host-import".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned a new descriptor owned by this process.
+        let file = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the owned descriptor refers to the newly created memory file.
+        if unsafe { libc::ftruncate(file.as_raw_fd(), len as libc::off_t) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: F_ADD_SEALS takes an integer mask on this sealable descriptor.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+
+    pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+        if std::env::var("PSVI_ALLOW_REAL_GPU").as_deref() != Ok("1") {
+            return Err(io::Error::other("set PSVI_ALLOW_REAL_GPU=1").into());
+        }
+        // Keep both mappings alive until Vulkan has retired the imports and dropped the device.
+        let anonymous;
+        let shared;
+        let ctx = Context::new(&ContextConfig {
+            policy: DevicePolicy::RealGpuIfAllowed,
+            validation: true,
+            print_validation: true,
+            sync_validation: true,
+            ..ContextConfig::default()
+        })?;
+        let alignment = usize::try_from(import_alignment(&ctx))?;
+        println!(
+            "HOST-IMPORT device={:?} driver={:?} alignment={alignment:#x}",
+            ctx.caps().device_name,
+            ctx.caps().driver_info
+        );
+        if alignment == 0 {
+            return Ok(());
+        }
+        if !alignment.is_power_of_two() {
+            return Err(io::Error::other("invalid host import alignment").into());
+        }
+        let len = (64 * 1024).max(alignment);
+        let map_len = len
+            .checked_add(alignment)
+            .ok_or_else(|| io::Error::other("mapping size overflow"))?;
+        let file_offset = 64 * 1024;
+        let file_len = map_len
+            .checked_add(file_offset)
+            .ok_or_else(|| io::Error::other("file size overflow"))?;
+        anonymous = Mapping::new(map_len, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)?;
+        let file = sealed_file(file_len)?;
+        shared = Mapping::new(
+            map_len,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            file_offset as libc::off_t,
+        )?;
+        let usage =
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        for (name, mapping) in [("anonymous", &anonymous), ("sealed-file", &shared)] {
+            let ptr = mapping.aligned(alignment);
+            // SAFETY: the aligned range lies within the owning mapping and outlives the device.
+            let imported = unsafe { HostBuffer::import(&ctx, name, ptr as u64, len as u64, usage) };
+            let imported = match imported {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    println!("HOST-IMPORT case={name} import_error={error}");
+                    continue;
+                }
+            };
+            let addr = imported
+                .device_address_of(ptr as u64)
+                .filter(|addr| *addr != 0)
+                .ok_or_else(|| io::Error::other("missing imported device address"))?;
+            let readback = Buffer::new(
+                &ctx,
+                &BufferDesc {
+                    name: "host-import-readback",
+                    size: len as u64,
+                    usage: vk::BufferUsageFlags::TRANSFER_DST,
+                    class: MemoryClass::Readback,
+                },
+            )?;
+            let mut pool = CommandPool::new(&ctx, "host-import-readback")?;
+            for byte in [0x43, 0x91] {
+                // SAFETY: the range is mapped for writes and any previous transfer has finished.
+                unsafe { ptr.write_bytes(byte, len) };
+                let mut commands = pool.begin_primary()?;
+                commands.copy_buffer(imported.buffer(), 0, &readback, 0, len as u64)?;
+                let mut batch = Batch::new();
+                batch.push(commands.finish()?);
+                let tick = ctx.queue().submit(batch)?;
+                ctx.queue().wait(tick, Some(Duration::from_secs(10)))?;
+                if !readback
+                    .read(0, len as u64)?
+                    .iter()
+                    .all(|&value| value == byte)
+                {
+                    return Err(
+                        io::Error::other(format!("{name}: GPU read stale host bytes")).into(),
+                    );
+                }
+            }
+            println!(
+                "HOST-IMPORT case={name} memory_type={} device_address={addr:#x} cpu_writes_seen=2",
+                imported.memory_type()
+            );
+        }
+        let errors = ctx.validation().error_count();
+        if errors != 0 {
+            return Err(io::Error::other(format!("{errors} Vulkan validation errors")).into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
