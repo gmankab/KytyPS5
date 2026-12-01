@@ -1169,7 +1169,15 @@ impl Shared<'_> {
             let mut rust_out = None;
             if let Some(f) = fast {
                 w.rust.config.record_values = self.detail || self.walk == WalkMode::Verify;
-                let (hp, rw) = (rwalk::Heap(&rheap), rwalk::Rows(&rrows));
+                // A parallel walk that misses a frozen heap answer is discarded (its op is redone
+                // serially below): it stops there instead of reading and scanning the whole
+                // descriptor heap the heap would have answered for. (`verify` keeps walking:
+                // it compares both walkers' results.)
+                let hp = rwalk::Heap {
+                    heap: &rheap,
+                    discard: speculative && calls.is_none() && self.walk != WalkMode::Verify,
+                };
+                let rw = rwalk::Rows(&rrows);
                 let rin = psvi_walk::Inputs {
                     user_data: &sd.user_data,
                     shader_base: sd.code_addr,

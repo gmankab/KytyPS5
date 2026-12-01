@@ -834,6 +834,9 @@ impl Cx<'_, '_> {
                             }
                             return Ok(());
                         }
+                        if heap.walk_discarded() {
+                            return Err(WalkError::Discarded("image heap declined"));
+                        }
                     }
                 }
                 let row_limit = if ind.table_scalar && pointer.is_none() {

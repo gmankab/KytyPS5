@@ -504,6 +504,9 @@ pub struct RecordingHeap<'a> {
     slots: [OnceLock<HeapEntry>; MAX_WALK_ACQUIRES],
     next: AtomicUsize,
     overflow: AtomicBool,
+    /// An acquisition the walk's op cannot keep: a frozen answer that is missing, or one more
+    /// than can be recorded. Either makes the caller redo the op serially (`work.rs`).
+    redo: AtomicBool,
 }
 
 impl<'a> RecordingHeap<'a> {
@@ -513,7 +516,15 @@ impl<'a> RecordingHeap<'a> {
             slots: Default::default(),
             next: AtomicUsize::new(0),
             overflow: AtomicBool::new(false),
+            redo: AtomicBool::new(false),
         }
+    }
+
+    /// True once an acquisition made the op's walk one the caller discards and redoes
+    /// serially: a [`HeapSource::Frozen`] answer that is missing, or an acquisition past
+    /// [`MAX_WALK_ACQUIRES`] (the conditions `work.rs` sets `WorkOp::serial` on).
+    pub fn redo_needed(&self) -> bool {
+        self.redo.load(Ordering::Relaxed)
     }
 
     /// The acquisitions in order; `false` when more were made than could be recorded.
@@ -543,9 +554,13 @@ impl ImageHeapSource for RecordingHeap<'_> {
                 }
             }
         };
+        if answer.is_none() && matches!(self.src, HeapSource::Frozen(_)) {
+            self.redo.store(true, Ordering::Relaxed);
+        }
         let i = self.next.fetch_add(1, Ordering::Relaxed);
         let Some(cell) = self.slots.get(i) else {
             self.overflow.store(true, Ordering::Relaxed);
+            self.redo.store(true, Ordering::Relaxed);
             return None;
         };
         let _ = cell.set(HeapEntry {
@@ -751,5 +766,43 @@ mod tests {
         assert_eq!(s.memories.len(), 1);
         s.suspend_point(); // idle one frame, small table
         assert_eq!(s.memories.len(), 0);
+    }
+
+    /// `redo_needed` is set exactly when `work.rs` redoes the op serially: a frozen answer that
+    /// is missing, or an acquisition past `MAX_WALK_ACQUIRES` (a frozen hit, a declined live
+    /// acquisition and a recorded one do not set it).
+    #[test]
+    fn redo_needed_matches_the_serial_redo_conditions() {
+        let r = ImageHeapRequest {
+            base: 0x10000,
+            size: 4096,
+            step: 32,
+            first: 0,
+            count: 128,
+            root_image: 0,
+            root_key: psvi_shader::HEAP_ROOT_VALID | 2,
+        };
+        let mut answers = HeapAnswers::default();
+        answers.insert(heap_key(&r), ((1024, Arc::from(Vec::new())), 0));
+        let frozen = RecordingHeap::new(HeapSource::Frozen(&answers));
+        assert!(frozen.acquire(&r).is_some());
+        assert!(!frozen.redo_needed());
+        let other = ImageHeapRequest { base: 0x20000, ..r };
+        assert!(frozen.acquire(&other).is_none());
+        assert!(frozen.redo_needed());
+
+        let m = Mem(vec![0; 1024], 0x10000);
+        let live_heap = Mutex::new(placeholder_mirror());
+        let live = RecordingHeap::new(HeapSource::Live(&live_heap, &m));
+        // Declined by the live heap (unmapped): the walk's own answer, not a redo.
+        let unmapped = ImageHeapRequest { base: 0x90000, ..r };
+        assert!(live.acquire(&unmapped).is_none());
+        assert!(!live.redo_needed());
+        for _ in 1..MAX_WALK_ACQUIRES {
+            let _ = live.acquire(&r);
+        }
+        assert!(!live.redo_needed());
+        assert!(live.acquire(&r).is_none(), "past the recording bound");
+        assert!(live.redo_needed());
     }
 }

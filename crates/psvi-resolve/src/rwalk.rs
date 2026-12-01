@@ -66,8 +66,14 @@ impl WalkMemory for Mem<'_> {
     }
 }
 
-/// The recording image heap seen through the Rust walker's trait.
-pub struct Heap<'a, 'h>(pub &'a RecordingHeap<'h>);
+/// The recording image heap seen through the Rust walker's trait. `discard`: the caller
+/// discards the walk once [`RecordingHeap::redo_needed`] (a parallel walk whose op is then redone
+/// serially), so a declined acquisition ends the walk early
+/// ([`psvi_walk::ImageHeap::walk_discarded`]).
+pub struct Heap<'a, 'h> {
+    pub heap: &'a RecordingHeap<'h>,
+    pub discard: bool,
+}
 
 impl psvi_walk::ImageHeap for Heap<'_, '_> {
     fn acquire(
@@ -84,12 +90,15 @@ impl psvi_walk::ImageHeap for Heap<'_, '_> {
             root_image: r.root_image,
             root_key: r.root_key,
         };
-        let v = self.0.acquire(&req)?;
+        let v = self.heap.acquire(&req)?;
         kinds.extend(v.kinds.iter().map(|d| psvi_walk::Descriptor {
             dwords: d.dwords,
             count: d.dword_count,
         }));
         Some((v.slots, v.slot_count))
+    }
+    fn walk_discarded(&self) -> bool {
+        self.discard && self.heap.redo_needed()
     }
 }
 

@@ -227,6 +227,14 @@ pub trait ImageHeap {
     /// `None`: the table is not resident. Otherwise (slot-word address, slot count), with one
     /// representative descriptor per kind appended to `kinds` (empty on entry).
     fn acquire(&self, request: &HeapRequest, kinds: &mut Vec<Descriptor>) -> Option<(u64, u32)>;
+    /// Asked after `acquire` declined: true when the caller will discard this walk's result
+    /// whatever it is (a speculative walk that missed its frozen heap answer and will be redone
+    /// against the live heap). The walk then stops with [`WalkError::Discarded`] instead of
+    /// materializing the whole table without the heap (one bulk read of the descriptor heap,
+    /// often MiBs, and a scan of every entry: the frame-path stall it caused). Default: false.
+    fn walk_discarded(&self) -> bool {
+        false
+    }
 }
 
 /// GPU-reported buffer heap rows (`HeapRowSource`). Called synchronously during a walk.

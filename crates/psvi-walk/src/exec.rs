@@ -105,6 +105,11 @@ pub enum WalkError {
     Uncovered(&'static str),
     #[error("evaluation deeper than the configured bound")]
     TooDeep,
+    /// The walk stopped early because its caller discards it (a speculative walk whose image
+    /// heap declined: [`crate::ImageHeap::walk_discarded`]). It says nothing about the result
+    /// the walk would have had; the caller redoes the walk.
+    #[error("walk discarded by its caller: {0}")]
+    Discarded(&'static str),
 }
 
 pub(crate) const UNEVALUATED: u8 = 0;
