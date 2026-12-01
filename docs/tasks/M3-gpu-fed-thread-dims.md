@@ -129,10 +129,15 @@ What `device` does, per indirect thread-dimension op:
 - No submit, no wait, no readback. `readbacks=` in the live stats line counts the round trips
   still made for thread dimensions.
 
-Fallbacks: an op whose module has no extent binding (translated without the switch, or by
-`psvi-shc`: ticket `idea/shc-extent-binding`), or a device whose `minStorageBufferOffsetAlignment`
-is over 32, gets the `arena` readback as before (`Lowering::thread_dims_device_fed` is what the
-host asks). `arena` stays the default.
+A module that never reads the thread extent (no extent binding and no `dispatch_thread_dword`:
+all the thread-dimension dispatches seen in the title's world on a live run) needs the groups only
+and is fed without a binding.
+
+Fallbacks: an op whose module reads the extent from shader data (translated without the switch, or
+by `psvi-shc`: ticket `idea/shc-extent-binding`), or a module with the extent binding on a device
+whose `minStorageBufferOffsetAlignment` is over 32, gets the `arena` readback as before
+(`Lowering::thread_dims_device_fed` is what the host asks). `arena` stays the default.
+`PSVI_RENDER_DIAG_DIMS=<n>` logs the first n such ops (fed or not, module facts, outcome).
 
 Tests: `cargo test -p psvi-record --lib guard` (arithmetic and caps against `check_dispatch`),
 `cargo test -p psvi-backend --features render --lib thread_dims` (recording order, bindings,

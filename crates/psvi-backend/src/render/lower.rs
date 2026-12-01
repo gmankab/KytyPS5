@@ -1030,9 +1030,10 @@ pub struct Lowering {
     /// unset for the op, [`Self::thread_dims_from_memory`] off) stay indirect with thread
     /// counts ([`ThreadDimsSource::Device`]): guarded by `GuardJob::ThreadDims`, the module's
     /// extent binding bound to the guard slot ([`Self::thread_dims_on_device`]). An op whose
-    /// module has no extent binding is dispatched directly as with
-    /// [`Self::thread_dims_from_memory`] (the host reads the words back for such ops:
-    /// [`Self::thread_dims_device_fed`]).
+    /// module reads the extent from host-written shader data (no extent binding) is dispatched
+    /// directly as with [`Self::thread_dims_from_memory`] (the host reads the words back for
+    /// such ops: [`Self::thread_dims_device_fed`]); a module that does not read the extent at
+    /// all needs the groups only and no binding.
     pub thread_dims_device: bool,
     /// Buffer descriptors are checked before an op is lowered ([`descriptor_insane`]): a V#
     /// whose base is not readable guest memory, or whose extent is implausible, refuses the op
@@ -2323,26 +2324,33 @@ impl Lowering {
     /// groups `ceil(threads / num_threads)` under the caps of `check_dispatch`, computed on the
     /// GPU from the arena's words when the guard runs: right before the op, or in front of the
     /// unit when no op of the unit writes them), and the module's extent binding
-    /// (`descs[extent_desc]`) bound to that slot. Refused when the module has no extent
-    /// binding (it reads the extent from host-written shader data: only the readback path can
-    /// feed it) or the device's storage offset alignment does not allow the slot binding; with
+    /// (`descs[extent_desc]`) bound to that slot; a module that does not read the extent
+    /// (`extent_in_shader_data` false, no binding) gets the groups only. Refused when the
+    /// module reads the extent from host-written shader data (only the readback path can feed
+    /// it) or the device's storage offset alignment does not allow the slot binding; with
     /// [`Self::thread_dims_device`] such ops never get here (they are dispatched directly:
     /// [`Self::thread_dims_device_fed`]).
     fn thread_dims_on_device(
         &mut self,
         descs: &mut [psvi_record::input::Desc],
         extent_desc: Option<usize>,
+        extent_in_shader_data: bool,
         a: u64,
         num_threads: [u32; 3],
         module: u64,
         mem: &dyn GuestRead,
     ) -> Result<GuardUse, Refusal> {
-        let Some(d) = extent_desc.and_then(|i| descs.get_mut(i)) else {
+        if extent_desc.is_none() && extent_in_shader_data {
             return Err(Refusal::Lower(format!(
-                "indirect thread dimensions at {a:#x}: module {module:016x} has no thread-extent binding (translate with KYTY_GPU_INDIRECT_THREAD_DIM=1, or {THREAD_DIMS_ENV}=arena)"
+                "indirect thread dimensions at {a:#x}: module {module:016x} reads its thread extent from shader data, it has no thread-extent binding (translate with KYTY_GPU_INDIRECT_THREAD_DIM=1, or {THREAD_DIMS_ENV}=arena)"
             )));
-        };
+        }
         let g = rl::thread_dims_guard(&mut self.arena, mem, a, num_threads, &mut self.guard_slots)?;
+        let Some(d) = extent_desc.and_then(|i| descs.get_mut(i)) else {
+            // The module never reads the extent: the groups are all it needs.
+            self.stats.dims_device += 1;
+            return Ok(g);
+        };
         let Some((offset, range)) = psvi_record::guard::thread_extent_binding(g.slot, self.storage_align) else {
             return Err(Refusal::Lower(format!(
                 "indirect thread dimensions at {a:#x}: storage offset alignment {} is over {} (the extent binding of a guard slot); {THREAD_DIMS_ENV}=arena",
@@ -2361,20 +2369,27 @@ impl Lowering {
 
     /// Whether the GPU turns the thread counts of `op` into its dispatch
     /// ([`Self::thread_dims_device`]): an indirect thread-dimension dispatch whose compute
-    /// module has the extent binding, on a device that can bind a guard slot to it. The host
+    /// module has the extent binding, on a device that can bind a guard slot to it, or does
+    /// not read the thread extent at all (it needs the group counts only). The host
     /// asks before it pushes the op: `true` needs no words (and no wait); for `false` it reads
     /// the words back as [`ThreadDimsSource::Arena`] does ([`Self::dims_from_gpu`]).
     #[must_use]
     pub fn thread_dims_device_fed(&self, op: &OpIn<'_>, modules: &dyn ModuleSource) -> bool {
+        let bindable = self.storage_align <= psvi_record::guard::THREAD_EXTENT_MAX_ALIGN;
         self.thread_dims_device
-            && self.storage_align <= psvi_record::guard::THREAD_EXTENT_MAX_ALIGN
             && indirect_thread_dims_address(op.scan).is_some()
             && op.op.kind.shader_work().is_some_and(|w| {
-                w.stages
-                    .get(&op.seg.stages)
-                    .iter()
-                    .filter_map(|sb| sb.module.module_id)
-                    .any(|m| modules.facts(m).is_some_and(|f| f.has_thread_extent_binding()))
+                let stages = w.stages.get(&op.seg.stages);
+                !stages.is_empty()
+                    && stages.iter().all(|sb| {
+                        sb.module.module_id.and_then(|m| modules.facts(m)).is_some_and(|f| {
+                            if f.has_thread_extent_binding() {
+                                bindable
+                            } else {
+                                !f.reads_thread_extent_from_shader_data()
+                            }
+                        })
+                    })
             })
     }
 
@@ -2922,8 +2937,10 @@ impl Lowering {
             },
             _ => None,
         };
-        // The compute module's thread-extent binding (index into `descs`).
+        // The compute module's thread-extent binding (index into `descs`), and whether it
+        // reads the extent from host-written shader data instead.
         let mut extent_desc: Option<usize> = None;
+        let mut extent_in_shader_data = false;
         let (mut loop_bound, mut budget_bound, mut local_size) = (0u64, 0u64, 0u32);
         let mut vs_facts: Option<Arc<BindFacts>> = None;
         let mut vs_user: &[u32] = &[];
@@ -3135,6 +3152,7 @@ impl Lowering {
             if let Some(i) = sd.thread_extent.filter(|_| compute) {
                 extent_desc = Some(descs.len() + i);
             }
+            extent_in_shader_data |= compute && m.reads_thread_extent_from_shader_data();
             descs.extend(sd.descs);
             buffers.extend(sd.buffers);
         }
@@ -3314,6 +3332,7 @@ impl Lowering {
                         p.guard = Some(self.thread_dims_on_device(
                             &mut p.descs,
                             extent_desc,
+                            extent_in_shader_data,
                             a,
                             op.regs.num_threads,
                             stage_ids[0],
@@ -7353,6 +7372,50 @@ mod tests {
         }
     }
 
+    /// [`Facts`] of a module that reads its thread extent from host-written shader data.
+    struct ShaderDataFacts;
+    impl ModuleSource for ShaderDataFacts {
+        fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+            let mut f = (*Facts.facts(id)?).clone();
+            f.dispatch_thread_dword = Some(1);
+            Some(Arc::new(f))
+        }
+    }
+
+    /// `device` with a module that never reads the thread extent (the title's world
+    /// dispatches: no extent binding, no shader-data dword): the GPU feeds it the groups, no
+    /// binding and no words needed.
+    #[test]
+    fn thread_dims_on_the_device_without_an_extent_reader_need_the_groups_only() {
+        let reqs = Reqs::default();
+        let n = &super::super::NoSeeds;
+        let (s, _) = dispatch_segment(false, true);
+        let op = thread_dims_op();
+        let regs = RegFacts { num_threads: [64, 1, 1], ..RegFacts::default() };
+        for facts in [None, Some(pl::PUSH_NO_START)] {
+            struct F(Option<u32>);
+            impl ModuleSource for F {
+                fn facts(&self, id: u64) -> Option<Arc<BindFacts>> {
+                    let mut f = (*Facts.facts(id)?).clone();
+                    f.dispatch_thread_dword = self.0;
+                    Some(Arc::new(f))
+                }
+            }
+            let m = F(facts);
+            let mut l = Lowering::new(LowerConfig::default());
+            l.thread_dims_device = true;
+            l.storage_align = 64; // no binding to place: any alignment
+            l.begin_frame(0);
+            let inp = OpIn { tag: 1, regs, ..op_in(&s, &op) };
+            assert!(l.thread_dims_device_fed(&inp, &m));
+            l.push(&inp, &Mem, &m, &reqs, n).unwrap();
+            let p = l.preps.last().unwrap();
+            assert!(matches!(p.guard.map(|g| g.job), Some(psvi_record::guard::GuardJob::ThreadDims { group_size: [64, 1, 1], .. })));
+            assert!(p.descs.iter().all(|d| !matches!(d.kind, DescKind::Buffer { res: GUARD, .. })));
+            assert_eq!((l.stats.dims_device, l.stats.dims_device_unbound, l.stats.dims_from_gpu), (1, 0, 0));
+        }
+    }
+
     fn thread_dims_op() -> Op {
         Op::Dispatch(DispatchRecord {
             packet: 0x10,
@@ -7384,7 +7447,7 @@ mod tests {
         // What the host asks before the op: fed by the GPU only with the extent binding.
         let inp = OpIn { tag: 5, regs, ..op_in(&s, &op) };
         assert!(l.thread_dims_device_fed(&inp, &ExtentFacts));
-        assert!(!l.thread_dims_device_fed(&inp, &Facts), "no extent binding: readback");
+        assert!(!l.thread_dims_device_fed(&inp, &ShaderDataFacts), "extent in shader data: readback");
         assert!(!l.thread_dims_device_fed(&op_in(&s, &plain), &ExtentFacts), "group counts");
         // A plain guarded dispatch first, so the thread-dimension op gets slot 1.
         l.push(&op_in(&s, &plain), &Mem, &ExtentFacts, &reqs, n).unwrap();
@@ -7512,7 +7575,7 @@ mod tests {
         let mut l = Lowering::new(LowerConfig::default());
         l.thread_dims_device = true;
         l.begin_frame(0);
-        let r = l.push(&OpIn { tag: 1, regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n);
+        let r = l.push(&OpIn { tag: 1, regs, ..op_in(&s, &op) }, &Mem, &ShaderDataFacts, &reqs, n);
         assert!(matches!(r, Err(Refusal::Lower(ref m)) if m.contains("over the cap")), "{r:?}");
         assert_eq!((l.stats.dims_device, l.stats.dims_device_unbound, l.guard_slots), (0, 1, 0));
         assert_eq!(l.stats.dims_over_cap, 1);
@@ -7521,7 +7584,7 @@ mod tests {
         l.thread_dims_device = true;
         l.begin_frame(0);
         l.dims_from_gpu = Some((0x3040, [968, 1, 1]));
-        l.push(&OpIn { tag: 1, regs, ..op_in(&s, &op) }, &Mem, &Facts, &reqs, n).unwrap();
+        l.push(&OpIn { tag: 1, regs, ..op_in(&s, &op) }, &Mem, &ShaderDataFacts, &reqs, n).unwrap();
         let p = l.preps.last().unwrap();
         assert_eq!((p.dispatch, p.guard.is_none()), (Some([16, 1, 1]), true));
         assert_eq!((l.stats.dims_from_gpu, l.stats.dims_device, l.stats.dims_device_unbound), (1, 0, 1));

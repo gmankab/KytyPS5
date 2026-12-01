@@ -124,6 +124,12 @@ impl BindFacts {
     pub fn has_thread_extent_binding(&self) -> bool {
         self.descriptor_mask & (1 << crate::layout::KIND_DISPATCH_THREAD_EXTENT) != 0
     }
+    /// The module reads its dispatch thread extent from host-written shader data
+    /// (`dispatch_thread_dword`): only a host that knows the counts can feed it.
+    #[must_use]
+    pub fn reads_thread_extent_from_shader_data(&self) -> bool {
+        self.dispatch_thread_dword.is_some_and(|t| t != crate::layout::PUSH_NO_START)
+    }
     #[must_use]
     pub fn is_mesh(&self) -> bool {
         self.stage == crate::layout::Stage::Mesh.raw()

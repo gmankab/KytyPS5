@@ -1496,6 +1496,9 @@ pub struct LiveRender<'s> {
     /// Submit-and-wait round trips made for thread dimensions ([`Self::thread_dims_from_gpu`]):
     /// one per op with `PSVI_RENDER_THREAD_DIMS=arena`, none for ops the GPU feeds (`device`).
     dims_readbacks: u64,
+    /// Indirect thread-dimension ops still to be described in the log (`PSVI_RENDER_DIAG_DIMS=<n>`
+    /// with `device`: whether the GPU feeds the op, its modules' extent facts, how it was lowered).
+    dims_diag_left: u32,
     /// The next submitted unit holds a traced op: its submit-to-completion wait is logged.
     trace_time_next: bool,
     /// Small uniform buffers outside the CPU-write cover, re-read when their bytes changed
@@ -2282,6 +2285,8 @@ impl<'s> LiveRender<'s> {
             dims_from_gpu: dims_src.reads_arena() && !dry,
             dims_no_extent: 0,
             dims_readbacks: 0,
+            // PSVI_RENDER_DIAG_DIMS=<n>: the first n such ops are described in the log.
+            dims_diag_left: std::env::var("PSVI_RENDER_DIAG_DIMS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             trace_time_next: false,
             ubo_recheck,
         })
@@ -3377,7 +3382,41 @@ impl<'s> LiveRender<'s> {
         // (the guard computes the dispatch on the GPU); any other op gets the readback.
         let device_fed = self.renderer.lower.thread_dims_device_fed(&inp, &self.facts);
         self.renderer.lower.dims_from_gpu = if device_fed { None } else { self.thread_dims_from_gpu(sop) };
+        let dims_diag = self.renderer.lower.thread_dims_device
+            && psvi_backend::render::indirect_thread_dims_address(sop).is_some()
+            && self.dims_diag_left > 0;
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
+        if dims_diag {
+            self.dims_diag_left -= 1;
+            let mods: Vec<String> = w
+                .stages
+                .get(&seg.stages)
+                .iter()
+                .map(|sb| match sb.module.module_id {
+                    Some(m) => match self.facts.facts(m) {
+                        Some(f) => format!(
+                            "{m:016x} mask={:#018x} extent={} thread_dword={:?} push_start={:#x}",
+                            f.descriptor_mask,
+                            f.has_thread_extent_binding(),
+                            f.dispatch_thread_dword,
+                            f.push_data_start_dword
+                        ),
+                        None => format!("{m:016x} (no facts)"),
+                    },
+                    None => "no module".into(),
+                })
+                .collect();
+            self.log.line(&format!(
+                "PSVI-RENDER: thread dims (device) op {}: fed={device_fed} gpu_dependent={} modules [{}] -> {}",
+                self.tag,
+                w.gpu_dependent,
+                mods.join("; "),
+                match &pushed {
+                    Ok(()) => "lowered".to_string(),
+                    Err(e) => format!("refused: {e}"),
+                }
+            ));
+        }
         self.renderer.lower.dims_from_gpu = None;
         self.pipes.end_op();
         self.log_pipe_notes();
