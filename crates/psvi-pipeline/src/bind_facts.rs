@@ -117,6 +117,13 @@ impl BindFacts {
     pub fn has_xor(&self) -> bool {
         self.info_flags & info_flags::HAS_BITWISE_XOR != 0
     }
+    /// The module reads its dispatch thread extent from the extent binding
+    /// ([`crate::layout::KIND_DISPATCH_THREAD_EXTENT`]) instead of the shader data: an indirect
+    /// thread-dimension program translated with `KYTY_GPU_INDIRECT_THREAD_DIM=1`.
+    #[must_use]
+    pub fn has_thread_extent_binding(&self) -> bool {
+        self.descriptor_mask & (1 << crate::layout::KIND_DISPATCH_THREAD_EXTENT) != 0
+    }
     #[must_use]
     pub fn is_mesh(&self) -> bool {
         self.stage == crate::layout::Stage::Mesh.raw()

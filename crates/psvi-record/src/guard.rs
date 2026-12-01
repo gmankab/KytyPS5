@@ -11,7 +11,9 @@
 //!
 //! Layout of the guard buffer: [`SLOT_BYTES`] per job. Words 0..5 the record to execute, 5 the
 //! [`Verdict`], 6..11 the original words, 11 the kind, 12..18 the mesh draw parameters (read by
-//! device address by indirect-buffer mesh modules, [`MESH_PARAMS_OFFSET`]).
+//! device address by indirect-buffer mesh modules, [`MESH_PARAMS_OFFSET`]); for a
+//! thread-dimension dispatch ([`GuardJob::ThreadDims`]) words 12..15 are the thread extent, which
+//! the dispatched module reads through its extent binding ([`thread_extent_binding`]).
 
 use std::sync::Arc;
 
@@ -31,6 +33,33 @@ pub const SLOT_WORDS: usize = 24;
 pub const SLOT_BYTES: u64 = (SLOT_WORDS * 4) as u64;
 /// Byte offset of the mesh draw parameters inside a slot.
 pub const MESH_PARAMS_OFFSET: u64 = 48;
+/// Byte offset inside a slot at which the thread-extent binding of a thread-dimension dispatch
+/// starts. The reference's translator (`KYTY_GPU_INDIRECT_THREAD_DIM=1`,
+/// spirvEmitterFlow.cpp `EmitGetDispatchThreadExtent`) reads the extent from words 4..6 of the
+/// binding; here those are slot words 12..14.
+pub const THREAD_EXTENT_BINDING_OFFSET: u64 = 32;
+/// Bytes of the thread-extent binding (words 0..8 of it: the extent is words 4..6).
+pub const THREAD_EXTENT_BINDING_BYTES: u64 = 32;
+/// Word of the extent inside the binding (the translator's constant).
+pub const THREAD_EXTENT_BINDING_WORD: usize = 4;
+/// The largest `minStorageBufferOffsetAlignment` every slot's extent binding satisfies
+/// (`slot * 96 + 32` is a multiple of 32, not of 64).
+pub const THREAD_EXTENT_MAX_ALIGN: u64 = 32;
+
+/// The storage binding (byte offset into the guard buffer, bytes) through which the module of a
+/// thread-dimension dispatch guarded in `slot` reads its thread extent. `None` when the
+/// device's storage-buffer offset alignment `align` does not allow the offset (the caller then
+/// keeps the readback path).
+#[must_use]
+pub fn thread_extent_binding(slot: u32, align: u64) -> Option<(u64, u64)> {
+    let offset = u64::from(slot) * SLOT_BYTES + THREAD_EXTENT_BINDING_OFFSET;
+    (align != 0 && align <= THREAD_EXTENT_MAX_ALIGN && offset % align == 0)
+        .then_some((offset, THREAD_EXTENT_BINDING_BYTES))
+}
+
+/// Kind word (slot word 11, job word 0) of a [`GuardJob::ThreadDims`] record.
+pub const KIND_THREAD_DIMS: u32 = 4;
+
 /// Invocations per work group of the guard shader.
 pub const GROUP_SIZE: u32 = 64;
 /// Set-0 bindings: source words, jobs, slots.
@@ -54,6 +83,17 @@ pub enum GuardJob {
     /// `VkDispatchIndirectCommand`: counts past a per-dimension or total limit dispatch nothing.
     Dispatch {
         source_word: u32,
+        max: [u32; 3],
+        max_total: u32,
+    },
+    /// Three THREAD counts (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS of an indirect dispatch):
+    /// the executed record is `ceil(threads / group_size)` work groups per axis (a size of 0
+    /// counts as 1: `thread_groups` of the readback path), and the slot's extent words are the
+    /// raw counts. Groups past a per-dimension or total limit dispatch nothing, as the readback
+    /// path refuses them (`check_dispatch`); the slot keeps the counts either way.
+    ThreadDims {
+        source_word: u32,
+        group_size: [u32; 3],
         max: [u32; 3],
         max_total: u32,
     },
@@ -99,6 +139,18 @@ impl GuardJob {
                 w[1] = source_word;
                 w[3..6].copy_from_slice(&max);
                 w[6] = max_total;
+            }
+            Self::ThreadDims {
+                source_word,
+                group_size,
+                max,
+                max_total,
+            } => {
+                w[0] = KIND_THREAD_DIMS;
+                w[1] = source_word;
+                w[3..6].copy_from_slice(&max);
+                w[6] = max_total;
+                w[7..10].copy_from_slice(&group_size);
             }
             Self::Draw {
                 source_word,
@@ -149,6 +201,7 @@ impl GuardJob {
     pub fn source_word(&self) -> u32 {
         match *self {
             Self::Dispatch { source_word, .. }
+            | Self::ThreadDims { source_word, .. }
             | Self::Draw { source_word, .. }
             | Self::Mesh { source_word, .. } => source_word,
         }
@@ -158,7 +211,7 @@ impl GuardJob {
     #[must_use]
     pub fn record_words(&self) -> u32 {
         match self {
-            Self::Dispatch { .. } => 3,
+            Self::Dispatch { .. } | Self::ThreadDims { .. } => 3,
             Self::Draw { indexed: false, .. } => 4,
             _ => 5,
         }
@@ -170,6 +223,7 @@ impl GuardJob {
     pub fn rebased(mut self, base_word: u32) -> Self {
         match &mut self {
             Self::Dispatch { source_word, .. }
+            | Self::ThreadDims { source_word, .. }
             | Self::Draw { source_word, .. }
             | Self::Mesh { source_word, .. } => *source_word -= base_word.min(*source_word),
         }
@@ -232,7 +286,7 @@ pub fn apply_unit_caps(jobs: &mut [GuardJob], caps: &UnitCaps) -> u32 {
         match j {
             GuardJob::Mesh { .. } => nm += 1,
             GuardJob::Draw { .. } => nd += 1,
-            GuardJob::Dispatch { .. } => nx += 1,
+            GuardJob::Dispatch { .. } | GuardJob::ThreadDims { .. } => nx += 1,
         }
     }
     let share = |budget: u32, n: u32| (budget / n.max(1)).max(1);
@@ -241,7 +295,9 @@ pub fn apply_unit_caps(jobs: &mut [GuardJob], caps: &UnitCaps) -> u32 {
         let (t, cap) = match j {
             GuardJob::Mesh { max_total, .. } => (max_total, share(caps.mesh_groups, nm)),
             GuardJob::Draw { max_total, .. } => (max_total, share(caps.draw_elements, nd)),
-            GuardJob::Dispatch { max_total, .. } => (max_total, share(caps.dispatch_groups, nx)),
+            GuardJob::Dispatch { max_total, .. } | GuardJob::ThreadDims { max_total, .. } => {
+                (max_total, share(caps.dispatch_groups, nx))
+            }
         };
         if cap < *t {
             *t = cap;
@@ -269,7 +325,7 @@ pub struct GuardSummary {
 }
 
 /// Sums the slots `0..slots` of a guard buffer's words (kind word 11: 0 dispatch, 1/2 draw,
-/// 3 mesh).
+/// 3 mesh, 4 thread-dimension dispatch).
 #[must_use]
 pub fn summarize(words: &[u32], slots: u32) -> GuardSummary {
     let mut g = GuardSummary {
@@ -291,7 +347,7 @@ pub fn summarize(words: &[u32], slots: u32) -> GuardSummary {
         }
         let e = r.executed.map(u64::from);
         let n = match kind {
-            0 => {
+            0 | KIND_THREAD_DIMS => {
                 let n = e[0] * e[1] * e[2];
                 g.dispatch_groups += n;
                 n
@@ -445,6 +501,29 @@ fn product_over(a: u32, b: u32, limit: u32) -> bool {
     a != 0 && b > limit / a
 }
 
+/// The work groups `indirect_guard.comp` makes of the thread counts of a
+/// [`GuardJob::ThreadDims`] record, and whether they are over a cap (the record then launches
+/// nothing). `ceil(threads / size)` as quotient plus at most one, a size of 0 counting as 1.
+#[must_use]
+pub fn thread_dims_groups(threads: [u32; 3], group_size: [u32; 3], max: [u32; 3], max_total: u32) -> ([u32; 3], bool) {
+    let g: [u32; 3] = std::array::from_fn(|a| {
+        let size = group_size[a].max(1);
+        threads[a] / size + u32::from(threads[a] % size != 0)
+    });
+    let mut bad = g[0] > max[0] || g[1] > max[1] || g[2] > max[2];
+    if !bad && !g.contains(&0) {
+        bad = product_over(g[0], g[1], max_total) || product_over(g[0].wrapping_mul(g[1]), g[2], max_total);
+    }
+    (g, bad)
+}
+
+/// The thread extent a [`GuardJob::ThreadDims`] slot holds for its module (the raw thread
+/// counts; zero when the record launches nothing).
+#[must_use]
+pub fn thread_extent(report: &SlotReport) -> [u32; 3] {
+    [report.mesh_params[0], report.mesh_params[1], report.mesh_params[2]]
+}
+
 /// What `indirect_guard.comp` does with `job` over the record words `o` (the CPU mirror of the
 /// shader, for records whose words the CPU knows before the submit, e.g. records the guest's CPU
 /// wrote): the verdict and the executed record (dispatch x y z; draw count instances; mesh
@@ -466,6 +545,14 @@ pub fn predict(job: &GuardJob, o: [u32; 5]) -> (Verdict, [u32; 5]) {
             let same = r[..3] == o[..3];
             let v = if same { Verdict::Unchanged } else if zero { Verdict::Zeroed } else { Verdict::Clamped };
             (v, [r[0], r[1], r[2], 0, 0])
+        }
+        GuardJob::ThreadDims { group_size, max, max_total, .. } => {
+            let (g, bad) = thread_dims_groups([o[0], o[1], o[2]], group_size, max, max_total);
+            if bad {
+                (Verdict::Zeroed, [0; 5])
+            } else {
+                (Verdict::Unchanged, [g[0], g[1], g[2], 0, 0])
+            }
         }
         GuardJob::Draw {
             indexed,
@@ -544,7 +631,7 @@ pub fn predict(job: &GuardJob, o: [u32; 5]) -> (Verdict, [u32; 5]) {
 pub fn launch(job: &GuardJob, executed: [u32; 5]) -> u64 {
     let e = executed.map(u64::from);
     match job {
-        GuardJob::Dispatch { .. } => e[0] * e[1] * e[2],
+        GuardJob::Dispatch { .. } | GuardJob::ThreadDims { .. } => e[0] * e[1] * e[2],
         GuardJob::Draw { .. } | GuardJob::Mesh { .. } => e[0] * e[1],
     }
 }
@@ -559,7 +646,7 @@ pub fn largest_launches(words: &[u32], slots: u32, n: usize) -> Vec<(u32, Verdic
             let kind = words[s as usize * SLOT_WORDS + 11];
             let e = r.executed.map(u64::from);
             let l = match kind {
-                0 => e[0] * e[1] * e[2],
+                0 | KIND_THREAD_DIMS => e[0] * e[1] * e[2],
                 u32::MAX => 0,
                 _ => e[0] * e[1],
             };
@@ -593,6 +680,89 @@ mod tests {
     }
 
     use super::*;
+
+    /// A thread-dimension job: the groups are `ceil(threads / size)` (size 0 as 1), exactly
+    /// what the readback path computes on the CPU (`thread_groups`) and caps (`check_dispatch`:
+    /// refused there, launched empty here); the job words carry caps and group size.
+    #[test]
+    fn thread_dims_jobs_match_the_readback_arithmetic() {
+        use crate::lower::{MAX_GROUPS, MAX_GROUPS_X, MAX_TOTAL_GROUPS, check_dispatch};
+        let job = |group_size| GuardJob::ThreadDims {
+            source_word: 9,
+            group_size,
+            max: [MAX_GROUPS_X, MAX_GROUPS, MAX_GROUPS],
+            max_total: MAX_TOTAL_GROUPS as u32,
+        };
+        let w = job([8, 4, 2]).encode(2);
+        assert_eq!((w[0], w[1], w[2]), (KIND_THREAD_DIMS, 9, 2 * SLOT_WORDS as u32));
+        assert_eq!(w[3..10], [MAX_GROUPS_X, MAX_GROUPS, MAX_GROUPS, MAX_TOTAL_GROUPS as u32, 8, 4, 2]);
+        assert_eq!((job([1; 3]).record_words(), job([1; 3]).source_word()), (3, 9));
+        assert_eq!(job([1; 3]).rebased(4).source_word(), 5);
+        let sizes = [[8, 8, 1], [64, 1, 1], [3, 5, 7], [0, 0, 0], [64, 0, 0], [1, 1, 1], [1024, 1024, 64]];
+        let counts = [
+            0, 1, 2, 3, 7, 8, 9, 63, 64, 65, 311, 968, 1024, 65_535, 65_536, 1 << 22, (1 << 22) + 1,
+            0x0101_0101, 0x3f80_0000, u32::MAX - 1, u32::MAX,
+        ];
+        let mut cases = 0;
+        for size in sizes {
+            for &x in &counts {
+                for &y in &counts {
+                    for &z in &[0, 1, 2, 53, 65_535, 65_536, u32::MAX] {
+                        let t = [x, y, z];
+                        // `thread_groups` of the readback path (with the size known).
+                        let g: [u32; 3] = std::array::from_fn(|a| t[a].div_ceil(size[a].max(1)));
+                        let (v, e) = predict(&job(size), [x, y, z, 0xdead, 0xbeef]);
+                        if check_dispatch(&g).is_ok() {
+                            assert_eq!((v, e), (Verdict::Unchanged, [g[0], g[1], g[2], 0, 0]), "{t:?} / {size:?}");
+                        } else {
+                            assert_eq!((v, e), (Verdict::Zeroed, [0; 5]), "{t:?} / {size:?}");
+                        }
+                        assert_eq!(launch(&job(size), e), e[..3].iter().map(|x| u64::from(*x)).product::<u64>());
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(cases > 20_000);
+        // A lower total cap (unit share, loop budget) zeroes what is over it.
+        let mut jobs = [job([8, 8, 1]), job([8, 8, 1])];
+        apply_unit_caps(&mut jobs, &UnitCaps { dispatch_groups: 200, ..UnitCaps::default() });
+        assert!(matches!(jobs[0], GuardJob::ThreadDims { max_total: 100, .. }));
+        assert_eq!(predict(&jobs[0], [80, 80, 1, 0, 0]), (Verdict::Unchanged, [10, 10, 1, 0, 0]));
+        assert_eq!(predict(&jobs[0], [81, 80, 1, 0, 0]).0, Verdict::Zeroed);
+    }
+
+    /// The extent binding of a slot: 32 bytes into it, the extent at its words 4..6 (slot
+    /// words 12..14); bindable for storage offset alignments up to 32.
+    #[test]
+    fn thread_extent_binding_and_slot_layout() {
+        for align in [1, 4, 16, 32] {
+            for slot in 0..9 {
+                let (o, n) = thread_extent_binding(slot, align).unwrap();
+                assert_eq!((o, n), (u64::from(slot) * SLOT_BYTES + 32, 32));
+                assert_eq!(o % align, 0);
+                assert!(o + n <= (u64::from(slot) + 1) * SLOT_BYTES);
+            }
+        }
+        assert_eq!(thread_extent_binding(0, 64), None);
+        assert_eq!(thread_extent_binding(1, 64), None, "refused for every slot alike");
+        assert_eq!(thread_extent_binding(0, 0), None);
+        assert_eq!((THREAD_EXTENT_BINDING_OFFSET / 4) as usize + THREAD_EXTENT_BINDING_WORD, 12);
+        assert_eq!(MESH_PARAMS_OFFSET, 12 * 4);
+        // A slot as the shader writes it: record, verdict, counts, kind, extent.
+        let mut words = initial_slots(2);
+        let s = SLOT_WORDS;
+        words[s..s + 3].copy_from_slice(&[3, 2, 2]);
+        words[s + 6..s + 9].copy_from_slice(&[20, 7, 3]);
+        words[s + 11] = KIND_THREAD_DIMS;
+        words[s + 12..s + 15].copy_from_slice(&[20, 7, 3]);
+        let r = decode_slot(&words, 1).unwrap();
+        assert_eq!((r.verdict, r.executed, r.original), (Verdict::Unchanged, [3, 2, 2, 0, 0], [20, 7, 3, 0, 0]));
+        assert_eq!(thread_extent(&r), [20, 7, 3]);
+        let g = summarize(&words, 2);
+        assert_eq!((g.unchanged, g.not_run, g.dispatch_groups, g.max_launch), (1, 1, 12, 12));
+        assert_eq!(largest_launches(&words, 2, 1)[0], (1, Verdict::Unchanged, [3, 2, 2, 0, 0], 12));
+    }
 
     #[test]
     fn jobs_encode_slot_words_and_limits() {

@@ -150,14 +150,34 @@ pub enum DescriptorClass {
     Sampler,
 }
 
-/// `NativeDescriptorType(kind)`; `None` for kinds >= 58.
+/// The opt-in thread-extent binding of an indirect thread-dimension compute program
+/// (`DescriptorBindingKind::DispatchThreadExtent`, translator switch
+/// `KYTY_GPU_INDIRECT_THREAD_DIM=1`): outside the counted kinds, its bit in
+/// `Bindings::descriptor_mask` is all a module states, its count is one. The program reads its
+/// thread extent from words 4..6 of this storage buffer instead of the shader data.
+pub const KIND_DISPATCH_THREAD_EXTENT: u32 = 63;
+
+/// Descriptors of binding kind `kind` (`Bindings::DescriptorCount`): the module's count, one
+/// for [`KIND_DISPATCH_THREAD_EXTENT`], zero for a kind the counts do not have.
+#[must_use]
+pub fn descriptor_count(counts: &[u32], kind: u32) -> u32 {
+    if kind == KIND_DISPATCH_THREAD_EXTENT {
+        return 1;
+    }
+    counts.get(kind as usize).copied().unwrap_or(0)
+}
+
+/// `NativeDescriptorType(kind)`; `None` for kinds >= 58 other than
+/// [`KIND_DISPATCH_THREAD_EXTENT`].
 #[must_use]
 pub fn descriptor_class(kind: u32) -> Option<DescriptorClass> {
     match kind {
         KIND_FIRST_IMAGE..KIND_FIRST_STORAGE_IMAGE => Some(DescriptorClass::SampledImage),
         KIND_FIRST_STORAGE_IMAGE..KIND_SAMPLERS => Some(DescriptorClass::StorageImage),
         KIND_SAMPLERS => Some(DescriptorClass::Sampler),
-        KIND_BUFFERS | KIND_GDS..=KIND_SHARED_MEMORY => Some(DescriptorClass::StorageBuffer),
+        KIND_BUFFERS | KIND_GDS..=KIND_SHARED_MEMORY | KIND_DISPATCH_THREAD_EXTENT => {
+            Some(DescriptorClass::StorageBuffer)
+        }
         _ => None,
     }
 }
@@ -167,6 +187,7 @@ pub fn descriptor_class(kind: u32) -> Option<DescriptorClass> {
 pub fn kind_name(kind: u32) -> String {
     match kind {
         KIND_BUFFERS => "buffers".into(),
+        KIND_DISPATCH_THREAD_EXTENT => "dispatch_thread_extent".into(),
         KIND_FIRST_IMAGE..KIND_FIRST_COMPARISON_IMAGE => {
             let k = kind - KIND_FIRST_IMAGE;
             let class = ["float", "uint", "sint"][(k / 7) as usize];
@@ -383,7 +404,7 @@ impl PipelineLayoutDesc {
                 bindings.push(LayoutBinding {
                     binding: native_binding(m.stage, kind),
                     class,
-                    count: m.descriptor_counts[kind as usize],
+                    count: descriptor_count(&m.descriptor_counts, kind),
                     stages: bit,
                     kind,
                 });
@@ -680,6 +701,23 @@ mod tests {
             assert_eq!(Stage::from_raw(v).unwrap().raw(), v);
         }
         assert!(Stage::from_raw(0).is_none() && Stage::from_raw(8).is_none());
+    }
+
+    /// The opt-in thread-extent binding (bit 63 of the mask, outside the 58 counted kinds): one
+    /// storage buffer at binding 63 of a compute layout.
+    #[test]
+    fn thread_extent_binding_is_one_storage_buffer() {
+        assert_eq!(descriptor_class(KIND_DISPATCH_THREAD_EXTENT), Some(DescriptorClass::StorageBuffer));
+        assert_eq!(descriptor_class(62), None);
+        assert_eq!(descriptor_count(&[7; BINDING_KIND_COUNT], KIND_DISPATCH_THREAD_EXTENT), 1);
+        assert_eq!(descriptor_count(&[7; BINDING_KIND_COUNT], 3), 7);
+        assert_eq!(descriptor_count(&[7; BINDING_KIND_COUNT], 60), 0);
+        let mut cs = facts(Stage::Compute, &[(0, 2), (KIND_SHADER_DATA, 1)], 0);
+        cs.descriptor_mask |= 1 << KIND_DISPATCH_THREAD_EXTENT;
+        let l = PipelineLayoutDesc::build(&[&cs], &LayoutLimits::unlimited(32)).unwrap();
+        let b = l.bindings.iter().find(|b| b.kind == KIND_DISPATCH_THREAD_EXTENT).unwrap();
+        assert_eq!((b.binding, b.class, b.count), (63, DescriptorClass::StorageBuffer, 1));
+        assert_eq!(l.bindings.len(), 3);
     }
 
     #[test]

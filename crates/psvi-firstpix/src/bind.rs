@@ -374,7 +374,7 @@ pub fn stage_descs(
         let kind = mask.trailing_zeros();
         mask &= mask - 1;
         let binding = pl::native_binding(stage, kind) as u16;
-        let count = counts[kind as usize];
+        let count = pl::descriptor_count(counts, kind);
         match kind {
             KIND_BUFFERS => {
                 for e in 0..count {

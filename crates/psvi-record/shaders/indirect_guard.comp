@@ -10,7 +10,9 @@
 //
 // Job (16 words): 0 kind, 1 source word, 2 slot word, 3.. limits (see psvi-record guard.rs).
 // Slot (24 words): 0..4 the record to execute, 5 verdict, 6..10 the original words, 11 kind,
-// 12..17 mesh draw parameters (read by device address by the mesh shader).
+// 12..17 mesh draw parameters (read by device address by the mesh shader); for a thread-dimension
+// dispatch 12..14 the thread extent (the dispatched module reads it through a storage binding
+// that starts at word 8: words 4..6 of that binding, as the reference's translator emits).
 
 layout(local_size_x = 64) in;
 
@@ -27,6 +29,10 @@ const uint KIND_DISPATCH = 0u;
 const uint KIND_DRAW = 1u;
 const uint KIND_DRAW_INDEXED = 2u;
 const uint KIND_MESH = 3u;
+// The record holds THREAD counts (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS): the launch is
+// ceil(threads / group size) work groups per axis, the extent the raw counts.
+const uint KIND_THREAD_DIMS = 4u;
+const uint KIND_LAST = KIND_THREAD_DIMS;
 
 const uint VERDICT_UNCHANGED = 0u;
 const uint VERDICT_CLAMPED = 1u;
@@ -62,9 +68,9 @@ void main() {
     uint r[5] = uint[5](0u, 0u, 0u, 0u, 0u);
     uint verdict = VERDICT_UNCHANGED;
     uint mp[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
-    const uint n = kind == KIND_DISPATCH ? 3u : (kind == KIND_DRAW ? 4u : 5u);
-    if (sw > uint(src.length()) || uint(src.length()) - sw < n || kind > KIND_MESH) {
-        verdict = kind > KIND_MESH ? VERDICT_BAD_JOB : VERDICT_OUT_OF_RANGE;
+    const uint n = (kind == KIND_DISPATCH || kind == KIND_THREAD_DIMS) ? 3u : (kind == KIND_DRAW ? 4u : 5u);
+    if (sw > uint(src.length()) || uint(src.length()) - sw < n || kind > KIND_LAST) {
+        verdict = kind > KIND_LAST ? VERDICT_BAD_JOB : VERDICT_OUT_OF_RANGE;
     } else {
         for (uint i = 0u; i < n; i++) {
             o[i] = src[sw + i];
@@ -80,6 +86,26 @@ void main() {
             if (bad) {
                 r[0] = 0u; r[1] = 0u; r[2] = 0u;
             }
+        } else if (kind == KIND_THREAD_DIMS) {
+            // 3 max_x, 4 max_y, 5 max_z, 6 max_total (work groups), 7..9 threads per group and
+            // axis (0 counts as 1). ceil(threads / size) as quotient plus at most one: no
+            // overflow. Groups over a cap launch nothing (never clamped to a partial launch:
+            // the op's result would be neither the guest's nor empty).
+            const uint mx = job(j, 3u), my = job(j, 4u), mz = job(j, 5u), mt = job(j, 6u);
+            uint g[3];
+            for (uint i = 0u; i < 3u; i++) {
+                const uint size = max(job(j, 7u + i), 1u);
+                g[i] = o[i] / size + ((o[i] % size) != 0u ? 1u : 0u);
+            }
+            bool bad = g[0] > mx || g[1] > my || g[2] > mz;
+            if (!bad && g[0] != 0u && g[1] != 0u && g[2] != 0u) {
+                bad = product_over(g[0], g[1], mt) || product_over(g[0] * g[1], g[2], mt);
+            }
+            for (uint i = 0u; i < 3u; i++) {
+                r[i] = bad ? 0u : g[i];
+                mp[i] = bad ? 0u : o[i];
+            }
+            verdict = bad ? VERDICT_ZEROED : VERDICT_UNCHANGED;
         } else if (kind == KIND_DRAW || kind == KIND_DRAW_INDEXED) {
             // 3 element capacity (vertices or indices), 4 max per draw, 5 max instances,
             // 6 max total (elements x instances), 7 instance capacity.
@@ -147,7 +173,7 @@ void main() {
             verdict = (groups == 0u && raw_groups != 0u) ? VERDICT_ZEROED
                     : ((vertices != o[0] || (groups != 0u && r[1] != o[1])) ? VERDICT_CLAMPED : VERDICT_UNCHANGED);
         }
-        if (kind != KIND_MESH) {
+        if (kind != KIND_MESH && kind != KIND_THREAD_DIMS) {
             bool same = true;
             for (uint i = 0u; i < n; i++) {
                 same = same && r[i] == o[i];

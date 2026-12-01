@@ -103,6 +103,9 @@ pub(crate) fn guard_record_line(g: &GuardUse, job: &GuardJob, window_word: u32, 
     let n = (job.record_words() as usize).min(5);
     let caps = match job {
         GuardJob::Dispatch { max, max_total, .. } => format!("caps {max:?} total {max_total}"),
+        GuardJob::ThreadDims { group_size, max, max_total, .. } => {
+            format!("thread counts, group size {group_size:?} caps {max:?} total {max_total}")
+        }
         GuardJob::Draw {
             max_count,
             max_instances,

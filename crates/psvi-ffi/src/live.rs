@@ -1492,6 +1492,9 @@ pub struct LiveRender<'s> {
     /// Indirect thread-dimension ops whose argument words lie in no arena extent: guest memory
     /// is read without the submit and wait (the readback would find nothing either).
     dims_no_extent: u64,
+    /// Submit-and-wait round trips made for thread dimensions ([`Self::thread_dims_from_gpu`]):
+    /// one per op with `PSVI_RENDER_THREAD_DIMS=arena`, none for ops the GPU feeds (`device`).
+    dims_readbacks: u64,
     /// The next submitted unit holds a traced op: its submit-to-completion wait is logged.
     trace_time_next: bool,
     /// Small uniform buffers outside the CPU-write cover, re-read when their bytes changed
@@ -1944,7 +1947,10 @@ impl<'s> LiveRender<'s> {
         // exists in the store): resolve reads the arguments (GPU-written ones make the walk
         // GPU-dependent: deferred), the renderer dispatches directly.
         // PSVI_RENDER_THREAD_DIMS=gpu keeps them indirect (their variant needs a live translation);
-        // `arena` (the default) reads the GPU's words back first, `guest` guest memory
+        // `arena` (the default) reads the GPU's words back first, `guest` guest memory;
+        // `device` keeps them indirect too, the GPU turning the thread counts into the dispatch
+        // with no host wait (modules translated with KYTY_GPU_INDIRECT_THREAD_DIM=1; ops whose
+        // module has no extent binding get the `arena` readback)
         // (psvi_backend::render::ThreadDimsSource, shared with the offline replay).
         let dims_src = psvi_backend::render::ThreadDimsSource::from_env();
         let dims_cpu = dims_src.direct();
@@ -2031,6 +2037,12 @@ impl<'s> LiveRender<'s> {
             (!dry).then_some(device),
         );
         renderer.lower.thread_dims_from_memory = dims_cpu;
+        renderer.lower.thread_dims_device = dims_src.device();
+        log.line(&format!(
+            "PSVI-RENDER: indirect thread dimensions: {} ({}=arena|guest|gpu|device)",
+            dims_src.name(),
+            psvi_backend::render::lower::THREAD_DIMS_ENV
+        ));
         if let Some(h) = renderer.lower.heap.as_mut() {
             h.max_mip_drop = cfg.heap_mip_drop;
         }
@@ -2261,6 +2273,7 @@ impl<'s> LiveRender<'s> {
             trace_modules_left: trace_module_ids.1,
             dims_from_gpu: dims_src.reads_arena() && !dry,
             dims_no_extent: 0,
+            dims_readbacks: 0,
             trace_time_next: false,
             ubo_recheck,
         })
@@ -3353,7 +3366,10 @@ impl<'s> LiveRender<'s> {
             self.trace_module_inputs(rd, seg, &w);
             self.trace_time_next = true;
         }
-        self.renderer.lower.dims_from_gpu = self.thread_dims_from_gpu(sop);
+        // `device`: an op whose module reads its extent from the extent binding needs no words
+        // (the guard computes the dispatch on the GPU); any other op gets the readback.
+        let device_fed = self.renderer.lower.thread_dims_device_fed(&inp, &self.facts);
+        self.renderer.lower.dims_from_gpu = if device_fed { None } else { self.thread_dims_from_gpu(sop) };
         let pushed = self.renderer.push(&inp, rd, &self.facts, self.pipes, &NoSeeds);
         self.renderer.lower.dims_from_gpu = None;
         self.pipes.end_op();
@@ -4283,6 +4299,7 @@ impl<'s> LiveRender<'s> {
             self.dims_no_extent += 1;
             return None;
         }
+        self.dims_readbacks += 1;
         self.submit("thread dims readback");
         self.wait_idle().ok()?;
         Some((a, self.renderer.read_back_thread_dims(a)?))
@@ -5789,7 +5806,7 @@ impl RenderSide for LiveRender<'_> {
             // half the budget rendered at the end of their unit.
             let lw = &self.renderer.lower;
             format!(
-                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} srt_bounded={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={} no_extent={}",
+                "{line} | loop_budget budget={} ceiling={} refused={} capped={} alone={} srt_bounded={} | thread_dims over_cap={} over_cap_upstream={} from_gpu={} from_gpu_differ={} no_extent={} readbacks={} device={} device_unbound={}",
                 lw.loop_budget,
                 lw.loop_ceiling,
                 lw.loop_budget_refused,
@@ -5800,7 +5817,10 @@ impl RenderSide for LiveRender<'_> {
                 lw.stats.dims_over_cap_upstream,
                 lw.stats.dims_from_gpu,
                 lw.stats.dims_from_gpu_differ,
-                self.dims_no_extent
+                self.dims_no_extent,
+                self.dims_readbacks,
+                lw.stats.dims_device,
+                lw.stats.dims_device_unbound
             )
         };
         let line = format!("{line}{}", self.faults.report(&self.renderer, &self.mem));

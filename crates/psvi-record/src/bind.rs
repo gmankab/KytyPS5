@@ -181,6 +181,9 @@ pub struct StageDescs {
     pub notes: Vec<String>,
     /// The module reads memory through the address page table (device addresses).
     pub page_table: bool,
+    /// Index into `descs` of the dispatch thread-extent binding
+    /// (`pl::KIND_DISPATCH_THREAD_EXTENT`), for modules that have it.
+    pub thread_extent: Option<usize>,
 }
 
 /// `BufferBindingSize` + the clamps of `FindBuffers` (unbounded V#s, unreadable memory).
@@ -453,6 +456,27 @@ pub fn stage_descs_with_options(
                         kind,
                     });
                 }
+            }
+            pl::KIND_DISPATCH_THREAD_EXTENT => {
+                // The translator reads the extent from words 4..6 of this binding. Here a
+                // private block with the caller's extent (zero without one: every thread is
+                // masked, nothing runs unbounded); a dispatch guarded with
+                // `GuardJob::ThreadDims` rebinds it to its guard slot
+                // (`guard::thread_extent_binding`), where the GPU writes the extent.
+                let mut block = [0u32; 8];
+                let w = crate::guard::THREAD_EXTENT_BINDING_WORD;
+                block[w..w + 3].copy_from_slice(&thread_dims.unwrap_or([0; 3]));
+                let (offset, range) = arena.put_words(&block);
+                out.thread_extent = Some(out.descs.len());
+                out.descs.push(Desc {
+                    binding,
+                    element: 0,
+                    kind: DescKind::Buffer {
+                        res: ARENA,
+                        offset,
+                        range,
+                    },
+                });
             }
             KIND_FLATTENED_SRT => {
                 let (offset, range) = arena.put_words(sb.flat_srt);
@@ -828,6 +852,43 @@ mod tests {
         // Memory-offset byte of index 1 = byte 1 of the first memory dword; size word 64 + 2.
         assert_eq!(w(2), 2 << 8);
         assert_eq!(w(2 + 1 + 1), 66);
+    }
+
+    /// A module with the thread-extent binding (translated with
+    /// `KYTY_GPU_INDIRECT_THREAD_DIM=1`) gets a block whose words 4..6 are the caller's extent
+    /// (zero without one), and names the descriptor so a guarded dispatch can rebind it.
+    #[test]
+    fn thread_extent_binding_gets_a_block_with_the_extent() {
+        let sb = StageView {
+            slot: 0,
+            user_data: &[],
+            buffers: &[],
+            images: &[],
+            samplers: &[],
+            flat_srt: &[],
+            vertex_resources: &[],
+        };
+        let mut m = facts();
+        m.descriptor_mask = 1 << pl::KIND_DISPATCH_THREAD_EXTENT;
+        m.buffers.clear();
+        assert!(m.has_thread_extent_binding() && !facts().has_thread_extent_binding());
+        for dims in [Some([311, 7, 2]), None] {
+            let mut a = Arena::new(256);
+            let d = stage_descs_with(&sb, &m, &mut a, &Mem, dims, STORAGE_OFFSET_ALIGN).unwrap();
+            let i = d.thread_extent.expect("extent descriptor");
+            assert_eq!((d.descs.len(), i), (1, 0));
+            assert_eq!(u32::from(d.descs[i].binding), pl::KIND_DISPATCH_THREAD_EXTENT);
+            let DescKind::Buffer { res, offset, range } = d.descs[i].kind else { panic!() };
+            assert_eq!((res, range), (ARENA, 32));
+            let w: Vec<u32> = a.bytes[offset as usize..][..32]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let e = dims.unwrap_or([0; 3]);
+            assert_eq!(w, [0, 0, 0, 0, e[0], e[1], e[2], 0]);
+        }
+        let d = stage_descs(&sb, &facts(), &mut Arena::new(256), &Mem).unwrap();
+        assert_eq!(d.thread_extent, None);
     }
 
     /// On a device with a 16-byte storage alignment (NVIDIA) a base 8 bytes past a multiple of
