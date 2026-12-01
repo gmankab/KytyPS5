@@ -28,7 +28,9 @@
 //! - `PSVI_RENDER_THREAD_DIMS` as in the live host (default `arena`): indirect thread-dimension
 //!   dispatches are dispatched directly; with `arena` each starts a unit and its argument words
 //!   are read back from the upload arena after every earlier op completed; `guest` reads guest
-//!   memory as of the op; `gpu` keeps them indirect (the behaviour before).
+//!   memory as of the op; `gpu` keeps them indirect (the behaviour before); `device` keeps them
+//!   indirect with the GPU turning the thread counts into the dispatch (no unit start, no
+//!   readback) for ops whose module has the thread-extent binding, `arena` for the others.
 //!
 //! `--gpu-resolve FILE` (opt-in, iterations; [`psvi_replayd::gpu_resolve`]): ops whose walks
 //! load words an earlier op of the window writes resolve on the words earlier runs read back
@@ -3095,6 +3097,7 @@ fn main() -> ExitCode {
         if dims_src.direct() {
             r.lower.thread_dims_from_memory = true;
         }
+        r.lower.thread_dims_device = dims_src.device();
         let dims_arena = dims_src.reads_arena() && ctx.is_some() && !per_frame;
         // Arena readbacks: (read back, no extent holds the words, readback failed).
         let mut dims_readbacks = (0u64, 0u64, 0u64);
@@ -3112,6 +3115,7 @@ fn main() -> ExitCode {
             psvi_backend::render::lower::THREAD_DIMS_ENV,
             dims_src.name(),
             match dims_src {
+                _ if dims_src.device() => "kept indirect, dispatch computed on the GPU where the module has the extent binding (arena readback for the others)",
                 _ if !dims_src.direct() && run_words.is_none() => "kept indirect",
                 _ if dims_arena => "direct, arguments read back from the arena before each",
                 psvi_backend::render::ThreadDimsSource::Arena => "direct, arguments from guest memory (no device or --unit frame: no readback)",
@@ -3480,7 +3484,10 @@ fn main() -> ExitCode {
                 if dims_arena && !known && !o.skipped {
                     let dims: Vec<bool> = part
                         .iter()
-                        .map(|op| psvi_backend::render::indirect_thread_dims_address(op.scan).is_some())
+                        .map(|op| {
+                            psvi_backend::render::indirect_thread_dims_address(op.scan).is_some()
+                                && !r.lower.thread_dims_device_fed(op, &facts)
+                        })
                         .collect();
                     part = &part[..dims_unit_len(&dims)];
                 }
@@ -3564,7 +3571,7 @@ fn main() -> ExitCode {
                 }
                 let dims_at = part
                     .first()
-                    .filter(|_| dims_arena && !known && !o.skipped)
+                    .filter(|op| dims_arena && !known && !o.skipped && !r.lower.thread_dims_device_fed(op, &facts))
                     .and_then(|op| Some((op.tag, psvi_backend::render::indirect_thread_dims_address(op.scan)?)));
                 if let (Some((tag, a)), Some(vk)) = (dims_at, &ctx) {
                     if r.thread_dims_in_arena(a) {
@@ -4549,7 +4556,10 @@ fn main() -> ExitCode {
         println!("skipped passes (harness rule): {skipped_passes}");
         if dims_arena {
             println!(
-                "thread dims (arena): {} read back ({} taken by their op, {} differing from guest memory), {} in no arena extent (guest memory), {} readbacks failed; over the cap {}",
+                "thread dims ({}): {} computed on the GPU (no wait), {} without extent binding; {} read back ({} taken by their op, {} differing from guest memory), {} in no arena extent (guest memory), {} readbacks failed; over the cap {}",
+                dims_src.name(),
+                r.lower.stats.dims_device,
+                r.lower.stats.dims_device_unbound,
                 dims_readbacks.0,
                 r.lower.stats.dims_from_gpu,
                 r.lower.stats.dims_from_gpu_differ,

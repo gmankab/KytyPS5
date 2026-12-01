@@ -511,6 +511,31 @@ pub fn dispatch_guard(
     })
 }
 
+/// A guarded indirect dispatch whose three argument words are THREAD counts
+/// (DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS): the guard turns them into the work groups
+/// `ceil(threads / num_threads)` on the GPU, under the caps of [`check_dispatch`], and keeps
+/// the counts as the thread extent of the slot (`guard::thread_extent_binding`). With the
+/// group size not known (`num_threads` all zero) every thread is a group, as the readback path
+/// launches them. No host wait: the words are whatever the GPU holds when the guard runs.
+pub fn thread_dims_guard(
+    arena: &mut Arena,
+    mem: &dyn GuestRead,
+    address: u64,
+    num_threads: [u32; 3],
+    slots: &mut u32,
+) -> Result<GuardUse, LowerError> {
+    let mut g = dispatch_guard(arena, mem, address, slots)?;
+    if let GuardJob::Dispatch { source_word, max, max_total } = g.job {
+        g.job = GuardJob::ThreadDims {
+            source_word,
+            group_size: num_threads,
+            max,
+            max_total,
+        };
+    }
+    Ok(g)
+}
+
 /// A guarded indirect (indexed) draw. `capacity`: vertices (or indices) addressable by the bound
 /// buffers; `instance_capacity`: instances.
 #[allow(clippy::too_many_arguments)]

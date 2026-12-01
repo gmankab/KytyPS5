@@ -102,3 +102,51 @@ into a dispatch. Same results as the readback path.
 - Deferred re-resolve of GPU-dependent ops (`PSVI_RENDER_GPU_DEPENDENT=defer`): longer-term, select
   buffers on the GPU instead of reading back.
 - Counter of submit-and-wait events per cause: hub ticket `idea/wait-counter` — useful to measure this.
+
+## 9. Status: implemented as `PSVI_RENDER_THREAD_DIMS=device` (design A)
+
+Design A, because both halves already existed: the C++ translator has the extent-binding variant
+(`KYTY_GPU_INDIRECT_THREAD_DIM=1`: an indirect thread-dimension program reads its extent from
+words 4..6 of the storage binding `DispatchThreadExtent`, kind 63, instead of the shader data;
+`kyty/src/common/gpuIndirectThreadDim.h`), and PSVI has the indirect guard (one fix-up dispatch
+per unit or per op, slots read by `vkCmdDispatchIndirect`). Design B (DGC) would keep the
+push-constant modules but needs the extension, preprocess buffers and a second execution path, and
+still needs the same fix-up shader to turn threads into groups.
+
+What `device` does, per indirect thread-dimension op:
+
+- Resolve keeps the op indirect (`cpu_reads_thread_dimension_args = false`), so the walk and the
+  chosen variant do not depend on the counts.
+- Lowering (`Lowering::thread_dims_on_device`) records a `GuardJob::ThreadDims` slot: the guard
+  shader (`crates/psvi-record/shaders/indirect_guard.comp`, kind 4) reads the three words from the
+  arena when it runs, writes `ceil(threads / COMPUTE_NUM_THREAD)` groups into the slot (the
+  arithmetic of `thread_groups`; the caps of `check_dispatch`; over a cap the record launches
+  nothing, verdict `Zeroed`, the raw counts stay in slot words 6..8) and the raw counts as the
+  thread extent into slot words 12..14.
+- The op is dispatched with `vkCmdDispatchIndirect` from the slot; its extent binding is bound to
+  the slot at byte 32 (`guard::thread_extent_binding`). The planner orders the fix-up before the
+  dispatch from the declared accesses (slot: indirect read + storage read).
+- No submit, no wait, no readback. `readbacks=` in the live stats line counts the round trips
+  still made for thread dimensions.
+
+Fallbacks: an op whose module has no extent binding (translated without the switch, or by
+`psvi-shc`: ticket `idea/shc-extent-binding`), or a device whose `minStorageBufferOffsetAlignment`
+is over 32, gets the `arena` readback as before (`Lowering::thread_dims_device_fed` is what the
+host asks). `arena` stays the default.
+
+Tests: `cargo test -p psvi-record --lib guard` (arithmetic and caps against `check_dispatch`),
+`cargo test -p psvi-backend --features render --lib thread_dims` (recording order, bindings,
+accesses, fallbacks), and on a device
+`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test -p psvi-record --test thread_dims_gpu`
+(counts written by a compute dispatch; byte-compared with a direct dispatch; non-multiples, zero,
+over the cap, garbage).
+
+To measure on the capture: the translator switch changes the shader store's switch key, so the
+store has to be cooked with it (or the modules translated live).
+
+```
+KYTY_GPU_INDIRECT_THREAD_DIM=1 PSVI_RENDER_THREAD_DIMS=device   # new path
+KYTY_GPU_INDIRECT_THREAD_DIM=1 PSVI_RENDER_THREAD_DIMS=arena    # readback path, same store
+```
+
+Read in the stats line: `thread_dims ... readbacks=0 device=N device_unbound=0`.

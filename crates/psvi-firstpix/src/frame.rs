@@ -4788,11 +4788,12 @@ pub fn run(
                 *counts.entry(format!("{:?}", r.verdict)).or_default() += 1;
                 let kind = match g.job {
                     GuardJob::Dispatch { .. } => "dispatch",
+                    GuardJob::ThreadDims { .. } => "dispatch (thread counts)",
                     GuardJob::Draw { .. } => "draw",
                     GuardJob::Mesh { .. } => "mesh",
                 };
                 let empty = match g.job {
-                    GuardJob::Dispatch { .. } => r.executed[..3].contains(&0),
+                    GuardJob::Dispatch { .. } | GuardJob::ThreadDims { .. } => r.executed[..3].contains(&0),
                     _ => r.executed[0] == 0 || r.executed[1] == 0,
                 };
                 let ostat = oracle
