@@ -196,11 +196,101 @@ pub struct OpResult {
     pub writes: Vec<(u64, u64)>,
 }
 
+/// A call program's translation for the serial linker: done, or (background mode) still
+/// running on the translator pool.
+enum CallCell {
+    Ready(Option<psvi_shader::CallProgram>),
+    /// The pool job's result once it is done (`Some(None)`: the translation failed).
+    Pending(Arc<std::sync::Mutex<Option<Option<psvi_shader::CallProgram>>>>),
+}
+
 /// Call programs linked live (serial).
 struct Calls<'a> {
-    calls: &'a mut FxHashMap<u64, Option<psvi_shader::CallProgram>>,
+    calls: &'a mut FxHashMap<u64, CallCell>,
     shaders: &'a FxHashMap<u64, ShaderMapping>,
     profile: psvi_shader::HostProfile,
+    /// Background mode (a translator pool): a call program's translation runs there, not on
+    /// the serial (render) thread; its stages are not ready until it is done.
+    live: &'a crate::live::Live,
+}
+
+/// The owned input of a call program's translation.
+struct CallInput {
+    stage: u32,
+    code: Vec<u32>,
+    info: Vec<u8>,
+    user_data: Vec<u32>,
+    wave_size: u32,
+    shader_hash: u64,
+    static_state: Vec<u32>,
+    flags: u32,
+}
+
+impl CallInput {
+    fn translate(&self, profile: psvi_shader::HostProfile) -> Option<psvi_shader::CallProgram> {
+        let input = psvi_shader::TranslateInput {
+            stage: self.stage,
+            code: &self.code,
+            back_code: &[],
+            input_info: &self.info,
+            user_data: &self.user_data,
+            user_data_count: self.user_data.len() as u32,
+            user_data_base: 0,
+            wave_size: self.wave_size,
+            shader_hash: self.shader_hash,
+            static_state: &self.static_state,
+        };
+        psvi_shader::CallProgram::new_flags(&input, self.flags, profile).ok()
+    }
+}
+
+impl Calls<'_> {
+    /// The translated call program of `entry`, translating it on first use from `input` (read
+    /// on this thread; background mode: translated on the translator pool, `None` until done).
+    fn program(
+        &mut self,
+        entry: u64,
+        input: impl FnOnce() -> Option<CallInput>,
+    ) -> Option<&mut psvi_shader::CallProgram> {
+        if let Some(CallCell::Pending(slot)) = self.calls.get(&entry) {
+            let done = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match done {
+                Some(cp) => {
+                    self.calls.insert(entry, CallCell::Ready(cp));
+                }
+                None => {
+                    self.live.note_not_ready();
+                    return None;
+                }
+            }
+        }
+        if !self.calls.contains_key(&entry) {
+            let cell = match input() {
+                None => CallCell::Ready(None),
+                Some(input) if self.live.background() => {
+                    let slot = Arc::new(std::sync::Mutex::new(None));
+                    let (job_slot, profile) = (Arc::clone(&slot), self.profile);
+                    let queued = self.live.spawn(Box::new(move || {
+                        let cp = input.translate(profile);
+                        *job_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cp);
+                    }));
+                    if queued {
+                        self.calls.insert(entry, CallCell::Pending(slot));
+                        self.live.note_not_ready();
+                        return None;
+                    }
+                    // (The pool stopped: as a failed translation.)
+                    CallCell::Ready(None)
+                }
+                Some(input) => CallCell::Ready(input.translate(self.profile)),
+            };
+            self.calls.insert(entry, cell);
+        }
+        match self.calls.get_mut(&entry) {
+            Some(CallCell::Ready(Some(cp))) => Some(cp),
+            _ => None,
+        }
+    }
 }
 
 impl CallLinker for Calls<'_> {
@@ -215,26 +305,108 @@ impl CallLinker for Calls<'_> {
         let cf = sd.compute?;
         // (Variants live under their own entry.)
         let entry = key_hash ^ (u64::from(flags) << 56);
-        let cp = self.calls.entry(entry).or_insert_with(|| {
-            let map = self.shaders.get(&sd.code_addr)?;
-            let code = crate::derive::code_words(map, mem)?;
-            let info = cf.input_info().ok()?;
-            let input = psvi_shader::TranslateInput {
+        let shaders = self.shaders;
+        // The guest code is read here (the memory view is this thread's).
+        let cp = self.program(entry, || {
+            let map = shaders.get(&sd.code_addr)?;
+            Some(CallInput {
                 stage: sd.stage,
-                code: &code,
-                back_code: &[],
-                input_info: &info,
-                user_data: &sd.user_data,
-                user_data_count: sd.user_data.len() as u32,
-                user_data_base: 0,
+                code: crate::derive::code_words(map, mem)?,
+                info: cf.input_info().ok()?,
+                user_data: sd.user_data.clone(),
                 wave_size: sd.wave_size,
                 shader_hash: sd.code_hash,
-                static_state: &key.static_state,
-            };
-            psvi_shader::CallProgram::new_flags(&input, flags, self.profile).ok()
-        });
-        let link = cp.as_mut()?.link(&sd.user_data, sd.code_addr, mem).ok()?;
+                static_state: key.static_state.clone(),
+                flags,
+            })
+        })?;
+        let link = cp.link(&sd.user_data, sd.code_addr, mem).ok()?;
         Some((Arc::new(link.plan), link.link_id, link.function_code))
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+
+    /// `s_endpgm` compute: no GPU-selected calls, so its call-program translation fails.
+    fn endpgm() -> CallInput {
+        let f = psvi_shader::ComputeInputFields {
+            threads_num: [64, 1, 1],
+            wave_size: 64,
+            host_subgroup_size: 64,
+            ..Default::default()
+        };
+        CallInput {
+            stage: 3,
+            code: vec![0xbf81_0000],
+            info: psvi_shader::compute_input_info(&f).unwrap(),
+            user_data: Vec::new(),
+            wave_size: 64,
+            shader_hash: 0x5701e,
+            static_state: vec![64, 1],
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn background_call_translations_run_on_the_pool() {
+        if !psvi_shader::available() {
+            eprintln!("SKIP: psvi-shader built against the stub (set KYTY_SHADER_LIB_DIR)");
+            return;
+        }
+        let _ = psvi_shader::init(false, true);
+        let shaders = FxHashMap::default();
+        let mut map = FxHashMap::default();
+        let mut live = crate::live::Live::default();
+        live.set_background(1);
+        let profile = psvi_shader::default_profile();
+        let mut calls = Calls {
+            calls: &mut map,
+            shaders: &shaders,
+            profile,
+            live: &live,
+        };
+        // Queued, not translated here; the input is read once.
+        let mut reads = 0;
+        assert!(
+            calls
+                .program(7, || {
+                    reads += 1;
+                    Some(endpgm())
+                })
+                .is_none()
+        );
+        assert!(matches!(calls.calls.get(&7), Some(CallCell::Pending(_))));
+        let t = std::time::Instant::now();
+        while matches!(calls.calls.get(&7), Some(CallCell::Pending(_))) {
+            assert!(t.elapsed().as_secs() < 60, "the pool never translated");
+            assert!(
+                calls
+                    .program(7, || {
+                        reads += 1;
+                        None
+                    })
+                    .is_none()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(reads, 1);
+        // Its answer is the calling thread's: no call program.
+        let sync = endpgm().translate(profile).is_some();
+        assert!(matches!(calls.calls.get(&7), Some(CallCell::Ready(cp)) if cp.is_some() == sync));
+        assert!(live.stats().not_ready >= 1);
+        // Without a pool: translated on the calling thread at once.
+        let plain = crate::live::Live::default();
+        let mut map2 = FxHashMap::default();
+        let mut c2 = Calls {
+            calls: &mut map2,
+            shaders: &shaders,
+            profile,
+            live: &plain,
+        };
+        assert_eq!(c2.program(7, || Some(endpgm())).is_some(), sync);
+        assert!(matches!(c2.calls.get(&7), Some(CallCell::Ready(_))));
     }
 }
 
@@ -266,7 +438,7 @@ pub struct ResolveStage<'p> {
     /// byte of a range an earlier op may write counts (bindings give ranges, not the bytes the
     /// shader stores: a compute binding can cover a whole heap).
     pub gpu_pages: Option<rustc_hash::FxHashSet<u64>>,
-    calls: FxHashMap<u64, Option<psvi_shader::CallProgram>>,
+    calls: FxHashMap<u64, CallCell>,
     workers: Vec<Worker>,
     /// Produce the oracle-format bytes per stage (verification only).
     pub verify: bool,
@@ -1425,6 +1597,7 @@ impl<'p> ResolveStage<'p> {
             calls: &mut self.calls,
             shaders: &self.shaders,
             profile: self.programs.profile,
+            live: self.programs.live(),
         };
         let shared = Shared {
             programs: self.programs,
