@@ -111,10 +111,53 @@ pub struct StageCounters {
     /// Thread-dimension dispatches whose arguments, read on the CPU, are GPU-written at the
     /// op's point of the stream (counted in `gpu_dependent` too).
     pub gpu_dependent_args: u64,
+    /// Ops in `gpu_dependent` that only a device-address writer's wildcard flags (no load
+    /// overlaps a known write range); the rest (`gpu_dependent - gpu_dependent_ptw`) are
+    /// flagged by write ranges.
+    pub gpu_dependent_ptw: u64,
+    /// Ops whose device-address writes entered the GPU-written set as the wildcard.
+    pub pt_wildcards: u64,
+    /// Stages with device-address write use by bound ([`crate::work::PtReach`]): unbounded /
+    /// bounded by module facts / without a module.
+    pub pt_unbounded: u64,
+    pub pt_bounded: u64,
+    pub pt_no_module: u64,
+    /// Written stray V#s entered with their capped range / write ranges clipped to the binding
+    /// cap.
+    pub stray_capped: u64,
+    pub writes_capped: u64,
 }
 
 /// End of the "all guest memory" range a device-address writer is given (48-bit GPU VA).
 const PT_WILDCARD_END: u64 = 1 << 48;
+
+/// The wildcard of a device-address writer as canonical pieces: all GPU memory
+/// `[0, PT_WILDCARD_END)` except the CPU-only ranges (no shader writes them, as for bound
+/// writes). A CPU-only range in aliased memory is not cut out (its other addresses are not
+/// covered by the fact).
+fn wildcard_pieces(
+    aliases: Option<&psvi_ir::alias::AliasMap>,
+    cpu_only: &[(u64, u64)],
+    out: &mut Vec<(u64, u64)>,
+) {
+    let mut holes: Vec<(u64, u64)> = cpu_only
+        .iter()
+        .copied()
+        .filter(|&(a, b)| a < b && aliases.is_none_or(|m| !m.may_alias(a, b - a)))
+        .collect();
+    holes.sort_unstable();
+    let mut at = 0u64;
+    for (a, b) in holes {
+        if a > at {
+            out.push((at, a.min(PT_WILDCARD_END)));
+        }
+        at = at.max(b);
+        if at >= PT_WILDCARD_END {
+            return;
+        }
+    }
+    out.push((at, PT_WILDCARD_END));
+}
 
 /// Where the data of a command-processor write comes from ([`ResolveStage::cp_wrote_applied`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,10 +313,14 @@ pub struct ResolveStage<'p> {
     pub serial_post: bool,
     /// The current batch uses the restructured post-pass (facts from the parallel phase).
     fast_post: bool,
-    /// A stage that writes through device addresses (or whose page-table use is unknown:
-    /// live-linked call programs) counts as writing all guest memory
-    /// (`PSVI_RESOLVE_PT_WRITES=all` at construction; measurement of the conservative rule).
+    /// Every stage with a page-table write access counts as writing all guest memory, also
+    /// those whose module facts bound it and those without a module
+    /// (`PSVI_RESOLVE_PT_WRITES=all` at construction; measurement of the most conservative
+    /// rule). Without it the wildcard goes in for unbounded device-address writers only
+    /// ([`crate::work::PtReach::Unbounded`]: address writes, or facts unknown).
     pub pt_writes_everywhere: bool,
+    /// Indices into the batch's write list of the wildcard pieces (fast post-pass).
+    batch_wild: Vec<usize>,
     /// Results carry every load and every write of the walk ([`OpResult::loads`],
     /// [`OpResult::writes`]); off by default (the deferred resolve of the live entry sets it).
     pub keep_walk: bool,
@@ -341,6 +388,7 @@ impl<'p> ResolveStage<'p> {
             ov_settled: Default::default(),
             ov_trust: Default::default(),
             pt_writes_everywhere: std::env::var("PSVI_RESOLVE_PT_WRITES").as_deref() == Ok("all"),
+            batch_wild: Vec::new(),
             keep_walk: false,
             windex: WriteIndex::default(),
             locals: Vec::new(),
@@ -949,6 +997,10 @@ impl<'p> ResolveStage<'p> {
         let mut emits: Vec<Emit> = Vec::with_capacity(items.len());
         let mut bw: Vec<(u64, u64, u32)> = Vec::new();
         let mut zw = ZeroWork::default();
+        self.batch_wild.clear();
+        // The diagnostic split needs the ranges-only view when a wildcard is in the set (batch
+        // start) or enters it in this batch.
+        let split_at_start = self.dirty.has_wildcard();
         for (k, it) in items.iter().enumerate() {
             let (wi, oi) = at[k];
             let r = self.sweep_one(
@@ -966,8 +1018,38 @@ impl<'p> ResolveStage<'p> {
         }
         let mut ix = std::mem::take(&mut self.windex);
         ix.build(&bw);
-        let dirty = &mut self.dirty;
-        ix.union(|a, b| dirty.add_canonical(a, b - a));
+        // Without wildcards in the batch the write index is also the ranges-only one.
+        let ix_ranges = (!self.batch_wild.is_empty()).then(|| {
+            let wild = std::mem::take(&mut self.batch_wild);
+            let mut k = 0;
+            let plain: Vec<(u64, u64, u32)> = bw
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| {
+                    if wild.get(k) == Some(&i) {
+                        k += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .map(|(_, &x)| x)
+                .collect();
+            let mut r = WriteIndex::default();
+            r.build(&plain);
+            // Ranges first (into both views), then the wildcards (the whole set only).
+            let dirty = &mut self.dirty;
+            r.union(|a, b| dirty.add_canonical(a, b - a));
+            for &i in &wild {
+                dirty.add_wildcard_canonical(bw[i].0, bw[i].1 - bw[i].0);
+            }
+            self.batch_wild = wild;
+            r
+        });
+        if ix_ranges.is_none() {
+            let dirty = &mut self.dirty;
+            ix.union(|a, b| dirty.add_canonical(a, b - a));
+        }
         if self.cp_overlay
             && let Some(last) = items.iter().map(|it| (it.id.segment, it.id.op)).max()
         {
@@ -993,10 +1075,12 @@ impl<'p> ResolveStage<'p> {
             })
             .collect();
         let aliases = self.aliases.as_deref();
-        let dependent = output_phase(
+        let split = split_at_start || ix_ranges.is_some();
+        let (dependent, dependent_ptw) = output_phase(
             &views,
             &emits,
             &ix,
+            split.then(|| ix_ranges.as_ref().unwrap_or(&ix)),
             aliases,
             self.keep_walk,
             threads,
@@ -1007,6 +1091,7 @@ impl<'p> ResolveStage<'p> {
         );
         drop(views);
         self.counters.gpu_dependent += dependent;
+        self.counters.gpu_dependent_ptw += dependent_ptw;
         self.windex = ix;
         self.locals = locals;
     }
@@ -1124,6 +1209,11 @@ impl<'p> ResolveStage<'p> {
         c.rust_fallback += u64::from(o.counters.rust_fallback);
         c.verify_compared += u64::from(o.counters.verify_compared);
         c.verify_diffs += u64::from(o.counters.verify_diffs);
+        c.pt_unbounded += u64::from(o.counters.pt_unbounded);
+        c.pt_bounded += u64::from(o.counters.pt_bounded);
+        c.pt_no_module += u64::from(o.counters.pt_no_module);
+        c.stray_capped += u64::from(o.counters.stray_capped);
+        c.writes_capped += u64::from(o.counters.writes_capped);
         res.derive_error = o.derive_error.take();
         res.checks = o.checks;
         res.fill = o.fill;
@@ -1131,10 +1221,17 @@ impl<'p> ResolveStage<'p> {
             self.cpu_owned.clear();
         }
         let order = emits.len() as u32;
-        if o.pt_write && self.pt_writes_everywhere {
-            bw.push((0, PT_WILDCARD_END, order));
+        if o.pt_unbounded || (o.pt_write && self.pt_writes_everywhere) {
+            self.counters.pt_wildcards += 1;
+            let k = bw.len();
+            let mut pieces = Vec::new();
+            wildcard_pieces(self.aliases.as_deref(), &self.cpu_only, &mut pieces);
+            for (a, b) in pieces {
+                self.batch_wild.push(bw.len());
+                bw.push((a, b, order));
+            }
             if self.keep_walk {
-                res.writes.push((0, PT_WILDCARD_END));
+                res.writes.extend(bw[k..].iter().map(|&(a, b, _)| (a, b)));
             }
         }
         for &(a, n) in o.cwrites.get(&w.cwrites) {
@@ -1422,6 +1519,11 @@ impl<'p> ResolveStage<'p> {
         self.counters.rust_fallback += u64::from(o.counters.rust_fallback);
         self.counters.verify_compared += u64::from(o.counters.verify_compared);
         self.counters.verify_diffs += u64::from(o.counters.verify_diffs);
+        self.counters.pt_unbounded += u64::from(o.counters.pt_unbounded);
+        self.counters.pt_bounded += u64::from(o.counters.pt_bounded);
+        self.counters.pt_no_module += u64::from(o.counters.pt_no_module);
+        self.counters.stray_capped += u64::from(o.counters.stray_capped);
+        self.counters.writes_capped += u64::from(o.counters.writes_capped);
         res.derive_error = o.derive_error;
         res.checks = o.checks;
         res.fill = o.fill;
@@ -1504,6 +1606,21 @@ impl<'p> ResolveStage<'p> {
         }
         if gpu_dependent {
             self.counters.gpu_dependent += 1;
+            // Diagnostic split: flagged by a known write range, or only by a wildcard.
+            if self.dirty.has_wildcard() {
+                let mut sp = Vec::new();
+                let by_range = cpu_args
+                    .is_some_and(|r| self.dirty.overlaps_ranges_with(r.address, r.bytes, &mut sp))
+                    || o.marks.get(&w.marks).iter().any(|m| {
+                        m.loads.get(&w.loads).iter().any(|r| {
+                            in_gpu_pages(r)
+                                && self.dirty.overlaps_ranges_with(r.address, r.bytes, &mut sp)
+                        })
+                    });
+                if !by_range {
+                    self.counters.gpu_dependent_ptw += 1;
+                }
+            }
             if args_dirty {
                 res.gpu_loads.extend(cpu_args);
             }
@@ -1569,12 +1686,22 @@ impl<'p> ResolveStage<'p> {
                 .any(|g| g.write && g.usage == psvi_ir::resolved::AccessUsage::PageTable)
             {
                 self.cpu_owned.clear();
-                if self.pt_writes_everywhere {
-                    self.dirty.add(0, PT_WILDCARD_END);
-                    if self.keep_walk {
-                        res.writes.push((0, PT_WILDCARD_END));
-                    }
+            }
+        }
+        // Device-address writes, after the op's bound writes (the op's own loads were judged
+        // above).
+        if o.pt_unbounded || (o.pt_write && self.pt_writes_everywhere) {
+            self.counters.pt_wildcards += 1;
+            let mut pieces = Vec::new();
+            wildcard_pieces(self.aliases.as_deref(), &self.cpu_only, &mut pieces);
+            for &(a, b) in &pieces {
+                self.dirty.add_wildcard_canonical(a, b - a);
+                if let Some(log) = &mut self.write_log {
+                    log.push((a, b, it.index));
                 }
+            }
+            if self.keep_walk {
+                res.writes.extend(pieces);
             }
         }
         if let Some(ai) = o.args_access {
@@ -1816,12 +1943,15 @@ struct ZeroWork {
 const PARALLEL_OUTPUT_MIN: usize = 512;
 
 /// GPU dependence and output of the emitted ops (in parallel for large batches: per-thread
-/// segments, rebased and appended in order). Returns the number of GPU-dependent ops.
+/// segments, rebased and appended in order). Returns the number of GPU-dependent ops and, of
+/// those, the ones only a wildcard flags (`ix_ranges`: the batch's write index without
+/// wildcards, `None` when no wildcard is in the set: then none are).
 #[allow(clippy::too_many_arguments)]
 fn output_phase(
     views: &[View<'_>],
     emits: &[Emit],
     ix: &WriteIndex,
+    ix_ranges: Option<&WriteIndex>,
     aliases: Option<&psvi_ir::alias::AliasMap>,
     keep_walk: bool,
     threads: usize,
@@ -1829,13 +1959,13 @@ fn output_phase(
     results: &mut [OpResult],
     locals: &mut Vec<ResolvedSegment>,
     hook: Option<fn(&str)>,
-) -> u64 {
+) -> (u64, u64) {
     let generation = aliases.map(|m| m.generation());
     let uploads_len = out.uploads.len() as u32;
     let base_ops = out.ops.len() as u32;
     let run = |dst: &mut ResolvedSegment, emits: &[Emit], results: &mut [OpResult], first: u32| {
         let mut scratch = Vec::new();
-        let mut n = 0u64;
+        let (mut n, mut n_ptw) = (0u64, 0u64);
         for e in emits {
             let v = &views[e.wi as usize];
             let o = &v.ops[e.oi as usize];
@@ -1854,9 +1984,15 @@ fn output_phase(
                 crate::post::walk_loads(v, o, &mut r.loads);
             }
             n += u64::from(dep);
+            if dep
+                && let Some(ixr) = ix_ranges
+                && !crate::post::range_dependence(v, o, e.order, ixr, aliases, &mut scratch)
+            {
+                n_ptw += 1;
+            }
             crate::post::emit_op(dst, v, o, e, dep, generation, uploads_len);
         }
-        n
+        (n, n_ptw)
     };
     let t = threads.max(1);
     if t == 1 || emits.len() < PARALLEL_OUTPUT_MIN {
@@ -1879,7 +2015,7 @@ fn output_phase(
         rest = tail;
         first = end as u32;
     }
-    let mut dependent = 0u64;
+    let mut dependent = (0u64, 0u64);
     std::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
@@ -1892,7 +2028,9 @@ fn output_phase(
             })
             .collect();
         for h in hs {
-            dependent += h.join().unwrap_or(0);
+            let (n, p) = h.join().unwrap_or((0, 0));
+            dependent.0 += n;
+            dependent.1 += p;
         }
     });
     let used = emits.len().div_ceil(per);
@@ -2007,4 +2145,311 @@ fn copy_span<T: Clone>(dst: &mut Vec<T>, src: &[T], s: Span32) -> Span32 {
     let before = dst.len();
     dst.extend_from_slice(s.get(src));
     Span32::since(dst, before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::post::{View, gpu_dependence, range_dependence};
+    use crate::work::{PtReach, StageMark, WorkOp, bound_write_range, load_flag, pt_reach};
+    use psvi_ir::resolved::{GuestRange, PageTableUse};
+
+    /// A V# (dwords 0..4) with base `base`, stride `stride` and `records` records.
+    fn vsharp(base: u64, stride: u32, records: u32) -> [u32; 4] {
+        [
+            base as u32,
+            ((base >> 32) as u32 & 0xffff) | (stride << 16),
+            records,
+            0,
+        ]
+    }
+
+    /// One emitted op with one stage whose walk loaded `loads` (flags as the parallel phase
+    /// sets them against the batch-start set `start`).
+    struct OneOp {
+        arena: ResolvedSegment,
+        ops: Vec<WorkOp>,
+        marks: Vec<StageMark>,
+        loads: Vec<GuestRange>,
+        flags: Vec<u8>,
+    }
+
+    impl OneOp {
+        fn new(loads: &[(u64, u64)], start: &GpuDirty) -> Self {
+            let loads: Vec<GuestRange> = loads
+                .iter()
+                .map(|&(address, bytes)| GuestRange { address, bytes })
+                .collect();
+            let mut sp = Vec::new();
+            let flags = loads
+                .iter()
+                .map(|r| {
+                    let mut f = load_flag::IN_GPU_PAGES;
+                    if start.overlaps_with(r.address, r.bytes, &mut sp) {
+                        f |= load_flag::DIRTY_AT_START;
+                        if start.overlaps_ranges_with(r.address, r.bytes, &mut sp) {
+                            f |= load_flag::RANGE_DIRTY_AT_START;
+                        }
+                    }
+                    f
+                })
+                .collect();
+            let marks = vec![StageMark {
+                loads: Span32 {
+                    start: 0,
+                    len: loads.len() as u32,
+                },
+                ..Default::default()
+            }];
+            let ops = vec![WorkOp {
+                marks: Span32 { start: 0, len: 1 },
+                ..Default::default()
+            }];
+            Self {
+                arena: ResolvedSegment::default(),
+                ops,
+                marks,
+                loads,
+                flags,
+            }
+        }
+
+        fn view(&self) -> View<'_> {
+            View {
+                arena: &self.arena,
+                ops: &self.ops,
+                marks: &self.marks,
+                loads: &self.loads,
+                load_flags: &self.flags,
+                canon: &[],
+                bases: &[],
+            }
+        }
+    }
+
+    /// (dependent, dependent through a known write range) of a reader emitted at `order` after
+    /// the batch's writes `bw` (`wild`: indices of wildcard pieces), against the batch-start set.
+    fn judge(
+        start: &GpuDirty,
+        bw: &[(u64, u64, u32)],
+        wild: &[usize],
+        order: u32,
+        loads: &[(u64, u64)],
+    ) -> (bool, bool) {
+        let op = OneOp::new(loads, start);
+        let v = op.view();
+        let mut ix = WriteIndex::default();
+        ix.build(bw);
+        let plain: Vec<_> = bw
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !wild.contains(i))
+            .map(|(_, &x)| x)
+            .collect();
+        let mut ixr = WriteIndex::default();
+        ixr.build(&plain);
+        let mut sp = Vec::new();
+        let dep = gpu_dependence(&v, &op.ops[0], order, &ix, None, &mut sp, None);
+        let by_range = range_dependence(&v, &op.ops[0], order, &ixr, None, &mut sp);
+        (dep, by_range)
+    }
+
+    #[test]
+    fn page_table_reach_follows_the_lowering_bound() {
+        // No device-address writes: no page-table use or read-only use.
+        assert_eq!(pt_reach(PageTableUse::None, Some(1), None), PtReach::None);
+        assert_eq!(
+            pt_reach(PageTableUse::ReadOnly, Some(1), Some(true)),
+            PtReach::None
+        );
+        // Facts that say the module stores through device addresses: unbounded.
+        assert_eq!(
+            pt_reach(PageTableUse::ReadWrite, Some(1), Some(true)),
+            PtReach::Unbounded
+        );
+        // Call program (use unknown at walk time): its module's facts decide.
+        assert_eq!(
+            pt_reach(PageTableUse::Unknown, Some(1), Some(false)),
+            PtReach::Bounded
+        );
+        assert_eq!(
+            pt_reach(PageTableUse::Unknown, Some(1), Some(true)),
+            PtReach::Unbounded
+        );
+        // A module whose facts are unknown: any memory.
+        assert_eq!(
+            pt_reach(PageTableUse::Unknown, Some(1), None),
+            PtReach::Unbounded
+        );
+        // No module: the lowering refuses the op (Refusal::NoModule), it writes nothing.
+        assert_eq!(
+            pt_reach(PageTableUse::Unknown, None, None),
+            PtReach::NoModule
+        );
+        assert_eq!(
+            pt_reach(PageTableUse::ReadWrite, None, Some(true)),
+            PtReach::NoModule
+        );
+    }
+
+    #[test]
+    fn wildcard_is_all_gpu_memory_but_cpu_only_ranges() {
+        let mut p = Vec::new();
+        wildcard_pieces(None, &[], &mut p);
+        assert_eq!(p, vec![(0, PT_WILDCARD_END)]);
+        p.clear();
+        wildcard_pieces(None, &[(0x9000, 0xa000), (0x1000, 0x2000)], &mut p);
+        assert_eq!(
+            p,
+            vec![(0, 0x1000), (0x2000, 0x9000), (0xa000, PT_WILDCARD_END)]
+        );
+        // A CPU-only range in aliased memory is not cut out.
+        use psvi_ir::alias::{AliasMap, PhysMapping};
+        let g = 0x1_0000u64;
+        let m = AliasMap::from_mappings([
+            PhysMapping {
+                va: 0xfb00_0000,
+                len: g,
+                phys: 0,
+            },
+            PhysMapping {
+                va: 0xfc00_0000,
+                len: g,
+                phys: 0,
+            },
+        ]);
+        p.clear();
+        wildcard_pieces(
+            Some(&m),
+            &[(0xfb00_0000, 0xfb00_0000 + g), (0x1000, 0x2000)],
+            &mut p,
+        );
+        assert_eq!(p, vec![(0, 0x1000), (0x2000, PT_WILDCARD_END)]);
+    }
+
+    #[test]
+    fn device_address_writer_makes_a_later_reader_gpu_dependent() {
+        // Serial post-pass: the writer's wildcard enters the set; a later reader of any byte
+        // outside the CPU-only ranges is GPU-dependent, flagged by the wildcard only.
+        let mut d = GpuDirty::default();
+        let pool = [(0x10_0000u64, 0x20_0000u64)];
+        let mut p = Vec::new();
+        wildcard_pieces(None, &pool, &mut p);
+        for &(a, b) in &p {
+            d.add_wildcard_canonical(a, b - a);
+        }
+        let mut sp = Vec::new();
+        assert!(d.overlaps(0x7000_0000, 16));
+        assert!(!d.overlaps_ranges_with(0x7000_0000, 16, &mut sp));
+        // The CPU-only pool stays CPU-known.
+        assert!(!d.overlaps(0x18_0000, 16));
+
+        // Restructured post-pass, writer and reader in one batch: the writer (order 0) writes
+        // the wildcard, the reader (order 1) loads a table no bound write covers.
+        let start = GpuDirty::default();
+        let bw: Vec<(u64, u64, u32)> = p.iter().map(|&(a, b)| (a, b, 0)).collect();
+        let wild: Vec<usize> = (0..bw.len()).collect();
+        assert_eq!(
+            judge(&start, &bw, &wild, 1, &[(0x7000_0000, 16)]),
+            (true, false)
+        );
+        // A reader emitted before the writer is not.
+        let bw1: Vec<(u64, u64, u32)> = p.iter().map(|&(a, b)| (a, b, 1)).collect();
+        assert_eq!(
+            judge(&start, &bw1, &wild, 0, &[(0x7000_0000, 16)]),
+            (false, false)
+        );
+        // A reader of the CPU-only pool is not.
+        assert_eq!(
+            judge(&start, &bw, &wild, 1, &[(0x18_0000, 16)]),
+            (false, false)
+        );
+        // Writer in an earlier batch: the batch-start set holds the wildcard.
+        assert_eq!(judge(&d, &[], &[], 0, &[(0x7000_0000, 16)]), (true, false));
+        // A bound write range of an earlier op makes the reader dependent by range.
+        let bw2 = [(0x7000_0000, 0x7000_1000, 0)];
+        assert_eq!(
+            judge(&start, &bw2, &[], 1, &[(0x7000_0000, 16)]),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn write_ranges_end_at_the_binding_cap() {
+        // A bounded V# of 2 GiB (stride 16, 2^27 records): the lowering binds 1 GiB of it.
+        let base = 0x2_0000_0000u64;
+        let v = vsharp(base, 16, 1 << 27);
+        let (r, capped) = bound_write_range(&v, base, 16 << 27);
+        assert!(capped);
+        assert_eq!(r.bytes, psvi_ir::resolved::MAX_BOUND_BUFFER);
+        // The same cap as the lowering's binding (one shared function).
+        assert_eq!(r.bytes, psvi_ir::resolved::buffer_cap(&v));
+        let mut d = GpuDirty::default();
+        d.add(r.address, r.bytes);
+        // A reader inside the binding is GPU-dependent, one beyond the cap is not.
+        assert!(d.overlaps(base + (512 << 20), 16));
+        assert!(!d.overlaps(base + (1536 << 20), 16));
+        assert!(!d.overlaps(base + (1 << 30), 4));
+        assert!(d.overlaps(base + (1 << 30) - 4, 4));
+        // Unbounded V# (NUM_RECORDS all ones, stride 0): 256 MiB.
+        let u = vsharp(base, 0, u32::MAX);
+        let (r, capped) = bound_write_range(&u, base, u64::from(u32::MAX));
+        assert!(capped);
+        assert_eq!(r.bytes, psvi_ir::resolved::MAX_UNBOUNDED_BUFFER);
+        // A range within the cap is unchanged.
+        let s = vsharp(base, 4, 1024);
+        assert_eq!(
+            bound_write_range(&s, base, 4096),
+            (
+                GuestRange {
+                    address: base,
+                    bytes: 4096
+                },
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn without_wildcards_the_set_is_unchanged() {
+        // No device-address writer: the ranges-only view is the set (no copy kept), and a
+        // reader is flagged by ranges exactly as before.
+        let mut d = GpuDirty::default();
+        d.add(0x1000, 0x1000);
+        d.add_clipped(0x4000, 0x4000, &[(0x5000, 0x6000)]);
+        assert!(!d.has_wildcard());
+        let mut sp = Vec::new();
+        for &(a, n) in &[
+            (0x1000u64, 4u64),
+            (0x2000, 4),
+            (0x4ffc, 8),
+            (0x5000, 0x1000),
+            (0x7ffc, 4),
+        ] {
+            assert_eq!(
+                d.overlaps(a, n),
+                d.overlaps_ranges_with(a, n, &mut sp),
+                "{a:#x}"
+            );
+        }
+        assert_eq!(judge(&d, &[], &[], 0, &[(0x1800, 4)]), (true, true));
+        assert_eq!(judge(&d, &[], &[], 0, &[(0x5000, 4)]), (false, false));
+    }
+
+    #[test]
+    fn removals_reach_both_views() {
+        let mut d = GpuDirty::default();
+        d.add(0x1000, 0x1000);
+        d.add_wildcard_canonical(0, 1 << 40);
+        d.add(0x8000, 0x1000);
+        let mut sp = Vec::new();
+        assert!(d.overlaps_ranges_with(0x1000, 4, &mut sp));
+        assert!(d.overlaps_ranges_with(0x8000, 4, &mut sp));
+        assert!(!d.overlaps_ranges_with(0x20000, 4, &mut sp));
+        // Bytes brought back (or written by CPU-known command-processor data) leave both.
+        d.remove(0x8000, 0x1000);
+        assert!(!d.overlaps(0x8000, 0x1000));
+        assert!(!d.overlaps_ranges_with(0x8000, 0x1000, &mut sp));
+        assert!(d.overlaps(0x9000, 4));
+    }
 }

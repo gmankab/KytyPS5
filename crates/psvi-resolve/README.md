@@ -53,6 +53,19 @@ Memory must not change during a batch.
   bytes the CPU never wrote, and a CPU write after the release does not order the GPU's writes
   before it. psvi-gold-1b frame 0: flagged 51.5% -> 51.0%, unflagged ops that differ from the
   oracle 58 -> 0.
+- **Device-address writers and the binding cap** (2026-12-01): a stage that may store through
+  device addresses (page table) enters the GPU-written set by default (before, only with
+  `PSVI_RESOLVE_PT_WRITES=all`, which still makes every page-table write stage a wildcard). The
+  bound is what the lowering can give a rendered op (`work::pt_reach`): read-only or no
+  page-table use, or module facts without address writes: its bound ranges only; no module:
+  nothing (the lowering refuses it, `Refusal::NoModule`; its taint covers consumers); address
+  writes or facts unknown: the wildcard, all GPU memory except the CPU-only ranges. Written
+  V#s enter with their range clipped to the binding cap (`psvi_ir::resolved::buffer_cap`, the
+  function the lowering binds with), stray V#s (implausible ranges) with their capped range.
+  `StageCounters::gpu_dependent_ptw` counts ops only a wildcard flags (live: `gpu_dep_by` and
+  `ptw_set` on the PSVI-RENDER line, the harness's "GPU-written set" line). cap-hash2 frames
+  0-1: 4471 ops flagged before and after (identical per-op flags, both post-passes), no
+  page-table write stage, 188 stray V#s and 53 write ranges capped.
 - **Live translation** (`crate::live`): programs neither store nor recipes know are translated
   live (compute stages: guest code + the dispatch's input info) on the op's worker; known
   programs under a specialization no compiled module has get a stored module by the key formula

@@ -5928,6 +5928,26 @@ impl RenderSide for LiveRender<'_> {
             )
         };
         let line = {
+            // Cumulative: resolve's GPU-dependence flags split by cause (only a device-address
+            // writer's wildcard / a known write range), and what entered its GPU-written set
+            // from device-address writers (wildcard ops; stages unbounded / bounded by module
+            // facts / without a module; stray V#s and write ranges clipped to the binding cap).
+            let c = &self.resolve.counters;
+            format!(
+                "{line} | gpu_dep_by flagged={} ptw_only={} range={} args={} | ptw_set wildcards={} unbounded={} bounded={} no_module={} stray_capped={} writes_capped={}",
+                c.gpu_dependent,
+                c.gpu_dependent_ptw,
+                c.gpu_dependent - c.gpu_dependent_ptw,
+                c.gpu_dependent_args,
+                c.pt_wildcards,
+                c.pt_unbounded,
+                c.pt_bounded,
+                c.pt_no_module,
+                c.stray_capped,
+                c.writes_capped,
+            )
+        };
+        let line = {
             // Cumulative: walk-cache entries / first sights served, and the live build.
             let p = self.resolve.programs();
             let (entries, hits) = p.walk_cache_stats();
@@ -6184,6 +6204,15 @@ impl RenderSide for LiveRender<'_> {
                 "threads": self.resolve.threads,
                 "shaders": self.resolve.shader_count(),
                 "cpu_only": self.resolve.cpu_only.len(),
+                "gpu_dependent": self.resolve.counters.gpu_dependent,
+                "gpu_dependent_ptw": self.resolve.counters.gpu_dependent_ptw,
+                "gpu_dependent_args": self.resolve.counters.gpu_dependent_args,
+                "pt_wildcards": self.resolve.counters.pt_wildcards,
+                "pt_unbounded": self.resolve.counters.pt_unbounded,
+                "pt_bounded": self.resolve.counters.pt_bounded,
+                "pt_no_module": self.resolve.counters.pt_no_module,
+                "stray_capped": self.resolve.counters.stray_capped,
+                "writes_capped": self.resolve.counters.writes_capped,
             },
             "stopped": self.stopped,
         })

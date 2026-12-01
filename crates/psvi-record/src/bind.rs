@@ -24,11 +24,11 @@ use crate::input::{Desc, DescKind, ImageUseLayout};
 use crate::upload::Arena;
 
 /// Largest bounded guest buffer bound whole (the reference binds bounded V#s below 1 GiB).
-pub const MAX_BUFFER: u64 = 1 << 30;
+pub const MAX_BUFFER: u64 = psvi_ir::resolved::MAX_BOUND_BUFFER;
 /// Largest union of overlapping bindings reserved as one arena copy.
 pub const MAX_UNION: u64 = 2 << 30;
 /// Cap of an unbounded V# (NUM_RECORDS all ones; the reference clamps those to 256 MiB).
-pub const MAX_UNBOUNDED: u64 = 256 << 20;
+pub const MAX_UNBOUNDED: u64 = psvi_ir::resolved::MAX_UNBOUNDED_BUFFER;
 const RUNTIME_STRIDE: u32 = 1 << 31;
 /// `KYTY_SHADER_BUFFER_FORMATTED` bit in `BufferFact::flags` (psvi-shader-sys).
 const BUFFER_FORMATTED: u32 = 1 << 3;
@@ -74,14 +74,9 @@ pub trait GuestRead {
     }
 }
 
-/// The byte cap of a binding of V# `v` (unbounded V#s get the larger cap).
-pub fn buffer_cap(v: &[u32; 4]) -> u64 {
-    if v[2] == u32::MAX {
-        MAX_UNBOUNDED
-    } else {
-        MAX_BUFFER
-    }
-}
+/// The byte cap of a binding of V# `v` (shared with resolve's GPU-written set, which must not
+/// extend beyond what can be bound).
+pub use psvi_ir::resolved::buffer_cap;
 
 /// Why a stage cannot be bound.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

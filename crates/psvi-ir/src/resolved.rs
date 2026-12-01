@@ -139,6 +139,23 @@ pub enum PageTableUse {
     Unknown,
 }
 
+/// Largest bounded guest buffer the lowering binds whole (the reference binds bounded V#s below
+/// 1 GiB).
+pub const MAX_BOUND_BUFFER: u64 = 1 << 30;
+/// Cap of an unbounded V# (NUM_RECORDS all ones; the reference clamps those to 256 MiB).
+pub const MAX_UNBOUNDED_BUFFER: u64 = 256 << 20;
+
+/// The byte cap of a binding of V# `v` (unbounded V#s get the smaller cap): the lowering never
+/// binds more of a V# than this (`psvi_record::bind`), so a shader cannot reach guest memory
+/// beyond `base + buffer_cap(v)` through it. Resolve clips its GPU-written ranges to the same cap.
+pub fn buffer_cap(v: &[u32; 4]) -> u64 {
+    if v[2] == u32::MAX {
+        MAX_UNBOUNDED_BUFFER
+    } else {
+        MAX_BOUND_BUFFER
+    }
+}
+
 /// A bound buffer (V#).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferBinding {

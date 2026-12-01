@@ -206,6 +206,44 @@ pub fn gpu_dependence(
     dep
 }
 
+/// [`gpu_dependence`] against the known write ranges only (no wildcard): `index` is the batch's
+/// write index without wildcard pieces, the batch start's ranges-only view is the
+/// [`load_flag::RANGE_DIRTY_AT_START`] flag. Diagnostic split of the flag (an op flagged by
+/// [`gpu_dependence`] for which this is false is flagged only by a device-address wildcard).
+pub fn range_dependence(
+    v: &View<'_>,
+    o: &WorkOp,
+    order: u32,
+    index: &WriteIndex,
+    aliases: Option<&psvi_ir::alias::AliasMap>,
+    scratch: &mut Vec<(u64, u64)>,
+) -> bool {
+    for mk in o.marks.get(v.marks) {
+        let s = mk.loads.start as usize;
+        for (i, r) in mk.loads.get(v.loads).iter().enumerate() {
+            let f = v.load_flags.get(s + i).copied().unwrap_or(0);
+            if f & load_flag::IN_GPU_PAGES == 0 {
+                continue;
+            }
+            let hit = f & load_flag::RANGE_DIRTY_AT_START != 0
+                || (!index.is_empty() && {
+                    match aliases {
+                        Some(m) if m.may_alias(r.address, r.bytes) => {
+                            scratch.clear();
+                            m.canonical(r.address, r.bytes, scratch);
+                            scratch.iter().any(|&(a, n)| index.first_writer(a, n) < order)
+                        }
+                        _ => index.first_writer(r.address, r.bytes) < order,
+                    }
+                });
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Every load of an emitted op's walk inside the GPU-page filter (guest ranges, walk order),
 /// appended to `out`: the loads [`gpu_dependence`] judges, hit or not.
 pub fn walk_loads(v: &View<'_>, o: &WorkOp, out: &mut Vec<GuestRange>) {

@@ -109,6 +109,10 @@ pub mod load_flag {
     pub const IN_GPU_PAGES: u8 = 1;
     /// The load overlaps the GPU-written set as of the batch start.
     pub const DIRTY_AT_START: u8 = 2;
+    /// The load overlaps a known write range (not only a device-address wildcard) as of the
+    /// batch start (diagnostic split of [`DIRTY_AT_START`]; equal to it while no wildcard was
+    /// added, `GpuDirty::has_wildcard`).
+    pub const RANGE_DIRTY_AT_START: u8 = 4;
 }
 
 /// Detail of one stage (verification, timing jobs).
@@ -206,6 +210,67 @@ pub struct OpCounters {
     pub rust_fallback: u32,
     pub verify_compared: u32,
     pub verify_diffs: u32,
+    /// Stages that may write through device addresses ([`PtReach`]): unbounded (the GPU-written
+    /// set gets the wildcard) / bounded by their module's facts (no address writes: their bound
+    /// ranges) / without a module (not rendered).
+    pub pt_unbounded: u32,
+    pub pt_bounded: u32,
+    pub pt_no_module: u32,
+    /// Written V#s the walk could not place (stray descriptors) entered with their capped range.
+    pub stray_capped: u32,
+    /// Written buffer ranges clipped to the binding cap (`psvi_ir::resolved::buffer_cap`).
+    pub writes_capped: u32,
+}
+
+/// What a stage may write through device addresses (the page table), for resolve's GPU-written
+/// set. The bound is the one the lowering can give a RENDERED op: it renders a stage only with
+/// a module and that module's facts (`Refusal::NoModule` / `Refusal::NoFacts` otherwise, in
+/// psvi-backend `render::lower`), and a module without address writes stores only through its
+/// bound buffers and images (the lowering's `PageTableWrites::Excluded`). An op that is not
+/// rendered writes nothing; the lowering's taint covers its consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtReach {
+    /// No device-address writes (no page-table use, read-only use, or facts that say so).
+    None,
+    /// Page-table use unknown at walk time (call program), but the module's facts say it does
+    /// not store through device addresses: its writes are its bound ranges.
+    Bounded,
+    /// No module (translation pending, no link): the lowering refuses the op, it writes nothing.
+    NoModule,
+    /// Stores through device addresses (facts), or the module's facts are unknown: any GPU
+    /// memory (the wildcard).
+    Unbounded,
+}
+
+/// [`PtReach`] of a stage from its page-table use, module id and the module's facts as known
+/// (`addr_writes`: `has_address_writes` of the module, `None`: no facts).
+pub fn pt_reach(
+    page_table: PageTableUse,
+    module_id: Option<u64>,
+    addr_writes: Option<bool>,
+) -> PtReach {
+    match page_table {
+        PageTableUse::None | PageTableUse::ReadOnly => PtReach::None,
+        PageTableUse::ReadWrite | PageTableUse::Unknown => match (module_id, addr_writes) {
+            (None, _) => PtReach::NoModule,
+            (Some(_), Some(false)) => PtReach::Bounded,
+            (Some(_), Some(true) | None) => PtReach::Unbounded,
+        },
+    }
+}
+
+/// The guest range a written V# can reach on the GPU: the descriptor's range clipped to what the
+/// lowering binds of it (`psvi_ir::resolved::buffer_cap`); a shader cannot store beyond its
+/// binding. Returns the range and whether the cap clipped it.
+pub fn bound_write_range(vsharp: &[u32; 4], address: u64, bytes: u64) -> (GuestRange, bool) {
+    let cap = psvi_ir::resolved::buffer_cap(vsharp);
+    (
+        GuestRange {
+            address,
+            bytes: bytes.min(cap),
+        },
+        bytes > cap,
+    )
 }
 
 /// One op in a worker's arena.
@@ -248,6 +313,9 @@ pub struct WorkOp {
     pub bases: Span32,
     pub cwrites: Span32,
     pub pt_write: bool,
+    /// A stage's device-address writes are unbounded ([`PtReach::Unbounded`]): the op writes
+    /// the wildcard (all GPU memory outside the CPU-only ranges).
+    pub pt_unbounded: bool,
     /// A uniform-fill dispatch the reference consumes (`crate::fill`).
     pub fill: Option<crate::fill::ComputeFill>,
     /// The facts were computed (an op that returned early has none and needs none).
@@ -1323,6 +1391,15 @@ impl Shared<'_> {
                 (false, Some(f)) if f.address_writes => PageTableUse::ReadWrite,
                 _ => PageTableUse::ReadOnly,
             };
+            match pt_reach(page_table, module_id, facts.map(|f| f.address_writes)) {
+                PtReach::None => {}
+                PtReach::Bounded => op.counters.pt_bounded += 1,
+                PtReach::NoModule => op.counters.pt_no_module += 1,
+                PtReach::Unbounded => {
+                    op.counters.pt_unbounded += 1;
+                    op.pt_unbounded = true;
+                }
+            }
             let stage_bits = if compute {
                 shader_bits::COMPUTE
             } else if sd.slot == 3 {
@@ -1405,8 +1482,22 @@ impl Shared<'_> {
                         image: None,
                     });
                 }
-                if write && address != 0 && plausible_range(address, bytes) {
-                    w.writes.push(range);
+                if write && address != 0 {
+                    // What the GPU can write through the V#: its binding (capped). A stray
+                    // descriptor (implausible range) is still bound by the lowering if the op
+                    // renders (or refused by its descriptor guard: no writes), so its reach is
+                    // its capped range, not all memory.
+                    let (r, capped) = bound_write_range(
+                        &[d.dwords[0], d.dwords[1], d.dwords[2], d.dwords[3]],
+                        address,
+                        bytes,
+                    );
+                    if !plausible_range(address, bytes) {
+                        op.counters.stray_capped += 1;
+                    } else if capped {
+                        op.counters.writes_capped += 1;
+                    }
+                    w.writes.push(r);
                 }
             }
             let buffers = Span32::since(&a.buffers, buf_before);
@@ -1799,21 +1890,35 @@ fn post_facts(
                 f |= load_flag::IN_GPU_PAGES;
                 // Bytes an overlay entry covers are CPU-known as of the batch start (writes of
                 // earlier ops of this batch are still checked through the write index).
-                let dirty = match ov {
+                // Diagnostic split (only after a wildcard entered the set): the load is covered
+                // by a known write range, or only by a wildcard.
+                let wild = pf.dirty.has_wildcard();
+                let sp = &mut w.scratch_pieces;
+                let (dirty, range_dirty) = match ov {
                     Some(o) => {
                         let mut p = Vec::new();
                         crate::overlay::uncovered(
                             o.trust, o.pending, upto, r.address, r.bytes, &mut p,
                         );
-                        p.iter()
-                            .any(|&(a, n)| pf.dirty.overlaps_with(a, n, &mut w.scratch_pieces))
+                        let d = p.iter().any(|&(a, n)| pf.dirty.overlaps_with(a, n, sp));
+                        let rd = d
+                            && (!wild
+                                || p.iter()
+                                    .any(|&(a, n)| pf.dirty.overlaps_ranges_with(a, n, sp)));
+                        (d, rd)
                     }
-                    None => pf
-                        .dirty
-                        .overlaps_with(r.address, r.bytes, &mut w.scratch_pieces),
+                    None => {
+                        let d = pf.dirty.overlaps_with(r.address, r.bytes, sp);
+                        let rd =
+                            d && (!wild || pf.dirty.overlaps_ranges_with(r.address, r.bytes, sp));
+                        (d, rd)
+                    }
                 };
                 if dirty {
                     f |= load_flag::DIRTY_AT_START;
+                }
+                if range_dirty {
+                    f |= load_flag::RANGE_DIRTY_AT_START;
                 }
             }
             w.load_flags[s + i] = f;

@@ -344,6 +344,20 @@ fn main() -> ExitCode {
             );
         }
     }
+    let c = &rep.counters;
+    println!(
+        "  GPU-written set: {} ops flagged GPU-dependent ({} only by a device-address wildcard, {} by write ranges, {} by thread-dimension arguments); {} ops wrote the wildcard; device-address write stages unbounded {}, bounded by facts {}, without a module {}; stray V#s capped {}, write ranges clipped to the binding cap {}",
+        c.gpu_dependent,
+        c.gpu_dependent_ptw,
+        c.gpu_dependent - c.gpu_dependent_ptw,
+        c.gpu_dependent_args,
+        c.pt_wildcards,
+        c.pt_unbounded,
+        c.pt_bounded,
+        c.pt_no_module,
+        c.stray_capped,
+        c.writes_capped
+    );
     let h = rep.heap;
     println!(
         "  image heap (psvi-imageheap-core): {:.1} ms in walks that acquired; {} acquires ({} misses), {} dwords read ({} changed), {} probes classified, {} elements, {} views, {} tables ({} moved, {} dropped)",
