@@ -384,6 +384,7 @@ dependencies = [
  "psvi-capture",
  "psvi-desc",
  "psvi-detile",
+ "psvi-gputime",
  "psvi-host",
  "psvi-ir",
  "psvi-pipeline",

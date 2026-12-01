@@ -2002,7 +2002,8 @@ impl<'s> LiveRender<'s> {
                     threads: cfg.record_threads.max(1),
                     split_draws: 256,
                     breadcrumbs: true,
-                    timing: false,
+                    // Per-node GPU time, [gpu-time] lines with every report (PSVI_GPU_TIME=1).
+                    timing: std::env::var("PSVI_GPU_TIME").as_deref() == Ok("1"),
                     submit: true,
                 },
                 ..Default::default()
@@ -5571,7 +5572,7 @@ impl RenderSide for LiveRender<'_> {
         self.refresh_aliases();
     }
 
-    fn report_line(&mut self, now_s: f64, _dt: f64) -> String {
+    fn report_line(&mut self, now_s: f64, dt: f64) -> String {
         if let Some(r) = &self.roots {
             let (exact, wild) = self.renderer.lower.upstream_split;
             self.log.line(&format!("{} | upstream exact={exact} wildcard_only={wild}", r.summary(10)));
@@ -6107,6 +6108,18 @@ impl RenderSide for LiveRender<'_> {
                 (cur.flips - last.flips).max(1) as f64,
             );
             self.log.line(&steps);
+            // GPU time per category and program of the units that completed in the window.
+            let flips = cur.flips - last.flips;
+            if let Some(gt) = self
+                .renderer
+                .device
+                .as_mut()
+                .and_then(|d| d.gpu_time_report(dt, flips, now_s))
+            {
+                for l in gt.lines().filter(|l| !l.is_empty()) {
+                    self.log.line(l);
+                }
+            }
         }
         self.last = (
             self.stats.clone(),

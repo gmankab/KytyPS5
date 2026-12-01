@@ -233,6 +233,8 @@ pub struct DeviceHalf<'c> {
     /// Units whose loop report was read / of those, units in which a loop cap fired.
     pub loop_units_read: u64,
     pub loop_units_fired: u64,
+    /// Per-node GPU time (`cfg.record.timing` on a device with usable timestamps).
+    pub gpu_time: Option<super::gputime::UnitTimer>,
 }
 
 /// One submitted unit's loop report buffer.
@@ -304,6 +306,11 @@ impl<'c> DeviceHalf<'c> {
             None => None,
         };
         let staging_system_ram = cfg.staging_system_ram;
+        let gpu_time = if cfg.record.timing {
+            super::gputime::UnitTimer::new(ctx)
+        } else {
+            None
+        };
         Ok(Self {
             ctx,
             cfg,
@@ -348,7 +355,30 @@ impl<'c> DeviceHalf<'c> {
             loop_report_spare: Vec::new(),
             loop_units_read: 0,
             loop_units_fired: 0,
+            gpu_time,
         })
+    }
+
+    /// Reads the GPU times of every unit that completed (never waits); returns the units read.
+    /// Called before every unit and by [`Self::gpu_time_report`].
+    pub fn poll_gpu_time(&mut self) -> u32 {
+        let Some(t) = self.gpu_time.as_mut() else {
+            return 0;
+        };
+        if t.pending() == 0 {
+            return 0;
+        }
+        let Ok(done) = self.ctx.queue().timeline().completed() else {
+            return 0;
+        };
+        t.poll(done)
+    }
+
+    /// The `[gpu-time]` report lines of the window that ends now (`None` without timing):
+    /// `seconds` window length, `frames` flips in it, `t` seconds since start.
+    pub fn gpu_time_report(&mut self, seconds: f64, frames: u64, t: f64) -> Option<String> {
+        self.poll_gpu_time();
+        Some(self.gpu_time.as_mut()?.report(seconds, frames, t))
     }
 
     /// GPU present (live window): the next unit's colour readback of `target` is copied into
@@ -1023,6 +1053,7 @@ impl<'c> DeviceHalf<'c> {
         // ---- loop report ----
         // One zeroed host-visible buffer per unit; read once the unit completed.
         self.poll_loop_reports();
+        self.poll_gpu_time();
         let mut report_buf: Option<Buffer> = None;
         if unit.needs.loop_report {
             let bytes = psvi_pipeline::fuel::REPORT_BYTES;
@@ -1407,6 +1438,11 @@ impl<'c> DeviceHalf<'c> {
         self.sync_log();
         let tr = Instant::now();
         let crumb0 = self.stage.breadcrumbs().map_or(0, psvi_vk::Breadcrumbs::issued);
+        // Per-node GPU stamps: a pool per unit, read once the unit's last value completed.
+        let timing_pool = match self.gpu_time.as_mut() {
+            Some(t) => Some(t.pool(self.ctx, &self.plan)?),
+            None => None,
+        };
         let fr = self.stage.run(
             &FrameIn {
                 plan_input: &unit.pi,
@@ -1417,8 +1453,18 @@ impl<'c> DeviceHalf<'c> {
                 host: None,
                 labels: None,
             },
-            None,
+            timing_pool.as_ref(),
         )?;
+        if let (Some(t), Some(pool)) = (self.gpu_time.as_mut(), timing_pool) {
+            match fr.batch_values.last() {
+                Some(&v) => t.submitted(
+                    v,
+                    pool,
+                    RecordStage::timing_nodes(&unit.ri, &unit.pi, &self.plan),
+                ),
+                None => t.discard(pool),
+            }
+        }
         rep.record_ns = tr.elapsed().as_nanos() as u64;
         rep.record_instr = instr(&self.meter) - i2;
         // What a hang report names of this unit (breadcrumb nodes -> ops, guard slots -> tags).
