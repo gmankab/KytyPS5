@@ -70,6 +70,7 @@ pub mod perf;
 #[cfg(feature = "render")]
 pub mod present_gpu;
 pub mod present_trace;
+pub mod mem_class;
 pub mod record;
 pub mod trace_host;
 #[cfg(windows)]

@@ -226,6 +226,12 @@ pub unsafe extern "C" fn psvi_ffi_phys_census(
         // SAFETY: caller contract.
         unsafe { std::slice::from_raw_parts(ranges, count) }.to_vec()
     };
+    // The CPU-write source's memory classes first: the renderer's memory identity comes from
+    // the same census and must not be newer than the classes (`mem_class` module docs).
+    #[cfg(windows)]
+    if let Some(w) = c.rt.win_writes.as_ref() {
+        guarded(|| w.census(&v));
+    }
     guarded(|| c.rt.intake().phys_census(v));
     status::OK
 }
